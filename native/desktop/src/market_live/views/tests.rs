@@ -194,8 +194,10 @@ fn deserializes_views_list_and_push_events() {
     .expect("legacy views.list without settings");
     assert!(legacy.plugins[0].settings.is_empty());
 
-    let mut state = State::default();
-    state.pending_setting_focus = Some(("p0123456789ab".into(), "token".into()));
+    let mut state = State {
+        pending_setting_focus: Some(("p0123456789ab".into(), "token".into())),
+        ..State::default()
+    };
     assert_eq!(
         state.pending_setting_focus_for("p0123456789ab"),
         Some("token")

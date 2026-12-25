@@ -1956,7 +1956,7 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   assert.equal(await (await page('/assets/entry.js')).text(), '// application')
   assert.equal((await page('/assets/missing.js')).status, 404)
   assert.equal((await page('/', { method: 'POST' })).status, 405)
-  assert.equal(await (await page('/host.cjs')).text(), 'test client')
+  assert.equal((await page('/host.cjs')).status, 404)
   assert.equal((await page('/frame/unknown')).status, 404)
   assert.equal((await web(false, (await send('status')).revision)).webEnabled, false)
   assert.equal(settings.snapshot().remote.direct.web, false)

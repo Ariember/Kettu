@@ -195,7 +195,7 @@ fn pick_project_navigation_session_index(
                 )
                 && {
                     let sp = normalize_navigation_project_path(&s.project);
-                    sp == primary || extra.iter().any(|f| *f == sp)
+                    sp == primary || extra.contains(&sp)
                 }
         })
         .max_by_key(|(_, s)| {

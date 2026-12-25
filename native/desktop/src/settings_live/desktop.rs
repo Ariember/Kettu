@@ -244,14 +244,18 @@ impl Workbench {
         #[cfg(not(windows))]
         let tray_visible = false;
 
-        match tray_platform::plan_background_hide(tray_visible, self.settings.tray_icon_visible) {
+        match background_close_action(
+            self.settings.minimize_on_close,
+            tray_visible,
+            self.settings.tray_icon_visible,
+        ) {
             tray_platform::BackgroundHideAction::HideNativeWindow => {
                 #[cfg(windows)]
                 super::hide_native_window(window);
                 #[cfg(not(windows))]
                 window.minimize_window();
             }
-            // With no tray icon, the taskbar must still offer a way back.
+            // With minimizeOnClose or no tray icon, the taskbar must still offer a way back.
             tray_platform::BackgroundHideAction::MinimizeWindow => window.minimize_window(),
         }
     }
@@ -284,9 +288,37 @@ impl Workbench {
     }
 }
 
+fn background_close_action(
+    minimize_on_close: bool,
+    tray_visible: bool,
+    tray_icon_enabled: bool,
+) -> tray_platform::BackgroundHideAction {
+    if minimize_on_close {
+        tray_platform::BackgroundHideAction::MinimizeWindow
+    } else {
+        tray_platform::plan_background_hide(tray_visible, tray_icon_enabled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimize_on_close_prefers_taskbar_even_when_tray_is_active() {
+        assert_eq!(
+            background_close_action(true, true, true),
+            tray_platform::BackgroundHideAction::MinimizeWindow
+        );
+        assert_eq!(
+            background_close_action(false, true, true),
+            tray_platform::BackgroundHideAction::HideNativeWindow
+        );
+        assert_eq!(
+            background_close_action(false, true, false),
+            tray_platform::BackgroundHideAction::MinimizeWindow
+        );
+    }
 
     #[test]
     fn observed_registration_is_authoritative_outside_an_explicit_save() {

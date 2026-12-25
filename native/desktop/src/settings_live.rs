@@ -105,6 +105,8 @@ pub(super) struct General {
     open_at_login: bool,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    minimize_on_close: bool,
     #[serde(default = "default_true")]
     tray_icon: bool,
     #[serde(default = "default_new_session_list")]
@@ -312,6 +314,8 @@ struct Appearance {
     fonts: BTreeMap<String, String>,
     effort_glow: bool,
     effort_style: String,
+    #[serde(default)]
+    effort_translated: bool,
     reduce_motion: String,
     #[serde(default)]
     background_motion: bool,
@@ -366,6 +370,8 @@ struct Notifications {
     plan_limits: bool,
     #[serde(default = "default_true")]
     plugins: bool,
+    #[serde(default)]
+    plugin_kinds: BTreeMap<String, crate::settings::PluginNoticeChoice>,
     sound: bool,
     #[serde(default)]
     sound_timing: String,
@@ -488,6 +494,8 @@ pub(super) struct Snapshot {
     updates: ExtensionUpdates,
     usage: Usage,
     cloud: Cloud,
+    #[serde(default, rename = "remoteDesktop")]
+    remote_desktop: crate::settings::RemoteDesktopPrefs,
     #[serde(default)]
     pub(super) onboarding: Option<WireOnboarding>,
 }
@@ -507,6 +515,7 @@ impl Snapshot {
         s.restore_last_session = g.restore_last_session;
         s.launch_at_login = g.open_at_login;
         s.keep_in_tray = g.background;
+        s.minimize_on_close = g.minimize_on_close;
         s.tray_icon_visible = g.tray_icon;
         s.new_session_list = match g.new_session_list.as_str() {
             "artifacts" => 1,
@@ -589,6 +598,7 @@ impl Snapshot {
         }
         s.fonts.clone_from(&a.fonts);
         s.effort_ambient_glow = a.effort_glow;
+        s.effort_translated = a.effort_translated;
         s.always_reduce_motion = a.reduce_motion == "always";
         s.background_motion = a.background_motion;
         s.effort_style = match a.effort_style.as_str() {
@@ -638,6 +648,7 @@ impl Snapshot {
         s.notify_updates = n.updates;
         s.notify_plan_limits = n.plan_limits;
         s.notify_plugins = n.plugins;
+        s.notify_plugin_kinds.clone_from(&n.plugin_kinds);
         s.notify_sound = n.sound;
         s.notify_sound_always = n.sound_timing == "always";
         s.notify_sounds = n.sounds;
@@ -689,6 +700,7 @@ impl Snapshot {
         }
         s.use_kettu_cloud = self.cloud.enabled;
         s.marketplace_catalog = self.cloud.marketplace_catalog;
+        s.remote_desktop.clone_from(&self.remote_desktop);
     }
 }
 
@@ -715,6 +727,7 @@ fn capture_general(s: &Settings) -> Value {
         "restoreLastSession": s.restore_last_session,
         "openAtLogin": s.launch_at_login,
         "background": s.keep_in_tray,
+        "minimizeOnClose": s.minimize_on_close,
         "trayIcon": s.tray_icon_visible,
         "newSessionList": match s.new_session_list {
             1 => "artifacts",
@@ -823,6 +836,7 @@ fn capture_appearance(s: &Settings) -> Value {
     map.insert("fonts".into(), json!(s.fonts));
     map.insert("effortGlow".into(), json!(s.effort_ambient_glow));
     map.insert("effortStyle".into(), json!(effort_style));
+    map.insert("effortTranslated".into(), json!(s.effort_translated));
     Value::Object(map)
 }
 
@@ -865,6 +879,7 @@ fn capture_notifications(s: &Settings) -> Value {
         "updates": s.notify_updates,
         "planLimits": s.notify_plan_limits,
         "plugins": s.notify_plugins,
+        "pluginKinds": s.notify_plugin_kinds,
         "sound": s.notify_sound,
         "soundTiming": if s.notify_sound_always { "always" } else { "background" },
         "sounds": s.notify_sounds,
@@ -955,6 +970,7 @@ pub(crate) fn capture(s: &Settings) -> Value {
     root.insert("updates".into(), updates);
     root.insert("usage".into(), usage);
     root.insert("cloud".into(), cloud);
+    root.insert("remoteDesktop".into(), json!(s.remote_desktop));
     Value::Object(root)
 }
 
@@ -2804,5 +2820,90 @@ mod tests {
             external_idle_archive_update(Some(6), &cleared),
             Some((None, None))
         );
+    }
+
+    #[test]
+    fn synced_windows_settings_round_trip_default_and_patch_minimally() {
+        use crate::settings::{PluginNoticeChoice, sounds::Preset};
+
+        let mut settings = Settings::default();
+        assert!(!settings.minimize_on_close);
+        assert!(!settings.effort_translated);
+        assert!(settings.notify_plugin_kinds.is_empty());
+        assert!(settings.remote_desktop.share_clipboard);
+
+        settings.keep_in_tray = true;
+        settings.minimize_on_close = true;
+        settings.effort_translated = true;
+        settings.notify_plugin_kinds.insert(
+            "acme.alerts/deploy".to_owned(),
+            PluginNoticeChoice {
+                sound: Some(Preset::Chime),
+                when: Some("background".to_owned()),
+            },
+        );
+        settings.remote_desktop.share_clipboard = false;
+
+        let encoded = capture(&settings);
+        assert_eq!(encoded["general"]["background"], json!(true));
+        assert_eq!(encoded["general"]["minimizeOnClose"], json!(true));
+        assert_eq!(encoded["appearance"]["effortTranslated"], json!(true));
+        assert_eq!(
+            encoded["notifications"]["pluginKinds"],
+            json!({
+                "acme.alerts/deploy": { "sound": "chime", "when": "background" }
+            })
+        );
+        assert_eq!(encoded["remoteDesktop"]["shareClipboard"], json!(false));
+
+        let saved: Snapshot = serde_json::from_value(encoded.clone()).unwrap();
+        let mut restored = Settings::default();
+        saved.install(&mut restored);
+        assert!(restored.keep_in_tray);
+        assert!(restored.minimize_on_close);
+        assert!(restored.effort_translated);
+        assert_eq!(
+            restored.notify_plugin_kinds.get("acme.alerts/deploy"),
+            Some(&PluginNoticeChoice {
+                sound: Some(Preset::Chime),
+                when: Some("background".to_owned()),
+            })
+        );
+        assert!(!restored.remote_desktop.share_clipboard);
+        assert_eq!(delta(&encoded, &capture(&restored)), None);
+
+        // Minimal delta only emits changed keys.
+        restored.minimize_on_close = false;
+        restored.remote_desktop.share_clipboard = true;
+        assert_eq!(
+            delta(&encoded, &capture(&restored)),
+            Some(json!({
+                "general": { "minimizeOnClose": false },
+                "remoteDesktop": { "shareClipboard": true },
+            }))
+        );
+
+        // Legacy snapshots omitting the new fields fall back cleanly to defaults.
+        let mut legacy = capture(&Settings::default());
+        legacy["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("minimizeOnClose");
+        legacy["appearance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("effortTranslated");
+        legacy["notifications"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pluginKinds");
+        legacy.as_object_mut().unwrap().remove("remoteDesktop");
+        let parsed: Snapshot = serde_json::from_value(legacy).unwrap();
+        let mut from_legacy = settings;
+        parsed.install(&mut from_legacy);
+        assert!(!from_legacy.minimize_on_close);
+        assert!(!from_legacy.effort_translated);
+        assert!(from_legacy.notify_plugin_kinds.is_empty());
+        assert!(from_legacy.remote_desktop.share_clipboard);
     }
 }

@@ -1,5 +1,5 @@
 name: Bug report · 报告问题
-description: Something doesn't work as it should in Desktop or Daemon. · 桌面端或守护进程有东西不正常。
+description: Something doesn't work as it should in the Windows desktop app or WSL/SSH remote. · Windows 桌面端或 WSL/SSH 远程连接有东西不正常。
 type: Bug
 # Report a Problem in the app opens this form with version, os and logs filled in, so keep
 # the file name and those ids.
@@ -31,8 +31,8 @@ body:
       description: Pick every app where you saw it. For iOS / Android-only bugs, use KettuAI/ios or KettuAI/android instead. · 在哪些应用里遇到，就选哪些。仅限 iOS / Android 端的问题请前往对应仓库提交。
       multiple: true
       options:
-        - Desktop app · 桌面应用
-        - Daemon or Docker · 守护进程或 Docker
+        - Desktop app (Windows) · Windows 桌面应用
+        - WSL or SSH remote · WSL 或 SSH 远程
         - Not sure · 不确定
     validations:
       required: true
@@ -48,7 +48,7 @@ body:
     id: os
     attributes:
       label: System · 系统
-      placeholder: macOS 26.1 / Windows 11 / Ubuntu 24.04
+      placeholder: Windows 11 (x64 / ARM64) / WSL2 / SSH remote
     validations:
       required: true
   - type: textarea

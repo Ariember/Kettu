@@ -60,6 +60,8 @@ enum Event {
         kind: Attention,
         scenario: Scenario,
         session_id: Option<String>,
+        #[serde(default)]
+        reminder_id: Option<String>,
         task_id: Option<String>,
         related_session_id: Option<String>,
         level: Option<Level>,
@@ -83,6 +85,26 @@ impl Attention {
             Self::Error => s.notify_failure,
             Self::RoutineEnded | Self::RoutinePaused => s.notify_routines,
             Self::PlanLimit => s.notify_plan_limits,
+        }
+    }
+
+    fn allowed_for_event(self, is_reminder: bool, s: &Settings) -> bool {
+        if self == Self::TurnEnded && is_reminder {
+            s.notify_permission
+        } else {
+            self.allowed(s)
+        }
+    }
+
+    fn body_for_event(self, level: Option<Level>, is_reminder: bool, zh: bool) -> &'static str {
+        if self == Self::TurnEnded && is_reminder {
+            if zh {
+                "你设的提醒到点了。"
+            } else {
+                "You asked to be reminded."
+            }
+        } else {
+            self.body(level, zh)
         }
     }
 
@@ -219,12 +241,14 @@ impl Workbench {
                 kind,
                 scenario,
                 session_id,
+                reminder_id,
                 task_id,
                 related_session_id,
                 level,
                 limit_key,
             } => {
-                if !kind.allowed(&self.settings) {
+                let is_reminder = kind == Attention::TurnEnded && reminder_id.is_some();
+                if !kind.allowed_for_event(is_reminder, &self.settings) {
                     return;
                 }
                 if kind == Attention::PlanLimit
@@ -259,10 +283,11 @@ impl Workbench {
                 if let Some(preset) = prefs.tone(scenario, focused) {
                     self.play_notification_tone(scenario, preset, cx);
                 }
-                let body = kind.body(level, self.theme.zh);
+                let body = kind.body_for_event(level, is_reminder, self.theme.zh);
                 if focused {
                     self.foreground_attention(
                         kind,
+                        is_reminder,
                         known,
                         task_id.as_deref(),
                         related_session_id.as_deref(),
@@ -490,6 +515,36 @@ mod tests {
         assert!(!Attention::PlanLimit.allowed(&settings));
         assert!(!Attention::TaskNeedsYou.allowed(&settings));
         assert!(Attention::TaskEnded.allowed(&settings));
+
+        // Reminder attention honors notify_permission instead of notify_turn_done.
+        let reminder_event = serde_json::from_value::<Event>(json!({
+            "event": "attention",
+            "kind": "turn-ended",
+            "scenario": "approval",
+            "sessionId": "s1",
+            "reminderId": "rem-42",
+        }))
+        .unwrap();
+        assert!(matches!(reminder_event, Event::Attention {
+            kind: Attention::TurnEnded,
+            scenario: Scenario::Approval,
+            session_id: Some(ref sid),
+            reminder_id: Some(ref rid),
+            ..
+        } if sid == "s1" && rid == "rem-42"));
+        assert!(!Attention::TurnEnded.allowed_for_event(true, &settings));
+        settings.notify_permission = true;
+        settings.notify_turn_done = false;
+        assert!(Attention::TurnEnded.allowed_for_event(true, &settings));
+        assert!(!Attention::TurnEnded.allowed_for_event(false, &settings));
+        assert_eq!(
+            Attention::TurnEnded.body_for_event(None, true, false),
+            "You asked to be reminded."
+        );
+        assert_eq!(
+            Attention::TurnEnded.body_for_event(None, true, true),
+            "你设的提醒到点了。"
+        );
     }
 
     #[test]

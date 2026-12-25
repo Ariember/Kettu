@@ -35,11 +35,11 @@ Kettu is a desktop workbench for terminal coding agents — it implements no age
 
 In this fork, the entire desktop UI in [`native/desktop`](./native/desktop) is rewritten in **Rust** using [**GPUI**](https://github.com/zed-industries/gpui), keeping I/O and agent runtime work off the UI thread while preserving compatibility with Kettu's existing host layer:
 
-| Layer                       | Technology  | Responsibility                                                                                                        |
-| :-------------------------- | :---------- | :-------------------------------------------------------------------------------------------------------------------- |
-| **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus |
-| **Bundled Local Runtime**   | Node.js     | Packaged alongside the executable (`runtime/`) so standalone archives run without a global Node.js installation       |
-| **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), QuickJS plugins (`plugin-host`), devices, and remote |
+| Layer                       | Technology  | Responsibility                                                                                                            |
+| :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------------ |
+| **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus     |
+| **Bundled Local Runtime**   | Node.js     | Packaged alongside the executable (`runtime/`) so installed and unpacked builds run without a global Node.js installation |
+| **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), QuickJS plugins (`plugin-host`), devices, and remote     |
 
 ### Measured Footprint & Speed (Windows x64)
 
@@ -72,15 +72,15 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 
 ## Download & Install
 
-### Prebuilt Desktop Archives
+### Prebuilt Windows Installers
 
-Download the archive for your platform (`win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from [**Releases**](https://github.com/Ariember/Kettu/releases).
+Desktop builds in this fork target Windows (`win32-x64` and `win32-arm64`), while keeping iOS device support, WSL, and SSH remote hosts. Download the NSIS installer (`Kettu-<version>-<arch>-setup.exe`) for your architecture from [**Releases**](https://github.com/Ariember/Kettu/releases).
 
-1. Extract the entire archive into a folder, keeping the `runtime` directory next to the executable.
-2. Launch the executable, choose your language, and confirm **Connect to this computer**.
+1. Run `Kettu-<version>-<arch>-setup.exe` to install Kettu and its bundled `runtime` directory.
+2. Launch Kettu, choose your language, and confirm **Connect to this computer**.
 3. Ensure Git, a shell, and your preferred coding agent CLIs are installed and signed in on your machine.
 
-_All archives in this fork are independent and unsigned._
+_All installers in this fork are independent and unsigned._
 
 ### Build from Source
 

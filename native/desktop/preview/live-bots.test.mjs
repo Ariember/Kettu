@@ -20,6 +20,12 @@ export async function verifyLiveBots(BotsService) {
   let scopeAsk
   const emitted = []
   let failList = false
+  let groupsUnknownMethod = false
+  let botGroupsState = {
+    groups: [{ id: 'grp_ops', name: 'Ops', order: 0 }],
+    members: { bot_alpha: 'grp_ops' },
+  }
+  let nextGroupSeq = 1
   let handleTakenError = false
   let roleConflictError = false
   let proposalAlreadyAnswered = false
@@ -1080,6 +1086,68 @@ export async function verifyLiveBots(BotsService) {
               older: null,
               plan: null,
             }
+          }
+          case 'bots.groups':
+            if (groupsUnknownMethod) throw makePortError('unknown_method')
+            return {
+              groups: botGroupsState.groups.map((g) => ({ ...g })),
+              members: { ...botGroupsState.members },
+            }
+          case 'bots.createGroup': {
+            if (groupsUnknownMethod) throw makePortError('unknown_method')
+            const id = `grp_new_${nextGroupSeq++}`
+            const group = { id, name: params.name, order: botGroupsState.groups.length }
+            botGroupsState.groups.push(group)
+            for (const botId of params.botIds ?? []) {
+              if (botStore.has(botId)) botGroupsState.members[botId] = id
+            }
+            return { ...group }
+          }
+          case 'bots.renameGroup': {
+            if (groupsUnknownMethod) throw makePortError('unknown_method')
+            const found = botGroupsState.groups.find((g) => g.id === params.id)
+            if (!found) throw makePortError('not_found', 'not_found')
+            found.name = params.name
+            return { ...found }
+          }
+          case 'bots.deleteGroup': {
+            if (groupsUnknownMethod) throw makePortError('unknown_method')
+            const idx = botGroupsState.groups.findIndex((g) => g.id === params.id)
+            if (idx < 0) throw makePortError('not_found', 'not_found')
+            botGroupsState.groups.splice(idx, 1)
+            botGroupsState.groups = botGroupsState.groups.map((g, order) => ({ ...g, order }))
+            for (const [bid, gid] of Object.entries(botGroupsState.members)) {
+              if (gid === params.id) delete botGroupsState.members[bid]
+            }
+            return undefined
+          }
+          case 'bots.reorderGroups': {
+            if (groupsUnknownMethod) throw makePortError('unknown_method')
+            const byId = new Map(botGroupsState.groups.map((g) => [g.id, g]))
+            const reordered = []
+            for (const id of params.ids) {
+              const g = byId.get(id)
+              if (g) {
+                reordered.push(g)
+                byId.delete(id)
+              }
+            }
+            for (const g of byId.values()) reordered.push(g)
+            botGroupsState.groups = reordered.map((g, order) => ({ ...g, order }))
+            return botGroupsState.groups.map((g) => ({ ...g }))
+          }
+          case 'bots.setGroup': {
+            if (groupsUnknownMethod) throw makePortError('unknown_method')
+            if (!botStore.has(params.botId)) throw makePortError('not_found', 'not_found')
+            if (
+              params.groupId !== null &&
+              !botGroupsState.groups.some((g) => g.id === params.groupId)
+            ) {
+              throw makePortError('not_found', 'not_found')
+            }
+            if (params.groupId === null) delete botGroupsState.members[params.botId]
+            else botGroupsState.members[params.botId] = params.groupId
+            return undefined
           }
           default:
             throw new Error('Unexpected host method: ' + method)
@@ -2647,6 +2715,160 @@ export async function verifyLiveBots(BotsService) {
       { sessionId: activeSessionId, entryId: 'entry-change-1', decision: 'decline' },
     ],
   )
+
+  // Bot groups: list includes groups + supported flag, full CRUD/reorder/setGroup, push events,
+  // validation, and graceful fallback when an older remote host returns unknown_method.
+  const listWithGroups = await service.handle(0, 1020, { action: 'list' })
+  assert.equal(listWithGroups.botGroupsSupported, true)
+  assert.deepEqual(listWithGroups.botGroups, {
+    groups: [{ id: 'grp_ops', name: 'Ops', order: 0 }],
+    members: { bot_alpha: 'grp_ops' },
+  })
+
+  const groupsRes = await service.handle(0, 1021, { action: 'groups' })
+  assert.equal(groupsRes.action, 'groups')
+  assert.equal(groupsRes.supported, true)
+  assert.deepEqual(groupsRes.state, listWithGroups.botGroups)
+
+  const createdGroup = await service.handle(0, 1022, {
+    action: 'createGroup',
+    name: '  Release Team  ',
+    botIds: ['bot_alpha'],
+  })
+  assert.equal(createdGroup.action, 'createGroup')
+  assert.equal(createdGroup.group.name, 'Release Team')
+  assert.equal(createdGroup.state.groups.length, 2)
+  assert.equal(createdGroup.state.members.bot_alpha, createdGroup.group.id)
+
+  const renamedGroup = await service.handle(0, 1023, {
+    action: 'renameGroup',
+    id: createdGroup.group.id,
+    name: 'Release Squad',
+  })
+  assert.equal(renamedGroup.action, 'renameGroup')
+  assert.equal(renamedGroup.group.name, 'Release Squad')
+  assert.equal(
+    renamedGroup.state.groups.find((g) => g.id === createdGroup.group.id)?.name,
+    'Release Squad',
+  )
+
+  const reorderedGroups = await service.handle(0, 1024, {
+    action: 'reorderGroups',
+    ids: [createdGroup.group.id, 'grp_ops'],
+  })
+  assert.equal(reorderedGroups.action, 'reorderGroups')
+  assert.deepEqual(
+    reorderedGroups.groups.map((g) => g.id),
+    [createdGroup.group.id, 'grp_ops'],
+  )
+  assert.deepEqual(
+    reorderedGroups.state.groups.map((g) => g.order),
+    [0, 1],
+  )
+
+  const assignedGroup = await service.handle(0, 1025, {
+    action: 'setGroup',
+    botId: 'bot_alpha',
+    groupId: 'grp_ops',
+  })
+  assert.equal(assignedGroup.action, 'setGroup')
+  assert.equal(assignedGroup.botId, 'bot_alpha')
+  assert.equal(assignedGroup.groupId, 'grp_ops')
+  assert.equal(assignedGroup.state.members.bot_alpha, 'grp_ops')
+
+  const unassignedGroup = await service.handle(0, 1026, {
+    action: 'setGroup',
+    botId: 'bot_alpha',
+    groupId: null,
+  })
+  assert.equal(unassignedGroup.groupId, null)
+  assert.equal(unassignedGroup.state.members.bot_alpha, undefined)
+
+  const deletedGroup = await service.handle(0, 1027, {
+    action: 'deleteGroup',
+    id: createdGroup.group.id,
+  })
+  assert.equal(deletedGroup.action, 'deleteGroup')
+  assert.equal(deletedGroup.id, createdGroup.group.id)
+  assert.deepEqual(
+    deletedGroup.state.groups.map((g) => g.id),
+    ['grp_ops'],
+  )
+
+  // Validation rejects blank names, bad IDs, duplicates, and unexpected fields.
+  await assert.rejects(() => service.handle(0, 1028, { action: 'createGroup', name: '   ' }), {
+    name: 'PreviewError',
+    code: 'invalid_request',
+  })
+  await assert.rejects(
+    () => service.handle(0, 1029, { action: 'renameGroup', id: 'bad id', name: 'Valid' }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () => service.handle(0, 1030, { action: 'reorderGroups', ids: ['grp_ops', 'grp_ops'] }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(() => service.handle(0, 1031, { action: 'groups', extra: true }), {
+    name: 'PreviewError',
+    code: 'unexpected_field',
+  })
+
+  // Push event bot.groupsChanged sanitizes malformed groups and orphan member references.
+  emitted.length = 0
+  service.receive({
+    type: 'bot.groupsChanged',
+    state: {
+      groups: [
+        { id: 'grp_b', name: 'Beta', order: 5 },
+        { id: 'bad id', name: 'Invalid', order: 0 },
+        { id: 'grp_a', name: '  Alpha  ', order: 1 },
+      ],
+      members: {
+        bot_alpha: 'grp_a',
+        bot_orphan: 'grp_missing',
+        '': 'grp_a',
+      },
+    },
+  })
+  assert.deepEqual(emitted, [
+    {
+      id: 0,
+      data: {
+        event: 'botGroupsChanged',
+        state: {
+          groups: [
+            { id: 'grp_a', name: 'Alpha', order: 0 },
+            { id: 'grp_b', name: 'Beta', order: 1 },
+          ],
+          members: { bot_alpha: 'grp_a' },
+        },
+      },
+    },
+  ])
+
+  // Older remote host returning unknown_method: list succeeds with botGroupsSupported=false.
+  groupsUnknownMethod = true
+  try {
+    const legacyList = await service.handle(0, 1032, { action: 'list' })
+    assert.equal(legacyList.action, 'list')
+    assert.ok(legacyList.bots.length > 0)
+    assert.equal(legacyList.botGroupsSupported, false)
+    assert.deepEqual(legacyList.botGroups, { groups: [], members: {} })
+
+    const legacyGroups = await service.handle(0, 1033, { action: 'groups' })
+    assert.deepEqual(legacyGroups, {
+      action: 'groups',
+      state: { groups: [], members: {} },
+      supported: false,
+    })
+
+    await assert.rejects(() => service.handle(0, 1034, { action: 'createGroup', name: 'Ops' }), {
+      name: 'PreviewError',
+      code: 'unsupported_op',
+    })
+  } finally {
+    groupsUnknownMethod = false
+  }
 
   await service.close()
   emitted.length = 0

@@ -682,7 +682,7 @@ impl State {
             }
         }
 
-        pending_replies.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        pending_replies.sort_by_key(|reply| std::cmp::Reverse(reply.created_at));
 
         Some(BotChannelPendingSummary {
             bot_id: view.bot_id.clone(),

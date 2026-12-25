@@ -710,10 +710,7 @@ impl Workbench {
             && !in_code_editor
             && !self.composer.editor_focused(window, cx)
             && gpui::Focusable::focus_handle(self.query.read(cx), cx).is_focused(window);
-        if is_step_or_dir && (in_code_editor || in_text_input) {
-            return true;
-        }
-        false
+        is_step_or_dir && (in_code_editor || in_text_input)
     }
 
     /// Executes a parsed `SplitShortcut`. Callers in `keys.rs` should run this after

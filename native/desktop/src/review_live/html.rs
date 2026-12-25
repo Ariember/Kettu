@@ -751,9 +751,11 @@ impl<G> HtmlState<G> {
     }
 }
 
+pub(super) type DecisionRenderTarget = (String, u32, u32);
+
 pub(super) fn parse_decision_render_push(
     payload: &serde_json::Value,
-) -> Option<(u64, Option<(String, u32, u32)>)> {
+) -> Option<(u64, Option<DecisionRenderTarget>)> {
     let call_id = payload["callId"].as_u64()?;
     let doc = payload["document"]
         .as_str()

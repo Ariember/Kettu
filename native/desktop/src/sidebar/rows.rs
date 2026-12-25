@@ -15,6 +15,9 @@ use super::{
 use crate::{
     Session, Workbench,
     host::live::Live,
+    reminders_live::{
+        ReminderStatus, SessionReminder, format_reminder_time, local_offset, now_millis,
+    },
     tasks_live::SidebarTask,
     ui::{Theme, icon, row},
 };
@@ -694,6 +697,94 @@ pub(crate) fn render_session_pr_badge(
     )
 }
 
+pub(crate) fn reminder_badge_tooltip(
+    reminder: &SessionReminder,
+    now_ms: i64,
+    offset: time::UtcOffset,
+    t: Theme,
+) -> String {
+    let when = format_reminder_time(reminder.at, now_ms, offset, t.zh);
+    let head = if t.zh {
+        format!("{when} 提醒")
+    } else {
+        format!("Reminder: {when}")
+    };
+    match reminder.note.as_deref() {
+        Some(note) if !note.is_empty() => format!("{head}\n{note}"),
+        _ => head,
+    }
+}
+
+pub(crate) fn reminder_badge_aria_label(
+    reminder: &SessionReminder,
+    now_ms: i64,
+    offset: time::UtcOffset,
+    t: Theme,
+) -> String {
+    let when = format_reminder_time(reminder.at, now_ms, offset, t.zh);
+    match (reminder.status, t.zh) {
+        (ReminderStatus::Due, true) => format!("提醒已到点：{when}"),
+        (ReminderStatus::Due, false) => format!("Reminder due: {when}"),
+        (_, true) => format!("{when} 提醒"),
+        (_, false) => format!("Reminder: {when}"),
+    }
+}
+
+/// Renders a pending or due session reminder indicator on a sidebar session row.
+pub(crate) fn render_session_reminder_badge(
+    id: SharedString,
+    reminder: &SessionReminder,
+    t: Theme,
+    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let now_ms = now_millis();
+    let offset = local_offset();
+    let is_due = reminder.status == ReminderStatus::Due;
+    let color = if is_due {
+        t.c("attention-dot")
+    } else {
+        t.c("shell-muted")
+    };
+    let aria = SharedString::from(reminder_badge_aria_label(reminder, now_ms, offset, t));
+    let tip = SharedString::from(reminder_badge_tooltip(reminder, now_ms, offset, t));
+    let chip = t.c("shell-chip");
+
+    row()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .relative()
+        .h(px(20.))
+        .px(px(3.))
+        .rounded(px(5.))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+        .hover(move |s| s.bg(chip))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            on_click(this, window, cx);
+        }))
+        .child(icon("Clock01Icon", 13., color))
+        .when(is_due, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .right(px(1.))
+                    .size(px(5.5))
+                    .rounded_full()
+                    .bg(t.c("attention-dot"))
+                    .border_1()
+                    .border_color(t.c("bg-sidebar")),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,5 +1257,58 @@ mod tests {
         let cross_tip = pr_badge_tooltip(&cross, &cross_sum, en);
         assert!(cross_tip.contains("octo/kettu#7"));
         assert!(cross_tip.contains("acme/docs#3"));
+    }
+
+    #[test]
+    fn session_reminder_badge_copy_supports_pending_and_due_in_both_languages() {
+        let utc = time::UtcOffset::UTC;
+        let now = crate::reminders_live::parse_wall_time("2026-06-15T10:00", utc).unwrap();
+        let at = crate::reminders_live::parse_wall_time("2026-06-15T12:30", utc).unwrap();
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        let pending = SessionReminder {
+            id: "r1".into(),
+            session_id: "s1".into(),
+            at,
+            wall: Some("2026-06-15T12:30".into()),
+            note: Some("Check CI".into()),
+            set_at: now,
+            updated_at: now,
+            status: ReminderStatus::Pending,
+            due_at: None,
+            done_at: None,
+            how: None,
+        };
+        assert_eq!(
+            reminder_badge_tooltip(&pending, now, utc, en),
+            "Reminder: today, 12:30\nCheck CI"
+        );
+        assert_eq!(
+            reminder_badge_tooltip(&pending, now, utc, zh),
+            "今天 12:30 提醒\nCheck CI"
+        );
+        assert_eq!(
+            reminder_badge_aria_label(&pending, now, utc, en),
+            "Reminder: today, 12:30"
+        );
+        let due = SessionReminder {
+            status: ReminderStatus::Due,
+            ..pending
+        };
+        assert_eq!(
+            reminder_badge_aria_label(&due, now, utc, en),
+            "Reminder due: today, 12:30"
+        );
+        assert_eq!(
+            reminder_badge_aria_label(&due, now, utc, zh),
+            "提醒已到点：今天 12:30"
+        );
     }
 }

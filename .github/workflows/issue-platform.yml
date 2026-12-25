@@ -42,8 +42,7 @@ jobs:
                   desktop*) echo desktop ;;
                   iphone* | ipad*) echo ios ;;
                   android*) echo android ;;
-                  daemon* | docker*) echo daemon ;;
-                  all*) printf '%s\n' desktop ios android ;;
+                  all*) printf '%s\n' desktop ios ;;
                 esac
               done |
               sort -u

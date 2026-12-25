@@ -1447,30 +1447,33 @@ impl State {
 enum WireWorkspace {
     Empty,
     Stale,
-    #[serde(rename_all = "camelCase")]
-    Repo {
-        branch: Option<String>,
-        oid: Option<String>,
-        detached: bool,
-        #[serde(default)]
-        default_branch: Option<String>,
-        #[serde(default)]
-        uncommitted: usize,
-        #[serde(default)]
-        branch_template: String,
-        #[serde(default)]
-        default_workspace: String,
-        #[serde(default)]
-        template_failed: bool,
-        #[serde(default)]
-        multi_repo: bool,
-        #[serde(default)]
-        plain_root: bool,
-        #[serde(default)]
-        candidates: Vec<WorktreeRepoCandidate>,
-        #[serde(default)]
-        default_repositories: Option<Value>,
-    },
+    Repo(Box<WireRepoWorkspace>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireRepoWorkspace {
+    branch: Option<String>,
+    oid: Option<String>,
+    detached: bool,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    uncommitted: usize,
+    #[serde(default)]
+    branch_template: String,
+    #[serde(default)]
+    default_workspace: String,
+    #[serde(default)]
+    template_failed: bool,
+    #[serde(default)]
+    multi_repo: bool,
+    #[serde(default)]
+    plain_root: bool,
+    #[serde(default)]
+    candidates: Vec<WorktreeRepoCandidate>,
+    #[serde(default)]
+    default_repositories: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1764,20 +1767,21 @@ impl Workbench {
                     wt.status = Some(WorkspaceSnapshot::Stale);
                     wt.status_failed = false;
                 }
-                Ok(WireWorkspace::Repo {
-                    branch,
-                    oid,
-                    detached,
-                    default_branch,
-                    uncommitted,
-                    branch_template,
-                    default_workspace,
-                    template_failed,
-                    multi_repo,
-                    plain_root,
-                    candidates,
-                    default_repositories,
-                }) => {
+                Ok(WireWorkspace::Repo(repo)) => {
+                    let WireRepoWorkspace {
+                        branch,
+                        oid,
+                        detached,
+                        default_branch,
+                        uncommitted,
+                        branch_template,
+                        default_workspace,
+                        template_failed,
+                        multi_repo,
+                        plain_root,
+                        candidates,
+                        default_repositories,
+                    } = *repo;
                     let repo_project = wt.project.clone();
                     wt.status = Some(WorkspaceSnapshot::Repo(RepoWorkspace {
                         branch,

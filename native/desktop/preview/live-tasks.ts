@@ -21,6 +21,7 @@ import {
   MAX_WORKFLOW_ROUNDS,
   MAX_WORKFLOW_STEPS,
   outcomeName,
+  QUESTION_CHARS,
   STEP_HOST_CHARS,
   STEP_INPUT_CHOICE_CHARS,
   STEP_INPUT_PLACEHOLDER_CHARS,
@@ -342,6 +343,7 @@ export interface WireTaskStepSummary {
   prefix?: string
   mode?: StepMode
   state: StepState
+  question?: string
   rounds: number
   agentId?: string
   sessionId?: string
@@ -455,6 +457,7 @@ export interface WireRoundView {
   stuck?: WireRoundStuck
   asking: boolean
   awaitingUser: boolean
+  question?: string
   pausedByCircuitBreaker: boolean
   userInput?: WireRoundUserInput
 }
@@ -480,7 +483,14 @@ export interface WirePoolIssue {
 export type WireTaskNeed =
   | { kind: 'review'; stepId: string; roundId: string }
   | { kind: 'person'; stepId: string; roundId: string }
-  | { kind: 'asking'; stepId: string; roundId: string; sessionId: string; hostName?: string }
+  | {
+      kind: 'asking'
+      stepId: string
+      roundId: string
+      sessionId: string
+      hostName?: string
+      question?: string
+    }
   | {
       kind: 'blocked'
       stepId: string
@@ -1399,6 +1409,7 @@ function projectStepSummary(raw: unknown): WireTaskStepSummary | null {
     raw.mode === 'auto' || raw.mode === 'input' || raw.mode === 'collab' || raw.mode === 'review'
       ? raw.mode
       : undefined
+  const question = sanitizeMultiline(raw.question, QUESTION_CHARS)
   const rounds =
     typeof raw.rounds === 'number' && Number.isSafeInteger(raw.rounds) && raw.rounds >= 0
       ? raw.rounds
@@ -1413,6 +1424,7 @@ function projectStepSummary(raw: unknown): WireTaskStepSummary | null {
     ...(prefix !== undefined ? { prefix } : {}),
     ...(mode !== undefined ? { mode } : {}),
     state,
+    ...(question !== undefined ? { question } : {}),
     rounds,
     ...(agentId !== undefined ? { agentId } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
@@ -1618,6 +1630,7 @@ function projectRound(raw: RoundView): WireRoundView | null {
   const endedAt = sanitizeTimestamp(raw.endedAt)
   const outcome = sanitizeLine(raw.outcome, MAX_OUTCOME_CHARS)
   const note = sanitizeMultiline(raw.note, MAX_PROMPT_PREVIEW_CHARS)
+  const question = sanitizeMultiline(raw.question, QUESTION_CHARS)
 
   let document: WireRoundDocument | undefined
   if (raw.document && isRecord(raw.document)) {
@@ -1708,8 +1721,9 @@ function projectRound(raw: RoundView): WireRoundView | null {
     ...(document !== undefined ? { document } : {}),
     ...(sentBack !== undefined ? { sentBack } : {}),
     ...(stuck !== undefined ? { stuck } : {}),
-    asking: raw.asking === true,
+    asking: raw.asking === true || question !== undefined,
     awaitingUser: raw.awaitingUser === true,
+    ...(question !== undefined ? { question } : {}),
     pausedByCircuitBreaker: raw.pausedByCircuitBreaker === true,
     ...(userInput !== undefined ? { userInput } : {}),
   }
@@ -1731,12 +1745,14 @@ function projectNeed(raw: TaskNeed): WireTaskNeed | null {
       const sessionId = sanitizeLine(raw.sessionId, MAX_ID_CHARS)
       if (!roundId || !sessionId) return null
       const hostName = sanitizeLine(raw.hostName, STEP_HOST_CHARS)
+      const question = sanitizeMultiline(raw.question, QUESTION_CHARS)
       return {
         kind: 'asking',
         stepId,
         roundId,
         sessionId,
         ...(hostName !== undefined ? { hostName } : {}),
+        ...(question !== undefined ? { question } : {}),
       }
     }
     case 'blocked': {

@@ -706,13 +706,20 @@ fn thumbnail(t: Theme, style: EffortStyle) -> Div {
     stage.child(sample)
 }
 
+fn preview_effort_levels(t: Theme, translated: bool) -> [&'static str; 4] {
+    if translated && t.zh {
+        ["低", "中", "高", "最高"]
+    } else {
+        ["Low", "Medium", "High", "Max"]
+    }
+}
+
 fn scene(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let fast = this.settings.appearance.preview_fast;
     let style = this.settings.effort_style;
     let active = this.settings.effort_preview as usize;
-    let levels = ["low", "medium", "high", "extra"]
-        .map(|key| t.setting(&format!("appearance.effortStyle.previewLevels.{key}")));
+    let levels = preview_effort_levels(t, this.settings.effort_translated);
     let model = t.setting("appearance.effortStyle.previewModel");
     let meters = row()
         .items_end()
@@ -973,26 +980,49 @@ pub(super) fn preview(this: &Workbench, columns: usize, cx: &mut Context<Workben
         .child(tiles);
     col()
         .child(state.apply(group, id, t, true, t.setting("appearance.effortStyle.name")))
-        .child(card(t, false).child(setting_row(
-            t,
-            "appearance-effort-glow",
-            state,
-            true,
-            t.setting("appearance.effortGlow.name"),
-            Some(t.setting("appearance.effortGlow.description")),
-            switch_btn(
-                t,
-                "sw-effort-glow",
-                this.settings.effort_ambient_glow,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.effort_ambient_glow = !this.settings.effort_ambient_glow;
-                    this.sync_live_settings(cx);
-                    cx.notify();
-                },
-            ),
-        )))
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "appearance-effort-glow",
+                    state,
+                    true,
+                    t.setting("appearance.effortGlow.name"),
+                    Some(t.setting("appearance.effortGlow.description")),
+                    switch_btn(
+                        t,
+                        "sw-effort-glow",
+                        this.settings.effort_ambient_glow,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.effort_ambient_glow = !this.settings.effort_ambient_glow;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(setting_row(
+                    t,
+                    "appearance-effort-translated",
+                    state,
+                    false,
+                    t.setting("appearance.effortTranslated.name"),
+                    Some(t.setting("appearance.effortTranslated.description")),
+                    switch_btn(
+                        t,
+                        "sw-effort-translated",
+                        this.settings.effort_translated,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.effort_translated = !this.settings.effort_translated;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                )),
+        )
 }
 
 #[cfg(test)]
@@ -1005,5 +1035,31 @@ mod tests {
         assert_eq!(rank(0, 1), 2);
         assert_eq!(rank(0, 0), 0);
         assert_eq!(rank(4, 4), 0);
+    }
+
+    #[test]
+    fn preview_effort_levels_follow_language_and_translation_setting() {
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert_eq!(
+            preview_effort_levels(en, false),
+            ["Low", "Medium", "High", "Max"]
+        );
+        assert_eq!(
+            preview_effort_levels(en, true),
+            ["Low", "Medium", "High", "Max"]
+        );
+        assert_eq!(
+            preview_effort_levels(zh, false),
+            ["Low", "Medium", "High", "Max"]
+        );
+        assert_eq!(preview_effort_levels(zh, true), ["低", "中", "高", "最高"]);
     }
 }

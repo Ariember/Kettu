@@ -10,12 +10,12 @@
 
 1. 把验证过的提交推到 `main`，打开 [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。
 2. 在 `version` 填入新版本号，例如 `1.2.3`。工作流只在构建目录中设置版本号，发布时为该提交打上 `v1.2.3` 标签。只想试打包时，留空版本号并保持 `publish` 未勾选，在运行记录里下载构建产物。
-3. `target` 默认是 `win32-x64`，也可选择其他平台和架构，或选择 `all` 构建全部六个桌面包。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
-4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Kettu/releases)，核对压缩包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
+3. `target` 默认是 `win32-x64`；可选择 `win32-arm64`（Windows ARM64）、`all`（同时构建两个 Windows NSIS 安装包 `Kettu-<version>-<arch>-setup.exe`）或 `full-signed`（额外附带协议桥与签名的 `native-plugins-manifest.json`）。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
+4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Kettu/releases)，核对安装包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
 
 草稿可以用同一组目标重新构建。标签已存在或草稿中有本次构建未包含的附件时，工作流会停止。修复已发布版本时请使用新版本号。
 
-桌面包未经签名，发布只用工作流内置的 GitHub 令牌。仅 `full-signed` 额外生成守护进程、协议桥和签名更新文件，要求配置与受信任公钥匹配的 `UPDATE_SIGNING_KEY`。只发桌面包时会跳过守护进程镜像。
+Windows 桌面安装包未经签名，发布只用工作流内置的 GitHub 令牌。仅 `full-signed` 额外构建协议桥并生成签名的 `native-plugins-manifest.json`（要求配置与受信任公钥匹配的 `UPDATE_SIGNING_KEY`）。发布流程不包含守护进程安装包或 Docker 镜像。
 
 ## 向上游贡献
 
@@ -72,6 +72,6 @@
 - **第三方依赖与代码复用**：未经维护者在 Issue 中提前同意，禁止新增第三方依赖；新依赖与复用代码仅限 MIT / Apache-2.0 / BSD / ISC 等宽松商业友好协议，严禁搬运外部 GPL/AGPL 或无许可证代码。
 - **商标声明**：Kettu 名称、Logo 及官方品牌资产归 KettuAI 所有，修改后的衍生分发不得冒用官方名义。
 
-## 本地开发与 UI 技术栈
+## 本地开发、PR 检查与 UI 技术栈
 
-完整开发环境搭建（Rust、Node.js 22.13+、pnpm 10、`pnpm dev`、GPUI 测试场景、Daemon）及 UI 技术栈细则，请直接查阅英文版 [CONTRIBUTING.md](./CONTRIBUTING.md#run-from-source) 与 [AGENTS.md](./AGENTS.md)。
+本仓库中的 Pull Request 均以 `main` 为目标分支，须遵守 [AGENTS.md](./AGENTS.md#conventions) 中的规范并通过 CI 与本地检查（`pnpm format:check`、`pnpm lint`、`pnpm typecheck`、`pnpm test`；上游 `dev` 分支与 CLA 要求仅适用于 `KettuAI/Kettu`）。完整开发环境搭建（Rust、Node.js 22.13+、pnpm 10、`pnpm dev`、GPUI 测试场景、Daemon）及 UI 技术栈细则，请直接查阅英文版 [CONTRIBUTING.md](./CONTRIBUTING.md#run-from-source) 与 [AGENTS.md](./AGENTS.md)。

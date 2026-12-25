@@ -1,5 +1,5 @@
 name: Feature request · 功能建议
-description: Something Kettu (Desktop, Daemon, or cross-platform) could do, or do better. · 希望桌面端、守护进程或全端 Kettu 能做的事。
+description: Something Kettu (Windows Desktop, WSL/SSH remote, or cross-platform) could do, or do better. · 希望 Kettu（Windows 桌面端、WSL/SSH 远程或跨端）能做的事。
 type: Feature
 body:
   - type: markdown
@@ -26,6 +26,6 @@ body:
       description: Pick "All apps" for cross-platform features that also involve mobile. For iOS / Android-only requests, use KettuAI/ios or KettuAI/android instead. · 涉及全端的跨端功能可选「所有端」；仅限 iOS / Android 端请前往对应仓库提交。
       multiple: true
       options:
-        - Desktop app · 桌面应用
-        - Daemon or Docker · 守护进程或 Docker
+        - Desktop app (Windows) · Windows 桌面应用
+        - WSL or SSH remote · WSL 或 SSH 远程
         - All apps · 所有端

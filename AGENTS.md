@@ -33,7 +33,7 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 - Design every state: loading (`Skeleton`), empty (`Empty`), error, and hover, focus, active and disabled.
 - Check every screen in both light and dark themes, at small and large window sizes.
 - Use the desktop theme roles in `native/desktop/assets/tokens.css` and the shared GPUI theme. Honor reduced motion.
-- Respect platform conventions: macOS traffic lights and `Cmd` shortcuts, `Ctrl` on Windows and Linux.
+- Desktop builds target Windows (while keeping iOS device support, WSL and SSH remote hosts). Respect Windows conventions: native window controls, `Ctrl` shortcuts and Windows DPI scaling.
 
 ### Reusing code from other projects
 
@@ -112,12 +112,12 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs
 - **Shared code**: `src/shared` is a workspace package that clients outside the browser and Node.js run too. It uses only the globals `src/shared/runtime.d.ts` declares, and `pnpm typecheck` checks it against them; its Node.js-only and page-only files are listed in its `tsconfig.json`.
 - **Comments**: English and ASCII only, and only when they say what the code cannot, such as the reason for a workaround or an edge case. No commented-out code.
 - Choose maintained, license-compatible dependencies that serve the task. Check existing packages first and keep lockfiles in sync. Put native desktop dependencies in `native/desktop/Cargo.toml`, build-time packages in `devDependencies` and modules loaded at runtime outside the bundle in `dependencies`.
-- **Docs**: `README.md` and `README.zh-CN.md` are kept in sync, and so are `ROADMAP.md` and `ROADMAP.zh-CN.md`; change both of a pair together. The README is for users; setup and commands live in `CONTRIBUTING.md`, and plans in the roadmap.
+- **Docs**: `README.md` and `README.zh-CN.md`, `CONTRIBUTING.md` and `CONTRIBUTING.zh-CN.md`, and `ROADMAP.md` and `ROADMAP.zh-CN.md` are kept in sync; change both of a pair together. The README is for users; setup and commands live in `CONTRIBUTING.md`, and plans in the roadmap.
 - When asked to commit, stage only the requested changes and check `git diff --cached`. Use English Conventional Commits with an imperative subject of at most 50 characters. Omit tool-generated trailers and attribution lines.
-- **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy, `README.zh-CN.md` and `ROADMAP.zh-CN.md`.
+- **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy, `README.zh-CN.md`, `CONTRIBUTING.zh-CN.md` and `ROADMAP.zh-CN.md`.
 
 ## Gotchas
 
 - Match native window colors to `--bg-sidebar` in `tokens.css` to avoid flashes on load or theme changes. Keep native window controls and interactive title bar elements out of the drag region.
 - Enter-to-send handlers must ignore IME composition, or Chinese, Japanese and Korean input sends half-typed text.
-- macOS, Windows and Linux are equal targets. Code that spawns processes, resolves executables or compares paths handles each: a minimal `PATH` when the app starts from the macOS or Linux desktop, `PATHEXT` and `.cmd` shims on Windows, and paths compared only after `path.resolve` and `fs.realpath.native`, case-insensitively on Windows.
+- The desktop app targets Windows (`win32-x64` and `win32-arm64`), while host services and remote tooling also support WSL, Linux/macOS SSH remotes and iOS devices. Code that spawns processes, resolves executables or compares paths handles Windows (`PATHEXT`, `.cmd` shims, case-insensitive comparison after `path.resolve` and `fs.realpath.native`) as well as POSIX remote/WSL environments (including a minimal `PATH`).

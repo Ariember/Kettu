@@ -2034,6 +2034,7 @@ export async function verifySyncParityAndAutoSync(LiveConfigSync, helpers) {
       copyRecoveryCode: async () => {},
       autoSync: {
         hostReady: () => true,
+        handOver: async () => {},
         online: () => true,
         folders: [],
       },

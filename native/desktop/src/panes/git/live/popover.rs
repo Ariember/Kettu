@@ -1197,7 +1197,7 @@ impl Workbench {
         let container = col()
             .id("git-branch-switcher-popover")
             .w(px(width.clamp(280., 312.)))
-            .max_h(px(max_height.min(440.).max(220.)))
+            .max_h(px(max_height.clamp(220., 440.)))
             .p(px(6.))
             .gap(px(4.))
             .rounded(px(12.))

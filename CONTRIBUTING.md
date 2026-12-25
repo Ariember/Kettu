@@ -10,12 +10,12 @@ Use `main` for all development, commits, pull requests and releases, including R
 
 1. Push the tested commit to `main`. Open [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml), select **Run workflow** and choose `main`.
 2. Enter a new `version` such as `1.2.3`. The workflow sets the version in the build checkout and targets that commit with `v1.2.3`. Leave it empty with `publish` unchecked to test the build and download the run's artifacts.
-3. Choose `target`. The default is `win32-x64`. Select another platform and architecture or `all` for all six desktop archives. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
-4. Run the workflow. By default, review the archives and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Kettu/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
+3. Choose `target`. The default is `win32-x64`; choose `win32-arm64` for Windows ARM64, `all` for both Windows NSIS installers (`Kettu-<version>-<arch>-setup.exe`), or `full-signed` to also include the protocol bridge and signed `native-plugins-manifest.json`. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
+4. Run the workflow. By default, review the installers and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Kettu/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
 
 You can rerun a draft with the same targets. A run stops if the tag exists or the draft contains unexpected assets. Use a new version for a published fix.
 
-Desktop archives are unsigned and use the workflow's built-in GitHub token. Only `full-signed` adds daemon packages, the protocol bridge and signed update files. It requires `UPDATE_SIGNING_KEY` matching the trusted release key. Desktop-only releases skip the daemon image.
+Windows desktop installers are unsigned and use the workflow's built-in GitHub token. Only `full-signed` adds the protocol bridge and signed `native-plugins-manifest.json` (requiring `UPDATE_SIGNING_KEY` matching the trusted release key). Releases do not build daemon packages or Docker images.
 
 ## Contributing upstream
 
@@ -111,7 +111,7 @@ What is planned next is in the [roadmap](./ROADMAP.md).
 
 ## Pull request checks
 
-Every pull request must follow the Git and engineering conventions in [AGENTS.md](./AGENTS.md#conventions), target `dev`, pass CI, pass CLA verification, and receive maintainer review before leaving draft or merging:
+In this fork, every pull request targets `main`, follows the Git and engineering conventions in [AGENTS.md](./AGENTS.md#conventions), and passes CI and local checks before merging (upstream `dev` branch and CLA requirements apply only to `KettuAI/Kettu`):
 
 ```bash
 pnpm format:check

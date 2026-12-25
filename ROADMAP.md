@@ -43,32 +43,32 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 - [x] Build the native sidebar, conversation, composer, split panes, settings and resizable tool panel. Exercise streaming, approvals, side chat and history with the test host.
 - [x] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
 - [x] Connect [desktop services](./native/desktop/README.md#desktop-services) in `--live`. Check usage, save preferences, manage the Kettu account, run a terminal, edit project files and review or commit Git changes.
-- [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
-- [ ] Integrate the side browser separately. Check live previews, docked DevTools, agent control and user takeover while resizing and switching tabs.
+- [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows.
+- [ ] Side browser remains out of scope for the native Windows desktop.
 
 #### Desktop integration with [upstream 857d36c14](https://github.com/KettuAI/Kettu/commit/857d36c148957a8791a02d75b25c246f7b1fb5db)
 
-Updated 2026-12-24. Platform checks are tracked separately from implementation.
+Updated 2026-12-25. Desktop builds and checks target Windows (`win32-x64` / `win32-arm64`), while keeping iOS device, WSL and SSH remote support.
 
-The host now includes session reminders, project folder changes, bot groups, workflow questions and per-request speed measurements. The Windows client uses the native worktree, usage, search and ZIP64 implementations.
+The host includes session reminders, project folder changes, bot groups, workflow questions and per-request speed measurements. The Windows client uses the native worktree, usage, search and ZIP64 implementations.
 
 - [x] Show thinking estimates and measured generation speed while a turn runs. Keep estimates out of billed usage.
-- [x] Preview diagram pages in both themes and export the selected page to SVG or Mermaid.
-- [ ] Complete the native controls for reminders, moving projects, bot groups and interactive workflows. The service interfaces are available. The Electron renderer is outside this migration.
+- [x] Preview diagram pages in both themes, support page-scoped comments/jumps and export the selected page to SVG or Mermaid.
+- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions and synced Windows settings (`close-window`, `effort-translated`, `plugin-kinds`, `toolbar-pin`, `remoteDesktop.shareClipboard`).
 
 **Desktop integration**
 
-- [x] [Plugin system](native/desktop/preview/live-plugin-system.ts). The desktop registers global shortcuts on macOS and X11 and routes notification clicks and dismissals to the issuing host. Windows keeps its native worker. Global shortcuts remain unavailable on Wayland. macOS banners that disappear without an OS response expire after five minutes.
+- [x] [Plugin system](native/desktop/preview/live-plugin-system.ts). Windows uses its native worker for global shortcuts and notification actions.
 - [x] [Files](native/desktop/src/files_live/viewer.rs). Project tabs can play and seek through supported audio and video up to 128 MiB. PDF.js renders individual pages, including scans, for PDFs up to 25 MB. The existing waveform, metadata and text previews remain available.
-- [ ] HTML surfaces. Windows embeds interactive cards, custom plugin pages and file viewers in the conversation or panel. macOS and Linux still use isolated WebKit windows. Verify keyboard focus, scrolling, resizing and overlays on each desktop. The side browser stays separate.
-- [ ] Visual details. Bot chat tabs scroll horizontally and the Marketplace uses narrower list pages. Compare fonts, motion and focus in the Marketplace, Bot conversations, settings and the workbench in both languages, themes and window sizes.
+- [ ] HTML surfaces. Windows embeds offline WebView2 interactive cards, custom plugin pages and file viewers in the conversation or panel. Verify keyboard focus, scrolling, resizing and overlays in live sessions. The side browser stays out of scope.
+- [ ] Visual details. Bot chat tabs scroll horizontally and the Marketplace uses narrower list pages. Compare fonts, motion and focus in the Marketplace, Bot conversations, settings and the workbench in both languages, themes and window sizes on Windows.
 
-**Implemented paths that still need confirmation**
+**Implemented paths that still need manual live confirmation**
 
-- [ ] Marketplace. Earlier isolated runs exercised public downloads, installation, execution, disabling, removal and restart. Check the final installed-state and management links for skills, MCP servers, workflows and avatar packs. Check remote catalog settings, native plugin availability by platform, plugin upgrades and signed-in publishing. Theme compatibility is partial.
-- [ ] Bots. Local channel setup, memory, projects and restart were exercised earlier. Check the latest project-by-project grants and read-level selection. Use two computers to check same-name `@` targets, attachment transfer, failed-transfer cleanup and reconnects. Verify inbound and outbound delivery with a real channel.
-- [ ] Other services. Compare remaining confirmations and read-only actions with the upstream flows. Check cloud login and sync, SSH and relay workspaces, device streaming and control, desktop sharing, sleep and resume, artifact export, Git sub-repositories, MCP, workflows and routines on the final build.
-- [ ] Build status. Focused Windows checks cover PDF rendering, HTML card responses and plugin reloads. Earlier full Rust and TypeScript runs had failures. Final regression and packaging checks remain open. The Windows visual run stopped at the report draft interaction. Linux WebKit was exercised separately. Check desktop shortcuts, notification callbacks, WebKit playback and PDF pages on Linux and macOS.
+- [ ] Marketplace. Earlier isolated runs exercised public downloads, installation, execution, disabling, removal and restart. Confirm final installed-state and management links for skills, MCP servers, workflows and avatar packs, remote catalog settings, plugin upgrades and signed-in publishing. Theme compatibility is partial.
+- [ ] Bots. Local channel setup, memory, projects and restart were exercised earlier. Confirm project-by-project grants and read-level selection, cross-host same-name `@` targets, attachment transfer, failed-transfer cleanup, reconnects and real channel delivery.
+- [ ] Other services. Confirm cloud login and sync, SSH and relay workspaces, device streaming and control, desktop sharing, sleep and resume, artifact export, Git sub-repositories, MCP, workflows and routines against live endpoints on the final build.
+- [x] Automated Windows build & test status. Windows CI checks pass across Rust (`native/host-kernel`, `native/desktop` `fmt`/`clippy`/`test`/`build`), TypeScript (`lint`, `format:check`, `typecheck`, `test:unit`, `test:integration`, `build:services`) and the GPUI desktop preview verification suites (`preview/verify.mjs` plus reminders, folder changes, bot groups, workflow questions and diagrams). Visual matrix and NSIS installer packaging checks remain for release verification.
 
 ## Later
 

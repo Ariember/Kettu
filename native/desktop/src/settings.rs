@@ -182,6 +182,85 @@ pub(crate) enum IdleReleaseMode {
     Never,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CloseBehavior {
+    Quit,
+    Hide,
+    Minimize,
+}
+
+impl CloseBehavior {
+    /// Mirrors `closeBehavior()` in `src/shared/close-behavior.ts`.
+    pub(crate) fn effective(
+        keep_in_tray: bool,
+        minimize_on_close: bool,
+        tray_available: bool,
+        remote_locks_tray: bool,
+    ) -> Self {
+        if !keep_in_tray && !remote_locks_tray {
+            Self::Quit
+        } else if minimize_on_close || !tray_available {
+            Self::Minimize
+        } else {
+            Self::Hide
+        }
+    }
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Quit => t.setting("general.closeWindow.quit"),
+            Self::Hide => {
+                if cfg!(target_os = "windows") {
+                    t.setting("general.closeWindow.hide")
+                } else {
+                    t.setting("general.closeWindow.hideLinux")
+                }
+            }
+            Self::Minimize => t.setting("general.closeWindow.minimize"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PluginNoticeChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sound: Option<sounds::Preset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) when: Option<String>,
+}
+
+fn default_remote_desktop_quality() -> String {
+    "auto".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteDesktopPrefs {
+    #[serde(default = "default_remote_desktop_quality")]
+    pub(crate) default_quality: String,
+    #[serde(default)]
+    pub(crate) auto_lock_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub(crate) smart_modifier_map: bool,
+    #[serde(default = "default_true")]
+    pub(crate) share_clipboard: bool,
+}
+
+impl Default for RemoteDesktopPrefs {
+    fn default() -> Self {
+        Self {
+            default_quality: default_remote_desktop_quality(),
+            auto_lock_on_disconnect: false,
+            smart_modifier_map: true,
+            share_clipboard: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreviewAgentProfile {
     pub(crate) id: String,
@@ -391,12 +470,14 @@ pub(crate) struct Settings {
     pub(crate) restore_last_session: bool,
     pub(crate) auto_resume_after_update: bool,
     pub(crate) keep_in_tray: bool,
+    pub(crate) minimize_on_close: bool,
     pub(crate) confirm_quit: bool,
     pub(crate) scratch_session_subdirs: bool,
 
     pub(crate) effort_style: EffortStyle,
     pub(crate) effort_preview: EffortLevel,
     pub(crate) effort_ambient_glow: bool,
+    pub(crate) effort_translated: bool,
     pub(crate) app_icon_style: AppIcon,
     pub(crate) mac_sync_app_bundle_icon: bool,
     pub(crate) tray_icon_visible: bool,
@@ -456,6 +537,7 @@ pub(crate) struct Settings {
     pub(crate) notify_updates: bool,
     pub(crate) notify_plan_limits: bool,
     pub(crate) notify_plugins: bool,
+    pub(crate) notify_plugin_kinds: std::collections::BTreeMap<String, PluginNoticeChoice>,
     pub(crate) notify_sound: bool,
     pub(crate) notify_sound_always: bool,
     pub(crate) notify_sounds: sounds::Sounds,
@@ -472,6 +554,7 @@ pub(crate) struct Settings {
     pub(crate) browser_confirm_links: bool,
 
     pub(crate) remote_access: bool,
+    pub(crate) remote_desktop: RemoteDesktopPrefs,
     pub(crate) this_computer_name: ComputerName,
     pub(crate) custom_host_name: Option<String>,
     pub(crate) default_agent_id: Option<String>,
@@ -592,12 +675,14 @@ impl Default for Settings {
             restore_last_session: true,
             auto_resume_after_update: true,
             keep_in_tray: false,
+            minimize_on_close: false,
             confirm_quit: true,
             scratch_session_subdirs: true,
 
             effort_style: EffortStyle::Dial,
             effort_preview: EffortLevel::Max,
             effort_ambient_glow: false,
+            effort_translated: false,
             app_icon_style: AppIcon::Kettu,
             mac_sync_app_bundle_icon: false,
             tray_icon_visible: true,
@@ -657,6 +742,7 @@ impl Default for Settings {
             notify_updates: true,
             notify_plan_limits: true,
             notify_plugins: true,
+            notify_plugin_kinds: std::collections::BTreeMap::new(),
             notify_sound: false,
             notify_sound_always: false,
             notify_sounds: sounds::Sounds::default(),
@@ -673,6 +759,7 @@ impl Default for Settings {
             browser_confirm_links: true,
 
             remote_access: false,
+            remote_desktop: RemoteDesktopPrefs::default(),
             this_computer_name: ComputerName::default(),
             custom_host_name: None,
             default_agent_id: Some("codex".into()),

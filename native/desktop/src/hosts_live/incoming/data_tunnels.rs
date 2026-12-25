@@ -646,6 +646,9 @@ impl ClientTunnelsState {
     }
 }
 
+pub(crate) type RemoteTunnelActionHandler =
+    Rc<dyn Fn(&mut Workbench, RemoteTunnelAction, &mut Window, &mut Context<Workbench>)>;
+
 /// Renders the cross-host Port Tunnels, Discovered Loopback Ports, and Client Tunnels section
 /// for a selected remote host in Settings > Remote access.
 pub(crate) fn render_remote_tunnels_section(
@@ -655,7 +658,7 @@ pub(crate) fn render_remote_tunnels_section(
     code_family: &str,
     state: &ClientTunnelsState,
     cx: &mut Context<Workbench>,
-    on_action: Rc<dyn Fn(&mut Workbench, RemoteTunnelAction, &mut Window, &mut Context<Workbench>)>,
+    on_action: RemoteTunnelActionHandler,
 ) -> Div {
     let busy = state.is_busy();
     let mut section = col().child(group_head(

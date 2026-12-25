@@ -120,23 +120,16 @@ export async function compileSettings(output, sources, platform) {
       scoped.add(id)
     }
   }
+  const system = platform === 'darwin' || platform === 'win32' ? platform : 'linux'
   const entries = []
   const seen = new Set()
   for (const [id, live, scene = live] of rows) {
     const item = CATALOG[id]
     if (!item || seen.has(id)) throw new Error('Invalid settings row: ' + id)
     seen.add(id)
-    if (id === 'appearance.mac-sync-app-bundle-icon' && platform !== 'darwin') continue
-    if (id === 'appearance.toolbar-pin' && platform !== 'darwin') continue
-    if (id === 'terminal.ctrl-copy-paste' && platform === 'darwin') continue
-    if (id.startsWith('system-permissions.') && platform !== 'darwin') continue
-    if (
-      ['computer-use.accessibility', 'computer-use.screen-recording'].includes(id) &&
-      platform !== 'darwin'
-    )
-      continue
-    if (id === 'computer-use.windows' && platform !== 'win32') continue
-    if (id === 'computer-use.desktop' && platform !== 'linux') continue
+    // Honor catalog platform gates (`item.systems`). Keep `notifications.island` on all
+    // desktop targets because GPUI renders the floating in-window activity island on Windows too.
+    if (item.systems && !item.systems.includes(system) && id !== 'notifications.island') continue
     const scope = desktopSection(id, item.section)
     const section = scope[0].toUpperCase() + scope.slice(1)
     const params = item.params?.(platform) ?? {}

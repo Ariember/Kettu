@@ -21,6 +21,7 @@ import {
   ReleaseNotesCache,
   type CachedReleaseNotesEntry,
 } from '../../../src/host-services/release-notes-cache'
+import { GitHubRateLimit } from '../../../src/host-services/release-notes-range'
 import { checkStore } from './live-account'
 import type { LiveSettings } from './live-settings'
 import { PreviewError } from './protocol'
@@ -123,6 +124,7 @@ export class InstalledReleaseNotes {
   private readonly file: string
   private readonly cache: ReleaseNotesCache
   private readonly fetch: Fetch
+  private readonly rateLimit = new GitHubRateLimit(() => Date.now())
   private controller?: AbortController
   private closed = false
 
@@ -186,6 +188,9 @@ export class InstalledReleaseNotes {
       if (cached?.etag && !data.refresh) headers.set('If-None-Match', cached.etag)
       let entry: CachedReleaseNotesEntry
       try {
+        if (this.rateLimit.active() !== null) {
+          throw new PreviewError('request_failed')
+        }
         const response = await this.fetch(releaseApiUrl(version), {
           headers,
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
@@ -193,6 +198,14 @@ export class InstalledReleaseNotes {
           credentials: 'omit',
           referrerPolicy: 'no-referrer',
         })
+        if (
+          response.status === 429 ||
+          (response.status === 403 &&
+            (response.headers.get('x-ratelimit-remaining') === '0' ||
+              response.headers.has('retry-after')))
+        ) {
+          this.rateLimit.note(response)
+        }
         if (response.status === 304 && cached && headers.has('If-None-Match'))
           entry = { ...cached, updatedAt: Date.now() }
         else entry = await read(response, version)

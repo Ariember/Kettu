@@ -413,7 +413,7 @@ mod tests {
 
         let second = memory_image(Some("screenshot.png".into()), png)
             .unwrap()
-            .prepare("", 2, &[first_name.clone()], false)
+            .prepare("", 2, std::slice::from_ref(&first_name), false)
             .unwrap();
         assert_ne!(second[0].selection.name(), first_name);
         assert!(second[0].selection.name().starts_with("screenshot-2."));

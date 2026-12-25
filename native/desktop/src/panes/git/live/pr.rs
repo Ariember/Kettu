@@ -1758,7 +1758,7 @@ fn render_pr(
                     PrState::Closed => "closed",
                 }
                 .to_owned(),
-                updated_at: pr.updated_at.max(0) as u64,
+                updated_at: pr.updated_at,
             });
         card = card.child(
             row()

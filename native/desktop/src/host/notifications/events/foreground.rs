@@ -48,7 +48,7 @@ fn session_matches(sessions: &[Session], index: usize, key: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Merged {
-    entries: VecDeque<(Route, Attention)>,
+    entries: VecDeque<(Route, Attention, bool)>,
     expires: Option<Instant>,
     serial: u64,
     _timer: Option<Task<()>>,
@@ -59,12 +59,12 @@ impl Merged {
         self.expires.is_some_and(|end| now < end)
     }
 
-    fn push(&mut self, route: Route, kind: Attention, now: Instant) -> u64 {
+    fn push(&mut self, route: Route, kind: Attention, is_reminder: bool, now: Instant) -> u64 {
         if !self.current(now) {
             self.entries.clear();
         }
-        self.entries.retain(|(previous, _)| route != *previous);
-        self.entries.push_front((route, kind));
+        self.entries.retain(|(previous, _, _)| route != *previous);
+        self.entries.push_front((route, kind, is_reminder));
         self.expires = Some(now + LIFETIME);
         // A click or timer queued by an old host must not consume the new host's toast.
         self.serial = NEXT_NOTICE.fetch_add(1, Ordering::Relaxed);
@@ -75,7 +75,7 @@ impl Merged {
         &self,
         now: Instant,
         remote: bool,
-        mut eligible: impl FnMut(&Route, Attention) -> bool,
+        mut eligible: impl FnMut(&Route, Attention, bool) -> bool,
     ) -> Option<Visible<'_>> {
         if remote || !self.current(now) {
             return None;
@@ -83,22 +83,26 @@ impl Merged {
         let mut entries = self
             .entries
             .iter()
-            .filter(|(route, kind)| eligible(route, *kind));
-        let (latest, first) = entries.next()?;
+            .filter(|(route, kind, is_reminder)| eligible(route, *kind, *is_reminder));
+        let (latest, first, first_reminder) = entries.next()?;
         let mut content = Visible {
             latest,
             first: *first,
+            first_reminder: *first_reminder,
             total: 0,
             finished: true,
             warning: false,
         };
-        for kind in std::iter::once(first).chain(entries.map(|(_, kind)| kind)) {
+        for (kind, is_reminder) in std::iter::once((*first, *first_reminder))
+            .chain(entries.map(|(_, kind, is_reminder)| (*kind, *is_reminder)))
+        {
             content.total += 1;
-            content.finished &= matches!(
-                kind,
-                Attention::TurnEnded | Attention::RoutineEnded | Attention::TaskEnded
-            );
-            content.warning |= *kind == Attention::Error;
+            content.finished &= !is_reminder
+                && matches!(
+                    kind,
+                    Attention::TurnEnded | Attention::RoutineEnded | Attention::TaskEnded
+                );
+            content.warning |= kind == Attention::Error;
         }
         Some(content)
     }
@@ -107,6 +111,7 @@ impl Merged {
 struct Visible<'a> {
     latest: &'a Route,
     first: Attention,
+    first_reminder: bool,
     total: usize,
     finished: bool,
     warning: bool,
@@ -115,12 +120,14 @@ struct Visible<'a> {
 impl Visible<'_> {
     fn title(&self, zh: bool) -> String {
         let n = self.total;
-        match (n, self.finished, zh) {
-            (1, _, _) => APP_IDENTITY_NAME.to_owned(),
-            (_, true, false) => format!("{n} sessions finished"),
-            (_, true, true) => format!("{n} 个会话已结束"),
-            (_, false, false) => format!("{n} sessions need a look"),
-            (_, false, true) => format!("{n} 个会话需要你看一下"),
+        match (n, self.first_reminder, self.finished, zh) {
+            (1, true, _, false) => "Session reminder".to_owned(),
+            (1, true, _, true) => "会话提醒".to_owned(),
+            (1, false, _, _) => APP_IDENTITY_NAME.to_owned(),
+            (_, _, true, false) => format!("{n} sessions finished"),
+            (_, _, true, true) => format!("{n} 个会话已结束"),
+            (_, _, false, false) => format!("{n} sessions need a look"),
+            (_, _, false, true) => format!("{n} 个会话需要你看一下"),
         }
     }
 }
@@ -169,12 +176,13 @@ impl Workbench {
             Kind::TurnDone => Attention::TurnEnded,
             Kind::Failure => Attention::Error,
         };
-        self.foreground_attention(kind, Some((index, key)), None, None, cx)
+        self.foreground_attention(kind, false, Some((index, key)), None, None, cx)
     }
 
     pub(super) fn foreground_attention(
         &mut self,
         kind: Attention,
+        is_reminder: bool,
         session: Option<(usize, &str)>,
         task: Option<&str>,
         related_session: Option<&str>,
@@ -203,7 +211,7 @@ impl Workbench {
         };
         if !self.settings.notification_island
             || !route.available(self)
-            || !kind.allowed(&self.settings)
+            || !kind.allowed_for_event(is_reminder, &self.settings)
         {
             return;
         }
@@ -212,7 +220,7 @@ impl Workbench {
         let Some(notices) = self.foreground_notices_mut() else {
             return;
         };
-        let serial = notices.push(route, kind, Instant::now());
+        let serial = notices.push(route, kind, is_reminder, Instant::now());
         notices._timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(LIFETIME).await;
             let _ = view.update(cx, |app, cx| {
@@ -246,12 +254,13 @@ impl Workbench {
         serial: u64,
         route: &Route,
         kind: Attention,
+        is_reminder: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.dismiss_foreground_notice(serial, cx)
             || !route.available(self)
-            || !kind.allowed(&self.settings)
+            || !kind.allowed_for_event(is_reminder, &self.settings)
         {
             return;
         }
@@ -275,8 +284,8 @@ impl Workbench {
         let plugin_lines = self.collect_island_plugin_lines();
         let notice_entry = self.host.as_ref().and_then(|host| {
             let notices = &host.notifications.other_targets.foreground;
-            let content = notices.visible(Instant::now(), false, |route, kind| {
-                route.available(self) && kind.allowed(&self.settings)
+            let content = notices.visible(Instant::now(), false, |route, kind, is_reminder| {
+                route.available(self) && kind.allowed_for_event(is_reminder, &self.settings)
             })?;
             Some((notices.serial, content))
         });
@@ -292,8 +301,9 @@ impl Workbench {
         let notice_card = notice_entry.map(|(serial, content)| {
             let target = content.latest.clone();
             let kind = content.first;
+            let is_reminder = content.first_reminder;
             let title = content.title(t.zh);
-            let body = kind.body(None, t.zh);
+            let body = kind.body_for_event(None, is_reminder, t.zh);
             let open_label = t.tr("Open", "打开");
             let open = crate::ui::test_target(row(), "foreground-notice-open")
                 .id("foreground-notice-open")
@@ -315,7 +325,7 @@ impl Workbench {
                 .font_weight(FontWeight::MEDIUM)
                 .child(open_label)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_foreground_notice(serial, &target, kind, window, cx);
+                    this.open_foreground_notice(serial, &target, kind, is_reminder, window, cx);
                 }));
             let dismiss = crate::ui::test_target(row(), "foreground-notice-close")
                 .id("foreground-notice-close")
@@ -359,6 +369,9 @@ impl Workbench {
                 .shadow_md()
                 .when(content.warning, |el| {
                     el.child(icon("AlertCircleIcon", 15., t.c("warning")))
+                })
+                .when(!content.warning && is_reminder, |el| {
+                    el.child(icon("Clock01Icon", 15., t.c("attention-dot")))
                 })
                 .child(
                     col()
@@ -429,44 +442,62 @@ mod tests {
         let mut notices = Merged::default();
         let first = session(0, "same-id");
         let task = Route::Task("same-id".into());
-        let prev = notices.push(first.clone(), Attention::Error, now);
-        let next = notices.push(task.clone(), Attention::TaskEnded, now);
+        let prev = notices.push(first.clone(), Attention::Error, false, now);
+        let next = notices.push(task.clone(), Attention::TaskEnded, false, now);
         assert_ne!(prev, next);
-        let visible = notices.visible(now, false, |_, _| true).unwrap();
+        let visible = notices.visible(now, false, |_, _, _| true).unwrap();
         assert_eq!(visible.latest, &task);
         assert!(visible.warning);
         assert_eq!(visible.title(false), "2 sessions need a look");
-        notices.push(first.clone(), Attention::TurnEnded, now);
-        let visible = notices.visible(now, false, |_, _| true).unwrap();
+        notices.push(first.clone(), Attention::TurnEnded, false, now);
+        let visible = notices.visible(now, false, |_, _, _| true).unwrap();
         assert_eq!(visible.latest, &first);
         assert_eq!(visible.total, 2);
         assert!(!visible.warning);
         assert_eq!(visible.title(true), "2 个会话已结束");
         // A category disabled after delivery or a removed document cannot be followed.
         let visible = notices
-            .visible(now, false, |_, kind| kind != Attention::TurnEnded)
+            .visible(now, false, |_, kind, _| kind != Attention::TurnEnded)
             .unwrap();
         assert_eq!(visible.latest, &task);
         assert_eq!(visible.total, 1);
+
+        // Reminder notices render reminder-specific titles and count as needing attention.
+        let mut reminder_notices = Merged::default();
+        reminder_notices.push(first.clone(), Attention::TurnEnded, true, now);
+        let rem_vis = reminder_notices
+            .visible(now, false, |_, _, _| true)
+            .unwrap();
+        assert!(rem_vis.first_reminder);
+        assert!(!rem_vis.finished);
+        assert_eq!(rem_vis.title(false), "Session reminder");
+        assert_eq!(rem_vis.title(true), "会话提醒");
     }
 
     #[test]
     fn notices_expire_across_connections_and_do_not_cross_into_remote_windows() {
         let now = Instant::now();
         let mut notices = Merged::default();
-        let previous = notices.push(session(0, "s"), Attention::Error, now);
-        assert!(notices.visible(now, true, |_, _| true).is_none());
+        let previous = notices.push(session(0, "s"), Attention::Error, false, now);
+        assert!(notices.visible(now, true, |_, _, _| true).is_none());
         assert!(
             notices
-                .visible(now + LIFETIME, false, |_, _| true)
+                .visible(now + LIFETIME, false, |_, _, _| true)
                 .is_none()
         );
-        notices.push(session(1, "new"), Attention::Permission, now + LIFETIME);
-        let active = notices.visible(now + LIFETIME, false, |_, _| true).unwrap();
+        notices.push(
+            session(1, "new"),
+            Attention::Permission,
+            false,
+            now + LIFETIME,
+        );
+        let active = notices
+            .visible(now + LIFETIME, false, |_, _, _| true)
+            .unwrap();
         assert_eq!(active.total, 1);
         assert!(!active.warning);
         let mut reconnected = Merged::default();
-        let fresh = reconnected.push(session(0, "s"), Attention::Error, now);
+        let fresh = reconnected.push(session(0, "s"), Attention::Error, false, now);
         assert_ne!(previous, fresh);
         assert_ne!(notices.serial, fresh);
     }

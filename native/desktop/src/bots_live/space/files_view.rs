@@ -379,7 +379,7 @@ impl Workbench {
         let entries: Vec<&SpaceEntry> = snap
             .entries
             .iter()
-            .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
+            .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(query))
             .collect();
 
         if entries.is_empty() {
@@ -653,7 +653,7 @@ impl Workbench {
         let image_matches =
             self.live_bots.space.preview_image_path.as_deref() == Some(preview.path.as_str());
         let decoded_image = image_matches
-            .then(|| self.live_bots.space.preview_image.as_ref())
+            .then_some(self.live_bots.space.preview_image.as_ref())
             .flatten();
         let decoding_image = image_matches && self.live_bots.space.preview_image_decoding;
 

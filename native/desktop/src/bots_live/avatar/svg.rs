@@ -163,15 +163,11 @@ pub(crate) fn is_safe_avatar_svg_bytes(bytes: &[u8]) -> bool {
         return false;
     }
     let stripped = strip_standard_xmlns(&lower);
-    if stripped.contains("http://")
+    !(stripped.contains("http://")
         || stripped.contains("https://")
         || stripped.contains("file://")
         || stripped.contains("ftp://")
-        || has_non_local_href(&stripped)
-    {
-        return false;
-    }
-    true
+        || has_non_local_href(&stripped))
 }
 
 /// Converts a `BotPalette`'s foreground color in the active theme into `#RRGGBB` for

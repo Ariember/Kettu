@@ -292,7 +292,9 @@ fn notifies_desktop_with_host_closing_and_logs_stderr_when_browser_closes_stdin(
     assert!(status.success(), "expected exit 0, got {status}");
 
     let mut stderr_text = String::new();
-    stderr.read_to_string(&mut stderr_text).expect("read stderr");
+    stderr
+        .read_to_string(&mut stderr_text)
+        .expect("read stderr");
     assert!(
         stderr_text.contains("initiator=browser")
             && stderr_text.contains("reason=browser_stdin_eof")

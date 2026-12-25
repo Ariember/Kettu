@@ -2,7 +2,7 @@
 // Run alone with `node native/desktop/preview/live-terminal.test.mjs` or pass the bundled class.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path, { dirname } from 'node:path'
@@ -1929,7 +1929,19 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     assert.equal(multiReply.tab.opener, 'reply')
     assert.equal(multiReply.tab.control, 'idle')
     const multiPty = ptys.at(-1)
-    assert(multiPty.input.some((chunk) => chunk === '\x1b[200~echo line-1\recho line-2\x1b[201~\r'))
+    if (/^(?:pwsh(?:-preview)?|powershell)(?:\.exe)?$/i.test(multiPty.process)) {
+      const scriptLine = multiPty.input.find((chunk) =>
+        /^\. \(\[scriptblock\]::Create\([^\r\n]*\r$/.test(chunk),
+      )
+      assert(scriptLine, 'Expected PowerShell scriptblock wrapper for multiline runReply')
+      const blockPath = /-LiteralPath '([^']+)'/.exec(scriptLine)?.[1]
+      assert(blockPath, 'Expected temp block file path in PowerShell scriptblock')
+      assert.equal(await readFile(blockPath, 'utf8'), 'echo line-1\necho line-2')
+    } else {
+      assert(
+        multiPty.input.some((chunk) => chunk === '\x1b[200~echo line-1\recho line-2\x1b[201~\r'),
+      )
+    }
 
     // Single-line direct runReply (without extra confirmed flag) returns notified:true and allows immediate user typing.
     allowedReply.set('0:msg-one', 'echo single')
@@ -2070,6 +2082,10 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     assert(waitAns.result.output.includes('wait-visible-output'))
 
     // Idle completed agent terminal is reused on subsequent run without opening a second tab.
+    agentPty.data('$ ')
+    for (let i = 0; i < 100 && !agentPty.input.some((chunk) => chunk.includes('secret-cmd')); ++i) {
+      await delay(10)
+    }
     service.onTabInfo({
       id: agentTermId,
       projectPath: project,

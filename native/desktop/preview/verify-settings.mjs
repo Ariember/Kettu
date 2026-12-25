@@ -32,6 +32,8 @@ const suites = [
   'live-workflow-settings',
   'live-bots',
   'live-bot-channels',
+  'live-reminders',
+  'live-projects-folder-change',
   'live-ssh',
   'live-admin',
   'live-artifact-sharing',

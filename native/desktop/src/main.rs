@@ -45,6 +45,7 @@ mod providers_live;
 mod queue;
 mod queueundo_live;
 mod recovery_live;
+mod reminders_live;
 mod requests;
 mod review_live;
 mod rewind_live;
@@ -364,6 +365,7 @@ struct Workbench {
     live_providers: providers_live::State,
     live_queueundo: queueundo_live::State,
     live_recovery: recovery_live::State,
+    live_reminders: reminders_live::State,
     live_migration: migration_live::State,
     session_controls: session_controls::State,
     pub(crate) session_browser: browser_live::State,
@@ -546,6 +548,7 @@ impl Workbench {
             live_providers: Default::default(),
             live_queueundo: Default::default(),
             live_recovery: Default::default(),
+            live_reminders: Default::default(),
             live_migration: Default::default(),
             session_controls: Default::default(),
             session_browser: Default::default(),

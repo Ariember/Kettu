@@ -519,14 +519,13 @@ fn run_tcp(
     ctx: HostRunContext,
 ) -> Result<(), OfflineError> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut writer_stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| {
-        OfflineError {
+    let mut writer_stream =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| OfflineError {
             initiator: "host",
             reason: "connect_failed",
             message: format!("cannot connect to Kettu desktop: {err}"),
             io_kind: Some(err.kind()),
-        }
-    })?;
+        })?;
     let _ = writer_stream.set_nodelay(true);
 
     // Send the auth token as the first frame to authenticate against Kettu desktop.

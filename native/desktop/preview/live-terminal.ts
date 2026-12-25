@@ -22,6 +22,11 @@ import { version } from '../../../package.json'
 import { loadNativePty } from '../../../src/terminal-host/native-pty'
 import { ProjectRegistry } from '../../../src/terminal-host/projects'
 import type { PtySpawn, TerminalManager } from '../../../src/terminal-host/terminals'
+import {
+  findBusyWindowsShells,
+  listWindowsProcesses,
+} from '../../../src/terminal-host/windows-busy'
+import { killWindowsProcessTree } from '../../../src/terminal-host/windows-kill'
 import type { ServiceContext } from './live-services'
 import { resolveTerminalSignIn } from './live-agent-signin'
 import {
@@ -611,8 +616,13 @@ export class TerminalService {
         }
         return spawn
       },
-      ...(platform !== 'win32'
+      ...(platform === 'win32'
         ? {
+            busyWindowsShells: (shellPids: readonly number[]) => findBusyWindowsShells(shellPids),
+            windowsProcesses: (timeoutMs?: number) => listWindowsProcesses(timeoutMs),
+            killWindowsTree: (pid: number) => killWindowsProcessTree(pid),
+          }
+        : {
             ttyModes: async (pty) => {
               if (!pty.ptsName) return null
               readTtyModesPromise ??= import('../../../src/terminal-host/password').then(
@@ -621,8 +631,7 @@ export class TerminalService {
               const readTtyModes = await readTtyModesPromise
               return readTtyModes(platform, pty.ptsName)
             },
-          }
-        : {}),
+          }),
       sink: {
         data: (id, data) => {
           screen.write(data, () => {

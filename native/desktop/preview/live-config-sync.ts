@@ -235,6 +235,8 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'general.runningSend',
   'general.newSessionList',
   'general.confirmQuitWhileRunning',
+  'general.background',
+  'general.minimizeOnClose',
   'general.sessionTitles',
   'general.promptSuggestions',
   'general.localizeUpstreamTitles',
@@ -252,6 +254,7 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'appearance.sidebarHidden',
   'appearance.effortGlow',
   'appearance.effortStyle',
+  'appearance.effortTranslated',
   'appearance.reduceMotion',
   'thread.restorePromptOnCancel',
   'thread.restoreAttachmentsOnCancel',
@@ -271,6 +274,7 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
+  'notifications.pluginKinds',
   'notifications.sound',
   'notifications.soundTiming',
   'notifications.sounds',
@@ -967,7 +971,8 @@ export class LiveConfigSync {
       )
     this.auto = new AutoSync({
       hostReady: () => environment.hostReady(),
-      handOver: () => environment.handOver(),
+      handOver: () =>
+        typeof environment.handOver === 'function' ? environment.handOver() : Promise.resolve(),
       online: () => environment.online(),
       folders,
       enabled: () =>

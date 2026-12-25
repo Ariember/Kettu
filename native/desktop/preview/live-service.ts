@@ -8,6 +8,7 @@ import { attentionSoundScenario } from '@shared/attention'
 import { browserHostFile } from '@shared/browser-host'
 import { mcpBridgeFile } from '@shared/mcp-bridge'
 import type { BusySession, HostToMain } from '@shared/host-control'
+import type { MarketAccount } from '@shared/market-publish'
 import type { UpdateResumeSession } from '@shared/update-resume'
 import { matchLocale, type Locale } from '@shared/locale'
 import { captureConsole, openProcessLogFromEnv, writeLog } from '@shared/log/process-log'
@@ -61,6 +62,14 @@ import { LiveNative } from './live-native'
 import { HostingNotificationFeed } from './live-hosting-notifications'
 import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
 import { RemoteHub } from './live-remote-hub'
+import {
+  applyProjectMovesToSettings,
+  createFolderChangeHostCoordinator,
+  forwardProjectMovesToRemotes,
+  HostFolderChangeChannel,
+  registerHostFolderChangeChannel,
+  unregisterHostFolderChangeChannel,
+} from './live-projects'
 import { LiveSettings } from './live-settings'
 import { LiveSsh } from './live-ssh'
 import {
@@ -186,6 +195,12 @@ async function readExistingHostId(profileDir: string): Promise<string | null> {
   }
 }
 
+export {
+  applyProjectMovesToSettings,
+  createFolderChangeHostCoordinator,
+  forwardProjectMovesToRemotes,
+} from './live-projects'
+
 export async function startLiveService(
   onEvent: (event: HostEvent) => void,
   locale: Locale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale]),
@@ -197,12 +212,21 @@ export async function startLiveService(
 }> {
   // Fail a damaged installation before opening the user's profile or workers.
   hostKernel()
-  const port = new AdapterPort(onEvent)
+  let currentPort = new AdapterPort(onEvent)
+  const portFacade: HostRequester = {
+    request: (method, params) => currentPort.request(method, params),
+  }
   const artifactRuntime = new LiveArtifactRuntime()
-  const decisionRenderer = new LiveDecisionRenderBridge({ port })
+  const decisionRenderer = new LiveDecisionRenderBridge({ port: portFacade })
   const pluginDesktop = new PluginDesktopBridge()
   let lock: ProfileLock | undefined
+  let profileDir: string | undefined
+  let folderChangeChannel: HostFolderChangeChannel | undefined
   let host: AgentHost | undefined
+  const requireHost = (): AgentHost => {
+    if (!host || closing) throw new ServiceError('host_start_failed')
+    return host
+  }
   const artifactImporter = createHostArtifactImporter({
     artifactImport: (requestId, file, project) =>
       host
@@ -245,6 +269,7 @@ export async function startLiveService(
     }
   }
   let closing: Promise<void> | undefined
+  let renewing: Promise<void> | undefined
   let binding: Promise<void> | undefined
   let nextBusyId = 1
   let nextUpdateResumeId = 1
@@ -283,7 +308,11 @@ export async function startLiveService(
       pluginDesktop.close()
       hostingNotifications?.setPresent(false)
       hostingNotifications?.close()
-      port.disconnect()
+      currentPort.disconnect()
+      if (profileDir && folderChangeChannel) {
+        unregisterHostFolderChangeChannel(profileDir, folderChangeChannel)
+      }
+      if (renewing) await Promise.allSettled([renewing])
       // A settings update already handed to the host must finish before the profile unlocks.
       if (binding) await Promise.allSettled([binding])
       await run(() => computer?.close() ?? Promise.resolve())
@@ -327,6 +356,8 @@ export async function startLiveService(
     captureConsole()
     const profile = await lockProfile()
     lock = profile.lock
+    profileDir = profile.dir
+    folderChangeChannel = registerHostFolderChangeChannel(profile.dir)
     const bundle = (name: string): string => join(__dirname, name + '.cjs')
     const wasmPath = join(__dirname, 'quickjs.wasm')
     const mcpBridgePath = join(__dirname, mcpBridgeFile(process.platform))
@@ -429,124 +460,232 @@ export async function startLiveService(
       thread.stderr.resume()
       return thread
     }
-    const local = await AgentHost.start({
-      userDataPath: profile.dir,
-      harnessesDir: join(profile.dir, 'harnesses'),
-      appVersion: version,
-      isDesktopApp: true,
-      hasMainBrowser: true,
-      canResolveSystemProxy: true,
-      mcpBridgePath,
-      ...(hasComputerDriver ? { computer: computer.options } : {}),
-      platform: process.platform,
-      nodeRuntime: { command: process.execPath, env: {} },
-      fakeAgentPath: null,
-      sessionRouterPath: bundle('session-router'),
-      clineHostPath: bundle('cline-host'),
-      threadWorker: (data) => nodeThreadWorker(worker('thread-worker', data)),
-      usageWorker: (file) => nodeUsageWorker(worker('usage-worker', { file })),
-      git: (deps) => createGitService(deps),
-      settings: settings.host(),
-      baseEnv: process.env,
-      liveActivityEnabled: native.shouldEnableLiveActivity(),
-      openBrowser: (url) =>
-        closing || !marketCalls ? Promise.resolve(false) : marketCalls.openBrowser(url),
-      onCreated: (created) => {
-        host = created
+    const folderCoordinator = createFolderChangeHostCoordinator({
+      channel: folderChangeChannel,
+      applyMoves: async (moves) => {
+        await applyProjectMovesToSettings(settings, moves, process.platform)
+        await forwardProjectMovesToRemotes(remoteHub, moves)
       },
-      send(message) {
-        if (!host) return
-        if (message.type === 'host:bot-work-working') {
-          power.blocker.setBotWorkWorking(message.working)
-          return
-        }
-        if (message.type === 'host:routines-working') {
-          power.blocker.setRoutinesWorking(message.working)
-          return
-        }
-        if (message.type === 'host:busy') {
-          const resolve = busyRequests.get(message.requestId)
-          if (resolve) {
-            busyRequests.delete(message.requestId)
-            resolve({ ok: true, items: message.sessions })
-          }
-          return
-        }
-        if (message.type === 'host:update-resume') {
-          const resolve = updateResumeRequests.get(message.requestId)
-          if (resolve) {
-            updateResumeRequests.delete(message.requestId)
-            resolve(message.sessions)
-          }
-          return
-        }
-        if (message.type === 'host:agent-used') {
-          if (!closing)
-            void settings
-              .rememberAgent(message.agentId)
-              .catch(() => writeLog('warn', 'live-service', 'remember_agent_failed'))
-          return
-        }
-        if (message.type === 'host:focus-window') {
-          showKettu()
-          return
-        }
-        if (message.type === 'host:sync-local-changed') {
-          emitSyncedDataChanged()
-          return
-        }
-        if (message.type === 'host:plugin-recalls') {
-          if (!closing)
-            void native
-              ?.applyNativePluginRecalls(message.list)
-              .catch(() => writeLog('warn', 'live-service', 'apply_plugin_recalls_failed'))
-          return
-        }
-        if (message.type === 'host:plugin-themes') {
-          if (!closing) settings.pluginThemesChanged()
-          return
-        }
-        if (message.type === 'host:plugin-host') {
-          if (!closing) pluginHost?.setWanted(message.run)
-          return
-        }
-        if (artifactRuntime.handle(message)) return
-        if (artifactImporter.handleHostMessage(message)) return
-        hostingNotifications?.handle(message)
-        if (message.type === 'host:attention' && native?.handleIslandAttention(message)) {
-          settings.notifications.handle({
-            type: 'host:sound',
-            scenario: attentionSoundScenario(message),
-          })
-          return
-        }
-        if (settings.notifications.handle(message)) return
-        if (computer?.handle(message)) return
-        if (credentials?.handle(host, message)) {
-          emitSyncedDataChanged()
-          return
-        }
-        if (mcpInstaller?.handle(host, message)) {
-          emitSyncedDataChanged()
-          return
-        }
-        if (ssh?.handleEvent(message)) {
-          emitSyncedDataChanged()
-          return
-        }
-        if (native?.handleEvent(host, message)) return
-        if (remoteCalls?.handle(host, message)) return
-        if (marketCalls?.handle(host, message)) return
-        if (terminalBinding?.handle(host, message)) return
-        if (deviceHost?.handle(host, message)) return
-        if (pluginSystem?.handle(host, message)) {
-          emitSyncedDataChanged()
-          return
-        }
-        desktopCalls?.handle(host, message)
-      },
+      isClosing: () => Boolean(closing),
+      onApplyError: () => writeLog('warn', 'live-service', 'follow_project_moves_failed'),
     })
-    const threadStore = local.threads
+    let activeAccount: string | null = null
+    let activeMarketAccount: MarketAccount | null = null
+    let registration: Promise<void> | undefined
+    const applySettings = async (next: ReturnType<LiveSettings['host']>) => {
+      if (!host) return
+      await host.updateSettings(next)
+      externalBrowser?.settingsChanged()
+      native?.notifyIslandSettingsChanged()
+    }
+    const refreshWebhook = () => {
+      if (closing) return
+      void remoteCalls
+        ?.refreshWebhookRoute(activeAccount !== null, (info) => {
+          if (!closing) host?.setWebhookRoute(info)
+        })
+        .catch(() => writeLog('warn', 'live-service', 'webhook_refresh_failed'))
+    }
+    const pushAppearance = () =>
+      host?.setColorMode(settings.snapshot().appearance.theme === 'dark' ? 'dark' : 'light')
+    async function registerAgents(): Promise<void> {
+      const currentHost = host
+      if (!currentHost || closing) throw new ServiceError('host_start_failed')
+      await currentHost.agents.detectAll()
+      if (closing || host !== currentHost) throw new ServiceError('host_start_failed')
+      binding = settings.bind(
+        applySettings,
+        currentHost.env.info().source === 'fallback'
+          ? undefined
+          : currentHost.agents.userPrograms(),
+      )
+      await binding
+    }
+    const agentsReady = () => (registration ??= registerAgents())
+    const handleHostMessage = (message: HostToMain): void => {
+      if (folderCoordinator.handleEarly(message)) return
+      if (!host) return
+      if (message.type === 'host:bot-work-working') {
+        power.blocker.setBotWorkWorking(message.working)
+        return
+      }
+      if (message.type === 'host:routines-working') {
+        power.blocker.setRoutinesWorking(message.working)
+        return
+      }
+      if (message.type === 'host:busy') {
+        const resolve = busyRequests.get(message.requestId)
+        if (resolve) {
+          busyRequests.delete(message.requestId)
+          resolve({ ok: true, items: message.sessions })
+        }
+        return
+      }
+      if (message.type === 'host:update-resume') {
+        const resolve = updateResumeRequests.get(message.requestId)
+        if (resolve) {
+          updateResumeRequests.delete(message.requestId)
+          resolve(message.sessions)
+        }
+        return
+      }
+      if (message.type === 'host:agent-used') {
+        if (!closing)
+          void settings
+            .rememberAgent(message.agentId)
+            .catch(() => writeLog('warn', 'live-service', 'remember_agent_failed'))
+        return
+      }
+      if (message.type === 'host:focus-window') {
+        showKettu()
+        return
+      }
+      if (message.type === 'host:sync-local-changed') {
+        emitSyncedDataChanged()
+        return
+      }
+      if (message.type === 'host:plugin-recalls') {
+        if (!closing)
+          void native
+            ?.applyNativePluginRecalls(message.list)
+            .catch(() => writeLog('warn', 'live-service', 'apply_plugin_recalls_failed'))
+        return
+      }
+      if (message.type === 'host:plugin-themes') {
+        if (!closing) settings.pluginThemesChanged()
+        return
+      }
+      if (message.type === 'host:plugin-host') {
+        if (!closing) pluginHost?.setWanted(message.run)
+        return
+      }
+      if (artifactRuntime.handle(message)) return
+      if (artifactImporter.handleHostMessage(message)) return
+      hostingNotifications?.handle(message)
+      if (message.type === 'host:attention' && native?.handleIslandAttention(message)) {
+        settings.notifications.handle({
+          type: 'host:sound',
+          scenario: attentionSoundScenario(message),
+        })
+        return
+      }
+      if (settings.notifications.handle(message)) return
+      if (computer?.handle(message)) return
+      if (credentials?.handle(host, message)) {
+        emitSyncedDataChanged()
+        return
+      }
+      if (mcpInstaller?.handle(host, message)) {
+        emitSyncedDataChanged()
+        return
+      }
+      if (ssh?.handleEvent(message)) {
+        emitSyncedDataChanged()
+        return
+      }
+      if (native?.handleEvent(host, message)) return
+      if (remoteCalls?.handle(host, message)) return
+      if (marketCalls?.handle(host, message)) return
+      if (terminalBinding?.handle(host, message)) return
+      if (deviceHost?.handle(host, message)) return
+      if (pluginSystem?.handle(host, message)) {
+        emitSyncedDataChanged()
+        return
+      }
+      desktopCalls?.handle(host, message)
+    }
+    const handleHostExit = (): void => {
+      if (closing || !folderCoordinator.takePendingRenewal() || renewing) return
+      const run = (async () => {
+        try {
+          hostAlive = false
+          registration = undefined
+          settlePendingUpdateQueries()
+          unbindIslandHost?.()
+          unbindIslandHost = undefined
+          folderCoordinator.resetForRenewal()
+          currentPort.disconnect()
+          currentPort = new AdapterPort(onEvent)
+          host = undefined
+          await bootHost()
+          if (closing) return
+          hostAlive = true
+          // Sync post-renewal project catalog and last folder-change outcome to connected UI.
+          const [latestChange, latestProjects] = await Promise.all([
+            currentPort.request('projects.folderChange', undefined).catch(() => null),
+            currentPort.request('projects.list', undefined).catch(() => null),
+          ])
+          if (!closing) {
+            if (latestChange)
+              onEvent({ type: 'projects.folderChangeChanged', change: latestChange })
+            if (latestProjects) onEvent({ type: 'projects.changed', projects: latestProjects })
+            void agentsReady().catch(() => writeLog('warn', 'live-service', 'renew_agents_failed'))
+          }
+        } catch (error) {
+          writeLog('error', 'live-service', `host_renew_failed: ${String(error)}`)
+          folderChangeChannel?.setRenewing(false)
+          if (folderChangeChannel && folderChangeChannel.status().stuck === null) {
+            const msg = error instanceof Error ? error.message : String(error)
+            folderChangeChannel.setStuck(msg || 'Host restart failed')
+          }
+        }
+      })()
+      renewing = run
+      void run.finally(() => {
+        if (renewing === run) renewing = undefined
+      })
+    }
+    const bootHost = async (): Promise<AgentHost> => {
+      const started = await AgentHost.start({
+        userDataPath: profile.dir,
+        harnessesDir: join(profile.dir, 'harnesses'),
+        appVersion: version,
+        isDesktopApp: true,
+        hasMainBrowser: true,
+        canResolveSystemProxy: true,
+        mcpBridgePath,
+        ...(hasComputerDriver ? { computer: computer!.options } : {}),
+        platform: process.platform,
+        nodeRuntime: { command: process.execPath, env: {} },
+        fakeAgentPath: null,
+        sessionRouterPath: bundle('session-router'),
+        clineHostPath: bundle('cline-host'),
+        threadWorker: (data) => nodeThreadWorker(worker('thread-worker', data)),
+        usageWorker: (file) => nodeUsageWorker(worker('usage-worker', { file })),
+        git: (deps) => createGitService(deps),
+        settings: settings.host(),
+        baseEnv: process.env,
+        liveActivityEnabled: native!.shouldEnableLiveActivity(),
+        openBrowser: (url) =>
+          closing || !marketCalls ? Promise.resolve(false) : marketCalls.openBrowser(url),
+        onCreated: (created) => {
+          host = created
+        },
+        send: handleHostMessage,
+        exit: handleHostExit,
+      })
+      host = started
+      credentials!.bind(started)
+      computer!.bind(started)
+      externalBrowser!.bind(started)
+      ssh?.bind(started)
+      remoteCalls!.bind(started)
+      // Plugin inspection and installation read the profile before CLI detection finishes.
+      await settings.bind(applySettings)
+      started.connect(currentPort, null)
+      unbindIslandHost = native!.bindHost(started)
+      pushAppearance()
+      if (activeAccount !== null || activeMarketAccount !== null) {
+        started.setAccount(activeAccount)
+        started.setMarketAccount(activeMarketAccount)
+        refreshWebhook()
+      }
+      await folderCoordinator.onSettingsBound()
+      folderChangeChannel?.setReady()
+      return started
+    }
+    const initialHost = await bootHost()
+    const hasThreadStore = Boolean(initialHost.threads)
     settings.bindDesktopUpdatesRuntime({
       queryBusySessions(timeoutMs = 2000) {
         if (closing || !host) return Promise.resolve({ ok: false, items: [] })
@@ -562,7 +701,7 @@ export async function startLiveService(
             resolve(result)
           })
           try {
-            local.busy(requestId)
+            host!.busy(requestId)
           } catch {
             busyRequests.delete(requestId)
             clearTimeout(timer)
@@ -584,7 +723,7 @@ export async function startLiveService(
             resolve(sessions)
           })
           try {
-            local.updateResumeSnapshot(requestId)
+            host!.updateResumeSnapshot(requestId)
           } catch {
             updateResumeRequests.delete(requestId)
             clearTimeout(timer)
@@ -594,44 +733,17 @@ export async function startLiveService(
       },
     })
     diagnostics.bindReportSources({
-      sessions: () => local.sessions.list(),
+      sessions: () => (host ? host.sessions.list() : []),
       messages: () =>
-        local.agents.ids().flatMap((id) => local.diagnostics.agentRecords(id).traffic),
+        host ? host.agents.ids().flatMap((id) => host!.diagnostics.agentRecords(id).traffic) : [],
     })
-    credentials.bind(local)
-    computer.bind(local)
-    externalBrowser.bind(local)
-    ssh?.bind(local)
-    remoteCalls.bind(local)
-    // Plugin inspection and installation read the profile before CLI detection finishes.
-    const applySettings = async (next: ReturnType<LiveSettings['host']>) => {
-      await local.updateSettings(next)
-      externalBrowser?.settingsChanged()
-      native?.notifyIslandSettingsChanged()
-    }
-    await settings.bind(applySettings)
-    local.connect(port, null)
-    unbindIslandHost = native.bindHost(local)
-    // The host already started PATH and registry detection. Projects, saved sessions and
-    // read-only preferences do not depend on the installed command line programs.
-    let registration: Promise<void> | undefined
-    async function registerAgents(): Promise<void> {
-      await local.agents.detectAll()
-      if (closing) throw new ServiceError('host_start_failed')
-      binding = settings.bind(
-        applySettings,
-        local.env.info().source === 'fallback' ? undefined : local.agents.userPrograms(),
-      )
-      await binding
-    }
-    const agentsReady = () => (registration ??= registerAgents())
     const hostingHost: Pick<AgentHost, 'connect'> = {
-      connect: local.connect.bind(local),
+      connect: (...args) => requireHost().connect(...args),
     }
     hostAlive = true
     const systemPower = (state: 'suspend' | 'resume') => {
-      if (closing || !hostAlive) return
-      local.power(state)
+      if (closing || !hostAlive || !host) return
+      host.power(state)
       if (state === 'suspend') return
       clockJump?.reset()
       for (const listener of [...resumeListeners]) {
@@ -660,35 +772,24 @@ export async function startLiveService(
     }
     const editors = new LiveEditors({ file: join(profile.dir, 'editors.json') })
     const grantUploadPath = async (localPath: string) => {
-      if (closing || !hostAlive) throw new ServiceError('host_start_failed')
+      if (closing || !hostAlive || !host) throw new ServiceError('host_start_failed')
       const info = await lstat(localPath)
       if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
         throw new Error('operation_restricted')
       }
       const isDirectory = info.isDirectory()
       const grantId = randomUUID()
-      local.grant(0, [{ grantId, path: localPath, kind: isDirectory ? 'folder' : 'file' }])
+      host.grant(0, [{ grantId, path: localPath, kind: isDirectory ? 'folder' : 'file' }])
       return { grantId, size: isDirectory ? 0 : info.size, isDirectory }
     }
-    let activeAccount: string | null = null
-    const refreshWebhook = () => {
-      if (closing) return
-      void remoteCalls
-        ?.refreshWebhookRoute(activeAccount !== null, (info) => {
-          if (!closing) local.setWebhookRoute(info)
-        })
-        .catch(() => writeLog('warn', 'live-service', 'webhook_refresh_failed'))
-    }
-    const pushAppearance = () =>
-      local.setColorMode(settings.snapshot().appearance.theme === 'dark' ? 'dark' : 'light')
-    pushAppearance()
     settings.onAppearanceChange(pushAppearance)
     const runtime: DesktopRuntime = {
       onHostAccount(id, market) {
         if (closing) return
         activeAccount = id
-        local.setAccount(id)
-        local.setMarketAccount(market)
+        activeMarketAccount = market
+        host?.setAccount(id)
+        host?.setMarketAccount(market)
         refreshWebhook()
       },
       onWebhookChange: refreshWebhook,
@@ -698,8 +799,8 @@ export async function startLiveService(
       grantUploadPath,
       editors,
       hostId: resolveLocalHostId,
-      flushSyncedChanges: () => local.syncedChanges.flush(),
-      hostReady: () => hostAlive && !closing,
+      flushSyncedChanges: () => host?.syncedChanges.flush(),
+      hostReady: () => hostAlive && !closing && !renewing,
       bringToFront: showKettu,
       onShowWindow(listener) {
         showListeners.add(listener)
@@ -721,37 +822,55 @@ export async function startLiveService(
           syncedDataListeners.delete(listener)
         }
       },
-      ...(threadStore ? { rebuildSearchIndex: () => threadStore.rebuildSearchIndex() } : {}),
+      ...(hasThreadStore
+        ? {
+            rebuildSearchIndex: () => {
+              const store = requireHost().threads
+              if (!store) throw new Error('The thread store is not available')
+              return store.rebuildSearchIndex()
+            },
+          }
+        : {}),
       artifactRuntime: (id, message, emit, options) =>
-        artifactRuntime.request(local, id, message, emit, options),
+        artifactRuntime.request(requireHost(), id, message, emit, options),
       artifactImporter: artifactImporter.importPath,
       decisionRenderer,
       pluginDesktop,
-      configSync: local.localConfigSync(),
-      syncPlugins: local.localSyncPlugins(),
+      configSync: {
+        readSnapshot: () => requireHost().localConfigSync().readSnapshot(),
+        applyChanges: (request) => requireHost().localConfigSync().applyChanges(request),
+      },
+      syncPlugins: {
+        list: () => requireHost().localSyncPlugins().list(),
+        invoke: (call) => requireHost().localSyncPlugins().invoke(call),
+      },
       syncMarketSecrets: credentials.syncSecrets.bind(credentials),
       setAgentEnv: credentials.setAgentEnv.bind(credentials),
       computer,
       publishingHost: {
-        artifacts: () => local.artifacts.briefs(),
+        artifacts: () => requireHost().artifacts.briefs(),
         content: async (id, version) => {
           try {
-            return { kind: 'found', ...(await local.artifacts.content(id, version ?? undefined)) }
+            return {
+              kind: 'found',
+              ...(await requireHost().artifacts.content(id, version ?? undefined)),
+            }
           } catch (error) {
             return error instanceof ArtifactError ? { kind: 'not_found' } : { kind: 'failed' }
           }
         },
-        claimOwner: (id, accountId) => local.claimArtifactOwner(id, accountId),
+        claimOwner: (id, accountId) => requireHost().claimArtifactOwner(id, accountId),
       },
       agentsReady,
       watchAgentOptions(agent, project, changed) {
+        const currentHost = requireHost()
         const targets = settingsTargets(
           agent,
           project ?? '',
-          (name) => local.env.get(name, agent),
+          (name) => currentHost.env.get(name, agent),
           homedir(),
           process.platform,
-          local.agents.runningConfig(agent)?.chosen ?? null,
+          currentHost.agents.runningConfig(agent)?.chosen ?? null,
         )
         return watchAgentSettings(targets, changed)
       },
@@ -778,6 +897,7 @@ export async function startLiveService(
     return {
       port: {
         async request(method, params) {
+          if (renewing) await renewing
           // Options are requested only for a visible slot already reported by
           // the host. Do not wait for unrelated CLIs or first-run registration.
           if (
@@ -787,7 +907,7 @@ export async function startLiveService(
             method !== 'agents.readOptions'
           )
             await agentsReady()
-          return port.request(method, params)
+          return currentPort.request(method, params)
         },
       },
       runtime,

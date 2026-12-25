@@ -138,7 +138,7 @@ pub(super) fn meter(t: Theme, used: u64, limit: Option<u64>, label: String) -> D
         )
 }
 
-fn masked_text<'a>(value: &'a str, hidden: bool, revealed: bool) -> &'a str {
+fn masked_text(value: &str, hidden: bool, revealed: bool) -> &str {
     if hidden && !revealed {
         ACCOUNT_MASK
     } else {

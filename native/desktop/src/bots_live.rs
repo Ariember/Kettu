@@ -1,6 +1,7 @@
 //! Live Bots state, host service responses, and pure validation helpers for GPUI `--live`.
 pub(crate) mod avatar;
 mod channels;
+pub(crate) mod groups;
 pub(crate) mod space;
 
 use std::{
@@ -2855,6 +2856,10 @@ struct ListResponse {
     requests: Vec<LiveBotRequest>,
     #[serde(default)]
     requests_before: HashMap<String, Option<PageCursor>>,
+    #[serde(default)]
+    bot_groups: Option<groups::BotGroupsSnapshot>,
+    #[serde(default)]
+    bot_groups_supported: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -3068,10 +3073,13 @@ enum PushEvent {
         #[serde(rename = "byBot", default)]
         by_bot: HashMap<String, Vec<LiveBotChannelStatus>>,
     },
+    BotGroupsChanged {
+        state: groups::BotGroupsSnapshot,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum ApplyOutcome {
+pub(super) enum ApplyOutcome {
     Ignored,
     Updated,
     DecodeAvatar {
@@ -3102,13 +3110,14 @@ enum ApplyOutcome {
     },
     DeletedBotContinueIdle,
     ProposalSettled(Result<(), String>),
-    OpenCreatePrefill(BotCreatePrefill),
+    OpenCreatePrefill(Box<BotCreatePrefill>),
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     channel_settings: channels::State,
     pub(crate) space: space::State,
+    pub(crate) bot_groups: groups::BotGroupsState,
     pub(crate) bots: Vec<LiveBot>,
     pub(crate) mention_targets: Vec<LiveBot>,
     pub(crate) requests: Vec<LiveBotRequest>,
@@ -3346,6 +3355,7 @@ impl State {
             || self.chat_input.is_some()
             || self.rename_chat_input.is_some()
             || self.work_search_input.is_some()
+            || self.bot_groups.has_state()
     }
 
     /// Wipes cached bots, transcripts, unsent drafts, decoded avatars, form state, inputs, and
@@ -3374,6 +3384,7 @@ impl State {
         self.mutation_pending = None;
         self.proposal_settle_pending = None;
         self.edit_create_pending = None;
+        self.bot_groups.clear_pending_for_offline();
         self.dirty = true;
     }
 
@@ -3597,6 +3608,7 @@ impl State {
 
     fn remove_bot(&mut self, bot_id: &str) {
         self.bots.retain(|b| b.id != bot_id);
+        self.bot_groups.remove_bot(bot_id);
         self.avatar.invalidate_bot(bot_id);
         self.avatar.expressions.remove(bot_id);
         if self
@@ -3858,7 +3870,26 @@ impl State {
                     ApplyOutcome::Ignored
                 }
             }
+            PushEvent::BotGroupsChanged { state } => {
+                self.bot_groups.apply_snapshot(state, true);
+                ApplyOutcome::Updated
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_list_pending_for_test(&mut self, id: usize, token: u32) {
+        self.list_pending = Some(PendingSlot { token, id });
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_response_for_test(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+    ) -> ApplyOutcome {
+        self.apply_response(id, token, result)
     }
 
     fn apply_response(
@@ -3907,6 +3938,12 @@ impl State {
                         }
                         self.requests = parsed.requests;
                         self.requests_before = parsed.requests_before;
+                        if let Some(supported) = parsed.bot_groups_supported {
+                            self.bot_groups
+                                .apply_snapshot(parsed.bot_groups.unwrap_or_default(), supported);
+                        } else if let Some(snapshot) = parsed.bot_groups {
+                            self.bot_groups.apply_snapshot(snapshot, true);
+                        }
                         self.loaded = true;
                         self.load_failed = false;
                         self.error = None;
@@ -4209,7 +4246,9 @@ impl State {
             self.edit_create_pending = None;
             return match result {
                 Ok(value) => match serde_json::from_value::<EditBotCreateProposalResponse>(value) {
-                    Ok(parsed) => ApplyOutcome::OpenCreatePrefill(parsed.prefill.into_prefill()),
+                    Ok(parsed) => {
+                        ApplyOutcome::OpenCreatePrefill(Box::new(parsed.prefill.into_prefill()))
+                    }
                     Err(_) => {
                         self.action_error = Some("invalid_response".into());
                         ApplyOutcome::Updated
@@ -4220,6 +4259,10 @@ impl State {
                     ApplyOutcome::Updated
                 }
             };
+        }
+
+        if self.bot_groups.apply_pending_response(id, token, &result) {
+            return ApplyOutcome::Updated;
         }
 
         if let Some(pending) = self
@@ -8835,6 +8878,9 @@ impl Workbench {
                 if let Some(settled) = self.take_created_bot_proposal() {
                     self.settle_created_bot_proposal(settled, cx);
                 }
+                if self.live_bots.bot_groups.refresh_needed {
+                    self.request_bot_groups(cx);
+                }
                 self.schedule_live_bot_expression_refresh(cx);
                 self.sync_live_bot_chat_input(window, cx);
                 cx.notify();
@@ -8926,7 +8972,7 @@ impl Workbench {
                 cx.notify();
             }
             ApplyOutcome::OpenCreatePrefill(prefill) => {
-                self.open_live_bot_create_prefilled(prefill, window, cx);
+                self.open_live_bot_create_prefilled(*prefill, window, cx);
             }
         }
     }
@@ -10286,14 +10332,16 @@ mod tests {
         assert_eq!(draft.project_grants.len(), 1);
         assert_eq!(draft.limits.max_daily, Some(40));
 
-        let mut state = State::default();
-        state.mode = LiveBotMode::Create;
-        state.form = draft;
-        state.mutation_pending = Some(MutationPending {
-            token: 11,
-            id: 0,
-            kind: MutationKind::Create,
-        });
+        let mut state = State {
+            mode: LiveBotMode::Create,
+            form: draft,
+            mutation_pending: Some(MutationPending {
+                token: 11,
+                id: 0,
+                kind: MutationKind::Create,
+            }),
+            ..State::default()
+        };
         assert_eq!(
             state.apply_response(
                 0,
@@ -10527,10 +10575,12 @@ mod tests {
 
     #[test]
     fn send_chat_clears_attachments_and_start_mode_and_chat_mutations_reload_history() {
-        let mut state = State::default();
-        state.selected_bot_id = Some("bot_1".into());
-        state.selected_chat_id = Some("chat_1".into());
-        state.chat_start_mode = Some("workspace-write".into());
+        let mut state = State {
+            selected_bot_id: Some("bot_1".into()),
+            selected_chat_id: Some("chat_1".into()),
+            chat_start_mode: Some("workspace-write".into()),
+            ..State::default()
+        };
         let att_id = state.next_chat_item_id();
         state.chat_attachments.insert(
             ("bot_1".into(), "chat_1".into()),

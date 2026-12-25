@@ -393,6 +393,22 @@ impl Live {
 }
 
 impl Workbench {
+    pub(crate) fn add_live_project_direct(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.send_host(
+            Request::AddProject {
+                path: path.to_owned(),
+            },
+            cx,
+        ) {
+            if !self.live_settings.loaded()
+                && let Some(live) = &mut self.live
+            {
+                live.startup_project = Some((self.active, path.to_owned()));
+            }
+            self.live_settings.skip_session_restore();
+        }
+    }
+
     pub(crate) fn open_live_project(&mut self, path: &str, cx: &mut Context<Self>) {
         // Detection may outlast the folder picker. Only the latest explicit
         // selection belongs to this connection. Never defer an agent request.
@@ -406,18 +422,10 @@ impl Workbench {
             live.startup_project = Some((self.active, path.to_owned()));
             self.live_settings.skip_session_restore();
             cx.notify();
-        } else if self.send_host(
-            Request::AddProject {
-                path: path.to_owned(),
-            },
-            cx,
-        ) {
-            if !self.live_settings.loaded()
-                && let Some(live) = &mut self.live
-            {
-                live.startup_project = Some((self.active, path.to_owned()));
-            }
+        } else if self.services_ready() && self.request_check_open_project(path.to_owned(), cx) {
             self.live_settings.skip_session_restore();
+        } else {
+            self.add_live_project_direct(path, cx);
         }
     }
 
@@ -495,6 +503,10 @@ impl Workbench {
                 .is_ok_and(|data| data["event"] == "deepScanProgress");
         if is_deep_scan_progress || self.owns_worktree_project_token(id, token) {
             self.receive_worktree_project_event(id, token, result, cx);
+            return;
+        }
+        if self.owns_folder_change_event(id, token, &result) {
+            self.receive_folder_change_event(id, token, result, cx);
             return;
         }
         let is_pin = id == 0

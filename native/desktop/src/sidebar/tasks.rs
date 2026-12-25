@@ -137,6 +137,80 @@ fn render_error_dot(t: Theme) -> Div {
         .child(div().size(px(8.)).rounded_full().bg(t.c("danger")))
 }
 
+fn render_question_badge(t: Theme) -> Div {
+    row()
+        .size(px(16.))
+        .rounded_full()
+        .bg(t.c("warning").opacity(0.16))
+        .justify_center()
+        .flex_shrink_0()
+        .child(icon("HelpCircleIcon", 11.5, t.c("warning")))
+}
+
+fn sidebar_task_question_line(question: Option<&str>) -> Option<String> {
+    let single = question?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 96;
+    if single.chars().count() > MAX_CHARS {
+        let truncated: String = single.chars().take(MAX_CHARS - 1).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(single)
+    }
+}
+
+fn sidebar_task_subtitle(
+    base: Option<String>,
+    has_question: bool,
+    question: Option<&str>,
+    t: Theme,
+) -> Option<String> {
+    if !has_question {
+        return base;
+    }
+    let q_line = sidebar_task_question_line(question);
+    let label = t.tr("Question", "有提问");
+    let q_text = match q_line {
+        Some(q) => {
+            if t.zh {
+                format!("{label}：{q}")
+            } else {
+                format!("{label}: {q}")
+            }
+        }
+        None => t.tr("Waiting for your answer", "等待回答").to_owned(),
+    };
+    match base {
+        Some(sub) if !sub.trim().is_empty() => Some(format!("{sub} · {q_text}")),
+        _ => Some(q_text),
+    }
+}
+
+fn sidebar_task_tooltip(
+    workflow_name: &str,
+    progress_text: Option<&str>,
+    has_question: bool,
+    question: Option<&str>,
+    t: Theme,
+) -> String {
+    let mut base = match progress_text {
+        Some(prog) => format!("{workflow_name} · {prog}"),
+        None => workflow_name.to_owned(),
+    };
+    if has_question {
+        let q_part = match sidebar_task_question_line(question) {
+            Some(q) if t.zh => format!("等待回答：{q}"),
+            Some(q) => format!("Question: {q}"),
+            None => t.tr("Waiting for your answer", "等待回答").to_owned(),
+        };
+        base.push_str(" · ");
+        base.push_str(&q_part);
+    }
+    base
+}
+
 impl Workbench {
     /// Switch to the exact target session if needed, verify it became active and still
     /// owns a valid worktree, and open the live worktree panel.
@@ -267,7 +341,13 @@ impl Workbench {
         let task = params.task;
         let scope = params.scope;
         let m = params.m;
-        let has_sub = params.subtitle.is_some();
+        let has_question = task.active && self.live_tasks.task_has_question(task.id);
+        let active_question = task
+            .active
+            .then(|| self.live_tasks.task_question(task.id))
+            .flatten();
+        let subtitle = sidebar_task_subtitle(params.subtitle, has_question, active_question, t);
+        let has_sub = subtitle.is_some();
         let task_id = task.id.to_owned();
         let completed_pick = params.completed_pick;
         let completed_selecting =
@@ -285,14 +365,19 @@ impl Workbench {
         let hover = super::HoveredItem::Task(task_id.clone(), scope);
         let progress_text =
             (task.step_total > 0).then(|| format!("{}/{}", task.step_done, task.step_total));
-        let tooltip_text = SharedString::from(match progress_text.as_deref() {
-            Some(prog) => format!("{} · {prog}", task.workflow_name),
-            None => task.workflow_name.to_owned(),
-        });
+        let tooltip_text = SharedString::from(sidebar_task_tooltip(
+            task.workflow_name,
+            progress_text.as_deref(),
+            has_question,
+            active_question,
+            t,
+        ));
         let aria_title = SharedString::from(task.title.to_owned());
 
         let indicator = if task.error {
             Some(render_error_dot(t).into_any_element())
+        } else if has_question {
+            Some(render_question_badge(t).into_any_element())
         } else if task.needs_you {
             Some(render_waiting_dot(t).into_any_element())
         } else if task.running {
@@ -313,7 +398,10 @@ impl Workbench {
             .aria_label(aria_title)
             .aria_selected(is_selected)
             .when(task.error, |el| el.aria_description(t.tr("Error", "异常")))
-            .when(!task.error && task.needs_you, |el| {
+            .when(!task.error && has_question, |el| {
+                el.aria_description(t.tr("Waiting for your answer", "等待回答"))
+            })
+            .when(!task.error && !has_question && task.needs_you, |el| {
                 el.aria_description(t.tr("Waiting for you", "等你处理"))
             })
             .when(!task.error && !task.needs_you && task.running, |el| {
@@ -396,7 +484,7 @@ impl Workbench {
                                     .child(task.title.to_owned()),
                             ),
                     )
-                    .when_some(params.subtitle, |el, sub| {
+                    .when_some(subtitle, |el, sub| {
                         el.child(
                             div()
                                 .pl(m.snap(24.0))
@@ -404,7 +492,11 @@ impl Workbench {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(11.5))
-                                .text_color(t.c("shell-faint"))
+                                .text_color(if has_question && !task.error {
+                                    t.c("warning")
+                                } else {
+                                    t.c("shell-faint")
+                                })
                                 .child(sub),
                         )
                     }),
@@ -557,5 +649,66 @@ mod tests {
                 .expect("removed badge");
         assert_eq!(removed.kind, WorktreeBadgeKind::Muted);
         assert!(removed.is_abnormal());
+    }
+
+    #[test]
+    fn sidebar_task_question_subtitle_and_tooltip_format_en_and_zh() {
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme {
+            dark: true,
+            zh: true,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+
+        assert_eq!(sidebar_task_subtitle(None, false, None, en), None);
+        assert_eq!(
+            sidebar_task_subtitle(Some("demo-repo".into()), false, None, en).as_deref(),
+            Some("demo-repo")
+        );
+        assert_eq!(
+            sidebar_task_subtitle(None, true, Some("Pick DB?\nSQLite or PG"), en).as_deref(),
+            Some("Question: Pick DB? SQLite or PG")
+        );
+        assert_eq!(
+            sidebar_task_subtitle(
+                Some("demo-repo".into()),
+                true,
+                Some("选择数据库？\nSQLite 还是 PG"),
+                zh
+            )
+            .as_deref(),
+            Some("demo-repo · 有提问：选择数据库？ SQLite 还是 PG")
+        );
+        assert_eq!(
+            sidebar_task_subtitle(None, true, None, en).as_deref(),
+            Some("Waiting for your answer")
+        );
+        assert_eq!(
+            sidebar_task_subtitle(None, true, None, zh).as_deref(),
+            Some("等待回答")
+        );
+
+        assert_eq!(
+            sidebar_task_tooltip("Delivery", Some("1/3"), true, Some("Ship now?"), en),
+            "Delivery · 1/3 · Question: Ship now?"
+        );
+        assert_eq!(
+            sidebar_task_tooltip("交付流程", Some("1/3"), true, Some("现在发布吗？"), zh),
+            "交付流程 · 1/3 · 等待回答：现在发布吗？"
+        );
+        assert_eq!(
+            sidebar_task_tooltip("Delivery", None, true, None, en),
+            "Delivery · Waiting for your answer"
+        );
     }
 }

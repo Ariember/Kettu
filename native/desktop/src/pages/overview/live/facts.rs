@@ -1179,20 +1179,20 @@ mod tests {
         assert!(should_hide_session_in_overview(
             "sess-archived-chat",
             false,
-            &[bot.clone()],
-            &[work_req.clone()]
+            std::slice::from_ref(&bot),
+            std::slice::from_ref(&work_req)
         ));
         assert!(should_hide_session_in_overview(
             "sess-work-1",
             false,
-            &[bot.clone()],
-            &[work_req.clone()]
+            std::slice::from_ref(&bot),
+            std::slice::from_ref(&work_req)
         ));
         assert!(!should_hide_session_in_overview(
             "sess-work-1",
             true,
-            &[bot.clone()],
-            &[work_req.clone()]
+            std::slice::from_ref(&bot),
+            std::slice::from_ref(&work_req)
         ));
 
         // Bot main chat resolves to BotChat target; routine run resolves to RoutineRun.
@@ -1200,9 +1200,9 @@ mod tests {
             resolve_session_open_target(
                 0,
                 Some("sess-main"),
-                &[bot.clone()],
-                &[work_req.clone()],
-                &[routine.clone()]
+                std::slice::from_ref(&bot),
+                std::slice::from_ref(&work_req),
+                std::slice::from_ref(&routine)
             ),
             OverviewOpenTarget::BotChat {
                 bot_id: "bot-1".into(),
@@ -1213,9 +1213,9 @@ mod tests {
             resolve_session_open_target(
                 1,
                 Some("sess-rt-1"),
-                &[bot.clone()],
-                &[work_req.clone()],
-                &[routine.clone()]
+                std::slice::from_ref(&bot),
+                std::slice::from_ref(&work_req),
+                std::slice::from_ref(&routine)
             ),
             OverviewOpenTarget::RoutineRun {
                 routine_id: "rt-1".into(),
@@ -1229,9 +1229,9 @@ mod tests {
         // Source label formatting avoids duplicating title.
         let rt_src = resolve_session_source(
             "sess-rt-1",
-            &[bot.clone()],
-            &[work_req.clone()],
-            &[routine.clone()],
+            std::slice::from_ref(&bot),
+            std::slice::from_ref(&work_req),
+            std::slice::from_ref(&routine),
         )
         .expect("routine source");
         assert_eq!(

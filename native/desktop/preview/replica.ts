@@ -760,7 +760,7 @@ export class ReplicaManager {
 
   private show(sessionId?: string): Promise<void> {
     const sessionIds = this.live ? [...this.slotsBySessionId.keys()] : sessionId ? [sessionId] : []
-    return this.port.request('sessions.show', { sessionIds, focused: true })
+    return this.port.request('sessions.show', { sessionIds, focused: true, reminders: true })
   }
 
   async detach(id: number): Promise<void> {
@@ -820,7 +820,7 @@ export class ReplicaManager {
     this.activeId = id
     const slot = this.slotsById.get(id)
     if (!slot) {
-      await this.port.request('sessions.show', { sessionIds: [], focused: true })
+      await this.port.request('sessions.show', { sessionIds: [], focused: true, reminders: true })
       this.emit({
         v: 1,
         op: 'thread',
@@ -836,7 +836,11 @@ export class ReplicaManager {
       return
     }
 
-    await this.port.request('sessions.show', { sessionIds: [slot.sessionId], focused: true })
+    await this.port.request('sessions.show', {
+      sessionIds: [slot.sessionId],
+      focused: true,
+      reminders: true,
+    })
 
     if (!slot.state) {
       const gen = ++slot.gen

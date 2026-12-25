@@ -7,8 +7,8 @@ use gpui::{Context, Hsla};
 use crate::{
     Workbench,
     artifacts_live::{
-        ArtifactContent, ArtifactDetail, CanvasPage, CommentThread, DetailTab, MarkdownBlock,
-        Sheet, Slide, VersionSummary,
+        ArtifactContent, ArtifactDetail, CanvasPage, CommentThread, DetailTab, DiagramPage,
+        MarkdownBlock, Sheet, Slide, VersionSummary,
     },
     ui::Theme,
 };
@@ -218,6 +218,32 @@ pub(crate) fn match_sheet_index(sheets: &[Sheet], thread: &CommentThread) -> Opt
     (num >= 1 && num <= sheets.len()).then_some(num - 1)
 }
 
+pub(crate) fn match_diagram_page_index(
+    pages: &[DiagramPage],
+    thread: &CommentThread,
+) -> Option<usize> {
+    if thread.anchor_missing {
+        return None;
+    }
+    if let Some(name) = thread.anchor_page_name.as_deref()
+        && let Some(idx) = pages.iter().position(|p| p.name == name)
+    {
+        return Some(idx);
+    }
+    if let Some(num) = thread.anchor_page_number
+        && num >= 1
+        && num <= pages.len()
+    {
+        return Some(num - 1);
+    }
+    if let Some(page) = thread.anchor_page.as_deref()
+        && let Some(idx) = pages.iter().position(|p| p.name == page)
+    {
+        return Some(idx);
+    }
+    None
+}
+
 pub(crate) fn can_locate_thread(
     detail: &ArtifactDetail,
     blocks: Option<&[MarkdownBlock]>,
@@ -233,6 +259,7 @@ pub(crate) fn can_locate_thread(
         ArtifactContent::Slides { slides, .. } => match_slide_index(slides, thread).is_some(),
         ArtifactContent::Canvas(ov) => match_canvas_page_index(&ov.pages, thread).is_some(),
         ArtifactContent::Sheet { sheets, .. } => match_sheet_index(sheets, thread).is_some(),
+        ArtifactContent::Diagram { pages } => match_diagram_page_index(pages, thread).is_some(),
         _ => false,
     }
 }
@@ -252,6 +279,8 @@ pub(crate) fn thread_matches_current_page(
             .is_some_and(|page| selected_canvas_page_id == Some(page.id.as_str())),
         ArtifactContent::Sheet { sheets, .. } => match_sheet_index(sheets, thread)
             .is_some_and(|idx| idx == selected_sheet.min(sheets.len().saturating_sub(1))),
+        ArtifactContent::Diagram { pages } => match_diagram_page_index(pages, thread)
+            .is_some_and(|idx| idx == selected_sheet.min(pages.len().saturating_sub(1))),
         _ => true,
     }
 }
@@ -305,6 +334,11 @@ impl Workbench {
             }
             ArtifactContent::Sheet { sheets, .. } => {
                 if let Some(idx) = match_sheet_index(sheets, &thread) {
+                    self.live_artifacts.selected_sheet = idx;
+                }
+            }
+            ArtifactContent::Diagram { pages } => {
+                if let Some(idx) = match_diagram_page_index(pages, &thread) {
                     self.live_artifacts.selected_sheet = idx;
                 }
             }
@@ -433,5 +467,109 @@ mod tests {
         let mut t_missing = t_exact.clone();
         t_missing.anchor_missing = true;
         assert_eq!(match_doc_block_index(&cache.blocks, &t_missing), None);
+    }
+
+    #[test]
+    fn diagram_comment_matching_locating_and_page_filtering() {
+        use crate::artifacts_live::{ArtifactSummary, LiveKind};
+        use std::sync::Arc;
+
+        let svg = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            b"<svg/>".to_vec(),
+        ));
+        let pages = vec![
+            DiagramPage {
+                name: "Overview".into(),
+                width: 640,
+                height: 360,
+                light: svg.clone(),
+                dark: svg.clone(),
+            },
+            DiagramPage {
+                name: "Auth Flow".into(),
+                width: 640,
+                height: 360,
+                light: svg.clone(),
+                dark: svg,
+            },
+        ];
+        let detail = ArtifactDetail {
+            summary: ArtifactSummary {
+                id: "art_diagram_1".into(),
+                title: "System".into(),
+                kind: LiveKind::Diagram,
+                project: None,
+                project_name: None,
+                session_id: None,
+                session_title: None,
+                version: 1,
+                size: 128,
+                updated_at: 1000,
+                deleted_at: None,
+                unseen: false,
+                editing: false,
+                supported: true,
+            },
+            version: 1,
+            latest_version: 1,
+            title: "System".into(),
+            files: Vec::new(),
+            files_truncated: false,
+            content: ArtifactContent::Diagram {
+                pages: pages.clone(),
+            },
+            versions: Vec::new(),
+            versions_truncated: false,
+            changes: None,
+            changes_error: None,
+            comments: None,
+            comments_truncated: false,
+            comments_error: None,
+            position: None,
+        };
+
+        // Match by page name takes priority over page number.
+        let mut by_name = thread("thr_d1", false, None, Some(1000), false, false);
+        by_name.anchor_path = "diagram.json".into();
+        by_name.anchor_page_name = Some("Auth Flow".into());
+        by_name.anchor_page_number = Some(1);
+        assert_eq!(match_diagram_page_index(&pages, &by_name), Some(1));
+        assert!(can_locate_thread(&detail, None, &by_name));
+        assert!(!thread_matches_current_page(&detail, 0, 0, None, &by_name));
+        assert!(thread_matches_current_page(&detail, 0, 1, None, &by_name));
+
+        // Match by 1-based page number when page name is absent.
+        let mut by_num = thread("thr_d2", false, None, Some(1000), false, false);
+        by_num.anchor_path = "diagram.json".into();
+        by_num.anchor_page_number = Some(1);
+        assert_eq!(match_diagram_page_index(&pages, &by_num), Some(0));
+        assert!(can_locate_thread(&detail, None, &by_num));
+        assert!(thread_matches_current_page(&detail, 0, 0, None, &by_num));
+        assert!(!thread_matches_current_page(&detail, 0, 1, None, &by_num));
+
+        // Match by anchor_page fallback when name/number are absent.
+        let mut by_page = thread("thr_d3", false, None, Some(1000), false, false);
+        by_page.anchor_path = "diagram.json".into();
+        by_page.anchor_page = Some("Auth Flow".into());
+        assert_eq!(match_diagram_page_index(&pages, &by_page), Some(1));
+
+        // Out-of-range page numbers and missing anchors are not locatable or matched.
+        let mut out_of_range = thread("thr_d4", false, None, Some(1000), false, false);
+        out_of_range.anchor_page_number = Some(9);
+        assert_eq!(match_diagram_page_index(&pages, &out_of_range), None);
+        assert!(!can_locate_thread(&detail, None, &out_of_range));
+        assert!(!thread_matches_current_page(
+            &detail,
+            0,
+            0,
+            None,
+            &out_of_range
+        ));
+
+        let mut missing = by_name.clone();
+        missing.anchor_missing = true;
+        assert_eq!(match_diagram_page_index(&pages, &missing), None);
+        assert!(!can_locate_thread(&detail, None, &missing));
     }
 }

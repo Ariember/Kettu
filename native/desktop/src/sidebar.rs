@@ -206,6 +206,10 @@ enum SidebarPopup {
         project: String,
         pos: Point<Pixels>,
     },
+    Reminder {
+        session_index: usize,
+        pos: Point<Pixels>,
+    },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -412,6 +416,7 @@ impl SidebarState {
                 SidebarPopup::Project { .. }
                     | SidebarPopup::ProjectGroup { .. }
                     | SidebarPopup::PinnedSort { .. }
+                    | SidebarPopup::Reminder { .. }
             )
         ) {
             self.popup = None;
@@ -1040,10 +1045,12 @@ impl Workbench {
                 .into_iter()
                 .filter_map(|item| item.task_id.as_deref())
                 .collect();
-            waiting = waiting.saturating_add(
-                self.live_tasks
-                    .attention_task_count_excluding(&covered_task_ids),
-            );
+            waiting = waiting
+                .saturating_add(
+                    self.live_tasks
+                        .attention_task_count_excluding(&covered_task_ids),
+                )
+                .saturating_add(self.live_reminders.due_count());
             unread = unread.saturating_add(self.live_inbox.unread_open_count());
             for task in self.live_tasks.sidebar_tasks() {
                 if task.unread && !covered_task_ids.contains(task.id) {
@@ -1294,6 +1301,7 @@ impl Workbench {
         let m = Metrics::new(window.scale_factor());
         let remote_workspace = self.is_remote_workspace();
 
+        self.schedule_live_reminders_initial_load(window, cx);
         let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
         let now = plan_ring::now_ms();
         let remote_away = remote_workspace
@@ -1350,7 +1358,12 @@ impl Workbench {
             self.live_inbox.unread_open_count(),
             self.live_tasks
                 .attention_task_count_excluding(&covered_task_ids),
-        );
+        )
+        .saturating_add(if self.live.is_some() {
+            self.live_reminders.due_count()
+        } else {
+            0
+        });
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
         let signed_in = demo_signed_in || (self.live.is_some() && self.live_account_signed_in());
@@ -1425,7 +1438,11 @@ impl Workbench {
                     real_indices.len(),
                     overview_waiting,
                     cx,
-                ));
+                ))
+                .when(self.page != Page::Overview, |el| {
+                    el.children(self.render_reminder_modal(window, cx))
+                        .children(self.render_reminder_undo_toast(window, cx))
+                });
         }
 
         // The absolute glide layer is the first child in the scroll handle.
@@ -1595,6 +1612,10 @@ impl Workbench {
                 overview_waiting,
                 cx,
             ))
+            .when(self.page != Page::Overview, |el| {
+                el.children(self.render_reminder_modal(window, cx))
+                    .children(self.render_reminder_undo_toast(window, cx))
+            })
     }
 
     fn set_hovered(&mut self, item: HoveredItem, hovered: bool, cx: &mut Context<Self>) {
@@ -3004,6 +3025,17 @@ impl Workbench {
         let is_pinned = sess.pinned;
         let is_running = session_is_running(sess);
         let session_prs = sess.live.prs();
+        let session_reminder = sess
+            .live
+            .session_key()
+            .and_then(|key| self.live_reminders.open_for_session(key))
+            .cloned();
+        let can_remind = self.live.is_some()
+            && self.services_ready()
+            && self.live_reminders.supported()
+            && sess.session_available()
+            && !sess.is_draft()
+            && sess.live.session_key().is_some();
         let has_pr_badge = !session_prs.is_empty();
         let has_branch = sess.branch && !has_pr_badge;
         let progress = sess.progress.filter(|&(_, total)| total > 0);
@@ -3459,6 +3491,27 @@ impl Workbench {
                     .flatten(),
                 |el, badge| el.child(div().ml(px(4.)).flex_shrink_0().child(badge)),
             )
+            .when_some(
+                (!renaming).then_some(session_reminder.as_ref()).flatten(),
+                |el, reminder| {
+                    el.child(div().ml(px(3.)).flex_shrink_0().child(
+                        rows::render_session_reminder_badge(
+                            SharedString::from(format!("sess-rem:{scope}:{index}")),
+                            reminder,
+                            t,
+                            move |this, window, cx| {
+                                this.sidebar.close_popups();
+                                this.sidebar.popup = Some(SidebarPopup::Reminder {
+                                    session_index: index,
+                                    pos: window.mouse_position(),
+                                });
+                                cx.notify();
+                            },
+                            cx,
+                        ),
+                    ))
+                },
+            )
             .when(use_inline_toggle && !renaming, |el| {
                 let key = key_for_toggle.clone();
                 el.child(
@@ -3543,6 +3596,32 @@ impl Workbench {
                                         cx.stop_propagation();
                                         this.sidebar.close_popups();
                                         this.open_session_worktree_remove(index, window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(can_remind, |actions| {
+                            actions.child(
+                                icon_btn(
+                                    SharedString::from(format!("sess-remind:{scope}:{index}")),
+                                    (24., 24.),
+                                    6.,
+                                    "Clock01Icon",
+                                    14.,
+                                    t.tr("Remind me later", "稍后提醒"),
+                                    t.c("shell-muted"),
+                                    chip,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.sidebar.close_popups();
+                                        this.sidebar.popup = Some(SidebarPopup::Reminder {
+                                            session_index: index,
+                                            pos: window.mouse_position(),
+                                        });
+                                        cx.notify();
                                     },
                                 )),
                             )
@@ -4831,6 +4910,147 @@ impl Workbench {
                             })
                             .children(plugin_items),
                     )
+            }
+            SidebarPopup::Reminder { session_index, pos } => {
+                let sess = self.sessions.get(session_index)?;
+                let session_key = sess.live.session_key().map(str::to_owned)?;
+                let existing = self.live_reminders.open_for_session(&session_key).cloned();
+                let now_ms = crate::reminders_live::now_millis();
+                let offset = crate::reminders_live::local_offset();
+                let presets = crate::reminders_live::available_presets(now_ms, offset);
+                let due_id = existing
+                    .as_ref()
+                    .filter(|r| r.status == crate::reminders_live::ReminderStatus::Due)
+                    .map(|r| r.id.clone());
+                let is_pending = existing
+                    .as_ref()
+                    .is_some_and(|r| r.status == crate::reminders_live::ReminderStatus::Pending);
+
+                let mut menu = card_shell("popup-reminder-menu", 232.0, cx).child(
+                    col()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("shell-faint"))
+                                .child(t.tr("Remind me later", "稍后提醒")),
+                        )
+                        .when_some(existing.as_ref(), |el, rem| {
+                            let when = crate::reminders_live::format_reminder_time(
+                                rem.at, now_ms, offset, t.zh,
+                            );
+                            let line = if t.zh {
+                                format!("{when} 提醒")
+                            } else {
+                                format!("Reminder: {when}")
+                            };
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(if due_id.is_some() {
+                                        t.c("attention-dot")
+                                    } else {
+                                        t.c("shell-muted")
+                                    })
+                                    .child(line),
+                            )
+                        }),
+                );
+
+                for (idx, target) in presets.into_iter().enumerate() {
+                    let sid = session_key.clone();
+                    let from_due = due_id.clone();
+                    let preset = target.preset;
+                    let clock = crate::reminders_live::format_short_clock(target.at, offset);
+                    menu = menu.child(self.render_popup_item(
+                        ("rem-menu-preset", idx),
+                        "Clock01Icon",
+                        preset.label(t),
+                        Some(clock),
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar.close_popups();
+                            this.set_session_reminder_preset(
+                                sid.clone(),
+                                preset,
+                                from_due.clone(),
+                                cx,
+                            );
+                        }),
+                    ));
+                }
+
+                let custom_sid = session_key.clone();
+                let custom_due = due_id.clone();
+                menu = menu.child(self.render_popup_item(
+                    "rem-menu-custom",
+                    "Calendar03Icon",
+                    t.tr("Custom…", "自定义…"),
+                    None,
+                    cx.listener(move |this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.open_reminder_modal(
+                            custom_sid.clone(),
+                            custom_due.clone(),
+                            window,
+                            cx,
+                        );
+                    }),
+                ));
+
+                if let Some(rid) = due_id {
+                    let open_sid = session_key.clone();
+                    let open_rid = rid.clone();
+                    let done_sid = session_key.clone();
+                    menu = menu
+                        .child(menu_divider(t))
+                        .child(self.render_popup_item(
+                            "rem-menu-open",
+                            "ArrowUpRight01Icon",
+                            t.tr("Open", "打开"),
+                            None,
+                            cx.listener(move |this, _, window, cx| {
+                                this.sidebar.close_popups();
+                                this.open_reminder_session(&open_sid, Some(&open_rid), window, cx);
+                            }),
+                        ))
+                        .child(self.render_popup_item(
+                            "rem-menu-done",
+                            "Tick02Icon",
+                            t.tr("Done", "完成"),
+                            None,
+                            cx.listener(move |this, _, _, cx| {
+                                this.sidebar.close_popups();
+                                this.complete_session_reminder(
+                                    done_sid.clone(),
+                                    rid.clone(),
+                                    crate::reminders_live::ReminderHow::Done,
+                                    cx,
+                                );
+                            }),
+                        ));
+                } else if is_pending {
+                    let cancel_sid = session_key;
+                    menu = menu.child(menu_divider(t)).child(self.render_popup_item(
+                        "rem-menu-cancel",
+                        "Cancel01Icon",
+                        t.tr("Cancel reminder", "取消提醒"),
+                        None,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar.close_popups();
+                            this.cancel_session_reminder(cancel_sid.clone(), cx);
+                        }),
+                    ));
+                }
+
+                anchored()
+                    .position(pos)
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu)
             }
         };
 

@@ -643,11 +643,11 @@ pub(super) struct GlobalState {
     pub(super) rows: Vec<GlobalRow>,
 }
 
-fn workspace_remote_query_for<'a>(
+fn workspace_remote_query_for(
     scope: GlobalScope,
-    trimmed: &'a str,
+    trimmed: &str,
     include_local: bool,
-) -> Option<(&'static str, &'a str)> {
+) -> Option<(&'static str, &str)> {
     match scope {
         GlobalScope::All => {
             if !trimmed.is_empty() {

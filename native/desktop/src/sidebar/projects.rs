@@ -2,6 +2,7 @@
 //! folder health/status badges, and live project menu items.
 pub(crate) mod edit_dialog;
 pub(crate) mod edit_model;
+pub(crate) mod folder_change;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -324,6 +325,7 @@ pub(crate) struct SidebarProjectsState {
     pub(crate) collapsed_groups: HashSet<String>,
     pub(crate) confirm_archive: Option<ArchiveConfirmState>,
     pub(crate) edit_dialog: Option<edit_dialog::EditProjectDialogState>,
+    pub(crate) folder_change: folder_change::FolderChangeState,
     pub(super) editor: Option<ProjectEditor>,
     editor_sub: Option<Subscription>,
 }
@@ -338,6 +340,7 @@ impl SidebarProjectsState {
         self.meta.disconnect();
         self.confirm_archive = None;
         self.edit_dialog = None;
+        self.folder_change.disconnect();
         self.close_editor();
     }
 
@@ -458,7 +461,12 @@ fn pinned_sort_label(mode: LivePinnedSort, t: Theme) -> &'static str {
 
 impl Workbench {
     pub(super) fn schedule_live_projects_load(&self, cx: &mut Context<Self>) {
-        if !self.services_ready() || !self.sidebar.projects.meta.needs_initial_load() {
+        let needs_meta = self.sidebar.projects.meta.needs_initial_load();
+        let needs_folder_change = self.sidebar.projects.folder_change.needs_initial_load();
+        if !self.services_ready() || (!needs_meta && !needs_folder_change) {
+            return;
+        }
+        if self.sidebar.projects.meta.load_scheduled.get() {
             return;
         }
         self.sidebar.projects.meta.load_scheduled.set(true);
@@ -466,8 +474,13 @@ impl Workbench {
         cx.defer(move |cx| {
             let _ = view.update(cx, |this, cx| {
                 this.sidebar.projects.meta.load_scheduled.set(false);
-                if this.services_ready() && this.sidebar.projects.meta.needs_initial_load() {
-                    this.load_live_projects_meta(cx);
+                if this.services_ready() {
+                    if this.sidebar.projects.meta.needs_initial_load() {
+                        this.load_live_projects_meta(cx);
+                    }
+                    if this.sidebar.projects.folder_change.needs_initial_load() {
+                        this.load_live_folder_change(cx);
+                    }
                 }
             });
         });
@@ -739,6 +752,7 @@ impl Workbench {
         if self.live.is_none() {
             return scroller;
         }
+        scroller = self.append_folder_change_sidebar_banner(scroller, m, child_ix, cx);
         let t = self.theme;
         let meta = &self.sidebar.projects.meta;
 
@@ -1676,7 +1690,9 @@ impl Workbench {
             let path_edit = project_key.to_owned();
             let path_settings = project_key.to_owned();
             let path_worktrees = project_key.to_owned();
+            let path_change_folder = project_key.to_owned();
             let current_name = live.project_name(project_key).to_owned();
+            let folder_changing = self.sidebar.projects.folder_change.is_in_progress();
             items.push(
                 self.render_popup_item(
                     "proj-menu-edit",
@@ -1699,6 +1715,23 @@ impl Workbench {
                     cx.listener(move |this, _, window, cx| {
                         this.sidebar.close_popups();
                         this.open_project_config(path_settings.clone(), window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+            items.push(
+                self.render_popup_item(
+                    "proj-menu-change-folder",
+                    "FolderOpenIcon",
+                    if folder_changing {
+                        t.tr("Changing folder…", "正在更换文件夹…")
+                    } else {
+                        t.tr("Change folder…", "更改文件夹…")
+                    },
+                    None,
+                    cx.listener(move |this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.pick_project_change_folder(path_change_folder.clone(), window, cx);
                     }),
                 )
                 .into_any_element(),

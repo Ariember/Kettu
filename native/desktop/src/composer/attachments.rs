@@ -1330,7 +1330,7 @@ mod tests {
         // Restore atomically swaps current text into `returned` and brings back the quote chip.
         let (restored_text, _) = state.restore_next("新草稿".into(), Vec::new()).unwrap();
         assert_eq!(restored_text, "请解释原因");
-        assert_eq!(state.quotes.items(), &[quote.clone()]);
+        assert_eq!(state.quotes.items(), std::slice::from_ref(&quote));
 
         // Swapping back restores "新草稿" and puts the quote draft back into `returned`.
         let (swapped_text, _) = state.restore_next("请解释原因".into(), Vec::new()).unwrap();

@@ -7,11 +7,11 @@ use crate::{
 };
 
 use super::{
-    LanguagePref,
+    CloseBehavior, LanguagePref,
     controls::{
-        card, cn_flag, first_group_head, group_head, inline_select_menu, inline_select_menu_lead,
-        page_header, secondary_btn_small, segmented, select_trigger, select_trigger_lead,
-        setting_row, switch_btn, us_flag,
+        card, cn_flag, first_group_head, group_head, inline_select_menu,
+        inline_select_menu_enabled, inline_select_menu_lead, page_header, secondary_btn_small,
+        segmented, select_trigger, select_trigger_lead, setting_row, switch_btn, us_flag,
     },
 };
 
@@ -45,13 +45,188 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
 
     let login_available = this.login_item_available();
     let remote_locks_tray = this.background_required();
-    let tray_desc = if cfg!(target_os = "macos") {
-        t.setting("general.background.descriptionMac")
-    } else if cfg!(target_os = "windows") {
-        t.setting("general.background.descriptionWindows")
+    let tray_available =
+        this.settings.tray_icon_visible && (this.live.is_none() || this.tray_supported());
+    let close_choice = CloseBehavior::effective(
+        this.settings.keep_in_tray,
+        this.settings.minimize_on_close,
+        tray_available,
+        remote_locks_tray,
+    );
+    let tray_note = if cfg!(target_os = "windows") {
+        t.setting("general.closeWindow.trayNote")
     } else {
-        t.setting("general.background.descriptionLinux")
+        t.setting("general.closeWindow.trayNoteLinux")
     };
+    let close_opts = [
+        (
+            CloseBehavior::Quit,
+            CloseBehavior::Quit.label(t),
+            remote_locks_tray.then(|| t.setting("general.closeWindow.remoteNote")),
+        ),
+        (
+            CloseBehavior::Hide,
+            CloseBehavior::Hide.label(t),
+            (!tray_available).then_some(tray_note),
+        ),
+        (
+            CloseBehavior::Minimize,
+            CloseBehavior::Minimize.label(t),
+            None,
+        ),
+    ];
+
+    let startup_card = card(t, false)
+        .child(setting_row(
+            t,
+            "general-launch-login",
+            flashed,
+            true,
+            t.setting("general.openAtLogin.name"),
+            // The preview has no login-item API. Electron shows the regular
+            // explanation while that status is unknown.
+            Some(if !login_available && this.live.is_some() {
+                t.setting("general.openAtLogin.unavailable")
+            } else if this.login_item_read_failed() {
+                t.tr(
+                    "Unable to read the system login item. Reopen General to retry.",
+                    "无法读取系统登录项，请重新打开「通用」重试。",
+                )
+            } else {
+                t.setting("general.openAtLogin.description")
+            }),
+            switch_btn(
+                t,
+                "sw-launch-login",
+                this.login_item_checked(),
+                !login_available || this.login_item_busy(),
+                cx,
+                |this, _, cx| this.toggle_login_item(cx),
+            )
+            .when(!login_available, |switch| {
+                let hint = t.setting("general.openAtLogin.unavailable");
+                switch.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+                })
+            }),
+        ))
+        .child(setting_row(
+            t,
+            "general-restore-session",
+            flashed,
+            false,
+            t.setting("general.restore.name"),
+            Some(t.setting("general.restore.description")),
+            switch_btn(
+                t,
+                "sw-restore-session",
+                this.settings.restore_last_session,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.restore_last_session = !this.settings.restore_last_session;
+                    cx.notify();
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "general-auto-resume",
+            flashed,
+            false,
+            t.setting("general.autoResumeAfterUpdate.name"),
+            Some(t.setting("general.autoResumeAfterUpdate.description")),
+            switch_btn(
+                t,
+                "sw-auto-resume",
+                this.settings.auto_resume_after_update,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.auto_resume_after_update =
+                        !this.settings.auto_resume_after_update;
+                    cx.notify();
+                },
+            ),
+        ));
+    let startup_card = if cfg!(target_os = "macos") {
+        startup_card.child(setting_row(
+            t,
+            "general-keep-tray",
+            flashed,
+            false,
+            t.setting("general.background.name"),
+            Some(t.setting("general.background.descriptionMac")),
+            switch_btn(
+                t,
+                "sw-keep-tray",
+                this.settings.keep_in_tray || remote_locks_tray,
+                remote_locks_tray || (this.live.is_some() && !this.tray_supported()),
+                cx,
+                |this, _, cx| {
+                    this.settings.keep_in_tray = !this.settings.keep_in_tray;
+                    cx.notify();
+                },
+            ),
+        ))
+    } else {
+        startup_card
+            .child(setting_row(
+                t,
+                "general-close-window",
+                flashed,
+                false,
+                t.setting("general.closeWindow.name"),
+                Some(t.setting("general.closeWindow.description")),
+                select_trigger(
+                    t,
+                    "menu-general-close-window",
+                    open_menu,
+                    None,
+                    close_choice.label(t),
+                    cx,
+                ),
+            ))
+            .when(open_menu == Some("menu-general-close-window"), |el| {
+                el.child(inline_select_menu_enabled(
+                    t,
+                    "menu-general-close-window-opt",
+                    close_choice,
+                    &close_opts,
+                    move |opt| match opt {
+                        CloseBehavior::Quit => !remote_locks_tray,
+                        CloseBehavior::Hide => tray_available,
+                        CloseBehavior::Minimize => true,
+                    },
+                    cx,
+                    move |this, choice, _, cx| {
+                        this.settings.keep_in_tray = choice != CloseBehavior::Quit;
+                        this.settings.minimize_on_close = choice == CloseBehavior::Minimize;
+                        this.sync_live_settings(cx);
+                        cx.notify();
+                    },
+                ))
+            })
+    };
+    let startup_card = startup_card.child(setting_row(
+        t,
+        "general-confirm-quit",
+        flashed,
+        false,
+        t.setting("general.confirmQuit.name"),
+        Some(t.setting("general.confirmQuit.description")),
+        switch_btn(
+            t,
+            "sw-confirm-quit",
+            this.settings.confirm_quit,
+            false,
+            cx,
+            |this, _, cx| {
+                this.settings.confirm_quit = !this.settings.confirm_quit;
+                cx.notify();
+            },
+        ),
+    ));
 
     col()
         .child(page_header(
@@ -111,127 +286,27 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
             None,
             None,
         ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "general-launch-login",
-                    flashed,
-                    true,
-                    t.setting("general.openAtLogin.name"),
-                    // The preview has no login-item API. Electron shows the regular
-                    // explanation while that status is unknown.
-                    Some(if !login_available && this.live.is_some() {
-                        t.setting("general.openAtLogin.unavailable")
-                    } else if this.login_item_read_failed() {
-                        t.tr(
-                            "Unable to read the system login item. Reopen General to retry.",
-                            "无法读取系统登录项，请重新打开「通用」重试。",
-                        )
-                    } else {
-                        t.setting("general.openAtLogin.description")
-                    }),
-                    switch_btn(
-                        t,
-                        "sw-launch-login",
-                        this.login_item_checked(),
-                        !login_available || this.login_item_busy(),
-                        cx,
-                        |this, _, cx| this.toggle_login_item(cx),
-                    )
-                    .when(!login_available, |switch| {
-                        let hint = t.setting("general.openAtLogin.unavailable");
-                        switch.tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
-                        })
-                    }),
-                ))
-                .child(setting_row(
-                    t,
-                    "general-restore-session",
-                    flashed,
-                    false,
-                    t.setting("general.restore.name"),
-                    Some(t.setting("general.restore.description")),
-                    switch_btn(
-                        t,
-                        "sw-restore-session",
-                        this.settings.restore_last_session,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.restore_last_session =
-                                !this.settings.restore_last_session;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "general-auto-resume",
-                    flashed,
-                    false,
-                    t.setting("general.autoResumeAfterUpdate.name"),
-                    Some(t.setting("general.autoResumeAfterUpdate.description")),
-                    switch_btn(
-                        t,
-                        "sw-auto-resume",
-                        this.settings.auto_resume_after_update,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.auto_resume_after_update =
-                                !this.settings.auto_resume_after_update;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "general-keep-tray",
-                    flashed,
-                    false,
-                    t.setting("general.background.name"),
-                    Some(tray_desc),
-                    switch_btn(
-                        t,
-                        "sw-keep-tray",
-                        this.settings.keep_in_tray || remote_locks_tray,
-                        remote_locks_tray || (this.live.is_some() && !this.tray_supported()),
-                        cx,
-                        |this, _, cx| {
-                            this.settings.keep_in_tray = !this.settings.keep_in_tray;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "general-confirm-quit",
-                    flashed,
-                    false,
-                    t.setting("general.confirmQuit.name"),
-                    Some(t.setting("general.confirmQuit.description")),
-                    switch_btn(
-                        t,
-                        "sw-confirm-quit",
-                        this.settings.confirm_quit,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.confirm_quit = !this.settings.confirm_quit;
-                            cx.notify();
-                        },
-                    ),
-                )),
-        )
+        .child(startup_card)
         .when(remote_locks_tray, |page| {
             page.child(
                 div()
                     .mt(px(8.))
                     .text_size(px(t.ui - 1.))
                     .text_color(t.c("shell-muted"))
-                    .child(t.setting("general.background.lockedByRemote")),
+                    .child(if cfg!(target_os = "macos") {
+                        t.setting("general.background.lockedByRemote")
+                    } else {
+                        t.setting("general.closeWindow.remoteNote")
+                    }),
+            )
+        })
+        .when(!cfg!(target_os = "macos") && !tray_available, |page| {
+            page.child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(tray_note),
             )
         })
 }
@@ -928,8 +1003,50 @@ pub(crate) use notifications::render_notifications_page;
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_thinking_mode, sidebar_page_pill_visible, thinking_mode_options};
+    use super::{
+        CloseBehavior, normalize_thinking_mode, sidebar_page_pill_visible, thinking_mode_options,
+    };
     use crate::{Page, sidebar::SIDEBAR_PAGES, ui::Theme};
+
+    #[test]
+    fn close_behavior_matches_shared_three_way_semantics() {
+        // Default (background=false, remote=false) quits even when minimizeOnClose is set.
+        assert_eq!(
+            CloseBehavior::effective(false, false, true, false),
+            CloseBehavior::Quit
+        );
+        assert_eq!(
+            CloseBehavior::effective(false, true, true, false),
+            CloseBehavior::Quit
+        );
+        // Background + tray hides; background + minimizeOnClose minimizes.
+        assert_eq!(
+            CloseBehavior::effective(true, false, true, false),
+            CloseBehavior::Hide
+        );
+        assert_eq!(
+            CloseBehavior::effective(true, true, true, false),
+            CloseBehavior::Minimize
+        );
+        // Missing tray icon falls back to minimize so the user is never stranded.
+        assert_eq!(
+            CloseBehavior::effective(true, false, false, false),
+            CloseBehavior::Minimize
+        );
+        // Remote access prevents quitting and falls back to hide or minimize.
+        assert_eq!(
+            CloseBehavior::effective(false, false, true, true),
+            CloseBehavior::Hide
+        );
+        assert_eq!(
+            CloseBehavior::effective(false, true, true, true),
+            CloseBehavior::Minimize
+        );
+        assert_eq!(
+            CloseBehavior::effective(false, false, false, true),
+            CloseBehavior::Minimize
+        );
+    }
 
     #[test]
     fn live_sidebar_pills_show_only_persisted_live_pages() {

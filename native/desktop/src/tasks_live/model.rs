@@ -94,7 +94,13 @@ pub(super) struct StepPick {
 pub(super) struct TaskStepSummary {
     pub(super) id: String,
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) prefix: Option<String>,
+    #[serde(default)]
+    pub(super) mode: Option<StepMode>,
     pub(super) state: StepState,
+    #[serde(default)]
+    pub(super) question: Option<String>,
     pub(super) rounds: usize,
 }
 
@@ -114,6 +120,8 @@ pub(super) struct TaskSummary {
     pub(super) step_total: usize,
     pub(super) step_done: usize,
     pub(super) needs_you: bool,
+    #[serde(default)]
+    pub(super) need_kinds: Vec<String>,
     pub(super) error: bool,
     #[serde(default)]
     pub(super) running: bool,
@@ -133,6 +141,25 @@ pub(super) struct TaskSummary {
     pub(super) updated_at: i64,
     #[serde(default)]
     pub(super) steps: Vec<TaskStepSummary>,
+}
+
+impl TaskSummary {
+    pub(super) fn active_question(&self) -> Option<&str> {
+        if self.status != TaskStatus::Running {
+            return None;
+        }
+        self.steps.iter().find_map(|s| {
+            s.question
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+        })
+    }
+
+    pub(super) fn has_question_need(&self) -> bool {
+        self.status == TaskStatus::Running
+            && (self.need_kinds.iter().any(|k| k == "question") || self.active_question().is_some())
+    }
 }
 
 /// Running Workflow task attributed to a Bot's chat or work session (`from.sessionId`).
@@ -278,6 +305,12 @@ pub(super) struct RoundView {
     #[serde(default)]
     pub(super) stuck: Option<RoundStuck>,
     #[serde(default)]
+    pub(super) asking: bool,
+    #[serde(default)]
+    pub(super) awaiting_user: bool,
+    #[serde(default)]
+    pub(super) question: Option<String>,
+    #[serde(default)]
     pub(super) paused_by_circuit_breaker: bool,
     #[serde(default)]
     pub(super) user_input: Option<RoundUserInput>,
@@ -332,6 +365,8 @@ pub(super) enum TaskNeed {
         session_id: String,
         #[serde(default, rename = "hostName")]
         host_name: Option<String>,
+        #[serde(default)]
+        question: Option<String>,
     },
     Blocked {
         #[serde(rename = "stepId")]
@@ -1037,6 +1072,17 @@ impl State {
             .is_some_and(|t| !t.archived && t.status == TaskStatus::Running && t.needs_you)
     }
 
+    pub(crate) fn task_has_question(&self, id: &str) -> bool {
+        self.summary_by_id(id)
+            .is_some_and(|t| !t.archived && t.has_question_need())
+    }
+
+    pub(crate) fn task_question(&self, id: &str) -> Option<&str> {
+        self.summary_by_id(id)
+            .filter(|t| !t.archived)
+            .and_then(TaskSummary::active_question)
+    }
+
     pub(crate) fn task_is_error(&self, id: &str) -> bool {
         self.summary_by_id(id)
             .is_some_and(|t| !t.archived && t.status == TaskStatus::Running && t.error)
@@ -1087,6 +1133,7 @@ impl State {
         let task = self.summary_by_id(id)?;
         Some(match task.status {
             TaskStatus::Running if task.error => t.tr("Error", "异常"),
+            TaskStatus::Running if task.has_question_need() => t.tr("Question", "等待回答"),
             TaskStatus::Running if task.needs_you => t.tr("Needs you", "等你处理"),
             TaskStatus::Running => t.tr("Running", "运行中"),
             TaskStatus::Done => t.tr("Done", "已完成"),
@@ -1519,7 +1566,8 @@ impl State {
                                 entries: resp.entries,
                             });
                             return ReceiveOutcome::Updated {
-                                reload_detail: None,
+                                reload_detail: (pending.kind == StepSessionRequestKind::Prompt)
+                                    .then_some(pending.task_id),
                                 clear_inputs: false,
                                 notice: None,
                             };
@@ -2633,6 +2681,7 @@ mod tests {
                     step_total: 2,
                     step_done: 1,
                     needs_you,
+                    need_kinds: Vec::new(),
                     error,
                     running: status == TaskStatus::Running && !needs_you && !error,
                     branch: Some("main".into()),
@@ -2648,12 +2697,17 @@ mod tests {
                         TaskStepSummary {
                             id: "s1".into(),
                             name: "Build".into(),
+                            prefix: None,
+                            mode: None,
                             state: StepState::Done,
+                            question: None,
                             rounds: 1,
                         },
                         TaskStepSummary {
                             id: "s2".into(),
                             name: "Review".into(),
+                            prefix: None,
+                            mode: None,
                             state: if error {
                                 StepState::Error
                             } else if needs_you {
@@ -2661,6 +2715,7 @@ mod tests {
                             } else {
                                 StepState::Running
                             },
+                            question: None,
                             rounds: 1,
                         },
                     ],
@@ -3051,5 +3106,109 @@ mod tests {
         assert_eq!(linked[0].branch, Some("release/v2"));
         assert!(linked[0].needs_you);
         assert!(linked[0].running);
+    }
+
+    #[test]
+    fn deserializes_question_awaiting_user_and_need_kinds_with_defaults() {
+        let mut raw = sample_view("t-q", "running");
+        raw["needKinds"] = json!(["question"]);
+        raw["steps"] = json!([
+            {
+                "id": "plan",
+                "name": "Plan",
+                "prefix": "01 Plan",
+                "mode": "collab",
+                "state": "needs_you",
+                "question": "Which database should we target?",
+                "rounds": 1
+            }
+        ]);
+        raw["rounds"] = json!([
+            {
+                "id": "r-q-1",
+                "stepId": "plan",
+                "n": 1,
+                "state": "working",
+                "queuedAt": 1000,
+                "sessionId": "sess-q-1",
+                "asking": true,
+                "awaitingUser": true,
+                "question": "Which database should we target?",
+                "pausedByCircuitBreaker": false
+            },
+            {
+                "id": "r-legacy",
+                "stepId": "plan",
+                "n": 2,
+                "state": "working",
+                "queuedAt": 2000
+            }
+        ]);
+        raw["needs"] = json!([
+            {
+                "kind": "asking",
+                "stepId": "plan",
+                "roundId": "r-q-1",
+                "sessionId": "sess-q-1",
+                "question": "Which database should we target?"
+            },
+            {
+                "kind": "asking",
+                "stepId": "plan",
+                "roundId": "r-legacy",
+                "sessionId": "sess-legacy"
+            }
+        ]);
+
+        let view: TaskView = serde_json::from_value(raw).expect("question task view");
+        assert_eq!(view.summary.need_kinds, vec!["question"]);
+        assert_eq!(view.summary.steps[0].prefix.as_deref(), Some("01 Plan"));
+        assert_eq!(view.summary.steps[0].mode, Some(StepMode::Collab));
+        assert_eq!(
+            view.summary.steps[0].question.as_deref(),
+            Some("Which database should we target?")
+        );
+        assert!(view.summary.has_question_need());
+        assert_eq!(
+            view.summary.active_question(),
+            Some("Which database should we target?")
+        );
+
+        assert!(view.rounds[0].asking);
+        assert!(view.rounds[0].awaiting_user);
+        assert_eq!(
+            view.rounds[0].question.as_deref(),
+            Some("Which database should we target?")
+        );
+        assert!(!view.rounds[1].asking);
+        assert!(!view.rounds[1].awaiting_user);
+        assert!(view.rounds[1].question.is_none());
+
+        assert!(matches!(
+            &view.needs[0],
+            TaskNeed::Asking {
+                question: Some(q),
+                ..
+            } if q == "Which database should we target?"
+        ));
+        assert!(matches!(
+            &view.needs[1],
+            TaskNeed::Asking { question: None, .. }
+        ));
+
+        let mut state = State::default();
+        state.upsert_summary(view.summary.clone());
+        assert!(state.task_has_question("t-q"));
+        assert_eq!(
+            state.task_question("t-q"),
+            Some("Which database should we target?")
+        );
+
+        // Non-running or archived tasks do not surface active questions.
+        let mut done_summary = view.summary;
+        done_summary.status = TaskStatus::Done;
+        state.upsert_summary(done_summary);
+        assert!(!state.task_has_question("t-q"));
+        assert!(state.task_question("t-q").is_none());
     }
 }

@@ -12,6 +12,7 @@ export const desktopFields = {
     'restoreLastSession',
     'openAtLogin',
     'background',
+    'minimizeOnClose',
     'trayIcon',
     'newSessionList',
     'confirmQuitWhileRunning',
@@ -74,6 +75,7 @@ export const desktopFields = {
     'fonts',
     'effortGlow',
     'effortStyle',
+    'effortTranslated',
     'reduceMotion',
   ],
   thread: [
@@ -101,6 +103,7 @@ export const desktopFields = {
     'routines',
     'botWork',
     'plugins',
+    'pluginKinds',
     'island',
     'islandStyle',
     'updates',
@@ -117,6 +120,6 @@ export const desktopFields = {
   usage: ['fromComputer', 'sidebar', 'limits', 'tokenUnit', 'indicators'],
   cloud: ['enabled', 'marketplaceCatalog'],
   cli: ['agents'],
-  remoteDesktop: ['defaultQuality', 'autoLockOnDisconnect', 'smartModifierMap'],
+  remoteDesktop: ['defaultQuality', 'autoLockOnDisconnect', 'smartModifierMap', 'shareClipboard'],
   onboarding: ['done', 'step'],
 } satisfies { [K in keyof SettingsFile]?: (keyof SettingsFile[K])[] }

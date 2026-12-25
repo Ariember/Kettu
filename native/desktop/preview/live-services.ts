@@ -51,6 +51,7 @@ import { ProvidersService } from './live-providers'
 import { QueueundoService } from './live-queueundo'
 import { RdService } from './live-rd'
 import { RecoveryService } from './live-recovery'
+import { RemindersService } from './live-reminders'
 import { RemoteHub, type RemoteTerminalPort } from './live-remote-hub'
 import { RemoteTerminalService } from './live-remote-terminal'
 import { TunnelsService, type LiveRemoteTunnelsOptions } from './live-remote-tunnels'
@@ -597,6 +598,8 @@ export class LiveServices {
         return new SessionsService(context, !this.remote ? runtime?.profile : undefined)
       case 'inbox':
         return new InboxService(context)
+      case 'reminders':
+        return new RemindersService(context)
       case 'artifacts':
         return new ArtifactsService(context, {
           runtimeRequest: runtime?.artifactRuntime,
@@ -1034,6 +1037,9 @@ export class LiveServices {
     if (!this.closing) {
       if (event.type === 'ssh.signInOffer' && this.runtime?.ssh && !this.instances.has('ssh')) {
         this.instances.set('ssh', this.create('ssh'))
+      }
+      if (event.type === 'reminder.changed' && !this.instances.has('reminders')) {
+        this.instances.set('reminders', this.create('reminders'))
       }
       this.sessionBrowser?.receive(event)
       for (const instance of this.instances.values()) instance.receive?.(event)

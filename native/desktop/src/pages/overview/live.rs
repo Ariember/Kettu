@@ -33,6 +33,10 @@ use crate::{
         action_btn, agent_display_name, chip_btn, empty_card, is_live_session, kbd_cap,
         kettu_checkbox, mix, pill_badge, seg_btn, seg_track, status_dot, surface_card,
     },
+    reminders_live::{
+        LastReplyState, ReminderHow, SessionReminder, available_presets, format_relative_ago,
+        format_reminder_time, format_short_clock, local_offset,
+    },
     session::Message,
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
@@ -68,6 +72,7 @@ pub(super) enum LiveFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LiveQueueKey {
     Permission(ReviewKey),
+    Reminder(String),
     Task(String),
     Bot(String),
     Routine(String),
@@ -76,6 +81,7 @@ pub(super) enum LiveQueueKey {
 
 enum LiveQueueEntry<'a> {
     Permission(LiveReviewItem),
+    Reminder(&'a SessionReminder),
     Task(&'a OverviewTaskCard),
     Bot(&'a OverviewBotAttention),
     Routine(&'a OverviewRoutineAttention),
@@ -86,6 +92,7 @@ impl LiveQueueEntry<'_> {
     fn key(&self) -> LiveQueueKey {
         match self {
             Self::Permission(item) => LiveQueueKey::Permission(item.key.clone()),
+            Self::Reminder(rem) => LiveQueueKey::Reminder(rem.id.clone()),
             Self::Task(task) => LiveQueueKey::Task(task.id.clone()),
             Self::Bot(att) => LiveQueueKey::Bot(att.key.clone()),
             Self::Routine(rt) => LiveQueueKey::Routine(rt.key.clone()),
@@ -99,6 +106,7 @@ impl LiveQueueEntry<'_> {
         }
         match self {
             Self::Permission(_) => filter == LiveFilter::Approval,
+            Self::Reminder(_) => filter == LiveFilter::Decision,
             Self::Task(task) => task_filter_bucket(task) == filter,
             Self::Bot(att) => att.filter_bucket() == filter,
             Self::Routine(_) => filter == LiveFilter::Approval,
@@ -529,6 +537,7 @@ impl Workbench {
     fn refresh_live_overview_sources(&mut self, cx: &mut Context<Self>) {
         self.refresh_live_inbox(cx);
         if self.services_ready() {
+            self.refresh_live_reminders(cx);
             self.refresh_live_tasks(cx);
             self.refresh_live_bots(cx);
             self.request_live_routines_list(cx);
@@ -537,6 +546,8 @@ impl Workbench {
 
     fn retry_failed_live_overview_sources(&mut self, cx: &mut Context<Self>) {
         let retry_inbox = self.live_inbox.error().is_some() || !self.live_inbox.loaded();
+        let retry_reminders =
+            self.live_reminders.error().is_some() || !self.live_reminders.loaded();
         let retry_tasks =
             self.live_tasks.list_error_code().is_some() || !self.live_tasks.is_loaded();
         let retry_bots =
@@ -544,6 +555,9 @@ impl Workbench {
         let retry_routines = self.live_routines.load_error.is_some() || !self.live_routines.loaded;
         if retry_inbox {
             self.refresh_live_inbox(cx);
+        }
+        if retry_reminders && self.services_ready() {
+            self.refresh_live_reminders(cx);
         }
         if retry_tasks && self.services_ready() {
             self.refresh_live_tasks(cx);
@@ -564,6 +578,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_live_inbox_loaded(cx);
+        self.ensure_live_reminders_loaded(cx);
         self.ensure_live_tasks_loaded(cx);
         self.ensure_live_bots_list(cx);
         self.ensure_live_routines_loaded(cx);
@@ -595,6 +610,24 @@ impl Workbench {
             .collect();
         let done_inbox: Vec<InboxItem> =
             self.live_inbox.done_items().into_iter().cloned().collect();
+        let due_reminders: Vec<SessionReminder> = self
+            .live_reminders
+            .due_reminders()
+            .into_iter()
+            .cloned()
+            .collect();
+        let pending_reminders: Vec<SessionReminder> = self
+            .live_reminders
+            .pending_reminders()
+            .into_iter()
+            .cloned()
+            .collect();
+        let done_reminders: Vec<SessionReminder> = self
+            .live_reminders
+            .done_reminders()
+            .into_iter()
+            .cloned()
+            .collect();
         let resolved_perms = self.collect_resolved_records();
         let running_tasks = self.collect_live_running_tasks();
         let attention_tasks = dedup_attention_tasks(&running_tasks, &open_inbox);
@@ -618,11 +651,12 @@ impl Workbench {
         );
 
         let pending_count = permissions.len()
+            + due_reminders.len()
             + attention_tasks.len()
             + bot_attention.len()
             + routine_attention.len()
             + open_inbox.len();
-        let resolved_count = done_inbox.len() + resolved_perms.len();
+        let resolved_count = done_inbox.len() + done_reminders.len() + resolved_perms.len();
         let loading_initial = (!self.live_inbox.loaded() && self.live_inbox.loading())
             || (!self.live_tasks.is_loaded() && self.live_tasks.is_list_loading());
         let has_initial_error = (!self.live_inbox.loaded() && self.live_inbox.error().is_some())
@@ -636,6 +670,7 @@ impl Workbench {
             .iter()
             .cloned()
             .map(LiveQueueEntry::Permission)
+            .chain(due_reminders.iter().map(LiveQueueEntry::Reminder))
             .chain(attention_tasks.iter().map(LiveQueueEntry::Task))
             .chain(bot_attention.iter().map(LiveQueueEntry::Bot))
             .chain(routine_attention.iter().map(LiveQueueEntry::Routine))
@@ -657,7 +692,8 @@ impl Workbench {
             .iter()
             .filter_map(|k| match k {
                 LiveQueueKey::Permission(rk) => Some(rk.clone()),
-                LiveQueueKey::Task(_)
+                LiveQueueKey::Reminder(_)
+                | LiveQueueKey::Task(_)
                 | LiveQueueKey::Bot(_)
                 | LiveQueueKey::Routine(_)
                 | LiveQueueKey::Inbox(_) => None,
@@ -688,12 +724,16 @@ impl Workbench {
             .reply_inputs
             .retain(|(id, _)| open_inbox.iter().any(|item| &item.id == id));
 
-        if active_tab == OverviewTab::Review
-            && self.pages.overview.batch_selected.is_empty()
-            && let Some(LiveQueueKey::Inbox(item_id)) = &current_selected
-            && let Some(item) = open_inbox.iter().find(|i| &i.id == item_id)
-        {
-            self.ensure_live_inbox_input(&item.id, item.view_mode(), window, cx);
+        if active_tab == OverviewTab::Review && self.pages.overview.batch_selected.is_empty() {
+            if let Some(LiveQueueKey::Inbox(item_id)) = &current_selected
+                && let Some(item) = open_inbox.iter().find(|i| &i.id == item_id)
+            {
+                self.ensure_live_inbox_input(&item.id, item.view_mode(), window, cx);
+            } else if let Some(LiveQueueKey::Reminder(rem_id)) = &current_selected
+                && let Some(rem) = due_reminders.iter().find(|r| &r.id == rem_id)
+            {
+                self.ensure_reminder_last_reply(&rem.session_id, cx);
+            }
         }
 
         let ready = self.services_ready();
@@ -729,6 +769,7 @@ impl Workbench {
         let body = match active_tab {
             OverviewTab::Review => self.render_live_review_desk(
                 &permissions,
+                &due_reminders,
                 &attention_tasks,
                 &bot_attention,
                 &routine_attention,
@@ -740,13 +781,16 @@ impl Workbench {
             OverviewTab::Panorama => self.render_live_panorama(
                 pending_count,
                 &running_tasks,
+                &pending_reminders,
                 &routine_attention,
                 &open_inbox,
                 &done_inbox,
                 width,
                 cx,
             ),
-            OverviewTab::Done => self.render_live_resolved(&done_inbox, &resolved_perms, width, cx),
+            OverviewTab::Done => {
+                self.render_live_resolved(&done_inbox, &done_reminders, &resolved_perms, width, cx)
+            }
         };
 
         col()
@@ -756,6 +800,8 @@ impl Workbench {
             .overflow_hidden()
             .child(topbar)
             .child(body)
+            .children(self.render_reminder_modal(window, cx))
+            .children(self.render_reminder_undo_toast(window, cx))
             .into_any_element()
     }
 
@@ -885,6 +931,7 @@ impl Workbench {
         }
 
         let refreshing = self.live_inbox.loading()
+            || self.live_reminders.loading()
             || self.live_tasks.is_list_loading()
             || self.live_bots.is_loading()
             || self.live_routines.is_list_loading();
@@ -1088,6 +1135,7 @@ impl Workbench {
     fn render_live_review_desk(
         &self,
         permissions: &[LiveReviewItem],
+        due_reminders: &[SessionReminder],
         attention_tasks: &[OverviewTaskCard],
         bot_attention: &[OverviewBotAttention],
         routine_attention: &[OverviewRoutineAttention],
@@ -1099,6 +1147,7 @@ impl Workbench {
         let t = self.theme;
         let banner = self.render_live_status_banner(cx);
         let total = permissions.len()
+            + due_reminders.len()
             + attention_tasks.len()
             + bot_attention.len()
             + routine_attention.len()
@@ -1251,6 +1300,7 @@ impl Workbench {
             .iter()
             .cloned()
             .map(LiveQueueEntry::Permission)
+            .chain(due_reminders.iter().map(LiveQueueEntry::Reminder))
             .chain(attention_tasks.iter().map(LiveQueueEntry::Task))
             .chain(bot_attention.iter().map(LiveQueueEntry::Bot))
             .chain(routine_attention.iter().map(LiveQueueEntry::Routine))
@@ -1278,6 +1328,9 @@ impl Workbench {
             match entry {
                 LiveQueueEntry::Permission(perm) => {
                     self.render_review_stage(perm, drawer_open, inline_drawer, compact, cx)
+                }
+                LiveQueueEntry::Reminder(rem) => {
+                    self.render_live_reminder_stage(rem, now_ms, compact, cx)
                 }
                 LiveQueueEntry::Task(task) => {
                     self.render_live_task_stage(task, drawer_open, inline_drawer, compact, cx)
@@ -1341,7 +1394,12 @@ impl Workbench {
                     Some(LiveQueueEntry::Inbox(item)) => {
                         desk = desk.child(self.render_live_inbox_context_drawer(item, false, cx));
                     }
-                    Some(LiveQueueEntry::Bot(_) | LiveQueueEntry::Routine(_)) | None => {}
+                    Some(
+                        LiveQueueEntry::Reminder(_)
+                        | LiveQueueEntry::Bot(_)
+                        | LiveQueueEntry::Routine(_),
+                    )
+                    | None => {}
                 }
             }
             desk.into_any_element()
@@ -1765,6 +1823,90 @@ impl Workbench {
                                     .truncate()
                                     .child(sub),
                             ),
+                    );
+                }
+                LiveQueueEntry::Reminder(rem) => {
+                    let rem_id = rem.id.clone();
+                    let session_title = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.live.session_key() == Some(rem.session_id.as_str()))
+                        .map(|s| s.title.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| t.tr("Untitled session", "未命名会话").to_owned());
+                    let due_ts = rem.due_at.unwrap_or(rem.at);
+                    let ago = format_relative_ago(due_ts, now_ms, t.zh);
+                    let came_due = if t.zh {
+                        format!("{ago}到点")
+                    } else {
+                        format!("due {ago}")
+                    };
+                    list = list.child(
+                        col()
+                            .id(("ov-live-q-item", i))
+                            .flex_shrink_0()
+                            .p(px(11.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if selected {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if selected {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.overview.batch_selected.clear();
+                                this.pages.overview.live.selected =
+                                    Some(LiveQueueKey::Reminder(rem_id.clone()));
+                                cx.notify();
+                            }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(6.0))
+                                            .child(icon("Clock01Icon", 14.0, t.c("attention-dot")))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(came_due),
+                                            ),
+                                    )
+                                    .child(pill_badge(
+                                        t.tr("Remind me later", "稍后提醒"),
+                                        t.c("warning-tint"),
+                                        t.c("warning"),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(session_title),
+                            )
+                            .when_some(rem.note.as_ref(), |el, note| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("text-secondary"))
+                                        .truncate()
+                                        .child(note.clone()),
+                                )
+                            }),
                     );
                 }
                 LiveQueueEntry::Routine(rt) => {
@@ -2320,6 +2462,298 @@ impl Workbench {
             .px(px(if compact { 16.0 } else { 28.0 }))
             .py(px(if compact { 14.0 } else { 24.0 }))
             .child(content)
+            .into_any_element()
+    }
+
+    fn render_live_reminder_stage(
+        &self,
+        rem: &SessionReminder,
+        now_ms: i64,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let offset = local_offset();
+        let ready = self.services_ready();
+        let busy = self.live_reminders.busy();
+        let sess = self
+            .sessions
+            .iter()
+            .find(|s| s.live.session_key() == Some(rem.session_id.as_str()));
+        let session_title = sess
+            .map(|s| s.title.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| t.tr("Untitled session", "未命名会话").to_owned());
+        let agent_mark = sess.map_or("CodexMark", |s| s.agent);
+        let project_name = sess
+            .map(|s| {
+                if let Some(live) = &self.live {
+                    live.project_name(&s.project).to_owned()
+                } else {
+                    s.project.clone()
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| t.tr("No project", "无项目").to_owned());
+        let state_label = match sess {
+            Some(s) if s.waiting => t.tr("Waiting for your answer", "等你回答"),
+            Some(s) if s.running => t.tr("Working", "正在工作"),
+            Some(s) if s.live.error.is_some() => t.tr("Something went wrong", "出错了"),
+            _ => t.tr(
+                "Idle. The reminder did not start any work",
+                "空闲，提醒没有让它开始工作",
+            ),
+        };
+
+        let due_ts = rem.due_at.unwrap_or(rem.at);
+        let ago = format_relative_ago(due_ts, now_ms, t.zh);
+        let came_due = if t.zh {
+            format!("{ago}到点")
+        } else {
+            format!("due {ago}")
+        };
+        let when_lbl = format_reminder_time(rem.at, now_ms, offset, t.zh);
+        let set_lbl = format_relative_ago(rem.set_at, now_ms, t.zh);
+        let time_set_lbl = if t.zh {
+            format!("{when_lbl}，{set_lbl} 设的")
+        } else {
+            format!("{when_lbl}, set {set_lbl}")
+        };
+
+        let last_reply = self.live_reminders.last_reply_state(&rem.session_id);
+        let presets = available_presets(now_ms, offset);
+        let open_sid = rem.session_id.clone();
+        let open_rid = rem.id.clone();
+        let done_sid = rem.session_id.clone();
+        let done_rid = rem.id.clone();
+        let custom_sid = rem.session_id.clone();
+        let custom_rid = rem.id.clone();
+
+        let card = surface_card(t)
+            .p(px(if compact { 16.0 } else { 22.0 }))
+            .gap(px(16.0))
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(pill_badge(
+                                t.tr("Remind me later", "稍后提醒"),
+                                t.c("warning-tint"),
+                                t.c("warning"),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(came_due),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(time_set_lbl),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(10.0))
+                    .child(icon(agent_mark, 18.0, agent_mark_color(agent_mark, t)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("fill-ink"))
+                                    .whitespace_normal()
+                                    .child(session_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(format!("{project_name} · {state_label}")),
+                            ),
+                    ),
+            )
+            .when_some(rem.note.as_ref(), |el, note| {
+                el.child(
+                    col()
+                        .p(px(12.0))
+                        .gap(px(4.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .bg(t.c("bg-subtle"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("text-tertiary"))
+                                .child(t.tr("Your note", "你的备注")),
+                        )
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(t.c("text-primary"))
+                                .child(note.clone()),
+                        ),
+                )
+            })
+            .child(
+                col()
+                    .p(px(12.0))
+                    .gap(px(4.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .bg(t.c("bg-app"))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("It last said", "它最后说")),
+                    )
+                    .child(match last_reply {
+                        Some(LastReplyState::Loaded(Some(text))) => div()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(text.clone()),
+                        Some(LastReplyState::Loaded(None)) => div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-tertiary"))
+                            .child(
+                                t.tr("No assistant reply recorded yet.", "暂无智能体回复记录。"),
+                            ),
+                        Some(LastReplyState::Failed) => div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Could not load last reply.", "未能加载最后一条回复。")),
+                        Some(LastReplyState::Loading) | None => div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Loading last reply…", "正在加载最后一条回复…")),
+                    }),
+            )
+            .child(
+                col()
+                    .gap(px(10.0))
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                action_btn(
+                                    "ov-rem-open",
+                                    Some("ArrowUpRight01Icon"),
+                                    t.tr("Open", "打开"),
+                                    true,
+                                    t,
+                                )
+                                .when(!ready || busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_reminder_session(
+                                            &open_sid,
+                                            Some(&open_rid),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                action_btn(
+                                    "ov-rem-done",
+                                    Some("Tick02Icon"),
+                                    t.tr("Done", "完成"),
+                                    false,
+                                    t,
+                                )
+                                .when(!ready || busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.complete_session_reminder(
+                                            done_sid.clone(),
+                                            done_rid.clone(),
+                                            ReminderHow::Done,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                action_btn(
+                                    "ov-rem-snooze-custom",
+                                    Some("Clock01Icon"),
+                                    t.tr("Snooze…", "再推迟…"),
+                                    false,
+                                    t,
+                                )
+                                .when(!ready || busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_reminder_modal(
+                                            custom_sid.clone(),
+                                            Some(custom_rid.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(row().flex_wrap().gap(px(6.0)).children(
+                        presets.into_iter().enumerate().map(|(idx, target)| {
+                            let snooze_sid = rem.session_id.clone();
+                            let snooze_rid = rem.id.clone();
+                            let preset = target.preset;
+                            let clock = format_short_clock(target.at, offset);
+                            let lbl = format!(
+                                "{} · {} ({clock})",
+                                t.tr("Snooze", "再推迟"),
+                                preset.label(t)
+                            );
+                            action_btn(("ov-rem-snooze-preset", idx), None, lbl, false, t)
+                                .h(px(26.0))
+                                .text_size(px(11.5))
+                                .when(!ready || busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_session_reminder_preset(
+                                        snooze_sid.clone(),
+                                        preset,
+                                        Some(snooze_rid.clone()),
+                                        cx,
+                                    );
+                                }))
+                        }),
+                    )),
+            );
+
+        div()
+            .id("ov-live-reminder-stage")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(if compact { 14.0 } else { 24.0 }))
+            .child(col().w_full().max_w(px(760.0)).mx_auto().child(card))
             .into_any_element()
     }
 
@@ -2997,6 +3431,7 @@ impl Workbench {
         &self,
         pending_count: usize,
         running_tasks: &[OverviewTaskCard],
+        pending_reminders: &[SessionReminder],
         routine_attention: &[OverviewRoutineAttention],
         open_inbox: &[InboxItem],
         done_inbox: &[InboxItem],
@@ -3920,6 +4355,147 @@ impl Workbench {
             recent_section = recent_section.child(list_card);
         }
 
+        let upcoming_reminders_section = (!pending_reminders.is_empty()).then(|| {
+            let now_ms = now_millis();
+            let offset = local_offset();
+            let ready = self.services_ready();
+            let busy = self.live_reminders.busy();
+            let count_lbl = if t.zh {
+                format!("{} 个还没到点", pending_reminders.len())
+            } else {
+                format!("{} ahead", pending_reminders.len())
+            };
+            let mut card = surface_card(t).overflow_hidden();
+            for (idx, rem) in pending_reminders.iter().enumerate() {
+                let session_title = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.live.session_key() == Some(rem.session_id.as_str()))
+                    .map(|s| s.title.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| t.tr("Untitled session", "未命名会话").to_owned());
+                let when_lbl = format_reminder_time(rem.at, now_ms, offset, t.zh);
+                let sub = match rem.note.as_deref() {
+                    Some(note) if !note.is_empty() => format!("{when_lbl} · {note}"),
+                    _ => when_lbl,
+                };
+                let change_sid = rem.session_id.clone();
+                let cancel_sid = rem.session_id.clone();
+                let open_sid = rem.session_id.clone();
+                card = card.child(
+                    row()
+                        .id(("ov-pano-rem", idx))
+                        .flex_wrap()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .gap(px(10.0))
+                        .when(idx > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(
+                            row()
+                                .id(("ov-pano-rem-open", idx))
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_inbox_session(&open_sid, window, cx);
+                                }))
+                                .child(icon("Clock01Icon", 15.0, t.c("text-secondary")))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(session_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(sub),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .child(
+                                    action_btn(
+                                        ("ov-pano-rem-change", idx),
+                                        None,
+                                        t.tr("Change time", "改时间"),
+                                        false,
+                                        t,
+                                    )
+                                    .h(px(26.0))
+                                    .text_size(px(11.5))
+                                    .when(!ready || busy, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_reminder_modal(
+                                                change_sid.clone(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    action_btn(
+                                        ("ov-pano-rem-cancel", idx),
+                                        None,
+                                        t.tr("Cancel", "取消"),
+                                        false,
+                                        t,
+                                    )
+                                    .h(px(26.0))
+                                    .text_size(px(11.5))
+                                    .when(!ready || busy, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.cancel_session_reminder(cancel_sid.clone(), cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+            col()
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .items_baseline()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("fill-ink"))
+                                .child(t.tr("Remind me later", "稍后提醒")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(count_lbl),
+                        ),
+                )
+                .child(card)
+        });
+
         let bots_section = self.render_panorama_bots_section(cx);
         let plugin_cards = self.render_plugin_card_slot(
             super::plugin_cards::CardSlotKind::Overview,
@@ -3950,6 +4526,7 @@ impl Workbench {
                             .gap(px(24.0))
                             .child(pulse_row)
                             .child(running_section)
+                            .when_some(upcoming_reminders_section, |el, sec| el.child(sec))
                             .when_some(bots_section, |el, sec| el.child(sec))
                             .when_some(swarm_section, |el, sec| el.child(sec))
                             .child(recent_section)
@@ -3962,6 +4539,7 @@ impl Workbench {
     fn render_live_resolved(
         &self,
         done_inbox: &[InboxItem],
+        done_reminders: &[SessionReminder],
         resolved_perms: &[super::ResolvedRecord],
         width: f32,
         cx: &mut Context<Self>,
@@ -3972,7 +4550,10 @@ impl Workbench {
         let busy = self.live_inbox.bulk_busy();
         let banner = self.render_live_status_banner(cx);
 
-        let inner = if done_inbox.is_empty() && resolved_perms.is_empty() {
+        let inner = if done_inbox.is_empty()
+            && done_reminders.is_empty()
+            && resolved_perms.is_empty()
+        {
             if !self.live_inbox.loaded() && self.live_inbox.loading() {
                 col()
                     .max_w(px(540.0))
@@ -4123,6 +4704,89 @@ impl Workbench {
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             this.open_overview_inbox_item(&item_open, window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+                row_count += 1;
+            }
+
+            for (i, rem) in done_reminders.iter().enumerate() {
+                let session_title = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.live.session_key() == Some(rem.session_id.as_str()))
+                    .map(|s| s.title.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| t.tr("Untitled session", "未命名会话").to_owned());
+                let how_lbl = match rem.how {
+                    Some(ReminderHow::Opened) => t.tr("Opened", "已打开"),
+                    Some(ReminderHow::Done) | None => t.tr("Done", "已完成"),
+                };
+                let at = rem.done_at.unwrap_or(rem.updated_at);
+                let time_lbl = format_inbox_timestamp(at, t.zh);
+                let mut meta = format!("{} · {time_lbl}", t.tr("Remind me later", "稍后提醒"));
+                if let Some(note) = rem.note.as_deref().filter(|s| !s.is_empty()) {
+                    meta = format!("{meta} · “{note}”");
+                }
+                let open_sid = rem.session_id.clone();
+
+                card = card.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .gap(px(12.0))
+                        .when(row_count > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon("Clock01Icon", 16.0, t.c("text-secondary")))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(session_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(meta),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(pill_badge(how_lbl, t.c("success-tint"), t.c("success")))
+                                .child(
+                                    action_btn(
+                                        ("ov-res-rem-open", i),
+                                        None,
+                                        t.tr("View session", "查看会话"),
+                                        false,
+                                        t,
+                                    )
+                                    .flex_none()
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_inbox_session(&open_sid, window, cx);
                                         },
                                     )),
                                 ),
@@ -4300,6 +4964,35 @@ impl Workbench {
                 } else if matches("I") && !batch {
                     if !event.is_held {
                         self.pages.overview.drawer_open = !self.pages.overview.drawer_open;
+                    }
+                } else if matches("J") || matches("Down") {
+                    self.move_live_overview_selection(1);
+                } else if matches("K") || matches("Up") {
+                    self.move_live_overview_selection(-1);
+                } else {
+                    return false;
+                }
+                cx.notify();
+                true
+            }
+            LiveQueueKey::Reminder(rem_id) => {
+                if !self.focus.is_focused(window) {
+                    return false;
+                }
+                let submit = matches("Mod+Enter") || matches("Enter");
+                let cancel = matches("Esc");
+                if (submit || cancel) && event.is_held {
+                    return true;
+                }
+                if cancel {
+                    if self.pages.overview.drawer_open {
+                        self.pages.overview.drawer_open = false;
+                    } else {
+                        return false;
+                    }
+                } else if submit || matches("E") {
+                    if let Some(rem) = self.live_reminders.reminder(&rem_id).cloned() {
+                        self.open_reminder_session(&rem.session_id, Some(&rem.id), window, cx);
                     }
                 } else if matches("J") || matches("Down") {
                     self.move_live_overview_selection(1);

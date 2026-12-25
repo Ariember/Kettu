@@ -814,8 +814,10 @@ mod tests {
         .expect("valid answerAsk request");
         assert_eq!(ask["outcome"], "skipped");
 
-        let mut state = State::default();
-        state.open_row = Some(2);
+        let mut state = State {
+            open_row: Some(2),
+            ..State::default()
+        };
         state.in_flight.insert(7, Action::ListTabs { row_id: 2 });
         let reply = json!({
             "action": "sessionBrowser",

@@ -728,6 +728,7 @@ pub(crate) struct LiveMcpDetail {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LiveDetailPayload {
     #[serde(rename_all = "camelCase")]
     Plugin {

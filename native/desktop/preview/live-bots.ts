@@ -9,6 +9,12 @@ import type { RemoteHub } from './live-remote-hub'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import { ATTACHMENT_LIMIT, IMAGE_BYTES, MODEL_IMAGE_TYPES } from '@shared/attachments'
 import { isBotDeliveryAction, type BotDeliveryAction } from '@shared/bot-delivery'
+import { parseBotGroups, type BotGroup, type BotGroupsState } from '@shared/bot-groups'
+import {
+  MAX_PROJECT_GROUPS,
+  isValidProjectGroupId,
+  validateProjectGroupName,
+} from '@shared/project-groups'
 import {
   addBotChats,
   mergeBotChatPages,
@@ -333,6 +339,13 @@ const WORK_REQUEST_IDS_KEYS = new Set(['action', 'botId', 'requestIds'])
 const COPY_WORK_SESSION_KEYS = new Set(['action', 'botId', 'sessionId'])
 const SET_BOT_WORK_VISIBILITY_KEYS = new Set(['action', 'sessionId', 'visibility'])
 const SETTLE_CREATE_PROPOSAL_KEYS = new Set(['action', 'sessionId', 'entryId', 'createdBotId'])
+const GROUPS_KEYS = new Set(['action'])
+const CREATE_GROUP_KEYS = new Set(['action', 'name', 'botIds'])
+const RENAME_GROUP_KEYS = new Set(['action', 'id', 'name'])
+const DELETE_GROUP_KEYS = new Set(['action', 'id'])
+const REORDER_GROUPS_KEYS = new Set(['action', 'ids'])
+const SET_GROUP_KEYS = new Set(['action', 'botId', 'groupId'])
+const UNKNOWN_METHOD_RE = /unknown method|not implemented|unsupported method/i
 const CREATED_BY_KEYS = new Set([
   'kind',
   'at',
@@ -985,6 +998,12 @@ type ParsedRequest =
       entryId: string
       createdBotId: string
     }
+  | { action: 'groups' }
+  | { action: 'createGroup'; name: string; botIds?: string[] }
+  | { action: 'renameGroup'; id: string; name: string }
+  | { action: 'deleteGroup'; id: string }
+  | { action: 'reorderGroups'; ids: string[] }
+  | { action: 'setGroup'; botId: string; groupId: string | null }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -1699,8 +1718,51 @@ function projectChatPage(raw: BotChatPage | undefined): WireBotChatPage | null {
   }
 }
 
+function parseBotGroupName(value: unknown): string {
+  if (typeof value !== 'string' || hasControlOrSurrogate(value)) {
+    throw new PreviewError('invalid_request')
+  }
+  const checked = validateProjectGroupName(value)
+  if (!checked.ok) throw new PreviewError('invalid_request')
+  return checked.name
+}
+
+function parseBotGroupId(value: unknown): string {
+  if (!isValidProjectGroupId(value) || hasControlOrSurrogate(value)) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseBotGroupIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PROJECT_GROUPS) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const id = parseBotGroupId(item)
+    if (seen.has(id)) throw new PreviewError('invalid_request')
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+function isUnknownMethodError(error: unknown): boolean {
+  const code =
+    error instanceof PortRequestError
+      ? error.code
+      : error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+        ? error.code
+        : null
+  if (code === 'unknown_method' || code === 'not_implemented') return true
+  return error instanceof Error && UNKNOWN_METHOD_RE.test(error.message)
+}
+
 function classifyBotError(error: unknown, fallback: SafeErrorCode): SafeErrorCode {
   if (error instanceof PreviewError) return error.code
+  if (isUnknownMethodError(error)) return 'unsupported_op'
   if (
     error instanceof PortRequestError ||
     (error instanceof Error && error.name === 'PortRequestError' && 'code' in error)
@@ -1709,7 +1771,12 @@ function classifyBotError(error: unknown, fallback: SafeErrorCode): SafeErrorCod
     const data = isRecord(portErr.data) ? portErr.data : null
     const reason = typeof data?.reason === 'string' ? data.reason : null
     if (reason === 'handle_taken' || reason === 'role_conflict') return 'conflict'
-    if (reason === 'invalid_handle' || reason === 'invalid_name' || reason === 'unsafe_folder') {
+    if (
+      reason === 'invalid_handle' ||
+      reason === 'invalid_name' ||
+      reason === 'unsafe_folder' ||
+      portErr.code === 'invalid_params'
+    ) {
       return 'invalid_request'
     }
     if (reason === 'agent_unusable') return 'agent_unavailable'
@@ -4243,6 +4310,46 @@ export class BotsService {
           entryId: safeId(data.entryId),
           createdBotId: safeId(data.createdBotId),
         }
+      case 'groups':
+        assertAllowedKeys(data, GROUPS_KEYS)
+        return { action: 'groups' }
+      case 'createGroup': {
+        assertAllowedKeys(data, CREATE_GROUP_KEYS)
+        const name = parseBotGroupName(data.name)
+        const botIds =
+          data.botIds === undefined ? undefined : parseIdList(data.botIds, MAX_LIST_BOTS)
+        return {
+          action: 'createGroup',
+          name,
+          ...(botIds !== undefined ? { botIds } : {}),
+        }
+      }
+      case 'renameGroup':
+        assertAllowedKeys(data, RENAME_GROUP_KEYS)
+        return {
+          action: 'renameGroup',
+          id: parseBotGroupId(data.id),
+          name: parseBotGroupName(data.name),
+        }
+      case 'deleteGroup':
+        assertAllowedKeys(data, DELETE_GROUP_KEYS)
+        return {
+          action: 'deleteGroup',
+          id: parseBotGroupId(data.id),
+        }
+      case 'reorderGroups':
+        assertAllowedKeys(data, REORDER_GROUPS_KEYS)
+        return {
+          action: 'reorderGroups',
+          ids: parseBotGroupIdList(data.ids),
+        }
+      case 'setGroup':
+        assertAllowedKeys(data, SET_GROUP_KEYS)
+        return {
+          action: 'setGroup',
+          botId: safeId(data.botId),
+          groupId: data.groupId === null ? null : parseBotGroupId(data.groupId),
+        }
       default:
         throw new PreviewError('unsupported_op')
     }
@@ -4526,11 +4633,34 @@ export class BotsService {
     }
   }
 
+  private async readBotGroupsForList(): Promise<{
+    botGroups: BotGroupsState
+    botGroupsSupported: boolean
+  }> {
+    try {
+      const raw = await this.ctx.port.request('bots.groups', undefined)
+      return { botGroups: parseBotGroups(raw), botGroupsSupported: true }
+    } catch {
+      return { botGroups: { groups: [], members: {} }, botGroupsSupported: false }
+    }
+  }
+
+  private async readBotGroupsState(): Promise<BotGroupsState> {
+    try {
+      const raw = await this.ctx.port.request('bots.groups', undefined)
+      return parseBotGroups(raw)
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+  }
+
   private async handleList(): Promise<{
     action: 'list'
     bots: WireBot[]
     requests: WireBotRequest[]
     requestsBefore: Record<string, WirePageCursor | null>
+    botGroups: BotGroupsState
+    botGroupsSupported: boolean
   }> {
     let result
     try {
@@ -4538,6 +4668,7 @@ export class BotsService {
     } catch (error) {
       throw new PreviewError(classifyBotError(error, 'request_failed'))
     }
+    const { botGroups, botGroupsSupported } = await this.readBotGroupsForList()
     this.bots.clear()
     this.rawBots.clear()
     this.botChannelKeys.clear()
@@ -4568,7 +4699,7 @@ export class BotsService {
       }
     }
     this.refreshMentions()
-    return { action: 'list', bots, requests, requestsBefore }
+    return { action: 'list', bots, requests, requestsBefore, botGroups, botGroupsSupported }
   }
 
   private async handleGet(botId: string): Promise<{ action: 'get'; bot: WireBot }> {
@@ -6266,6 +6397,96 @@ export class BotsService {
     }
   }
 
+  private async handleGroups(): Promise<{
+    action: 'groups'
+    state: BotGroupsState
+    supported: boolean
+  }> {
+    try {
+      const raw = await this.ctx.port.request('bots.groups', undefined)
+      return { action: 'groups', state: parseBotGroups(raw), supported: true }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        return { action: 'groups', state: { groups: [], members: {} }, supported: false }
+      }
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+  }
+
+  private async handleCreateGroup(
+    name: string,
+    botIds: string[] | undefined,
+  ): Promise<{ action: 'createGroup'; group: BotGroup; state: BotGroupsState }> {
+    let raw: BotGroup
+    try {
+      raw = await this.ctx.port.request('bots.createGroup', {
+        name,
+        ...(botIds !== undefined ? { botIds } : {}),
+      })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const sanitized = parseBotGroups({ groups: [raw], members: {} }).groups[0]
+    if (!sanitized) throw new PreviewError('request_failed')
+    const state = await this.readBotGroupsState()
+    const group = state.groups.find((entry) => entry.id === sanitized.id) ?? sanitized
+    return { action: 'createGroup', group, state }
+  }
+
+  private async handleRenameGroup(
+    id: string,
+    name: string,
+  ): Promise<{ action: 'renameGroup'; group: BotGroup; state: BotGroupsState }> {
+    let raw: BotGroup
+    try {
+      raw = await this.ctx.port.request('bots.renameGroup', { id, name })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const sanitized = parseBotGroups({ groups: [raw], members: {} }).groups[0]
+    if (!sanitized || sanitized.id !== id) throw new PreviewError('conflict')
+    const state = await this.readBotGroupsState()
+    const group = state.groups.find((entry) => entry.id === id) ?? sanitized
+    return { action: 'renameGroup', group, state }
+  }
+
+  private async handleDeleteGroup(
+    id: string,
+  ): Promise<{ action: 'deleteGroup'; id: string; state: BotGroupsState }> {
+    try {
+      await this.ctx.port.request('bots.deleteGroup', { id })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const state = await this.readBotGroupsState()
+    return { action: 'deleteGroup', id, state }
+  }
+
+  private async handleReorderGroups(
+    ids: string[],
+  ): Promise<{ action: 'reorderGroups'; groups: BotGroup[]; state: BotGroupsState }> {
+    try {
+      await this.ctx.port.request('bots.reorderGroups', { ids })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const state = await this.readBotGroupsState()
+    return { action: 'reorderGroups', groups: state.groups, state }
+  }
+
+  private async handleSetGroup(
+    botId: string,
+    groupId: string | null,
+  ): Promise<{ action: 'setGroup'; botId: string; groupId: string | null; state: BotGroupsState }> {
+    try {
+      await this.ctx.port.request('bots.setGroup', { botId, groupId })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const state = await this.readBotGroupsState()
+    return { action: 'setGroup', botId, groupId, state }
+  }
+
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
     if (isRecord(data) && isBotAvatarAction(data.action)) {
@@ -6389,6 +6610,18 @@ export class BotsService {
         return this.handleSetBotWorkVisibility(req.sessionId, req.visibility)
       case 'settleCreateProposal':
         return this.handleSettleCreateProposal(req.sessionId, req.entryId, req.createdBotId)
+      case 'groups':
+        return this.handleGroups()
+      case 'createGroup':
+        return this.handleCreateGroup(req.name, req.botIds)
+      case 'renameGroup':
+        return this.handleRenameGroup(req.id, req.name)
+      case 'deleteGroup':
+        return this.handleDeleteGroup(req.id)
+      case 'reorderGroups':
+        return this.handleReorderGroups(req.ids)
+      case 'setGroup':
+        return this.handleSetGroup(req.botId, req.groupId)
     }
   }
 
@@ -6487,6 +6720,10 @@ export class BotsService {
         if (Object.keys(byBot).length > 0) {
           this.ctx.emit(0, { event: 'channelStates', byBot })
         }
+        break
+      }
+      case 'bot.groupsChanged': {
+        this.ctx.emit(0, { event: 'botGroupsChanged', state: parseBotGroups(event.state) })
         break
       }
       default:

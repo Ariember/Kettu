@@ -164,7 +164,7 @@ fn scope_pill_tone(scope: &str) -> PillTone {
 
 impl Workbench {
     pub(crate) fn edit_project_dialog_open(&self) -> bool {
-        self.sidebar.projects.edit_dialog.is_some()
+        self.sidebar.projects.edit_dialog.is_some() || self.folder_change_dialog_open()
     }
 
     pub(crate) fn close_edit_project_dialog(&mut self, cx: &mut Context<Self>) {
@@ -433,9 +433,12 @@ impl Workbench {
         &self,
         w: f32,
         h: f32,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if let Some(dialog) = self.render_folder_change_dialog(w, h, window, cx) {
+            return Some(dialog);
+        }
         let dialog = self.sidebar.projects.edit_dialog.as_ref()?;
         let live = self.live.as_ref()?;
         let project = live.project(&dialog.path)?;

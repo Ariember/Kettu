@@ -1,6 +1,6 @@
 # A native desktop interface for Kettu
 
-Development and releases on `main` · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md) · [Remaining desktop work](../ROADMAP.md#remaining-desktop-work-against-upstream-fc141b139)
+Development and releases on `main` · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md) · [Remaining desktop work](../ROADMAP.md#native-desktop-interface-on-main)
 
 The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Beyond local chat, `--live` connects the main workbench pages (Overview, Tasks, Artifacts, Routines, Marketplace, Workflows, Bots, Remote Desktop, Usage and Settings), project and worktree tools (Files, Git & PRs, Diff, Terminal) and the Board, Artifacts, Deck, Devices and Swarm side panels. The native desktop excludes the side browser and does not provide full web browsing or control.
 
@@ -47,7 +47,7 @@ The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI disp
 - URL authorization cards ([authorization-url.ts](../native/desktop/preview/authorization-url.ts)) display only the site origin. Only after explicit one-time approval on a local `--live` session does the local host attempt to open a validated safe URL in the system browser. Remote workspaces, hosts without launch capability and unsafe URLs can still be declined.
 - Tier-1 declarative GenUI specs render native fields, tabs, interactive tables and charts inline, updating `visibleWhen` conditions and dynamic expressions as the draft changes.
 - In local live sessions, users open [HTML GenUI cards](../native/desktop/src/review_live/html.rs) explicitly. The [review controller](../native/desktop/src/review_live.rs) sends save, submit and done to the original request. Other modes and failed opens keep the text fallback and dismiss action.
-- Windows embeds offline WebView2 views in the conversation, plugin panel and Files pane. Tab to the view, press Enter to interact and use F6 to return. macOS and Linux keep these views in isolated WebKit windows.
+- On Windows (the supported desktop target), offline WebView2 views embed in the conversation, plugin panel and Files pane. Tab to the view, press Enter to interact and use F6 to return.
 - The [file viewer](../native/desktop/src/files_live/viewer.rs) uses host-authorized chunks for supported project audio and video (128 MiB) and PDF.js pages (25 MB). Playback uses system codecs. The viewer receives file contents without filesystem or network access.
 - Returned plain-text drafts are previewed without consumption and dismissed one item at a time by in-process key, leaving multi-part or media drafts untouched on the host.
 - Plain-text drafts and manual stashes for established sessions follow the **Restore last session** preference. While enabled, ordinary text is written in plain text to the isolated GPUI profile and never auto-sent. Detected sensitive content, slash commands and attachments are skipped, though detection cannot catch every secret, so users should not store keys in drafts. Turning that preference off clears only those saved draft and stash copies on disk.
@@ -75,7 +75,7 @@ The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI disp
   - **Add device** displays a single-use QR code and offers a copyable link. Requesting a short code registers that link with Kettu's account service while cloud services are enabled. Verify the six digits shown on both devices. Same-account discovery also requires both parties to approve. The host lists and revokes paired devices, removes devices after 90 days of inactivity and keeps inbound terminal, admin RPC, reverse control and side browser access disabled.
   - **Per-session desktop sharing** under **Settings › Remote control** requires separate approval and a direct connection, a verified premium region or a private relay. Main and sponsored relays cannot carry desktop video. Sharing requires OS screen and input permissions and an officially signed Remote Desktop component. It shows a global indicator and stops on request, loss of the last eligible route or app exit.
 - In `--live`, the side browser and general web control are not provided, and ordinary web links open in your system browser. System notifications fire only in `--live` for background session events subject to OS permissions and stay off in preview runs.
-- Automated desktop and visual checks, Windows local loopback dual-profile direct-connection checks (real pairing, project listing and device revocation) and local real-paired desktop sharing acceptance checks (both simulated helper-bridge paths with synthetic frames and input) have passed on Windows. Cross-machine connections, actual OS input injection, real mobile device control, real third-party login, live cloud sign-in and sync, paid provider calls, macOS and Linux have not been verified on real machines.
+- Automated desktop and visual checks, Windows local loopback dual-profile direct-connection checks (real pairing, project listing and device revocation) and local real-paired desktop sharing acceptance checks (both simulated helper-bridge paths with synthetic frames and input) have passed on Windows. Cross-machine connections, actual OS input injection, real iOS/mobile device control, real third-party login, live cloud sign-in and sync, and paid provider calls have not been verified on real machines.
 
 ### First working session
 
@@ -108,7 +108,7 @@ Run `node native/desktop/preview/live-market-online-check.mjs` for an opt-in int
 
 ## Later interface work
 
-Repeat input and accessibility checks on Windows, macOS and Linux. Verify each platform's shortcuts, display scaling and text input separately.
+Desktop builds in this fork target Windows (while keeping iOS device support, WSL and SSH remote hosts). Verify Windows shortcuts, display scaling and text input across x64 and ARM64 targets.
 
 ### Match the current workbench
 
@@ -137,4 +137,4 @@ Compare release builds on the same machine with the same display settings. Run e
 
 Measure launch time, idle CPU, total process memory including the Node host, typing latency and unpacked size. State the load, hardware and sampling method. Compare interactive scenarios separately from a new session.
 
-Check the editor, terminal processes, persisted settings, packaging and recovery on each target platform. Keep the GPUI profile isolated. Its unpacked application does not migrate data or install system integrations.
+Check the editor, terminal processes, persisted settings, packaging and recovery on each Windows target (`win32-x64` and `win32-arm64`). Keep the GPUI profile isolated. Its unpacked application does not migrate data or install system integrations.

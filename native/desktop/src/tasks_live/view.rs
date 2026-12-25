@@ -715,22 +715,48 @@ fn render_task_card(
                 }),
         )
         .when(task.needs_you || task.error, |el| {
+            let has_question = task.has_question_need();
+            let question_preview = task
+                .active_question()
+                .map(|q| q.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|q| !q.is_empty());
             el.child(
-                row()
-                    .gap(px(6.0))
-                    .when(task.needs_you, |r| {
-                        r.child(pill_badge(
-                            t.tr("Needs your action", "等待您处理"),
-                            t.c("warning-tint"),
-                            t.c("warning"),
-                        ))
-                    })
-                    .when(task.error, |r| {
-                        r.child(pill_badge(
-                            t.tr("Step error", "步骤异常"),
-                            t.c("danger-tint"),
-                            t.c("danger"),
-                        ))
+                col()
+                    .gap(px(4.0))
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .when(has_question, |r| {
+                                r.child(pill_badge(
+                                    t.tr("Question", "等待回答"),
+                                    t.c("warning-tint"),
+                                    t.c("warning"),
+                                ))
+                            })
+                            .when(task.needs_you && !has_question, |r| {
+                                r.child(pill_badge(
+                                    t.tr("Needs your action", "等待您处理"),
+                                    t.c("warning-tint"),
+                                    t.c("warning"),
+                                ))
+                            })
+                            .when(task.error, |r| {
+                                r.child(pill_badge(
+                                    t.tr("Step error", "步骤异常"),
+                                    t.c("danger-tint"),
+                                    t.c("danger"),
+                                ))
+                            }),
+                    )
+                    .when_some(question_preview, |c, preview| {
+                        c.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(preview),
+                        )
                     }),
             )
         })
@@ -1485,7 +1511,21 @@ fn render_needs_summary_banner(
     }
     let count = view.needs.len();
     let first_step = view.needs[0].step_id().to_owned();
-    let msg = if t.zh {
+    let single_question = count == 1
+        && matches!(
+            &view.needs[0],
+            TaskNeed::Asking {
+                question: Some(q),
+                ..
+            } if !q.trim().is_empty()
+        );
+    let msg = if single_question {
+        t.tr(
+            "1 step has a question waiting for your answer.",
+            "有 1 项步骤正在等待您回答提问。",
+        )
+        .to_owned()
+    } else if t.zh {
         format!("有 {count} 项步骤等待您的评审、输入或处理。")
     } else if count == 1 {
         "1 step is waiting for your review, input, or action.".to_owned()
@@ -2208,6 +2248,11 @@ fn render_steps_tab(
                     stack = stack.child(render_need_card(view, need, idx, wb, act, cx));
                 }
             }
+            if let Some(banner) =
+                render_collab_awaiting_user_banner(view, step, round, true, act, t, cx)
+            {
+                stack = stack.child(banner);
+            }
             if !view.circuit_breaker_tripped {
                 stack = stack.child(render_step_intervention_box(
                     view, step, latest, wb, act, cx,
@@ -2274,6 +2319,11 @@ fn render_steps_tab(
         }
 
         if let Some(round) = latest {
+            if let Some(banner) =
+                render_collab_awaiting_user_banner(view, step, round, false, act, t, cx)
+            {
+                card = card.child(banner);
+            }
             card = card.child(render_round_summary_box(round, t, cx));
         }
 
@@ -2855,6 +2905,134 @@ fn render_embedded_step_conversation(
     card
 }
 
+fn render_collab_awaiting_user_banner(
+    view: &TaskView,
+    step: &WorkflowStep,
+    round: &RoundView,
+    in_conversation: bool,
+    act: ActionCtx,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    if view.summary.status != TaskStatus::Running
+        || view.circuit_breaker_tripped
+        || step.mode != StepMode::Collab
+        || !round.awaiting_user
+        || !is_live_round_state(round.state)
+        || round
+            .question
+            .as_deref()
+            .is_some_and(|q| !q.trim().is_empty())
+    {
+        return None;
+    }
+
+    let disabled = !act.ready || act.busy;
+    let step_reply = step.id.clone();
+    let tid_complete = view.summary.id.clone();
+    let sid_complete = step.id.clone();
+    let rid_complete = round.id.clone();
+    let first_outcome = step.outcomes.first().map(|o| o.name.clone());
+    let single_outcome = step.outcomes.len() <= 1;
+
+    Some(
+        col()
+            .p(px(12.0))
+            .gap(px(8.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(t.c("warning"))
+            .bg(t.c("warning-tint"))
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon("Message01Icon", 14.5, t.c("warning")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr(
+                                        "Waiting for your reply to continue collaborating",
+                                        "智能体已完成本轮回复，正等待您继续协作",
+                                    )),
+                            ),
+                    )
+                    .child(pill_badge(
+                        t.tr("Awaiting you", "等待回复"),
+                        t.c("bg-surface"),
+                        t.c("warning"),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "Reply in the step conversation to keep iterating, or click Complete & continue when this step is ready to hand off.",
+                        "可在步骤对话中继续交流迭代，确认完成后点击「完成并继续」推进到下一步。",
+                    )),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        action_btn(
+                            SharedString::from(format!("tasks-collab-reply-{}", round.id)),
+                            Some("Message01Icon"),
+                            if in_conversation {
+                                t.tr("Reply in conversation", "聚焦回复输入框")
+                            } else {
+                                t.tr("Open conversation to reply", "去对话中回复")
+                            },
+                            !single_outcome,
+                            t,
+                        )
+                        .h(px(26.0))
+                        .text_size(px(11.5))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_live_task_step_reply(step_reply.clone(), window, cx);
+                        })),
+                    )
+                    .when(single_outcome, |el| {
+                        el.child(
+                            action_btn(
+                                SharedString::from(format!("tasks-collab-complete-{}", round.id)),
+                                Some("CheckmarkCircle02Icon"),
+                                t.tr("Complete & continue", "完成并继续"),
+                                true,
+                                t,
+                            )
+                            .h(px(26.0))
+                            .text_size(px(11.5))
+                            .when(disabled, |b| b.opacity(0.5))
+                            .when(!disabled, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_live_task_complete_step(
+                                        tid_complete.clone(),
+                                        sid_complete.clone(),
+                                        rid_complete.clone(),
+                                        first_outcome.clone(),
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        )
+                    }),
+            ),
+    )
+}
+
 fn render_step_intervention_box(
     view: &TaskView,
     step: &WorkflowStep,
@@ -2866,6 +3044,8 @@ fn render_step_intervention_box(
     let t = wb.theme;
     let disabled = !act.ready || act.busy;
     let running = view.summary.status == TaskStatus::Running;
+    let collab_awaiting =
+        running && step.mode == StepMode::Collab && latest.is_some_and(|r| r.awaiting_user);
     let can_complete = running
         && step.mode == StepMode::Collab
         && latest.is_some_and(|r| is_live_round_state(r.state));
@@ -2895,13 +3075,24 @@ fn render_step_intervention_box(
                         .text_color(t.c("text-secondary"))
                         .child(t.tr("Step controls", "步骤操作")),
                 )
-                .when_some(latest, |el, r| {
-                    el.child(pill_badge(
-                        format!("R{} · {}", r.n, round_state_label(r.state, t)),
-                        t.c("bg-subtle"),
-                        t.c("text-tertiary"),
-                    ))
-                }),
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .when(collab_awaiting, |el| {
+                            el.child(pill_badge(
+                                t.tr("Awaiting your reply", "等待您的回复"),
+                                t.c("warning-tint"),
+                                t.c("warning"),
+                            ))
+                        })
+                        .when_some(latest, |el, r| {
+                            el.child(pill_badge(
+                                format!("R{} · {}", r.n, round_state_label(r.state, t)),
+                                t.c("bg-subtle"),
+                                t.c("text-tertiary"),
+                            ))
+                        }),
+                ),
         );
 
     if let Some(inp) = wb.live_tasks.step_action_input.as_ref() {
@@ -2968,7 +3159,11 @@ fn render_step_intervention_box(
                 action_btn(
                     SharedString::from(format!("tasks-complete-{}", step.id)),
                     Some("CheckmarkCircle02Icon"),
-                    t.tr("Complete step", "手动完成此步"),
+                    if collab_awaiting {
+                        t.tr("Complete & continue", "完成并继续")
+                    } else {
+                        t.tr("Complete step", "手动完成此步")
+                    },
                     true,
                     t,
                 )
@@ -3350,6 +3545,47 @@ fn render_round_summary_box(round: &RoundView, t: Theme, cx: &mut Context<Workbe
         }
     }
 
+    if let Some(q) = round
+        .question
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        box_el = box_el.child(
+            col()
+                .p(px(9.0))
+                .gap(px(4.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(t.c("warning"))
+                .bg(t.c("warning-tint"))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("warning"))
+                        .child(t.tr("Question for you", "待回答提问")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(17.5))
+                        .text_color(t.c("text-primary"))
+                        .child(q.to_owned()),
+                ),
+        );
+    } else if round.awaiting_user {
+        box_el = box_el.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(t.c("warning"))
+                .child(t.tr(
+                    "Waiting for your reply in the step conversation or manual completion.",
+                    "正等待您在步骤对话中回复或点击完成并继续。",
+                )),
+        );
+    }
+
     if let Some(stuck) = &round.stuck {
         let msg = match stuck.detail.as_deref() {
             Some(d) => format!("{} ({d})", stuck_reason_text(stuck.reason, t)),
@@ -3424,88 +3660,285 @@ fn render_need_card(
             round_id,
             session_id,
             host_name,
+            question,
         } => {
             let sid = session_id.clone();
             let tid_clear = view.summary.id.clone();
             let step_clear = step_id.clone();
             let round_clear = round_id.clone();
             let disabled = !act.ready || act.busy;
-            let title = if t.zh {
-                format!("步骤「{}」正在会话中等待回复", step_title(view, step_id))
-            } else {
-                format!("{} is asking in its session", step_title(view, step_id))
-            };
-            let desc = match host_name.as_deref() {
-                Some(h) if t.zh => format!("请打开远端主机 {h} 上的会话查看并答复。"),
-                Some(h) => format!("Open the session on {h} to review and respond."),
-                None => t
-                    .tr(
-                        "Open the backing step session to answer its permission or question prompt.",
-                        "请打开对应步骤会话查看权限或提问并回复。",
-                    )
-                    .to_owned(),
-            };
-            surface_card(t)
-                .p(px(14.0))
-                .gap(px(10.0))
-                .child(
-                    row()
-                        .gap(px(8.0))
-                        .child(icon("HelpCircleIcon", 15.0, t.c("warning")))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("text-primary"))
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.c("text-secondary"))
-                        .child(desc),
-                )
-                .child(
-                    row()
-                        .justify_end()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(
-                            action_btn(
-                                SharedString::from(format!("tasks-asking-clear-{idx}")),
-                                Some("RefreshIcon"),
-                                t.tr("Clear stale prompt", "清除卡死提问"),
-                                false,
-                                t,
-                            )
-                            .when(disabled, |el| el.opacity(0.5))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.submit_live_task_clear_asking(
-                                        tid_clear.clone(),
-                                        step_clear.clone(),
-                                        round_clear.clone(),
-                                        cx,
-                                    );
-                                },
-                            )),
+            let trimmed_question = question.as_deref().map(str::trim).filter(|q| !q.is_empty());
+
+            if let Some(q_text) = trimmed_question {
+                let step_reply = step_id.clone();
+                let tid_send = view.summary.id.clone();
+                let sid_send = session_id.clone();
+                let step_sending = wb.live_tasks.pending_step_session.is_some();
+                let showing_embedded_conv = wb.live_tasks.detail_tab == DetailTab::Steps
+                    && wb.live_tasks.step_sub_pane == StepSubPane::Conversation
+                    && wb.live_tasks.effective_step_id(view) == Some(step_id.as_str());
+                let can_inline_reply = !showing_embedded_conv
+                    && wb.live_tasks.effective_step_id(view) == Some(step_id.as_str())
+                    && wb.live_tasks.step_chat_input.is_some();
+                let title = if t.zh {
+                    format!("步骤「{}」向您提问", step_title(view, step_id))
+                } else {
+                    format!("{} has a question for you", step_title(view, step_id))
+                };
+                let helper = match host_name.as_deref() {
+                    Some(h) if t.zh => {
+                        format!("远端主机 {h} 上的智能体正在等待您的回答，回复后将自动继续。")
+                    }
+                    Some(h) => {
+                        format!(
+                            "The agent on {h} is paused waiting for your answer. Reply to continue, or skip without answering."
                         )
-                        .child(
-                            action_btn(
-                                SharedString::from(format!("tasks-asking-open-{idx}")),
-                                Some("LinkSquare02Icon"),
-                                t.tr("Open session", "打开会话"),
-                                true,
-                                t,
+                    }
+                    None => t
+                        .tr(
+                            "Reply to answer and resume this step, or continue without answering.",
+                            "回复此问题以继续执行该步骤，或选择不回答直接继续。",
+                        )
+                        .to_owned(),
+                };
+                let mut card = surface_card(t)
+                    .p(px(14.0))
+                    .gap(px(10.0))
+                    .child(
+                        row()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                row()
+                                    .gap(px(8.0))
+                                    .child(icon("HelpCircleIcon", 15.0, t.c("warning")))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.c("text-primary"))
+                                            .child(title),
+                                    ),
                             )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.open_live_task_session(&sid, window, cx);
-                                },
+                            .child(pill_badge(
+                                t.tr("Question", "等待回答"),
+                                t.c("warning-tint"),
+                                t.c("warning"),
                             )),
-                        ),
-                )
+                    )
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.c("warning"))
+                            .bg(t.c("warning-tint"))
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
+                            .text_color(t.c("text-primary"))
+                            .child(q_text.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(helper),
+                    );
+
+                if can_inline_reply && let Some(chat_input) = &wb.live_tasks.step_chat_input {
+                    let send_disabled = !act.ready || step_sending;
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .child(render_input_box(chat_input, t)),
+                            )
+                            .child(
+                                action_btn(
+                                    SharedString::from(format!("tasks-asking-send-{idx}")),
+                                    Some("SentIcon"),
+                                    if step_sending {
+                                        t.tr("Sending…", "发送中…")
+                                    } else {
+                                        t.tr("Send answer", "发送回答")
+                                    },
+                                    true,
+                                    t,
+                                )
+                                .when(send_disabled, |el| el.opacity(0.5))
+                                .when(!send_disabled, |el| {
+                                    el.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.send_live_task_step_prompt(
+                                            tid_send.clone(),
+                                            sid_send.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            ),
+                    );
+                }
+
+                let mut actions = row()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        action_btn(
+                            SharedString::from(format!("tasks-asking-clear-{idx}")),
+                            Some("RefreshIcon"),
+                            t.tr("Continue without answering", "不回答直接继续"),
+                            false,
+                            t,
+                        )
+                        .when(disabled, |el| el.opacity(0.5))
+                        .when(!disabled, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.submit_live_task_clear_asking(
+                                    tid_clear.clone(),
+                                    step_clear.clone(),
+                                    round_clear.clone(),
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        action_btn(
+                            SharedString::from(format!("tasks-asking-open-{idx}")),
+                            Some("LinkSquare02Icon"),
+                            t.tr("Open session", "打开会话"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_live_task_session(&sid, window, cx);
+                            },
+                        )),
+                    );
+
+                if can_inline_reply {
+                    actions = actions.child(
+                        action_btn(
+                            SharedString::from(format!("tasks-asking-conv-{idx}")),
+                            Some("Message01Icon"),
+                            t.tr("View conversation", "查看对话"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.focus_live_task_step_reply(step_reply.clone(), window, cx);
+                            },
+                        )),
+                    );
+                } else {
+                    actions = actions.child(
+                        action_btn(
+                            SharedString::from(format!("tasks-asking-reply-{idx}")),
+                            Some("Message01Icon"),
+                            if showing_embedded_conv {
+                                t.tr("Reply below", "回复此提问")
+                            } else {
+                                t.tr("Reply in conversation", "去对话回复")
+                            },
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.focus_live_task_step_reply(step_reply.clone(), window, cx);
+                            },
+                        )),
+                    );
+                }
+
+                card.child(actions)
+            } else {
+                let title = if t.zh {
+                    format!("步骤「{}」正在会话中等待回复", step_title(view, step_id))
+                } else {
+                    format!("{} is asking in its session", step_title(view, step_id))
+                };
+                let desc = match host_name.as_deref() {
+                    Some(h) if t.zh => format!("请打开远端主机 {h} 上的会话查看并答复。"),
+                    Some(h) => format!("Open the session on {h} to review and respond."),
+                    None => t
+                        .tr(
+                            "Open the backing step session to answer its permission or question prompt.",
+                            "请打开对应步骤会话查看权限或提问并回复。",
+                        )
+                        .to_owned(),
+                };
+                surface_card(t)
+                    .p(px(14.0))
+                    .gap(px(10.0))
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(icon("HelpCircleIcon", 15.0, t.c("warning")))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(desc),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                action_btn(
+                                    SharedString::from(format!("tasks-asking-clear-{idx}")),
+                                    Some("RefreshIcon"),
+                                    t.tr("Clear stale prompt", "清除卡死提问"),
+                                    false,
+                                    t,
+                                )
+                                .when(disabled, |el| el.opacity(0.5))
+                                .when(!disabled, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.submit_live_task_clear_asking(
+                                            tid_clear.clone(),
+                                            step_clear.clone(),
+                                            round_clear.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            )
+                            .child(
+                                action_btn(
+                                    SharedString::from(format!("tasks-asking-open-{idx}")),
+                                    Some("LinkSquare02Icon"),
+                                    t.tr("Open session", "打开会话"),
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_live_task_session(&sid, window, cx);
+                                    },
+                                )),
+                            ),
+                    )
+            }
         }
         TaskNeed::Stuck {
             step_id,

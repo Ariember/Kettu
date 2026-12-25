@@ -351,6 +351,65 @@ pub(crate) struct ChangeTarget {
     pub(crate) heading: Option<String>,
     #[serde(default)]
     pub(crate) sheet_name: Option<String>,
+    #[serde(default)]
+    pub(crate) page_name: Option<String>,
+    #[serde(default)]
+    pub(crate) page_number: Option<usize>,
+}
+
+pub(crate) fn match_diagram_change_target(
+    pages: &[DiagramPage],
+    target: &ChangeTarget,
+) -> Option<usize> {
+    if pages.is_empty() {
+        return None;
+    }
+    for candidate in [
+        target.page_name.as_deref(),
+        target.frame_name.as_deref(),
+        target.sheet_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty()
+            && let Some(idx) = pages
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(idx);
+        }
+    }
+    if let Some(num) = target.page_number.or(target.slide_number)
+        && num >= 1
+        && num <= pages.len()
+    {
+        return Some(num - 1);
+    }
+    let label = target.label.trim();
+    if !label.is_empty() {
+        if let Some(idx) = pages
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(label))
+        {
+            return Some(idx);
+        }
+        if let Some(idx) = pages.iter().position(|p| {
+            let name = p.name.trim();
+            !name.is_empty()
+                && label.len() > name.len()
+                && label
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                && label[name.len()..]
+                    .trim_start()
+                    .starts_with(['·', ':', '/', '—', '-'])
+        }) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -1743,6 +1802,23 @@ impl State {
                     self.selected_sheet = idx;
                 }
             }
+            ("page" | "node", ArtifactContent::Diagram { pages }) => {
+                let candidate = place
+                    .get("page")
+                    .or_else(|| place.get("name"))
+                    .or_else(|| place.get("id"))
+                    .and_then(Value::as_str);
+                if let Some(name) = candidate
+                    && let Some(idx) = pages.iter().position(|p| p.name.eq_ignore_ascii_case(name))
+                {
+                    self.selected_sheet = idx;
+                } else if let Some(num) = place.get("number").and_then(Value::as_u64) {
+                    let idx = (num as usize).saturating_sub(1);
+                    if idx < pages.len() {
+                        self.selected_sheet = idx;
+                    }
+                }
+            }
             ("section", ArtifactContent::Document { .. }) => {
                 if let Some(slug) = place.get("slug").and_then(Value::as_str)
                     && let Some(cache) = self.markdown_cache.as_mut()
@@ -2788,6 +2864,12 @@ impl Workbench {
                     cx.notify();
                 }
             }
+            ArtifactContent::Diagram { pages } => {
+                if let Some(idx) = match_diagram_change_target(pages, target) {
+                    self.live_artifacts.selected_sheet = idx;
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -3746,6 +3828,63 @@ mod tests {
         assert_eq!(
             export::ExportFormat::for_kind(LiveKind::Diagram),
             &[export::ExportFormat::Svg, export::ExportFormat::Mmd]
+        );
+    }
+
+    #[test]
+    fn diagram_change_target_matching_resolves_pages_by_name_number_and_label() {
+        let content: ArtifactContent = serde_json::from_value(json!({
+            "kind": "diagram",
+            "pages": [
+                { "name": "Overview", "width": 600, "height": 280, "light": "<svg/>", "dark": "<svg/>" },
+                { "name": "Data Flow", "width": 600, "height": 280, "light": "<svg/>", "dark": "<svg/>" }
+            ]
+        }))
+        .unwrap();
+        let ArtifactContent::Diagram { pages } = content else {
+            panic!("expected diagram");
+        };
+
+        let target = |raw: Value| serde_json::from_value::<ChangeTarget>(raw).unwrap();
+        assert_eq!(
+            match_diagram_change_target(
+                &pages,
+                &target(json!({ "label": "Node A", "pageName": "Data Flow" }))
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            match_diagram_change_target(
+                &pages,
+                &target(json!({ "label": "Page 2", "pageNumber": 2 }))
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            match_diagram_change_target(
+                &pages,
+                &target(json!({ "label": "Node B", "frameName": "overview" }))
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            match_diagram_change_target(&pages, &target(json!({ "label": "Data Flow · Worker" }))),
+            Some(1)
+        );
+        assert_eq!(
+            match_diagram_change_target(&pages, &target(json!({ "label": "Overview" }))),
+            Some(0)
+        );
+        assert_eq!(
+            match_diagram_change_target(
+                &pages,
+                &target(json!({ "label": "Missing", "pageNumber": 5 }))
+            ),
+            None
+        );
+        assert_eq!(
+            match_diagram_change_target(&[], &target(json!({ "label": "Overview" }))),
+            None
         );
     }
 

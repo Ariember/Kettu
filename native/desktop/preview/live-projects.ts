@@ -32,6 +32,19 @@ import {
   toggleServerForProject,
   type ProjectManagedMcpScope,
 } from '@shared/project-mcp-view'
+import type { HostToMain } from '@shared/host-control'
+import type {
+  ProjectFolderChange,
+  ProjectFolderChangeResult,
+  ProjectFolderCheck,
+  ProjectFolderMove,
+  ProjectMoveCounts,
+  ProjectMoveRefusal,
+  ProjectMoveWait,
+  ProjectOpenCheck,
+} from '@shared/project-move'
+import { isProjectMoves, newMoves } from '@shared/project-move'
+import { marketplaceAfter } from '../../../src/agent-host/project-move/settings'
 import type { PathPlaces, PathVolume } from '@shared/remote/host-admin'
 import { applyListEdit, type ListEdit } from '@shared/settings'
 import {
@@ -196,9 +209,245 @@ export interface SafeProjectManagedMcpServer {
   pluginDisabled: boolean
 }
 
+export interface HostFolderChangeStatus {
+  renewing: boolean
+  slowStart: boolean
+  stuck: string | null
+}
+
+const MAX_FOLDER_CHANGE_ERROR_CHARS = 2000
+const MAX_FOLDER_CHANGE_WAIT_ITEMS = 64
+const MAX_FOLDER_CHANGE_WORKTREES = 128
+const MAX_FOLDER_CHANGE_AGENTS = 64
+
+function sanitizeFolderChangeError(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const cleaned = value
+    .replace(BIDI_OR_CONTROL, (ch) => (ch === '\n' ? '\n' : ' '))
+    .replace(/[\ud800-\udfff]/gu, '\uFFFD')
+    .trim()
+  if (!cleaned) return null
+  const redacted = redactBrowseText(cleaned)
+  const chars = Array.from(redacted)
+  return chars.length <= MAX_FOLDER_CHANGE_ERROR_CHARS
+    ? redacted
+    : chars.slice(0, MAX_FOLDER_CHANGE_ERROR_CHARS).join('')
+}
+
+export class HostFolderChangeChannel {
+  private state: HostFolderChangeStatus = { renewing: false, slowStart: false, stuck: null }
+  private readonly listeners = new Set<(status: HostFolderChangeStatus) => void>()
+
+  status(): HostFolderChangeStatus {
+    return { ...this.state }
+  }
+
+  setSlowStart(slowStart: boolean): void {
+    if (this.state.slowStart === slowStart) return
+    this.state = { ...this.state, slowStart }
+    this.notify()
+  }
+
+  setRenewing(renewing: boolean): void {
+    if (this.state.renewing === renewing && (!renewing || this.state.stuck === null)) return
+    this.state = {
+      ...this.state,
+      renewing,
+      ...(renewing ? { stuck: null } : {}),
+    }
+    this.notify()
+  }
+
+  setStuck(message: string | null): void {
+    const clean = sanitizeFolderChangeError(message)
+    if (this.state.stuck === clean && !this.state.renewing && !this.state.slowStart) return
+    this.state = { renewing: false, slowStart: false, stuck: clean }
+    this.notify()
+  }
+
+  setReady(): void {
+    if (!this.state.renewing && !this.state.slowStart && this.state.stuck === null) return
+    this.state = { renewing: false, slowStart: false, stuck: null }
+    this.notify()
+  }
+
+  subscribe(listener: (status: HostFolderChangeStatus) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private notify(): void {
+    const snap = this.status()
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(snap)
+      } catch {
+        // Never allow a UI listener failure to interrupt host renewal.
+      }
+    }
+  }
+}
+
+const folderChangeChannels = new Map<string, HostFolderChangeChannel>()
+
+export function registerHostFolderChangeChannel(
+  profile: string,
+  channel = new HostFolderChangeChannel(),
+): HostFolderChangeChannel {
+  folderChangeChannels.set(projectKey(profile), channel)
+  return channel
+}
+
+export function getHostFolderChangeChannel(profile: string): HostFolderChangeChannel | undefined {
+  return folderChangeChannels.get(projectKey(profile))
+}
+
+export function unregisterHostFolderChangeChannel(
+  profile: string,
+  channel?: HostFolderChangeChannel,
+): void {
+  const key = projectKey(profile)
+  if (!channel || folderChangeChannels.get(key) === channel) {
+    folderChangeChannels.delete(key)
+  }
+}
+
+export interface FolderMoveSettingsTarget extends Pick<LiveSettings, 'mutate'> {
+  followMoves?(moves: readonly ProjectFolderMove[], targetPlatform: Platform): void | Promise<void>
+}
+
+export async function applyProjectMovesToSettings(
+  settings: FolderMoveSettingsTarget,
+  moves: readonly ProjectFolderMove[],
+  targetPlatform: Platform = platform,
+): Promise<void> {
+  if (moves.length === 0) return
+  if (typeof settings.followMoves === 'function') {
+    await settings.followMoves(moves, targetPlatform)
+    return
+  }
+  await settings.mutate((current) => {
+    const followed = current.projectMoves ?? []
+    const fresh = newMoves(moves, followed)
+    if (fresh.length === 0) return current
+    return {
+      ...current,
+      projectMoves: [...followed, ...fresh.map(({ id }) => id)],
+      marketplace: marketplaceAfter(current.marketplace, fresh, targetPlatform),
+    }
+  })
+}
+
+export interface FolderMoveRemoteTarget {
+  knownHosts(): ReadonlyArray<{ id: string; connection: { state: string } }>
+  port(hostId: string): {
+    request(method: 'projects.followMoves', params: { moves: ProjectFolderMove[] }): Promise<void>
+  }
+}
+
+export async function forwardProjectMovesToRemotes(
+  remoteHub: FolderMoveRemoteTarget | undefined,
+  moves: readonly ProjectFolderMove[],
+): Promise<void> {
+  if (!remoteHub || moves.length === 0) return
+  const payload = { moves: [...moves] }
+  const online = remoteHub
+    .knownHosts()
+    .filter((status) => status.connection.state === 'online')
+    .map((status) => status.id)
+  await Promise.allSettled(
+    online.map((hostId) =>
+      Promise.resolve()
+        .then(() => remoteHub.port(hostId).request('projects.followMoves', payload))
+        .catch(() => {}),
+    ),
+  )
+}
+
+export interface FolderChangeHostCoordinator {
+  handleEarly(message: HostToMain): boolean
+  onSettingsBound(): Promise<void>
+  resetForRenewal(): void
+  takePendingRenewal(): boolean
+}
+
+export function createFolderChangeHostCoordinator(deps: {
+  channel: HostFolderChangeChannel
+  applyMoves(moves: readonly ProjectFolderMove[]): Promise<void>
+  isClosing(): boolean
+  onApplyError?(error: unknown): void
+}): FolderChangeHostCoordinator {
+  const bufferedMoves = new Map<string, ProjectFolderMove>()
+  let settingsBound = false
+  let renewingRequested = false
+  let flushing: Promise<void> | undefined
+
+  const flush = async (): Promise<void> => {
+    if (!settingsBound || deps.isClosing() || bufferedMoves.size === 0) return
+    const batch = [...bufferedMoves.values()]
+    bufferedMoves.clear()
+    try {
+      await deps.applyMoves(batch)
+    } catch (error) {
+      deps.onApplyError?.(error)
+    }
+  }
+
+  const scheduleFlush = (): Promise<void> => {
+    const next = (flushing ?? Promise.resolve()).then(() => flush())
+    flushing = next.finally(() => {
+      if (flushing === next) flushing = undefined
+    })
+    return next
+  }
+
+  return {
+    handleEarly(message) {
+      if (message.type === 'host:slow-start') {
+        if (!deps.isClosing()) deps.channel.setSlowStart(true)
+        return true
+      }
+      if (message.type === 'host:stuck') {
+        if (!deps.isClosing()) deps.channel.setStuck(message.message)
+        return true
+      }
+      if (message.type === 'host:project-moves') {
+        if (!deps.isClosing() && isProjectMoves(message.moves)) {
+          for (const move of message.moves) bufferedMoves.set(move.id, move)
+          if (settingsBound) void scheduleFlush()
+        }
+        return true
+      }
+      if (message.type === 'host:renewing') {
+        if (!deps.isClosing()) {
+          renewingRequested = true
+          deps.channel.setRenewing(true)
+        }
+        return true
+      }
+      return false
+    },
+    async onSettingsBound() {
+      settingsBound = true
+      await scheduleFlush()
+    },
+    resetForRenewal() {
+      settingsBound = false
+    },
+    takePendingRenewal() {
+      const pending = renewingRequested
+      renewingRequested = false
+      return pending
+    },
+  }
+}
+
 export interface ProjectsServiceOptions {
   settings?: Pick<LiveSettings, 'snapshot' | 'mutate'>
   remoteAdmin?: Pick<RemoteMarketAdmin, 'getSettings' | 'updateSettings'>
+  folderChangeChannel?: HostFolderChangeChannel
 }
 
 interface Snapshot {
@@ -994,6 +1243,251 @@ function projectDeepScanProgress(
   }
 }
 
+function sanitizeMoveRefusal(raw: unknown): ProjectMoveRefusal | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  switch (record.reason) {
+    case 'missing':
+    case 'same':
+    case 'inside':
+    case 'contains':
+    case 'restricted':
+      return { reason: record.reason }
+    case 'project':
+    case 'extra':
+      return {
+        reason: record.reason,
+        name: sanitizeBrowseLabel(record.name, ''),
+      }
+    case 'space':
+      return {
+        reason: 'space',
+        missing: validNonNegInt(record.missing) ? record.missing : 0,
+      }
+    default:
+      return null
+  }
+}
+
+function sanitizeMoveCounts(raw: unknown, targetPlatform: Platform): ProjectMoveCounts | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const count = (value: unknown): number => (validNonNegInt(value) ? value : 0)
+  const worktrees: ProjectMoveCounts['worktrees'] = []
+  if (Array.isArray(record.worktrees)) {
+    for (const item of record.worktrees) {
+      if (worktrees.length >= MAX_FOLDER_CHANGE_WORKTREES) break
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const wt = item as Record<string, unknown>
+      if (
+        typeof wt.sessionId !== 'string' ||
+        !wt.sessionId.trim() ||
+        typeof wt.path !== 'string' ||
+        !isAbsolutePath(wt.path, targetPlatform)
+      ) {
+        continue
+      }
+      worktrees.push({
+        sessionId: sanitizeBrowseLabel(wt.sessionId, wt.sessionId),
+        path: wt.path,
+      })
+    }
+  }
+  const sanitizeNames = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return []
+    const out: string[] = []
+    for (const item of value) {
+      if (out.length >= MAX_FOLDER_CHANGE_AGENTS) break
+      if (typeof item !== 'string' || !item.trim()) continue
+      out.push(sanitizeBrowseLabel(item, item))
+    }
+    return out
+  }
+  return {
+    sessions: count(record.sessions),
+    archivedSessions: count(record.archivedSessions),
+    routines: count(record.routines),
+    bots: count(record.bots),
+    scripts: count(record.scripts),
+    memories: count(record.memories),
+    artifacts: count(record.artifacts),
+    tasks: count(record.tasks),
+    autofix: count(record.autofix),
+    projectsInside: count(record.projectsInside),
+    worktrees,
+    agents: sanitizeNames(record.agents),
+    agentsUnsure: sanitizeNames(record.agentsUnsure),
+  }
+}
+
+function sanitizeFolderCheck(raw: unknown, targetPlatform: Platform): ProjectFolderCheck {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('request_failed')
+  }
+  const record = raw as Record<string, unknown>
+  if (
+    typeof record.to !== 'string' ||
+    record.to.includes('\0') ||
+    CONTROL_OR_SURROGATE.test(record.to) ||
+    !isAbsolutePath(record.to, targetPlatform)
+  ) {
+    throw new PreviewError('request_failed')
+  }
+  const refusal = record.refusal === null ? null : sanitizeMoveRefusal(record.refusal)
+  if (record.refusal !== null && refusal === null) {
+    throw new PreviewError('request_failed')
+  }
+  const counts = refusal === null ? sanitizeMoveCounts(record.counts, targetPlatform) : null
+  if (refusal === null && counts === null) {
+    throw new PreviewError('request_failed')
+  }
+  return { to: record.to, refusal, counts }
+}
+
+function sanitizeOpenCheck(raw: unknown, targetPlatform: Platform): ProjectOpenCheck {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('request_failed')
+  }
+  const record = raw as Record<string, unknown>
+  if (record.lost === null || record.lost === undefined) {
+    return { lost: null }
+  }
+  if (typeof record.lost !== 'object' || Array.isArray(record.lost)) {
+    throw new PreviewError('request_failed')
+  }
+  const lost = record.lost as Record<string, unknown>
+  if (
+    typeof lost.path !== 'string' ||
+    lost.path.includes('\0') ||
+    CONTROL_OR_SURROGATE.test(lost.path) ||
+    !isAbsolutePath(lost.path, targetPlatform)
+  ) {
+    throw new PreviewError('request_failed')
+  }
+  const check = sanitizeFolderCheck(lost.check, targetPlatform)
+  const others = Array.isArray(lost.others)
+    ? lost.others
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(0, MAX_PROJECT_FOLDERS)
+        .map((item) => sanitizeBrowseLabel(item, item))
+    : []
+  return {
+    lost: {
+      path: lost.path,
+      name: sanitizeBrowseLabel(lost.name, path.basename(lost.path) || lost.path),
+      archived: lost.archived === true,
+      others,
+      check,
+    },
+  }
+}
+
+function sanitizeMoveWait(raw: unknown): ProjectMoveWait | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  if (
+    record.kind !== 'session' &&
+    record.kind !== 'routine' &&
+    record.kind !== 'task' &&
+    record.kind !== 'terminal'
+  ) {
+    return null
+  }
+  if (
+    typeof record.id !== 'string' ||
+    record.id.length === 0 ||
+    record.id.length > MAX_SESSION_ORDER_ID_CHARS ||
+    CONTROL_OR_SURROGATE.test(record.id)
+  ) {
+    return null
+  }
+  return {
+    kind: record.kind,
+    id: record.id,
+    title: typeof record.title === 'string' ? sanitizeBrowseLabel(record.title, '') : '',
+  }
+}
+
+function sanitizeFolderChangeResult(
+  raw: unknown,
+  targetPlatform: Platform,
+): ProjectFolderChangeResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  if (
+    typeof record.id !== 'string' ||
+    !record.id.trim() ||
+    typeof record.path !== 'string' ||
+    !isAbsolutePath(record.path, targetPlatform) ||
+    typeof record.to !== 'string' ||
+    !isAbsolutePath(record.to, targetPlatform) ||
+    typeof record.ok !== 'boolean'
+  ) {
+    return null
+  }
+  const error = sanitizeFolderChangeError(record.error)
+  return {
+    id: record.id,
+    path: record.path,
+    to: record.to,
+    ok: record.ok,
+    ...(error !== null ? { error } : {}),
+  }
+}
+
+function sanitizeFolderChange(raw: unknown, targetPlatform: Platform): ProjectFolderChange {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('request_failed')
+  }
+  const record = raw as Record<string, unknown>
+  let current: ProjectFolderChange['current'] = null
+  if (record.current !== null && record.current !== undefined) {
+    if (typeof record.current !== 'object' || Array.isArray(record.current)) {
+      throw new PreviewError('request_failed')
+    }
+    const cur = record.current as Record<string, unknown>
+    if (
+      typeof cur.id !== 'string' ||
+      !cur.id.trim() ||
+      typeof cur.path !== 'string' ||
+      !isAbsolutePath(cur.path, targetPlatform) ||
+      typeof cur.to !== 'string' ||
+      !isAbsolutePath(cur.to, targetPlatform) ||
+      (cur.phase !== 'waiting' && cur.phase !== 'moving')
+    ) {
+      throw new PreviewError('request_failed')
+    }
+    const waitingFor: ProjectMoveWait[] = []
+    if (Array.isArray(cur.waitingFor)) {
+      for (const item of cur.waitingFor) {
+        if (waitingFor.length >= MAX_FOLDER_CHANGE_WAIT_ITEMS) break
+        const clean = sanitizeMoveWait(item)
+        if (clean) waitingFor.push(clean)
+      }
+    }
+    current = {
+      id: cur.id,
+      path: cur.path,
+      to: cur.to,
+      phase: cur.phase,
+      waitingFor,
+    }
+  }
+  const last =
+    record.last === null || record.last === undefined
+      ? null
+      : sanitizeFolderChangeResult(record.last, targetPlatform)
+  return { current, last }
+}
+
+function extractConflictRefusal(error: unknown): ProjectMoveRefusal | null {
+  if (errorCodeOf(error) !== 'conflict') return null
+  if (!error || typeof error !== 'object' || !('data' in error)) return null
+  const data = (error as { data?: unknown }).data
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  return sanitizeMoveRefusal((data as { refusal?: unknown }).refusal)
+}
+
 export class ProjectsService {
   // LiveServices serializes these requests. A newer host event may invalidate
   // an outstanding read, but can never confirm the write on its own.
@@ -1003,6 +1497,10 @@ export class ProjectsService {
   private readonly activeDeepScans = new Map<string, string>()
   private browseCurrent?: BrowseTarget & { handle: string }
   private browseParent?: BrowseTarget & { handle: string }
+  private pendingAdopt?: { path: string; to: string }
+  private lastFolderChange: ProjectFolderChange | null = null
+  private readonly folderChangeChannel?: HostFolderChangeChannel
+  private readonly unsubFolderChangeStatus?: () => void
   private handling = false
   private subscribed = false
   private closed = false
@@ -1011,11 +1509,42 @@ export class ProjectsService {
   constructor(
     private readonly ctx: ServiceContext,
     private readonly options: ProjectsServiceOptions = {},
-  ) {}
+  ) {
+    this.folderChangeChannel = this.resolveFolderChangeChannel()
+    if (this.folderChangeChannel) {
+      this.unsubFolderChangeStatus = this.folderChangeChannel.subscribe((status) => {
+        if (this.closed) return
+        this.ctx.emit(0, { event: 'folderChangeStatus', ...status })
+      })
+    }
+  }
+
+  private resolveFolderChangeChannel(): HostFolderChangeChannel | undefined {
+    if (this.options.folderChangeChannel) return this.options.folderChangeChannel
+    if (this.isRemote) return undefined
+    try {
+      const profile = this.ctx.profile
+      return profile ? getHostFolderChangeChannel(profile) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private currentFolderChangeStatus(): HostFolderChangeStatus {
+    return (
+      this.folderChangeChannel?.status() ?? {
+        renewing: false,
+        slowStart: false,
+        stuck: null,
+      }
+    )
+  }
 
   async close(): Promise<void> {
     this.closed = true
     this.subscribed = false
+    this.pendingAdopt = undefined
+    this.unsubFolderChangeStatus?.()
     this.activeDeepScans.clear()
     this.clearBrowse()
     this.ctx.projectDirectory?.clearArchived()
@@ -1044,6 +1573,20 @@ export class ProjectsService {
 
   receive(event: HostEvent): void {
     if (this.closed) return
+    if (event.type === 'projects.folderChangeChanged') {
+      try {
+        const change = sanitizeFolderChange(event.change, this.hostPlatform)
+        this.lastFolderChange = change
+        this.ctx.emit(0, {
+          event: 'folderChangeChanged',
+          change,
+          ...this.currentFolderChangeStatus(),
+        })
+      } catch {
+        // Ignore malformed host folder change push events.
+      }
+      return
+    }
     if (event.type === 'projects.deepScanProgress') {
       const progress = projectDeepScanProgress(event.progress)
       if (!progress) return
@@ -1239,6 +1782,16 @@ export class ProjectsService {
           return await this.handlePathMkdir(raw)
         case 'addProject':
           return await this.handleAddProject(raw)
+        case 'checkOpen':
+          return await this.handleCheckOpen(raw)
+        case 'checkFolder':
+          return await this.handleCheckFolder(raw)
+        case 'changeFolder':
+          return await this.handleChangeFolder(raw)
+        case 'folderChange':
+          return await this.handleFolderChange(raw)
+        case 'cancelFolderChange':
+          return await this.handleCancelFolderChange(raw)
         default:
           throw new PreviewError('unsupported_op')
       }
@@ -2579,7 +3132,7 @@ export class ProjectsService {
   }
 
   private async handleAddProject(raw: Record<string, unknown>): Promise<unknown> {
-    checkFields(raw, ['action', 'path'])
+    checkFields(raw, ['action', 'path', 'asNew'])
     const dir = this.ctx.projectDirectory
     if (!dir) throw new PreviewError('operation_restricted')
     if (
@@ -2590,9 +3143,15 @@ export class ProjectsService {
     ) {
       throw new PreviewError('invalid_request')
     }
+    if (raw.asNew !== undefined && typeof raw.asNew !== 'boolean') {
+      throw new PreviewError('invalid_request')
+    }
     const targetPath = projectPath(raw.path, this.hostPlatform)
     try {
-      const added = await this.ctx.port.request('projects.add', { path: targetPath })
+      const added = await this.ctx.port.request('projects.add', {
+        path: targetPath,
+        ...(raw.asNew === true ? { asNew: true } : {}),
+      })
       if (this.closed) throw new PreviewError('operation_restricted')
       if (
         !added ||
@@ -2604,9 +3163,187 @@ export class ProjectsService {
         throw new PreviewError('conflict')
       }
       const tracked = dir.track(added)
+      this.pendingAdopt = undefined
       const snapshot = await this.readSnapshot()
       return { action: 'addProject', project: liveProject(tracked), ...snapshot }
     } catch (error) {
+      throw mapHostError(error)
+    }
+  }
+
+  private validateTargetFolder(rawTo: unknown): string {
+    if (
+      typeof rawTo !== 'string' ||
+      rawTo.length === 0 ||
+      rawTo.length > MAX_PATH_CHARS ||
+      rawTo.includes('\0') ||
+      CONTROL_OR_SURROGATE.test(rawTo) ||
+      !isAbsolutePath(rawTo, this.hostPlatform)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    return projectPath(rawTo, this.hostPlatform)
+  }
+
+  private resolveFolderChangeSource(raw: Record<string, unknown>): string {
+    const hasHandle = raw.handle !== undefined
+    const hasPath = raw.path !== undefined
+    if (hasHandle === hasPath) throw new PreviewError('invalid_request')
+    if (hasHandle) {
+      return this.authorize(raw.handle).path
+    }
+    if (
+      typeof raw.path !== 'string' ||
+      raw.path.length === 0 ||
+      raw.path.length > MAX_PATH_CHARS ||
+      raw.path.includes('\0') ||
+      CONTROL_OR_SURROGATE.test(raw.path) ||
+      !isAbsolutePath(raw.path, this.hostPlatform)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const candidate = projectPath(raw.path, this.hostPlatform)
+    const active = this.ctx.projectDirectory?.get(candidate)
+    if (active) return projectPath(active.path, this.hostPlatform)
+    if (
+      this.pendingAdopt &&
+      sameProjectPath(this.pendingAdopt.path, candidate, this.hostPlatform)
+    ) {
+      return this.pendingAdopt.path
+    }
+    throw new PreviewError('project_unavailable')
+  }
+
+  private async handleCheckOpen(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'path'])
+    const targetPath = this.validateTargetFolder(raw.path)
+    try {
+      const checked = await this.ctx.port.request('projects.checkOpen', { path: targetPath })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const sanitized = sanitizeOpenCheck(checked, this.hostPlatform)
+      this.pendingAdopt = sanitized.lost
+        ? { path: sanitized.lost.path, to: sanitized.lost.check.to }
+        : undefined
+      return { action: 'checkOpen', ...sanitized }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        this.pendingAdopt = undefined
+        return { action: 'checkOpen', lost: null, unsupported: true }
+      }
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleCheckFolder(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'path', 'to'])
+    const sourcePath = this.resolveFolderChangeSource(raw)
+    const targetTo = this.validateTargetFolder(raw.to)
+    try {
+      const checked = await this.ctx.port.request('projects.checkFolder', {
+        path: sourcePath,
+        to: targetTo,
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const sanitized = sanitizeFolderCheck(checked, this.hostPlatform)
+      return { action: 'checkFolder', path: sourcePath, ...sanitized }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        return {
+          action: 'checkFolder',
+          path: sourcePath,
+          to: targetTo,
+          refusal: null,
+          counts: null,
+          unsupported: true,
+        }
+      }
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleChangeFolder(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'path', 'to'])
+    const sourcePath = this.resolveFolderChangeSource(raw)
+    const targetTo = this.validateTargetFolder(raw.to)
+    try {
+      const started = await this.ctx.port.request('projects.changeFolder', {
+        path: sourcePath,
+        to: targetTo,
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const change = sanitizeFolderChange(started, this.hostPlatform)
+      this.lastFolderChange = change
+      this.pendingAdopt = undefined
+      return {
+        action: 'changeFolder',
+        change,
+        ...this.currentFolderChangeStatus(),
+      }
+    } catch (error) {
+      const refusal = extractConflictRefusal(error)
+      if (refusal) {
+        return {
+          action: 'changeFolder',
+          refused: true,
+          refusal,
+          to: targetTo,
+          change: null,
+          ...this.currentFolderChangeStatus(),
+        }
+      }
+      if (isUnknownMethodError(error)) {
+        throw new PreviewError('unsupported_op')
+      }
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleFolderChange(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action'])
+    const status = this.currentFolderChangeStatus()
+    try {
+      const rawChange = await this.ctx.port.request('projects.folderChange', undefined)
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const change = sanitizeFolderChange(rawChange, this.hostPlatform)
+      this.lastFolderChange = change
+      return {
+        action: 'folderChange',
+        change,
+        ...this.currentFolderChangeStatus(),
+      }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        return {
+          action: 'folderChange',
+          change: { current: null, last: null },
+          unsupported: true,
+          ...status,
+        }
+      }
+      if (status.stuck !== null || status.renewing || status.slowStart) {
+        return {
+          action: 'folderChange',
+          change: this.lastFolderChange ?? { current: null, last: null },
+          ...status,
+        }
+      }
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleCancelFolderChange(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action'])
+    try {
+      const res = await this.ctx.port.request('projects.cancelFolderChange', undefined)
+      if (this.closed) throw new PreviewError('operation_restricted')
+      return {
+        action: 'cancelFolderChange',
+        cancelled: Boolean(res?.cancelled),
+      }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        throw new PreviewError('unsupported_op')
+      }
       throw mapHostError(error)
     }
   }

@@ -39,6 +39,7 @@ enum Service {
     Queueundo,
     Rd,
     Recovery,
+    Reminders,
     Remote,
     Review,
     Rewind,
@@ -166,6 +167,7 @@ impl Workbench {
             Service::Queueundo => self.receive_queueundo(id, token, result, window, cx),
             Service::Rd => self.receive_rd(id, token, result, window, cx),
             Service::Recovery => self.receive_recovery(id, token, result, window, cx),
+            Service::Reminders => self.receive_reminders(id, token, result, window, cx),
             Service::Remote => self.receive_remote(id, token, result, window, cx),
             Service::Review => self.receive_review(id, token, result, window, cx),
             Service::Rewind => self.receive_rewind(id, token, result, window, cx),
@@ -273,6 +275,7 @@ impl Workbench {
         self.live_access = Default::default();
         self.live_worktrees = Default::default();
         self.live_recovery = Default::default();
+        self.live_reminders = Default::default();
         self.reset_migration();
         self.session_controls.disconnect();
         self.session_browser.disconnect();
@@ -357,6 +360,7 @@ mod tests {
             ("access", Service::Access),
             ("worktrees", Service::Worktrees),
             ("recovery", Service::Recovery),
+            ("reminders", Service::Reminders),
             ("review", Service::Review),
             ("handoff", Service::Handoff),
             ("turnundo", Service::Turnundo),
@@ -402,6 +406,7 @@ mod tests {
             "worktrees.inspect",
             "devices.allowed",
             "sessions.resumeInterrupted",
+            "reminders.set",
             "sessions.undoTurn",
             "sessions.switchAgent",
             "sessions.sideAgents",

@@ -500,7 +500,7 @@ impl Workbench {
                         self.request_hosts(json!({ "action": "refresh" }), PendingKind::Load, cx);
                     }
                     Ok(reply) => {
-                        let code = reply.reason.unwrap_or_else(|| reply.action);
+                        let code = reply.reason.unwrap_or(reply.action);
                         self.live_hosts.wsl.manage_error = Some((reply.host_id, code));
                     }
                     Err(_) => {

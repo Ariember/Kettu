@@ -2953,7 +2953,7 @@ impl Workbench {
                 box_col
             }
             ArtifactContent::Diagram { pages } => {
-                let mut out = col().w_full().min_w_0().gap(px(10.));
+                let mut out = col().w_full().min_w_0().gap(px(10.0));
                 if pages.is_empty() {
                     return out.child(empty_card(
                         "Flowchart01Icon",
@@ -2962,20 +2962,82 @@ impl Workbench {
                         t,
                     ));
                 }
-                let active = self.live_artifacts.selected_sheet.min(pages.len()-1);
+                let active = self.live_artifacts.selected_sheet.min(pages.len() - 1);
+                let active_page = &pages[active];
+                let page_target = CommentTarget::Page {
+                    number: active + 1,
+                    name: Some(active_page.name.clone()),
+                    text: active_page.name.clone(),
+                    page_file: None,
+                };
                 let mut tabs = seg_track(t).flex_wrap();
-                for (i,page) in pages.iter().enumerate() {
-                    tabs = tabs.child(seg_btn(("live-diagram-tab",i),page.name.clone(),None,i==active,t)
-                        .on_click(cx.listener(move |this,_,_,cx| {
-                            this.live_artifacts.selected_sheet=i;
+                for (i, page) in pages.iter().enumerate() {
+                    tabs = tabs.child(
+                        seg_btn(
+                            ("live-diagram-tab", i),
+                            page.name.clone(),
+                            None,
+                            i == active,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_artifacts.selected_sheet = i;
                             cx.notify();
-                        })));
+                        })),
+                    );
                 }
-                let page = &pages[active];
-                let image = if t.dark { &page.dark } else { &page.light };
-                let height = (reader_w * page.height as f32 / page.width.max(1) as f32).clamp(96., 1600.);
-                out = out.child(tabs);
-                out.child(gpui::img(image.clone()).w_full().h(px(height)).object_fit(gpui::ObjectFit::Contain).flex_none())
+                let repinning = self.live_artifacts.repinning_thread_id.is_some();
+                let top = row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(tabs)
+                    .when(repinning, |el| {
+                        let repin_t = page_target.clone();
+                        el.child(
+                            action_btn(
+                                "live-diagram-repin",
+                                Some("Location01Icon"),
+                                t.tr("Repin here", "钉到此页"),
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_live_comment_repin(repin_t.clone(), cx);
+                            })),
+                        )
+                    })
+                    .when(can_comment && !repinning, |el| {
+                        let comment_t = page_target.clone();
+                        el.child(
+                            action_btn(
+                                "live-diagram-comment",
+                                Some("Comment01Icon"),
+                                t.tr("Comment on page", "评论此页"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_live_artifact_comment(comment_t.clone(), window, cx);
+                            })),
+                        )
+                    });
+                let image = if t.dark {
+                    &active_page.dark
+                } else {
+                    &active_page.light
+                };
+                let height =
+                    (reader_w * active_page.height as f32 / active_page.width.max(1) as f32)
+                        .clamp(96., 1600.);
+                out = out.child(top);
+                out.child(
+                    gpui::img(image.clone())
+                        .w_full()
+                        .h(px(height))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .flex_none(),
+                )
             }
             ArtifactContent::Slides { .. } => {
                 self.render_live_slides_reader(detail, reader_w, can_comment, cx)
@@ -3588,6 +3650,7 @@ impl Workbench {
             ArtifactContent::Slides { .. }
                 | ArtifactContent::Canvas(_)
                 | ArtifactContent::Sheet { .. }
+                | ArtifactContent::Diagram { .. }
         );
 
         if self.live_artifacts.repinning_thread_id.is_some() {

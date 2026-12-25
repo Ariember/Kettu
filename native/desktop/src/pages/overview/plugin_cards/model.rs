@@ -256,9 +256,7 @@ fn collect_block_pictures(
 
 /// Collects all `(form_id, fields)` pairs in a `PluginViewContent` using the same path keys
 /// that `blocks.rs` uses when rendering `Form` views and nested `PluginPageBlock::Form` blocks.
-pub(super) fn collect_view_forms<'a>(
-    view: &'a PluginViewContent,
-) -> Vec<(String, &'a [PluginFormField])> {
+pub(super) fn collect_view_forms(view: &PluginViewContent) -> Vec<(String, &[PluginFormField])> {
     let mut out = Vec::new();
     match view {
         PluginViewContent::Form { fields, .. } => {

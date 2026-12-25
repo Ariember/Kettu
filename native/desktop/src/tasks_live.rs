@@ -632,6 +632,43 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(super) fn focus_live_task_step_reply(
+        &mut self,
+        step_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_live_task_step(step_id, Some(DetailTab::Steps), window, cx);
+        self.set_live_task_step_sub_pane(StepSubPane::Conversation, cx);
+        self.ensure_live_tasks_inputs(window, cx);
+        if let Some(input) = self.live_tasks.step_chat_input.clone() {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Resolves the session ID targeted by `step_chat_input` Enter-to-send: either the embedded
+    /// step conversation pane or an active inline question reply card on the Needs/Details view.
+    fn live_tasks_reply_session_id(&self) -> Option<String> {
+        if let Some(sid) = self.live_tasks_conversation_session_id() {
+            return Some(sid.to_owned());
+        }
+        if self.page != Page::Overview || !self.live_tasks.visible {
+            return None;
+        }
+        let detail = self.live_tasks.detail.as_ref()?;
+        let step_id = self.live_tasks.effective_step_id(detail)?;
+        detail.needs.iter().find_map(|need| match need {
+            model::TaskNeed::Asking {
+                step_id: need_step_id,
+                session_id,
+                question: Some(q),
+                ..
+            } if need_step_id == step_id && !q.trim().is_empty() => Some(session_id.clone()),
+            _ => None,
+        })
+    }
+
     /// Returns the host session ID currently shown in the Tasks embedded conversation pane
     /// (for non-archived sessions) so `sync_live_sessions` can keep its live stream subscribed.
     pub(crate) fn live_tasks_conversation_session_id(&self) -> Option<&str> {
@@ -1810,7 +1847,7 @@ impl Workbench {
                 .timer(TASK_ARCHIVE_UNDO_DURATION)
                 .await;
             if let Some(view) = view.upgrade() {
-                let _ = view.update(cx, |this, cx| {
+                view.update(cx, |this, cx| {
                     if this.live_tasks.archive_undo.dismiss_serial(serial) {
                         cx.notify();
                     }
@@ -2270,8 +2307,7 @@ impl Workbench {
                     InputEvent::PressEnter {
                         secondary: false, ..
                     } if !state.read(cx).is_composing() => {
-                        if let Some(session_id) =
-                            this.live_tasks_conversation_session_id().map(str::to_owned)
+                        if let Some(session_id) = this.live_tasks_reply_session_id()
                             && let Some(task_id) = this
                                 .live_tasks
                                 .detail
@@ -2831,5 +2867,120 @@ mod tests {
             arch_state.pending_archive_undo,
             Some(("task-1".into(), "Ship feature".into()))
         );
+    }
+
+    #[test]
+    fn prompt_step_session_reloads_detail_and_clear_asking_clears_question_state() {
+        let mut state = State {
+            selected_task_id: Some("task-q".into()),
+            pending_step_session: Some(PendingStepSession {
+                id: 0,
+                token: 90,
+                task_id: "task-q".into(),
+                session_id: "sess-q".into(),
+                kind: StepSessionRequestKind::Prompt,
+            }),
+            ..State::default()
+        };
+        let prompt_outcome = state.apply_response(
+            0,
+            90,
+            0,
+            Ok(json!({
+                "action": "promptStepSession",
+                "revision": 10,
+                "taskId": "task-q",
+                "sessionId": "sess-q",
+                "title": "01 Design",
+                "status": "working",
+                "totalEntries": 1,
+                "entries": [
+                    { "id": "u-1", "role": "user", "text": "Use PostgreSQL." }
+                ]
+            })),
+        );
+        assert_eq!(
+            prompt_outcome,
+            ReceiveOutcome::Updated {
+                reload_detail: Some("task-q".into()),
+                clear_inputs: false,
+                notice: None,
+            }
+        );
+
+        state.pending_action = Some(model::PendingAction {
+            id: 0,
+            token: 91,
+            task_id: "task-q".into(),
+            step_id: Some("design".into()),
+            round_id: Some("r-1".into()),
+            from_retry_input: false,
+            kind: ActionKind::ClearAsking,
+        });
+        let clear_outcome = state.apply_response(
+            0,
+            91,
+            0,
+            Ok(json!({
+                "action": "clearAsking",
+                "revision": 11,
+                "task": {
+                    "id": "task-q",
+                    "projectName": "Orbit",
+                    "title": "Database choice",
+                    "workflowName": "Delivery",
+                    "status": "running",
+                    "stepTotal": 1,
+                    "stepDone": 0,
+                    "needsYou": false,
+                    "needKinds": [],
+                    "error": false,
+                    "running": true,
+                    "pinned": false,
+                    "archived": false,
+                    "unread": false,
+                    "updatedAt": 300,
+                    "steps": [
+                        { "id": "design", "name": "Design", "mode": "collab", "state": "running", "rounds": 1 }
+                    ],
+                    "workflowSteps": [
+                        {
+                            "id": "design",
+                            "name": "Design",
+                            "mode": "collab",
+                            "by": "agent",
+                            "prompt": "Design schema",
+                            "outcomes": []
+                        }
+                    ],
+                    "rounds": [
+                        {
+                            "id": "r-1",
+                            "stepId": "design",
+                            "n": 1,
+                            "state": "working",
+                            "queuedAt": 100,
+                            "asking": false,
+                            "awaitingUser": false
+                        }
+                    ],
+                    "needs": []
+                }
+            })),
+        );
+        assert_eq!(
+            clear_outcome,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: Some(model::NoticeKind::AskingCleared),
+            }
+        );
+        assert!(!state.task_has_question("task-q"));
+        assert!(state.task_question("task-q").is_none());
+        let detail = state.detail.as_ref().expect("detail applied");
+        assert!(!detail.rounds[0].asking);
+        assert!(!detail.rounds[0].awaiting_user);
+        assert!(detail.rounds[0].question.is_none());
     }
 }

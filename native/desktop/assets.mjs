@@ -108,8 +108,6 @@ const sources = readdirSync('src', { recursive: true })
   .join('\n')
 await compileSettings(output, sources, platform ?? process.platform)
 const names = new Set(Array.from(sources.matchAll(/"([A-Z][A-Za-z0-9]+Icon)"/g), (m) => m[1]))
-// StatusNotifierItem.NewIcon is a D-Bus signal, not a Hugeicons glyph.
-names.delete('NewIcon')
 const entries = []
 function add(name, viewBox, body) {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + viewBox + '">' + body + '</svg>'

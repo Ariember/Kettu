@@ -25,9 +25,10 @@ no server of that name or the server is off. An entry in an agent's file is answ
 no tools instead, so the agent still starts, and the `Kettu-Note` header of the answer says why: the
 bridge writes it to stderr, and Kettu to its log.
 
-`kettu-mcp-bridge agents <subcommand>` is the desktop app's `kettu agents`: it runs
-`out/main/agents-cli.js` of the app it ships in on the app's own Electron, as Node.js. The app shows
-the whole command once Command line is on; nothing is added to `PATH`.
+`kettu-mcp-bridge agents <subcommand>` is the desktop app's `kettu agents`: it runs the adjacent
+`agents-cli.cjs` using the bundled Node.js runtime (`node.exe` on Windows, `node` on Unix, or the
+development `node.path` pointer). The app shows the whole command once Command line is on; nothing
+is added to `PATH`.
 
 `node native/mcp-bridge/build.mjs <folder>` builds it for this computer with Cargo and copies it
 into the folder; `tools/install/device-helpers.mjs` puts it among the app's helpers.

@@ -69,6 +69,7 @@ fn status_headline(hold: &ComputerHoldState, zh: bool) -> String {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names)]
 enum PillBtnStyle {
     OnAccent,
     OnAccentQuiet,

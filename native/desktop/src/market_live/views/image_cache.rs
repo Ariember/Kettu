@@ -224,16 +224,14 @@ pub(super) fn decode_data_image(
         }
         if param.eq_ignore_ascii_case("base64") {
             is_base64 = true;
-        } else if let Some(charset) = param
-            .strip_prefix("charset=")
-            .or_else(|| param.strip_prefix("CHARSET="))
-        {
+        } else {
+            let charset = param
+                .strip_prefix("charset=")
+                .or_else(|| param.strip_prefix("CHARSET="))?;
             let lower = charset.trim().to_ascii_lowercase();
             if lower != "utf-8" && lower != "utf8" && lower != "us-ascii" {
                 return None;
             }
-        } else {
-            return None;
         }
     }
 
@@ -457,15 +455,11 @@ pub(super) fn is_safe_plugin_svg_bytes(bytes: &[u8]) -> bool {
         return false;
     }
     let stripped = strip_standard_xmlns(&lower);
-    if stripped.contains("http://")
+    !(stripped.contains("http://")
         || stripped.contains("https://")
         || stripped.contains("file://")
         || stripped.contains("ftp://")
-        || has_non_local_href(&stripped)
-    {
-        return false;
-    }
-    true
+        || has_non_local_href(&stripped))
 }
 
 /// Rasterizes a validated SVG payload preserving its aspect ratio (or optional declared

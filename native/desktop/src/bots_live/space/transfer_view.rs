@@ -292,7 +292,7 @@ impl Workbench {
             )
             .when_some(
                 (!remote)
-                    .then(|| self.live_bots.space.migration_scan.as_ref())
+                    .then_some(self.live_bots.space.migration_scan.as_ref())
                     .flatten(),
                 |el, scan| el.child(self.render_migration_scan_card(scan, cx)),
             )

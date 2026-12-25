@@ -286,6 +286,18 @@
   --diagram-cluster-bg: #f7f8fa;
   --diagram-edge: #9ca5b4;
   --diagram-label-bg: #ffffff;
+  --diagram-gray-fill: #f1f2f4;
+  --diagram-gray-line: #a4a8b0;
+  --diagram-blue-fill: #e8effb;
+  --diagram-blue-line: #7fa5e6;
+  --diagram-green-fill: #e6f2eb;
+  --diagram-green-line: #74b494;
+  --diagram-amber-fill: #faf1dd;
+  --diagram-amber-line: #d3a94c;
+  --diagram-red-fill: #f9e9e6;
+  --diagram-red-line: #d98c80;
+  --diagram-violet-fill: #f0ebfa;
+  --diagram-violet-line: #a78fdd;
   /* A search match marked in its text. */
   --mark: oklch(0.88 0.14 92 / 55%);
   /* The squares behind a transparent picture, so a dark or light one shows on either theme. */
@@ -1300,6 +1312,18 @@
     --diagram-cluster-bg: #1a1b20;
     --diagram-edge: #626977;
     --diagram-label-bg: #141416;
+    --diagram-gray-fill: #2b2c30;
+    --diagram-gray-line: #6c6f77;
+    --diagram-blue-fill: #1d2a40;
+    --diagram-blue-line: #4f78bd;
+    --diagram-green-fill: #1b3126;
+    --diagram-green-line: #458a67;
+    --diagram-amber-fill: #352b17;
+    --diagram-amber-line: #957431;
+    --diagram-red-fill: #3a2320;
+    --diagram-red-line: #a85d52;
+    --diagram-violet-fill: #2b2440;
+    --diagram-violet-line: #7a62b5;
     --mark: oklch(0.8 0.13 88 / 32%);
     --checker: rgb(230 236 245 / 7%);
     --media-control: rgb(from var(--canvas) r g b / 92%);
@@ -2036,6 +2060,18 @@
   --diagram-cluster-bg: #1a1b20;
   --diagram-edge: #626977;
   --diagram-label-bg: #141416;
+  --diagram-gray-fill: #2b2c30;
+  --diagram-gray-line: #6c6f77;
+  --diagram-blue-fill: #1d2a40;
+  --diagram-blue-line: #4f78bd;
+  --diagram-green-fill: #1b3126;
+  --diagram-green-line: #458a67;
+  --diagram-amber-fill: #352b17;
+  --diagram-amber-line: #957431;
+  --diagram-red-fill: #3a2320;
+  --diagram-red-line: #a85d52;
+  --diagram-violet-fill: #2b2440;
+  --diagram-violet-line: #7a62b5;
   --mark: oklch(0.8 0.13 88 / 32%);
   --checker: rgb(230 236 245 / 7%);
   --media-control: rgb(from var(--canvas) r g b / 92%);

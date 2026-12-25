@@ -28,10 +28,7 @@ impl Workbench {
         if !self.system_notifications_available() || self.is_remote_workspace() || cfg!(windows) {
             return;
         }
-        let Some(key) = data["key"]
-            .as_u64()
-            .filter(|k| *k > 0 && *k <= (1 << 53) - 1)
-        else {
+        let Some(key) = data["key"].as_u64().filter(|k| *k > 0 && *k < (1 << 53)) else {
             return;
         };
         let ok = match data["op"].as_str() {

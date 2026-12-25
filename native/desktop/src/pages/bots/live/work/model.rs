@@ -905,7 +905,7 @@ pub(super) fn group_work_record_by_day<'a>(
         .into_iter()
         .rev()
         .map(|(day_key, mut list)| {
-            list.sort_by(|a, b| b.sort_timestamp().cmp(&a.sort_timestamp()));
+            list.sort_by_key(|req| std::cmp::Reverse(req.sort_timestamp()));
             WorkRecordDay {
                 day_key,
                 requests: list,

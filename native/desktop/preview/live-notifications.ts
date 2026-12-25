@@ -1,6 +1,8 @@
 import {
   ATTENTION_SETTING,
   attentionNotice,
+  attentionReminder,
+  attentionSetting,
   attentionSoundScenario,
   attentionTarget,
 } from '@shared/attention'
@@ -22,6 +24,7 @@ export type NotificationEvent =
       kind: Attention['kind']
       scenario: NotificationSoundScenario
       sessionId?: string
+      reminderId?: string
       taskId?: string
       relatedSessionId?: string
       level?: 'near' | 'reached' | 'reset'
@@ -116,10 +119,14 @@ export class DesktopNotifications {
       case 'host:attention': {
         const target = attentionTarget(message)
         if (!target || !Object.hasOwn(ATTENTION_SETTING, message.kind)) return true
+        // Ensure routing setting resolves cleanly (reminders route through `permission`).
+        const setting = attentionSetting(message)
+        if (!setting) return true
         if (message.kind === 'plan-limit' && this.isRepeatedPlanLimit(message.key, message.level)) {
           return true
         }
         const { command } = target
+        const reminder = attentionReminder(message)
         // A task can be visible in the chat as well as in the task inspector.
         // Keep this separate from sessionId so it never changes the click target.
         const relatedSessionId =
@@ -129,6 +136,7 @@ export class DesktopNotifications {
           kind: message.kind,
           scenario: attentionSoundScenario(message),
           ...(command.kind === 'open-session' && { sessionId: command.sessionId }),
+          ...(reminder && { reminderId: reminder.id }),
           ...(command.kind === 'open-task' && { taskId: command.taskId }),
           ...(relatedSessionId && { relatedSessionId }),
           ...(message.kind === 'plan-limit' && { level: message.level }),

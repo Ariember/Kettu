@@ -51,6 +51,7 @@ export const services = [
   'search',
   'options',
   'inbox',
+  'reminders',
   'artifacts',
   'attachments',
   'routines',

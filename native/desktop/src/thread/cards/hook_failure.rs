@@ -699,10 +699,10 @@ fn parse_direct_hook_failed(
     let after_parens = rest.trim_start();
     if after_parens.is_empty() {
         Some((hook_event, hook_matcher, None))
-    } else if let Some(after_colon) = after_parens.strip_prefix(':') {
-        Some((hook_event, hook_matcher, non_empty_trimmed(after_colon)))
     } else {
-        None
+        after_parens
+            .strip_prefix(':')
+            .map(|after_colon| (hook_event, hook_matcher, non_empty_trimmed(after_colon)))
     }
 }
 
@@ -733,17 +733,12 @@ pub(crate) fn parse_hook_failure_title(title: &str) -> Option<ParsedHookFailureT
                 return None;
             }
             let after_failed = strip_ascii_prefix_ci(&after_hook[ws_len..], "failed")?.trim_start();
-            if after_failed.is_empty() {
-                (Some(candidate_event.to_owned()), None, None)
-            } else if let Some(after_colon) = after_failed.strip_prefix(':') {
-                (
-                    Some(candidate_event.to_owned()),
-                    None,
-                    non_empty_trimmed(after_colon),
-                )
+            let remainder = if after_failed.is_empty() {
+                None
             } else {
-                return None;
-            }
+                non_empty_trimmed(after_failed.strip_prefix(':')?)
+            };
+            (Some(candidate_event.to_owned()), None, remainder)
         };
 
     // Inline `Event:rest` inside remainder (skipping Windows drive letters `C:\` and URLs `https://`).

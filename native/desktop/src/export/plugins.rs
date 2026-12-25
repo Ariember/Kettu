@@ -375,6 +375,8 @@ enum StreamChunkWriteOutcome {
     Finished(PathBuf),
 }
 
+/// Returns the `export.format` artifact type for kinds with a text source export path.
+/// Slides, Canvas, and Diagram use structured/graphical exports instead of text plugin exports.
 pub(crate) fn artifact_slot_type(kind: LiveKind) -> Option<&'static str> {
     match kind {
         LiveKind::Document => Some("document"),
@@ -1947,6 +1949,16 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_slot_type_maps_text_kinds_and_skips_diagram_slides_and_canvas() {
+        assert_eq!(artifact_slot_type(LiveKind::Document), Some("document"));
+        assert_eq!(artifact_slot_type(LiveKind::Sheet), Some("sheet"));
+        assert_eq!(artifact_slot_type(LiveKind::Web), Some("page"));
+        assert_eq!(artifact_slot_type(LiveKind::Slides), None);
+        assert_eq!(artifact_slot_type(LiveKind::Canvas), None);
+        assert_eq!(artifact_slot_type(LiveKind::Diagram), None);
+    }
 
     #[test]
     fn matches_export_when_checks_of_types_and_wildcards() {

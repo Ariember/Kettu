@@ -1764,7 +1764,14 @@ export class ConfigSyncManager {
             lamport: nextLamport,
             updatedAt: now,
             deviceId: this.options.deviceId,
-            baseChecksum: upload ? (prev?.record.baseChecksum ?? null) : chosenChecksum,
+            baseChecksum: !upload
+              ? chosenChecksum
+              : !fromItemId &&
+                  keepLocal &&
+                  conflict.remoteChecksum &&
+                  conflict.remoteChecksum !== 'deleted'
+                ? conflict.remoteChecksum
+                : (prev?.record.baseChecksum ?? null),
           })
           const gateAllowed =
             effectiveChoice === 'remote'

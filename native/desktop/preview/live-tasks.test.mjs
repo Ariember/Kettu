@@ -526,7 +526,13 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
             const task = store.get(params.taskId)
             const r = task.rounds.find((x) => x.id === params.roundId)
             r.asking = false
+            r.awaitingUser = false
+            delete r.question
+            for (const step of task.steps) {
+              if (step.id === r.stepId) delete step.question
+            }
             task.needs = task.needs.filter((n) => n.kind !== 'asking')
+            task.needKinds = task.needKinds.filter((k) => k !== 'asking' && k !== 'question')
             task.needsYou = task.needs.length > 0
             task.updatedAt += 1000
             return task
@@ -1518,6 +1524,120 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
       }),
     { name: 'PreviewError', code: 'conflict' },
   )
+
+  // 8b. Interactive workflow questions project sanitized question across summary, round, and need.
+  const longQuestion = `Line 1: Which DB engine?\n${'x'.repeat(2100)}`
+  const questionTask = makeTaskView({
+    id: 'task-question',
+    title: 'Interactive question workflow',
+    needsYou: true,
+    needKinds: ['question'],
+    steps: [
+      {
+        id: 'plan',
+        name: 'Plan',
+        mode: 'collab',
+        state: 'needs_you',
+        question: '  Should we target SQLite\nor PostgreSQL?  ',
+        rounds: 1,
+        agentId: 'codex',
+        sessionId: 'sess-q-1',
+        startedAt: 1_700_000_010_000,
+        endedAt: null,
+      },
+      {
+        id: 'confirm',
+        name: 'Confirm',
+        mode: 'input',
+        state: 'not_reached',
+        question: 'bad\x00control',
+        rounds: 0,
+        agentId: null,
+        sessionId: null,
+        startedAt: null,
+        endedAt: null,
+      },
+      {
+        id: 'build',
+        name: 'Build',
+        mode: 'auto',
+        state: 'not_reached',
+        question: '   ',
+        rounds: 0,
+        agentId: null,
+        sessionId: null,
+        startedAt: null,
+        endedAt: null,
+      },
+    ],
+    rounds: [
+      {
+        id: 'round-q-1',
+        stepId: 'plan',
+        n: 1,
+        state: 'working',
+        by: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
+        pickedBy: { kind: 'first' },
+        reason: null,
+        sessionId: 'sess-q-1',
+        branch: 'task/live-tasks',
+        queuedAt: 1_700_000_005_000,
+        startedAt: 1_700_000_010_000,
+        endedAt: null,
+        outcome: null,
+        note: null,
+        document: null,
+        sentBack: null,
+        stuck: null,
+        asking: true,
+        awaitingUser: true,
+        question: longQuestion,
+        merge: null,
+      },
+    ],
+    needs: [
+      {
+        kind: 'asking',
+        stepId: 'plan',
+        roundId: 'round-q-1',
+        sessionId: 'sess-q-1',
+        question: '  Should we target SQLite\nor PostgreSQL?  ',
+      },
+    ],
+  })
+  store.set('task-question', questionTask)
+
+  const listedWithQuestion = await service.handle(0, 228, { action: 'list' })
+  const qSummary = listedWithQuestion.tasks.find((t) => t.id === 'task-question')
+  assert.ok(qSummary)
+  assert.deepEqual(qSummary.needKinds, ['question'])
+  assert.equal(qSummary.steps[0].question, 'Should we target SQLite\nor PostgreSQL?')
+  assert.equal('question' in qSummary.steps[1], false)
+  assert.equal('question' in qSummary.steps[2], false)
+
+  const qDetail = await service.handle(0, 229, { action: 'get', taskId: 'task-question' })
+  assert.deepEqual(qDetail.task.needKinds, ['question'])
+  assert.equal(qDetail.task.steps[0].question, 'Should we target SQLite\nor PostgreSQL?')
+  assert.equal(qDetail.task.rounds[0].asking, true)
+  assert.equal(qDetail.task.rounds[0].awaitingUser, true)
+  assert.equal(qDetail.task.rounds[0].question.length, 2000)
+  assert.ok(qDetail.task.rounds[0].question.startsWith('Line 1: Which DB engine?\n'))
+  assert.ok(qDetail.task.rounds[0].question.endsWith('…'))
+  assert.equal(qDetail.task.needs[0].kind, 'asking')
+  assert.equal(qDetail.task.needs[0].question, 'Should we target SQLite\nor PostgreSQL?')
+
+  const qCleared = await service.handle(0, 230, {
+    action: 'clearAsking',
+    taskId: 'task-question',
+    stepId: 'plan',
+    roundId: 'round-q-1',
+  })
+  assert.equal(qCleared.task.rounds[0].asking, false)
+  assert.equal(qCleared.task.rounds[0].awaitingUser, false)
+  assert.equal('question' in qCleared.task.rounds[0], false)
+  assert.equal(qCleared.task.needs.length, 0)
+  assert.deepEqual(qCleared.task.needKinds, [])
+  store.delete('task-question')
 
   // 9. Host failures never return empty list and never leak secrets.
   failList = true
