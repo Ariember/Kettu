@@ -28,6 +28,7 @@ import {
   syncLegacyRelayFields,
   type AddedAgent,
   type SettingsFile,
+  type SettingsPatch,
   type HostSettings,
 } from '@shared/settings'
 import { isInside } from '../../../src/agent-host/paths'
@@ -343,6 +344,30 @@ function partitionMarketplaceMcp(
   return { pluginMcp, manualMcp, marketServers }
 }
 
+function checkDesktopShortcuts(
+  shortcuts: SettingsPatch['shortcuts'],
+  errorCode: 'invalid_request' | 'host_start_failed',
+): void {
+  try {
+    validateCaptureAreaShortcutPatch(shortcuts, platform())
+    const toggle = shortcuts?.toggleWindow
+    if (toggle) {
+      const shortcut = validateGlobalShortcut(toggle, platform())
+      if (!shortcut.ok) throw new PreviewError(errorCode)
+      // Mod and Ctrl both resolve to the same physical modifier on Windows and Linux.
+      if (platform() !== 'darwin' && shortcut.parsed.ctrl) {
+        const physical = shortcut.normalized.replace(/^Ctrl\+/, 'Mod+')
+        if (shortcut.parsed.mod || !validateGlobalShortcut(physical, platform()).ok)
+          throw new PreviewError(errorCode)
+      }
+    }
+  } catch (error) {
+    throw error instanceof PreviewError && error.code === errorCode
+      ? error
+      : new PreviewError(errorCode)
+  }
+}
+
 function checked(patch: unknown) {
   if (!object(patch) || !Object.keys(patch).length) throw new PreviewError('invalid_request')
   for (const [section, value] of Object.entries(patch)) {
@@ -353,23 +378,69 @@ function checked(patch: unknown) {
       throw new PreviewError('unexpected_field')
   }
   try {
-    const checked = validateSettingsPatch(patch)
-    validateCaptureAreaShortcutPatch(checked.shortcuts, platform())
-    const toggle = checked.shortcuts?.toggleWindow
-    if (toggle) {
-      const shortcut = validateGlobalShortcut(toggle, platform())
-      if (!shortcut.ok) throw new PreviewError('invalid_request')
-      // Mod and Ctrl both resolve to the same physical modifier on Windows and Linux.
-      if (platform() !== 'darwin' && shortcut.parsed.ctrl) {
-        const physical = shortcut.normalized.replace(/^Ctrl\+/, 'Mod+')
-        if (shortcut.parsed.mod || !validateGlobalShortcut(physical, platform()).ok)
-          throw new PreviewError('invalid_request')
-      }
-    }
-    return checked
+    const validated = validateSettingsPatch(patch)
+    checkDesktopShortcuts(validated.shortcuts, 'invalid_request')
+    return validated
   } catch {
     throw new PreviewError('invalid_request')
   }
+}
+
+// Stored desktop preference sections may come from an older Kettu build with
+// retired keys (such as appearance.sidebarPins) or legacy values that
+// parseSettingsFile migrates. Keep only allowlisted desktop keys so host-only
+// settings stay isolated, while corrupt values for known keys still fail closed.
+function loadStoredPreferences(
+  current: SettingsFile,
+  patch: Record<string, unknown>,
+): SettingsFile {
+  if (!Object.keys(patch).length) return current
+  const filtered: Record<string, Record<string, unknown>> = {}
+  const presentKeys = new Map<keyof typeof fields, Set<string>>()
+  for (const [section, value] of Object.entries(patch)) {
+    if (!Object.hasOwn(fields, section) || !object(value)) {
+      throw new PreviewError('host_start_failed')
+    }
+    const sectionKey = section as keyof typeof fields
+    const allowed: readonly string[] = fields[sectionKey]
+    const clean: Record<string, unknown> = {}
+    const keys = new Set<string>()
+    for (const key of allowed) {
+      if (!Object.hasOwn(value, key)) continue
+      if (sectionKey === 'terminal' && key === 'fontFamily' && value[key] === null) continue
+      clean[key] = value[key]
+      keys.add(key)
+    }
+    if (keys.size > 0) {
+      filtered[sectionKey] = clean
+      presentKeys.set(sectionKey, keys)
+    }
+  }
+  if (!presentKeys.size) return current
+  const parsed = parseSettingsFile({ version: DEFAULT_SETTINGS.version, ...filtered })
+  if (parsed.problems.length > 0) throw new PreviewError('host_start_failed')
+  if (presentKeys.has('shortcuts')) {
+    checkDesktopShortcuts(parsed.settings.shortcuts, 'host_start_failed')
+  }
+  const normalized: Record<string, Record<string, unknown>> = {}
+  for (const [sectionKey, keys] of presentKeys) {
+    const source = parsed.settings[sectionKey] as unknown as Record<string, unknown>
+    const copyKeys = new Set(keys)
+    if (
+      sectionKey === 'appearance' &&
+      (keys.has('toolbarLeft') || keys.has('toolbarRight') || keys.has('toolbarHidden'))
+    ) {
+      copyKeys.add('toolbarLeft')
+      copyKeys.add('toolbarRight')
+      copyKeys.add('toolbarHidden')
+    }
+    const sectionPatch: Record<string, unknown> = {}
+    for (const key of copyKeys) {
+      sectionPatch[key] = structuredClone(source[key])
+    }
+    normalized[sectionKey] = sectionPatch
+  }
+  return mergeSettings(current, normalized as SettingsPatch)
 }
 
 // Local hosting has a separate service. Never accept these fields from a general
@@ -876,7 +947,7 @@ export class LiveSettings {
         /[\p{Cc}\ud800-\udfff]/u.test(lastProject))
     )
       throw new PreviewError('host_start_failed')
-    next = mergeSettings(next, checked(patch))
+    next = loadStoredPreferences(next, patch)
     if (!hasOnboarding) {
       // Existing GPUI profiles written before onboarding support must not be re-prompted.
       next = { ...next, onboarding: { done: true, step: 'welcome' } }

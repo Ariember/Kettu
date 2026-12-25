@@ -4364,6 +4364,106 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     } finally {
       await rm(syncNotifyProfile, { recursive: true, force: true, maxRetries: 3 })
     }
+
+    // Legacy on-disk preferences with retired keys (e.g. appearance.sidebarPins) or
+    // older migrated shapes (e.g. codeSize offsets, incomplete toolbar/sidebar lists)
+    // must load cleanly, ignore host-only keys placed inside desktop sections, and
+    // still fail closed on unknown top-level sections or corrupt known fields.
+    const legacyProfile = await mkdtemp(join(tmpdir(), 'kettu-live-settings-legacy-'))
+    try {
+      const legacyFile = join(legacyProfile, 'settings.json')
+      await writeFile(
+        legacyFile,
+        JSON.stringify({
+          version: 1,
+          general: {
+            language: 'zh-CN',
+            scratchRoot: '/should-not-apply',
+            agentPasswords: true,
+          },
+          appearance: {
+            sidebarPins: 'byHost',
+            textSize: 'default',
+            codeSize: -1,
+            zoom: 1.1,
+            sidebarOrder: ['overview', 'artifacts'],
+            toolbarLeft: ['pin'],
+            toolbarRight: ['search', 'settings'],
+            toolbarHidden: ['overview'],
+          },
+          bots: {
+            maxConcurrent: 2,
+            archivedWorkRetentionDays: 30,
+          },
+          terminal: {
+            fontSize: 13,
+            ctrlCopyPaste: false,
+            fontFamily: null,
+            shellPath: '/bin/evil',
+          },
+          git: {
+            backgroundFetch: true,
+            worktreeRoot: '/should-not-apply',
+          },
+          browser: {
+            defaultEngine: 'builtin',
+            proxy: { mode: 'custom', url: 'http://127.0.0.1:8080', noProxy: '' },
+          },
+          onboarding: { done: true, step: 'welcome' },
+        }) + '\n',
+      )
+      const legacySettings = new LiveSettings(legacyProfile, 'en')
+      await legacySettings.load()
+      const loadedSnap = legacySettings.snapshot()
+      assert.equal(loadedSnap.general.language, 'zh-CN')
+      assert.equal(loadedSnap.general.scratchRoot, null)
+      assert.equal(loadedSnap.general.agentPasswords, false)
+      assert.equal(loadedSnap.appearance.textSize, 15)
+      assert.equal(loadedSnap.appearance.codeSize, 11)
+      assert.equal(loadedSnap.appearance.zoom, 1.1)
+      assert.equal(loadedSnap.appearance.sidebarOrder.includes('remoteDesktop'), true)
+      assert.equal(loadedSnap.appearance.toolbarRight.includes('activity'), true)
+      assert.equal(loadedSnap.bots.maxConcurrent, 2)
+      assert.equal(loadedSnap.terminal.shellPath, undefined)
+      assert.equal(loadedSnap.git.worktreeRoot, null)
+      assert.equal(loadedSnap.browser.proxy.mode, 'follow')
+
+      // Saving cleans up retired keys from settings.json.
+      await legacySettings.bind(async () => {})
+      await legacySettings.handle(0, 1, {
+        action: 'patch',
+        patch: { general: { language: 'en' } },
+      })
+      const cleanedOnDisk = JSON.parse(await readFile(legacyFile, 'utf8'))
+      assert.equal('sidebarPins' in cleanedOnDisk.appearance, false)
+      assert.equal('archivedWorkRetentionDays' in cleanedOnDisk.bots, false)
+
+      // Unknown top-level section still fails closed.
+      await writeFile(
+        legacyFile,
+        JSON.stringify({
+          version: 1,
+          proxy: { mode: 'custom', url: 'http://127.0.0.1:8080', noProxy: '' },
+        }) + '\n',
+      )
+      const unknownSection = new LiveSettings(legacyProfile, 'en')
+      await assert.rejects(() => unknownSection.load(), {
+        name: 'PreviewError',
+        code: 'host_start_failed',
+      })
+
+      // Live IPC settings.patch remains strict against retired keys.
+      await assert.rejects(
+        () =>
+          legacySettings.handle(0, 2, {
+            action: 'patch',
+            patch: { appearance: { sidebarPins: 'byHost' } },
+          }),
+        { name: 'PreviewError', code: 'unexpected_field' },
+      )
+    } finally {
+      await rm(legacyProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
   } finally {
     registration.resolve()
     await client.close()
