@@ -246,11 +246,12 @@ impl Options {
                 }
                 #[cfg(feature = "visual-tests")]
                 "--capture" | "--capture-suite" | "--capture-settings" | "--capture-uia"
-                | "--capture-services" | "--capture-browser" | "--capture-remote"
-                | "--check-services" => {
+                | "--capture-startup" | "--capture-services" | "--capture-browser"
+                | "--capture-remote" | "--check-services" => {
                     result.capture = Some(args.next().ok_or("Missing capture directory")?.into());
                     result.suite = match arg.as_str() {
                         "--capture-uia" => visual_tests::Suite::Accessibility,
+                        "--capture-startup" => visual_tests::Suite::Startup,
                         "--capture-services" => visual_tests::Suite::Services,
                         "--capture-browser" => visual_tests::Suite::Browser,
                         "--capture-remote" => visual_tests::Suite::Remote,
@@ -291,7 +292,8 @@ impl Options {
         #[cfg(feature = "visual-tests")]
         if matches!(
             result.suite,
-            visual_tests::Suite::Services
+            visual_tests::Suite::Startup
+                | visual_tests::Suite::Services
                 | visual_tests::Suite::Browser
                 | visual_tests::Suite::CheckServices
                 | visual_tests::Suite::Remote
@@ -674,7 +676,7 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-browser DIR Test local browser controls with --empty.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
+            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-startup DIR Test startup with --empty and isolated data.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-browser DIR Test local browser controls with --empty.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
         );
         return ExitCode::SUCCESS;
     }
@@ -946,6 +948,13 @@ mod tests {
         assert!(parse("--live --capture-settings frames").is_err());
         assert!(parse("--welcome --capture-settings frames").is_err());
         assert!(parse("--live --capture-services frames").is_err());
+        assert!(parse("--live --capture-startup frames").is_err());
+        assert!(parse("--local --capture-startup frames").is_err());
+        assert!(parse("--demo --capture-startup frames").is_err());
+        assert_eq!(
+            parse("--empty --capture-startup frames").is_ok(),
+            cfg!(feature = "visual-tests")
+        );
         assert!(parse("--live --capture-remote frames").is_err());
         assert!(parse("--local --capture-remote frames").is_err());
         assert!(parse("--live --check-services frames").is_err());

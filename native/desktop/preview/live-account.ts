@@ -72,7 +72,15 @@ export type ReportAccess = (
 ) => Promise<{ ok: true; id: string } | { ok: false; reason: ReportSubmitFailure }>
 
 type Action =
-  'status' | 'refresh' | 'sign-in' | 'cancel' | 'sign-out' | 'manage' | 'devices' | 'points'
+  | 'profile'
+  | 'status'
+  | 'refresh'
+  | 'sign-in'
+  | 'cancel'
+  | 'sign-out'
+  | 'manage'
+  | 'devices'
+  | 'points'
 type Problem = 'refresh' | 'storage' | 'revoke'
 type Agent = Pick<LiveAgent, 'id' | 'name' | 'state'>
 
@@ -86,6 +94,7 @@ function actionOf(data: unknown): Action {
   ) {
     const action = (data as Record<string, unknown>).action
     switch (action) {
+      case 'profile':
       case 'status':
       case 'refresh':
       case 'sign-in':
@@ -547,13 +556,7 @@ export class AccountService {
   }
 
   private async status() {
-    const [account] = await Promise.all([
-      (this.loading ??= this.load().catch(() => {
-        this.loading = undefined
-        return undefined
-      })),
-      this.list(),
-    ])
+    const [account] = await Promise.all([this.ensureLoadedAccount(), this.list()])
     return this.snapshot(account?.status())
   }
 
@@ -918,6 +921,8 @@ export class AccountService {
     }
     const action = actionOf(data)
     if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
+    // The first sidebar paint only needs the profile. agents.list waits for CLI discovery.
+    if (action === 'profile') return this.snapshot((await this.ensureLoadedAccount())?.status())
     if (action === 'status') return this.status()
     const account = this.account
     if (!account) throw new PreviewError('operation_restricted')

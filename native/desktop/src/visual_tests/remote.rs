@@ -114,7 +114,7 @@ pub(super) async fn exercise(
                                 window,
                                 cx,
                             ),
-                            ("account", "status") => app.receive_account(
+                            ("account", "profile" | "status") => app.receive_account(
                                 id,
                                 token,
                                 Ok(json!({

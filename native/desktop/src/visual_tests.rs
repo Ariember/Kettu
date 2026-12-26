@@ -18,6 +18,7 @@ mod panel;
 mod remote;
 mod services;
 mod sidechat;
+mod startup;
 mod timing;
 pub(crate) use timing::paint_sample;
 pub(crate) mod split;
@@ -58,6 +59,7 @@ pub(crate) enum Suite {
     Full,
     Settings,
     Accessibility,
+    Startup,
     Services,
     Browser,
     Remote,
@@ -195,6 +197,7 @@ async fn run(
             return views::settings(path, &view, cx).await;
         }
         Suite::Accessibility => return host::accessible_search(path, &view, cx).await,
+        Suite::Startup => return startup::exercise(path, &view, cx).await,
         Suite::Browser => return browser::exercise(path, &view, cx).await,
         Suite::Services => return services::exercise(path, &view, cx).await,
         Suite::Remote => return remote::exercise(path, &view, cx).await,

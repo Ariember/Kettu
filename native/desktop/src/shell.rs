@@ -19,6 +19,7 @@ pub(crate) mod glide;
 pub(crate) mod greeting;
 pub(crate) mod narrow;
 mod start_list;
+mod startup;
 pub(crate) mod tabs;
 pub(crate) mod terminal_dock;
 
@@ -105,6 +106,9 @@ impl Render for Workbench {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
         self.theme.reduce_motion = !self.settings.allows_motion(window.is_window_active());
+        if let Some(screen) = self.render_startup(window, cx) {
+            return screen;
+        }
         self.sync_desktop_indicators(window, cx);
         self.sync_global_shortcuts(window, cx);
         self.sync_file_viewer();

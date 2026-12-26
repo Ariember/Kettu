@@ -19,7 +19,7 @@ use gpui::{
 
 fn action_button(t: Theme, action: Action, cx: &mut Context<Workbench>) -> Stateful<Div> {
     let (id, label, glyph) = match action {
-        Action::Status | Action::Refresh => (
+        Action::Profile | Action::Status | Action::Refresh => (
             "account-refresh",
             t.tr("Refresh", "刷新"),
             Some("RefreshIcon"),
@@ -209,7 +209,7 @@ impl Workbench {
     fn account_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme;
         let pending = self.live_account.pending();
-        if (self.live.is_none() || pending == Some(Action::Status))
+        if (self.live.is_none() || matches!(pending, Some(Action::Profile | Action::Status)))
             && self.live_account.snapshot.is_none()
         {
             let skeleton = |width: f32, height: f32| {
@@ -317,7 +317,9 @@ impl Workbench {
             )
         {
             let progress = match action {
-                Action::Status | Action::Refresh => t.tr("Refreshing…", "正在刷新…"),
+                Action::Profile | Action::Status | Action::Refresh => {
+                    t.tr("Refreshing…", "正在刷新…")
+                }
                 Action::SignOut => t.tr("Signing out…", "正在退出登录…"),
                 Action::Cancel => t.tr("Cancelling…", "正在取消…"),
                 _ => t.tr("Opening browser…", "正在打开浏览器…"),

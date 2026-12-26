@@ -229,6 +229,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       { action: 'botAccountToken' },
       { action: 'submitReport', bundle: hidden },
       { action: 'withToken' },
+      { action: 'profile', profile: hidden },
       { action: 'status', profile: hidden },
       { action: 'sign-in', url: hidden },
       { action: 'sign-out', token: hidden },
@@ -245,7 +246,12 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       })
     }
     assert.equal(calls.length, 0)
+    const profileStatus = await send('profile')
+    assert.equal(profileStatus.account.state, 'signed-out')
+    assert.equal(profileStatus.agents, null)
+    assert.equal(calls.length, 0, 'Opening the workbench must not wait for agents.list')
     const first = await send('status')
+    assert.ok(first.revision > profileStatus.revision)
     assert.equal(first.account.state, 'signed-out')
     assert.deepEqual(first.agents, [{ id: 'codex', name: 'Codex', state: 'unchecked' }])
     assert.equal(first.cloud, false)
@@ -370,9 +376,15 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     await assert.rejects(send('devices'), restricted)
     await service.close()
     await assert.rejects(send('status'), restricted)
+    await assert.rejects(send('profile'), restricted)
     service = start(hostRuntime)
     cloud = false
     requests.length = 0
+    const callsBeforeRestore = calls.length
+    const restoredProfile = await send('profile')
+    assert.equal(restoredProfile.account.state, 'signed-in')
+    assert.equal(restoredProfile.account.name, 'Dev')
+    assert.equal(calls.length, callsBeforeRestore)
     assert.equal((await send('status')).account.name, 'Dev')
     await assert.rejects(send('refresh'), restricted)
     assert.equal(requests.length, 0)
@@ -438,6 +450,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     // A malformed record is an error. A read-only status must not quarantine it.
     service = start()
     await writeFile(file, '{')
+    assert.equal((await send('profile')).account.state, 'unavailable')
     assert.equal((await send('status')).account.state, 'unavailable')
     await assert.rejects(() => service.relayGrant(), { code: 'request_failed' })
     assert.equal(await readFile(file, 'utf8'), '{')

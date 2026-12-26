@@ -2268,7 +2268,7 @@ fn flag_badge(cn: bool, t: Theme) -> AnyElement {
     }
 }
 
-fn brand_icon(size: f32, drop: bool, t: Theme) -> AnyElement {
+pub(crate) fn brand_icon(size: f32, drop: bool, t: Theme) -> AnyElement {
     // Match kettu-icon.svg's optical squircle inset inside its square box.
     let inner = (size * 0.91).round().max(12.0);
     let radius = inner * 0.235;

@@ -942,6 +942,9 @@ impl Workbench {
             self.reconnect_remote_workspace(window, cx);
             return;
         }
+        if self.host.is_none() && self.live.is_some() {
+            self.begin_startup(window, cx);
+        }
         if let Some(live) = &mut self.live {
             live.error = None;
             live.agents = None;

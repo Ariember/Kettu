@@ -193,6 +193,7 @@ pub(super) struct Failure {
 
 #[derive(Default)]
 pub(crate) struct Live {
+    pub(crate) startup: Option<gpui::Task<()>>,
     #[cfg(feature = "visual-tests")]
     pub(super) isolated_profile: Option<std::path::PathBuf>,
     pub projects: Vec<Project>,

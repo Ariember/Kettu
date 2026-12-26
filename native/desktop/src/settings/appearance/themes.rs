@@ -517,6 +517,10 @@ impl Workbench {
         self.settings.appearance.themes.pending == Some(token)
     }
 
+    pub(crate) fn loading_native_theme(&self) -> bool {
+        self.settings.appearance.themes.pending.is_some()
+    }
+
     pub(crate) fn receive_native_theme(
         &mut self,
         token: u32,

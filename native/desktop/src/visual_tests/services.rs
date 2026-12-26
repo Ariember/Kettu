@@ -473,7 +473,7 @@ pub(super) async fn exercise(
                     }
                     ("account","syncBackends" | "syncStatus") =>
                         app.receive_account(id,token,Ok(storage.respond(&data)),window,cx),
-                    ("account","status") => app.receive_account(id,token,Ok(json!({
+                    ("account","profile" | "status") => app.receive_account(id,token,Ok(json!({
                         "revision":1,"cloud":true,"account":{"state":"signed-out"},
                         "agents":[{"id":"codex","name":"Codex","state":"available"}]
                     })),window,cx),

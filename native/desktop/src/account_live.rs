@@ -44,6 +44,7 @@ struct Pending {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Action {
+    Profile,
     Status,
     Refresh,
     SignIn,
@@ -243,7 +244,7 @@ impl Workbench {
 
     pub(crate) fn load_live_account(&mut self, cx: &mut Context<Self>) {
         if self.live_account.needs_load() && self.services_ready() {
-            self.request_account(Action::Status, cx);
+            self.request_account(Action::Profile, cx);
         }
     }
 
@@ -524,6 +525,7 @@ mod tests {
     #[test]
     fn account_requests_have_no_dynamic_parameters() {
         for (action, name) in [
+            (Action::Profile, "profile"),
             (Action::Status, "status"),
             (Action::Refresh, "refresh"),
             (Action::SignIn, "sign-in"),
