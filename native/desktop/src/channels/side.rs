@@ -1,3 +1,4 @@
+mod export;
 mod images;
 
 use super::{
@@ -3125,6 +3126,18 @@ impl Workbench {
                     }),
                 ),
             );
+        if !chat.entries.is_empty() {
+            header = header.child(
+                context_tool_button(
+                    "side-export",
+                    "Download04Icon",
+                    t.tr("Export visible side chat…", "导出已显示的侧聊…"),
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.export_side_chat(id, cx))),
+            );
+        }
         if state.can_undo {
             header = header.child(
                 action(

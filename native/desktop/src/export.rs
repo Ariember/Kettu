@@ -1,22 +1,98 @@
 //! Local Markdown export follows features/session/conversation-markdown.ts.
 //! Export the loaded snapshot only when it contains the full thread. Omit
 //! tool output, private reasoning, draft text and unsent queue entries.
+mod markdown;
 mod plugins;
+mod reply_cards;
 
+pub(crate) use markdown::{
+    append_block, assistant_markdown, attachment_line, code_span, message_markdown, one_line,
+};
 pub(crate) use plugins::{ArtifactSourceFetch, State, plugin_export_icon_glyph};
 
-use crate::{Message, Workbench, ui::Theme};
+use crate::{
+    Message, Workbench,
+    composer::contains_secret_like,
+    session::ToolInfo,
+    thread::{format_full_time, transcript_tool_label},
+    ui::Theme,
+};
 use gpui::{Context, Window};
 use std::{
     fs::File,
     io::{self, Write},
     path::Path,
+    sync::Arc,
 };
 
 enum Entry {
     User(String),
     Reply(String),
-    Step(String),
+    Step(String, Option<Arc<ToolInfo>>),
+}
+
+impl Entry {
+    fn from_message(message: &Message, t: Theme) -> Option<Self> {
+        match message {
+            Message::User(text) => Some(Self::User(text.clone())),
+            Message::Assistant(text) => Some(Self::Reply(text.clone())),
+            Message::Tool { title, info, .. } => {
+                if info.is_none() && (title == "Plan" || title.starts_with("Compaction (")) {
+                    return None;
+                }
+                if let Some(review) = info.as_ref().and_then(|metadata| metadata.review.as_ref()) {
+                    return match review.kind {
+                        crate::review_live::ReviewKind::Decision => {
+                            Some(Self::Reply(title.clone()))
+                        }
+                        crate::review_live::ReviewKind::RemoteDelegation => {
+                            Some(Self::Step(title.clone(), None))
+                        }
+                        _ => None,
+                    };
+                }
+                Some(Self::Step(title.clone(), info.clone()))
+            }
+            Message::Permission { title, .. } => Some(Self::Step(title.clone(), None)),
+            Message::Deck => Some(Self::Step(
+                t.tr("Q4 Retention Deck", "第四季度留存率演示文稿").into(),
+                None,
+            )),
+        }
+    }
+}
+
+fn step_label(title: &str, info: Option<&ToolInfo>, t: Theme) -> Option<String> {
+    let (verb, target) = transcript_tool_label(title, info, t)?;
+    let mut label = if contains_secret_like(&verb) {
+        t.tr("Tool", "工具").to_owned()
+    } else {
+        one_line(&verb)
+    };
+    let target = target
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && !contains_secret_like(s));
+    // A shell label can include positional secrets even without recognizable flags.
+    let target = if info.is_some_and(|info| info.kind == "execute") {
+        target
+            .and_then(|command| command.split_whitespace().next())
+            .filter(|word| {
+                word.bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+            })
+    } else {
+        target
+    };
+    if let Some(target) = target {
+        label.push(' ');
+        label.push_str(&code_span(&one_line(target)));
+    }
+    match info.map(|info| info.status.as_str()) {
+        Some("failed") => label.push_str(t.tr(" (Failed)", " (失败)")),
+        Some("cancelled") => label.push_str(t.tr(" (Cancelled)", " (已取消)")),
+        _ => (),
+    }
+    Some(label)
 }
 
 pub(super) struct Transcript {
@@ -24,11 +100,45 @@ pub(super) struct Transcript {
     agent: String,
     model: String,
     project: String,
+    started_at: Option<i64>,
     entries: Vec<Entry>,
 }
 
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+pub(crate) struct MarkdownHeader<'a> {
+    pub title: &'a str,
+    pub agent: &'a str,
+    pub model: &'a str,
+    pub project: &'a str,
+    pub side_from: Option<&'a str>,
+    pub started_at: Option<i64>,
+}
+
+impl MarkdownHeader<'_> {
+    pub(crate) fn render(&self, t: Theme) -> String {
+        let mut text = format!("# {}\n", one_line(self.title));
+        let mut fact = |label: &str, value: &str| {
+            if !value.trim().is_empty() {
+                text.push_str("\n- ");
+                text.push_str(label);
+                text.push_str(&value.trim().replace("\r\n", " ").replace(['\r', '\n'], " "));
+            }
+        };
+        if let Some(parent) = self.side_from {
+            fact(t.tr("Side chat from: ", "所属会话："), parent);
+        }
+        fact(t.tr("Agent: ", "智能体："), self.agent);
+        fact(t.tr("Model: ", "模型："), self.model);
+        fact(t.tr("Project: ", "项目："), self.project);
+        if let Some(ms) = self.started_at {
+            fact(t.tr("Started: ", "开始时间："), &format_full_time(ms, t.zh));
+        }
+        fact(
+            t.tr("Exported: ", "导出时间："),
+            &format_full_time(crate::routines_live::now_ms(), t.zh),
+        );
+        text.push_str("\n\n---");
+        text
+    }
 }
 
 fn suggested_name(title: &str) -> String {
@@ -81,53 +191,50 @@ pub(crate) fn suggested_name_stem(title: &str) -> String {
 
 impl Transcript {
     pub(super) fn markdown(&self, t: Theme) -> String {
-        let mut text = format!(
-            "# {}\n\n- {}{}",
-            one_line(&self.title),
-            t.tr("Agent: ", "智能体："),
-            self.agent
-        );
-        if !self.model.is_empty() {
-            text.push_str(&format!("\n- {}{}", t.tr("Model: ", "模型："), self.model));
+        let mut text = MarkdownHeader {
+            title: &self.title,
+            agent: &self.agent,
+            model: &self.model,
+            project: &self.project,
+            side_from: None,
+            started_at: self.started_at,
         }
-        if !self.project.is_empty() {
-            text.push_str(&format!(
-                "\n- {}{}",
-                t.tr("Project: ", "项目："),
-                one_line(&self.project)
-            ));
-        }
-        text.push_str("\n\n---");
+        .render(t);
+        let agent = one_line(&self.agent);
         let mut reply = false;
         let mut step = false;
         for entry in &self.entries {
-            if let Entry::User(body) = entry {
-                text.push_str(t.tr("\n\n## You", "\n\n## 你"));
-                if !body.trim().is_empty() {
-                    text.push_str("\n\n");
-                    text.push_str(body.trim());
+            let body = match entry {
+                Entry::User(body) => {
+                    text.push_str(t.tr("\n\n## You", "\n\n## 你"));
+                    append_block(&mut text, &message_markdown(body));
+                    reply = false;
+                    step = false;
+                    continue;
                 }
-                reply = false;
-                step = false;
+                Entry::Reply(body) => assistant_markdown(body),
+                Entry::Step(title, info) => {
+                    let Some(label) = step_label(title, info.as_deref(), t) else {
+                        continue;
+                    };
+                    label
+                }
+            };
+            if body.is_empty() {
                 continue;
             }
             if !reply {
                 text.push_str("\n\n## ");
-                text.push_str(&self.agent);
+                text.push_str(&agent);
                 reply = true;
             }
-            match entry {
-                Entry::Step(label) => {
-                    text.push_str(if step { "\n- " } else { "\n\n- " });
-                    text.push_str(&one_line(label));
-                    step = true;
-                }
-                Entry::Reply(body) => {
-                    text.push_str("\n\n");
-                    text.push_str(body.trim());
-                    step = false;
-                }
-                Entry::User(_) => unreachable!(),
+            if matches!(entry, Entry::Step(..)) {
+                text.push_str(if step { "\n- " } else { "\n\n- " });
+                text.push_str(&body);
+                step = true;
+            } else {
+                append_block(&mut text, &body);
+                step = false;
             }
         }
         text.push('\n');
@@ -184,26 +291,20 @@ impl Workbench {
         let entries = session
             .messages
             .iter()
-            .filter_map(|message| match message {
-                Message::User(text) => Some(Entry::User(text.clone())),
-                Message::Assistant(text) if !text.trim().is_empty() => {
-                    Some(Entry::Reply(text.clone()))
-                }
-                Message::Tool { title, .. } if title != "Thinking" => {
-                    Some(Entry::Step(title.clone()))
-                }
-                Message::Permission { title, .. } => Some(Entry::Step(title.clone())),
-                Message::Deck => Some(Entry::Step(
-                    t.tr("Q4 Retention Deck", "第四季度留存率演示文稿").into(),
-                )),
-                _ => None,
-            })
+            .filter_map(|message| Entry::from_message(message, t))
             .collect();
         Some(Transcript {
             title: session.title.clone(),
             agent,
             model,
-            project: session.project.clone(),
+            project: if session.live.is_scratch() {
+                String::new()
+            } else {
+                session.project.clone()
+            },
+            started_at: session
+                .started_at
+                .map(|at| (at.unix_timestamp_nanos() / 1_000_000) as i64),
             entries,
         })
     }
@@ -218,7 +319,16 @@ impl Workbench {
         let Some(data) = self.build_conversation_transcript(id, cx) else {
             return;
         };
-        let title = data.title.clone();
+        self.save_markdown_export(data.title.clone(), move || data.markdown(t), cx);
+    }
+
+    pub(crate) fn save_markdown_export(
+        &mut self,
+        title: String,
+        markdown: impl FnOnce() -> String + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
         let Some(home) = std::env::home_dir() else {
             self.notice(
                 t.tr(
@@ -234,7 +344,7 @@ impl Workbench {
             let result = match dialog.await {
                 Ok(Ok(Some(path))) => {
                     cx.background_executor()
-                        .spawn(async move { save(&path, &data.markdown(t)) })
+                        .spawn(async move { save(&path, &markdown()) })
                         .await
                 }
                 Ok(Ok(None)) => return,
@@ -263,32 +373,132 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    #[test]
-    fn groups_steps_and_keeps_markdown_and_turn_boundaries() {
-        let t = Theme {
+    fn theme(zh: bool) -> Theme {
+        Theme {
             dark: false,
-            zh: true,
+            zh,
             ui: 13.,
             prose: 14.,
             reduce_motion: false,
             reduce_transparency: false,
-        };
+        }
+    }
+
+    #[test]
+    fn groups_steps_and_keeps_markdown_and_turn_boundaries() {
+        let t = theme(true);
         let snapshot = Transcript {
             title: "Review\r\n# A".into(),
             agent: "Fake".into(),
             model: String::new(),
             project: String::new(),
+            started_at: None,
             entries: vec![
                 Entry::User("一".into()),
-                Entry::Step("Read\nfile".into()),
-                Entry::Step("Check".into()),
+                Entry::Step("Read\nfile".into(), None),
+                Entry::Step("Check".into(), None),
                 Entry::Reply("**好**\n\n2".into()),
                 Entry::User("二".into()),
             ],
         };
+        let text = snapshot.markdown(t);
+        let exported = text
+            .lines()
+            .find_map(|line| line.strip_prefix("- 导出时间："))
+            .unwrap();
+        assert!(!exported.is_empty());
         assert_eq!(
-            snapshot.markdown(t),
-            "# Review # A\n\n- 智能体：Fake\n\n---\n\n## 你\n\n一\n\n## Fake\n\n- Read file\n- Check\n\n**好**\n\n2\n\n## 你\n\n二\n"
+            text,
+            format!(
+                "# Review # A\n\n- 智能体：Fake\n- 导出时间：{exported}\n\n---\n\n## 你\n\n一\n\n## Fake\n\n- Read file\n- Check\n\n**好**\n\n2\n\n## 你\n\n二\n"
+            )
+        );
+    }
+
+    #[test]
+    fn header_keeps_recorded_times_and_skips_missing_facts() {
+        let t = theme(false);
+        let start = 1_700_000_000_000;
+        let mut header = MarkdownHeader {
+            title: "Notes",
+            agent: "Agent",
+            model: "Base",
+            project: "A  B",
+            side_from: Some("Parent\r\nthread"),
+            started_at: Some(start),
+        };
+        let rendered = header.render(t);
+        assert!(rendered.starts_with(&format!(
+            "# Notes\n\n- Side chat from: Parent thread\n- Agent: Agent\n- Model: Base\n- Project: A  B\n- Started: {}\n- Exported: ",
+            format_full_time(start, false)
+        )));
+        assert!(rendered.ends_with("\n\n---"));
+        header.started_at = Some(i64::MAX);
+        assert!(!header.render(t).contains("Started:"));
+        assert_eq!(
+            attachment_line(&["a".into(), "a".into(), "b`".into()], t),
+            "Attachments: `a`, `a` (2), `` b` ``"
+        );
+        assert_eq!(attachment_line(&[" ".into()], theme(true)), "");
+    }
+
+    fn tool(title: &str, info: Option<(&str, &str, Option<&str>)>) -> Message {
+        Message::Tool {
+            title: title.into(),
+            body: "private output".into(),
+            info: info.map(|(kind, status, path)| {
+                Arc::new(ToolInfo {
+                    kind: kind.into(),
+                    status: status.into(),
+                    path: path.map(str::to_owned),
+                    changes: Vec::new(),
+                    review: None,
+                })
+            }),
+            expanded: true,
+        }
+    }
+
+    #[test]
+    fn tool_steps_keep_status_but_omit_arguments_output_and_private_records() {
+        let t = theme(false);
+        let messages = [
+            Message::User("Go".into()),
+            tool("Thinking", None),
+            tool("private reflection", Some(("think", "completed", None))),
+            tool("Plan", None),
+            tool("Compaction (private)", None),
+            Message::Assistant("<thinking>private".into()),
+            Message::Assistant("  \n".into()),
+            Message::User("Again".into()),
+            tool(
+                "Run cargo --password private",
+                Some(("execute", "failed", None)),
+            ),
+            tool("Read", Some(("read", "cancelled", Some("a.rs")))),
+            tool("TOKEN=private", Some(("other", "completed", None))),
+            Message::Permission {
+                title: "Allow access".into(),
+                detail: "private".into(),
+                approved: None,
+            },
+        ];
+        let transcript = Transcript {
+            title: "Notes".into(),
+            agent: "Fake".into(),
+            model: String::new(),
+            project: String::new(),
+            started_at: None,
+            entries: messages
+                .iter()
+                .filter_map(|message| Entry::from_message(message, t))
+                .collect(),
+        };
+        let text = transcript.markdown(t);
+        assert!(!text.contains("private"));
+        assert_eq!(
+            text.split_once("\n\n---").unwrap().1,
+            "\n\n## You\n\nGo\n\n## You\n\nAgain\n\n## Fake\n\n- Run `cargo` (Failed)\n- Read `a.rs` (Cancelled)\n- Tool\n- Allow access\n"
         );
     }
 

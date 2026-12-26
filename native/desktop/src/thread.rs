@@ -11,6 +11,7 @@ mod sticky;
 #[cfg(test)]
 mod tests;
 mod turn_usage;
+pub(crate) use turn_usage::format_full_time;
 mod waiting;
 
 use std::{
@@ -44,6 +45,25 @@ use self::{
     markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc_with_slots},
     selection::{SelectableId, SelectionState, SourceSegment, TextPoint},
 };
+
+pub(crate) fn transcript_tool_label(
+    title: &str,
+    info: Option<&crate::session::ToolInfo>,
+    t: crate::ui::Theme,
+) -> Option<(String, Option<String>)> {
+    if is_thought_title(title) || info.is_some_and(|info| info.kind == "think") {
+        return None;
+    }
+    let Some(info) = info else {
+        return Some((title.to_owned(), None));
+    };
+    // Never derive exported text from tool output, including hook failure details.
+    let meta = cards::described_tool(title, "", info, t);
+    Some((
+        meta.verb.to_string(),
+        meta.target.map(|target| target.to_string()),
+    ))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CopiedTarget {

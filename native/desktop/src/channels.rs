@@ -2284,7 +2284,7 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    fn test_theme(zh: bool) -> Theme {
+    pub(super) fn test_theme(zh: bool) -> Theme {
         Theme {
             dark: false,
             zh,

@@ -333,7 +333,7 @@ fn has_url_credentials(lower: &str) -> bool {
     false
 }
 
-pub(super) fn contains_secret_like(text: &str) -> bool {
+pub(crate) fn contains_secret_like(text: &str) -> bool {
     if text.len() > MAX_RECALL_BYTES || text.contains('\0') || text.contains("<redacted>") {
         return true;
     }

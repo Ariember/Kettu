@@ -61,8 +61,8 @@ pub(super) fn now_epoch_ms() -> i64 {
 
 fn to_local_datetime(ms: i64) -> Option<OffsetDateTime> {
     let utc = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()?;
-    let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-    Some(utc.to_offset(offset))
+    let offset = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
+    utc.checked_to_offset(offset)
 }
 
 fn month_short_en(month: Month) -> &'static str {
@@ -93,7 +93,7 @@ pub(super) fn format_month_day(ms: i64, zh: bool) -> String {
     }
 }
 
-pub(super) fn format_full_time(ms: i64, zh: bool) -> String {
+pub(crate) fn format_full_time(ms: i64, zh: bool) -> String {
     let Some(dt) = to_local_datetime(ms) else {
         return String::new();
     };

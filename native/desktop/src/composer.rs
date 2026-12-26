@@ -10,6 +10,7 @@ mod custom_models;
 pub(crate) mod draft_quotes;
 mod github_refs;
 mod input_history;
+pub(crate) use input_history::contains_secret_like;
 pub(crate) mod inter_session_queue;
 mod lightbox;
 mod live;
