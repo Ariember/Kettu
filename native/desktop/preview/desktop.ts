@@ -19,10 +19,9 @@ if (
 }
 
 // The host entry must load after the cache is enabled, next to its workers.
-void import('./live-host').then(
-  ({ startLiveHost }) => startLiveHost(),
-  () => {
+void import('./live-host')
+  .then(({ startLiveHost }) => startLiveHost())
+  .catch(() => {
     process.exitCode = 1
     process.stdout.write(JSON.stringify({ v: 1, op: 'error', error: 'host_start_failed' }) + '\n')
-  },
-)
+  })

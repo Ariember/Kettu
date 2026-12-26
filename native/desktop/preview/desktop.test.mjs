@@ -60,6 +60,7 @@ test(
               error: 'host_start_failed',
             })
             assert.equal(error.stderr.includes('Host code cache unavailable'), warning)
+            assert.doesNotMatch(error.stderr, /private-startup-detail/)
             return true
           },
         )
@@ -78,7 +79,15 @@ test(
       assert.ok(files.some((entry) => entry.isFile()))
       await boot({})
       // A damaged installation must still report a safe protocol error.
-      await rename(join(runtime, 'live-host.cjs'), join(runtime, 'missing.cjs'))
+      const entry = join(runtime, 'live-host.cjs')
+      await rename(entry, join(runtime, 'missing.cjs'))
+      await boot({})
+      await writeFile(entry, '')
+      await boot({})
+      await writeFile(
+        entry,
+        'exports.startLiveHost = async () => { throw new Error("private-startup-detail") }',
+      )
       await boot({})
       await assert.rejects(readdir(env.APPDATA), { code: 'ENOENT' })
     } finally {
