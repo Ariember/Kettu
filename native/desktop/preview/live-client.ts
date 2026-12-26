@@ -445,9 +445,9 @@ export class LiveClient {
     if (!isAgentId(status.id) || harnessOf(status.id) === 'fake-agent') return
     const next = status.account?.kind ?? null
     const prev = this.accountKinds.get(status.id) ?? null
-    if (this.accountKinds.has(status.id) && prev === next) return
+    // Keep discovery order for bulk removals, including agents that sign in later.
     this.accountKinds.set(status.id, next)
-    if (this.catalogSent) this.sessions.refreshAgentCache(status.id)
+    if (this.catalogSent && prev !== next) this.sessions.refreshAgentCache(status.id)
   }
 
   async loadAgents(): Promise<void> {
@@ -473,10 +473,10 @@ export class LiveClient {
           this.recordAgentAccount(status)
         }
       }
-      for (const agentId of [...this.accountKinds.keys()]) {
+      for (const [agentId, kind] of [...this.accountKinds]) {
         if (seen.has(agentId)) continue
         this.accountKinds.delete(agentId)
-        if (this.catalogSent) this.sessions.refreshAgentCache(agentId)
+        if (this.catalogSent && kind !== null) this.sessions.refreshAgentCache(agentId)
       }
     }
     // Always emit one calibrated snapshot without discovering when agents.list finishes.
@@ -578,7 +578,8 @@ export class LiveClient {
       this.emitAgents()
     } else if (event.type === 'agent.removed') {
       this.options.delete(event.agentId)
-      const hadAccount = this.accountKinds.delete(event.agentId)
+      const hadAccount = this.accountKinds.get(event.agentId) != null
+      this.accountKinds.delete(event.agentId)
       for (const draft of this.drafts.values()) {
         if (draft.req.agent === event.agentId) this.releaseDraft(draft)
       }

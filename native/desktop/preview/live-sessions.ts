@@ -22,18 +22,14 @@ import type { PreparedCreateSource } from './live-sessions-create-adapter'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 
 type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boolean }
-interface CacheSource {
-  origin: SessionSummary['origin']
-  cache?: SessionSummary['cache']
-  model?: SessionSummary['model']
-}
+type CacheSource = Parameters<typeof projectLiveSummaryCache>[0]
 
 interface Entry {
   summary: Summary
   rawSummary: SessionSummary
   hostProjectPath: string
   rawParentId: string | null
-  cacheSource: CacheSource
+  cacheSource: CacheSource | undefined
   row?: number
   archiving: boolean
 }
@@ -53,12 +49,10 @@ function projectSummary(
     : { ...base, unread: s.attention === 'unread', handle }
 }
 
-function cacheSourceOf(s: SessionSummary): CacheSource {
-  return {
-    origin: s.origin,
-    cache: s.cache === undefined ? undefined : s.cache ? { ...s.cache } : null,
-    model: s.model,
-  }
+function cacheSourceOf(s: SessionSummary): CacheSource | undefined {
+  // Only an estimated expiry can change when the agent's account changes.
+  if (s.cache?.ttl !== null || s.origin === 'subagent') return
+  return { agentId: s.agentId, origin: s.origin, cache: { ...s.cache }, model: s.model }
 }
 
 function validParentId(sessionId: string, parentId: string | null | undefined): string | null {
@@ -173,16 +167,9 @@ export class SessionDirectory {
   refreshAgentCache(agentId: AgentId): void {
     const accountKind = this.accountKindOf?.(agentId) ?? null
     for (const entry of this.entries.values()) {
-      if (entry.summary.agentId !== agentId || entry.summary.archivedAt != null) continue
-      const nextCache = projectLiveSummaryCache(
-        {
-          agentId,
-          origin: entry.cacheSource.origin,
-          cache: entry.cacheSource.cache,
-          model: entry.cacheSource.model,
-        },
-        accountKind,
-      )
+      const source = entry.cacheSource
+      if (source?.agentId !== agentId || entry.summary.archivedAt != null) continue
+      const nextCache = projectLiveSummaryCache(source, accountKind)
       if (sameLiveSummaryCache(entry.summary.cache, nextCache)) continue
       const next: Summary = { ...entry.summary }
       if (nextCache !== undefined) next.cache = nextCache

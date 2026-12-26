@@ -2306,6 +2306,12 @@ export async function verifySummaryCacheProjection(LiveClient) {
   }
 
   const frames = []
+  const changedCaches = () =>
+    frames
+      .splice(0)
+      .filter((f) => f.op === 'summary')
+      .map((f) => [f.session.id, f.session.cache])
+  let includeAgents = true
   const port = {
     async request(method) {
       if (method === 'projects.list') {
@@ -2315,6 +2321,7 @@ export async function verifySummaryCacheProjection(LiveClient) {
         return [noCache, codexEstimated, claudeEstimated, explicitTtl, malformed]
       }
       if (method === 'agents.list') {
+        if (!includeAgents) return []
         return [
           {
             id: 'codex',
@@ -2357,6 +2364,11 @@ export async function verifySummaryCacheProjection(LiveClient) {
   })
   assert.equal(byId.get('cache-bad')?.cache, undefined)
 
+  const signedOut = { id: 'codex', name: 'Codex', state: 'ready', account: null }
+  client.receive({ type: 'agent.status', status: signedOut })
+  client.receive({ type: 'agent.removed', agentId: 'codex' })
+  assert.deepEqual(changedCaches(), [])
+
   // Loading agent statuses learns Codex's OpenAI account kind and re-emits its estimated expiry.
   frames.length = 0
   await client.loadAgents()
@@ -2378,15 +2390,13 @@ export async function verifySummaryCacheProjection(LiveClient) {
 
   // Switching Claude Code to a gateway account clears estimated expiry while preserving explicit TTL.
   frames.length = 0
-  client.receive({
-    type: 'agent.status',
-    status: {
-      id: 'claude-code',
-      name: 'Claude Code',
-      state: 'ready',
-      account: { kind: 'gateway', email: null, label: 'Gateway' },
-    },
-  })
+  const gateway = {
+    id: 'claude-code',
+    name: 'Claude Code',
+    state: 'ready',
+    account: { kind: 'gateway', email: null, label: 'Gateway' },
+  }
+  client.receive({ type: 'agent.status', status: gateway })
   const claudeCleared = frames.find((f) => f.op === 'summary' && f.session.id === 'cache-claude')
   assert.ok(claudeCleared)
   assert.equal(claudeCleared.session.cache, undefined)
@@ -2394,6 +2404,44 @@ export async function verifySummaryCacheProjection(LiveClient) {
     frames.some((f) => f.op === 'summary' && f.session.id === 'cache-explicit'),
     false,
   )
+
+  // New rows inherit the current account. Signing out clears only estimated TTLs.
+  frames.length = 0
+  const added = { ...codexEstimated, id: 'cache-added' }
+  client.receive({ type: 'session.summary', summary: added })
+  assert.deepEqual(changedCaches(), [[added.id, codexUpdate.session.cache]])
+  client.receive({ type: 'agent.status', status: signedOut })
+  assert.deepEqual(changedCaches(), [
+    [codexEstimated.id, undefined],
+    [added.id, undefined],
+  ])
+  client.receive({ type: 'agent.status', status: signedOut })
+  client.receive({ type: 'agent.removed', agentId: 'codex' })
+  assert.deepEqual(changedCaches(), [])
+
+  // A new explicit TTL must supersede the previous account-dependent estimate.
+  client.receive({ type: 'session.summary', summary: { ...added, cache: explicitTtl.cache } })
+  assert.deepEqual(changedCaches(), [[added.id, byId.get(explicitTtl.id).cache]])
+  await client.loadAgents()
+  assert.deepEqual(changedCaches(), [
+    [codexEstimated.id, codexUpdate.session.cache],
+    [claudeEstimated.id, byId.get(claudeEstimated.id).cache],
+  ])
+  client.receive({ type: 'agent.removed', agentId: 'codex' })
+  assert.deepEqual(changedCaches(), [[codexEstimated.id, undefined]])
+  await client.loadAgents()
+  assert.deepEqual(changedCaches(), [[codexEstimated.id, codexUpdate.session.cache]])
+
+  // Signing out without removing Claude must keep its place ahead of the re-added Codex.
+  client.receive({ type: 'agent.status', status: { ...gateway, account: null } })
+  client.receive({ type: 'agent.status', status: gateway })
+  assert.deepEqual(changedCaches(), [[claudeEstimated.id, undefined]])
+  includeAgents = false
+  await client.loadAgents()
+  assert.deepEqual(changedCaches(), [
+    [claudeEstimated.id, byId.get(claudeEstimated.id).cache],
+    [codexEstimated.id, undefined],
+  ])
 
   await client.close()
 }
