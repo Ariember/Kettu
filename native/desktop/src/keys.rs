@@ -580,7 +580,7 @@ impl Workbench {
             if self.overlay.is_none()
                 && self.page == crate::Page::Marketplace
                 && (self.dismiss_plugin_review(cx)
-                    || self.dismiss_marketplace_popups()
+                    || self.dismiss_marketplace_popups(window, cx)
                     || self.dismiss_market_extension(window, cx))
             {
                 cx.notify();

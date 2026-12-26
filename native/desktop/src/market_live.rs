@@ -1241,8 +1241,6 @@ pub(crate) struct State {
     pub(crate) installed_filter: Option<InstalledFilter>,
     pub(crate) sort: crate::catalog::MarketSort,
     pub(crate) sort_menu_open: bool,
-    pub(crate) add_menu_open: bool,
-    pub(crate) rail_drawer_open: bool,
     pub(crate) inbox_drawer_open: bool,
     pub(crate) skill_scenario: Option<crate::catalog::SkillScenario>,
     pub(crate) mcp_category: Option<crate::catalog::McpCategory>,

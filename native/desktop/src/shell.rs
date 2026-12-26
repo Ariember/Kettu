@@ -730,7 +730,7 @@ impl Workbench {
         (self.corner_controls_right_x() + 12. - sheet_left).max(base)
     }
 
-    fn page_head(&self, cornered: bool, captioned: bool) -> AnyElement {
+    fn page_head(&self, cornered: bool, captioned: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let (glyph, title): (&'static str, gpui::SharedString) = if self.page == Page::PluginView {
             let active = self
@@ -775,6 +775,10 @@ impl Workbench {
                     .text_color(t.c("text-primary"))
                     .child(icon(glyph, 16., t.c("text-primary")))
                     .child(div().min_w_0().truncate().child(title)),
+            )
+            .when(
+                self.page == Page::Marketplace && self.workspace_includes_local(),
+                |el| el.children(self.market_add_button(cx)),
             )
             .child(
                 div()
@@ -861,7 +865,7 @@ impl Workbench {
             return self.session_area(width, height, window, cx);
         }
         let cornered = self.layout.collapsed || self.layout.narrow;
-        let head = self.page_head(cornered, HAS_CAPTION_BUTTONS);
+        let head = self.page_head(cornered, HAS_CAPTION_BUTTONS, cx);
         let (width, height) = ((width - 2.).max(0.), (height - HEADER - 2.).max(0.));
         let t = self.theme;
         let kind = match self.page {

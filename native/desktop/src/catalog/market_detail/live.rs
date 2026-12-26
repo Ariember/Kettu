@@ -90,25 +90,91 @@ fn format_remaining_expiry(expires_at: u64, now_ms: u64, t: Theme) -> String {
 }
 
 impl Workbench {
+    fn market_detail_title(&self, target: &LiveDetailTarget) -> String {
+        let overview = self.live_market.overview.as_ref();
+        let search = self.live_market.search_result.as_ref();
+        let detail = self
+            .live_market
+            .detail_data
+            .as_ref()
+            .filter(|d| target.rpc_args() == Some((&d.kind, &d.id)))
+            .and_then(|d| d.detail.as_ref());
+        let label = match target {
+            LiveDetailTarget::BuiltinKettu => Some("Kettu"),
+            LiveDetailTarget::RemoteDesktop => Some(self.theme.tr("Remote Desktop", "远程桌面")),
+            LiveDetailTarget::InstalledPlugin(id) => match detail {
+                Some(LiveDetailPayload::Plugin { plugin, .. }) => Some(plugin.title.as_str()),
+                _ => overview
+                    .and_then(|ov| ov.plugins.installed.iter().find(|p| p.id == *id))
+                    .map(|p| p.title.as_str()),
+            },
+            LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
+                let server = overview
+                    .and_then(|ov| {
+                        ov.catalog
+                            .sections
+                            .iter()
+                            .flat_map(|s| &s.items)
+                            .find(|s| s.id == *id)
+                    })
+                    .or_else(|| search.and_then(|s| s.mcp.iter().find(|m| m.id == *id)));
+                return server
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| short_server_label(id));
+            }
+            LiveDetailTarget::BuiltinSkill(name) => match detail {
+                Some(
+                    LiveDetailPayload::BuiltinSkill { title, .. }
+                    | LiveDetailPayload::Skill { title, .. },
+                ) => Some(title.as_str()),
+                _ => overview
+                    .and_then(|ov| ov.skills.builtin.iter().find(|s| s.name == *name))
+                    .map(|s| s.title.as_str()),
+            },
+            LiveDetailTarget::CatalogSkill(id) => {
+                return related::find_catalog_skill_entry(id, overview, search)
+                    .map(|(s, _)| s.title)
+                    .unwrap_or_else(|| self.theme.tr("Skill", "技能").to_owned());
+            }
+            LiveDetailTarget::Community(id) => match detail {
+                Some(LiveDetailPayload::Community {
+                    item: Some(item), ..
+                }) => Some(item.name.as_str()),
+                _ => overview
+                    .and_then(|ov| {
+                        ov.community
+                            .items
+                            .iter()
+                            .chain(&ov.community.featured)
+                            .find(|i| i.id == *id)
+                    })
+                    .or_else(|| search.and_then(|s| s.community.iter().find(|i| i.id == *id)))
+                    .map(|item| item.name.as_str()),
+            },
+        };
+        label
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.theme.tr("Details", "详情"))
+            .to_owned()
+    }
+
     pub(crate) fn render_live_market_detail(
         &mut self,
         target: LiveDetailTarget,
-        width: f32,
+        layout: crate::catalog::MarketLayout,
         height: f32,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let avail = (width - SCROLLBAR_WIDTH).max(1.);
-        let side_margin = if avail >= 680. { 32. } else { 16. };
-        let col_w = (avail - side_margin * 2.).clamp(1., 957.);
-        let two_cols = avail >= 820.;
+        let width = layout.pane;
+        let col_w = layout.width(false);
+        let two_cols = col_w >= 740.;
 
         let scroll_key = SharedString::from(format!("live-mkt-detail-{target:?}"));
         let scroll = window.use_keyed_state(scroll_key, cx, |_, _| gpui::ScrollHandle::new());
         let scroll = scroll.read(cx).clone();
 
-        let back_lbl = t.tr("Marketplace", "市场");
         let is_remote_desktop = matches!(target, LiveDetailTarget::RemoteDesktop);
         let can_refresh = target.rpc_args().is_some() || is_remote_desktop;
         let target_refresh = target.clone();
@@ -160,32 +226,22 @@ impl Workbench {
         };
         let back_bar = row()
             .w_full()
-            .justify_between()
+            .flex_wrap()
             .gap(px(8.))
             .child(
-                row()
-                    .id("live-mkt-detail-back")
-                    .role(gpui::Role::Button)
-                    .aria_label(back_lbl)
-                    .h(px(28.))
-                    .px(px(8.))
-                    .ml(px(-6.))
-                    .gap(px(4.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .text_size(px(13.))
-                    .text_color(t.c("shell-muted"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                self.market_breadcrumb(
+                    "live-mkt-detail-back",
+                    layout,
+                    self.market_detail_title(&target),
+                    move |this, window, cx| {
                         rd_init_back.read(cx).set(false);
                         this.close_market_controls(window, cx);
                         this.close_live_market_detail(cx);
-                    }))
-                    .child(icon("ArrowLeft01Icon", 15., t.c("shell-muted")))
-                    .child(back_lbl),
+                    },
+                    cx,
+                )
+                .flex_1()
+                .min_w(px(180.)),
             )
             .when_some(
                 computer_item.filter(|_| !self.is_remote_workspace()),
@@ -254,7 +310,8 @@ impl Workbench {
                     div()
                         .relative()
                         .w_full()
-                        .pt(px(36.))
+                        .pt(px(layout.top))
+                        .pr(px(SCROLLBAR_WIDTH))
                         .pb(px(8.))
                         .child(
                             div()
@@ -262,7 +319,7 @@ impl Workbench {
                                 .top_0()
                                 .left_0()
                                 .right_0()
-                                .h(px(40.))
+                                .h(px(layout.top))
                                 .window_control_area(WindowControlArea::Drag),
                         )
                         .child(div().w(px(col_w)).mx_auto().child(back_bar)),
@@ -318,17 +375,14 @@ impl Workbench {
                             .top_0()
                             .left_0()
                             .right_0()
-                            .h(px(40.))
+                            .h(px(layout.top))
                             .window_control_area(WindowControlArea::Drag),
                     )
                     .child(
                         div().w_full().pr(px(SCROLLBAR_WIDTH)).child(
-                            col()
-                                .w(px(col_w))
-                                .mx_auto()
-                                .pt(px(36.))
-                                .pb(px(64.))
-                                .gap(px(16.))
+                            layout
+                                .column(false)
+                                .gap(px(12.))
                                 .child(back_bar)
                                 .child(content),
                         ),

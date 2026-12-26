@@ -25,16 +25,13 @@ use super::components::{
     render_needs_inbox_button, render_needs_inbox_drawer, render_overview_cards_grid,
     render_sort_popover, render_sort_trigger,
 };
-use super::rail::{
-    AddMenuAction, MarketLayout, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget,
-    render_add_menu_popover, render_market_rail, render_rail_toggle_button,
-};
+use super::rail::{AddMenuAction, MarketLayout, RailCounts, RailMode, RailNavTarget};
 use super::{CARD_INSET, market_button};
 use crate::Workbench;
 use crate::catalog::data::TileBrand;
 use crate::catalog::widgets::{
-    BtnSize, BtnVariant, PillTone, button_base, card_surface, float_shadow, item_tile,
-    item_tile_sized, status_pill, text_medium, toggle_switch,
+    BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, item_tile_sized,
+    status_pill, text_medium, toggle_switch,
 };
 use crate::catalog::{
     InstalledFilter, MarketKindFilter, MarketSort, MarketSpace, McpCategory, SkillScenario,
@@ -223,6 +220,7 @@ struct LiveInstalledCounts {
     total: usize,
     needs_count: usize,
     updates_count: usize,
+    held_updates: usize,
     agent_import_count: usize,
 }
 
@@ -240,6 +238,7 @@ impl Workbench {
                 total: 0,
                 needs_count: 0,
                 updates_count: 0,
+                held_updates: 0,
                 agent_import_count: 0,
             };
         };
@@ -258,10 +257,14 @@ impl Workbench {
 
         let mut needs_count = 0;
         let mut plugin_updates = 0;
+        let mut held_updates = 0;
         for p in &ov.plugins.installed {
             if matches!(p.state.as_str(), "needsSetup" | "error" | "recalled") || p.has_held_update
             {
                 needs_count += 1;
+            }
+            if p.has_held_update {
+                held_updates += 1;
             }
             if p.has_update || p.has_held_update {
                 plugin_updates += 1;
@@ -302,6 +305,7 @@ impl Workbench {
             total,
             needs_count,
             updates_count,
+            held_updates,
             agent_import_count,
         }
     }
@@ -514,15 +518,14 @@ impl Workbench {
         items
     }
 
-    fn handle_live_rail_select(
+    pub(super) fn handle_live_rail_select(
         &mut self,
         target: RailNavTarget,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.live_market.add_menu_open = false;
+        self.catalog.add_menu_open = false;
         self.live_market.sort_menu_open = false;
-        self.live_market.rail_drawer_open = false;
         self.leave_market_extension(window, cx);
         self.live_market.directory.leave_filters();
         self.live_market.expanded_section = None;
@@ -570,25 +573,21 @@ impl Workbench {
                 self.live_market.space = Some(MarketSpace::Builtin);
                 self.request_live_market_detail(LiveDetailTarget::BuiltinKettu, cx);
             }
-            RailNavTarget::Published | RailNavTarget::Publish => {
+            RailNavTarget::Publish => {
                 self.live_market.space = Some(MarketSpace::You);
                 self.open_market_publish(window, cx);
-                if target == RailNavTarget::Publish {
-                    self.open_market_publish_sheet(None, window, cx);
-                }
             }
         }
         cx.notify();
     }
 
-    fn handle_live_add_menu_action(
+    pub(super) fn handle_live_add_menu_action(
         &mut self,
         action: AddMenuAction,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.live_market.add_menu_open = false;
-        self.live_market.rail_drawer_open = false;
+        self.catalog.add_menu_open = false;
         self.leave_market_extension(window, cx);
         match action {
             AddMenuAction::Mcp => self.open_market_add_mcp(None, window, cx),
@@ -621,8 +620,8 @@ impl Workbench {
             .unwrap_or_default();
         let searching = !query.trim().is_empty();
 
-        let rail_mode = RailMode::for_width(width);
-        let layout = MarketLayout::new(width, rail_mode);
+        let layout = MarketLayout::new(width, f32::from(window.viewport_size().width), t.ui);
+        let rail_mode = layout.rail;
         let pane_w = layout.pane;
         let space = self.live_market.current_space();
         let discover_kind = self.live_market.current_discover_kind();
@@ -637,55 +636,11 @@ impl Workbench {
         };
 
         let rail_counts = RailCounts {
-            installed_total: counts.total,
             installed_needs: counts.needs_count,
-            updates_ready: counts.updates_count,
-            import_count: counts.agent_import_count,
+            // Held plugin updates already appear in the attention inbox.
+            updates_ready: counts.updates_count - counts.held_updates,
             show_publishing,
         };
-
-        let search_input = self.catalog.inputs.market_search.clone();
-        let add_menu_open = self.live_market.add_menu_open;
-        let build_rail =
-            |compact: bool, overlay: bool, window: &gpui::Window, cx: &mut gpui::Context<Self>| {
-                let on_close: Option<WindowAction> = overlay.then(|| {
-                    Box::new(
-                        |this: &mut Workbench,
-                         _: &mut gpui::Window,
-                         cx: &mut gpui::Context<Workbench>| {
-                            this.live_market.rail_drawer_open = false;
-                            cx.notify();
-                        },
-                    ) as WindowAction
-                });
-                render_market_rail(
-                    MarketRailRenderArgs {
-                        id_prefix: if overlay { "live-mkt-ov" } else { "live-mkt" },
-                        compact,
-                        overlay,
-                        space,
-                        discover_kind,
-                        searching,
-                        query: &query,
-                        search_input: search_input.as_ref(),
-                        add_menu_open,
-                        counts: rail_counts,
-                    },
-                    window,
-                    t,
-                    |this, target, window, cx| this.handle_live_rail_select(target, window, cx),
-                    |this, _, cx| {
-                        this.live_market.sort_menu_open = false;
-                        this.live_market.add_menu_open = !this.live_market.add_menu_open;
-                        cx.notify();
-                    },
-                    on_close,
-                    cx,
-                )
-            };
-
-        let left_rail = (rail_mode != RailMode::Hidden)
-            .then(|| build_rail(rail_mode == RailMode::Compact, false, window, cx));
 
         let publishing = space == MarketSpace::You
             && !searching
@@ -704,7 +659,7 @@ impl Workbench {
                 .child(page)
                 .into_any_element()
         } else if let Some(target) = self.live_market.active_detail.clone() {
-            self.render_live_market_detail(target, pane_w, height, window, cx)
+            self.render_live_market_detail(target, layout, height, window, cx)
         } else {
             let scope_id = match space {
                 MarketSpace::Discover => discover_kind as usize,
@@ -726,20 +681,22 @@ impl Workbench {
                 .overview
                 .as_ref()
                 .is_some_and(|overview| overview.computers.len() > 1);
-            let col_w = layout.width(!searching && space == MarketSpace::Installed && !multiple);
+            let list = !searching && space == MarketSpace::Installed && !multiple;
+            let nested = !searching && matches!(space, MarketSpace::Updates | MarketSpace::Builtin);
+            let col_w = layout.width(list);
             let body = self.render_live_market_body(
                 &query,
                 col_w,
-                rail_mode == RailMode::Hidden,
+                !nested && rail_mode == RailMode::Hidden,
                 window,
                 cx,
             );
 
-            let page = col()
-                .w(px(col_w))
-                .mx_auto()
-                .pt(px(layout.top))
-                .pb(px(layout.bottom))
+            let page = layout
+                .column(list)
+                .when(nested, |el| {
+                    el.child(self.library_breadcrumb(space, layout, cx))
+                })
                 .child(body);
 
             div()
@@ -760,7 +717,7 @@ impl Workbench {
                                 .top_0()
                                 .left_0()
                                 .right_0()
-                                .h(px(40.))
+                                .h(px(layout.top))
                                 .window_control_area(WindowControlArea::Drag),
                         )
                         .child(div().w_full().pr(px(SCROLLBAR_WIDTH)).child(page)),
@@ -769,74 +726,8 @@ impl Workbench {
                 .into_any_element()
         };
 
-        let mut shell = row()
-            .id("live-market-shell")
-            .relative()
-            .w(px(width))
-            .h(px(height))
-            .bg(t.c("bg-app"))
-            .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.live_market.add_menu_open || this.live_market.sort_menu_open {
-                        this.live_market.add_menu_open = false;
-                        this.live_market.sort_menu_open = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .children(left_rail)
-            .child(right_pane);
-
-        // Narrow (<860px) overlay rail drawer
-        if rail_mode == RailMode::Hidden && self.live_market.rail_drawer_open {
-            let drawer_rail = build_rail(false, true, window, cx);
-            shell = shell.child(
-                div()
-                    .id("live-mkt-rail-overlay")
-                    .absolute()
-                    .inset_0()
-                    .child(
-                        div()
-                            .id("live-mkt-rail-scrim")
-                            .absolute()
-                            .inset_0()
-                            .bg(t.c("scrim").opacity(0.35))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.live_market.rail_drawer_open = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .h_full()
-                            .w(px(224.))
-                            .shadow(float_shadow(t))
-                            .child(drawer_rail),
-                    ),
-            );
-        }
-
-        // `+` Add popover menu anchored below the rail's + button
-        if self.live_market.add_menu_open {
-            let (left, top) = match rail_mode {
-                RailMode::Wide => (12., 46.),
-                RailMode::Compact => (62., 14.),
-                RailMode::Hidden => (12., 46.),
-            };
-            shell = shell.child(render_add_menu_popover(
-                "live-mkt",
-                left,
-                top,
-                counts.agent_import_count,
-                t,
-                |this, action, window, cx| this.handle_live_add_menu_action(action, window, cx),
-                cx,
-            ));
-        }
+        let mut shell =
+            self.render_market_frame(layout, &query, rail_counts, right_pane, window, cx);
 
         // Sort popover menu for Kind pages
         if self.live_market.sort_menu_open && space == MarketSpace::Discover && !searching {
@@ -994,26 +885,6 @@ impl Workbench {
             .when(directory_visible && overview.cloud_enabled, |d| {
                 d.children(self.render_directory_footer(cx))
             })
-    }
-
-    fn rail_toggle_for_head(
-        &self,
-        show: bool,
-        id: &'static str,
-        cx: &mut gpui::Context<Self>,
-    ) -> Option<AnyElement> {
-        show.then(|| {
-            render_rail_toggle_button(
-                id,
-                self.theme,
-                |this, _, cx| {
-                    this.live_market.rail_drawer_open = !this.live_market.rail_drawer_open;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element()
-        })
     }
 
     fn render_live_market_notice(
@@ -1434,7 +1305,7 @@ impl Workbench {
                 self.live_market.sort,
                 t,
                 |this, _, cx| {
-                    this.live_market.add_menu_open = false;
+                    this.catalog.add_menu_open = false;
                     this.live_market.sort_menu_open = !this.live_market.sort_menu_open;
                     cx.notify();
                 },
@@ -2503,6 +2374,12 @@ impl Workbench {
                 t,
             ))
             .child(tabs_row)
+            .when(filter == InstalledFilter::All, |el| {
+                el.child(
+                    self.market_library_links(counts.updates_count, cx)
+                        .mt(px(12.)),
+                )
+            })
             .when(
                 matches!(
                     filter,

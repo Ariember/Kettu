@@ -9,24 +9,20 @@ use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, agent_display_name, button_base, card_surface, isolation_pill,
     item_tile, status_pill, text_medium, toggle_switch, ui_medium, verified_badge,
 };
-use crate::catalog::{MarketSubView, WorkflowEntryOrigin};
-use crate::ui::{col, icon, row};
+use crate::catalog::{MarketLayout, MarketSubView, WorkflowEntryOrigin};
+use crate::ui::{SCROLLBAR_WIDTH, col, icon, row};
 
 impl Workbench {
     pub(crate) fn render_market_item_detail(
         &mut self,
         item_id: &str,
-        width: f32,
+        layout: MarketLayout,
         height: f32,
-        _window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let gutter_r = if width >= 760. { 14. } else { 0. };
-        let avail = (width - gutter_r).max(1.);
-        let side_margin = if avail >= 680. { 32. } else { 16. };
-        let col_w = (avail - side_margin * 2.).clamp(1., 957.);
-        let two_cols = avail >= 820.;
+        let width = layout.pane;
+        let two_cols = layout.width(false) >= 740.;
 
         let Some(item) = self
             .catalog
@@ -66,33 +62,19 @@ impl Workbench {
             .cloned()
             .collect();
 
-        let back_lbl = t.tr("Marketplace", "市场");
         let back_bar = row()
             .justify_between()
-            .child(
-                row()
-                    .id("mkt-detail-back")
-                    .role(gpui::Role::Button)
-                    .aria_label(back_lbl)
-                    .h(px(28.))
-                    .px(px(8.))
-                    .ml(px(-6.))
-                    .gap(px(4.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .text_size(px(13.))
-                    .text_color(t.c("shell-muted"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.catalog.market_view = MarketSubView::Directory;
-                        cx.notify();
-                    }))
-                    .child(icon("ArrowLeft01Icon", 15., t.c("shell-muted")))
-                    .child(back_lbl),
-            )
+            .gap(px(8.))
+            .child(self.market_breadcrumb(
+                "mkt-detail-back",
+                layout,
+                item.name(t),
+                |this, _, cx| {
+                    this.catalog.market_view = MarketSubView::Directory;
+                    cx.notify();
+                },
+                cx,
+            ))
             .child(isolation_pill(t));
 
         let hero = self.render_item_hero(&item, cx);
@@ -130,17 +112,14 @@ impl Workbench {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(40.))
+                    .h(px(layout.top))
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                div().w_full().pr(px(gutter_r)).child(
-                    col()
-                        .w(px(col_w))
-                        .mx_auto()
-                        .pt(px(36.))
-                        .pb(px(64.))
-                        .gap(px(16.))
+                div().w_full().pr(px(SCROLLBAR_WIDTH)).child(
+                    layout
+                        .column(false)
+                        .gap(px(12.))
                         .child(back_bar)
                         .child(hero)
                         .child(facts)
@@ -651,17 +630,13 @@ impl Workbench {
 
     pub(crate) fn render_builtin_kettu_detail(
         &mut self,
-        width: f32,
+        layout: MarketLayout,
         height: f32,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let gutter_r = if width >= 760. { 14. } else { 0. };
-        let avail = (width - gutter_r).max(1.);
-        let side_margin = if avail >= 680. { 32. } else { 16. };
-        let col_w = (avail - side_margin * 2.).clamp(1., 920.);
+        let width = layout.pane;
         let agents_snap = self.catalog.builtin_kettu_agents;
-        let back_lbl = t.tr("Marketplace", "市场");
         let use_hdr = t.tr("Use Kettu's tools in", "在各智能体中使用 Kettu 的工具");
 
         div()
@@ -677,46 +652,19 @@ impl Workbench {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(40.))
+                    .h(px(layout.top))
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                div().w_full().pr(px(gutter_r)).child(
-                    col()
-                        .w(px(col_w))
-                        .mx_auto()
-                        .pt(px(36.))
-                        .pb(px(56.))
-                        .gap(px(18.))
+                div().w_full().pr(px(SCROLLBAR_WIDTH)).child(
+                    layout.column(false).gap(px(12.))
                         .child(
                             row()
                                 .justify_between()
-                                .child(
-                                    row()
-                                        .id("builtin-back")
-                                        .role(gpui::Role::Button)
-                                        .aria_label(back_lbl)
-                                        .h(px(28.))
-                                        .px(px(8.))
-                                        .ml(px(-6.))
-                                        .gap(px(4.))
-                                        .rounded(px(7.))
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .focus_visible(move |s| {
-                                            s.border_1().border_color(t.c("focus"))
-                                        })
-                                        .hover(|s| s.bg(t.c("bg-hover")))
-                                        .text_size(px(13.))
-                                        .text_color(t.c("shell-muted"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.catalog.market_view = MarketSubView::Directory;
-                                            cx.notify();
-                                        }))
-                                        .child(icon("ArrowLeft01Icon", 15., t.c("shell-muted")))
-                                        .child(back_lbl),
-                                )
+                                .child(self.market_breadcrumb("builtin-back", layout, "Kettu", |this, _, cx| {
+                                    this.catalog.market_view = MarketSubView::Directory;
+                                    cx.notify();
+                                }, cx))
                                 .child(isolation_pill(t)),
                         )
                         .child(

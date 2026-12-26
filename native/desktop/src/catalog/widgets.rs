@@ -417,20 +417,6 @@ pub(crate) fn item_tile(brand: TileBrand, big: bool, t: Theme) -> Div {
     item_tile_sized(brand, if big { 64. } else { 40. }, t)
 }
 
-pub(crate) fn kettu_fox_icon(size: f32) -> gpui::Img {
-    use std::sync::{Arc, LazyLock};
-    static FOX: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
-        Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Svg,
-            include_bytes!(concat!(env!("OUT_DIR"), "/board-fox.svg")).to_vec(),
-        ))
-    });
-    gpui::img(FOX.clone())
-        .size(px(size))
-        .rounded(px((size * 0.25).clamp(3., 16.)))
-        .flex_none()
-}
-
 pub(crate) fn tile_accent_color(brand: TileBrand, t: Theme) -> Hsla {
     match brand {
         TileBrand::GitHub => t.c("tile-slate"),

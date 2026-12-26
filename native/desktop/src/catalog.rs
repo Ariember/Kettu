@@ -8,8 +8,9 @@ pub(crate) mod widgets;
 mod workflows;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, Subscription, Window};
+use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use market::rail::RailMode;
 
 use crate::catalog::data::{
     MarketItem, MarketKind, RoutineItem, WorkflowDoc, initial_market_items, initial_routines,
@@ -317,7 +318,7 @@ pub(crate) struct Catalog {
     pub(crate) market_sort: MarketSort,
     pub(crate) sort_menu_open: bool,
     pub(crate) add_menu_open: bool,
-    pub(crate) rail_drawer_open: bool,
+    pub(crate) rail_overlay_open: bool,
     pub(crate) inbox_drawer_open: bool,
     pub(crate) skill_scenario: Option<SkillScenario>,
     pub(crate) mcp_category: Option<McpCategory>,
@@ -358,7 +359,7 @@ impl Default for Catalog {
             market_sort: MarketSort::Popular,
             sort_menu_open: false,
             add_menu_open: false,
-            rail_drawer_open: false,
+            rail_overlay_open: false,
             inbox_drawer_open: false,
             skill_scenario: None,
             mcp_category: None,
@@ -441,15 +442,11 @@ impl Catalog {
 impl Workbench {
     pub(crate) fn focus_marketplace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_inputs(window, cx);
-        if self.live.is_some() {
-            self.live_market.add_menu_open = false;
-            self.live_market.sort_menu_open = false;
-            self.live_market.rail_drawer_open = true;
-        } else {
-            self.catalog.add_menu_open = false;
-            self.catalog.sort_menu_open = false;
-            self.catalog.rail_drawer_open = true;
-        }
+        self.catalog.add_menu_open = false;
+        self.catalog.sort_menu_open = false;
+        self.live_market.sort_menu_open = false;
+        self.catalog.rail_overlay_open =
+            RailMode::for_width(f32::from(window.viewport_size().width)) != RailMode::Wide;
         if let Some(inp) = self.catalog.inputs.market_search.clone() {
             inp.update(cx, |state, cx| {
                 state.focus(window, cx);
@@ -461,33 +458,53 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn dismiss_marketplace_popups(&mut self) -> bool {
+    fn close_market_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A focused drawer row disappears as soon as it is selected. Keep
+        // subsequent key events on the workbench focus path.
+        if std::mem::take(&mut self.catalog.rail_overlay_open)
+            || self
+                .catalog
+                .inputs
+                .market_search
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_marketplace_popups(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(input) = self.catalog.inputs.market_search.clone()
+            && input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            if !input.read(cx).is_composing() {
+                if input.read(cx).value().is_empty() {
+                    self.close_market_rail(window, cx);
+                } else {
+                    input.update(cx, |state, cx| state.clean(window, cx));
+                }
+            }
+            return true;
+        }
+        if self.catalog.rail_overlay_open {
+            self.close_market_rail(window, cx);
+            return true;
+        }
         let mut changed = false;
-        if self.live.is_some() {
-            for flag in [
-                &mut self.live_market.add_menu_open,
-                &mut self.live_market.sort_menu_open,
-                &mut self.live_market.inbox_drawer_open,
-                &mut self.live_market.rail_drawer_open,
-            ] {
-                if *flag {
-                    *flag = false;
-                    changed = true;
-                }
-            }
-        } else {
-            for flag in [
-                &mut self.catalog.add_menu_open,
-                &mut self.catalog.sort_menu_open,
-                &mut self.catalog.inbox_drawer_open,
-                &mut self.catalog.rail_drawer_open,
-                &mut self.catalog.publish_callout_open,
-            ] {
-                if *flag {
-                    *flag = false;
-                    changed = true;
-                }
-            }
+        for flag in [
+            &mut self.catalog.add_menu_open,
+            &mut self.catalog.sort_menu_open,
+            &mut self.catalog.inbox_drawer_open,
+            &mut self.catalog.publish_callout_open,
+            &mut self.live_market.sort_menu_open,
+            &mut self.live_market.inbox_drawer_open,
+        ] {
+            changed |= std::mem::take(flag);
         }
         changed
     }
@@ -531,14 +548,30 @@ impl Workbench {
             let routine_prompt_input = cx.new(|cx| TextareaState::new(window, cx));
 
             let mut subs = Vec::with_capacity(12);
-            subs.push(
-                cx.subscribe(&market_search, |this, input, ev: &InputEvent, cx| {
+            subs.push(cx.subscribe_in(
+                &market_search,
+                window,
+                |this, input, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::Change) {
-                        this.schedule_market_search(input.read(cx).value().to_string(), cx);
+                        let query = input.read(cx).value().to_string();
+                        if this.page == Page::Marketplace && !query.trim().is_empty() {
+                            if this.live.is_some() {
+                                if this.live_market.active_detail.is_some() {
+                                    this.close_market_controls(window, cx);
+                                    this.close_live_market_detail(cx);
+                                }
+                            } else if matches!(
+                                this.catalog.market_view,
+                                MarketSubView::ItemDetail(_) | MarketSubView::BuiltinKettu
+                            ) {
+                                this.catalog.market_view = MarketSubView::Directory;
+                            }
+                        }
+                        this.schedule_market_search(query, cx);
                         cx.notify();
                     }
-                }),
-            );
+                },
+            ));
             subs.push(cx.subscribe(&routine_search, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();

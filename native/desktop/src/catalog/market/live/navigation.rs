@@ -116,7 +116,8 @@ impl Workbench {
             && self.live_market.active_detail.is_none()
             && self.live_market.current_space() == MarketSpace::You
         {
-            self.render_market_publish(layout, window, cx)
+            let toggle = self.rail_toggle_for_head(narrow, "publish-rail", cx);
+            return Some(self.render_market_publish(layout, toggle, window, cx));
         } else {
             return None;
         };

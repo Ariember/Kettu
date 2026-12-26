@@ -344,6 +344,58 @@ pub(super) async fn menus(
     Ok(())
 }
 
+pub(super) async fn market_search(
+    dir: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    use crate::catalog::MarketSpace;
+
+    if cx.update(|window, _| window.viewport_size().width < px(900.))? {
+        super::controls::hit("market-toggle", cx).await?;
+        frame(dir, "market-drawer", cx).await?;
+    }
+    super::controls::hit("market-installed", cx).await?;
+    frame(dir, "market-installed", cx).await?;
+    check(
+        view,
+        cx,
+        "Installed closes the Marketplace drawer",
+        |app, _| {
+            app.catalog.market_space == MarketSpace::Installed
+                && matches!(app.catalog.market_view, MarketSubView::Directory)
+                && !app.catalog.rail_overlay_open
+        },
+    )?;
+    key("mod-f", cx).await?;
+    key("g", cx).await?;
+    frame(dir, "market-search", cx).await?;
+    check(
+        view,
+        cx,
+        "Marketplace search receives input after navigation",
+        |app, cx| {
+            app.catalog
+                .inputs
+                .market_search
+                .as_ref()
+                .is_some_and(|input| input.read(cx).value().as_str() == "g")
+        },
+    )?;
+    key("escape", cx).await?;
+    check(view, cx, "Escape clears Marketplace search", |app, cx| {
+        app.catalog
+            .inputs
+            .market_search
+            .as_ref()
+            .is_some_and(|input| input.read(cx).value().is_empty())
+    })?;
+    key("escape", cx).await?;
+    check(view, cx, "Escape closes Marketplace search", |app, _| {
+        !app.catalog.rail_overlay_open
+    })
+}
+
 pub(super) async fn catalog(
     dir: &Path,
     view: &Entity<Workbench>,
@@ -359,6 +411,7 @@ pub(super) async fn catalog(
         })
     })?;
     frame(dir, "market-detail", cx).await?;
+    market_search(dir, view, cx).await?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             let id = app.catalog.workflows[0].id.clone();

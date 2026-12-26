@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::{
     Page, Workbench,
     base64::decode_base64,
-    ui::{SCROLLBAR_WIDTH, Theme, col, scrollbar},
+    ui::{SCROLLBAR_WIDTH, Theme, scrollbar},
 };
 
 pub(crate) const LISTING_NAME_MAX: usize = 80;
@@ -3711,6 +3711,7 @@ impl Workbench {
     pub(crate) fn render_market_publish(
         &mut self,
         layout: crate::catalog::MarketLayout,
+        rail_toggle: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3723,8 +3724,7 @@ impl Workbench {
         }
 
         let t = self.theme;
-        let viewport_w = f32::from(window.viewport_size().width);
-        let narrow = viewport_w < 860.0;
+        let narrow = layout.pane < 860.;
         let scroll = self.live_market.publish.scroll_handle();
 
         let body = match self.live_market.publish.view.clone() {
@@ -3752,14 +3752,9 @@ impl Workbench {
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .child(
-                        col()
-                            .w(px(layout.width(matches!(
-                                self.live_market.publish.view,
-                                ActiveView::List
-                            ))))
-                            .mx_auto()
-                            .pt(px(layout.top))
-                            .pb(px(layout.bottom))
+                        layout
+                            .column(matches!(self.live_market.publish.view, ActiveView::List))
+                            .children(rail_toggle)
                             .child(body),
                     ),
             )
