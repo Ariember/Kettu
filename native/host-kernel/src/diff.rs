@@ -3,6 +3,7 @@
 //! Provides bounded Myers shortest-edit-script line diffing, adaptive unique-context
 //! hunk compaction, and single-pass atomic reverse hunk application.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use crate::js_text::utf16_len;
@@ -81,6 +82,14 @@ pub struct DiffHunk {
     pub at_end: Option<bool>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CompactedEdit {
+    hunks: Vec<DiffHunk>,
+    old_line_count: usize,
+    new_line_count: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReverseHunksErrorReason {
@@ -155,7 +164,7 @@ pub fn run(op: &str, input: Value) -> Result<Value, String> {
             let req: CompactInput = serde_json::from_value(input)
                 .map_err(|err| format!("invalid input for diff.compact: {err}"))?;
             match compact_diff(&req.old_text, &req.new_text, req.options.as_ref()) {
-                Some(hunks) => serde_json::to_value(hunks).map_err(|err| err.to_string()),
+                Some(edit) => serde_json::to_value(edit.hunks).map_err(|err| err.to_string()),
                 None => Ok(Value::Null),
             }
         }
@@ -358,7 +367,7 @@ pub fn digest_counts(before: &[u16], after: &[u16]) -> Option<(usize, usize)> {
 }
 
 /// Computes bounded Myers edit operations without cloning line strings.
-fn diff_lines_myers_ops(
+pub(crate) fn diff_lines_myers_ops(
     old_lines: &[&str],
     new_lines: &[&str],
     options: Option<&MyersDiffOptions>,
@@ -387,6 +396,19 @@ fn diff_lines_myers_ops(
         return None;
     }
     let max_d = max_d_f.floor() as usize;
+    if n.abs_diff(m) > max_d {
+        return None;
+    }
+    if n == 0 || m == 0 {
+        let change = if n == 0 {
+            DiffLineOpType::Insert
+        } else {
+            DiffLineOpType::Delete
+        };
+        let mut out = vec![DiffLineOpType::Equal; prefix + n + m + suffix];
+        out[prefix..prefix + n + m].fill(change);
+        return Some(out);
+    }
 
     // Intern middle lines to dense u32 IDs for non-trivial regions so Myers snake
     // comparisons run on integers while preserving exact string equality.
@@ -460,119 +482,126 @@ pub fn diff_lines_myers(
     Some(out)
 }
 
-fn find_line_sequence_matches(
-    haystack: &[&str],
-    needle: &[&str],
-    at_start: bool,
-    at_end: bool,
-    max_matches: usize,
-) -> Vec<usize> {
-    let len = needle.len();
-    if len == 0 || len > haystack.len() {
-        return Vec::new();
-    }
-
-    let matches_at = |start: usize| -> bool {
-        if haystack[start] != needle[0] || haystack[start + len - 1] != needle[len - 1] {
-            return false;
-        }
-        len <= 2 || haystack[start + 1..start + len - 1] == needle[1..len - 1]
-    };
-
-    if at_start && at_end {
-        return if len == haystack.len() && matches_at(0) {
-            vec![0]
-        } else {
-            Vec::new()
-        };
-    }
-    if at_start {
-        return if matches_at(0) { vec![0] } else { Vec::new() };
-    }
-    if at_end {
-        let start = haystack.len() - len;
-        return if matches_at(start) {
-            vec![start]
-        } else {
-            Vec::new()
-        };
-    }
-
-    let mut hits = Vec::with_capacity(max_matches);
-    let max_start = haystack.len() - len;
-    for start in 0..=max_start {
-        if matches_at(start) {
-            hits.push(start);
-            if hits.len() >= max_matches {
-                break;
-            }
-        }
-    }
-    hits
+struct LineMatcher<'a> {
+    lines: &'a [&'a str],
+    sparse: bool,
+    positions: OnceCell<HashMap<&'a str, Vec<usize>>>,
 }
 
-fn is_unique_slice_in_new_lines(
-    new_lines: &[&str],
-    line_index: &HashMap<&str, Vec<usize>>,
-    slice_start: usize,
-    slice_len: usize,
-    at_start: bool,
-    at_end: bool,
-) -> bool {
-    if slice_len == 0 || slice_len > new_lines.len() {
-        return false;
-    }
-    if at_start && at_end {
-        return slice_start == 0 && slice_len == new_lines.len();
-    }
-    if at_start {
-        return slice_start == 0;
-    }
-    if at_end {
-        return slice_start + slice_len == new_lines.len();
+impl<'a> LineMatcher<'a> {
+    fn new(lines: &'a [&'a str], hunks: usize) -> Self {
+        // Hashing and storing every line costs more than several linear scans.
+        const DIRECT_SCAN_LIMIT: usize = 16;
+        Self {
+            lines,
+            sparse: hunks <= DIRECT_SCAN_LIMIT,
+            positions: OnceCell::new(),
+        }
     }
 
-    let mut pivot_offset = 0usize;
-    let mut pivot_positions: &[usize] = line_index
-        .get(new_lines[slice_start])
-        .map_or(&[], Vec::as_slice);
-    if pivot_positions.len() > 1 {
-        for (offset, &line) in new_lines[slice_start..slice_start + slice_len]
-            .iter()
-            .enumerate()
-            .skip(1)
-        {
-            let positions: &[usize] = line_index.get(line).map_or(&[], Vec::as_slice);
-            if positions.len() < pivot_positions.len() {
-                pivot_positions = positions;
-                pivot_offset = offset;
-                if pivot_positions.len() <= 1 {
-                    break;
+    fn locate(
+        &self,
+        needle: &[&str],
+        at_start: bool,
+        at_end: bool,
+    ) -> Result<usize, ReverseHunksErrorReason> {
+        use ReverseHunksErrorReason::{AmbiguousMatch, ContentMismatch};
+
+        let len = needle.len();
+        if len == 0 || len > self.lines.len() {
+            return Err(ContentMismatch);
+        }
+        let last = self.lines.len() - len;
+        if at_start || at_end {
+            let start = if at_start { 0 } else { last };
+            return if (!at_end || start == last) && self.lines[start..start + len] == *needle {
+                Ok(start)
+            } else {
+                Err(ContentMismatch)
+            };
+        }
+
+        let mut found = None;
+        let mut check = |start: usize| {
+            if self.lines[start..start + len] == *needle && found.replace(start).is_some() {
+                return Err(AmbiguousMatch);
+            }
+            Ok(())
+        };
+
+        // Bound direct comparisons even for a long hunk in a repetitive file.
+        // Once the budget runs out, continue at the first unchecked position.
+        let mut first = 0;
+        if self.sparse && self.positions.get().is_none() {
+            let mut budget = self.lines.len();
+            while first <= last {
+                if self.lines[first] == needle[0] && self.lines[first + len - 1] == needle[len - 1]
+                {
+                    if len > budget {
+                        break;
+                    }
+                    budget -= len;
+                    check(first)?;
                 }
+                first += 1;
+            }
+            if first > last {
+                return found.ok_or(ContentMismatch);
             }
         }
+
+        // Share the index across hunks and the reverse check. Every match must
+        // include the rarest line at the same offset.
+        let index = self.positions.get_or_init(|| {
+            let mut index = HashMap::with_capacity(self.lines.len());
+            for (i, &line) in self.lines.iter().enumerate() {
+                index.entry(line).or_insert_with(Vec::new).push(i);
+            }
+            index
+        });
+        let mut offset = 0;
+        let mut positions = index.get(needle[0]).ok_or(ContentMismatch)?;
+        for (i, &line) in needle.iter().enumerate().skip(1) {
+            if positions.len() == 1 {
+                break;
+            }
+            let candidates = index.get(line).ok_or(ContentMismatch)?;
+            if candidates.len() < positions.len() {
+                offset = i;
+                positions = candidates;
+            }
+        }
+        for &pos in positions {
+            if let Some(start) = pos.checked_sub(offset)
+                && start >= first
+                && start <= last
+            {
+                check(start)?;
+            }
+        }
+        found.ok_or(ContentMismatch)
     }
 
-    let max_start = new_lines.len() - slice_len;
-    let target = &new_lines[slice_start..slice_start + slice_len];
-    let mut hits = 0usize;
-    for &pos in pivot_positions {
-        if pos < pivot_offset {
-            continue;
-        }
-        let cand_start = pos - pivot_offset;
-        if cand_start > max_start {
-            continue;
-        }
-        let cand = &new_lines[cand_start..cand_start + slice_len];
-        if cand == target {
-            hits += 1;
-            if hits > 1 {
-                return false;
+    fn reverse<'b>(
+        &'b self,
+        hunks: &'b [DiffHunk],
+    ) -> Result<Vec<&'b str>, ReverseHunksErrorReason> {
+        let mut out = Vec::with_capacity(self.lines.len());
+        let mut cursor = 0;
+        for hunk in hunks {
+            let at_end = hunk.at_end == Some(true);
+            let needle = hunk_text_to_lines(&hunk.new_text, at_end);
+            let start = self.locate(&needle, hunk.at_start == Some(true), at_end)?;
+            if start < cursor {
+                return Err(ReverseHunksErrorReason::ContentMismatch);
             }
+            out.extend_from_slice(&self.lines[cursor..start]);
+            out.extend(hunk_text_to_lines(&hunk.old_text, at_end));
+            cursor = start + needle.len();
         }
+        out.extend_from_slice(&self.lines[cursor..]);
+        Ok(out)
     }
-    hits == 1
 }
 
 fn merge_op_ranges(ranges: &[OpRange]) -> Vec<OpRange> {
@@ -593,24 +622,13 @@ fn merge_op_ranges(ranges: &[OpRange]) -> Vec<OpRange> {
     merged
 }
 
-fn build_line_char_prefix(lines: &[&str]) -> Vec<usize> {
-    let mut prefix = Vec::with_capacity(lines.len() + 1);
-    prefix.push(0);
-    let mut acc = 0usize;
-    for &line in lines {
-        acc += utf16_len(line) + 1;
-        prefix.push(acc);
-    }
-    prefix
-}
-
 /// Losslessly compacts a whole-file edit into uniquely anchored `DiffHunk`s.
 /// Returns `None` if guards, Myers budget, compression ratio, or reverse verification fails.
-pub fn compact_diff(
+pub(crate) fn compact_diff(
     old_text: &str,
     new_text: &str,
     options: Option<&CompactDiffOptions>,
-) -> Option<Vec<DiffHunk>> {
+) -> Option<CompactedEdit> {
     if new_text.is_empty() {
         return None;
     }
@@ -654,42 +672,17 @@ pub fn compact_diff(
         return None;
     }
 
-    let mut old_pos = vec![0usize; ops.len() + 1];
-    let mut new_pos = vec![0usize; ops.len() + 1];
-    let mut change_indices = Vec::new();
-    let mut equal_count = 0usize;
-    let mut o_idx = 0usize;
-    let mut n_idx = 0usize;
-    for (i, &op) in ops.iter().enumerate() {
-        old_pos[i] = o_idx;
-        new_pos[i] = n_idx;
-        match op {
-            DiffLineOpType::Equal => {
-                equal_count += 1;
-                o_idx += 1;
-                n_idx += 1;
-            }
-            DiffLineOpType::Delete => {
-                change_indices.push(i);
-                o_idx += 1;
-            }
-            DiffLineOpType::Insert => {
-                change_indices.push(i);
-                n_idx += 1;
-            }
-        }
-    }
-    old_pos[ops.len()] = o_idx;
-    new_pos[ops.len()] = n_idx;
-
-    if change_indices.is_empty() || equal_count == 0 {
-        return None;
-    }
-
+    let mut inserts = Vec::new();
+    let mut deletes = Vec::new();
     let mut ranges: Vec<OpRange> = Vec::new();
     let initial_expand_step = context_lines.max(1);
     let last_op = ops.len() - 1;
-    for &idx in &change_indices {
+    for (idx, &op) in ops.iter().enumerate() {
+        match op {
+            DiffLineOpType::Equal => continue,
+            DiffLineOpType::Delete => deletes.push(idx),
+            DiffLineOpType::Insert => inserts.push(idx),
+        }
         let h_start = idx.saturating_sub(context_lines);
         let h_end = idx.saturating_add(context_lines).min(last_op);
         if let Some(prev) = ranges.last_mut()
@@ -705,12 +698,14 @@ pub fn compact_diff(
         }
     }
 
-    let mut line_index: HashMap<&str, Vec<usize>> = HashMap::with_capacity(new_lines.len());
-    for (i, &line) in new_lines.iter().enumerate() {
-        line_index.entry(line).or_default().push(i);
+    if ranges.is_empty() || inserts.len() + deletes.len() == ops.len() {
+        return None;
     }
-    let old_char_prefix = build_line_char_prefix(&old_lines);
-    let new_char_prefix = build_line_char_prefix(&new_lines);
+    // Insertions consume no old line, and deletions consume no new line.
+    // Keep only those exceptions instead of a pair of offsets per operation.
+    let old_pos = |i: usize| i - inserts.partition_point(|&p| p < i);
+    let new_pos = |i: usize| i - deletes.partition_point(|&p| p < i);
+    let matcher = LineMatcher::new(&new_lines, ranges.len());
     let size_limit = (original_size as f64) * max_ratio;
 
     let mut expanded = true;
@@ -720,31 +715,26 @@ pub fn compact_diff(
 
         let mut lower_bound_chars = 0usize;
         for r in &ranges {
-            lower_bound_chars += (old_char_prefix[old_pos[r.end + 1]]
-                - old_char_prefix[old_pos[r.start]])
-                + (new_char_prefix[new_pos[r.end + 1]] - new_char_prefix[new_pos[r.start]]);
+            let before = &old_lines[old_pos(r.start)..old_pos(r.end + 1)];
+            let after = &new_lines[new_pos(r.start)..new_pos(r.end + 1)];
+            lower_bound_chars += before
+                .iter()
+                .chain(after)
+                .map(|line| utf16_len(line) + 1)
+                .sum::<usize>();
         }
-        // An atEnd hunk can omit at most 2 trailing '\n' chars relative to the prefix sum.
+        // An atEnd hunk can omit at most two trailing LF characters.
         if (lower_bound_chars as f64) - 2.0 >= size_limit {
             return None;
         }
 
         for r in &mut ranges {
-            let n_start = new_pos[r.start];
-            let n_end = new_pos[r.end + 1];
+            let n_start = new_pos(r.start);
+            let n_end = new_pos(r.end + 1);
             let at_start = r.start == 0;
             let at_end = r.end == last_op;
-            let needle_len = n_end - n_start;
-
-            let unique = needle_len > 0
-                && is_unique_slice_in_new_lines(
-                    &new_lines,
-                    &line_index,
-                    n_start,
-                    needle_len,
-                    at_start,
-                    at_end,
-                );
+            let unique =
+                matcher.locate(&new_lines[n_start..n_end], at_start, at_end) == Ok(n_start);
 
             if !unique {
                 if at_start && at_end {
@@ -767,10 +757,10 @@ pub fn compact_diff(
     let mut hunks = Vec::with_capacity(ranges.len());
     let mut compact_size = 0usize;
     for r in &ranges {
-        let o_start = old_pos[r.start];
-        let o_end = old_pos[r.end + 1];
-        let n_start = new_pos[r.start];
-        let n_end = new_pos[r.end + 1];
+        let o_start = old_pos(r.start);
+        let o_end = old_pos(r.end + 1);
+        let n_start = new_pos(r.start);
+        let n_end = new_pos(r.end + 1);
         let at_start = r.start == 0;
         let at_end = r.end == last_op;
 
@@ -792,11 +782,17 @@ pub fn compact_diff(
         return None;
     }
 
-    // Verify lossless byte-for-byte reverse reconstruction before returning hunks.
-    match apply_reverse_hunks(new_text, &hunks) {
-        ReverseHunksResult::Ok { text } if text == old_text => Some(hunks),
-        _ => None,
+    // Splitting on LF keeps CR and the final empty line. Exact line equality
+    // verifies every byte of the reverse edit without joining another full file.
+    if matcher.reverse(&hunks).ok()? != old_lines {
+        return None;
     }
+    let count = |lines: &[&str]| lines.len() - usize::from(lines.last() == Some(&""));
+    Some(CompactedEdit {
+        hunks,
+        old_line_count: count(&old_lines),
+        new_line_count: count(&new_lines),
+    })
 }
 
 /// Single-pass atomic reverse patch application over strictly anchored, uniquely matched hunks.
@@ -806,56 +802,12 @@ pub fn apply_reverse_hunks(current_text: &str, hunks: &[DiffHunk]) -> ReverseHun
             text: current_text.to_owned(),
         };
     }
-
-    let current_lines: Vec<&str> = current_text.split('\n').collect();
-    let mut matched: Vec<(usize, usize, Vec<&str>)> = Vec::with_capacity(hunks.len());
-
-    for hunk in hunks {
-        let at_start = hunk.at_start == Some(true);
-        let at_end = hunk.at_end == Some(true);
-        let needle = hunk_text_to_lines(&hunk.new_text, at_end);
-        let replacement = hunk_text_to_lines(&hunk.old_text, at_end);
-
-        if needle.is_empty() {
-            return ReverseHunksResult::Err {
-                reason: ReverseHunksErrorReason::ContentMismatch,
-            };
-        }
-
-        let hits = find_line_sequence_matches(&current_lines, &needle, at_start, at_end, 2);
-        if hits.is_empty() {
-            return ReverseHunksResult::Err {
-                reason: ReverseHunksErrorReason::ContentMismatch,
-            };
-        }
-        if hits.len() > 1 {
-            return ReverseHunksResult::Err {
-                reason: ReverseHunksErrorReason::AmbiguousMatch,
-            };
-        }
-
-        let start = hits[0];
-        let end = start + needle.len();
-        if let Some(&(_, prev_end, _)) = matched.last()
-            && start < prev_end
-        {
-            return ReverseHunksResult::Err {
-                reason: ReverseHunksErrorReason::ContentMismatch,
-            };
-        }
-        matched.push((start, end, replacement));
-    }
-
-    let mut out: Vec<&str> = Vec::with_capacity(current_lines.len());
-    let mut cursor = 0usize;
-    for (start, end, old_lines) in matched {
-        out.extend_from_slice(&current_lines[cursor..start]);
-        out.extend_from_slice(&old_lines);
-        cursor = end;
-    }
-    out.extend_from_slice(&current_lines[cursor..]);
-    ReverseHunksResult::Ok {
-        text: out.join("\n"),
+    let lines: Vec<&str> = current_text.split('\n').collect();
+    match LineMatcher::new(&lines, hunks.len()).reverse(hunks) {
+        Ok(lines) => ReverseHunksResult::Ok {
+            text: lines.join("\n"),
+        },
+        Err(reason) => ReverseHunksResult::Err { reason },
     }
 }
 
@@ -970,10 +922,115 @@ mod tests {
     }
 
     #[test]
+    fn insertions_and_deletions_obey_the_exact_distance_budget() {
+        let before = ["start", "end"];
+        let after = ["start", "first", "second", "end"];
+        for (old, new, change) in [
+            (before.as_slice(), after.as_slice(), DiffLineOpType::Insert),
+            (after.as_slice(), before.as_slice(), DiffLineOpType::Delete),
+        ] {
+            let mut options = MyersDiffOptions {
+                max_lines: Some(2.0),
+                max_d: Some(1.99),
+            };
+            assert!(diff_lines_myers_ops(old, new, Some(&options)).is_none());
+            options.max_d = Some(2.0);
+            assert_eq!(
+                diff_lines_myers_ops(old, new, Some(&options)).unwrap(),
+                [DiffLineOpType::Equal, change, change, DiffLineOpType::Equal]
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_requires_unique_matches_across_the_whole_file() {
+        let hunk = |new_text: &str| DiffHunk {
+            old_start: 1,
+            new_start: 1,
+            old_text: "restored\n".into(),
+            new_text: new_text.into(),
+            at_start: None,
+            at_end: None,
+        };
+        let text = "x\ny\nx\ny\nx\nhead\nz\nx\ny\n";
+        let first = hunk("head\nz\n");
+        let ambiguous = hunk("x\ny\n");
+        assert_eq!(
+            apply_reverse_hunks(text, &[first.clone(), ambiguous]),
+            ReverseHunksResult::Err {
+                reason: ReverseHunksErrorReason::AmbiguousMatch
+            }
+        );
+        assert_eq!(
+            apply_reverse_hunks(text, &[hunk("x\ny\nx\n"), first.clone()]),
+            ReverseHunksResult::Err {
+                reason: ReverseHunksErrorReason::AmbiguousMatch
+            }
+        );
+        assert_eq!(
+            apply_reverse_hunks(text, &[first.clone(), hunk("z\nx\ny\n")]),
+            ReverseHunksResult::Err {
+                reason: ReverseHunksErrorReason::ContentMismatch
+            }
+        );
+        assert_eq!(
+            apply_reverse_hunks(text, &[hunk("y\nx\ny\nx\n"), first]),
+            ReverseHunksResult::Ok {
+                text: "x\nrestored\nrestored\nx\ny\n".into()
+            }
+        );
+
+        // A match before switching to the index must count exactly once.
+        let many = "a\n".repeat(20);
+        let one = format!("a\nx\na\n{many}");
+        assert_eq!(
+            apply_reverse_hunks(&one, &[hunk("a\nx\na\n")]),
+            ReverseHunksResult::Ok {
+                text: format!("restored\n{many}")
+            }
+        );
+        assert_eq!(
+            apply_reverse_hunks(&format!("{one}a\nx\na\n"), &[hunk("a\nx\na\n")]),
+            ReverseHunksResult::Err {
+                reason: ReverseHunksErrorReason::AmbiguousMatch
+            }
+        );
+    }
+
+    #[test]
+    fn mixed_edit_offsets_survive_context_expansion_and_line_count_changes() {
+        let before = make_large_file(1000, "\n", true);
+        let mut lines: Vec<_> = before.split('\n').collect();
+        lines[900] = "updated";
+        lines.drain(500..502);
+        lines.splice(100..100, ["one", "two", "three"]);
+        let after = lines.join("\n");
+        let options = CompactDiffOptions {
+            context_lines: Some(0.0),
+            ..Default::default()
+        };
+        let edit = compact_diff(&before, &after, Some(&options)).expect("mixed edit");
+        assert_eq!((edit.old_line_count, edit.new_line_count), (1000, 1001));
+        assert_eq!(
+            edit.hunks
+                .iter()
+                .map(|h| (h.old_start, h.new_start))
+                .collect::<Vec<_>>(),
+            [(101, 101), (500, 503), (901, 902)]
+        );
+        assert_eq!(
+            apply_reverse_hunks(&after, &edit.hunks),
+            ReverseHunksResult::Ok { text: before }
+        );
+    }
+
+    #[test]
     fn compact_and_reverse_single_and_multi_hunk_lossless() {
         let before = make_large_file(700, "\n", true);
         let single_after = edit_line(&before, 320, "const line_0320 = 99999;");
-        let hunks = compact_diff(&before, &single_after, None).expect("single hunk");
+        let hunks = compact_diff(&before, &single_after, None)
+            .expect("single hunk")
+            .hunks;
         assert_eq!(hunks.len(), 1);
         assert!(hunks[0].old_start > 310);
         assert_eq!(hunks[0].new_start, hunks[0].old_start);
@@ -991,7 +1048,9 @@ mod tests {
             620,
             "const line_0620 = -2;",
         );
-        let multi = compact_diff(&before, &multi_after, None).expect("multi hunk");
+        let multi = compact_diff(&before, &multi_after, None)
+            .expect("multi hunk")
+            .hunks;
         assert_eq!(multi.len(), 2);
         assert!(multi[0].old_start > 70);
         assert!(multi[1].old_start > 610);
@@ -1005,16 +1064,19 @@ mod tests {
     fn crlf_and_trailing_newline_preservation() {
         let crlf_before = make_large_file(700, "\r\n", true);
         let crlf_after = edit_line(&crlf_before, 350, "const line_0350 = 42;\r");
-        let hunks = compact_diff(&crlf_before, &crlf_after, None).expect("crlf compact");
+        let edit = compact_diff(&crlf_before, &crlf_after, None).expect("crlf compact");
+        assert_eq!((edit.old_line_count, edit.new_line_count), (700, 700));
         assert_eq!(
-            apply_reverse_hunks(&crlf_after, &hunks),
+            apply_reverse_hunks(&crlf_after, &edit.hunks),
             ReverseHunksResult::Ok { text: crlf_before }
         );
 
         // Removing trailing newline at EOF sets atEnd and reverses byte-for-byte.
         let with_eof = make_large_file(700, "\n", true);
         let without_eof = with_eof.strip_suffix('\n').unwrap().to_owned();
-        let eof_hunks = compact_diff(&with_eof, &without_eof, None).expect("eof drop");
+        let edit = compact_diff(&with_eof, &without_eof, None).expect("eof drop");
+        assert_eq!((edit.old_line_count, edit.new_line_count), (700, 700));
+        let eof_hunks = edit.hunks;
         assert_eq!(eof_hunks.len(), 1);
         assert_eq!(eof_hunks[0].at_end, Some(true));
         assert_eq!(
@@ -1025,7 +1087,9 @@ mod tests {
         );
 
         // Adding trailing newline at EOF also reverses cleanly.
-        let add_eof_hunks = compact_diff(&without_eof, &with_eof, None).expect("eof add");
+        let add_eof_hunks = compact_diff(&without_eof, &with_eof, None)
+            .expect("eof add")
+            .hunks;
         assert_eq!(add_eof_hunks[0].at_end, Some(true));
         assert_eq!(
             apply_reverse_hunks(&with_eof, &add_eof_hunks),
@@ -1071,7 +1135,9 @@ mod tests {
         let mut after_lines = lines;
         after_lines[40 * 11 + 5] = "    changed_statement();".to_owned();
         let after = format!("{}\n", after_lines.join("\n"));
-        let hunks = compact_diff(&before, &after, None).expect("expanded to unique");
+        let hunks = compact_diff(&before, &after, None)
+            .expect("expanded to unique")
+            .hunks;
         assert_eq!(
             apply_reverse_hunks(&after, &hunks),
             ReverseHunksResult::Ok { text: before }

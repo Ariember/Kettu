@@ -1,9 +1,8 @@
 //! Pass large file bodies directly through N-API without JSON-escaping them
 //! on the event loop. Only the compact, verified hunks travel back.
-use crate::diff::{CompactDiffOptions, DiffHunk, compact_diff};
+use crate::diff::{CompactDiffOptions, compact_diff};
 use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task, Utf16String};
 use napi_derive::napi;
-use serde::Serialize;
 
 #[napi(object, object_from_js = false)]
 pub struct DiffCounts {
@@ -20,14 +19,6 @@ pub fn diff_counts(before: Utf16String, after: Utf16String) -> Option<DiffCounts
     })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Edit {
-    hunks: Vec<DiffHunk>,
-    old_line_count: usize,
-    new_line_count: usize,
-}
-
 pub struct EditTask {
     before: String,
     after: String,
@@ -39,13 +30,8 @@ impl Task for EditTask {
     type JsValue = Option<String>;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let Some(hunks) = compact_diff(&self.before, &self.after, self.options.as_ref()) else {
+        let Some(edit) = compact_diff(&self.before, &self.after, self.options.as_ref()) else {
             return Ok(None);
-        };
-        let edit = Edit {
-            hunks,
-            old_line_count: self.before.lines().count(),
-            new_line_count: self.after.lines().count(),
         };
         serde_json::to_string(&edit)
             .map(Some)
