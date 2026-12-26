@@ -20,6 +20,8 @@ struct Layout {
     viewport: Pixels,
     fonts: [&'static str; 6],
     sizes: [f32; 3],
+    zoom_pct: u16,
+    code_ligatures: bool,
     wrap: bool,
     expand_code: bool,
     started_live: bool,
@@ -57,6 +59,8 @@ impl Layout {
                 settings.font_family("uiCjk", ""),
             ],
             sizes: [ctx.theme.prose, settings.code_px(), ctx.theme.ui],
+            zoom_pct: settings.zoom_pct,
+            code_ligatures: settings.code_ligatures,
             wrap: settings.wrap_code_blocks,
             expand_code: settings.expand_long_code_blocks,
             started_live: ctx.started_live,
@@ -303,6 +307,11 @@ mod tests {
         ctx.tail_layout = Some((px(460.), px(50.)));
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.tail_layout = Some((px(470.), px(50.)));
+        cache.0.set(Some(seed));
+        let mut ligatures = Settings::default();
+        ligatures.code_ligatures = !settings.code_ligatures;
+        ctx.settings = &ligatures;
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         cache.0.set(Some(seed));
         let mut expanded_settings = Settings::default();
         expanded_settings.expand_long_code_blocks = true;

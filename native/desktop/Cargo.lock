@@ -3500,6 +3500,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "icu_segmenter",
  "image",
  "kettu-markdown",
  "psl",

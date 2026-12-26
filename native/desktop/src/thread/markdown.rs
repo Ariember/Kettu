@@ -19,7 +19,7 @@ use crate::{
 use super::{
     CopiedTarget,
     selection::{
-        InlinePill, LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState,
+        InlineCode, LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState,
         SourceSegment, link_icon_for_url, push_link_icon_pad,
     },
 };
@@ -33,7 +33,7 @@ pub(super) use plugin_slot::CodeFenceSlots;
 const CODE_FOLD_THRESHOLD: usize = 20;
 const CODE_FOLD_HEAD_LINES: usize = 16;
 
-const INLINE_CODE_PAD: char = '\u{00A0}';
+pub(super) const INLINE_CODE_PAD: char = '\u{00A0}';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SynKind {
@@ -129,6 +129,19 @@ impl RichTextData {
         self.raw_text.is_empty()
     }
 
+    pub(super) fn inline_code(
+        &self,
+        t: Theme,
+        settings: &crate::settings::Settings,
+    ) -> Option<InlineCode> {
+        (!self.code_pills.is_empty()).then(|| InlineCode {
+            ranges: self.code_pills.clone(),
+            font: settings.code_font(),
+            offset: px(code_size_offset(settings)),
+            bg: t.c("bg-code-inline"),
+        })
+    }
+
     pub fn render(
         &self,
         id_prefix: &'static str,
@@ -138,8 +151,6 @@ impl RichTextData {
     ) -> SelectableText {
         let t = rctx.theme;
         let mut highlights = Vec::with_capacity(self.spans.len());
-        let mut mono_ranges = Vec::new();
-        let mono_name: SharedString = rctx.settings.code_family().into();
 
         for span in self.spans.iter() {
             if span.range.start >= span.range.end {
@@ -148,7 +159,6 @@ impl RichTextData {
             let mut hs = HighlightStyle::default();
             if span.code {
                 hs.color = Some(t.c("code-inline"));
-                mono_ranges.push((span.range.clone(), mono_name.clone()));
             } else if span.link {
                 hs.color = Some(t.c("link"));
             } else if span.bold {
@@ -180,15 +190,6 @@ impl RichTextData {
             }
         }
 
-        let pill_bg = t.c("bg-code-inline");
-        let pills: Arc<[InlinePill]> = self
-            .code_pills
-            .iter()
-            .cloned()
-            .map(|range| InlinePill { range, bg: pill_bg })
-            .collect::<Vec<_>>()
-            .into();
-
         SelectableText::new(
             (
                 id_prefix,
@@ -197,13 +198,12 @@ impl RichTextData {
             node,
             self.raw_text.clone(),
             highlights,
-            mono_ranges,
+            self.inline_code(t, rctx.settings),
             t.c("selection"),
             rctx.selection.clone(),
         )
         .with_inline_meta(
             self.pad_bytes.clone(),
-            pills,
             self.links.clone(),
             t.c("link-underline-color"),
             t.c("link-underline-hover-color"),
@@ -579,7 +579,7 @@ impl InlineAcc {
             }
         }
         if is_code {
-            // Keep pad spaces in proportional font so DirectWrite shapes exact ~0.3em pill rims.
+            // Keep both synthetic pads outside the code so copying only sees the source.
             self.push_span(start..code_start, false);
             self.push_span(code_start..code_end, true);
             self.push_span(code_end..end, false);
@@ -1636,10 +1636,14 @@ fn block_gap(prev: Option<&MdBlockKind>, next: &MdBlockKind, prose: f32) -> f32 
     after.max(before)
 }
 
+fn code_size_offset(settings: &crate::settings::Settings) -> f32 {
+    let zoom = f32::from(settings.zoom_pct) / 100.;
+    settings.code_px() - f32::from(crate::settings::DEFAULT_CODE_SIZE) * zoom
+}
+
 pub(super) fn thread_code_size(t: Theme, settings: &crate::settings::Settings) -> f32 {
     let zoom = f32::from(settings.zoom_pct) / 100.;
-    let offset = settings.code_px() - f32::from(crate::settings::DEFAULT_CODE_SIZE) * zoom;
-    t.prose - 2.5 * zoom + offset
+    t.prose - 2.5 * zoom + code_size_offset(settings)
 }
 
 pub(super) fn render_markdown_doc_with_slots(
@@ -2117,7 +2121,7 @@ fn render_code_frame(
         node,
         shown_code,
         highlights,
-        Vec::new(),
+        None,
         t.c("selection"),
         rctx.selection.clone(),
     );

@@ -3,8 +3,12 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use gpui::{
     App, Bounds, Corners, CursorStyle, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, Pixels, Point, SharedString, StyledText,
-    TextLayout, TransformationMatrix, Window, fill, point, px, size,
+    TransformationMatrix, Window, fill, point, px, size,
 };
+
+mod inline;
+use inline::InlineText;
+pub(super) use inline::{InlineCode, Layout};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct SelectableId {
@@ -16,12 +20,6 @@ pub(super) struct SelectableId {
 pub(super) struct TextPoint {
     pub node: SelectableId,
     pub byte_ix: usize,
-}
-
-#[derive(Clone)]
-pub(super) struct InlinePill {
-    pub range: Range<usize>,
-    pub bg: Hsla,
 }
 
 /// Reserved invisible prefix inside `raw_text` where `SelectableText` paints the inline globe icon.
@@ -68,7 +66,7 @@ pub(super) struct LinkSpan {
 pub(super) struct PaintedSegment {
     pub node: SelectableId,
     pub bounds: Bounds<Pixels>,
-    pub layout: TextLayout,
+    pub layout: Layout,
     pub raw_text: SharedString,
     pub pad_bytes: Arc<[usize]>,
     pub links: Arc<[LinkSpan]>,
@@ -587,7 +585,7 @@ fn range_within_bounds(
     (from < to).then_some(from..to)
 }
 
-fn byte_at_layout(layout: &TextLayout, text: &str, pos: Point<Pixels>) -> usize {
+fn byte_at_layout(layout: &Layout, text: &str, pos: Point<Pixels>) -> usize {
     let raw = match layout.index_for_position(pos) {
         Ok(ix) | Err(ix) => ix,
     };
@@ -683,13 +681,17 @@ pub(super) fn word_bounds(text: &str, byte_ix: usize, pad_bytes: &[usize]) -> (u
     (chars[lo].0, chars[hi].1)
 }
 
+enum TextBody {
+    Plain(StyledText),
+    Inline(InlineText),
+}
+
 pub(super) struct SelectableText {
     id: ElementId,
     node: SelectableId,
     raw_text: SharedString,
-    styled_text: StyledText,
+    body: TextBody,
     pad_bytes: Arc<[usize]>,
-    pills: Arc<[InlinePill]>,
     links: Arc<[LinkSpan]>,
     link_line_color: Hsla,
     link_hover_line_color: Hsla,
@@ -706,24 +708,25 @@ impl SelectableText {
         node: SelectableId,
         raw_text: SharedString,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
-        mono_ranges: Vec<(Range<usize>, SharedString)>,
+        code: Option<InlineCode>,
         selection_color: Hsla,
         selection: Rc<RefCell<SelectionState>>,
     ) -> Self {
-        let mut styled_text = StyledText::new(raw_text.clone());
-        if !highlights.is_empty() {
-            styled_text = styled_text.with_highlights(highlights);
-        }
-        if !mono_ranges.is_empty() {
-            styled_text = styled_text.with_font_family_overrides(mono_ranges);
-        }
+        let body = if let Some(code) = code {
+            TextBody::Inline(InlineText::new(raw_text.clone(), highlights, code))
+        } else {
+            let mut text = StyledText::new(raw_text.clone());
+            if !highlights.is_empty() {
+                text = text.with_highlights(highlights);
+            }
+            TextBody::Plain(text)
+        };
         Self {
             id: id.into(),
             node,
             raw_text,
-            styled_text,
+            body,
             pad_bytes: Arc::from([]),
-            pills: Arc::from([]),
             links: Arc::from([]),
             link_line_color: gpui::transparent_black(),
             link_hover_line_color: gpui::transparent_black(),
@@ -740,11 +743,9 @@ impl SelectableText {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn with_inline_meta(
         mut self,
         pad_bytes: Arc<[usize]>,
-        pills: Arc<[InlinePill]>,
         links: Arc<[LinkSpan]>,
         link_line_color: Hsla,
         link_hover_line_color: Hsla,
@@ -752,7 +753,6 @@ impl SelectableText {
         link_local_icon_color: Hsla,
     ) -> Self {
         self.pad_bytes = pad_bytes;
-        self.pills = pills;
         self.links = links;
         self.link_line_color = link_line_color;
         self.link_hover_line_color = link_hover_line_color;
@@ -764,7 +764,7 @@ impl SelectableText {
 
 impl Element for SelectableText {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = (Hitbox, Layout);
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -781,8 +781,13 @@ impl Element for SelectableText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        self.styled_text
-            .request_layout(id, inspector_id, window, cx)
+        match &mut self.body {
+            TextBody::Plain(text) => text.request_layout(id, inspector_id, window, cx),
+            TextBody::Inline(text) => (
+                text.request_layout(id.expect("selectable text has an id"), window),
+                (),
+            ),
+        }
     }
 
     fn prepaint(
@@ -794,18 +799,23 @@ impl Element for SelectableText {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.styled_text
-            .prepaint(id, inspector_id, bounds, state, window, cx);
+        let layout = match &mut self.body {
+            TextBody::Plain(text) => {
+                text.prepaint(id, inspector_id, bounds, state, window, cx);
+                Layout::Plain(text.layout().clone())
+            }
+            TextBody::Inline(text) => text.layout(bounds, window),
+        };
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.selection.borrow_mut().painted.push(PaintedSegment {
             node: self.node,
             bounds,
-            layout: self.styled_text.layout().clone(),
+            layout: layout.clone(),
             raw_text: self.raw_text.clone(),
             pad_bytes: self.pad_bytes.clone(),
             links: self.links.clone(),
         });
-        hitbox
+        (hitbox, layout)
     }
 
     fn paint(
@@ -814,12 +824,10 @@ impl Element for SelectableText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _state: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        (hitbox, layout): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let layout = self.styled_text.layout();
-
         let (sel_range, quoted_range, hovered_link_ix, find_spans) = {
             let sel = self.selection.borrow();
             let range = sel.range_for_node(self.node, self.raw_text.len());
@@ -890,9 +898,7 @@ impl Element for SelectableText {
             hitbox,
         );
 
-        if !self.pills.is_empty() {
-            paint_inline_code(layout, &self.pills, window);
-        }
+        layout.paint_background(window, cx);
 
         for (link_ix, link) in self.links.iter().enumerate() {
             let line_color = if hovered_link_ix == Some(link_ix) {
@@ -909,8 +915,6 @@ impl Element for SelectableText {
                 window,
             );
         }
-
-        let _ = layout.paint_background(window, cx);
 
         if let Some((ranges, active_local, match_color, active_color)) = find_spans {
             for (idx, range) in ranges.into_iter().enumerate() {
@@ -960,7 +964,7 @@ impl Element for SelectableText {
             );
         }
 
-        let _ = layout.paint_foreground(window, cx);
+        layout.paint_foreground(window, cx);
 
         // Paint after the shaped last glyph without adding a selectable character or a row.
         if let Some(color) = self.caret
@@ -996,7 +1000,7 @@ impl Element for SelectableText {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_link_icon(
-    layout: &TextLayout,
+    layout: &Layout,
     text: &str,
     bounds: Bounds<Pixels>,
     icon_range: Range<usize>,
@@ -1073,55 +1077,6 @@ fn paint_link_icon(
     }
 }
 
-// A byte at a soft wrap has two caret positions. Intersect code with
-// each painted row so neither a leading nor a trailing pad paints alone.
-fn paint_inline_code(layout: &TextLayout, pills: &[InlinePill], window: &mut Window) {
-    let bounds = layout.bounds();
-    let line_height = layout.line_height();
-    let mut y = bounds.top();
-    let mut offset = 0;
-    let mut pending = pills.iter().peekable();
-    for line in layout.line_layouts() {
-        let mut row_start = 0;
-        let row_ends = line
-            .wrap_boundaries()
-            .iter()
-            .map(|b| line.runs()[b.run_ix].glyphs[b.glyph_ix].index)
-            .chain([line.len()]);
-        for row_end in row_ends {
-            while let Some(pill) = pending.peek() {
-                if pill.range.start >= offset + row_end {
-                    break;
-                }
-                let start = pill.range.start.saturating_sub(offset).max(row_start);
-                let end = (pill.range.end - offset).min(row_end);
-                if start < end {
-                    let rim = line.font_size() * 0.29;
-                    let x = |i| line.unwrapped_layout.x_for_index(i);
-                    let left = bounds.left() - x(row_start) + x(start);
-                    let right = left + x(end) - x(start);
-                    let left = (left - rim).max(bounds.left());
-                    let right = (right + rim).min(bounds.right());
-                    let height = (line.font_size() * 1.27).min(line_height);
-                    let origin = point(left, y + (line_height - height) * 0.5);
-                    let rect = Bounds::new(origin, size((right - left).max(px(0.)), height));
-                    window.paint_quad(fill(rect, pill.bg).corner_radii(Corners::all(px(4.2))));
-                }
-                if pill.range.end > offset + row_end {
-                    break;
-                }
-                pending.next();
-            }
-            if pending.peek().is_none() {
-                return;
-            }
-            row_start = row_end;
-            y += line_height;
-        }
-        offset += line.len() + 1;
-    }
-}
-
 struct SpanPaint {
     color: Hsla,
     radius: Pixels,
@@ -1129,7 +1084,7 @@ struct SpanPaint {
 }
 
 fn paint_span_quads(
-    layout: &TextLayout,
+    layout: &Layout,
     text: &str,
     bounds: Bounds<Pixels>,
     range: Range<usize>,
@@ -1196,7 +1151,7 @@ fn paint_span_quads(
 }
 
 fn paint_underline_quads(
-    layout: &TextLayout,
+    layout: &Layout,
     text: &str,
     bounds: Bounds<Pixels>,
     range: Range<usize>,

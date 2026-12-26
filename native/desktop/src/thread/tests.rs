@@ -33,11 +33,23 @@ fn thread_code_tracks_prose_code_preference_and_zoom() {
     let mut settings = Settings::default();
     settings.sync_typography_to_theme(&mut t);
     assert_eq!(super::markdown::thread_code_size(t, &settings), 11.5);
+    let mut doc = CachedMarkdown::default();
+    doc.sync("**Status**: **`check`** 迁移");
+    let MdBlockKind::Paragraph(text) = &doc.blocks[0].kind else {
+        panic!("expected paragraph");
+    };
+    let code = text.inline_code(t, &settings).unwrap();
+    assert_eq!(code.ranges.len(), 1);
+    assert_eq!(&text.raw_text[code.ranges[0].clone()], "check");
+    assert!((code.size(px(t.prose)) - px(12.134)).abs() < px(0.001));
+    assert!((code.size(px(15.)) - px(13.)).abs() < px(0.001));
     settings.text_size = 17;
     settings.code_size = 13;
     settings.zoom_pct = 150;
     settings.sync_typography_to_theme(&mut t);
     assert_eq!(super::markdown::thread_code_size(t, &settings), 21.75);
+    let code = text.inline_code(t, &settings).unwrap();
+    assert!((code.size(px(t.prose)) - px(22.3)).abs() < px(0.001));
 }
 
 fn links(doc: &CachedMarkdown) -> Vec<&str> {
@@ -186,7 +198,7 @@ fn selection_pill_anchor_clamps_to_viewport_and_hides_when_scrolled_out() {
         painted: vec![PaintedSegment {
             node: node(2),
             bounds: Bounds::new(point(px(40.0), px(180.0)), size(px(300.0), px(40.0))),
-            layout,
+            layout: super::selection::Layout::Plain(layout),
             raw_text: "visible middle".into(),
             pad_bytes: Arc::from([]),
             links: Arc::from([]),
@@ -656,7 +668,7 @@ fn selection_overlay_origin_centers_flips_and_clamps_in_narrow_viewports() {
                     seg_ix: 0,
                 },
                 bounds: Bounds::new(point(px(0.0), px(120.0)), size(px(100.0), px(20.0))),
-                layout: layout.clone(),
+                layout: super::selection::Layout::Plain(layout.clone()),
                 raw_text: "第一条".into(),
                 pad_bytes: Arc::from([]),
                 links: Arc::from([]),
@@ -667,7 +679,7 @@ fn selection_overlay_origin_centers_flips_and_clamps_in_narrow_viewports() {
                     seg_ix: 0,
                 },
                 bounds: Bounds::new(point(px(0.0), px(160.0)), size(px(100.0), px(20.0))),
-                layout,
+                layout: super::selection::Layout::Plain(layout),
                 raw_text: "第二条".into(),
                 pad_bytes: Arc::from([]),
                 links: Arc::from([]),

@@ -25,7 +25,7 @@ pub(super) async fn external_link(
             app.sessions[app.active].append([
                 crate::Message::User(t.tr("Where is the guide?", "使用指南在哪里？").into()),
                 crate::Message::Assistant(format!(
-                    "[{}]({ADDRESS})",
+                    "**`README.md`** [{}]({ADDRESS})",
                     t.tr("Read the guide", "阅读使用指南")
                 )),
             ]);

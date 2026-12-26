@@ -537,13 +537,12 @@ pub(super) fn render_user_message(
                     node,
                     rich.raw_text,
                     rich.highlights,
-                    Vec::new(),
+                    None,
                     t.c("selection"),
                     selection.clone(),
                 )
                 .with_inline_meta(
                     rich.pad_bytes,
-                    Arc::from([]),
                     rich.links,
                     t.c("border-strong"),
                     t.c("link-hover"),
@@ -561,13 +560,12 @@ pub(super) fn render_user_message(
                     node,
                     rich.raw_text,
                     rich.highlights,
-                    Vec::new(),
+                    None,
                     t.c("selection"),
                     selection.clone(),
                 )
                 .with_inline_meta(
                     rich.pad_bytes,
-                    Arc::from([]),
                     rich.links,
                     t.c("border-strong"),
                     t.c("link-hover"),
@@ -602,7 +600,7 @@ pub(super) fn render_user_message(
                     node,
                     code_shared,
                     spans,
-                    Vec::new(),
+                    None,
                     t.c("selection"),
                     selection.clone(),
                 );
@@ -2317,7 +2315,7 @@ pub(super) fn render_tool_message(
             SelectableId { msg_ix, seg_ix: 0 },
             display_body.to_string().into(),
             Vec::new(),
-            Vec::new(),
+            None,
             t.c("selection"),
             selection.clone(),
         );
@@ -2539,7 +2537,7 @@ pub(super) fn render_tool_message(
             SelectableId { msg_ix, seg_ix: 0 },
             display_body.into(),
             highlights,
-            Vec::new(),
+            None,
             t.c("selection"),
             selection.clone(),
         )
@@ -2745,7 +2743,7 @@ pub(super) fn render_tool_message(
                         SelectableId { msg_ix, seg_ix },
                         shown_text.into(),
                         sec_highlights,
-                        Vec::new(),
+                        None,
                         t.c("selection"),
                         selection.clone(),
                     );
@@ -3376,7 +3374,7 @@ pub(super) fn render_permission_message(
         SelectableId { msg_ix, seg_ix: 0 },
         formatted.into(),
         highlights,
-        Vec::new(),
+        None,
         t.c("selection"),
         selection.clone(),
     );
