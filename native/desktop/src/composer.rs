@@ -1273,6 +1273,9 @@ impl Composer {
     }
 
     pub(crate) fn switch_session(&mut self, from: usize, to: usize) {
+        if from != to {
+            self.resize.cancel_drag();
+        }
         self.open_menu = None;
         self.send_press = send::SendPress::default();
         self.input_history.clear();
@@ -4690,10 +4693,17 @@ impl Workbench {
             SharedString::new(&session.draft[..end])
         });
         let textarea = if focused {
-            if self.composer.editor_rows != lines {
-                self.composer.editor_rows = lines;
+            // A fixed viewport already sets both bounds. Keep auto-grow stable
+            // while dragging instead of resetting the editor at every line.
+            let rows = if sizing.editor_height.is_some() {
+                2
+            } else {
+                lines
+            };
+            if self.composer.editor_rows != rows {
+                self.composer.editor_rows = rows;
                 self.composer.input.update(cx, |input, cx| {
-                    input.set_auto_grow(lines.min(2), lines, cx);
+                    input.set_auto_grow(rows.min(2), rows, cx);
                 });
             }
             Textarea::new(&self.composer.input)

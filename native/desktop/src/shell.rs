@@ -173,6 +173,8 @@ impl Render for Workbench {
             .text_size(px(t.ui))
             .line_height(px(20. * t.ui_scale()))
             .bg(t.c("bg-sidebar"))
+            // Capture resize motion before hover listeners on the content underneath.
+            .child(self.track_editor_resize(cx))
             .children(self.settings.theme_background("window", t, 0.))
             .text_color(t.c("shell-row"))
             .track_focus(&self.focus)
@@ -180,7 +182,8 @@ impl Render for Workbench {
                 self.links.showing() || self.turn_undo_blocking_chat(),
                 |d| d.key_context("LinkConfirmation"),
             )
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.finish_editor_resize(None, cx);
                 this.tab_strip.used = false;
                 this.layout.bottom_terminal_used = false;
             }))
@@ -188,6 +191,7 @@ impl Render for Workbench {
                 if event.button == MouseButton::Left {
                     this.finish_column_resize(cx);
                     this.finish_board_resize(cx);
+                    this.finish_editor_resize(Some(event.position.y.as_f32()), cx);
                 }
                 this.finish_bottom_terminal_mouse_up(cx);
                 this.handle_mouse_nav(event, window, cx);

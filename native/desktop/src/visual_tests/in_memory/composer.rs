@@ -122,6 +122,53 @@ fn permission_picker_is_dismissible_and_cannot_send_a_draft_while_navigating() {
 }
 
 #[test]
+fn prompt_drag_batches_motion_and_release_wins_over_a_queued_frame() {
+    use std::{cell::Cell, rc::Rc};
+    let mut h = Harness::new(
+        true,
+        false,
+        1380.,
+        860.,
+        vec![Message::User("Review".into())],
+    );
+    let edge = bounds("composer-resize").unwrap().center();
+    h.window.simulate_mouse_move(edge);
+    h.window.simulate_mouse_down(edge, MouseButton::Left);
+    h.window
+        .update(|_, window, cx| window.simulate_next_frame(cx));
+    h.draw();
+    let updates = Rc::new(Cell::new(0));
+    let _watch = h.update(|_, _, cx| {
+        let updates = updates.clone();
+        cx.observe(&cx.entity(), move |_, _, _| updates.set(updates.get() + 1))
+    });
+    let move_to = |h: &mut Harness, up| {
+        h.window.simulate_event(MouseMoveEvent {
+            position: point(edge.x, edge.y - px(up)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+    };
+    for up in 1..=64 {
+        move_to(&mut h, up as f32);
+    }
+    assert_eq!(updates.get(), 0);
+    h.window
+        .update(|_, window, cx| window.simulate_next_frame(cx));
+    assert_eq!(updates.get(), 1);
+    h.draw();
+    let at = |up| (bounds("composer-resize").unwrap().center().y - (edge.y - px(up))).abs();
+    assert!(at(64.) <= px(1.));
+    move_to(&mut h, 80.);
+    h.window
+        .simulate_mouse_up(point(edge.x, edge.y - px(44.)), MouseButton::Left);
+    h.window
+        .update(|_, window, cx| window.simulate_next_frame(cx));
+    h.draw();
+    assert!(at(44.) <= px(1.));
+}
+
+#[test]
 fn dragging_the_prompt_edge_keeps_the_toolbar_fixed_and_double_click_restores_auto_height() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(
@@ -142,15 +189,23 @@ fn dragging_the_prompt_edge_keeps_the_toolbar_fixed_and_double_click_restores_au
         let plus = bounds("composer-plus-btn").unwrap().center();
         h.window.simulate_mouse_move(edge);
         h.window.simulate_mouse_down(edge, MouseButton::Left);
-        // GPUI starts a drag on the first move and then dispatches DragMove.
-        for up in [6., 76.] {
+        for up in [2., 6., 76., 48.] {
             h.window.simulate_event(MouseMoveEvent {
                 position: point(edge.x, edge.y - px(up)),
                 pressed_button: Some(MouseButton::Left),
                 modifiers: Default::default(),
             });
+            h.window
+                .update(|_, window, cx| window.simulate_next_frame(cx));
             h.draw();
+            let y = bounds("composer-resize").unwrap().center().y;
+            assert!(
+                (y - (edge.y - px(up))).abs() <= px(1.),
+                "{edge:?} {up} {y:?}"
+            );
+            h.read(|_, cx| assert!(!cx.has_active_drag()));
         }
+        // Release may be ahead of the last delivered movement.
         let position = point(edge.x, edge.y - px(76.));
         h.window.simulate_mouse_up(position, MouseButton::Left);
         h.draw();
