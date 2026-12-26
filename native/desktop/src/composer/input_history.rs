@@ -1,4 +1,4 @@
-//! In-session composer input history (`Up`/`Down` recall of sent user text).
+//! In-session composer input history (`Up`/`Down` recall, `Esc` returns to the draft).
 //! Scoped strictly to the active session, preserves the user's unsent draft and
 //! selection range, stays invariant across older-page prepends, aborts on tail
 //! drift or in-flight sends, never alters attachments, and skips secret-like text.
@@ -75,13 +75,20 @@ pub(super) struct InputHistory {
     applying_text: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryAction {
+    Older,
+    Newer,
+    Leave,
+}
+
 pub(super) struct StepContext<'a> {
     pub(super) session_ix: usize,
     pub(super) session_key: Option<&'a str>,
     pub(super) messages: &'a [Message],
     pub(super) text: &'a str,
     pub(super) selection: Range<usize>,
-    pub(super) forward: bool,
+    pub(super) action: HistoryAction,
     pub(super) sending: bool,
 }
 
@@ -96,6 +103,10 @@ pub(super) enum HistoryStep {
 }
 
 impl InputHistory {
+    pub(super) fn is_browsing(&self) -> bool {
+        self.browsing.is_some()
+    }
+
     pub(super) fn expect_apply(&mut self, text: &str) {
         self.applying_text = Some(text.to_owned());
     }
@@ -115,6 +126,16 @@ impl InputHistory {
         self.applying_text = None;
     }
 
+    fn restore_draft(&mut self) -> HistoryStep {
+        let Some(saved) = self.browsing.take() else {
+            return HistoryStep::Pass;
+        };
+        HistoryStep::Apply {
+            selection: clamp_selection(&saved.saved_draft, saved.saved_selection),
+            text: saved.saved_draft,
+        }
+    }
+
     pub(super) fn step(&mut self, ctx: StepContext<'_>) -> HistoryStep {
         self.applying_text = None;
         if ctx.sending {
@@ -128,12 +149,12 @@ impl InputHistory {
         {
             self.clear();
         }
-        if !can_move(
-            ctx.text,
-            ctx.selection.clone(),
-            self.browsing.is_some(),
-            ctx.forward,
-        ) {
+        let forward = match ctx.action {
+            HistoryAction::Older => false,
+            HistoryAction::Newer => true,
+            HistoryAction::Leave => return self.restore_draft(),
+        };
+        if !can_move(ctx.text, ctx.selection.clone(), self.is_browsing(), forward) {
             return HistoryStep::Pass;
         }
 
@@ -153,7 +174,7 @@ impl InputHistory {
                 self.clear();
                 return HistoryStep::Pass;
             }
-            if ctx.forward {
+            if forward {
                 if cur_idx + 1 < entries.len() {
                     let next_idx = cur_idx + 1;
                     let next_text = entries[next_idx].to_owned();
@@ -165,12 +186,7 @@ impl InputHistory {
                         selection: end..end,
                     };
                 }
-                let saved = self.browsing.take().unwrap();
-                let selection = clamp_selection(&saved.saved_draft, saved.saved_selection);
-                return HistoryStep::Apply {
-                    text: saved.saved_draft,
-                    selection,
-                };
+                return self.restore_draft();
             }
             if cur_idx > 0 {
                 let prev_idx = cur_idx - 1;
@@ -372,6 +388,95 @@ mod tests {
     }
 
     #[test]
+    fn escape_restores_the_draft_once_from_any_history_position() {
+        let messages = [user("older\nprompt"), user("latest")];
+        let older = |text| StepContext {
+            session_ix: 0,
+            session_key: Some("s1"),
+            messages: &messages,
+            text,
+            selection: 0..0,
+            action: HistoryAction::Older,
+            sending: false,
+        };
+        for draft in ["", "unfinished 🦀\nsecond line"] {
+            let mut history = InputHistory::default();
+            for (text, expected) in [(draft, "latest"), ("latest", "older\nprompt")] {
+                assert_eq!(
+                    history.step(older(text)),
+                    HistoryStep::Apply {
+                        text: expected.into(),
+                        selection: 0..0,
+                    }
+                );
+            }
+
+            // Escape needs neither a line boundary nor the original page of messages.
+            let leave = || StepContext {
+                action: HistoryAction::Leave,
+                messages: &[],
+                selection: 1..4,
+                ..older("older\nprompt")
+            };
+            assert_eq!(
+                history.step(leave()),
+                HistoryStep::Apply {
+                    text: draft.into(),
+                    selection: 0..0,
+                }
+            );
+            assert_eq!(history.step(leave()), HistoryStep::Pass);
+        }
+    }
+
+    #[test]
+    fn escape_never_restores_over_edits_sends_or_another_session() {
+        let messages = [user("sent")];
+        let leave = || StepContext {
+            session_ix: 0,
+            session_key: Some("s1"),
+            messages: &messages,
+            text: "sent",
+            selection: 0..0,
+            action: HistoryAction::Leave,
+            sending: false,
+        };
+        for changed in [
+            StepContext {
+                text: "edited",
+                ..leave()
+            },
+            StepContext {
+                sending: true,
+                ..leave()
+            },
+            StepContext {
+                session_ix: 1,
+                ..leave()
+            },
+            StepContext {
+                session_key: Some("s2"),
+                ..leave()
+            },
+        ] {
+            let mut history = InputHistory::default();
+            assert_eq!(
+                history.step(StepContext {
+                    action: HistoryAction::Older,
+                    text: "private draft",
+                    ..leave()
+                }),
+                HistoryStep::Apply {
+                    text: "sent".into(),
+                    selection: 0..0,
+                }
+            );
+            assert_eq!(history.step(changed), HistoryStep::Pass);
+            assert!(!history.is_browsing());
+        }
+    }
+
+    #[test]
     fn recalls_older_and_newer_prompts_and_restores_draft_with_selection() {
         let mut history = InputHistory::default();
         let messages = vec![
@@ -389,7 +494,7 @@ mod tests {
                 messages: &messages,
                 text: "unsent draft",
                 selection: 4..4,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Pass
@@ -401,7 +506,7 @@ mod tests {
                 messages: &messages,
                 text: "unsent draft",
                 selection: 0..6,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Pass
@@ -415,7 +520,7 @@ mod tests {
                 messages: &messages,
                 text: "",
                 selection: 0..0,
-                forward: true,
+                action: HistoryAction::Newer,
                 sending: false,
             }),
             HistoryStep::Pass
@@ -429,7 +534,7 @@ mod tests {
                 messages: &messages,
                 text: "unsent draft",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -446,7 +551,7 @@ mod tests {
                 messages: &messages,
                 text: "second prompt",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -461,7 +566,7 @@ mod tests {
                 messages: &messages,
                 text: "first prompt",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Keep
@@ -475,7 +580,7 @@ mod tests {
                 messages: &messages,
                 text: "first prompt",
                 selection: 0..0,
-                forward: true,
+                action: HistoryAction::Newer,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -490,7 +595,7 @@ mod tests {
                 messages: &messages,
                 text: "second prompt",
                 selection: "second prompt".len().."second prompt".len(),
-                forward: true,
+                action: HistoryAction::Newer,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -512,7 +617,7 @@ mod tests {
                 messages: &initial,
                 text: "",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -532,7 +637,7 @@ mod tests {
                 messages: &paged,
                 text: "latest prompt",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -547,7 +652,7 @@ mod tests {
                 messages: &paged,
                 text: "mid prompt",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -564,7 +669,7 @@ mod tests {
                 messages: &paged,
                 text: "oldest from page",
                 selection: 0..0,
-                forward: true,
+                action: HistoryAction::Newer,
                 sending: true,
             }),
             HistoryStep::Pass
@@ -578,7 +683,7 @@ mod tests {
                 messages: &paged,
                 text: "",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -595,7 +700,7 @@ mod tests {
                 messages: &with_tail_send,
                 text: "latest prompt",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Pass
@@ -627,7 +732,7 @@ mod tests {
                 messages: &messages,
                 text: "",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -642,7 +747,7 @@ mod tests {
                 messages: &messages,
                 text: "safe newest",
                 selection: 0..0,
-                forward: false,
+                action: HistoryAction::Older,
                 sending: false,
             }),
             HistoryStep::Apply {
@@ -659,7 +764,7 @@ mod tests {
                 messages: &messages,
                 text: "safe first\nsecond line",
                 selection: 4..4,
-                forward: true,
+                action: HistoryAction::Newer,
                 sending: false,
             }),
             HistoryStep::Pass
@@ -672,7 +777,7 @@ mod tests {
                 messages: &messages,
                 text: "safe first\nsecond line",
                 selection: 15..15,
-                forward: true,
+                action: HistoryAction::Newer,
                 sending: false,
             }),
             HistoryStep::Apply {

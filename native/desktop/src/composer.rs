@@ -10,6 +10,7 @@ mod custom_models;
 pub(crate) mod draft_quotes;
 mod github_refs;
 mod input_history;
+use input_history::HistoryAction;
 pub(crate) use input_history::contains_secret_like;
 pub(crate) mod inter_session_queue;
 mod lightbox;
@@ -2600,11 +2601,12 @@ impl Workbench {
     fn step_input_history(
         &mut self,
         index: usize,
-        forward: bool,
+        action: HistoryAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.page != Page::Chat
+        if (action == HistoryAction::Leave && !self.composer.input_history.is_browsing())
+            || self.page != Page::Chat
             || self.active != index
             || self.onboarding.is_some()
             || !self.composer.editor_focused(window, cx)
@@ -2639,7 +2641,7 @@ impl Workbench {
                 messages: &session.messages,
                 text: &text,
                 selection,
-                forward,
+                action,
                 sending,
             });
         match step {
@@ -5352,7 +5354,7 @@ impl Workbench {
                         this.step_hash_ref_inline(true, window, cx);
                     } else if this.inline_open(cx) {
                         this.step_inline(true, window, cx);
-                    } else if this.step_input_history(index, true, window, cx) {
+                    } else if this.step_input_history(index, HistoryAction::Newer, window, cx) {
                         cx.stop_propagation();
                     }
                 }))
@@ -5364,7 +5366,7 @@ impl Workbench {
                         this.step_hash_ref_inline(false, window, cx);
                     } else if this.inline_open(cx) {
                         this.step_inline(false, window, cx);
-                    } else if this.step_input_history(index, false, window, cx) {
+                    } else if this.step_input_history(index, HistoryAction::Older, window, cx) {
                         cx.stop_propagation();
                     }
                 }))
@@ -5461,45 +5463,49 @@ impl Workbench {
                         cx.stop_propagation();
                     }
                 }))
-                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    if this.composer.is_composing(cx)
-                        || this.model_composing(cx)
-                        || this.project_search_composing(cx)
-                        || this.artifact_search_composing(cx)
-                    {
-                        return;
-                    }
-                    if this.close_more_models(window, cx) {
-                        cx.stop_propagation();
-                    } else if let Some(closed) = this.composer.open_menu.take() {
-                        if closed == ComposerMenu::GithubRef {
-                            this.dismiss_hash_ref_menu(cx);
+                .capture_action(cx.listener(
+                    move |this, _: &Escape, window, cx| {
+                        if this.composer.is_composing(cx)
+                            || this.model_composing(cx)
+                            || this.project_search_composing(cx)
+                            || this.artifact_search_composing(cx)
+                        {
+                            return;
                         }
-                        this.composer.permission_highlight = None;
-                        this.composer.clear_mention_browse();
-                        this.live_market.contributions.clear_mention_search_quiet();
-                        this.composer.focus(window, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if this.composer.collapse_quote_preview() {
-                        this.composer.focus(window, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if this
-                        .sessions
-                        .get(this.active)
-                        .is_some_and(|session| session.running && !session.waiting)
-                    {
-                        this.stop(window, cx);
-                        cx.stop_propagation();
-                    } else if this.composer.editor_focused(window, cx)
-                        && let Some(text) = this.active_suggestion(cx).map(str::to_owned)
-                    {
-                        this.composer.drafts.current.dismissed_suggestion = Some(text);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
+                        if this.close_more_models(window, cx) {
+                            cx.stop_propagation();
+                        } else if let Some(closed) = this.composer.open_menu.take() {
+                            if closed == ComposerMenu::GithubRef {
+                                this.dismiss_hash_ref_menu(cx);
+                            }
+                            this.composer.permission_highlight = None;
+                            this.composer.clear_mention_browse();
+                            this.live_market.contributions.clear_mention_search_quiet();
+                            this.composer.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else if this.composer.collapse_quote_preview() {
+                            this.composer.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else if this.step_input_history(index, HistoryAction::Leave, window, cx) {
+                            cx.stop_propagation();
+                        } else if this
+                            .sessions
+                            .get(this.active)
+                            .is_some_and(|session| session.running && !session.waiting)
+                        {
+                            this.stop(window, cx);
+                            cx.stop_propagation();
+                        } else if this.composer.editor_focused(window, cx)
+                            && let Some(text) = this.active_suggestion(cx).map(str::to_owned)
+                        {
+                            this.composer.drafts.current.dismissed_suggestion = Some(text);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    },
+                ))
             })
             .when(has_top, |d| {
                 d.child(
