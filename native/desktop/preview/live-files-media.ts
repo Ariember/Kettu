@@ -132,7 +132,8 @@ function cleanText(raw: string, maxChars = 4000): string {
     .replace(/(?!\n|\t)\p{Cc}/gu, ' ')
     .replace(/[\u202a-\u202e\u2066-\u2069]/gu, '')
     .replace(/\p{Cs}/gu, '\uFFFD')
-    .replace(/[ \t]+\n/g, '\n')
+    // Start only at the beginning of a run, even when no newline follows it.
+    .replace(/(?<![ \t])[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
   const redacted = redactLogText(cleaned)
@@ -525,13 +526,20 @@ export async function extractPdfPreview(bytes: Buffer): Promise<PdfPreviewWire |
   const pages: PdfPageWire[] = []
   let remainingBytes = MAX_PDF_TEXT_BYTES
   let truncated = pdf.truncated
-  let processed = 0
+  let blocksSinceYield = 0
+  let charsSinceYield = 0
   for (const blocks of pdf.pages) {
     const lines: string[] = []
     for (const block of blocks) {
       const line = cleanText(block)
       if (line) lines.push(line)
-      if (++processed % 128 === 0) await yieldToHost()
+      blocksSinceYield++
+      charsSinceYield += block.length
+      if (blocksSinceYield >= 128 || charsSinceYield >= 64 * 1024) {
+        await yieldToHost()
+        blocksSinceYield = 0
+        charsSinceYield = 0
+      }
     }
     const text = cleanText(lines.join('\n'), 12_000)
     if (!text) continue

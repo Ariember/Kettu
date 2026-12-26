@@ -2342,9 +2342,13 @@ export async function verifyLiveFiles(FilesService) {
           '<<>>stream\nBT [(Bearer) -180 (' +
           secretToken +
           ')] TJ ET\n' +
-          'BT <feff0041202e0042> Tj ET\nendstream\n' +
+          'BT <feff0041202e0042> Tj ET\n' +
+          'BT (left \t \nright   kept) Tj ET\nendstream\n' +
           '<<>>stream\n' +
           'BT (row) Tj ET\n'.repeat(130) +
+          'endstream\n<<>>stream\nBT (a' +
+          ' '.repeat(8192) +
+          'b) Tj ET\n' +
           'endstream\n%%EOF\n',
         'latin1',
       )
@@ -2617,8 +2621,9 @@ export async function verifyLiveFiles(FilesService) {
       assert.equal(extracted.title, 'Bearer <redacted>')
       assert.equal(extracted.author, 'A')
       assert.deepEqual(extracted.pages, [
-        { number: 1, text: 'Bearer <redacted>\nAB' },
+        { number: 1, text: 'Bearer <redacted>\nAB\nleft\nright   kept' },
         { number: 2, text: Array(130).fill('row').join('\n') },
+        { number: 3, text: 'a' + ' '.repeat(3999) + '…' },
       ])
       assert(!JSON.stringify(extracted).includes(secretToken))
       const long = await richSend('preview', { path: 'docs/long.pdf' })
