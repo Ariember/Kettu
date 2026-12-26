@@ -58,6 +58,7 @@ pub(crate) enum Suite {
     Initial,
     Full,
     Settings,
+    Usage,
     Accessibility,
     Startup,
     Services,
@@ -189,6 +190,35 @@ async fn run(
     frame(path, "initial", cx).await?;
     match suite {
         Suite::Initial => return Ok(()),
+        Suite::Usage => {
+            use crate::usage_live::{LiveMetric, LiveRange, LiveUsageView};
+            cx.update(|window, cx| {
+                view.update(cx, |app, cx| app.navigate(Page::Usage, window, cx))
+            })?;
+            frame(path, "usage", cx).await?;
+            controls::hit("live-usg-met-req", cx).await?;
+            frame(path, "usage-requests", cx).await?;
+            input::check(&view, cx, "request chart selected", |app, _| {
+                app.live_usage.metric == LiveMetric::Requests
+            })?;
+            controls::hit("7", cx).await?;
+            frame(path, "usage-week", cx).await?;
+            input::check(&view, cx, "week selected", |app, _| {
+                app.live_usage.range == LiveRange::Days7
+            })?;
+            controls::hit("live-usg-tile-quota", cx).await?;
+            frame(path, "usage-quota", cx).await?;
+            input::check(&view, cx, "quota view selected", |app, _| {
+                app.live_usage.view == LiveUsageView::Quota
+            })?;
+            controls::hit("live-usg-tile-usage", cx).await?;
+            wait_for_frame("usage", cx).await?;
+            return input::check(&view, cx, "usage selection retained", |app, _| {
+                app.live_usage.view == LiveUsageView::Usage
+                    && app.live_usage.metric == LiveMetric::Requests
+                    && app.live_usage.snapshot.is_none()
+            });
+        }
         Suite::Settings => {
             cx.update(|window, cx| {
                 view.update(cx, |app, cx| app.navigate(Page::Settings, window, cx))

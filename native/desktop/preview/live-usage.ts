@@ -308,6 +308,7 @@ export interface WireUsageSnapshot {
   starts: number[]
   hourStarts: number[] | null
   summary: WireUsageSummary
+  recentDays?: WireDayUsage[]
   hoursSummary: WireUsageSummary | null
   sameTimeSummary: WireUsageSummary | null
   status: WireUsageStatus
@@ -425,7 +426,7 @@ function sanitizeStatus(status: UsageStatus): WireUsageStatus {
   }
 }
 
-function sanitizeSummary(summary: UsageSummary, knownProjects: Set<string>): WireUsageSummary {
+function sanitizeDays(summary: UsageSummary): WireDayUsage[] {
   const days: WireDayUsage[] = []
   for (const row of (Array.isArray(summary.days) ? summary.days : []).slice(0, MAX_ARRAY_ITEMS)) {
     const r = row as DayUsage
@@ -433,6 +434,11 @@ function sanitizeSummary(summary: UsageSummary, knownProjects: Set<string>): Wir
     const day = nonNegInt(r.day)
     days.push({ day, agentId: r.agentId, ...sanitizeParts(r) })
   }
+  return days
+}
+
+function sanitizeSummary(summary: UsageSummary, knownProjects: Set<string>): WireUsageSummary {
+  const days = sanitizeDays(summary)
 
   const clock: WireHourUsage[] = []
   for (const row of (Array.isArray(summary.clock) ? summary.clock : []).slice(0, MAX_ARRAY_ITEMS)) {
@@ -1478,7 +1484,12 @@ export class UsageService {
       const clockRange = hourly ? { from: addDays(range.to, -CLOCK_DAYS), to: range.to } : range
       const sameTimeSpan = cmp.kind === 'sameTime' ? { from: cmp.from, to: cmp.to } : null
 
-      const [rawSummary, rawHours, rawSameTime] = await Promise.all([
+      // The overview always includes all agents and sources, even during drill-down.
+      // The regular heatmap already covers these days for an unfiltered request.
+      const recentStarts = starts.slice(-31)
+      const filtered =
+        req.scope !== 'computer' || req.model !== undefined || req.project !== undefined
+      const [rawSummary, rawHours, rawSameTime, recent] = await Promise.all([
         this.ctx.port.request(
           'usage.summary',
           summaryParams(range, req.scope, starts, clockRange, req.model, req.project),
@@ -1499,6 +1510,19 @@ export class UsageService {
                 null,
                 req.model,
                 req.project,
+              ),
+            )
+          : Promise.resolve(null),
+        filtered
+          ? this.ctx.port.request(
+              'usage.summary',
+              summaryParams(
+                { from: recentStarts[0], to: spanTo },
+                'computer',
+                recentStarts,
+                null,
+                undefined,
+                undefined,
               ),
             )
           : Promise.resolve(null),
@@ -1547,6 +1571,7 @@ export class UsageService {
         starts,
         hourStarts: hourly,
         summary,
+        ...(recent ? { recentDays: sanitizeDays(recent) } : {}),
         hoursSummary,
         sameTimeSummary,
         status,

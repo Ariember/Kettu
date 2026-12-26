@@ -1918,7 +1918,7 @@ impl Workbench {
                     .flex_shrink_0()
                     .text_size(px(12.))
                     .text_color(t.c("shell-faint"))
-                    .child("995K"),
+                    .child(self.demo_today_label()),
             );
         }
         None

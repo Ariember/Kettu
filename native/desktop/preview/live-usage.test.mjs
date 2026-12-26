@@ -476,7 +476,7 @@ async function runVerifyLiveUsage(UsageService, tempProfile) {
 
   // 4. Drill-down allows both seen log projects, registered projects, and '' (no project).
   calls.length = 0
-  await service.handle(0, 4, {
+  const filtered = await service.handle(0, 4, {
     action: 'load',
     range: '7',
     scope: 'kettu',
@@ -487,6 +487,12 @@ async function runVerifyLiveUsage(UsageService, tempProfile) {
   assert.equal(summaryCall[1].scope, 'kettu')
   assert.equal(summaryCall[1].project, logProject)
   assert.equal(summaryCall[1].model, 'gpt-5.2-codex')
+  const recent = calls.find(([m, args]) => m === 'usage.summary' && args.scope === 'computer')
+  assert.deepEqual(recent[1].dayStarts, filtered.starts.slice(-31))
+  assert.equal(recent[1].model, undefined)
+  assert.equal(recent[1].project, undefined)
+  assert.deepEqual(filtered.recentDays, [{ ...todayRes.summary.days[0], day: 29 }])
+  assert.equal(todayRes.recentDays, undefined)
 
   await service.handle(0, 5, { action: 'load', range: '30', project: registeredProject })
   await service.handle(0, 6, { action: 'load', range: '30', project: '', model: '' })

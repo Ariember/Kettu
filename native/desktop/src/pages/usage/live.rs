@@ -1,5 +1,4 @@
-//! Real local-host usage dashboard rendered in GPUI `--live` mode.
-//! Never synthesizes placeholder figures when data is empty, loading or failed.
+//! Native usage and plan views. Live snapshots never fall back to demo data.
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use gpui::{
@@ -9,13 +8,11 @@ use gpui::{
 use gpui_component::{scroll::ScrollableElement as _, tooltip::Tooltip};
 use time::OffsetDateTime;
 
-use super::{BreakdownDim, LimitView, USAGE_SIDE};
+use super::{BreakdownDim, LimitView, USAGE_MAX};
 use crate::{
     Workbench,
     host::live as host_live,
-    pages::kit::{
-        action_btn, card_shadow, mix, pill_badge, px_val, seg_btn, seg_track, stroke_arc_path,
-    },
+    pages::kit::{action_btn, mix, pill_badge, px_val, seg_btn, seg_track, stroke_arc_path},
     settings::TokenUnit,
     sidebar::agent_mark_color,
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
@@ -28,10 +25,10 @@ use crate::{
         compute_hourly_figures_so_far, compute_resets_ahead, compute_time_of_day, compute_trend,
         compute_window_pace, display_agent_name, format_bytes_compact, format_cost,
         format_count_compact, format_custom_range_label, format_delta_pct, format_local_date,
-        format_local_month_day, format_relative_ago, format_reset_relative, format_reset_short,
-        format_tokens_unit, live_agent_mark, local_add_days_ms, local_date_parts,
-        local_day_start_ms, local_utc_offset_label, reorder_card_keys, shift_year_month,
-        sort_plan_cards, usage_error_label,
+        format_local_hour, format_local_month_day, format_local_short_day, format_relative_ago,
+        format_reset_relative, format_reset_short, format_tokens_unit, live_agent_mark,
+        local_add_days_ms, local_date_parts, local_day_start_ms, local_utc_offset_label,
+        reorder_card_keys, shift_year_month, sort_plan_cards, usage_error_label,
     },
 };
 
@@ -61,7 +58,7 @@ fn now_ms() -> i64 {
 }
 
 impl Workbench {
-    pub(super) fn render_live_usage_page(
+    pub(super) fn render_usage_dashboard(
         &mut self,
         width: f32,
         height: f32,
@@ -77,20 +74,46 @@ impl Workbench {
         let container_width = width - SCROLLBAR_WIDTH;
         let narrow = container_width <= 940.0;
         // The web page's 12-column grid: charts take 8 columns, their neighbours 4.
-        let inner = (container_width - 2.0 * USAGE_SIDE).min(1200.0);
+        let side = if container_width < 600.0 {
+            14.0
+        } else if container_width < 860.0 {
+            24.0
+        } else {
+            40.0
+        };
+        let inner = (container_width - 2.0 * side).clamp(0., USAGE_MAX);
         let side_w = (inner - 11.0 * 12.0) / 12.0 * 4.0 + 3.0 * 12.0;
 
         let page = div()
             .w(px(width.max(0.0)))
             .h(px(height.max(0.0)))
             .bg(t.c("bg-app"))
-            .pl(px(USAGE_SIDE))
-            .pr(px(USAGE_SIDE + SCROLLBAR_WIDTH))
+            .pt(px(18.0))
+            .pl(px(side))
+            .pr(px(side + SCROLLBAR_WIDTH))
             .pb(px(24.0));
 
         let host_error = self.live.as_ref().and_then(|l| l.error.as_deref());
         let ready = self.services_ready();
-        let has_snapshot = self.live_usage.snapshot.is_some();
+        let demo = self.demo && self.live.is_none();
+        let snapshot = if demo {
+            let query = self.live_usage.current_query();
+            let today = local_add_days_ms(now_ms(), 0);
+            if self
+                .pages
+                .usage
+                .preview
+                .as_ref()
+                .is_none_or(|p| p.query != query || p.zh != t.zh || p.snapshot.today != today)
+            {
+                self.pages.usage.preview =
+                    Some(Box::new(super::demo::Preview::new(query, today, t)));
+            }
+            self.pages.usage.preview.as_ref().map(|p| &p.snapshot)
+        } else {
+            self.live_usage.snapshot.as_ref()
+        };
+        let has_snapshot = snapshot.is_some();
         let unavailable = self.live_usage.status().is_some_and(|s| s.unavailable);
 
         if let Some(reason) = host_error
@@ -98,10 +121,9 @@ impl Workbench {
         {
             let content = col()
                 .w_full()
-                .max_w(px(1200.0))
+                .max_w(px(USAGE_MAX))
                 .mx_auto()
                 .gap(px(12.0))
-                .child(self.render_live_bare_header(false, cx))
                 .child(self.render_live_notice_card(
                     t.tr("Local services unavailable", "本机服务不可用"),
                     host_live::label(reason, t),
@@ -118,11 +140,10 @@ impl Workbench {
         if !ready && !has_snapshot {
             let content = col()
                 .w_full()
-                .max_w(px(1200.0))
+                .max_w(px(USAGE_MAX))
                 .mx_auto()
                 .gap(px(12.0))
-                .child(self.render_live_bare_header(true, cx))
-                .child(render_live_loading_skeleton(narrow, t));
+                .child(render_live_loading_skeleton(inner, narrow, t));
             return page
                 .id("live-usage-connecting")
                 .overflow_y_scrollbar()
@@ -135,7 +156,7 @@ impl Workbench {
             let view = self.live_usage.view;
             let plan_cards = self.live_usage.plan_cards().to_vec();
             let external = self.live_usage.external_quotas().clone();
-            let tiles = self.render_live_usage_tiles(None, &plan_cards, &external, narrow, now, cx);
+            let tiles = self.render_live_usage_tiles(None, &plan_cards, &external, inner, now, cx);
             let body = if view == LiveUsageView::Quota {
                 self.render_live_quota_view(&plan_cards, &external, &[], inner, now, cx)
             } else {
@@ -151,10 +172,9 @@ impl Workbench {
             };
             let content = col()
                 .w_full()
-                .max_w(px(1200.0))
+                .max_w(px(USAGE_MAX))
                 .mx_auto()
                 .gap(px(12.0))
-                .child(self.render_live_bare_header(false, cx))
                 .child(tiles)
                 .child(body);
             let menu = self.render_usage_picker(None, cx);
@@ -166,7 +186,7 @@ impl Workbench {
                 .into_any_element();
         }
 
-        let Some(snapshot) = self.live_usage.snapshot.as_ref() else {
+        let Some(snapshot) = snapshot else {
             let body = if let Some(code) = self.live_usage.error.as_deref() {
                 self.render_live_notice_card(
                     t.tr("The usage could not be read", "无法读取用量"),
@@ -175,14 +195,13 @@ impl Workbench {
                     cx,
                 )
             } else {
-                render_live_loading_skeleton(narrow, t)
+                render_live_loading_skeleton(inner, narrow, t)
             };
             let content = col()
                 .w_full()
-                .max_w(px(1200.0))
+                .max_w(px(USAGE_MAX))
                 .mx_auto()
                 .gap(px(12.0))
-                .child(self.render_live_bare_header(self.live_usage.is_loading(), cx))
                 .child(body);
             return page
                 .id("live-usage-initial")
@@ -202,19 +221,18 @@ impl Workbench {
 
         if empty {
             let tiles = self.render_live_usage_tiles(
-                None,
+                Some(snapshot),
                 &snapshot.limits,
                 &snapshot.external_quotas,
-                narrow,
+                inner,
                 now,
                 cx,
             );
             let mut content = col()
                 .w_full()
-                .max_w(px(1200.0))
+                .max_w(px(USAGE_MAX))
                 .mx_auto()
                 .gap(px(12.0))
-                .child(self.render_live_bare_header(self.live_usage.is_loading(), cx))
                 .child(tiles);
             if active_view == LiveUsageView::Quota {
                 content = content.child(self.render_live_quota_view(
@@ -262,27 +280,29 @@ impl Workbench {
 
         let agent_flt = self.live_usage.agent_filter.as_deref();
         let metric = self.live_usage.metric;
-        let scope = self.live_usage.scope;
+        let scope = self
+            .live_usage
+            .loaded_query
+            .as_ref()
+            .map_or(self.live_usage.scope, |q| q.scope);
         let unit = self.settings.usage_token_unit;
         let days = aggregate_days(&snapshot.summary, &snapshot.starts, agent_flt);
         let figures = compute_figures(&days, snapshot.range_from, snapshot.range_to);
 
-        let top_bar = self.render_live_top_bar(snapshot, status, now, cx);
         let tiles = self.render_live_usage_tiles(
-            Some(&figures),
+            Some(snapshot),
             &snapshot.limits,
             &snapshot.external_quotas,
-            narrow,
+            inner,
             now,
             cx,
         );
 
         let mut stack = col()
             .w_full()
-            .max_w(px(1200.0))
+            .max_w(px(USAGE_MAX))
             .mx_auto()
             .gap(px(12.0))
-            .child(top_bar)
             .child(tiles);
 
         if active_view == LiveUsageView::Quota {
@@ -303,11 +323,12 @@ impl Workbench {
                 .into_any_element();
         }
 
+        let now = if demo { snapshot.generated_at } else { now };
         let hourly_span = compute_hourly_figures_so_far(snapshot, agent_flt, now);
         let before_figures = compute_previous_figures(snapshot, &days, agent_flt);
         let (trend_unit, trend_bars, trend_avg) =
             compute_trend(snapshot, &days, agent_flt, metric, scope, now);
-        let usage_toolbar = self.render_live_usage_toolbar(snapshot, cx);
+        let usage_toolbar = self.render_live_usage_toolbar(snapshot, inner, cx);
         let figures_grid = render_live_figures(
             snapshot,
             &figures,
@@ -316,8 +337,11 @@ impl Workbench {
             &days,
             scope,
             unit,
+            inner,
             narrow,
+            metric,
             t,
+            cx,
         );
         let trend_card = self.render_live_trend_card(
             snapshot,
@@ -357,7 +381,17 @@ impl Workbench {
         };
 
         let plugin_cards = self.render_usage_plugin_cards(inner, cx);
-        let footnote = render_live_footnote(snapshot, &figures, unit, t);
+        let footnote = if demo {
+            card_meta(
+                t.tr(
+                    "Preview sample · No local logs or accounts were read.",
+                    "预览样例 · 未读取本机日志或账号。",
+                ),
+                t,
+            )
+        } else {
+            render_live_footnote(snapshot, &figures, unit, t)
+        };
 
         stack = stack.child(usage_toolbar);
         if self.live_usage.error.is_some() {
@@ -398,56 +432,6 @@ impl Workbench {
             .child(stack)
             .when_some(menu, |el, m| el.child(m))
             .into_any_element()
-    }
-
-    fn render_live_bare_header(&self, loading: bool, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let syncing = self.live_usage.is_syncing();
-        let ready = self.services_ready();
-        row()
-            .flex_wrap()
-            .justify_between()
-            .min_h(px(52.0))
-            .gap(px(10.0))
-            .child(
-                row()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("fill-ink"))
-                            .child(t.tr("Usage", "用量")),
-                    )
-                    .when(loading, |el| {
-                        el.child(pill_badge(
-                            t.tr("Loading…", "载入中…"),
-                            t.c("bg-subtle"),
-                            t.c("text-tertiary"),
-                        ))
-                    }),
-            )
-            .when(ready, |el| {
-                el.child(
-                    action_btn(
-                        "live-usg-bare-refresh",
-                        Some("RefreshIcon"),
-                        if syncing {
-                            t.tr("Refreshing…", "刷新中…")
-                        } else {
-                            t.tr("Refresh", "刷新")
-                        },
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.live_usage.is_loading() {
-                            this.request_live_usage(true, cx);
-                        }
-                    })),
-                )
-            })
     }
 
     fn render_live_notice_card(
@@ -586,7 +570,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// The agent, source, quota-sort or custom date-range popover under its trigger button.
+    /// A menu or the calendar anchored to its toolbar trigger.
     fn render_usage_picker(
         &self,
         snapshot: Option<&UsageSnapshot>,
@@ -646,6 +630,16 @@ impl Workbench {
                     },
                 ]
             }
+            UsagePicker::Export => [("csv", "CSV"), ("json", "JSON")]
+                .into_iter()
+                .map(|(format, label)| PickerItem {
+                    label: label.into(),
+                    desc: None,
+                    mark: None,
+                    selected: false,
+                    value: Some(format.into()),
+                })
+                .collect(),
             UsagePicker::QuotaSort => {
                 let current = self.live_usage.quota_sort;
                 QuotaSortMode::ALL
@@ -786,6 +780,10 @@ impl Workbench {
                                 }
                                 this.live_usage.quota_sort = next;
                                 this.save_live_quota_prefs(cx);
+                                cx.notify();
+                            }
+                            UsagePicker::Export => {
+                                this.export_usage(value.as_deref() == Some("json"), cx);
                                 cx.notify();
                             }
                             UsagePicker::DateRange => {}
@@ -1130,56 +1128,21 @@ impl Workbench {
         .into_any_element()
     }
 
-    fn render_live_top_bar(
-        &self,
-        snapshot: &UsageSnapshot,
-        status: &UsageStatus,
-        now: i64,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    pub(crate) fn usage_header_actions(&self, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
+        if self.live.is_none() {
+            return row().when(self.demo, |el| {
+                el.child(card_meta(t.tr("Preview sample", "预览样例"), t))
+            });
+        }
+        let empty = UsageStatus::default();
+        let status = self.live_usage.status().unwrap_or(&empty);
+        let now = now_ms();
         let from_computer = status.from_computer;
-        let scope = self.live_usage.scope;
         let view = self.live_usage.view;
         let loading = self.live_usage.is_loading();
         let syncing = self.live_usage.is_syncing() || status.scanning.is_some();
         let refreshing_quotas = self.live_usage.is_refreshing_quotas();
-        let agent_flt = self.live_usage.agent_filter.as_deref();
-
-        let mut top_right = row().flex_wrap().gap(px(8.0));
-        if view == LiveUsageView::Usage {
-            if snapshot.summary.agents.len() > 1 || agent_flt.is_some() {
-                let agent_label: SharedString = match agent_flt {
-                    Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
-                    None => t.tr("All agents", "全部智能体").into(),
-                };
-                top_right = top_right.child(
-                    picker_btn("live-usg-pick-agent", "FilterIcon", agent_label, t).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_usage_picker(UsagePicker::Agent, window, cx)
-                        }),
-                    ),
-                );
-            }
-            if from_computer {
-                let source_label = match scope {
-                    LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
-                    LiveScope::Kettu => t.tr("Kettu only", "仅 Kettu"),
-                };
-                top_right = top_right.child(
-                    picker_btn(
-                        "live-usg-pick-source",
-                        "DatabaseIcon",
-                        source_label.into(),
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_usage_picker(UsagePicker::Source, window, cx)
-                    })),
-                );
-            }
-        }
-
         let sync_tip: SharedString = if view == LiveUsageView::Quota {
             if refreshing_quotas {
                 t.tr("Reading plan quotas…", "正在读取套餐额度…").into()
@@ -1200,45 +1163,6 @@ impl Workbench {
         } else {
             t.tr("Refresh", "刷新").into()
         };
-        if view == LiveUsageView::Usage {
-            top_right = top_right.child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(4.0))
-                    .bg(t.c("border-strong")),
-            );
-        }
-        top_right = top_right.child(
-            row()
-                .id("live-usg-refresh")
-                .size(px(28.0))
-                .justify_center()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .tooltip(move |w, cx| Tooltip::new(sync_tip.clone()).build(w, cx))
-                .child(icon(
-                    "RefreshIcon",
-                    15.0,
-                    if syncing || refreshing_quotas {
-                        t.c("text-primary")
-                    } else {
-                        t.c("text-secondary")
-                    },
-                ))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.live_usage.view == LiveUsageView::Quota {
-                        if !this.live_usage.is_refreshing_quotas() {
-                            this.refresh_live_plan_limits(None, cx);
-                            this.refresh_live_external_quotas(None, true, cx);
-                        }
-                    } else if !this.live_usage.is_loading() {
-                        this.request_live_usage(true, cx);
-                    }
-                })),
-        );
-
         let busy_label = if view == LiveUsageView::Quota {
             refreshing_quotas.then_some(t.tr("Reading quotas…", "正在读取额度…"))
         } else if syncing {
@@ -1248,150 +1172,90 @@ impl Workbench {
         } else {
             None
         };
-
+        let busy = busy_label.is_some() || !self.services_ready();
         row()
-            .flex_wrap()
-            .justify_between()
-            .min_h(px(46.0))
-            .gap(px(12.0))
+            .gap(px(4.0))
+            .when_some(busy_label, |el, label| el.child(card_meta(label, t)))
             .child(
                 row()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("fill-ink"))
-                            .child(t.tr("Usage", "用量")),
-                    )
-                    .when_some(busy_label, |el, lbl| {
-                        el.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(t.c("text-tertiary"))
-                                .child(lbl),
-                        )
+                    .id("live-usg-refresh")
+                    .role(gpui::Role::Button)
+                    .aria_label(sync_tip.clone())
+                    .flex_none()
+                    .size(px(28.0))
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .tooltip(move |w, cx| Tooltip::new(sync_tip.clone()).build(w, cx))
+                    .child(icon("RefreshIcon", 16.0, t.c("text-secondary")))
+                    .when(busy, |el| el.opacity(0.45))
+                    .when(!busy, |el| {
+                        el.focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.live_usage.view == LiveUsageView::Quota {
+                                    this.refresh_live_plan_limits(None, cx);
+                                    this.refresh_live_external_quotas(None, true, cx);
+                                } else {
+                                    this.request_live_usage(true, cx);
+                                }
+                            }))
                     }),
             )
-            .child(top_right)
     }
 
     fn render_live_usage_toolbar(
         &self,
         snapshot: &UsageSnapshot,
+        inner: f32,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let range = self.live_usage.range;
-        let metric = self.live_usage.metric;
         let scope = self.live_usage.scope;
         let agent_flt = self.live_usage.agent_filter.as_deref();
         let model_flt = self.live_usage.model_filter.as_deref();
         let proj_flt = self.live_usage.project_filter.as_deref();
 
-        let req_label = if scope == LiveScope::Kettu {
-            t.tr("Turns", "轮数")
-        } else {
-            t.tr("Requests", "请求数")
-        };
-        let metric_seg = seg_track(t)
-            .child(
-                seg_btn(
-                    "live-usg-met-tok",
-                    t.tr("Tokens", "Token"),
-                    None,
-                    metric == LiveMetric::Tokens,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_usage.metric = LiveMetric::Tokens;
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "live-usg-met-req",
-                    req_label,
-                    None,
-                    metric == LiveMetric::Requests,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_usage.metric = LiveMetric::Requests;
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "live-usg-met-cost",
-                    t.tr("Cost", "费用"),
-                    None,
-                    metric == LiveMetric::Cost,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_usage.metric = LiveMetric::Cost;
-                    cx.notify();
-                })),
-            );
-
         let mut range_seg = seg_track(t);
         for (r_i, r) in LiveRange::ALL.into_iter().enumerate() {
             range_seg = range_seg.child(
-                seg_btn(("live-usg-rng", r_i), r.label(t), None, range == r, t).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if this.live_usage.range != r {
-                            this.live_usage.range = r;
-                            this.live_usage.selected_day_ms = None;
-                            this.live_usage.breakdown_expanded = false;
-                            this.request_live_usage(false, cx);
-                        }
-                    }),
+                crate::ui::test_target(div(), r.as_wire()).child(
+                    seg_btn(("live-usg-rng", r_i), r.label(t), None, range == r, t)
+                        .px(px(if inner < 390. { 5. } else { 10. }))
+                        .text_size(px(if inner < 390. { 11. } else { 13. }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.live_usage.range != r {
+                                this.live_usage.range = r;
+                                this.live_usage.selected_day_ms = None;
+                                this.live_usage.breakdown_expanded = false;
+                                this.request_live_usage(false, cx);
+                            }
+                        })),
                 ),
             );
         }
 
-        let custom_label: SharedString = match (
-            range == LiveRange::Custom,
-            self.live_usage.custom_from_ms,
-            self.live_usage.custom_to_ms,
-        ) {
-            (true, Some(from), Some(to)) => format_custom_range_label(from, to, t).into(),
-            _ => LiveRange::Custom.label(t).into(),
-        };
+        let custom_label = LiveRange::Custom.label(t);
         let custom_btn = row()
             .id("live-usg-rng-custom")
-            .h(px(28.0))
-            .px(px(9.0))
-            .gap(px(5.0))
-            .rounded(px(8.0))
+            .role(gpui::Role::Button)
+            .aria_label(custom_label)
+            .tooltip(move |w, cx| Tooltip::new(custom_label).build(w, cx))
+            .size(px(30.0))
+            .justify_center()
+            .rounded(px(7.0))
             .border_1()
             .border_color(if range == LiveRange::Custom {
                 t.c("accent")
             } else {
-                t.c("segment-track-border")
-            })
-            .bg(if range == LiveRange::Custom {
-                t.c("bg-surface")
-            } else {
-                t.c("segment-track")
+                t.c("border-subtle")
             })
             .cursor_pointer()
             .hover(|s| s.bg(t.c("bg-hover")))
-            .text_size(px(12.0))
-            .font_weight(if range == LiveRange::Custom {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if range == LiveRange::Custom {
-                t.c("text-primary")
-            } else {
-                t.c("text-secondary")
-            })
-            .child(icon("Calendar03Icon", 13.0, t.c("text-secondary")))
-            .child(custom_label)
+            .child(icon("Calendar03Icon", 14.0, t.c("text-secondary")))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.live_usage.custom_draft_from_ms = None;
                 let anchor_ms = this.live_usage.custom_to_ms.unwrap_or_else(now_ms);
@@ -1399,21 +1263,73 @@ impl Workbench {
                 this.live_usage.custom_calendar_ym = Some((y, m));
                 this.toggle_usage_picker(UsagePicker::DateRange, window, cx);
             }));
-
-        let toolbar = row()
+        let mut toolbar = row()
             .flex_wrap()
-            .justify_between()
-            .gap_x(px(12.0))
-            .gap_y(px(8.0))
-            .pb(px(4.0))
-            .child(metric_seg)
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(range_seg)
-                    .child(custom_btn),
+            .pt(px(8.0))
+            .gap_x(px(8.0))
+            .gap_y(px(6.0))
+            .child(row().gap(px(6.0)).child(range_seg).child(custom_btn));
+        let from_computer = snapshot.status.from_computer;
+        if inner > 720. && (from_computer || snapshot.summary.agents.len() > 1) {
+            toolbar = toolbar.child(div().w(px(1.)).h(px(16.)).bg(t.c("border-strong")));
+        }
+        if snapshot.summary.agents.len() > 1 || agent_flt.is_some() {
+            let agent_label: SharedString = match agent_flt {
+                Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
+                None => t.tr("All agents", "全部智能体").into(),
+            };
+            toolbar = toolbar.child(
+                picker_btn("live-usg-pick-agent", "FilterIcon", agent_label, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_usage_picker(UsagePicker::Agent, window, cx)
+                    }),
+                ),
             );
+        }
+        if from_computer {
+            let source_label = match scope {
+                LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
+                LiveScope::Kettu => t.tr("Kettu only", "仅 Kettu"),
+            };
+            toolbar = toolbar.child(
+                picker_btn(
+                    "live-usg-pick-source",
+                    "DatabaseIcon",
+                    source_label.into(),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_usage_picker(UsagePicker::Source, window, cx)
+                })),
+            );
+        }
+        let span = format_custom_range_label(
+            snapshot.range_from,
+            local_add_days_ms(snapshot.range_to, -1),
+            t,
+        );
+        let export = picker_btn(
+            "live-usg-export",
+            "Download04Icon",
+            t.tr("Export", "导出").into(),
+            t,
+        );
+        let export = if self.live_usage.can_export() {
+            export.on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_usage_picker(UsagePicker::Export, window, cx)
+            }))
+        } else {
+            export.cursor_default().opacity(0.5)
+        };
+        let toolbar = toolbar.child(
+            row()
+                .ml_auto()
+                .gap(px(8.))
+                .when(inner >= 560. || range == LiveRange::Custom, |el| {
+                    el.child(card_meta(span, t))
+                })
+                .child(export),
+        );
 
         let mut wrap = col().child(toolbar);
 
@@ -1499,394 +1415,6 @@ impl Workbench {
         }
 
         wrap
-    }
-
-    fn render_live_usage_tiles(
-        &self,
-        figures: Option<&FiguresSummary>,
-        cards: &[PlanCard],
-        external: &ExternalQuotas,
-        narrow: bool,
-        now: i64,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let view = self.live_usage.view;
-        let unit = self.settings.usage_token_unit;
-        let scope = self.live_usage.scope;
-        let limit_view = if self.settings.usage_show_left {
-            LimitView::Left
-        } else {
-            LimitView::Used
-        };
-
-        let usage_num: SharedString = match figures {
-            Some(f) if f.total_tokens > 0.0 => {
-                format_tokens_unit(f.total_tokens, t.zh, unit).into()
-            }
-            _ => "0".into(),
-        };
-        let range_lbl: String = match (
-            self.live_usage.range,
-            self.live_usage.custom_from_ms,
-            self.live_usage.custom_to_ms,
-        ) {
-            (LiveRange::Custom, Some(from), Some(to)) => format_custom_range_label(from, to, t),
-            (other, _, _) => other.label(t).to_owned(),
-        };
-        let usage_sub: SharedString = if t.zh {
-            format!("{range_lbl} Token").into()
-        } else {
-            format!("tokens · {range_lbl}").into()
-        };
-        let usage_foot: SharedString = match figures {
-            Some(f) if f.total_tokens > 0.0 => {
-                let count = if scope == LiveScope::Kettu {
-                    f.parts.turns
-                } else {
-                    f.parts.requests
-                };
-                let count_txt = if scope == LiveScope::Kettu {
-                    if t.zh {
-                        format!("{} 轮", format_count_compact(count))
-                    } else {
-                        format!("{} turns", format_count_compact(count))
-                    }
-                } else if t.zh {
-                    format!("{} 次请求", format_count_compact(count))
-                } else {
-                    format!("{} requests", format_count_compact(count))
-                };
-                if let Some(cost) = f.parts.cost.filter(|c| *c > 0.0) {
-                    format!("{count_txt} · {}", format_cost(cost)).into()
-                } else {
-                    count_txt.into()
-                }
-            }
-            _ => t.tr("No recent usage", "最近暂无用量").into(),
-        };
-
-        let usage_selected = view == LiveUsageView::Usage;
-        let usage_tile = row()
-            .id("live-usg-tile-usage")
-            .role(gpui::Role::Tab)
-            .flex_1()
-            .min_w_0()
-            .justify_between()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(if usage_selected {
-                t.c("accent")
-            } else {
-                t.c("border-subtle")
-            })
-            .bg(if usage_selected {
-                t.c("bg-surface")
-            } else {
-                t.c("usage-well")
-            })
-            .when(usage_selected, |el| el.shadow(card_shadow(t)))
-            .cursor_pointer()
-            .hover(|s| {
-                s.border_color(if usage_selected {
-                    t.c("accent")
-                } else {
-                    t.c("border-strong")
-                })
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.live_usage.view != LiveUsageView::Usage {
-                    this.live_usage.view = LiveUsageView::Usage;
-                    cx.notify();
-                }
-            }))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(4.0))
-                    .child(
-                        row()
-                            .gap(px(6.0))
-                            .child(icon("ChartLineData01Icon", 14.0, t.c("text-secondary")))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("text-primary"))
-                                    .child(t.tr("Usage", "用量统计")),
-                            )
-                            .when(!usage_selected, |el| {
-                                el.child(icon("ArrowRight01Icon", 13.0, t.c("text-tertiary")))
-                            }),
-                    )
-                    .child(
-                        row()
-                            .items_baseline()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .line_height(px(24.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("text-primary"))
-                                    .child(usage_num),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(usage_sub),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(usage_foot),
-                    ),
-            );
-
-        // Compute Quota summary across native cards + opted-in/auto-included external cards.
-        let valid_native: Vec<&PlanCard> = cards.iter().filter(|c| !c.limits.is_empty()).collect();
-        let auto_include_ext = valid_native.is_empty();
-        let visible_ext_groups: Vec<&ExternalQuotaGroup> = external
-            .groups
-            .iter()
-            .filter(|g| !g.hidden_because_all_merged)
-            .collect();
-        let included_ext_cards: Vec<&ExternalQuotaCard> = visible_ext_groups
-            .iter()
-            .filter(|g| {
-                auto_include_ext
-                    || self
-                        .live_usage
-                        .ring_external_sources
-                        .contains(&g.source.source_key)
-            })
-            .flat_map(|g| g.cards.iter().filter(|c| !c.limits.is_empty()))
-            .collect();
-
-        let total_accounts = valid_native.len() + included_ext_cards.len();
-        let mut reached_count: usize = 0;
-        let mut tightest_used: Option<f64> = None;
-        let mut worst_level: u8 = 0;
-        let mut next_reset: Option<i64> = None;
-
-        let mut scan_limits = |limits: &[PlanLimit]| {
-            let mut card_reached = false;
-            for lim in limits {
-                let expired = lim.resets_at.is_some_and(|r| r <= now);
-                let used = if expired {
-                    0.0
-                } else {
-                    lim.used_percent.unwrap_or(0.0).clamp(0.0, 100.0)
-                };
-                if !expired && (lim.state == "reached" || used.round() >= 100.0) {
-                    card_reached = true;
-                    worst_level = worst_level.max(2);
-                } else if !expired && (lim.state == "warning" || used >= 70.0) {
-                    worst_level = worst_level.max(1);
-                }
-                tightest_used = Some(tightest_used.map_or(used, |cur| cur.max(used)));
-                if let Some(r) = lim.resets_at.filter(|r| *r > now) {
-                    next_reset = Some(next_reset.map_or(r, |cur| cur.min(r)));
-                }
-            }
-            if card_reached {
-                reached_count += 1;
-            }
-        };
-        for card in &valid_native {
-            scan_limits(&card.limits);
-        }
-        for card in &included_ext_cards {
-            scan_limits(&card.limits);
-        }
-
-        let (quota_num, quota_num_color, quota_sub): (SharedString, Hsla, Option<SharedString>) =
-            if total_accounts == 0 {
-                (t.tr("None", "暂无").into(), t.c("text-tertiary"), None)
-            } else if reached_count > 0 {
-                (
-                    reached_count.to_string().into(),
-                    t.c("danger"),
-                    Some(t.tr("reached", "已达上限").into()),
-                )
-            } else {
-                (
-                    t.tr("All clear", "额度充足").into(),
-                    t.c("text-primary"),
-                    tightest_used.map(|u| {
-                        let shown = if limit_view == LimitView::Used {
-                            u
-                        } else {
-                            (100.0 - u).max(0.0)
-                        };
-                        if t.zh {
-                            if limit_view == LimitView::Used {
-                                format!("最高已用 {:.0}%", shown).into()
-                            } else {
-                                format!("最低剩余 {:.0}%", shown).into()
-                            }
-                        } else if limit_view == LimitView::Used {
-                            format!("{:.0}% highest used", shown).into()
-                        } else {
-                            format!("{:.0}% lowest left", shown).into()
-                        }
-                    }),
-                )
-            };
-
-        let quota_foot: SharedString = if total_accounts == 0 {
-            if !visible_ext_groups.is_empty() {
-                if t.zh {
-                    format!("{} 个外部来源可查看", visible_ext_groups.len()).into()
-                } else {
-                    format!("{} external sources", visible_ext_groups.len()).into()
-                }
-            } else {
-                t.tr(
-                    "Subscriptions and quota providers",
-                    "订阅账号与模型 API 额度",
-                )
-                .into()
-            }
-        } else {
-            let mut parts: Vec<String> = Vec::new();
-            parts.push(if t.zh {
-                format!("{total_accounts} 个账号")
-            } else if total_accounts == 1 {
-                "1 account".into()
-            } else {
-                format!("{total_accounts} accounts")
-            });
-            if let Some(r) = next_reset {
-                let short = format_reset_short(r, now, t);
-                if t.zh {
-                    parts.push(format!("{short}后重置"));
-                } else {
-                    parts.push(format!("resets in {short}"));
-                }
-            }
-            parts.join(" · ").into()
-        };
-
-        let quota_ring = tightest_used.map(|u| {
-            let share = (u / 100.0).clamp(0.0, 1.0) as f32;
-            let shown = if limit_view == LimitView::Used {
-                share
-            } else {
-                1.0 - share
-            };
-            plan_ring_with_pace(&[(shown, worst_level, None)], 42.0, t)
-        });
-
-        let quota_selected = view == LiveUsageView::Quota;
-        let quota_tile = row()
-            .id("live-usg-tile-quota")
-            .role(gpui::Role::Tab)
-            .flex_1()
-            .min_w_0()
-            .justify_between()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(if quota_selected {
-                t.c("accent")
-            } else {
-                t.c("border-subtle")
-            })
-            .bg(if quota_selected {
-                t.c("bg-surface")
-            } else {
-                t.c("usage-well")
-            })
-            .when(quota_selected, |el| el.shadow(card_shadow(t)))
-            .cursor_pointer()
-            .hover(|s| {
-                s.border_color(if quota_selected {
-                    t.c("accent")
-                } else {
-                    t.c("border-strong")
-                })
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.live_usage.view != LiveUsageView::Quota {
-                    this.live_usage.view = LiveUsageView::Quota;
-                    this.refresh_live_plan_limits(None, cx);
-                    this.refresh_live_external_quotas(None, false, cx);
-                    cx.notify();
-                }
-            }))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(4.0))
-                    .child(
-                        row()
-                            .gap(px(6.0))
-                            .child(icon("PieChartIcon", 14.0, t.c("text-secondary")))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("text-primary"))
-                                    .child(t.tr("Plan quota", "套餐额度")),
-                            )
-                            .when(!quota_selected, |el| {
-                                el.child(icon("ArrowRight01Icon", 13.0, t.c("text-tertiary")))
-                            }),
-                    )
-                    .child(
-                        row()
-                            .items_baseline()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .line_height(px(24.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(quota_num_color)
-                                    .child(quota_num),
-                            )
-                            .when_some(quota_sub, |el, sub| {
-                                el.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(sub),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(quota_foot),
-                    ),
-            )
-            .when_some(quota_ring, |el, ring| el.child(ring));
-
-        if narrow {
-            col().gap(px(10.0)).child(usage_tile).child(quota_tile)
-        } else {
-            row()
-                .items_stretch()
-                .gap(px(12.0))
-                .child(usage_tile)
-                .child(quota_tile)
-        }
     }
 
     fn render_live_quota_view(
@@ -2772,7 +2300,7 @@ impl Workbench {
             (LiveMetric::Cost, _, TrendUnit::Month) => t.tr("Cost per month", "每月费用"),
         };
 
-        let active_agents: Vec<String> = snapshot
+        let mut active_agents: Vec<String> = snapshot
             .summary
             .agents
             .iter()
@@ -2782,6 +2310,13 @@ impl Workbench {
             })
             .cloned()
             .collect();
+        let agent_total = |id: &String| -> f64 {
+            bars.iter()
+                .filter(|b| !b.future)
+                .filter_map(|b| b.by_agent.get(id))
+                .sum()
+        };
+        active_agents.sort_by(|a, b| agent_total(b).total_cmp(&agent_total(a)));
         let shown_agents: Vec<String> = {
             let kept: Vec<String> = active_agents
                 .iter()
@@ -2802,11 +2337,7 @@ impl Workbench {
                 let all_active = active_agents.clone();
                 let color = agent_series_color(agent_id, &snapshot.summary.agents, t);
                 let lbl = display_agent_name(agent_id, &snapshot.agent_names);
-                let total: f64 = bars
-                    .iter()
-                    .filter(|b| !b.future)
-                    .map(|b| b.by_agent.get(agent_id).copied().unwrap_or(0.0))
-                    .sum();
+                let total = agent_total(agent_id);
                 let on = shown_agents.contains(agent_id);
                 row()
                     .id(("live-usg-trd-leg", leg_i))
@@ -3449,17 +2980,17 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         const WEEKS: usize = 53;
-        const GAP: f32 = 3.0;
+        let gap = if width < 500. { 1.5 } else { 3.0 };
         let heat = compute_heatmap(snapshot, days, WEEKS, metric, scope);
         let cells_w = (width - 28.0 - 26.0 - 4.0).max(0.0);
-        let cell = ((cells_w - GAP * (WEEKS as f32 - 1.0)) / WEEKS as f32).max(3.0);
+        let cell = ((cells_w - gap * (WEEKS as f32 - 1.0)) / WEEKS as f32).max(3.0);
         let sel = self.live_usage.selected_day_ms;
         let palette = heat_palette(t);
 
         let mut selected_info: Option<SharedString> = None;
         let mut month_row = div().relative().h(px(16.0)).ml(px(26.0));
         let mut last_month_col: Option<usize> = None;
-        let mut grid = row().gap(px(GAP)).items_start();
+        let mut grid = row().gap(px(gap)).items_start();
 
         for (w, column) in heat.columns.iter().enumerate() {
             if let Some(Some(first)) = column.first() {
@@ -3469,7 +3000,7 @@ impl Workbench {
                     month_row = month_row.child(
                         div()
                             .absolute()
-                            .left(px(w as f32 * (cell + GAP)))
+                            .left(px(w as f32 * (cell + gap)))
                             .top_0()
                             .whitespace_nowrap()
                             .text_size(px(11.0))
@@ -3479,7 +3010,7 @@ impl Workbench {
                     );
                 }
             }
-            let mut week_col = col().gap(px(GAP));
+            let mut week_col = col().gap(px(gap));
             for (d, cell_opt) in column.iter().enumerate() {
                 let Some(c) = cell_opt else {
                     week_col = week_col.child(div().size(px(cell)));
@@ -3563,12 +3094,12 @@ impl Workbench {
         let weekday_col = col()
             .w(px(26.0))
             .flex_none()
-            .gap(px(GAP))
+            .gap(px(gap))
             .children((0..7).map(|d| {
                 let label = match d {
-                    0 => t.tr("Mon", "一"),
-                    2 => t.tr("Wed", "三"),
-                    4 => t.tr("Fri", "五"),
+                    0 => t.tr("Mon", "周一"),
+                    2 => t.tr("Wed", "周三"),
+                    4 => t.tr("Fri", "周五"),
                     _ => "",
                 };
                 div()
@@ -3646,11 +3177,11 @@ impl Workbench {
             }
         };
         let longest_tail = match heat.longest_streak_range {
-            Some((from, to)) if from == to => format_local_month_day(from, t),
+            Some((from, to)) if from == to => format_local_short_day(from),
             Some((from, to)) => format!(
                 "{}–{}",
-                format_local_month_day(from, t),
-                format_local_month_day(to, t)
+                format_local_short_day(from),
+                format_local_short_day(to)
             ),
             None => String::new(),
         };
@@ -3690,8 +3221,9 @@ impl Workbench {
                 .map(|(i, (label, value, tail))| {
                     col()
                         .flex_1()
-                        .min_w(px(96.0))
+                        .min_w(px(110.0))
                         .pt(px(8.0))
+                        .pr(px(5.0))
                         .pl(px(if i == 0 { 0.0 } else { 12.0 }))
                         .when(i > 0, |el| {
                             el.border_l_1().border_color(t.c("border-subtle"))
@@ -3707,9 +3239,12 @@ impl Workbench {
                         .child(
                             row()
                                 .items_baseline()
-                                .gap(px(4.0))
+                                .flex_wrap()
+                                .gap_x(px(4.0))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(13.0))
                                         .line_height(px(20.0))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -3719,6 +3254,7 @@ impl Workbench {
                                 .child(
                                     div()
                                         .text_size(px(12.0))
+                                        .line_height(px(16.0))
                                         .text_color(t.c("text-tertiary"))
                                         .child(tail),
                                 ),
@@ -4901,8 +4437,11 @@ fn render_live_figures(
     days: &[DayAggregate],
     scope: LiveScope,
     token_unit: TokenUnit,
+    inner: f32,
     narrow: bool,
+    metric: LiveMetric,
     t: Theme,
+    cx: &mut gpui::Context<Workbench>,
 ) -> Div {
     let used = figures.active_days > 0;
     let is_today = snapshot.hour_starts.is_some();
@@ -4910,7 +4449,7 @@ fn render_live_figures(
 
     // Mini-bars: the last 7 days for Today, else the days in range.
     let bar_days: Vec<&DayAggregate> = if is_today {
-        let week_from = snapshot.range_from - 6 * 86_400_000;
+        let week_from = local_add_days_ms(snapshot.range_from, -6);
         days.iter()
             .filter(|d| d.day_ms >= week_from && d.day_ms <= snapshot.range_from)
             .collect()
@@ -4919,14 +4458,7 @@ fn render_live_figures(
             .filter(|d| d.day_ms >= snapshot.range_from && d.day_ms < snapshot.range_to)
             .collect()
     };
-    let bar_count = bar_days.len().max(1);
-    let caption = if t.zh {
-        format!("{bar_count} 天")
-    } else if bar_count == 1 {
-        "1 day".into()
-    } else {
-        format!("{bar_count} days")
-    };
+
     let p = &figures.parts;
     let total_tok = figures.total_tokens;
 
@@ -4947,7 +4479,19 @@ fn render_live_figures(
             (p.output, "part-output", t.tr("Output", "输出")),
             (p.reasoning, "part-reasoning", t.tr("Reasoning", "推理")),
         ];
-        let mut bar = row().w(px(96.0)).h(px(6.0)).mb(px(11.0)).gap(px(1.5));
+        let mut legend = row()
+            .w_full()
+            .justify_between()
+            .gap(px(4.))
+            .text_size(px(10.5))
+            .line_height(px(14.))
+            .text_color(t.c("text-tertiary"));
+        let mut bar = row()
+            .w_full()
+            .h(px(8.))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .gap(px(1.5));
         if total_tok > 0.0 {
             for (idx, (v, token, name)) in parts.into_iter().enumerate() {
                 if v > 0.0 {
@@ -4957,6 +4501,24 @@ fn render_live_figures(
                         (v / total_tok) * 100.0
                     )
                     .into();
+                    let short = match idx {
+                        0 => t.tr("Read", "读取"),
+                        1 => t.tr("Write", "写入"),
+                        _ => name,
+                    };
+                    legend = legend.child(
+                        row()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.))
+                                    .rounded(px(2.))
+                                    .bg(t.c(token)),
+                            )
+                            .child(div().truncate().child(short)),
+                    );
                     bar = bar.child(
                         div()
                             .id(("live-usg-mix", idx))
@@ -4973,13 +4535,19 @@ fn render_live_figures(
         } else {
             bar = bar.child(div().size_full().rounded(px(2.0)).bg(t.c("usage-ghost")));
         }
-        bar
+        col()
+            .h(px(36.))
+            .justify_end()
+            .gap(px(7.))
+            .child(legend)
+            .child(bar)
     };
     let tok_bars = render_mini_bars(
         "live-usg-mini-tok",
         &bar_days,
         |d| d.total_tokens,
         |v| format_tokens_unit(v, t.zh, token_unit),
+        36.,
         t,
     );
 
@@ -5056,7 +4624,7 @@ fn render_live_figures(
         &bar_days,
         |d| if is_turns { d.parts.turns } else { d.parts.requests } as f64,
         |v| format_count_compact(v as u64),
-        t,
+        36., t,
     );
 
     // 3. Estimated API cost card
@@ -5065,9 +4633,7 @@ fn render_live_figures(
         _ => "—".into(),
     };
     let cost_line1 = match p.cost {
-        Some(c) if used => {
-            format_versus_hint(snapshot, c, before.map(|b| b.parts.cost.unwrap_or(0.0)), t)
-        }
+        Some(c) if used => format_versus_hint(snapshot, c, before.and_then(|b| b.parts.cost), t),
         _ => String::new(),
     };
     let cost_line2 = match p.cost {
@@ -5106,6 +4672,7 @@ fn render_live_figures(
         &bar_days,
         |d| d.parts.cost.unwrap_or(0.0),
         format_cost,
+        36.,
         t,
     );
 
@@ -5121,9 +4688,9 @@ fn render_live_figures(
         let saved = format_cost(p.cache_saved);
         (
             if t.zh {
-                format!("按 API 价格节省 {saved}")
+                format!("节省 {saved}")
             } else {
-                format!("{saved} saved at API prices")
+                format!("{saved} saved")
             },
             true,
         )
@@ -5153,18 +4720,27 @@ fn render_live_figures(
 
     div()
         .grid()
-        .grid_cols(if narrow { 2 } else { 4 })
+        .grid_cols(if inner < 440. {
+            1
+        } else if narrow {
+            2
+        } else {
+            4
+        })
         .gap(px(12.0))
         .child(live_figure_card(
             "Activity01Icon",
             t.tr("Tokens", "Token"),
-            caption.clone(),
+            "live-usg-met-tok",
+            Some(LiveMetric::Tokens),
             tok_val,
             tok_line1,
             false,
             tok_line2,
             tok_bars,
+            metric,
             t,
+            cx,
         ))
         .child(live_figure_card(
             "ArrowUpRight01Icon",
@@ -5173,35 +4749,44 @@ fn render_live_figures(
             } else {
                 t.tr("Requests", "请求数")
             },
-            caption.clone(),
+            "live-usg-met-req",
+            Some(LiveMetric::Requests),
             req_val,
             req_line1,
             false,
             req_line2,
             req_bars,
+            metric,
             t,
+            cx,
         ))
         .child(live_figure_card(
             "Coins01Icon",
             t.tr("Estimated cost", "估算费用"),
-            caption,
+            "live-usg-met-cost",
+            Some(LiveMetric::Cost),
             cost_val,
             cost_line1,
             false,
             cost_line2,
             cost_bars,
+            metric,
             t,
+            cx,
         ))
         .child(live_figure_card(
             "DatabaseIcon",
             t.tr("From cache", "来自缓存"),
-            t.tr("Token mix", "Token 构成").to_string(),
+            "live-usg-cache",
+            None,
             cache_val,
             cache_line1,
             cache_line1_ok,
             cache_line2,
             comp_bar,
+            metric,
             t,
+            cx,
         ))
 }
 
@@ -5247,49 +4832,56 @@ fn format_versus_hint(
     }
 }
 
-/// 96 x 30 bars, earlier periods in a ghost gray and the latest in the first series color.
-fn render_mini_bars(
+pub(super) fn render_mini_bars(
     id: &'static str,
     days: &[&DayAggregate],
     value_of: impl Fn(&DayAggregate) -> f64,
     format: impl Fn(f64) -> String,
+    height: f32,
     t: Theme,
 ) -> Div {
-    let values: Vec<f64> = days.iter().map(|d| value_of(d)).collect();
-    let tips: Vec<SharedString> = days
-        .iter()
-        .zip(&values)
-        .map(|(d, v)| format!("{} · {}", format_local_date(d.day_ms), format(*v)).into())
+    // Keep the sparkline legible for year and all-time ranges.
+    let groups: Vec<_> = days
+        .chunks(days.len().div_ceil(60).max(1))
+        .map(|group| (group, group.iter().map(|d| value_of(d)).sum::<f64>()))
         .collect();
-    let max_v = values.iter().copied().fold(0.0_f64, f64::max);
-    let gap = match values.len() {
-        0..=14 => 3.0,
-        15..=40 => 1.0,
-        _ => 0.5,
+    let max = groups.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    let gap = match groups.len() {
+        0..=14 => 4.,
+        15..=30 => 2.,
+        _ => 1.,
     };
-    let last = values.len().saturating_sub(1);
     row()
-        .w(px(96.0))
-        .h(px(30.0))
-        .items_end()
-        .justify_end()
+        .w_full()
+        .h(px(height))
         .gap(px(gap))
-        .children(values.iter().enumerate().map(|(i, v)| {
-            let ratio = if max_v > 0.0 { (v / max_v) as f32 } else { 0.0 };
-            let tip = tips[i].clone();
-            div()
+        .children(groups.iter().enumerate().map(|(i, (group, value))| {
+            let ratio = if max > 0. { (value / max) as f32 } else { 0. };
+            let span = format_custom_range_label(group[0].day_ms, group[group.len() - 1].day_ms, t);
+            let tip: SharedString = format!("{span} · {}", format(*value)).into();
+            row()
                 .id((id, i))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .flex_1()
-                .max_w(px(10.0))
-                .min_w(px(0.5))
-                .h(px((28.0 * ratio).max(2.0)))
-                .rounded_t(px(2.0))
-                .bg(if i == last {
-                    t.c("series-1")
-                } else {
-                    t.c("usage-ghost")
-                })
+                .min_w_0()
+                .h_full()
+                .items_end()
+                .justify_center()
+                .rounded(px(2.))
+                .hover(|s| s.bg(t.c("series-1").opacity(0.1)))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(24.))
+                        .h(px((height * ratio).max(2.)))
+                        .rounded(px(1.5))
+                        .bg(if i + 1 == groups.len() {
+                            t.c("series-1")
+                        } else {
+                            t.c("fill-ink")
+                                .opacity(if *value > 0. { 0.15 } else { 0.08 })
+                        }),
+                )
         }))
 }
 
@@ -5314,7 +4906,13 @@ fn render_live_time_of_day_card(
         tod.peak_window
             .is_some_and(|(start, _)| (h + 24 - start) % 24 < 9)
     };
-    let hour_text = |h: usize| format!("{h:02}:00");
+    let hour_text = |h: usize| {
+        if t.zh {
+            format!("{h}时")
+        } else {
+            format!("{h:02}:00")
+        }
+    };
 
     let clock_days = snapshot.clock_days();
     let (clock_from, clock_to) = snapshot.clock_span();
@@ -5343,7 +4941,7 @@ fn render_live_time_of_day_card(
     } else {
         let bars = row()
             .flex_1()
-            .min_h(px(96.0))
+            .min_h(px(112.0))
             .items_end()
             .border_b_1()
             .border_color(t.c("border-strong"))
@@ -5732,7 +5330,7 @@ fn render_live_import_progress(
         })
 }
 
-fn render_live_loading_skeleton(narrow: bool, t: Theme) -> Div {
+fn render_live_loading_skeleton(inner: f32, narrow: bool, t: Theme) -> Div {
     let bone = |w: f32, h: f32| {
         div()
             .w(px(w))
@@ -5748,11 +5346,23 @@ fn render_live_loading_skeleton(narrow: bool, t: Theme) -> Div {
             .child(bone(96.0, 12.0))
             .child(bone(140.0, 20.0))
     };
+    let tiles = div()
+        .grid()
+        .grid_cols(if inner < 886. { 1 } else { 2 })
+        .gap(px(10.))
+        .child(card_well(120.))
+        .child(card_well(120.));
     let figs = div()
         .grid()
-        .grid_cols(if narrow { 2 } else { 4 })
+        .grid_cols(if inner < 440. {
+            1
+        } else if narrow {
+            2
+        } else {
+            4
+        })
         .gap(px(12.0))
-        .children((0..4).map(|_| card_well(108.0)));
+        .children((0..4).map(|_| card_well(152.0)));
     let charts = if narrow {
         col()
             .gap(px(12.0))
@@ -5764,94 +5374,113 @@ fn render_live_loading_skeleton(narrow: bool, t: Theme) -> Div {
             .child(div().flex_1().min_w_0().child(card_well(220.0)))
             .child(div().w(px(384.0)).flex_none().child(card_well(220.0)))
     };
-    col().gap(px(12.0)).child(figs).child(charts)
+    col()
+        .gap(px(12.0))
+        .child(tiles)
+        .child(bone(210., 30.))
+        .child(figs)
+        .child(charts)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn live_figure_card(
     icon_name: &'static str,
     label: &'static str,
-    caption: String,
+    id: &'static str,
+    choice: Option<LiveMetric>,
     value: String,
-    line1: String,
-    line1_ok: bool,
-    line2: String,
+    comparison: String,
+    saved: bool,
+    detail: String,
     chart: Div,
+    metric: LiveMetric,
     t: Theme,
-) -> Div {
-    let none = value == "—";
-    well(t)
+    cx: &mut gpui::Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    let selected = choice == Some(metric);
+    let ink = if selected {
+        t.c("fill-ink")
+    } else {
+        t.c("text-secondary")
+    };
+    let tip: SharedString = format!("{label} {value} · {comparison}\n{detail}").into();
+    crate::ui::test_target(col(), id)
+        .id(id)
         .min_w_0()
-        .pt(px(11.0))
-        .px(px(14.0))
-        .pb(px(12.0))
+        .px(px(13.))
+        .py(px(12.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .when(selected, |el| {
+            el.bg(t.c("bg-subtle")).border_color(t.c("bg-subtle"))
+        })
+        .when_some(choice, |el, choice| {
+            el.role(gpui::Role::Button)
+                .aria_label(label)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.c("border-strong")))
+                .focus_visible(|s| s.border_color(t.c("focus")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.live_usage.metric = choice;
+                    cx.notify();
+                }))
+        })
         .child(
             row()
-                .h(px(18.0))
-                .gap(px(6.0))
-                .child(icon(icon_name, 13.0, t.c("text-tertiary")))
+                .h(px(18.))
+                .gap(px(6.))
+                .justify_between()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(t.c("text-tertiary"))
+                    row()
+                        .flex_none()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(ink)
+                        .child(icon(icon_name, 13., ink))
                         .child(label),
                 )
                 .child(
                     div()
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(t.c("text-tertiary").opacity(0.8))
-                        .child(caption),
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(if saved {
+                            t.c("usage-green")
+                        } else {
+                            t.c("text-tertiary")
+                        })
+                        .child(comparison),
                 ),
         )
         .child(
-            row()
-                .mt(px(5.0))
-                .items_end()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(26.0))
-                        .line_height(px(30.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if none {
-                            t.c("text-tertiary")
-                        } else {
-                            t.c("text-primary")
-                        })
-                        .child(value),
-                )
-                .child(chart.flex_none()),
-        )
-        .child(
             div()
-                .mt(px(6.0))
-                .h(px(16.0))
+                .id((id, 0usize))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .mt(px(5.))
                 .truncate()
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(if line1_ok {
-                    t.c("limit-ok")
+                .text_size(px(25.))
+                .line_height(px(32.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if value == "—" {
+                    t.c("text-tertiary")
                 } else {
-                    t.c("text-secondary")
+                    t.c("fill-ink")
                 })
-                .child(line1),
+                .child(value),
         )
+        .child(chart.mt(px(9.)).flex_none())
         .child(
             div()
-                .mt(px(2.0))
-                .h(px(16.0))
+                .mt(px(10.))
+                .h(px(16.))
                 .truncate()
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(t.c("text-tertiary"))
-                .child(line2),
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(t.c("text-secondary"))
+                .child(detail),
         )
 }
 
@@ -5905,16 +5534,16 @@ fn picker_btn(
         .pr(px(8.0))
         .gap(px(6.0))
         .rounded(px(6.0))
-        .bg(t.c("bg-surface"))
-        .shadow(card_shadow(t))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .cursor_pointer()
-        .hover(|s| s.bg(t.c("bg-raised")))
+        .hover(|s| s.bg(t.c("bg-hover")))
         .child(icon(icon_name, 14.0, t.c("text-tertiary")))
         .child(
             div()
                 .max_w(px(180.0))
                 .truncate()
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.c("fill-ink"))
                 .child(label),
@@ -6138,7 +5767,9 @@ fn render_trend_plot(
         };
         let is_today_end =
             unit == TrendUnit::Day && i == last_idx && bucket.from_ms == snapshot.today;
-        let label = if is_today_end {
+        let label = if unit == TrendUnit::Hour {
+            format_local_hour(bucket.from_ms, t.zh)
+        } else if is_today_end {
             t.tr("Today", "今天").to_string()
         } else {
             bucket.label.clone()
@@ -6198,7 +5829,21 @@ fn render_trend_plot(
                             .top(px(PLOT_TOP - 4.0))
                             .bottom(px(PLOT_BOTTOM))
                             .w(px(1.0))
-                            .bg(t.c("accent").opacity(0.65)),
+                            .child(
+                                gpui::canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let mut path = PathBuilder::stroke(px(1.))
+                                            .dash_array(&[px(2.), px(3.)]);
+                                        path.move_to(bounds.origin);
+                                        path.line_to(point(bounds.origin.x, bounds.bottom()));
+                                        if let Ok(path) = path.build() {
+                                            window.paint_path(path, t.c("fill-ink").opacity(0.5));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
                     )
                     .child(
                         div()
@@ -6207,7 +5852,7 @@ fn render_trend_plot(
                             .top(px(PLOT_TOP - 16.0))
                             .ml(px(-14.0))
                             .text_size(px(10.0))
-                            .text_color(t.c("accent"))
+                            .text_color(t.c("text-tertiary"))
                             .child(t.tr("Now", "现在")),
                     )
                 })
@@ -6298,7 +5943,11 @@ fn trend_tip(
     token_unit: TokenUnit,
     t: Theme,
 ) -> String {
-    let mut parts = vec![bucket.label.clone()];
+    let mut parts = vec![if bucket.hour_avg.is_some() {
+        format_local_hour(bucket.from_ms, t.zh)
+    } else {
+        bucket.label.clone()
+    }];
     let shown: Vec<(&String, f64)> = snapshot
         .summary
         .agents
@@ -6415,7 +6064,11 @@ fn trend_footer(
                     .child(t.tr("Busiest", "最忙"))
                     .child(bold(format!(
                         "{} · {}",
-                        busiest.label,
+                        if unit == TrendUnit::Hour {
+                            format_local_hour(busiest.from_ms, t.zh)
+                        } else {
+                            busiest.label.clone()
+                        },
                         format_metric(busiest.total, metric, t.zh, token_unit)
                     ))),
             )

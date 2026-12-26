@@ -787,6 +787,9 @@ impl Workbench {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
+            .when(self.page == Page::Usage, |el| {
+                el.child(self.usage_header_actions(cx))
+            })
             .when(captioned, |el| {
                 el.child(div().w(px(CAPTION_ROOM)).flex_shrink_0())
             })

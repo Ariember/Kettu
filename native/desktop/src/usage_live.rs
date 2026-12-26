@@ -59,8 +59,8 @@ impl QuotaSortMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LiveRange {
-    Today,
     #[default]
+    Today,
     Days7,
     Days30,
     Days90,
@@ -184,7 +184,7 @@ impl UsageQuery {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TokenParts {
     #[serde(default)]
@@ -594,6 +594,8 @@ pub(crate) struct UsageSnapshot {
     pub(crate) hour_starts: Option<Vec<i64>>,
     pub(crate) summary: UsageSummary,
     #[serde(default)]
+    pub(crate) recent_days: Option<Vec<DayUsage>>,
+    #[serde(default)]
     pub(crate) hours_summary: Option<UsageSummary>,
     #[serde(default)]
     pub(crate) same_time_summary: Option<UsageSummary>,
@@ -611,6 +613,15 @@ pub(crate) struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
+    pub(crate) fn overview_days(&self) -> Vec<DayAggregate> {
+        let start = self.starts.len().saturating_sub(31);
+        let (rows, offset) = match &self.recent_days {
+            Some(recent) => (recent, 0),
+            None => (&self.summary.days, start),
+        };
+        aggregate_rows(rows, &self.starts[start..], offset, None)
+    }
+
     pub(crate) fn clock_span(&self) -> (i64, i64) {
         if self.clock_to > self.clock_from {
             (self.clock_from, self.clock_to)
@@ -655,6 +666,7 @@ pub(crate) struct InFlight {
 pub(crate) enum UsagePicker {
     Agent,
     Source,
+    Export,
     QuotaSort,
     DateRange,
 }
@@ -756,6 +768,14 @@ impl State {
         self.status_override
             .as_ref()
             .or_else(|| self.snapshot.as_ref().map(|s| &s.status))
+    }
+
+    pub(crate) fn can_export(&self) -> bool {
+        !self.is_loading()
+            && self.error.is_none()
+            && self.snapshot.is_some()
+            && self.loaded_query.as_ref() == Some(&self.current_query())
+            && !self.status().is_some_and(|s| s.unavailable)
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -1026,6 +1046,10 @@ impl Workbench {
     }
 
     pub(crate) fn request_live_usage(&mut self, sync: bool, cx: &mut Context<Self>) {
+        if self.demo && self.live.is_none() {
+            cx.notify();
+            return;
+        }
         if self.live.is_none() || !self.services_ready() {
             return;
         }
@@ -1173,6 +1197,15 @@ pub(crate) fn aggregate_days(
     starts: &[i64],
     agent_filter: Option<&str>,
 ) -> Vec<DayAggregate> {
+    aggregate_rows(&summary.days, starts, 0, agent_filter)
+}
+
+fn aggregate_rows(
+    rows: &[DayUsage],
+    starts: &[i64],
+    offset: usize,
+    agent_filter: Option<&str>,
+) -> Vec<DayAggregate> {
     let count = starts.len().saturating_sub(1);
     let mut days: Vec<DayAggregate> = (0..count)
         .map(|i| DayAggregate {
@@ -1182,13 +1215,13 @@ pub(crate) fn aggregate_days(
             by_agent: BTreeMap::new(),
         })
         .collect();
-    for row in &summary.days {
+    for row in rows {
         if let Some(flt) = agent_filter
             && row.agent_id != flt
         {
             continue;
         }
-        let Some(slot) = days.get_mut(row.day) else {
+        let Some(slot) = row.day.checked_sub(offset).and_then(|i| days.get_mut(i)) else {
             continue;
         };
         slot.total_tokens += row.parts.total_tokens();
@@ -1315,7 +1348,7 @@ pub(crate) fn compute_trend(
             buckets.push(TrendBucket {
                 from_ms: h.day_ms,
                 to_ms,
-                label: format_local_hour(h.day_ms),
+                label: format_local_hour(h.day_ms, false),
                 total,
                 by_agent,
                 weekend: false,
@@ -2402,7 +2435,7 @@ pub(crate) fn format_local_date(ms: i64) -> String {
     format!("{:04}-{:02}-{:02}", dt.year(), dt.month() as u8, dt.day())
 }
 
-fn format_local_short_day(ms: i64) -> String {
+pub(crate) fn format_local_short_day(ms: i64) -> String {
     let dt = local_datetime(ms);
     format!("{:02}/{:02}", dt.month() as u8, dt.day())
 }
@@ -2412,15 +2445,19 @@ fn format_local_month(ms: i64) -> String {
     format!("{:04}-{:02}", dt.year(), dt.month() as u8)
 }
 
-fn format_local_hour(ms: i64) -> String {
-    let dt = local_datetime(ms);
-    format!("{:02}h", dt.hour())
+pub(crate) fn format_local_hour(ms: i64, zh: bool) -> String {
+    let hour = local_datetime(ms).hour();
+    if zh {
+        format!("{hour}时")
+    } else {
+        format!("{hour:02}h")
+    }
 }
 
 pub(crate) fn format_count_compact(value: u64) -> String {
     if value >= 1_000_000 {
         format!("{:.1}M", value as f64 / 1_000_000.0)
-    } else if value >= 1_000 {
+    } else if value >= 10_000 {
         format!("{:.1}K", value as f64 / 1_000.0)
     } else {
         value.to_string()
@@ -2430,6 +2467,16 @@ pub(crate) fn format_count_compact(value: u64) -> String {
 pub(crate) fn format_cost(cost: f64) -> String {
     if cost > 0.0 && cost < 0.01 {
         "<$0.01".into()
+    } else if cost >= 100.0 {
+        let whole = format!("{cost:.0}");
+        let mut result = String::from("$");
+        for (i, ch) in whole.chars().enumerate() {
+            if i > 0 && (whole.len() - i).is_multiple_of(3) {
+                result.push(',');
+            }
+            result.push(ch);
+        }
+        result
     } else {
         format!("${cost:.2}")
     }
@@ -2650,6 +2697,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overview_uses_the_last_thirty_local_days_even_during_drill_down() {
+        let mut snap: UsageSnapshot = serde_json::from_value(sample_snapshot_json()).unwrap();
+        snap.starts = (0..=40)
+            .map(|day| snap.today + (day - 39) * DAY_MS)
+            .collect();
+        snap.summary.days[1].day = 39;
+        let days = snap.overview_days();
+        assert_eq!(days.len(), 30);
+        assert_eq!(days[29].day_ms, snap.today);
+        assert_eq!(days[29].total_tokens, 7200.);
+        assert_eq!(days.iter().map(|d| d.total_tokens).sum::<f64>(), 7200.);
+        let mut recent = snap.summary.days[0].clone();
+        recent.day = 29;
+        snap.recent_days = Some(vec![recent]);
+        assert_eq!(snap.overview_days()[29].total_tokens, 3600.);
+        assert_eq!(State::default().current_query().range, LiveRange::Today);
+        assert_eq!(format_count_compact(2952), "2952");
+        assert_eq!(format_cost(10_051.12), "$10,051");
+    }
+
+    #[test]
     fn stale_tokens_and_mismatched_ids_are_dropped() {
         let mut state = State::default();
         let q = state.current_query();
@@ -2683,7 +2751,9 @@ mod tests {
         });
         assert!(state.apply_response(0, 1, Ok(sample_snapshot_json())));
 
+        assert!(state.can_export());
         state.range = LiveRange::Days30;
+        assert!(!state.can_export());
         let q2 = state.current_query();
         state.in_flight = Some(InFlight {
             token: 2,
@@ -2695,6 +2765,7 @@ mod tests {
         assert!(state.snapshot.is_some());
         assert_eq!(state.failed_query, Some(q2));
         assert_eq!(state.error.as_deref(), Some("request_failed"));
+        assert!(!state.can_export());
     }
 
     #[test]

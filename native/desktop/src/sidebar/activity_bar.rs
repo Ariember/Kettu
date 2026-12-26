@@ -1114,7 +1114,7 @@ impl Workbench {
             SidebarPage::Usage => {
                 let value = self
                     .today_label()
-                    .or_else(|| demo_signed_in.then(|| "995K".to_owned()))?;
+                    .or_else(|| demo_signed_in.then(|| self.demo_today_label()))?;
                 Some(if t.zh {
                     format!("今天 {value}")
                 } else {
