@@ -311,7 +311,7 @@ interface WireDiffHunk {
 interface FileDiffPreview {
   additions: number
   deletions: number
-  hunks: Omit<WireDiffLine, 'kind'>[][]
+  hunks: Array<Array<Pick<WireDiffLine, 'oldLine' | 'newLine'> & { start: number; end: number }>>
   truncated: boolean
 }
 
@@ -430,6 +430,8 @@ async function buildFileDiffView(
   }
   const before = diff.oldText ?? ''
   const after = diff.newText ?? ''
+  // N-API would replace distinct unpaired surrogates with the same UTF-8 text.
+  if (!before.isWellFormed() || !after.isWellFormed()) throw new PreviewError('request_failed')
   if (diff.oldText !== null && diff.newText !== null && before === after) {
     return { kind: 'same' as const, path, ...encodingPart }
   }
@@ -453,8 +455,9 @@ async function buildFileDiffView(
   let truncated = false
   for (const lines of preview.hunks) {
     const kept: WireDiffLine[] = []
-    for (const { oldLine, newLine, text: raw } of lines) {
-      const text = sanitizeDiffLineText(raw)
+    for (const { oldLine, newLine, start, end } of lines) {
+      const source = oldLine === null ? after : before
+      const text = sanitizeDiffLineText(source.slice(start, end))
       const cost = Buffer.byteLength(text, 'utf8') + 24
       if (totalBytes + cost > MAX_DIFF_BYTES) {
         truncated = true

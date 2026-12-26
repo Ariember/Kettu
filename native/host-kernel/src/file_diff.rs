@@ -3,6 +3,7 @@
 use crate::diff::{
     DIFF_MAX_LINES, DiffLineOpType as Op, MyersDiffOptions, common_edges, diff_lines_myers_ops,
 };
+use crate::js_text::utf16_len;
 use napi::{Env, Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 use serde::Serialize;
@@ -10,17 +11,18 @@ use std::ops::Range;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PreviewLine<'a> {
+struct PreviewLine {
     old_line: Option<usize>,
     new_line: Option<usize>,
-    text: &'a str,
+    start: usize,
+    end: usize,
 }
 
 #[derive(Serialize)]
-struct FileDiffPreview<'a> {
+struct FileDiffPreview {
     additions: usize,
     deletions: usize,
-    hunks: Vec<Vec<PreviewLine<'a>>>,
+    hunks: Vec<Vec<PreviewLine>>,
     truncated: bool,
 }
 
@@ -54,8 +56,8 @@ impl Task for FileDiffTask {
     type JsValue = Option<String>;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        // Serialize borrowed slices here to avoid thousands of N-API property
-        // writes on the event loop for a large insertion.
+        // Only offsets cross back to JS. Escaped line contents can otherwise
+        // dwarf the byte budget before the host can redact and truncate them.
         self.preview()
             .map(|preview| serde_json::to_string(&preview))
             .transpose()
@@ -67,8 +69,26 @@ impl Task for FileDiffTask {
     }
 }
 
+// Consume each source in order. The offsets index the original JS strings,
+// including both characters of CRLF between lines, just like str::lines.
+fn line_spans(text: &str) -> impl Iterator<Item = (usize, Range<usize>)> {
+    let mut offset = 0;
+    text.split_inclusive('\n')
+        .map(move |line| {
+            let start = offset;
+            offset += utf16_len(line);
+            let ending = if line.ends_with("\r\n") {
+                2
+            } else {
+                usize::from(line.ends_with('\n'))
+            };
+            start..offset - ending
+        })
+        .enumerate()
+}
+
 impl FileDiffTask {
-    fn preview(&self) -> Option<FileDiffPreview<'_>> {
+    fn preview(&self) -> Option<FileDiffPreview> {
         // As in the Files pane, CRLF and LF compare equal and a final LF ends a line.
         let old: Vec<_> = self.before.lines().collect();
         let new: Vec<_> = self.after.lines().collect();
@@ -114,6 +134,8 @@ impl FileDiffTask {
         }
 
         let (mut a, mut b) = (skip, skip);
+        let mut before = line_spans(&self.before);
+        let mut after = line_spans(&self.after);
         let mut cursor = 0;
         let mut remaining = self.max_lines;
         for range in ranges {
@@ -127,7 +149,12 @@ impl FileDiffTask {
                     preview.truncated = true;
                     break;
                 }
-                let text = if *op == Op::Insert { new[b] } else { old[a] };
+                let (_, span) = if *op == Op::Insert {
+                    after.find(|(index, _)| *index == b)
+                } else {
+                    before.find(|(index, _)| *index == a)
+                }
+                .expect("diff ops reference increasing source lines");
                 let old_line = (*op != Op::Insert).then(|| {
                     a += 1;
                     a
@@ -139,7 +166,8 @@ impl FileDiffTask {
                 lines.push(PreviewLine {
                     old_line,
                     new_line,
-                    text,
+                    start: span.start,
+                    end: span.end,
                 });
                 remaining -= 1;
             }
@@ -178,6 +206,19 @@ mod tests {
     }
 
     #[test]
+    fn spans_index_the_original_js_text_without_serializing_source_lines() {
+        assert_eq!(
+            line_spans("a\u{1f4ac}\r\n\n\u{754c}\nend\r").collect::<Vec<_>>(),
+            vec![(0, 0..3), (1, 5..5), (2, 6..7), (3, 8..12)]
+        );
+        let prefix = "\u{1b}".repeat(1024 * 1024);
+        let mut input = task(&format!("{prefix}a"), &format!("{prefix}b"));
+        let output = input.compute().unwrap().unwrap();
+        assert!(output.len() < 256);
+        assert_eq!(input.preview().unwrap().hunks[0][0].end, prefix.len() + 1);
+    }
+
+    #[test]
     fn folds_only_gaps_larger_than_both_contexts_and_preserves_both_offsets() {
         let start = "head\n".repeat(100);
         let near = "near\n".repeat(6);
@@ -193,16 +234,16 @@ mod tests {
         assert_eq!(first.len(), 15);
         assert_eq!(first[0].old_line, Some(98));
         assert_eq!((first[3].old_line, first[3].new_line), (None, Some(101)));
-        assert_eq!(first[10].text, "old");
+        assert_eq!(&before[first[10].start..first[10].end], "old");
         assert_eq!((first[10].old_line, first[10].new_line), (Some(107), None));
-        assert_eq!(first[11].text, "new");
+        assert_eq!(&after[first[11].start..first[11].end], "new");
         let second = &diff.hunks[1];
         assert_eq!(second.len(), 7);
         assert_eq!(
             (second[0].old_line, second[0].new_line),
             (Some(112), Some(113))
         );
-        assert_eq!(second[3].text, "last");
+        assert_eq!(&before[second[3].start..second[3].end], "last");
         assert_eq!(second[6].new_line, Some(118));
         assert!(!diff.truncated);
 

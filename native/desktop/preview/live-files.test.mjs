@@ -1932,6 +1932,24 @@ export async function verifyLiveFiles(FilesService) {
         ],
       })
       assert.equal(sparse.truncated, false)
+      diffPayload.oldText = '\ud800'
+      diffPayload.newText = '\ud801'
+      await assert.rejects(extSend('diff', { path: 'src/a.ts' }), { code: 'request_failed' })
+      diffPayload.oldText = '😀\r\n\r\n旧\r\n尾'
+      diffPayload.newText = '😀\n\n新😀\n尾\n'
+      const mixedText = await extSend('diff', { path: 'src/a.ts' })
+      assert.deepEqual(
+        mixedText.hunks[0].lines.map((line) => line.text),
+        ['😀', '', '旧', '新😀', '尾'],
+      )
+      const longLine = '\u001b'.repeat(1024 * 1024)
+      diffPayload.oldText = longLine + 'a'
+      diffPayload.newText = longLine + 'b'
+      const escaped = await extSend('diff', { path: 'src/a.ts' })
+      assert.equal(escaped.additions, 1)
+      assert.equal(escaped.deletions, 1)
+      assert.equal(escaped.truncated, true)
+      assert.deepEqual(escaped.hunks, [])
       diffPayload.oldText = null
       diffPayload.newText = 'insert\n'.repeat(2_500)
       const inserted = await extSend('diff', { path: 'src/a.ts' })
