@@ -406,11 +406,21 @@ export async function verifyLiveDiagnostics(LiveDiagnostics) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(join(import.meta.dirname, 'live-diagnostics.ts'), {
+  const { createServer } = await import('vite')
+  const server = await createServer({
+    root: import.meta.dirname,
+    configFile: false,
+    server: { middlewareMode: true, watch: null },
     resolve: { alias: { '@shared': resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
   })
-  await verifyLiveDiagnostics(module.LiveDiagnostics)
-  console.log('Live diagnostics checks passed.')
+  try {
+    const { LiveDiagnostics } = await server.ssrLoadModule(
+      join(import.meta.dirname, 'live-diagnostics.ts'),
+    )
+    await verifyLiveDiagnostics(LiveDiagnostics)
+    console.log('Live diagnostics checks passed.')
+  } finally {
+    await server.close()
+  }
 }
