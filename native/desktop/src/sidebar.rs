@@ -870,18 +870,19 @@ fn icon_btn(
     radius: f32,
     glyph: &'static str,
     glyph_size: f32,
-    label: &'static str,
+    label: impl Into<SharedString>,
     fg: Hsla,
     hover_bg: Hsla,
     t: Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     let focus_bg = t.c("control-on-tint");
     row()
         .id(id)
         .relative()
         .group("sidebar-tool")
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .w(px(size.0))
         .h(px(size.1))
         .rounded(px(radius))
@@ -892,7 +893,7 @@ fn icon_btn(
         .tab_stop(true)
         .focus_visible(move |s| s.bg(focus_bg))
         .hover(move |s| s.text_color(t.c("shell-ink")))
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(hover_tint(hover_bg, radius, 120., t))
         .child(
             icon(glyph, glyph_size, fg)
@@ -4377,6 +4378,69 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn sidebar_remote_access_status(&self) -> (SharedString, bool) {
+        let t = self.theme;
+        let devices = self
+            .live_hosts
+            .incoming
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.devices.as_slice())
+            .unwrap_or_default();
+        let label = match devices.len() {
+            0 => SharedString::from(t.tr("Remote access", "远程访问")),
+            count if t.zh => format!("远程访问：{count} 台设备").into(),
+            1 => "Remote access: 1 device".into(),
+            count => format!("Remote access: {count} devices").into(),
+        };
+        (label, devices.iter().any(|device| device.online))
+    }
+
+    fn render_remote_access_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.is_remote_workspace() {
+            return None;
+        }
+        let t = self.theme;
+        let (label, online) = self.sidebar_remote_access_status();
+        let button = if self.settings.activity_sidebar {
+            activity_bar::remote_access_button(label, online, t)
+        } else {
+            icon_btn(
+                "sidebar-remote-access",
+                (28., 28.),
+                8.,
+                "ComputerPhoneSyncIcon",
+                16.,
+                label,
+                t.c("shell-muted"),
+                t.c("shell-hover"),
+                t,
+            )
+            .when(online, |el| {
+                let ring = BoxShadow::new(px(0.), px(0.), t.c("bg-sidebar")).spread_radius(px(1.5));
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(5.))
+                        .right(px(5.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(t.c("success"))
+                        .shadow(vec![ring]),
+                )
+            })
+        }
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_sidebar_popups(cx);
+            this.open_host_settings(window, cx);
+        }));
+        #[cfg(feature = "visual-tests")]
+        let button = crate::ui::test_target(row(), "sidebar-remote-access")
+            .flex_shrink_0()
+            .child(button);
+        Some(button)
+    }
+
     fn render_user_footer(
         &self,
         signed_in: bool,
@@ -4444,44 +4508,6 @@ impl Workbench {
                     .child(user_label),
             );
 
-        let remote_btn = icon_btn(
-            "sidebar-remote-access",
-            (28., 28.),
-            8.,
-            "ComputerPhoneSyncIcon",
-            16.,
-            t.tr("Remote access", "远程访问"),
-            muted,
-            hover_bg,
-            t,
-        )
-        .relative()
-        .when(signed_in && self.demo, |el| {
-            el.child(
-                row()
-                    .absolute()
-                    .bottom(px(4.))
-                    .right(px(4.))
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(t.c("bg-sidebar"))
-                    .justify_center()
-                    .child(div().size(px(5.5)).rounded_full().bg(t.c("success"))),
-            )
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.sidebar.close_popups();
-            this.notice(
-                this.theme.tr(
-                    "Remote device pairing is not connected in the local GPUI preview.",
-                    "本地 GPUI 预览未接入远程设备配对。",
-                ),
-                cx,
-            );
-        }));
-
-        let remote_workspace = self.is_remote_workspace();
-
         row()
             .w_full()
             .mt(m.snap(4.0))
@@ -4493,10 +4519,8 @@ impl Workbench {
             .when_some(resolved_plan_ring, |el, resolved| {
                 el.child(self.render_plan_ring_button(resolved, cx))
             })
-            .when(self.live.is_none() && !remote_workspace, |el| {
-                el.child(remote_btn)
-            })
-            .when(!remote_workspace, |el| {
+            .children(self.render_remote_access_button(cx))
+            .when(!self.is_remote_workspace(), |el| {
                 el.child(
                     icon_btn(
                         "sidebar-open-settings",

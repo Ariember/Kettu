@@ -843,6 +843,19 @@ fn activity_bar_btn(
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
 }
 
+pub(super) fn remote_access_button(label: SharedString, online: bool, t: Theme) -> Stateful<Div> {
+    activity_bar_btn("ab-remote-access", label.clone(), label, false, t)
+        .child(activity_glyph("ComputerPhoneSyncIcon", false, t))
+        .when(online, |el| {
+            el.child(render_corner_badge(
+                &ActivityBarBadge::Dot {
+                    tone: ActivityBadgeTone::Green,
+                },
+                t,
+            ))
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Workbench integration
 // ---------------------------------------------------------------------------
@@ -1702,7 +1715,7 @@ impl Workbench {
                 }))
         });
 
-        // 5. Foot group: PlanRing, demo Remote access, Account avatar, Settings
+        // 5. Foot group: PlanRing, Remote access, Account avatar, Settings
         let account_open = matches!(self.sidebar.popup, Some(SidebarPopup::Account));
         let user_label = self.account_name(params.signed_in);
         let initials = account_initials(&user_label);
@@ -1747,30 +1760,6 @@ impl Workbench {
             }
             cx.notify();
         }));
-
-        let remote_demo_btn = (self.live.is_none() && !params.remote_workspace).then(|| {
-            let label = SharedString::from(t.tr("Remote access", "远程访问"));
-            activity_bar_btn("ab-remote-access", label.clone(), label, false, t)
-                .child(activity_glyph("ComputerPhoneSyncIcon", false, t))
-                .when(params.signed_in && self.demo, |el| {
-                    el.child(render_corner_badge(
-                        &ActivityBarBadge::Dot {
-                            tone: ActivityBadgeTone::Green,
-                        },
-                        t,
-                    ))
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_sidebar_popups(cx);
-                    this.notice(
-                        this.theme.tr(
-                            "Remote device pairing is not connected in the local GPUI preview.",
-                            "本地 GPUI 预览未接入远程设备配对。",
-                        ),
-                        cx,
-                    );
-                }))
-        });
 
         let settings_btn = (!params.remote_workspace).then(|| {
             let settings_label = t.tr("Settings", "设置");
@@ -1832,7 +1821,7 @@ impl Workbench {
                     .when_some(params.resolved_plan_ring, |el, resolved| {
                         el.child(self.render_plan_ring_button_for_activity_bar(resolved, cx))
                     })
-                    .children(remote_demo_btn)
+                    .children(self.render_remote_access_button(cx))
                     .child(account_btn)
                     .children(settings_btn),
             )

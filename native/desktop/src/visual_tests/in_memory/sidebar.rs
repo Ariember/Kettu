@@ -3,6 +3,103 @@ use crate::{Message, Session, actions::Overlay};
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
 use std::time::Duration;
 
+#[test]
+fn remote_access_shortcut_opens_settings_in_both_sidebar_styles() {
+    use crate::settings::SectionId;
+
+    for (zh, dark, width, height) in CASES {
+        for activity in [false, true] {
+            let mut h = sidebar(zh, dark, width, height);
+            h.update(|app, _, cx| {
+                app.settings.activity_sidebar = activity;
+                app.live = Some(Default::default());
+                app.demo = false;
+                cx.notify();
+            });
+            h.draw();
+            let button = bounds("sidebar-remote-access").unwrap();
+            assert!(button.top() > px(height / 2.) && button.bottom() <= px(height));
+            assert_eq!(button.size.width, px(if activity { 36. } else { 28. }));
+            h.window.simulate_click(button.center(), MouseButton::Left);
+            h.draw();
+            h.read(|app, _| {
+                assert_eq!(app.overlay, Some(Overlay::Settings));
+                assert_eq!(app.settings.section, SectionId::Remote);
+                assert!(!app.layout.drawer);
+                assert!(!app.settings.remote_access);
+            });
+        }
+    }
+}
+
+#[test]
+fn remote_access_shortcut_tracks_paired_devices_before_opening_settings() {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+
+    for zh in [false, true] {
+        let mut h = sidebar(zh, false, 1280., 820.);
+        let (host, commands) = Host::fixture();
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.fixture_update(
+                json!({"op":"catalog","projects":[],"sessions":[]}),
+                window,
+                cx,
+            );
+        });
+        let status = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|line| match line.request {
+                Request::Service {
+                    service: "hosting",
+                    token,
+                    data,
+                } => {
+                    assert_eq!(line.id, 0);
+                    assert_eq!(data, json!({"action":"status"}));
+                    Some(token)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(status.len(), 1);
+        let phone = json!({"id":"phone","name":"Phone","platform":"ios","online":false});
+        let mut pc = json!({"id":"pc","name":"PC","platform":"win32","online":true});
+        let both = json!([phone, pc]);
+        pc["online"] = json!(false);
+        let t = h.read(|app, _| app.theme);
+        let none = t.tr("Remote access", "远程访问");
+        let one = t.tr("Remote access: 1 device", "远程访问：1 台设备");
+        let two = t.tr("Remote access: 2 devices", "远程访问：2 台设备");
+        for (revision, devices, expected, online) in [
+            (1, json!([]), none, false),
+            (2, json!([phone]), one, false),
+            (3, both, two, true),
+            (4, json!([phone, pc]), two, false),
+        ] {
+            h.update(|app, window, cx| {
+                let token = if revision == 1 { status[0] } else { 0 };
+                app.fixture_update(
+                    json!({
+                        "op":"service","id":0,"service":"hosting","token":token,
+                        "data":{"revision":revision,"state":"off","enabled":revision > 2,"devices":devices}
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            h.draw();
+            h.read(|app, _| {
+                let (label, dot) = app.sidebar_remote_access_status();
+                assert_eq!(label.as_str(), expected);
+                assert_eq!(dot, online);
+            });
+        }
+    }
+}
+
 fn sidebar(zh: bool, dark: bool, width: f32, height: f32) -> Harness {
     let mut h = Harness::new(
         zh,

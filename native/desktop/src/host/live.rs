@@ -897,6 +897,9 @@ impl Workbench {
                     self.live.as_mut().unwrap().startup_project = None;
                 }
                 self.load_live_settings(cx);
+                if !self.is_remote_workspace() {
+                    self.load_live_hosting(cx);
+                }
                 self.ensure_session_browser_overview(cx);
                 self.sync_session_browser_focus(cx);
             }
