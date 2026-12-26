@@ -1391,10 +1391,17 @@ impl Workbench {
                 .children(self.settings.theme_background("thread", t, 0.))
                 .when(focused, |el| el.child(self.wheel_zoom_capture_layer(cx)))
                 .child(self.render_thread(index, column, window, cx));
-            if focused && available > 480. {
-                thread = thread
-                    .child(self.column_edge(false, column, available, cx))
-                    .child(self.column_edge(true, column, available, cx));
+            if focused {
+                let rail = self.render_outline_rail(index, available, column, window, cx);
+                if available > 480. {
+                    if !rail.as_ref().is_some_and(|(_, compact)| *compact) {
+                        thread = thread.child(self.column_edge(false, column, available, cx));
+                    }
+                    thread = thread.child(self.column_edge(true, column, available, cx));
+                }
+                if let Some((rail, _)) = rail {
+                    thread = thread.child(rail);
+                }
             }
             if let Some(fl) = float_layout.filter(|fl| fl.overlay) {
                 let card_h = floating_board::overlay_card_height(height);

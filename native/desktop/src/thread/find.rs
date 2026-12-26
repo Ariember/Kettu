@@ -33,6 +33,7 @@ const PREFILL_MAX_CHARS: usize = 100;
 pub(super) struct FindEntryMatch {
     pub(super) msg_ix: usize,
     pub(super) occurrences: usize,
+    preceding: usize,
 }
 
 /// Active occurrence cursor across `matches` (oldest first).
@@ -88,6 +89,7 @@ pub(crate) struct ThreadFind {
     pending_scroll_nonce: u64,
     nonce_seq: u64,
     stamp: Option<SessionStamp>,
+    dirty_from: Option<usize>,
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -340,6 +342,36 @@ impl ThreadFind {
         self.open && self.session_ix == Some(session_ix)
     }
 
+    pub(crate) fn outline_hits(
+        &self,
+        session_ix: usize,
+        range: Range<usize>,
+    ) -> Option<(usize, bool)> {
+        if !self.is_open_for(session_ix) || !self.ready || self.words.is_empty() {
+            return None;
+        }
+        let count = self.count_before(range.end) - self.count_before(range.start);
+        let active = self
+            .active_target()
+            .is_some_and(|(ix, _)| range.contains(&ix));
+        Some((count, active))
+    }
+
+    fn count_before(&self, msg_ix: usize) -> usize {
+        let slot = self.matches.partition_point(|hit| hit.msg_ix < msg_ix);
+        self.matches
+            .get(slot)
+            .map_or(self.total_occurrences, |hit| hit.preceding)
+    }
+
+    fn outline_target(&self, range: Range<usize>) -> usize {
+        let slot = self.matches.partition_point(|hit| hit.msg_ix < range.start);
+        self.matches
+            .get(slot)
+            .filter(|hit| hit.msg_ix < range.end)
+            .map_or(range.start, |hit| hit.msg_ix)
+    }
+
     pub(super) fn input_value(&self, cx: &gpui::App) -> String {
         self.input
             .as_ref()
@@ -363,12 +395,8 @@ impl ThreadFind {
     pub(super) fn resolved_global_index(&self) -> Option<usize> {
         let cur = self.cursor?;
         let entry = self.matches.get(cur.match_slot)?;
-        let mut offset = 0usize;
-        for m in self.matches.iter().take(cur.match_slot) {
-            offset += m.occurrences;
-        }
         let clamped = cur.occurrence.min(entry.occurrences.saturating_sub(1));
-        Some(offset + clamped)
+        Some(entry.preceding + clamped)
     }
 
     pub(super) fn build_find_marks(&self, session_ix: usize, t: Theme) -> Option<FindMarks> {
@@ -419,7 +447,7 @@ impl ThreadFind {
                 reveal.msg_ix += prepended;
             }
         }
-        self.stamp = None;
+        self.dirty_from = Some(self.dirty_from.map_or(from, |start| start.min(from)));
     }
 
     pub(super) fn clear_state(&mut self) {
@@ -434,6 +462,7 @@ impl ThreadFind {
         self.reveal = None;
         self.pending_scroll_nonce = 0;
         self.stamp = None;
+        self.dirty_from = None;
     }
 
     fn arm_reveal(&mut self, msg_ix: usize, occurrence: usize) {
@@ -452,7 +481,8 @@ impl ThreadFind {
         let next_stamp = SessionStamp::of(session_ix, session);
         let trimmed = raw_query.trim();
         let same_query = self.session_ix == Some(session_ix) && self.query == trimmed;
-        if same_query && self.stamp == Some(next_stamp) {
+        let dirty = self.dirty_from.take();
+        if same_query && self.stamp == Some(next_stamp) && dirty.is_none() {
             return false;
         }
 
@@ -461,16 +491,28 @@ impl ThreadFind {
         } else {
             None
         };
+        // A streaming patch replaces a suffix. Reuse only the prefix covered by
+        // both the prior stamp and all change notifications since the last frame.
+        let start = match (self.stamp, dirty) {
+            (Some(prev), Some(from)) if same_query && prev.session_ix == session_ix => {
+                from.min(prev.len).min(next_stamp.len)
+            }
+            _ => 0,
+        };
+        if !same_query {
+            self.query = trimmed.to_owned();
+            self.words = query_words(trimmed).into();
+            self.ready = query_long_enough(&self.words);
+        }
         self.session_ix = Some(session_ix);
-        self.query = trimmed.to_owned();
         self.stamp = Some(next_stamp);
-
-        let words_vec = query_words(trimmed);
-        self.ready = query_long_enough(&words_vec);
-        self.words = Arc::from(words_vec);
-        self.matches.clear();
-        self.total_occurrences = 0;
-        self.capped = false;
+        let keep = self.matches.partition_point(|hit| hit.msg_ix < start);
+        self.matches.truncate(keep);
+        self.total_occurrences = self
+            .matches
+            .last()
+            .map_or(0, |hit| hit.preceding + hit.occurrences);
+        self.capped = self.total_occurrences >= MAX_TOTAL_OCCURRENCES;
 
         if !self.ready {
             self.cursor = None;
@@ -478,7 +520,7 @@ impl ThreadFind {
             return false;
         }
 
-        for (msg_ix, msg) in session.messages.iter().enumerate() {
+        for (msg_ix, msg) in session.messages.iter().enumerate().skip(start) {
             let remaining = MAX_TOTAL_OCCURRENCES.saturating_sub(self.total_occurrences);
             if remaining == 0 {
                 self.capped = true;
@@ -492,6 +534,7 @@ impl ThreadFind {
             self.matches.push(FindEntryMatch {
                 msg_ix,
                 occurrences: occ,
+                preceding: self.total_occurrences,
             });
             self.total_occurrences += occ;
             if self.total_occurrences >= MAX_TOTAL_OCCURRENCES {
@@ -507,7 +550,7 @@ impl ThreadFind {
         }
 
         if let Some((prev_msg, prev_occ)) = prev_target
-            && let Some(slot) = self.matches.iter().position(|m| m.msg_ix == prev_msg)
+            && let Ok(slot) = self.matches.binary_search_by_key(&prev_msg, |m| m.msg_ix)
         {
             let clamped = prev_occ.min(self.matches[slot].occurrences.saturating_sub(1));
             self.cursor = Some(FindCursor {
@@ -588,7 +631,10 @@ impl ThreadFind {
 
     /// Mirrors upstream `askFindMatch`: selects a specific matching message and arms reveal.
     pub(super) fn select_message(&mut self, msg_ix: usize) -> Option<(usize, usize)> {
-        let slot = self.matches.iter().position(|m| m.msg_ix == msg_ix)?;
+        let slot = self
+            .matches
+            .binary_search_by_key(&msg_ix, |m| m.msg_ix)
+            .ok()?;
         self.cursor = Some(FindCursor {
             match_slot: slot,
             occurrence: 0,
@@ -599,6 +645,29 @@ impl ThreadFind {
 }
 
 impl Workbench {
+    pub(crate) fn reveal_outline_turn(
+        &mut self,
+        session_ix: usize,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut target = range.start;
+        if self.thread.find.is_open_for(session_ix) {
+            // A streaming reply can change between painting the rail and a click.
+            let query = self.thread.find.input_value(cx);
+            if let Some(session) = self.sessions.get(session_ix) {
+                self.thread.find.sync(session_ix, session, &query);
+            }
+            target = self.thread.find.outline_target(range);
+            if let Some(input) = self.thread.find.input.clone() {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+        }
+        self.thread.request_reveal(session_ix, target);
+        cx.notify();
+    }
+
     pub(crate) fn is_thread_find_open(&self) -> bool {
         self.page == Page::Chat && self.thread.find.is_open_for(self.active)
     }
@@ -916,6 +985,7 @@ impl Workbench {
                             this.thread.find.reveal = None;
                             this.thread.find.pending_scroll_nonce = 0;
                             this.thread.find.stamp = None;
+                            this.thread.find.dirty_from = None;
                             this.thread.selection.borrow_mut().find_marks = None;
                             cx.notify();
                         }))
@@ -999,6 +1069,77 @@ mod tests {
         session.history_revision = 1;
         session.tail_revision = 1;
         session
+    }
+
+    #[test]
+    fn outline_jump_targets_the_first_match_in_each_turn() {
+        let session = mk_session(vec![
+            Message::User("question".into()),
+            Message::Assistant("token token".into()),
+            Message::User("second".into()),
+            Message::Tool {
+                title: "Read".into(),
+                body: "token".into(),
+                info: None,
+                expanded: false,
+            },
+            Message::User("third".into()),
+        ]);
+        let mut find = ThreadFind {
+            open: true,
+            ..Default::default()
+        };
+        find.sync(1, &session, "token");
+        assert_eq!(find.outline_hits(0, 0..5), None);
+        assert_eq!(find.outline_hits(1, 0..5), Some((3, true)));
+        assert_eq!(find.outline_hits(1, 0..2), Some((2, false)));
+        assert_eq!(find.outline_hits(1, 2..4), Some((1, true)));
+        assert_eq!(find.outline_target(0..2), 1);
+        assert_eq!(find.outline_target(2..4), 3);
+        assert_eq!(find.outline_target(4..5), 4);
+        assert_eq!(find.select_message(1), Some((1, 0)));
+        assert_eq!(find.outline_hits(1, 0..2), Some((2, true)));
+        assert_eq!(find.resolved_global_index(), Some(0));
+    }
+
+    #[test]
+    fn changed_suffix_matches_a_rescan_after_merged_updates_and_capped_results() {
+        let mut session = mk_session(vec![
+            Message::User("token".into()),
+            Message::Assistant("token ".repeat(2_100)),
+            Message::Assistant("token ".repeat(2_100)),
+            Message::Assistant("token ".repeat(2_100)),
+        ]);
+        let mut find = ThreadFind {
+            open: true,
+            ..Default::default()
+        };
+        find.sync(0, &session, "token");
+        assert!(find.capped);
+        let words = find.words.clone();
+        session.messages[1] = Message::Assistant("gone".into());
+        session.messages[3] = Message::Assistant("token token".into());
+        find.on_messages_changed(0, 1, 0);
+        find.on_messages_changed(0, 3, 0);
+        find.sync(0, &session, "token");
+        assert!(Arc::ptr_eq(&words, &find.words));
+        assert!(!find.capped);
+        assert_eq!(find.outline_hits(0, 0..4), Some((2_003, true)));
+        let mut fresh = ThreadFind {
+            open: true,
+            ..Default::default()
+        };
+        fresh.sync(0, &session, "token");
+        assert_eq!(find.matches, fresh.matches);
+        assert_eq!(find.active_target(), fresh.active_target());
+        session.messages.truncate(2);
+        find.on_messages_changed(0, 2, 0);
+        find.sync(0, &session, "token");
+        assert_eq!(find.active_target(), Some((0, 0)));
+        assert_eq!(find.total_occurrences, 1);
+        find.sync(0, &session, "gone");
+        assert_eq!(find.active_target(), Some((1, 0)));
+        assert_eq!(find.total_occurrences, 1);
     }
 
     #[test]
@@ -1105,10 +1246,12 @@ mod tests {
             FindEntryMatch {
                 msg_ix: 0,
                 occurrences: 1,
+                preceding: 0,
             },
             FindEntryMatch {
                 msg_ix: 1,
                 occurrences: 1,
+                preceding: 1,
             },
         ];
         assert!(!find.sync(0, &session, "token"));

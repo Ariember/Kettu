@@ -894,7 +894,7 @@ fn dot_opacity(cell: usize, phase: f32) -> f32 {
     ((1. - 0.78 * (elapsed / 0.4).min(1.)) * 100.).round() / 100.
 }
 
-fn render_turn_dots(id: impl Into<ElementId>, t: Theme) -> AnyElement {
+pub(crate) fn render_turn_dots(id: impl Into<ElementId>, t: Theme) -> AnyElement {
     let fox = t.c("send");
     let build_grid = move |phase: f32| {
         let mut grid = col().size(px(12.)).flex_shrink_0();

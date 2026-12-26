@@ -5,6 +5,7 @@ mod index;
 mod live;
 mod outline;
 mod plugins;
+mod rail;
 mod resources;
 
 use gpui::Focusable as _;
@@ -63,6 +64,7 @@ pub(crate) struct Search {
     find: FindState,
     session_find: history_hits::SessionFindState,
     outline: OutlineState,
+    rail: rail::Rail,
     session_outline: history_hits::SessionOutlineState,
 }
 
