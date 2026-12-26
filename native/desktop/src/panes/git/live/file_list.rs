@@ -61,21 +61,21 @@ fn action(
 
 fn reveal(list: &ListState, index: usize, expanded: bool) {
     let viewport = list.viewport_bounds();
-    if let Some(row) = list.bounds_for_item(index)
-        && row.top() >= viewport.top()
-        && row.top() + px(ROW_HEIGHT) <= viewport.bottom()
-    {
-        return;
+    if let Some(row) = list.bounds_for_item(index) {
+        if row.top() >= viewport.top() && row.top() + px(ROW_HEIGHT) <= viewport.bottom() {
+            return;
+        }
+        if !expanded {
+            list.scroll_to_reveal_item(index);
+            return;
+        }
     }
-    if expanded {
-        // Revealing the entire inline diff can scroll its file name above the viewport.
-        list.scroll_to(ListOffset {
-            item_ix: index,
-            offset_in_item: px(0.),
-        });
-    } else {
-        list.scroll_to_reveal_item(index);
-    }
+    // GPUI clears height hints on first layout and every width change. Anchor
+    // unseen rows by index, and keep tall inline diffs aligned to their header.
+    list.scroll_to(ListOffset {
+        item_ix: index,
+        offset_in_item: px(0.),
+    });
 }
 
 pub(super) fn render(
