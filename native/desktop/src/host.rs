@@ -686,8 +686,13 @@ impl RemoteSession {
                 })
                 .count();
             changed_from = from + unchanged;
-            session.invalidate_messages(changed_from);
             let count = from + next.len();
+            if count < old {
+                // The new tail can be rewritten before indexes see the shorter list.
+                session.invalidate_message_history();
+            } else {
+                session.invalidate_messages(changed_from);
+            }
             session.messages.truncate(changed_from);
             session.messages.extend(next.into_iter().skip(unchanged));
             if old != count {
@@ -2010,6 +2015,58 @@ mod tests {
     }
 
     #[test]
+    fn thread_truncation_invalidates_cached_prefix_before_tail_rewrite() {
+        let (mut state, mut session) = thread();
+        let row = |kind: &str, key: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind": kind, "anchor": key, "text": key
+            }))
+            .unwrap()
+        };
+        let frame = |from, rows| ThreadFrame {
+            from,
+            rows,
+            append: None,
+            running: true,
+            more: false,
+        };
+        let initial = frame(
+            0,
+            vec![
+                row("user", "u1"),
+                row("assistant", "a1"),
+                row("user", "u2"),
+                row("assistant", "a2"),
+            ],
+        );
+        state.apply_thread(&mut session, initial, true).unwrap();
+        let history = session.history_revision;
+
+        let cut = frame(2, vec![row("user", "u2")]);
+        let change = state.apply_thread(&mut session, cut, true).unwrap();
+        assert_eq!(change.from, 3);
+        assert_eq!(session.messages.len(), 3);
+        assert_ne!(session.history_revision, history);
+
+        let after_cut = session.history_revision;
+        let tail = session.tail_revision;
+        let rewrite = frame(
+            2,
+            vec![
+                row("assistant", "continued"),
+                row("user", "u3"),
+                row("assistant", "a3"),
+            ],
+        );
+        let change = state.apply_thread(&mut session, rewrite, true).unwrap();
+        assert_eq!(change.from, 2);
+        assert_eq!(session.history_revision, after_cut);
+        assert_ne!(session.tail_revision, tail);
+        assert_eq!(session.messages[2], Message::Assistant("continued".into()));
+        assert_eq!(session.messages[3], Message::User("u3".into()));
+    }
+
+    #[test]
     fn thread_append_merges_tail_and_trailing_rows_safely() {
         let (mut state, mut session) = thread();
         let mut baseline = SessionInsights::default();
@@ -2066,6 +2123,8 @@ mod tests {
         assert!(baseline.seen_finished_thought_anchors.is_empty());
 
         // Fast-path streaming append onto Thinking block preserves expanded state and anchor.
+        let history = session.history_revision;
+        let tail = session.tail_revision;
         let stream_frame: Response = serde_json::from_value(serde_json::json!({
             "v": 1,
             "op": "thread",
@@ -2112,6 +2171,8 @@ mod tests {
             .unwrap();
         assert_eq!(change.from, 1);
         assert_eq!(change.prepended, 0);
+        assert_eq!(session.history_revision, history);
+        assert_ne!(session.tail_revision, tail);
         assert_eq!(state.anchors[1].as_deref(), Some("t1"));
         assert_eq!(
             apply_thoughts(&mut baseline, &session, &state.anchors, from, true, false),
@@ -2172,6 +2233,7 @@ mod tests {
             .unwrap();
         assert_eq!(change.from, 1);
         assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.history_revision, history);
         assert_eq!(state.anchors[2].as_deref(), Some("a1"));
         assert_eq!(session.messages[2], Message::Assistant("Reply".into()));
         assert_eq!(
@@ -2205,6 +2267,73 @@ mod tests {
         );
         assert_eq!(session.messages[2], Message::Assistant("Reply".into()));
         assert!(session.running);
+    }
+
+    #[test]
+    fn cross_row_append_selects_only_the_latest_finished_thought_once() {
+        let (mut state, mut session) = thread();
+        let mut baseline = SessionInsights::default();
+        let thought = |anchor: &str, body: &str| WireRow {
+            anchor: Some(anchor.into()),
+            message: WireMessage::Tool {
+                title: "Thinking".into(),
+                body: body.into(),
+                info: None,
+            },
+        };
+        let frame = |from, rows, append| ThreadFrame {
+            from,
+            rows,
+            append,
+            running: true,
+            more: false,
+        };
+        let initial = frame(
+            0,
+            vec![thought("old", "First"), thought("tail", "Second")],
+            None,
+        );
+        state.apply_thread(&mut session, initial, true).unwrap();
+        assert_eq!(
+            apply_thoughts(&mut baseline, &session, &state.anchors, 0, false, false),
+            None
+        );
+        assert!(baseline.seen_finished_thought_anchors.contains("old"));
+        assert!(!baseline.seen_finished_thought_anchors.contains("tail"));
+
+        // The append skips over the unchanged tail, which finishes alongside a new thought.
+        let append = stream::ThreadAppend {
+            index: 0,
+            kind: stream::AppendKind::Thinking,
+            anchor: Some("old".into()),
+            base_bytes: "First".len(),
+            text: "!".into(),
+        };
+        let suffix = || vec![thought("new", "Third"), thought("live", "Fourth")];
+        let from = session.messages.len();
+        assert!(append.index < from - 1);
+        let change = state
+            .apply_thread(&mut session, frame(from, suffix(), Some(append)), true)
+            .unwrap();
+        assert_eq!(change.from, 0);
+        assert_eq!(
+            apply_thoughts(&mut baseline, &session, &state.anchors, from, true, false),
+            Some(("new".into(), "Third".into()))
+        );
+        assert!(baseline.seen_finished_thought_anchors.contains("tail"));
+        assert!(!baseline.seen_finished_thought_anchors.contains("live"));
+
+        // The append's base length is single-use, so replay the merged snapshot.
+        let mut replay = vec![thought("old", "First!"), thought("tail", "Second")];
+        replay.extend(suffix());
+        let change = state
+            .apply_thread(&mut session, frame(0, replay, None), true)
+            .unwrap();
+        assert_eq!(change.from, 4);
+        assert_eq!(
+            apply_thoughts(&mut baseline, &session, &state.anchors, 0, true, false),
+            None
+        );
     }
 
     #[test]

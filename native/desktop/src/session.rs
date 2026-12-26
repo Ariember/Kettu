@@ -702,11 +702,14 @@ impl Session {
         )
     }
 
-    /// Call before replacing a suffix. Appends are tracked by length, while
-    /// a rewrite before the tail invalidates the cached prefix of a search.
+    pub(crate) fn invalidate_message_history(&mut self) {
+        self.history_revision = self.history_revision.wrapping_add(1);
+    }
+
+    /// Call before rewriting or extending a suffix. Appends are tracked by length.
     pub(crate) fn invalidate_messages(&mut self, from: usize) {
         if from < self.messages.len().saturating_sub(1) {
-            self.history_revision = self.history_revision.wrapping_add(1);
+            self.invalidate_message_history();
         } else if from < self.messages.len() {
             self.tail_revision = self.tail_revision.wrapping_add(1);
         }
