@@ -44,7 +44,7 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 - [x] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
 - [x] Connect [desktop services](./native/desktop/README.md#desktop-services) in `--live`. Check usage, save preferences, manage the Kettu account, run a terminal, edit project files and review or commit Git changes.
 - [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows.
-- [x] Preview one WebView2 page per local Windows chat with agent control and manual takeover.
+- [x] Browse multiple WebView2 tabs in local Windows chats with agent control and manual takeover.
 
 #### Desktop integration with [upstream 0519d4c9b](https://github.com/KettuAI/Kettu/commit/0519d4c9b)
 

@@ -79,6 +79,8 @@ export interface LoadOutcome {
 }
 
 export interface BrowserCdpDeps {
+  /** Confirm plain input edits in the built-in view before skipping a full navigation wait. */
+  verifyInput?: boolean
   /** The agent's tab in the session's browser, which its calls act on; null when none is open. */
   tab(sessionId: string): string | null
   /** A tab's CDP target (Electron WebContents or external CdpTarget), or null when unavailable. */
@@ -215,6 +217,7 @@ interface Snapshot {
 
 interface PageState {
   nav: number
+  requestsStarted: number
   loading: boolean
   inFlight: Set<string>
   console: ConsoleMessage[]
@@ -819,6 +822,7 @@ export class BrowserCdp {
     const target = asCdpTarget(source)
     const page: PageState = {
       nav: 0,
+      requestsStarted: 0,
       loading: false,
       inFlight: new Set(),
       console: [],
@@ -1361,6 +1365,7 @@ export class BrowserCdp {
           params.redirectResponse && typeof params.redirectResponse === 'object'
             ? (params.redirectResponse as Record<string, unknown>)
             : null
+        page.requestsStarted++
         page.inFlight.add(id)
         const existing = this.lastRequest(page, id)
         if (existing) {
@@ -1634,6 +1639,7 @@ export class BrowserCdp {
     page: PageState,
     text: string,
     approvedOrigin?: string | null,
+    inputConfirmed = false,
   ): Promise<BrowserCallResult> {
     // A popup the action opened becomes the agent's tab, and the result is that tab's. Its first
     // request shows on the opener too and never ends there, so the opener is not waited for.
@@ -1644,7 +1650,7 @@ export class BrowserCdp {
       const now = this.deps.tab(sessionId)
       return held !== null && now !== null && now !== held ? now : null
     }
-    await this.settle(sessionId, page, () => moved() !== null)
+    if (!inputConfirmed) await this.settle(sessionId, page, () => moved() !== null)
     const now = moved()
     const switched = now !== null
     if (switched && ctx && ctx.sessionId === sessionId) ctx.tabId = now
@@ -1982,6 +1988,7 @@ export class BrowserCdp {
     const backend = this.resolveRef(page, String(args.ref ?? ''))
     const text = String(args.text ?? '')
     const slowly = args.slowly === true
+    const { nav, requestsStarted } = page
     this.deps.acted?.(sessionId, await this.centre(sessionId, backend), false)
     await this.send(sessionId, 'DOM.focus', { backendNodeId: backend })
     const { object } = await this.send<{ object: { objectId?: string } }>(
@@ -2019,10 +2026,40 @@ export class BrowserCdp {
       await this.send(sessionId, 'Input.insertText', { text })
     }
     if (args.submit === true) await this.pressKey(sessionId, 'Enter')
+    let confirmed = false
+    const quiet = () =>
+      page.nav === nav &&
+      page.requestsStarted === requestsStarted &&
+      !page.loading &&
+      page.inFlight.size === 0
+    if (this.deps.verifyInput && !slowly && !args.submit && object?.objectId && quiet()) {
+      // Give input handlers a poll interval, including requests that already completed.
+      await sleep(POLL_MS)
+      if (quiet()) {
+        const check = await this.send<{ result?: { value?: boolean } }>(
+          sessionId,
+          'Runtime.callFunctionOn',
+          {
+            objectId: object.objectId,
+            functionDeclaration: `function (expected) {
+              return this.isConnected && document.activeElement === this &&
+                (this instanceof HTMLTextAreaElement ||
+                  (this instanceof HTMLInputElement && this.type === 'text')) &&
+                this.value === expected
+            }`,
+            arguments: [{ value: text }],
+            returnByValue: true,
+          },
+        ).catch(() => null)
+        confirmed = check?.result?.value === true && quiet()
+      }
+    }
     return this.afterAction(
       sessionId,
       page,
       `Typed ${JSON.stringify(text.length > 60 ? `${text.slice(0, 60)}…` : text)} into ${describe(args, 'the element')}${args.submit === true ? ' and pressed Enter' : ''}.`,
+      undefined,
+      confirmed,
     )
   }
 

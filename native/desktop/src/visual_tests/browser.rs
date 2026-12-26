@@ -52,21 +52,34 @@ pub(super) async fn exercise(
         data
     };
     assert_eq!(expect_action("navigate")["url"], "a");
-    let push = |op: &str, control: &str, cx: &mut AsyncWindowContext| {
+    let push = |generation: u64, op: &str, control: &str, cx: &mut AsyncWindowContext| {
         cx.update(|window,cx|view.update(cx,|app,cx|{
-            let frame=json!({"event":"builtinBrowser","generation":1,"op":op,"control":control,"seq":1});
+            let frame=json!({"event":"builtinBrowser","generation":generation,"title":format!("Page {generation}"),"op":op,"control":control,"seq":1});
             assert!(app.receive_session_browser(id,0,&Ok(frame),window,cx));
         }))
     };
-    push("create", "", cx)?;
-    push("state", "agent", cx)?;
+    push(1, "create", "", cx)?;
+    push(1, "state", "agent", cx)?;
     frame(path, "browser-agent", cx).await?;
     hit("builtin-takeOver", cx).await?;
     expect_action("takeOver");
-    push("state", "you", cx)?;
+    push(1, "state", "you", cx)?;
     frame(path, "browser-user", cx).await?;
     hit("builtin-handBack", cx).await?;
     expect_action("handBack");
-    push("close", "", cx)?;
+    hit("builtin-new", cx).await?;
+    assert_eq!(expect_action("new")["generation"], 1);
+    push(2, "create", "", cx)?;
+    push(2, "state", "private", cx)?;
+    frame(path, "browser-tabs", cx).await?;
+    hit("builtin-tab-0", cx).await?;
+    wait_for_frame("tab selected", cx).await?;
+    hit("builtin-close", cx).await?;
+    assert_eq!(expect_action("close")["generation"], 1);
+    push(1, "close", "", cx)?;
+    wait_for_frame("neighbor selected", cx).await?;
+    hit("builtin-share", cx).await?;
+    assert_eq!(expect_action("share")["generation"], 2);
+    push(2, "close", "", cx)?;
     Ok(())
 }

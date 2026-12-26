@@ -451,7 +451,7 @@ The built-in page follows the panel size. It blocks popups, file pickers, downlo
 
 ## Tabs
 
-The built-in browser has one page per chat. Reuse it with \`browser_navigate\`. Only the user can share a private page from the panel. The agent may close a page it opened. On an external browser, \`browser_tabs\` also supports opening and selecting tabs.
+Use \`browser_tabs\` to list, open, select or close tabs. In the built-in browser, each tab has its own private storage. Your selection is independent of the panel. Only the user can share a private tab. You can close tabs you opened. Take a fresh snapshot after switching tabs before using element refs.
 
 Prefer reusing your active tab with \`browser_navigate\` across checks rather than opening extra tabs with \`browser_tabs(action: "new")\`. Keep tabs the user should view or interact with (such as a running dev server preview, a page waiting for user sign-in or review, or a page the user asked you to open). Close temporary verification, self-check, or screenshot tabs with \`browser_tabs(action: "close")\` before finishing so tabs do not pile up, especially in the user's desktop browser \`Kettu\` tab group. Never close user-shared tabs unless disconnecting them is needed.
 

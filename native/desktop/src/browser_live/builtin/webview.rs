@@ -181,7 +181,7 @@ impl Endpoint {
 fn run(rx: mpsc::Receiver<Command>, out: mpsc::SyncSender<Reply>) {
     let folder = tempfile::Builder::new().prefix("kettu-web-").tempdir();
     let mut env = None;
-    let mut tabs = HashMap::<usize, Tab>::new();
+    let mut tabs = HashMap::<(usize, u64), Tab>::new();
     loop {
         loop {
             let cmd = match rx.try_recv() {
@@ -196,6 +196,7 @@ fn run(rx: mpsc::Receiver<Command>, out: mpsc::SyncSender<Reply>) {
                 generation: cmd.generation,
                 out: out.clone(),
             };
+            let key = (cmd.id, cmd.generation);
             if op == "create" {
                 if env.is_none() {
                     env = folder
@@ -208,24 +209,21 @@ fn run(rx: mpsc::Receiver<Command>, out: mpsc::SyncSender<Reply>) {
                     .zip(cmd.surface)
                     .and_then(|(env, surface)| Tab::open(env, surface, ep.clone()).ok());
                 if let Some(tab) = tab {
-                    tabs.insert(cmd.id, tab);
+                    tabs.insert(key, tab);
                     ep.reply(json!({"seq":seq}), None);
                 } else {
                     ep.fail(seq);
                 }
                 continue;
             }
-            let Some(tab) = tabs
-                .get_mut(&cmd.id)
-                .filter(|t| t.endpoint.generation == cmd.generation)
-            else {
+            let Some(tab) = tabs.get_mut(&key) else {
                 if seq != 0 {
                     ep.fail(seq)
                 }
                 continue;
             };
             if op == "close" {
-                tabs.remove(&cmd.id);
+                tabs.remove(&key);
             } else if tab.command(op, seq, &cmd.data).is_err() {
                 ep.fail(seq);
             }
@@ -291,6 +289,7 @@ struct Tab {
     allowed: Rc<RefCell<Option<String>>>,
     pending: Rc<Cell<u64>>,
     visible: bool,
+    agent: bool,
     bounds: RECT,
     shared: Rc<Cell<bool>>,
 }
@@ -389,6 +388,7 @@ impl Tab {
             allowed: Default::default(),
             pending: Default::default(),
             visible: true,
+            agent: false,
             bounds: RECT::default(),
             shared: Default::default(),
         };
@@ -411,7 +411,9 @@ impl Tab {
                 self.controller.SetBounds(bounds)?;
                 self.bounds = bounds;
             }
-            let visible = IsWindowVisible(hwnd).as_bool();
+            // WebView2 drops CDP pointer input when its renderer is hidden. Keep
+            // the agent's renderer active without showing the backing HWND.
+            let visible = self.agent || IsWindowVisible(hwnd).as_bool();
             if visible != self.visible {
                 self.controller.SetIsVisible(visible)?;
                 self.visible = visible;
@@ -604,13 +606,15 @@ impl Tab {
         Ok(())
     }
 
-    fn command(&self, op: &str, seq: u64, data: &Value) -> webview2_com::Result<()> {
+    fn command(&mut self, op: &str, seq: u64, data: &Value) -> webview2_com::Result<()> {
         let ep = self.endpoint.clone();
         unsafe {
             match op {
                 "ownership" => {
                     self.shared.set(data["shared"] == true);
-                    let _ = EnableWindow(self.window.0, data["agent"] != true);
+                    self.agent = data["agent"] == true;
+                    let _ = EnableWindow(self.window.0, !self.agent);
+                    self.sync()?;
                 }
                 "cdp" => {
                     let method = data["method"]
@@ -690,6 +694,32 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    // Only the opt-in live check provides a pipe. The test never starts an agent.
+    #[test]
+    #[ignore = "WebView2 pipe for preview/check-browser-agent.mjs"]
+    fn browser_agent_pipe() {
+        if std::env::var_os("KETTU_BROWSER_TEST_PIPE").is_none() {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded::<CommandLine>(128);
+        let worker = Worker::start(tx.downgrade());
+        let replies = thread::spawn(move || {
+            while let Ok(reply) = rx.recv_blocking() {
+                println!("KETTU_REPLY {}", serde_json::to_string(&reply).unwrap());
+            }
+        });
+        for line in std::io::stdin().lines() {
+            let mut frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let id = frame["id"].as_u64().unwrap() as usize;
+            let data = frame["data"].take();
+            let generation = data["generation"].as_u64().unwrap();
+            assert!(worker.send(id, generation, Some(Surface::default()), data));
+        }
+        drop(worker);
+        drop(tx);
+        replies.join().unwrap();
+    }
+
     #[test]
     fn builtin_browser_limits_navigation_and_devtools() {
         assert_eq!(
@@ -753,9 +783,14 @@ mod tests {
         });
         let (tx, rx) = async_channel::bounded::<CommandLine>(128);
         let worker = Worker::start(tx.downgrade());
-        let send = |id, seq, mut data: Value| {
+        let send = |generation: u64, seq, mut data: Value| {
+            let id = if generation == 3 {
+                1
+            } else {
+                generation as usize
+            };
             data["seq"] = json!(seq);
-            assert!(worker.send(id, id as u64, Some(Surface::default()), data));
+            assert!(worker.send(id, generation, Some(Surface::default()), data));
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 assert!(Instant::now() < deadline, "timeout on command {seq}");
@@ -763,7 +798,7 @@ mod tests {
                     let Request::Service { data, .. } = cmd.request else {
                         panic!()
                     };
-                    if cmd.id == id && data["seq"] == seq {
+                    if cmd.id == id && data["generation"] == generation && data["seq"] == seq {
                         assert!(
                             data["error"].is_null(),
                             "command {seq} failed: {}",
@@ -779,11 +814,11 @@ mod tests {
         let cdp = |id, seq, method: &str, params: Value| {
             send(id, seq, json!({"op":"cdp","method":method,"params":params}))["value"].clone()
         };
-        for id in [1, 2] {
+        for id in [1, 2, 3] {
             send(id, 1, json!({"op":"create"}));
             assert!(worker.send(
+                if id == 3 { 1 } else { id as usize },
                 id,
-                id as u64,
                 None,
                 json!({"op":"ownership","shared":true,"agent":true})
             ));
@@ -812,11 +847,35 @@ mod tests {
                 json!({"expression":"localStorage.setItem('test','value');document.querySelector('input').focus()"}),
             );
             cdp(id, 7, "Input.insertText", json!({"text":"Kettu"}));
-            let result = cdp(
+            let position = cdp(
                 id,
                 8,
                 "Runtime.evaluate",
-                json!({"expression":"document.querySelector('button').click(); document.title"}),
+                json!({
+                    "expression":"(()=>{const r=document.querySelector('button').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()",
+                    "returnByValue":true
+                }),
+            );
+            let point = &position["result"]["value"];
+            for (seq, kind, buttons) in [
+                (11, "mouseMoved", 0),
+                (12, "mousePressed", 1),
+                (13, "mouseReleased", 0),
+            ] {
+                cdp(
+                    id,
+                    seq,
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type":kind,"x":point[0],"y":point[1],"button":"left","buttons":buttons,"clickCount":1
+                    }),
+                );
+            }
+            let result = cdp(
+                id,
+                14,
+                "Runtime.evaluate",
+                json!({"expression":"document.title"}),
             );
             assert_eq!(result["result"]["value"], "Kettu");
             let image = cdp(id, 9, "Page.captureScreenshot", json!({"format":"jpeg"}));
@@ -825,6 +884,14 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         server_thread.join().unwrap();
         worker.close(1, 1);
+        let title = cdp(
+            3,
+            10,
+            "Runtime.evaluate",
+            json!({"expression":"document.title"}),
+        );
+        assert_eq!(title["result"]["value"], "Kettu");
+        worker.close(1, 3);
         worker.close(2, 2);
     }
 }

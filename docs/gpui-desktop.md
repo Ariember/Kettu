@@ -2,7 +2,7 @@
 
 Development and releases on `main` · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md) · [Remaining desktop work](../ROADMAP.md#native-desktop-interface-on-main)
 
-The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Beyond local chat, `--live` connects the main workbench pages (Overview, Tasks, Artifacts, Routines, Marketplace, Workflows, Bots, Remote Desktop, Usage and Settings), project and worktree tools (Files, Git & PRs, Diff, Terminal) and the Board, Artifacts, Deck, Devices and Swarm side panels. Local Windows chats also support a single WebView2 page that the agent can operate.
+The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Beyond local chat, `--live` connects the main workbench pages (Overview, Tasks, Artifacts, Routines, Marketplace, Workflows, Bots, Remote Desktop, Usage and Settings), project and worktree tools (Files, Git & PRs, Diff, Terminal) and the Board, Artifacts, Deck, Devices and Swarm side panels. Local Windows chats also support multiple WebView2 tabs that the agent can operate.
 
 ## Run the desktop
 
@@ -123,9 +123,11 @@ Use the [light](../assets/workbench-light.webp) and [dark](../assets/workbench-d
 
 After the first message in a local chat, open **Browser** in the side panel and enter an HTTP or HTTPS URL. Select **Share with agent** to let the agent work on a page you opened. With the built-in target selected, `browser_navigate` can also create a shared page. Use **Take over** and **Hand back** to switch control. F6 returns focus to the workbench. Closing the page ends its private profile. Hiding the panel keeps the page open.
 
-The panel uses a dedicated WebView2 environment with separate InPrivate profiles. Top-level navigation stays on the current origin until a new address is explicitly requested. Popups, file pickers, downloads, viewport emulation, remote workspaces and isolated Bot work sessions are unsupported. The browser is separate from offline HTML cards and plugin views.
+Use **+** to open another tab. Selecting a tab in the panel leaves the agent on its own tab. The agent can list and select shared tabs, open new ones and close only those it opened. Each tab has its own InPrivate profile in a dedicated WebView2 environment. Switching tabs preserves forms and history, while cookies and site storage stay separate. Top-level navigation stays on the current origin until a new address is explicitly requested. Popups, file pickers, downloads, viewport emulation, remote workspaces and isolated Bot work sessions are unsupported. The browser is separate from offline HTML cards and plugin views.
 
-From `native/desktop`, run `cargo test --locked --bin kettu-desktop -- browser_live:: --include-ignored --test-threads=1` for the hidden WebView2 loopback fixture. With the `visual-tests` feature, use `--empty --capture-browser DIR` for the isolated toolbar and takeover checks.
+From `native/desktop`, run `cargo test --locked --bin kettu-desktop -- browser_live:: --include-ignored --test-threads=1` for the hidden WebView2 loopback fixture. With the `visual-tests` feature, use `--empty --capture-browser DIR` for the isolated toolbar, tab switching and takeover checks.
+
+To run an optional live check on Windows, compile the desktop test binary with `cargo test --locked --bin kettu-desktop --no-run` and pass the printed executable path to `node preview/check-browser-agent.mjs --codex <path>`. This uses the local Codex login and consumes model quota. It creates a temporary project and profile, grants one-time approvals for the fixture's browser tools and checks two random codes from a loopback server using the native WebView2 worker. It does not drive the GPUI window.
 
 ## Performance and release checks
 

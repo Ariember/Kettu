@@ -745,7 +745,7 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_tabs',
     title: 'Tabs',
     description:
-      'The native built-in browser supports listing its single tab and closing an agent-opened tab. Other browsers can also open or select tabs. Your other ' +
+      'List, open, select or close tabs. In the built-in browser only agent-opened tabs may be closed by tools. Your other ' +
       'browser tools act on your current tab; a tab you open or switch to becomes it, and a tab ' +
       'the user selects does not. Prefer reusing your active tab with browser_navigate instead ' +
       'of opening extra tabs with action "new". Keep tabs the user should view or interact with ' +

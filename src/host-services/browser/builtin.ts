@@ -1,7 +1,7 @@
-// One WebView2 page per local desktop session. The native side owns COM and
+// The user and agent select tabs independently. The native side owns COM and
 // window layout. Only a session-bound, explicitly shared page is a CDP target.
 import { normalizeBrowserAddress } from '@shared/browser-address'
-import type { BrowserCallResult, BrowserToolName } from '@shared/browser'
+import { MAX_SESSION_TABS, type BrowserCallResult, type BrowserToolName } from '@shared/browser'
 import { CONTROL_WAIT_MS, SurfaceControls, type SurfaceControl } from '@shared/control'
 import { BrowserCdp, ToolFailure, type LoadOutcome } from './cdp'
 import { originOf, type BrowserOrigins } from './origins'
@@ -35,6 +35,8 @@ class Page implements CdpTarget {
   canGoBack = false
   canGoForward = false
   readonly pending = new Map<number, Pending>()
+  ownership = ''
+  lastState = ''
   private sequence = 0
   private readonly listeners = new Set<CdpMessageListener>()
 
@@ -136,6 +138,8 @@ class Page implements CdpTarget {
 }
 
 export class BuiltinBrowser {
+  private readonly tabs = new Map<string, Page[]>()
+  // Only the agent's current tab is attached to CDP.
   private readonly pages = new Map<string, Page>()
   private readonly byId = new Map<string, Page>()
   private readonly busy = new Map<string, symbol>()
@@ -160,39 +164,8 @@ export class BuiltinBrowser {
       resize: async () => {
         throw unavailable()
       },
-      tabs: async (session, args) => {
-        const page = this.pages.get(session)
-        if (
-          args.action === 'close' &&
-          page?.openedByAgent &&
-          (args.index === undefined || args.index === 0)
-        ) {
-          return { text: 'Closed the built-in tab.', value: { tabs: [] } }
-        }
-        if (args.action !== 'list')
-          throw new ToolFailure(
-            'unavailable',
-            'Only one built-in tab is supported. Use browser_navigate to reuse it.',
-          )
-        return {
-          text: page ? 'One built-in tab.' : 'No open tab.',
-          value: {
-            tabs: page
-              ? [
-                  {
-                    index: 0,
-                    title: page.title,
-                    url: page.url,
-                    current: true,
-                    released: false,
-                    yours: page.openedByAgent,
-                    usable: page.shared,
-                  },
-                ]
-              : [],
-          },
-        }
-      },
+      tabs: (session, args) => this.manageTabs(session, args),
+      verifyInput: true,
       verifyOrigin: async (session, _tool, _phase, expected) => {
         const page = this.page(session)
         const origin = originOf(page.url)
@@ -218,25 +191,93 @@ export class BuiltinBrowser {
     return page
   }
 
+  private select(session: string, next?: Page): void {
+    const previous = this.pages.get(session)
+    if (previous !== next) {
+      if (next) this.pages.set(session, next)
+      else this.pages.delete(session)
+      if (previous && !previous.closed) this.sync(previous)
+      if (next) this.sync(next)
+    }
+  }
+
+  private async manageTabs(session: string, args: Data): Promise<BrowserCallResult> {
+    const shared = () => this.tabs.get(session)?.filter((tab) => tab.shared) ?? []
+    const current = this.pages.get(session)
+    const target =
+      args.index === undefined && args.action === 'close'
+        ? current
+        : typeof args.index === 'number' && Number.isInteger(args.index)
+          ? shared()[args.index]
+          : undefined
+    switch (args.action) {
+      case 'new':
+        await this.create(session, true)
+        break
+      case 'select':
+        if (!target || target.loading) throw unavailable()
+        this.select(session, target)
+        target.emit('select', { reveal: true })
+        break
+      case 'close':
+        if (!target?.openedByAgent) throw unavailable()
+        this.remove(target, false, true)
+        break
+      case 'list':
+        break
+      default:
+        throw unavailable()
+    }
+    const tabs = shared().map((tab, index) => {
+      const approved = !tab.url || !this.origins.needsAsking(session, tab.url)
+      return {
+        index,
+        title: approved ? tab.title : '',
+        url: approved ? tab.url || 'about:blank' : '',
+        current: this.pages.get(session) === tab,
+        released: false,
+        yours: tab.openedByAgent,
+        usable: approved,
+      }
+    })
+    return { text: `Built-in tabs: ${tabs.length}.`, value: { tabs } }
+  }
+
   private state(page: Page, control = this.controls.state(page.session)): void {
-    page.emit('state', {
+    const current = page === this.pages.get(page.session)
+    const state = {
+      title: page.title,
       url: page.url,
       loading: page.loading,
       error: page.error,
       canGoBack: page.canGoBack,
       canGoForward: page.canGoForward,
-      control: page.shared ? control.kind : 'private',
-      reason: page.shared && control.kind === 'asks' ? control.ask.reason.slice(0, 240) : '',
-      reveal: page.shared && control.kind === 'asks',
-    })
+      control: !page.shared ? 'private' : current ? control.kind : 'idle',
+      reason: current && control.kind === 'asks' ? control.ask.reason.slice(0, 240) : '',
+      reveal: current && control.kind === 'asks',
+    }
+    const key = JSON.stringify(state)
+    if (page.lastState === key) return
+    page.lastState = key
+    page.emit('state', state)
   }
 
   controlChanged(session: string, control: SurfaceControl): void {
     const page = this.pages.get(session)
-    if (!page) return
-    const active = page.shared && this.isBuiltin(session)
+    if (page) this.sync(page, control)
+  }
+
+  private sync(page: Page, control = this.controls.state(page.session)): void {
+    const active = page === this.pages.get(page.session) && this.isBuiltin(page.session)
     const paused = control.kind === 'you' || control.kind === 'asks'
-    page.emit('ownership', { agent: active && control.kind === 'agent', shared: active && !paused })
+    const ownership = active && !paused ? control.kind : 'off'
+    if (ownership !== page.ownership) {
+      page.ownership = ownership
+      page.emit('ownership', {
+        agent: active && control.kind === 'agent',
+        shared: active && !paused,
+      })
+    }
     if (!active || paused) this.unwatch(page)
     this.state(page, control)
   }
@@ -265,16 +306,25 @@ export class BuiltinBrowser {
     const row = this.bridge.rowForSession(session)
     if (row === undefined) throw unavailable()
     const page = new Page(this.bridge, row, ++this.generation, session, shared)
-    this.pages.set(session, page)
+    const tabs = this.tabs.get(session) ?? []
+    if (tabs.length >= MAX_SESSION_TABS)
+      throw new ToolFailure('unavailable', 'Close a tab before opening another.')
+    tabs.push(page)
+    this.tabs.set(session, tabs)
     this.byId.set(page.id, page)
     page.loading = true
     try {
+      const owner = this.busy.get(session)
       await page.request('create', { reveal: true, private: !shared })
+      if (shared && (!owner || this.busy.get(session) !== owner || !this.isBuiltin(session)))
+        throw new ToolFailure('stopped', 'The browser action ended while opening the tab.')
       page.loading = false
-      this.controlChanged(session, this.controls.state(session))
+      if (page.closed) throw unavailable()
+      if (shared) this.select(session, page)
+      else this.sync(page)
       return page
     } catch (error) {
-      if (!page.closed) this.close(session, true)
+      if (!page.closed) this.remove(page, true)
       throw error
     }
   }
@@ -293,7 +343,7 @@ export class BuiltinBrowser {
       return { url: page.url, title: page.title }
     } catch (error) {
       page.error = true
-      if (error instanceof ToolFailure && error.code === 'timeout') this.close(page.session, true)
+      if (error instanceof ToolFailure && error.code === 'timeout') this.remove(page, true)
       throw error
     } finally {
       page.loading = false
@@ -305,7 +355,7 @@ export class BuiltinBrowser {
     const page = this.byId.get('webview-' + String(data.generation))
     if (!page || page.row !== row || this.bridge.rowForSession(page.session) !== row) return
     if (data.seq === 0 && data.error === 'unavailable') {
-      this.close(page.session, true)
+      this.remove(page, true)
       return
     }
     if (typeof data.url === 'string' && originOf(data.url)) {
@@ -325,14 +375,22 @@ export class BuiltinBrowser {
   async user(session: string, data: Data): Promise<void> {
     if (!this.available(session)) throw unavailable()
     const op = data.op
-    if (op === 'close') {
-      this.close(session)
+    if (op === 'new') {
+      await this.create(session, false)
+      return
+    }
+    const selected = this.tabs.get(session)?.find((tab) => tab.generation === data.generation)
+    if (!selected && !(op === 'navigate' && !this.tabs.has(session) && data.generation === 0))
+      throw unavailable()
+    const current = this.pages.get(session)
+    if (op === 'close' && selected) {
+      this.remove(selected)
       return
     }
     const control = this.controls.state(session)
     if (
       (op === 'takeOver' || op === 'handBack' || op === 'done') &&
-      (!this.isBuiltin(session) || !this.page(session).shared)
+      (!this.isBuiltin(session) || selected !== current)
     )
       throw restricted()
     if (op === 'takeOver' && this.controls.takeOver(session)) {
@@ -342,33 +400,42 @@ export class BuiltinBrowser {
     if (op === 'handBack' && this.controls.handBack(session)) return
     if (op === 'done' && control.kind === 'asks') {
       const page = this.page(session)
+      page.ownership = 'agent'
       page.emit('ownership', { shared: true, agent: true })
       await this.watch(page)
       this.controls.answer(session, 'done')
       return
     }
-    if (control.kind === 'agent' || this.busy.has(session)) throw restricted()
+    if (
+      ((selected && selected === current) || op === 'share') &&
+      (control.kind === 'agent' || this.busy.has(session))
+    )
+      throw restricted()
     const url =
       op === 'navigate'
         ? address(
-            typeof data.url === 'string'
-              ? normalizeBrowserAddress(data.url, this.pages.get(session)?.url)
-              : null,
+            typeof data.url === 'string' ? normalizeBrowserAddress(data.url, selected?.url) : null,
           )
         : undefined
-    const page =
-      this.pages.get(session) ?? (url ? await this.create(session, false) : this.page(session))
+    const page = selected ?? (await this.create(session, false))
     if (op === 'share' || op === 'private') {
+      if (control.kind !== 'idle' && (op === 'share' || current === page)) throw restricted()
       page.shared = op === 'share'
-      this.controlChanged(session, control)
+      if (page.shared) this.select(session, page)
+      else {
+        page.openedByAgent = false
+        if (current === page) this.select(session)
+      }
+      this.sync(page)
       return
     }
     if (op !== 'navigate' && op !== 'reload' && op !== 'back' && op !== 'forward')
       throw restricted()
-    if (op === 'navigate' && control.kind === 'idle') {
+    if (op === 'navigate' && (page !== current || control.kind === 'idle')) {
       page.shared = false
       page.openedByAgent = false
-      this.controlChanged(session, control)
+      if (page === current) this.select(session)
+      this.sync(page)
     }
     await this.navigate(page, op, url)
   }
@@ -398,10 +465,16 @@ export class BuiltinBrowser {
     try {
       assertCurrent()
       let page = this.pages.get(session)
-      if (page && !page.shared) throw restricted()
+      if (!page && this.tabs.has(session) && tool !== 'browser_tabs' && tool !== 'browser_navigate')
+        throw restricted()
       if (!page && tool !== 'browser_navigate' && tool !== 'browser_tabs')
         throw new ToolFailure('no_page', 'Open a page with browser_navigate first.')
-      const url = tool === 'browser_navigate' ? address(args.url) : page?.url
+      const url =
+        tool === 'browser_navigate'
+          ? address(args.url)
+          : tool === 'browser_tabs'
+            ? undefined
+            : page?.url
       if (url && this.origins.needsAsking(session, url)) {
         waiting(true)
         try {
@@ -414,20 +487,17 @@ export class BuiltinBrowser {
       assertCurrent()
       if (page !== this.pages.get(session) || !this.isBuiltin(session)) throw unavailable()
       if (!page && tool === 'browser_navigate') page = await this.create(session, true)
-      if (page) {
+      if (page && tool !== 'browser_tabs') {
         assertCurrent()
         const control = this.controls.state(session)
         if (!page.shared || page.loading) throw restricted()
         if (control.kind !== 'asks') await this.watch(page)
       }
       assertCurrent()
-      const result = await this.cdp.call(session, tool, args, {
+      return await this.cdp.call(session, tool, args, {
         deadline: Date.now() + CONTROL_WAIT_MS,
         waiting,
       })
-      if (tool === 'browser_tabs' && args.action === 'close' && page === this.pages.get(session))
-        this.close(session)
-      return result
     } finally {
       if (this.busy.get(session) === call) this.busy.delete(session)
     }
@@ -440,22 +510,37 @@ export class BuiltinBrowser {
     this.cdp.pageClosed(session)
   }
 
-  close(session: string, error = false): void {
-    const page = this.pages.get(session)
-    if (!page) return
-    this.pages.delete(session)
+  private remove(page: Page, error = false, byAgent = false): void {
+    if (page.closed) return
+    const { session } = page
+    const tabs = this.tabs.get(session)!
+    const index = tabs.indexOf(page)
+    tabs.splice(index, 1)
+    if (!tabs.length) this.tabs.delete(session)
     this.byId.delete(page.id)
     page.emit('close', { error })
     page.closed = true
     this.unwatch(page)
-    this.cdp.pageClosed(session)
+    if (page === this.pages.get(session)) {
+      if (!byAgent) {
+        this.cdp.pageClosed(session)
+        if (this.isBuiltin(session)) this.controls.forget(session)
+      }
+      const next = tabs.findLast((tab) => tab.shared)
+      this.select(session, next)
+      if (byAgent && !next) this.controls.forget(session)
+      if (byAgent) next?.emit('select')
+    }
     this.origins.cancelTab(session, page.id)
-    if (this.isBuiltin(session)) this.controls.forget(session)
     for (const pending of page.pending.values()) pending.reject(unavailable())
     page.pending.clear()
   }
 
+  close(session: string): void {
+    for (const page of [...(this.tabs.get(session) ?? [])]) this.remove(page)
+  }
+
   shutdown(): void {
-    for (const session of this.pages.keys()) this.close(session)
+    for (const session of this.tabs.keys()) this.close(session)
   }
 }

@@ -6,16 +6,52 @@ use crate::{
     inline_surface::Surface,
     ui::{col, icon, row},
 };
-use gpui::{AnyElement, Context, Entity, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px};
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Browser {
     worker: Option<webview::Worker>,
-    pages: HashMap<usize, PageView>,
-    pending: HashSet<u32>,
+    rows: HashMap<usize, Tabs>,
+    pending: HashMap<u32, (usize, u64)>,
+}
+
+#[derive(Default)]
+struct Tabs {
+    pages: Vec<PageView>,
+    selected: usize,
+    scroll: ScrollHandle,
+    blank: PageView,
+}
+
+impl Tabs {
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.scroll.scroll_to_item(index);
+    }
+
+    fn current(&mut self) -> &mut PageView {
+        self.pages.get_mut(self.selected).unwrap_or(&mut self.blank)
+    }
+
+    fn remove(&mut self, index: usize, failed: bool) {
+        self.pages.remove(index);
+        if self.pages.is_empty() {
+            self.blank = PageView {
+                error: failed,
+                ..Default::default()
+            };
+            self.selected = 0;
+        } else {
+            self.select(if self.selected > index {
+                self.selected - 1
+            } else {
+                self.selected.min(self.pages.len() - 1)
+            });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -24,6 +60,7 @@ struct PageView {
     surface: Option<Surface>,
     generation: u64,
     url: String,
+    title: String,
     control: String,
     reason: String,
     loading: bool,
@@ -34,34 +71,60 @@ struct PageView {
 
 impl Browser {
     pub(super) fn drop_row(&mut self, id: usize) {
-        if let Some(page) = self.pages.remove(&id)
+        self.pending.retain(|_, (row, _)| *row != id);
+        if let Some(tabs) = self.rows.remove(&id)
             && let Some(worker) = &self.worker
         {
-            worker.close(id, page.generation);
+            for page in tabs.pages {
+                worker.close(id, page.generation);
+            }
         }
     }
 }
 
 impl Workbench {
-    fn builtin_action(&mut self, id: usize, op: &'static str, cx: &mut Context<Self>) {
+    fn select_builtin_tab(&mut self, id: usize, generation: u64, cx: &mut Context<Self>) {
+        if let Some(tabs) = self.session_browser.builtin.rows.get_mut(&id)
+            && let Some(index) = tabs.pages.iter().position(|p| p.generation == generation)
+        {
+            tabs.select(index);
+            cx.notify();
+        }
+    }
+
+    fn builtin_action(
+        &mut self,
+        id: usize,
+        generation: u64,
+        op: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         if self.active != id || !self.local_external_browser_available() {
             return;
         }
-        let mut data = json!({"action":"sessionBrowser","command":"builtin","op":op});
+        let Some(tabs) = self.session_browser.builtin.rows.get_mut(&id) else {
+            return;
+        };
+        let page = tabs.current();
+        if generation != page.generation {
+            return;
+        }
+        let mut data =
+            json!({"action":"sessionBrowser","command":"builtin","op":op,"generation":generation});
         if op == "navigate" {
-            let Some((input, _)) = self
-                .session_browser
-                .builtin
-                .pages
-                .get(&id)
-                .and_then(|p| p.address.as_ref())
-            else {
+            let Some((input, _)) = &page.address else {
                 return;
             };
+            if page.control == "agent" || page.loading {
+                return;
+            }
             data["url"] = json!(input.read(cx).value().trim());
         }
         if let Some(token) = self.send_service("settings", id, data, cx) {
-            self.session_browser.builtin.pending.insert(token);
+            self.session_browser
+                .builtin
+                .pending
+                .insert(token, (id, generation));
         }
     }
 
@@ -74,13 +137,18 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if token != 0 {
-            if !self.session_browser.builtin.pending.remove(&token) {
+            let browser = &mut self.session_browser.builtin;
+            let Some((row, generation)) = browser.pending.remove(&token) else {
                 return false;
-            }
-            if data.is_err() {
-                if let Some(page) = self.session_browser.builtin.pages.get_mut(&id) {
+            };
+            if data.is_err()
+                && row == id
+                && let Some(tabs) = browser.rows.get_mut(&id)
+            {
+                if let Some(page) = tabs.pages.iter_mut().find(|p| p.generation == generation) {
                     page.error = true;
-                    page.loading = false;
+                } else if tabs.pages.is_empty() {
+                    tabs.blank.error = true;
                 }
                 cx.notify();
             }
@@ -103,22 +171,34 @@ impl Workbench {
         };
         let browser = &mut self.session_browser.builtin;
         let op = msg["op"].as_str().unwrap_or("");
-        let page = browser.pages.entry(id).or_default();
-        if op == "create" && generation > page.generation {
-            page.generation = generation;
-            page.control = if msg["private"] == true {
-                "private"
-            } else {
-                "agent"
+        let tabs = browser.rows.entry(id).or_default();
+        if op == "create" {
+            if tabs.pages.iter().any(|p| p.generation == generation) {
+                return true;
             }
-            .to_owned();
-            page.surface = Some(Surface::default());
-            page.loading = true;
-            page.error = false;
-        } else if page.generation != generation {
-            return true;
+            tabs.blank = PageView::default();
+            tabs.pages.push(PageView {
+                generation,
+                control: if msg["private"] == true {
+                    "private"
+                } else {
+                    "agent"
+                }
+                .to_owned(),
+                surface: Some(Surface::default()),
+                loading: true,
+                ..Default::default()
+            });
         }
+        let Some(index) = tabs.pages.iter().position(|p| p.generation == generation) else {
+            return true;
+        };
+        if matches!(op, "select" | "create") || msg["reveal"] == true {
+            tabs.select(index);
+        }
+        let page = &mut tabs.pages[index];
         if op == "state" {
+            page.title = msg["title"].as_str().unwrap_or_default().to_owned();
             page.can_go_back = msg["canGoBack"] == true;
             page.can_go_forward = msg["canGoForward"] == true;
             page.loading = msg["loading"].as_bool().unwrap_or(false);
@@ -133,7 +213,7 @@ impl Workbench {
                     input.update(cx, |field, cx| field.set_value(url.to_owned(), window, cx));
                 }
             }
-        } else {
+        } else if op != "select" {
             let Some(host) = &self.host else { return true };
             let worker = browser
                 .worker
@@ -144,11 +224,7 @@ impl Workbench {
                 browser.worker = None;
             }
             if op == "close" {
-                page.surface = None;
-                page.control.clear();
-                page.reason.clear();
-                page.loading = false;
-                page.error = msg["error"] == true;
+                tabs.remove(index, msg["error"] == true);
             }
             if op == "cdp" && browser.worker.is_some() {
                 return true;
@@ -193,7 +269,63 @@ impl Workbench {
                 ))
                 .into_any_element();
         }
-        let page = self.session_browser.builtin.pages.entry(id).or_default();
+        let tabs = self.session_browser.builtin.rows.entry(id).or_default();
+        let mut strip = row()
+            .id("builtin-browser-tabs")
+            .track_scroll(&tabs.scroll)
+            .overflow_x_scroll()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.));
+        let count = tabs.pages.len();
+        let tab_width = ((width - 48.) / count.max(1) as f32).clamp(92., 176.);
+        for (index, tab) in tabs.pages.iter().enumerate() {
+            let selected = tabs.selected == index;
+            let generation = tab.generation;
+            let label = if !tab.title.is_empty() {
+                tab.title.clone()
+            } else if !tab.url.is_empty() {
+                tab.url.clone()
+            } else {
+                t.tr("New tab", "新标签页").to_owned()
+            };
+            let name = format!("{}  {}", index + 1, label);
+            strip = strip.child(
+                crate::ui::test_target(row(), &format!("builtin-tab-{index}"))
+                    .id(("builtin-tab", generation))
+                    .role(gpui::Role::Tab)
+                    .aria_selected(selected)
+                    .aria_label(name.clone())
+                    .w(px(tab_width))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .text_color(t.c(if selected {
+                        "text-primary"
+                    } else {
+                        "text-secondary"
+                    }))
+                    .when(selected, |s| s.bg(t.c("shell-hover")))
+                    .when(!selected, |s| s.hover(|s| s.bg(t.c("shell-hover"))))
+                    .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_builtin_tab(id, generation, cx)
+                    }))
+                    .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.select_builtin_tab(id, generation, cx)
+                        }
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(name)),
+            );
+        }
+        let page = tabs.current();
+        let generation = page.generation;
         let (input, _) = page.address.get_or_insert_with(|| {
             let field = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -207,7 +339,7 @@ impl Workbench {
                     if matches!(event, InputEvent::PressEnter { .. })
                         && !input.read(cx).is_composing()
                     {
-                        this.builtin_action(id, "navigate", cx);
+                        this.builtin_action(id, generation, "navigate", cx);
                     }
                 },
             );
@@ -240,13 +372,13 @@ impl Workbench {
                         .tab_stop(true)
                         .focus_visible(|s| s.border_1().border_color(t.c("focus")))
                         .hover(|s| s.bg(t.c("shell-hover")))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.builtin_action(id, action, cx)),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.builtin_action(id, generation, action, cx)
+                        }))
                         .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
                             if matches!(e.keystroke.key.as_str(), "enter" | "space") {
                                 cx.stop_propagation();
-                                this.builtin_action(id, action, cx)
+                                this.builtin_action(id, generation, action, cx)
                             }
                         }))
                 })
@@ -341,46 +473,63 @@ impl Workbench {
             "Enter a web address. Your page stays private until shared.",
             "输入网址。主动共享后，智能体才能操作你打开的网页。",
         );
-        pane.child(toolbar)
-            .when(page.surface.is_some(), |p| {
-                p.child(
-                    row()
-                        .px(px(8.))
-                        .flex_none()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w_0().truncate().child(status))
-                        .child(button(
-                            action,
-                            button_label,
-                            None,
-                            !page.loading || agent,
-                            cx,
-                        ))
-                        .child(button(
-                            "close",
-                            t.tr("Close page", "关闭网页"),
-                            Some("Cancel01Icon"),
-                            true,
-                            cx,
-                        )),
-                )
-            })
-            .when(!page.reason.is_empty(), |p| {
-                p.child(div().px(px(8.)).child(page.reason.clone()))
-            })
-            .when(page.error, |p| {
-                p.child(div().p(px(8.)).text_color(t.c("text-primary")).child(error))
-            })
-            .child(if let Some(surface) = page.surface.clone() {
-                body.child(surface.element(t))
-            } else {
-                body.flex()
-                    .items_center()
-                    .justify_center()
-                    .p(px(16.))
-                    .text_center()
-                    .child(empty)
-            })
-            .into_any_element()
+        pane.when(count > 0, |pane| {
+            pane.child(
+                row()
+                    .flex_none()
+                    .px(px(5.))
+                    .pt(px(5.))
+                    .gap(px(3.))
+                    .child(strip)
+                    .child(button(
+                        "new",
+                        t.tr("New tab", "新建标签页"),
+                        Some("Add01Icon"),
+                        count < 50,
+                        cx,
+                    )),
+            )
+        })
+        .child(toolbar)
+        .when(page.surface.is_some(), |p| {
+            p.child(
+                row()
+                    .px(px(8.))
+                    .flex_none()
+                    .gap(px(4.))
+                    .child(div().flex_1().min_w_0().truncate().child(status))
+                    .child(button(
+                        action,
+                        button_label,
+                        None,
+                        !page.loading || agent,
+                        cx,
+                    ))
+                    .child(button(
+                        "close",
+                        t.tr("Close page", "关闭网页"),
+                        Some("Cancel01Icon"),
+                        true,
+                        cx,
+                    )),
+            )
+        })
+        .when(!page.reason.is_empty(), |p| {
+            p.child(div().px(px(8.)).child(page.reason.clone()))
+        })
+        .when(page.error, |p| {
+            p.child(div().p(px(8.)).text_color(t.c("text-primary")).child(error))
+        })
+        .child(if let Some(surface) = page.surface.clone() {
+            body.child(surface.element(t))
+        } else {
+            body.flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.))
+                .text_center()
+                .child(empty)
+        })
+        .into_any_element()
     }
 }

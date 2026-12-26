@@ -429,6 +429,7 @@ async function run() {
 
     // The real host dispatcher drives a row-scoped fake of the private WebView2 pipe.
     const browserFrames = []
+    let formReady = true
     const local = new LiveSessionBrowserService(extHost, {
       rowKey: (id) => (id === 7 ? 'builtin-test' : undefined),
       rowForSession: (key) => (key === 'builtin-test' ? 7 : undefined),
@@ -438,6 +439,20 @@ async function run() {
         browserFrames.push(frame)
         if (!frame.seq) return
         const reply = { generation: frame.generation, seq: frame.seq }
+        if (frame.method === 'Input.insertText' && frame.params.text === 'fetch') {
+          formReady = false
+          const event = (method) =>
+            local.receiveBuiltin(id, {
+              generation: frame.generation,
+              method,
+              value: { requestId: 'input-request' },
+            })
+          event('Network.requestWillBeSent')
+          event('Network.loadingFinished')
+          setTimeout(() => {
+            formReady = true
+          }, 160)
+        }
         if (frame.op === 'navigate') Object.assign(reply, { url: frame.url, title: 'Fixture' })
         if (frame.op === 'cdp') {
           reply.value =
@@ -447,8 +462,8 @@ async function run() {
                     { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'] },
                     {
                       nodeId: '2',
-                      role: { value: 'button' },
-                      name: { value: 'Save' },
+                      role: { value: 'textbox' },
+                      name: { value: formReady ? 'Save' : 'Loading' },
                       backendDOMNodeId: 42,
                       childIds: [],
                     },
@@ -456,7 +471,11 @@ async function run() {
                 }
               : frame.method === 'Page.getFrameTree'
                 ? { frameTree: { frame: { id: 'root' } } }
-                : {}
+                : frame.method === 'DOM.resolveNode'
+                  ? { object: { objectId: 'field' } }
+                  : frame.method === 'Runtime.callFunctionOn'
+                    ? { result: { value: true } }
+                    : {}
         }
         queueMicrotask(() => local.receiveBuiltin(id, reply))
       },
@@ -466,7 +485,13 @@ async function run() {
       const invoke = (tool, args = {}, extra = {}) =>
         callBrowser({ callId: next++, sessionId: 'builtin-test', tool, args, ...extra })
       const user = (op, params = {}) =>
-        local.handle(7, { action: 'sessionBrowser', command: 'builtin', op, ...params })
+        local.handle(7, {
+          action: 'sessionBrowser',
+          command: 'builtin',
+          op,
+          generation: 0,
+          ...params,
+        })
       const url = 'http://localhost:5173/'
       assert.equal(
         (await invoke('browser_select_target', { target: 'builtin' })).result.value.currentTarget
@@ -515,27 +540,94 @@ async function run() {
           usable: true,
         },
       ])
+      const samples = []
+      for (let i = 0; i < 5; i++) {
+        const start = performance.now()
+        const typed = await invoke('browser_type', { ref: 'e1', text: 'test' + i })
+        assert.equal(typed.error, undefined)
+        assert.match(typed.result.value.snapshot, /Save/)
+        samples.push(Math.round(performance.now() - start))
+      }
+      console.log('Built-in input incl. AX snapshot (ms)', samples)
+      const checks = () =>
+        browserFrames.filter(
+          (frame) => frame.method === 'Runtime.callFunctionOn' && frame.params.arguments,
+        ).length
+      assert.equal(checks(), 5)
+      const pendingEdit = await invoke('browser_type', { ref: 'e1', text: 'fetch' })
+      assert.match(pendingEdit.result.value.snapshot, /Save/)
+      assert.equal(checks(), 5, 'A request during input must use the full wait')
       const generation = browserFrames.find((f) => f.op === 'create').generation
       local.receiveBuiltin(9, { generation, url: 'https://wrong.test/' })
       local.receiveBuiltin(7, { generation: generation + 1, url: 'https://stale.test/' })
       assert.equal((await invoke('browser_snapshot')).result.value.url, url)
-      await user('takeOver')
+      const tabs = async (action, index) => {
+        const response = await invoke('browser_tabs', {
+          action,
+          ...(index === undefined ? {} : { index }),
+        })
+        assert.equal(response.error, undefined)
+        return response.result.value.tabs
+      }
+      await user('new')
+      const hidden = browserFrames.findLast((frame) => frame.op === 'create').generation
+      await user('navigate', { generation: hidden, url: 'localhost:5173/private' })
+      assert.deepEqual(
+        (await tabs('list')).map((t) => t.url),
+        [url],
+      )
+      assert.equal((await invoke('browser_snapshot')).result.value.url, url)
+      const pair = await tabs('new')
+      assert.deepEqual(
+        pair.map((t) => t.current),
+        [false, true],
+      )
+      assert.equal(pair[1].url, 'about:blank')
+      const other = browserFrames.findLast((frame) => frame.op === 'create').generation
+      assert.equal(
+        (await invoke('browser_navigate', { url: url + 'two' })).result.value.url,
+        url + 'two',
+      )
+      assert.deepEqual(
+        (await tabs('select', 0)).map((t) => t.current),
+        [true, false],
+      )
+      const stale = await invoke('browser_type', { ref: 'e1', text: 'wrong tab' })
+      assert.equal(stale.error.code, 'stale_ref')
+      assert.equal((await invoke('browser_snapshot')).result.value.url, url)
+      assert.equal((await tabs('close', 1)).length, 1)
+      assert.ok(browserFrames.some((f) => f.op === 'close' && f.generation === other))
+      await assert.rejects(user('close', { generation: other }))
+      assert.equal(
+        (await invoke('browser_tabs', { action: 'select', index: 1 })).error.code,
+        'unavailable',
+      )
+      await tabs('new')
+      const extra = browserFrames.findLast((frame) => frame.op === 'create').generation
+      await tabs('select', 0)
+      await user('private', { generation: extra })
+      assert.equal((await tabs('list')).length, 1)
+      assert.equal((await invoke('browser_snapshot')).result.value.url, url)
+      await user('close', { generation: extra })
+      await user('close', { generation: hidden })
+      await user('takeOver', { generation })
       const paused = browserFrames.length
       assert.equal((await invoke('browser_snapshot')).error.code, 'user_has_control')
       assert.equal(browserFrames.length, paused)
-      await user('handBack')
+      await user('handBack', { generation })
       assert.match((await invoke('browser_snapshot')).result.value.snapshot, /Save/)
       const asking = invoke('browser_ask_user', { reason: 'Confirm the form', step: 'other' })
       for (let i = 0; i < 100 && !browserFrames.some((f) => f.control === 'asks'); i++)
         await delay(10)
       assert.ok(browserFrames.some((f) => f.control === 'asks'))
-      await user('done')
+      await user('done', { generation })
       assert.equal((await asking).result.value.outcome, 'done')
       desktopCalls.handle(mockHost, { type: 'host:browser-turn-ended', sessionId: 'builtin-test' })
       assert.deepEqual((await invoke('browser_tabs', { action: 'close' })).result.value.tabs, [])
       await user('navigate', { url: 'localhost:5173' })
       assert.equal((await invoke('browser_snapshot')).error.code, 'not_allowed')
-      await user('share')
+      const personal = browserFrames.findLast((frame) => frame.op === 'create').generation
+      await user('share', { generation: personal })
       assert.match((await invoke('browser_snapshot')).result.value.snapshot, /Save/)
       assert.equal((await invoke('browser_tabs', { action: 'close' })).error.code, 'unavailable')
       local.receive({ type: 'session.removed', sessionId: 'builtin-test' })
