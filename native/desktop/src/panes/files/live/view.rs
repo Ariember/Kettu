@@ -1,6 +1,6 @@
 use super::*;
 use crate::files_live::{
-    ChangeStatus, DiskKind, ImageSurface, ImageViewport, MediaDoc, MediaKind, Note,
+    ChangeStatus, DiskKind, Entry, ImageSurface, ImageViewport, MediaDoc, MediaKind, Note,
     OfficeArtifactFormat, PreviewReason, RailScope, Row, SearchRow, SearchStatus, TreeMoveDrag,
     TruncationNotice, Visible, image_surface, is_html_path, is_large_html_preview, is_svg_path,
     office_artifact_format, split_all_highlights, truncation_notice, visible_search_rows,
@@ -3899,7 +3899,7 @@ pub(crate) fn rail(
             false,
         ));
     }
-    let weak = cx.weak_entity();
+    let workbench = cx.entity();
     let drag_workspace = this
         .panes
         .projects
@@ -3914,10 +3914,11 @@ pub(crate) fn rail(
         .collect();
     let selected = ui.selected_path.clone();
     let multi_selected = ws.operations.selection.clone();
-    let changes_snapshot = ws.changes.clone();
     let filtered = !query.is_empty();
     let filter_cursor = ws.filter_cursor;
-    let list = uniform_list(("live-file-list", index), rows.len(), move |range, _, _| {
+    let list_id = ("live-file-list", index);
+    let list = uniform_list(list_id, rows.len(), move |range, _, cx| {
+        let workspace = workbench.read(cx).live_files.projects.get(&index);
         range
             .map(|i| {
                 let item = &rows[i];
@@ -3933,11 +3934,9 @@ pub(crate) fn rail(
                 } else {
                     selected.as_deref() == Some(&*path) || multi_selected.contains(path.as_ref())
                 };
-                let change_status = (entry.kind == Kind::File)
-                    .then(|| changes_snapshot.status_of(path.as_ref()))
-                    .flatten();
+                let change_status = tree_change_status(workspace, entry, true);
                 let node = entry.kind;
-                let weak = weak.clone();
+                let weak = workbench.downgrade();
                 let retry = item.note == Some(Note::Retry);
                 let (drag_paths, drag_folders): (Vec<String>, Vec<bool>) =
                     if multi_selected.contains(path.as_ref()) {
@@ -4186,6 +4185,17 @@ pub(crate) fn rail(
     rail.child(div().flex_1().min_h_0().w_full().px(px(4.)).child(list))
 }
 
+fn tree_change_status(
+    workspace: Option<&Workspace>,
+    entry: &Entry,
+    is_primary: bool,
+) -> Option<ChangeStatus> {
+    if !is_primary || entry.kind != Kind::File {
+        return None;
+    }
+    workspace?.changes.status_of(&entry.path)
+}
+
 fn rows(
     tree: &Tree,
     ui: &ProjectFilesUi,
@@ -4275,15 +4285,16 @@ fn render_multi_root_tree(
         ));
     }
     let rows_rc: Rc<[MultiRootRow]> = items.into();
-    let weak = cx.weak_entity();
+    let workbench = cx.entity();
     let primary_owned = primary_root.to_owned();
     let selected = ui.selected_path.clone();
-    let changes_snapshot = ws.changes.clone();
     let filtered = !query.is_empty();
     let list = uniform_list(
         ("live-multi-root-list", index),
         rows_rc.len(),
-        move |range, _, _| {
+        move |range, _, cx| {
+            let workspace = workbench.read(cx).live_files.projects.get(&index);
+            let weak = workbench.downgrade();
             range
                 .map(|i| match &rows_rc[i] {
                     MultiRootRow::RootHeader {
@@ -4425,9 +4436,7 @@ fn render_multi_root_tree(
                         } else {
                             file_name(&rel).to_owned().into()
                         };
-                        let change_status = (is_primary && node == Kind::File)
-                            .then(|| changes_snapshot.status_of(rel.as_ref()))
-                            .flatten();
+                        let change_status = tree_change_status(workspace, entry, is_primary);
                         let w_click = weak.clone();
                         let w_hover = weak.clone();
                         let hover_root = (!is_primary).then(|| root_path.clone());
@@ -4624,4 +4633,55 @@ fn render_multi_root_tree(
     .w_full()
     .h_full();
     div().flex_1().min_h_0().w_full().px(px(4.)).child(list)
+}
+
+#[cfg(test)]
+mod tree_change_tests {
+    use super::{ChangeStatus, Entry, Kind, Workspace, tree_change_status};
+    use crate::files_live::ChangesIndex;
+    use serde_json::json;
+
+    fn entry(kind: Kind) -> Entry {
+        Entry {
+            path: "src/app.rs".into(),
+            kind,
+            ignored: false,
+        }
+    }
+
+    #[test]
+    fn only_primary_files_show_change_badges() {
+        let mut ws = Workspace::default();
+        ws.changes = ChangesIndex::parse(json!({
+            "files": [{"path": "src/app.rs", "status": "modified"}]
+        }))
+        .unwrap();
+        let file = entry(Kind::File);
+        assert_eq!(
+            tree_change_status(Some(&ws), &file, true),
+            Some(ChangeStatus::Modified)
+        );
+        assert_eq!(tree_change_status(Some(&ws), &file, false), None);
+        for kind in [Kind::Folder, Kind::External] {
+            assert_eq!(tree_change_status(Some(&ws), &entry(kind), true), None);
+        }
+    }
+
+    #[test]
+    fn cached_rows_follow_change_index_updates() {
+        let mut ws = Workspace::default();
+        let file = entry(Kind::File);
+        assert_eq!(tree_change_status(Some(&ws), &file, true), None);
+        ws.changes = ChangesIndex::parse(json!({
+            "files": [{"path": "src/app.rs", "oldPath": "src/old.rs", "status": "renamed"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            tree_change_status(Some(&ws), &file, true),
+            Some(ChangeStatus::Renamed)
+        );
+        ws.changes.clear();
+        assert_eq!(tree_change_status(Some(&ws), &file, true), None);
+        assert_eq!(tree_change_status(None, &file, true), None);
+    }
 }
