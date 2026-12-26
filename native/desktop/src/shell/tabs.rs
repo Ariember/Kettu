@@ -571,32 +571,15 @@ impl Workbench {
                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .when(on, |d| {
+                    let outline = if t.dark {
+                        gpui::white().opacity(0.09)
+                    } else {
+                        t.c("border-default")
+                    };
                     d.bg(t.c("pane-tab-card"))
                         .font_weight(FontWeight::MEDIUM)
                         .shadow(vec![
-                            BoxShadow::new(
-                                px(0.),
-                                px(0.),
-                                if t.dark {
-                                    gpui::white().opacity(0.09)
-                                } else {
-                                    t.c("border-default")
-                                },
-                            )
-                            .spread_radius(px(1.)),
-                            BoxShadow::new(
-                                px(0.),
-                                px(1.),
-                                gpui::black().opacity(if t.dark { 0.45 } else { 0.04 }),
-                            )
-                            .blur_radius(px(2.)),
-                            BoxShadow::new(
-                                px(0.),
-                                px(2.),
-                                gpui::black().opacity(if t.dark { 0.4 } else { 0.06 }),
-                            )
-                            .blur_radius(px(if t.dark { 6. } else { 4. }))
-                            .spread_radius(px(-2.)),
+                            BoxShadow::new(px(0.), px(0.), outline).spread_radius(px(1.)),
                         ])
                 })
                 .when(!on, |d| d.hover(|s| s.bg(t.c("pane-tab-hover"))))
