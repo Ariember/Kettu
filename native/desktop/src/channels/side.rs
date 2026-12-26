@@ -22,7 +22,7 @@ use gpui::{
 };
 use gpui_component::{
     Sizable as _,
-    input::{Enter, Escape, Textarea, TextareaState},
+    input::{Enter, Escape, Position, Rope, RopeExt as _, Textarea, TextareaState},
     tooltip::Tooltip,
 };
 
@@ -261,7 +261,7 @@ fn latest_answer(messages: &[Message]) -> Option<String> {
 fn can_suggest(
     chat: &sidechat::Chat,
     live: &Live,
-    text: &str,
+    text: &Rope,
     quoted: bool,
     composing: bool,
 ) -> bool {
@@ -269,9 +269,18 @@ fn can_suggest(
         && chat.queue.is_empty()
         && !quoted
         && !composing
-        && text.is_empty()
+        && text.len() == 0
         && live.can_edit_queue()
         && !live.images.has_images()
+}
+
+fn has_question_text(text: &Rope) -> bool {
+    // Whitespace protects a draft from suggestions but cannot be sent by itself.
+    text.chunks().any(|chunk| !chunk.trim().is_empty())
+}
+
+fn suggestion_end(text: &Rope) -> Position {
+    text.offset_to_position(text.len())
 }
 
 fn suggested_questions(t: Theme) -> [&'static str; 3] {
@@ -287,6 +296,7 @@ fn suggestions(id: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
     for (index, question) in suggested_questions(t).into_iter().enumerate() {
         buttons = buttons.child(
             div()
+                .when(index == 0, |d| test_target(d, "side-suggestion-0"))
                 .id(("side-suggestion", index))
                 .role(gpui::Role::Button)
                 .aria_label(question)
@@ -317,7 +327,7 @@ fn suggestions(id: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
                     if !can_suggest(
                         &this.sessions[id].side_chat.chat,
                         &side.live,
-                        &input.value(),
+                        input.text(),
                         side.quote.is_some(),
                         input.is_composing(),
                     ) {
@@ -326,7 +336,7 @@ fn suggestions(id: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
                     side.live.edited();
                     side.input.update(cx, |state, cx| {
                         state.set_value(question, window, cx);
-                        state.focus(window, cx);
+                        state.set_cursor_position(suggestion_end(state.text()), window, cx);
                     });
                     cx.notify();
                 })),
@@ -1338,18 +1348,20 @@ fn composer(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let input_state = side.input.read(cx);
-    let draft_text = input_state.value();
+    let draft_text = input_state.text();
     let images_store = &side.live.images;
-    let has_text = !draft_text.trim().is_empty();
-    let has_images = images_store.has_images();
     let adding_images = images_store.is_adding();
-    let image_blocked = images_store.has_failed()
-        || images_store.exceeds_wire_limit(&draft_text, side.quote.as_deref());
+    let image_notice = images::render_draft_images_block_notice(
+        images_store,
+        draft_text.len(),
+        side.quote.as_deref(),
+        t,
+    );
     let can_send = can_ask
         && !input_state.is_composing()
-        && (has_text || has_images)
         && !adding_images
-        && !image_blocked;
+        && image_notice.is_none()
+        && (images_store.has_images() || has_question_text(draft_text));
     let label = if pending {
         t.tr("Waiting for the host", "等待主机确认")
     } else if adding_images {
@@ -1689,12 +1701,7 @@ fn composer(
     if let Some(tray) = images::render_draft_images_tray(id, &images_store.drafts, t, cx) {
         card = card.child(tray);
     }
-    if let Some(notice) = images::render_draft_images_block_notice(
-        images_store,
-        &draft_text,
-        side.quote.as_deref(),
-        t,
-    ) {
+    if let Some(notice) = image_notice {
         card = card.child(notice);
     }
     card.child(input(id, &side.input, height, t, cx))
@@ -2796,9 +2803,8 @@ impl Workbench {
             return;
         };
         let input = side.input.read(cx);
-        let question = input.value().to_string();
-        let quote = side.quote.clone();
-        let has_text = !question.trim().is_empty();
+        let question = input.text();
+        let has_text = has_question_text(question);
         let has_images = side.live.images.has_images();
         if input.is_composing()
             || (!has_text && !has_images)
@@ -2807,7 +2813,7 @@ impl Workbench {
             || side
                 .live
                 .images
-                .exceeds_wire_limit(&question, quote.as_deref())
+                .exceeds_wire_limit(question.len(), side.quote.as_deref())
         {
             return;
         }
@@ -2816,8 +2822,8 @@ impl Workbench {
             return;
         }
         let command = Command::Ask {
-            question,
-            quote,
+            question: question.to_string(),
+            quote: side.quote.clone(),
             images,
             agent,
             model: overrides.model,
@@ -3115,7 +3121,7 @@ impl Workbench {
                     && can_suggest(
                         chat,
                         &side.live,
-                        &input.value(),
+                        input.text(),
                         side.quote.is_some(),
                         input.is_composing(),
                     )
@@ -3521,28 +3527,46 @@ mod tests {
     fn suggestions_only_fill_empty_side_chats_without_a_draft_or_composition() {
         let mut chat = sidechat::Chat::default();
         let live = Live::default();
-        assert!(can_suggest(&chat, &live, "", false, false));
-        assert!(!can_suggest(&chat, &live, "draft", false, false));
-        assert!(!can_suggest(&chat, &live, " ", false, false));
-        assert!(!can_suggest(&chat, &live, "", true, false));
-        assert!(!can_suggest(&chat, &live, "", false, true));
+        let empty = Rope::new();
+        assert!(can_suggest(&chat, &live, &empty, false, false));
+        for draft in ["draft", " ", "\n\t", "\u{3000}"] {
+            assert!(!can_suggest(&chat, &live, &Rope::from(draft), false, false));
+        }
+        assert!(!can_suggest(&chat, &live, &empty, true, false));
+        assert!(!can_suggest(&chat, &live, &empty, false, true));
         let item: Queued = serde_json::from_str(r#"{"id":"a","question":"queued"}"#).unwrap();
         chat.queue.push(item.clone());
-        assert!(!can_suggest(&chat, &live, "", false, false));
+        assert!(!can_suggest(&chat, &live, &empty, false, false));
         chat.queue.clear();
         let editing = Live {
             editing: Some(item),
             ..Default::default()
         };
-        assert!(!can_suggest(&chat, &editing, "", false, false));
+        assert!(!can_suggest(&chat, &editing, &empty, false, false));
+    }
+
+    #[test]
+    fn suggestions_place_the_caret_after_the_localized_question() {
         for zh in [false, true] {
-            let prompts = suggested_questions(crate::channels::tests::test_theme(zh));
-            assert!(
-                prompts
-                    .iter()
-                    .all(|prompt| prompt.ends_with(if zh { '？' } else { '?' }))
-            );
+            for prompt in suggested_questions(crate::channels::tests::test_theme(zh)) {
+                assert!(prompt.ends_with(if zh { '？' } else { '?' }));
+                assert_eq!(
+                    suggestion_end(&Rope::from(prompt)),
+                    Position::new(0, prompt.chars().count() as u32)
+                );
+            }
         }
+    }
+
+    #[test]
+    fn side_question_text_checks_whitespace_across_chunks_and_counts_utf8_bytes() {
+        let spaces = " \t\u{3000}\n".repeat(2048);
+        let draft = Rope::from(spaces.as_str());
+        assert!(draft.chunks().count() > 1);
+        assert!(!has_question_text(&draft));
+        let question = Rope::from(format!("{spaces}问🦊"));
+        assert!(has_question_text(&question));
+        assert_eq!(question.len(), spaces.len() + 7);
     }
 
     #[test]

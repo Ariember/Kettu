@@ -137,10 +137,10 @@ impl SideImageStore {
 
     pub(in crate::channels) fn exceeds_wire_limit(
         &self,
-        question: &str,
+        question_bytes: usize,
         quote: Option<&str>,
     ) -> bool {
-        question.len() + quote.map_or(0, str::len) + self.wire_bytes() > MAX_SIDE_ASK_WIRE_BYTES
+        question_bytes + quote.map_or(0, str::len) + self.wire_bytes() > MAX_SIDE_ASK_WIRE_BYTES
     }
 
     pub(in crate::channels) fn capture_inputs(&self) -> (Vec<SideImageInput>, Vec<u64>) {
@@ -950,7 +950,7 @@ pub(in crate::channels) fn render_queued_mini_thumbs(
 
 pub(in crate::channels) fn render_draft_images_block_notice(
     store: &SideImageStore,
-    question: &str,
+    question_bytes: usize,
     quote: Option<&str>,
     t: Theme,
 ) -> Option<Div> {
@@ -959,7 +959,7 @@ pub(in crate::channels) fn render_draft_images_block_notice(
             "Remove failed images before sending.",
             "发送前请先移除加载失败的图片。",
         ))
-    } else if store.exceeds_wire_limit(question, quote) {
+    } else if store.exceeds_wire_limit(question_bytes, quote) {
         Some(t.tr(
             "Attached images exceed the side-chat size limit. Remove some images before sending.",
             "附加图片总大小超出侧聊限制，请移除部分图片后再发送。",
@@ -1015,6 +1015,17 @@ mod tests {
             prepare_raw_image_bytes("note.txt".into(), b"hello world".to_vec()).err(),
             Some("not_image")
         );
+    }
+
+    #[test]
+    fn wire_limit_includes_image_question_and_quote_bytes() {
+        let mut store = SideImageStore::default();
+        store.push_adding("图.png".into());
+        let quote = "引用";
+        let remaining = MAX_SIDE_ASK_WIRE_BYTES - store.wire_bytes() - quote.len();
+        assert!(!store.exceeds_wire_limit(remaining, Some(quote)));
+        assert!(store.exceeds_wire_limit(remaining + 1, Some(quote)));
+        assert!(!store.exceeds_wire_limit(remaining + 1, None));
     }
 
     #[test]
