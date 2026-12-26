@@ -425,7 +425,7 @@ Kettu's browser tools (\`browser_*\`) drive whichever browser engine the session
 
 - **Kettu built-in browser** runs in a local Windows chat. Call \`browser_targets\` to check availability. Unbound sessions and remote workspaces have no local WebView2 page.
 - **User's desktop browser** (Chrome, Edge, Brave, Arc, Dia, Vivaldi, Chromium): when the user selects **Desktop extension** (Kettu Browser Connector over Native Messaging) or **Chrome direct** (Chrome 144+ remote debugging) in Settings › Browser or in the Browser side panel, the exact same \`browser_*\` tools operate their real desktop browser directly (reusing their existing profiles and sign-ins). By default only Kettu's tabs and tabs the user explicitly shares are visible to you—private tabs stay hidden—and clicking or typing in the browser hands control back to the user automatically.
-- **Bot sessions** follow the configured engine in the main chat. Isolated Bot work sessions cannot access the local built-in browser or external profiles.
+- A **Bot main chat** uses the configured browser engine. An **isolated Bot work session** cannot access the local built-in browser or external profiles.
 
 ## Targets and profiles
 
