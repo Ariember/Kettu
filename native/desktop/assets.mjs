@@ -1,6 +1,6 @@
 // Compile just the referenced Hugeicons and the built-in color roles into the native binary.
 // No JavaScript or file reads are needed in the rendering path.
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Buffer } from 'node:buffer'
 import { badgeLabel, renderBadge } from './badge-image.mjs'
@@ -15,6 +15,7 @@ import { compileSettings } from './settings-assets.mjs'
 import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 
 const output = process.argv[2]
+const refs = JSON.parse(readFileSync(process.argv[3], 'utf8'))
 if (process.env.CARGO_CFG_TARGET_OS === 'windows') {
   const badges = Array.from({ length: 10 }, (_, i) => renderBadge(badgeLabel(i + 1), 32))
   writeFileSync(join(output, 'taskbar.rgba'), Buffer.concat(badges))
@@ -101,13 +102,7 @@ writeFileSync(
   join(output, 'board-fox.svg'),
   fox.replace(/width="\d+" height="\d+"/, 'width="64" height="64"'),
 )
-const sources = readdirSync('src', { recursive: true })
-  .filter((p) => p.endsWith('.rs'))
-  .sort()
-  .map((p) => readFileSync(join('src', p), 'utf8'))
-  .join('\n')
-await compileSettings(output, sources, platform ?? process.platform)
-const names = new Set(Array.from(sources.matchAll(/"([A-Z][A-Za-z0-9]+Icon)"/g), (m) => m[1]))
+await compileSettings(output, refs.settings, platform ?? process.platform)
 const entries = []
 function add(name, viewBox, body) {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + viewBox + '">' + body + '</svg>'
@@ -129,7 +124,7 @@ function addGlyph(name, paths) {
   add(name, '0 0 24 24', '<g fill="none" color="black">' + body + '</g>')
 }
 
-for (const name of [...names].sort()) {
+for (const name of refs.icons) {
   const { default: paths } = await import('@hugeicons/core-free-icons/' + name)
   addGlyph(name, paths)
 }
@@ -296,7 +291,7 @@ for (const [name, value] of light) {
   const b = resolve(dark.get(name) ?? value, dark)
   if (a && b) colors.set(name.slice(2), [hex(a), hex(b)])
 }
-for (const [, name] of sources.matchAll(/\.c\(\s*"([^"]+)"/g)) {
+for (const name of refs.colors) {
   if (!colors.has(name)) throw new Error('Unknown native color --' + name)
 }
 const arms = Array.from(
@@ -343,7 +338,7 @@ for (const name of colors.keys()) {
   ]
 }
 writeFileSync(join(output, 'theme-colors.json'), JSON.stringify(recipes))
-const themeIcons = [...names].sort()
+const themeIcons = refs.icons
 writeFileSync(join(output, 'theme-icon-names.rs'), '&' + JSON.stringify(themeIcons))
 if (process.env.CARGO_FEATURE_VISUAL_TESTS) {
   const { visualThemes } = await import('./preview/themes-fixture.mjs')

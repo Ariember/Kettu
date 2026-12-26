@@ -54,11 +54,11 @@ function textOf(dict, key) {
   return value
 }
 
-export async function compileSettings(output, sources, platform) {
+export async function compileSettings(output, referencedKeys, platform) {
   const en = messages('en')
   const zh = messages('zh-CN')
   const keys = new Set([...en.keys(), ...zh.keys()])
-  for (const [, key] of sources.matchAll(/\.setting\(\s*"([^"]+)"/g)) {
+  for (const key of referencedKeys) {
     if (!keys.has(key)) throw new Error('Unknown settings translation: ' + key)
   }
   const translations = [...keys].sort().map((key) => {
