@@ -698,6 +698,30 @@ export async function verifyLiveSearch(SearchService) {
   })
   assert.deepEqual(sessionCalls, [['sessions.outline', { sessionId: 'sess-live' }]])
 
+  // A single-line prompt is both the label and the body. Their UTF-16 limits differ.
+  const singleLine = 'Prompt \u202e token=secret-3'
+  const wideLine = '🌍'.repeat(120)
+  outlineAnswer = () => ({
+    entries: [
+      { entryId: 'same', text: singleLine, body: singleLine, title: null },
+      { entryId: 'wide', text: wideLine, body: wideLine, title: null },
+    ],
+  })
+  const singleLines = await sessionService.handle(1, 16, { action: 'sessionOutline' })
+  assert.deepEqual(singleLines.entries, [
+    {
+      anchor: sessionAnchor('sess-live', 'same'),
+      text: 'Prompt token=<redacted>',
+      title: null,
+    },
+    {
+      anchor: sessionAnchor('sess-live', 'wide'),
+      text: '🌍'.repeat(99) + '…',
+      body: wideLine,
+      title: null,
+    },
+  ])
+
   // Invalid or absent timestamps stay unknown and cannot pass through extra host fields.
   const invalidTimes = [null, '1700000000000', -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]
   outlineAnswer = () => ({

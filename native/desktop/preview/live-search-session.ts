@@ -116,13 +116,14 @@ function parseToken(token: number): number {
   return parsed
 }
 
-function safeLine(value: unknown, maxUnits: number): string {
-  if (typeof value !== 'string') return ''
-  const text = redactLogText(value)
+function safeLine(value: string): string {
+  return redactLogText(value)
     .replace(/[\ud800-\udfff]/gu, '\uFFFD')
     .replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu, ' ')
     .trim()
-  if (!text) return ''
+}
+
+function clipLine(text: string, maxUnits: number): string {
   return text.length <= maxUnits
     ? text
     : text.slice(0, maxUnits - 1).replace(/[\ud800-\udbff]$/, '') + '…'
@@ -245,9 +246,15 @@ function projectOutlineEntry(raw: unknown, sessionId: string): WireSessionOutlin
   ) {
     throw new PreviewError('request_failed')
   }
-  const text = safeLine(entry.text, MAX_OUTLINE_TEXT_UNITS)
-  const title = entry.title === null ? null : safeLine(entry.title, MAX_OUTLINE_TITLE_UNITS) || null
-  const body = typeof entry.body === 'string' ? safeLine(entry.body, MAX_OUTLINE_BODY_UNITS) : ''
+  // For a single-line prompt the host often returns the same text twice.
+  const line = safeLine(entry.text)
+  const text = clipLine(line, MAX_OUTLINE_TEXT_UNITS)
+  const title =
+    entry.title === null ? null : clipLine(safeLine(entry.title), MAX_OUTLINE_TITLE_UNITS) || null
+  const body =
+    entry.body === undefined
+      ? ''
+      : clipLine(entry.body === entry.text ? line : safeLine(entry.body), MAX_OUTLINE_BODY_UNITS)
   const at = entry.at
   return {
     anchor: messageAnchor(sessionId, entryId),
