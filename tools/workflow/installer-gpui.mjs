@@ -54,6 +54,7 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     'kettu-host.node',
     'LICENSE-Pinara',
     'desktop.cjs',
+    'live-host.cjs',
     'kettu-browser-host.exe',
     'thread-worker.cjs',
     'usage-worker.cjs',

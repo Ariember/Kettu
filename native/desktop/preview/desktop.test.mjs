@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { test } from 'node:test'
+import { promisify } from 'node:util'
+import { build } from 'vite'
+
+const run = promisify(execFile)
+
+test(
+  'installed host keeps its code cache local and optional',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu bootstrap-'))
+    try {
+      const runtime = join(dir, 'runtime')
+      const local = join(dir, 'local')
+      const env = {
+        ...process.env,
+        APPDATA: join(dir, 'roaming'),
+        LOCALAPPDATA: local,
+        USERPROFILE: join(dir, 'home'),
+        HOME: join(dir, 'home'),
+        KETTU_USER_DATA: join(dir, 'roaming', 'Kettu GPUI Dev'),
+      }
+      for (const key of [
+        'KETTU_GPUI_DATA_DIR',
+        'NODE_COMPILE_CACHE',
+        'NODE_DISABLE_COMPILE_CACHE',
+        'NODE_OPTIONS',
+        'NODE_PATH',
+      ])
+        delete env[key]
+
+      const bundle = await build({
+        configFile: join(import.meta.dirname, 'vite.live.config.mts'),
+        mode: 'desktop',
+        build: { outDir: runtime },
+      })
+      const host = bundle.output.find((file) => file.fileName === 'live-host.cjs')
+      // Worker paths are resolved relative to the service's __dirname.
+      assert.ok(Object.keys(host.modules).some((id) => id.endsWith('/preview/live-service.ts')))
+      // Reject the locale before any profile or agent can start.
+      const boot = async (override, warning = false) => {
+        await assert.rejects(
+          run(process.execPath, ['--no-global-search-paths', 'desktop.cjs', 'invalid-locale'], {
+            cwd: runtime,
+            env: { ...env, ...override },
+            windowsHide: true,
+            timeout: 30000,
+          }),
+          (error) => {
+            assert.equal(error.code, 1)
+            assert.deepEqual(JSON.parse(error.stdout), {
+              v: 1,
+              op: 'error',
+              error: 'host_start_failed',
+            })
+            assert.equal(error.stderr.includes('Host code cache unavailable'), warning)
+            return true
+          },
+        )
+      }
+      await boot({ KETTU_GPUI_DATA_DIR: join(dir, 'isolated') })
+      await boot({ NODE_DISABLE_COMPILE_CACHE: '1' })
+      await assert.rejects(readdir(local), { code: 'ENOENT' })
+      const blocked = join(dir, 'file')
+      await writeFile(blocked, 'not a folder')
+      await boot({ LOCALAPPDATA: blocked }, true)
+      await boot({})
+      const files = await readdir(join(local, 'Kettu GPUI', 'Code Cache'), {
+        recursive: true,
+        withFileTypes: true,
+      })
+      assert.ok(files.some((entry) => entry.isFile()))
+      await boot({})
+      // A damaged installation must still report a safe protocol error.
+      await rename(join(runtime, 'live-host.cjs'), join(runtime, 'missing.cjs'))
+      await boot({})
+      await assert.rejects(readdir(env.APPDATA), { code: 'ENOENT' })
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+    }
+  },
+)

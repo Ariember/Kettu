@@ -116,6 +116,7 @@ async function assemble(dir) {
   await buildNativeHelper(join(root, 'native/mcp-bridge'), runtime)
   for (const name of [
     'desktop.cjs',
+    'live-host.cjs',
     'kettu-host.node',
     'LICENSE-Pinara',
     'kettu-browser-host' + suffix,

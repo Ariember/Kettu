@@ -19,7 +19,7 @@ const source = (file: string): string => resolve(root, 'src/agent-host', file)
 
 export default defineConfig(({ mode }) => {
   const packaged = mode === 'desktop'
-  const entry = packaged ? 'desktop' : mode === 'service-check' ? 'live-service' : 'live-host'
+  const entry = mode === 'service-check' ? 'live-service' : 'live-host'
   return {
     root,
     envDir: false,
@@ -83,6 +83,7 @@ export default defineConfig(({ mode }) => {
       rolldownOptions: {
         input: {
           [entry]: resolve(root, 'native/desktop/preview', entry + '.ts'),
+          ...(packaged ? { desktop: resolve(root, 'native/desktop/preview/desktop.ts') } : {}),
           'thread-worker': source('threads/worker.ts'),
           'usage-worker': source('usage/worker.ts'),
           'agy-worker': source('acp/agy-worker.ts'),
@@ -95,6 +96,7 @@ export default defineConfig(({ mode }) => {
         external: [/^node:/, /^node-datachannel(\/|$)/],
         output: {
           format: 'cjs',
+          ...(packaged ? { minify: { compress: false, mangle: false, codegen: true } } : {}),
           entryFileNames: '[name].cjs',
           chunkFileNames: 'chunks/[name]-[hash].cjs',
         },
