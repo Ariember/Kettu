@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, WindowControlArea, div, px};
 
 use crate::Workbench;
-use crate::catalog::data::{BUILTIN_TOOL_GROUPS, MarketItem, MarketKind, TileBrand};
+use crate::catalog::data::{BUILTIN_TOOL_GROUPS, MarketItem, TileBrand};
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, agent_display_name, button_base, card_surface, isolation_pill,
     item_tile, status_pill, text_medium, toggle_switch, ui_medium, verified_badge,
@@ -217,10 +217,6 @@ impl Workbench {
                         this.report_host_unavailable(item_name, cx);
                     })),
                 )
-        } else if item.id == "theme-default" {
-            row()
-                .gap(px(8.))
-                .child(status_pill(t, t.tr("Built-in", "内置"), PillTone::Ok))
         } else {
             row()
                 .flex_wrap()
@@ -320,11 +316,7 @@ impl Workbench {
 
     fn render_item_facts(&self, item: &MarketItem) -> Div {
         let t = self.theme;
-        let works_with = if item.kind == MarketKind::Theme {
-            t.tr("Kettu Workbench", "Kettu 工作台")
-        } else {
-            t.tr("Every agent", "所有智能体")
-        };
+        let works_with = t.tr("Every agent", "所有智能体");
 
         let cell = |label: &'static str, val: String, first: bool| {
             let w = text_medium(&val);
@@ -485,7 +477,7 @@ impl Workbench {
             );
         }
 
-        if item.installed && item.kind != MarketKind::Theme {
+        if item.installed {
             let agents_all = ["ClaudeMark", "CodexMark", "OpenCodeMark"];
             let use_lbl = t.tr("Use in", "用于");
             main = main.child(

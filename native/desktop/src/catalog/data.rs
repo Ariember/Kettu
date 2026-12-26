@@ -6,7 +6,6 @@ pub(crate) enum MarketKind {
     Skill,
     Mcp,
     Workflow,
-    Theme,
 }
 
 impl MarketKind {
@@ -16,7 +15,6 @@ impl MarketKind {
             Self::Skill => t.tr("Skill", "技能"),
             Self::Mcp => "MCP",
             Self::Workflow => t.tr("Workflow", "工作流"),
-            Self::Theme => t.tr("Theme", "主题"),
         }
     }
 
@@ -27,7 +25,6 @@ impl MarketKind {
             Self::Skill => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflow => t.tr("Workflows", "工作流"),
-            Self::Theme => t.tr("Themes", "主题"),
         }
     }
 }
@@ -51,8 +48,6 @@ pub(crate) enum TileBrand {
     DesignTeal,
     WorkflowTeal,
     ReviewViolet,
-    ThemePaper,
-    ThemeDefault,
 }
 
 #[derive(Clone, Debug)]
@@ -77,18 +72,13 @@ pub(crate) struct MarketItem {
     pub(crate) enabled: bool,
     pub(crate) agents: Vec<&'static str>,
     pub(crate) workflow_id: Option<&'static str>,
-    #[allow(dead_code)]
-    pub(crate) theme_swatches: Option<([&'static str; 4], bool)>,
 }
 
 pub(crate) const REMOTE_DESKTOP_PLUGIN_ID: &str = "sh.kettu.remote-desktop";
 
 impl MarketItem {
-    /// The built-in theme belongs to Installed. Community previews have no
-    /// local listing and must stay out of an empty workspace and its search.
     pub(crate) fn is_discoverable(&self, demo: bool) -> bool {
         match (self.kind, self.id) {
-            (MarketKind::Theme, "theme-default") => false,
             (MarketKind::Mcp, _) => true,
             (MarketKind::Plugin, REMOTE_DESKTOP_PLUGIN_ID) => {
                 cfg!(any(windows, target_os = "macos"))
@@ -787,7 +777,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: None,
-            theme_swatches: None,
         }
     };
     vec![
@@ -903,7 +892,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: false,
             agents: Vec::new(),
             workflow_id: None,
-            theme_swatches: None,
         },
         MarketItem {
             id: "telegram-bot",
@@ -926,7 +914,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: None,
-            theme_swatches: None,
         },
         MarketItem {
             id: "wf-tdd",
@@ -949,33 +936,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: Some("wf-tdd"),
-            theme_swatches: None,
-        },
-        MarketItem {
-            id: "theme-paper",
-            kind: MarketKind::Theme,
-            featured: true,
-            tile: TileBrand::ThemePaper,
-            name_en: "Paper",
-            name_zh: "Paper",
-            publisher: "Kettu",
-            verified: true,
-            version: "1.3.0",
-            updated_en: "5 days ago",
-            updated_zh: "5 天前",
-            desc_en: "Warm paper palette with Inter, Source Serif 4 and JetBrains Mono — Kettu's classic reading and coding theme.",
-            desc_zh: "Warm paper palette with Inter, Source Serif 4 and JetBrains Mono — Kettu's classic reading and coding theme.",
-            runs_en: "Theme Format v1 · Light + Dark",
-            runs_zh: "主题格式 v1 · 亮/暗双模式",
-            endpoint: "theme://kettu/paper",
-            installed: false,
-            enabled: false,
-            agents: Vec::new(),
-            workflow_id: None,
-            theme_swatches: Some((
-                ["bot-figure-paper", "send", "control-on", "bot-figure-ink"],
-                true,
-            )),
         },
         MarketItem {
             id: "feishu-lark",
@@ -998,7 +958,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: None,
-            theme_swatches: None,
         },
         MarketItem {
             id: "wf-feature-dev",
@@ -1021,7 +980,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: Some("wf-feature-dev"),
-            theme_swatches: None,
         },
         MarketItem {
             id: "wf-bug-fix",
@@ -1044,7 +1002,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: Some("wf-bug-fix"),
-            theme_swatches: None,
         },
         MarketItem {
             id: "frontend-design",
@@ -1067,7 +1024,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: None,
-            theme_swatches: None,
         },
         MarketItem {
             id: "code-review",
@@ -1090,30 +1046,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents,
             workflow_id: None,
-            theme_swatches: None,
-        },
-        MarketItem {
-            id: "theme-default",
-            kind: MarketKind::Theme,
-            featured: false,
-            tile: TileBrand::ThemeDefault,
-            name_en: "Kettu Default",
-            name_zh: "Kettu 默认主题",
-            publisher: "Kettu",
-            verified: true,
-            version: "1.0.0",
-            updated_en: "Built-in",
-            updated_zh: "内置",
-            desc_en: "Light and dark built-in workbench surfaces with Inter, Manrope, and JetBrains Mono.",
-            desc_zh: "内置亮暗双色工作台主题，采用 Inter、Manrope 与 JetBrains Mono 字体。",
-            runs_en: "Built-in theme · Light + Dark",
-            runs_zh: "内置主题 · 亮/暗双模式",
-            endpoint: "theme://kettu/default",
-            installed: true,
-            enabled: true,
-            agents: Vec::new(),
-            workflow_id: None,
-            theme_swatches: Some((["bg-app", "control-on", "send", "syntax-string"], true)),
         },
     ]
 }

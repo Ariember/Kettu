@@ -66,6 +66,17 @@ pub(crate) enum OpenLinksIn {
     Ask,
 }
 
+impl OpenLinksIn {
+    // Keep imported preferences intact. A session destination needs explicit
+    // confirmation before handing its link to a different browser.
+    pub(crate) fn desktop_destination(self) -> Self {
+        match self {
+            Self::Session => Self::Ask,
+            other => other,
+        }
+    }
+}
+
 /// The host validates site keys and destinations against shared/settings.ts.
 /// Use an insertion-ordered map so the oldest choice is evicted first.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -290,7 +301,7 @@ impl Links {
             // Never silently send it to a different application.
             return saved != "browser";
         }
-        (prompt.from_thread && destination != OpenLinksIn::Browser)
+        (prompt.from_thread && destination.desktop_destination() == OpenLinksIn::Ask)
             || (confirm_first && prompt.first_visit)
     }
 
@@ -728,6 +739,8 @@ mod tests {
             Prompt::parse_for_source("https://docs.example.com:443/a?secret=abc", 0, true).unwrap();
         links.opened(&reply, &mut sites);
         assert!(links.confirm(&mut reply, false, OpenLinksIn::Ask, &sites));
+        assert_eq!(OpenLinksIn::Session.desktop_destination(), OpenLinksIn::Ask);
+        assert!(links.confirm(&mut reply, false, OpenLinksIn::Session, &sites));
         reply.remember = true;
         assert!(links.opened(&reply, &mut sites));
         assert!(!links.confirm(&mut reply, true, OpenLinksIn::Ask, &sites));

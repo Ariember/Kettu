@@ -3006,28 +3006,7 @@ impl Workbench {
                     }))
                 }),
             )
-            .when(!live_mode, |d| {
-                d.child(
-                    menu_item(
-                        "composer-add-screenshot",
-                        "Camera01Icon",
-                        t.tr("Screenshot of the browser", "截取浏览器画面"),
-                        None,
-                        true,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.composer.open_menu = None;
-                        this.notice(
-                            this.theme.tr(
-                                "Isolated mode: live browser capture requires the browser host.",
-                                "隔离预览模式：截取实时浏览器画面需要接入浏览器主机。",
-                            ),
-                            cx,
-                        );
-                    })),
-                )
-            })
+            .children(self.render_external_browser_menu_item(cx))
             .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
             .child(
                 menu_item(
@@ -3760,7 +3739,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-        let base = row().id(id).h(px(28.));
+        let base = row()
+            .when(id == "composer-plus-btn", |d| crate::ui::test_target(d, id))
+            .id(id)
+            .h(px(28.));
         if !focused {
             return base;
         }

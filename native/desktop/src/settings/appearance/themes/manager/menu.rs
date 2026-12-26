@@ -1,7 +1,6 @@
 //! Per-theme actions. The built-in theme and plugin-owned themes have no
 //! independently removable local package.
 use super::*;
-use crate::market_live::LiveDetailTarget;
 use gpui::{Anchor, KeyDownEvent, anchored, deferred, point};
 
 pub(super) fn reveal_label(t: Theme) -> String {
@@ -73,42 +72,6 @@ pub(super) fn trigger(
             .text_color(tint)
             .child(icon(icon_name, 15., tint))
     };
-    let source = entry
-        .listing_id
-        .as_ref()
-        .map(|id| {
-            (
-                t.setting("marketplace:themes.viewListing"),
-                "PaintBoardIcon",
-                LiveDetailTarget::Community(id.clone()),
-            )
-        })
-        .or_else(|| {
-            entry.plugin_id.as_ref().map(|id| {
-                (
-                    t.setting("marketplace:themes.openPlugin"),
-                    "PuzzleIcon",
-                    LiveDetailTarget::InstalledPlugin(id.clone()),
-                )
-            })
-        });
-    if let Some((label, name, target)) = source {
-        popup = popup.child(item(
-            action(
-                t,
-                ("theme-source", index),
-                label,
-                locked,
-                cx,
-                move |this, cx| {
-                    this.set_theme_menu(None, cx);
-                    this.open_live_market_detail(target.clone(), cx);
-                },
-            ),
-            name,
-            false,
-        ));
-    }
     let id = entry.id.clone();
     popup = popup.child(item(
         action(

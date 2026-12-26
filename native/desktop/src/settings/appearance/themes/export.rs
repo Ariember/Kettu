@@ -63,7 +63,7 @@ impl Workbench {
                     return false;
                 }
                 cx.notify();
-                this.live.is_some() && !this.is_remote_workspace() && this.page == Page::Marketplace
+                this.live.is_some() && !this.is_remote_workspace() && this.theme_library_open()
             });
             if !matches!(active, Ok(true)) {
                 return;

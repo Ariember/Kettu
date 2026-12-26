@@ -4,31 +4,19 @@
 import { lstat } from 'node:fs/promises'
 import { basename, join, isAbsolute } from 'node:path'
 import type { HostThemeSummary, ThemeCallAnswer } from '@shared/host-control'
-import {
-  LISTING_ID,
-  VERSION,
-  type MarketCall,
-  type MarketFailure,
-  type MarketListing,
-  type MarketVersionFiles,
-} from '@shared/market-publish'
 import { validateThemePackage, type ThemePackageFile } from '@shared/theme-package'
 import { emptyThemeTweak } from '@shared/theme-tweaks'
 import {
   BUILTIN_THEME_ID,
   THEME_ID,
   THEME_MIX_PARTS,
-  THEME_PACKAGE_MAX_BYTES,
-  THEME_PACKAGE_MAX_FILES,
   themeHasMixPart,
   type ThemeFileError,
   type ThemeInstallResult,
-  type ThemeMarketplaceInstallResult,
   type ThemeMix,
 } from '@shared/themes'
 import { HostError } from '../../../src/agent-host/errors'
 import { extractGithubThemeFiles } from '../../../src/agent-host/marketplace/inspect'
-import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { answerThemeCall } from '../../../src/host-services/theme-call'
 import {
   getThemeAppVersion,
@@ -40,7 +28,6 @@ import {
   setThemeAppVersion,
   themeId,
   ThemeStore,
-  type ThemeMarketClient,
 } from '../../../src/host-services/themes'
 import type { LiveSettings } from './live-settings'
 import type { ThemeAssets } from './live-theme-assets'
@@ -48,16 +35,10 @@ import { editTheme } from './live-theme-edit'
 import { revealLocalPath } from './live-file-actions'
 import { ThemeCssDraft } from './live-theme-css'
 import { themeFile } from './live-theme-colors'
-import {
-  buildThemeCompatibilitySummary,
-  projectMarketplaceThemePreview,
-  projectNativeThemes,
-  type MarketplaceListingPreviewMeta,
-} from './live-theme-projection'
-import { ThemePackages, packageActions, type ThemePackageContext } from './live-theme-package'
+import { buildThemeCompatibilitySummary, projectNativeThemes } from './live-theme-projection'
+import { ThemePackages, packageActions } from './live-theme-package'
 import { PreviewError } from './protocol'
 
-const PREVIEW_DOWNLOAD_PARALLEL = 4
 const MAX_GITHUB_URL_CHARS = 2048
 
 function isSafeGithubUrlInput(value: unknown): value is string {
@@ -110,14 +91,6 @@ function mapGithubExtractFailure(error: unknown): {
   return { issue: 'network', fileError: { code: 'unreadable' } }
 }
 
-function previewMarketFailure(error: MarketFailure): string {
-  if (error.code === 'unauthorized') return 'signed-out'
-  if (error.code === 'not_found' || error.status === 404) return 'not-found'
-  if (error.code === 'rate_limited' || error.status === 429) return 'rate-limited'
-  if (error.code === 'network') return 'network'
-  return 'request_failed'
-}
-
 function themeIssueExtra(
   error:
     | ThemeFileError
@@ -158,8 +131,6 @@ const actions = [
   'themeCssSave',
   'themePreview',
   'themePreviewAssets',
-  'themeListingPreview',
-  'themeListingPreviewAssets',
   'themeInspectGithub',
   'themeInspectLocal',
   'themeExport',
@@ -220,14 +191,12 @@ type Settings = Pick<LiveSettings, 'snapshot' | 'locale' | 'applyExternalPatch'>
 
 export class LiveThemes {
   private store?: ThemeStore
-  private market?: ThemeMarketClient
   private githubFetcher?: typeof fetch
   private generation = 0
   private changes = 0
   private readonly listeners = new Set<() => void>()
   private assets?: ThemeAssets
   private preview?: { id: string; assets: ThemeAssets }
-  private listingPreview?: { listingId: string; assets: ThemeAssets }
   private readonly packages = new ThemePackages()
   private readonly css = new ThemeCssDraft()
   private iconNames: string[] = []
@@ -238,10 +207,6 @@ export class LiveThemes {
     private readonly profile: string,
     private readonly settings: Settings,
   ) {}
-
-  bindMarket(market: ThemeMarketClient) {
-    this.market = market
-  }
 
   /** Overrides fetch for GitHub theme tarball downloads (used in offline tests and custom proxies). */
   bindGithubFetcher(fetcher: typeof fetch | undefined) {
@@ -295,7 +260,6 @@ export class LiveThemes {
           pluginFile,
           tweaksDir,
           initialTweaks,
-          market: this.market,
           select: (id) => {
             this.select = id
           },
@@ -352,21 +316,6 @@ export class LiveThemes {
     })
   }
 
-  summaryForUpdates() {
-    return this.serial(async () => {
-      const store = await this.open()
-      const { installed } = store.state()
-      return installed.map(({ id, theme, marketplace }) => ({
-        id,
-        name: theme.name,
-        marketplace: marketplace && {
-          listingId: marketplace.listingId,
-          version: marketplace.version,
-        },
-      }))
-    })
-  }
-
   list(): Promise<ThemeCallAnswer> {
     return this.serial(async () => {
       const store = await this.open(true)
@@ -396,8 +345,8 @@ export class LiveThemes {
   }
 
   /**
-   * Answers any `host:theme-call` (`list`, `installGithub`, `installLocal`, `installMarketplace`,
-   * `path`, `remove`) on the serialized ThemeStore queue, persisting chosen theme changes and
+   * Answers local theme calls on the serialized ThemeStore queue,
+   * persisting chosen theme changes and
    * notifying desktop listeners.
    */
   answerCall(call: unknown): Promise<ThemeCallAnswer> {
@@ -430,7 +379,7 @@ export class LiveThemes {
 
   /**
    * Fetches, validates (including `minKettuVersion` compatibility), and installs a theme from a
-   * GitHub repository URL or `owner/repo` shorthand. Directly callable by Marketplace add flows.
+   * GitHub repository URL or `owner/repo` shorthand.
    */
   async installGithubTheme(url: string, options?: { use?: boolean }): Promise<ThemeInstallResult> {
     if (!isSafeGithubUrlInput(url)) {
@@ -479,7 +428,7 @@ export class LiveThemes {
 
   /**
    * Validates (including `minKettuVersion` compatibility) and installs a local `.json`, `.zip`,
-   * or package folder theme. Directly callable by Marketplace add flows.
+   * or package folder theme.
    */
   async installLocalTheme(
     filePath: string,
@@ -532,190 +481,7 @@ export class LiveThemes {
     this.generation = result.manifest.generation
     this.assets = result.assets
     this.preview = undefined
-    this.listingPreview = undefined
     return { manifest: result.manifest }
-  }
-
-  private async previewMarketplaceListing(store: ThemeStore, listingId: string) {
-    const installed = store
-      .state()
-      .installed.find((item) => item.marketplace?.listingId === listingId)
-    const locale = this.settings.locale()
-    const appearance = this.settings.snapshot().appearance
-
-    const projectFromInstalled = async (listing?: MarketListing) => {
-      if (!installed) return null
-      const result = await projectNativeThemes(
-        store,
-        appearance,
-        locale,
-        [],
-        this.generation,
-        installed.id,
-      )
-      const modes = listing?.theme?.modes?.length
-        ? [...listing.theme.modes]
-        : (['light', 'dark'] as const).filter((mode) => installed.theme[mode] !== undefined)
-      const listingMeta: MarketplaceListingPreviewMeta = {
-        id: listingId,
-        version:
-          listing?.version ?? installed.marketplace?.version ?? installed.theme.version ?? '',
-        ...(listing?.handle || installed.marketplace?.handle
-          ? { handle: listing?.handle ?? installed.marketplace?.handle }
-          : {}),
-        official: listing?.official ?? installed.marketplace?.official === true,
-        previewSource: 'installed',
-        modes: modes.length > 0 ? [...modes] : ['light', 'dark'],
-        parts: listing?.theme?.parts?.length ? [...listing.theme.parts] : [],
-        hasCss: installed.hasCss === true || listing?.theme?.css === true,
-        hasComponents: (installed.components?.length ?? 0) > 0,
-        contrastLight: result.manifest.light.contrastCount ?? 0,
-        contrastDark: result.manifest.dark.contrastCount ?? 0,
-      }
-      this.listingPreview = { listingId, assets: result.assets }
-      return {
-        listingPreview: {
-          ...result.manifest,
-          chosen: listingId,
-          listing: listingMeta,
-        },
-      }
-    }
-
-    const market = this.market
-    if (!market || !market.cloudEnabled()) {
-      const local = await projectFromInstalled()
-      return local ?? { issue: 'cloud-off' }
-    }
-
-    const ask = async <T>(call: MarketCall) => {
-      const answer = await market.call(call)
-      if ('error' in answer)
-        return { ok: false as const, issue: previewMarketFailure(answer.error) }
-      return { ok: true as const, value: answer.result as T }
-    }
-
-    const listingRes = await ask<MarketListing>({ kind: 'listing', id: listingId })
-    if (!listingRes.ok) {
-      const local = await projectFromInstalled()
-      return local ?? { issue: listingRes.issue }
-    }
-    const listing = listingRes.value
-    if (!listing || listing.kind !== 'theme' || !listing.version) {
-      return { issue: 'not-found' }
-    }
-
-    if (installed && installed.marketplace?.version === listing.version) {
-      const local = await projectFromInstalled(listing)
-      if (local) return local
-    }
-
-    const fallbackSummary = (
-      issue: string,
-      extra?: {
-        compatibilityIssue?: string
-        requiredVersion?: string
-        compatibilityDetail?: string
-      },
-    ) => {
-      if (!listing.theme) {
-        return {
-          issue,
-          ...(extra?.requiredVersion ? { requiredVersion: extra.requiredVersion } : {}),
-          ...(extra?.compatibilityDetail ? { detail: extra.compatibilityDetail } : {}),
-        }
-      }
-      const result = projectMarketplaceThemePreview(listing, null, locale, this.generation)
-      this.listingPreview = { listingId, assets: result.assets }
-      if (!extra?.compatibilityIssue) return { listingPreview: result.manifest }
-      return {
-        listingPreview: {
-          ...result.manifest,
-          listing: {
-            ...result.manifest.listing,
-            compatibilityIssue: extra.compatibilityIssue,
-            ...(extra.requiredVersion ? { requiredVersion: extra.requiredVersion } : {}),
-            ...(extra.compatibilityDetail
-              ? { compatibilityDetail: extra.compatibilityDetail }
-              : {}),
-          },
-        },
-      }
-    }
-
-    const versionRes = await ask<MarketVersionFiles>({
-      kind: 'version',
-      id: listing.id,
-      version: listing.version,
-    })
-    if (!versionRes.ok) return fallbackSummary(versionRes.issue)
-    const versionFiles = versionRes.value
-    if (
-      !Array.isArray(versionFiles?.files) ||
-      versionFiles.files.length === 0 ||
-      versionFiles.files.length > THEME_PACKAGE_MAX_FILES
-    ) {
-      return fallbackSummary('not-package')
-    }
-    let totalBytes = 0
-    for (const file of versionFiles.files) {
-      if (!Number.isSafeInteger(file.size) || file.size < 0) return fallbackSummary('not-package')
-      totalBytes += file.size
-      if (totalBytes > THEME_PACKAGE_MAX_BYTES) return fallbackSummary('too-large')
-    }
-
-    const downloaded: ThemePackageFile[] = Array.from({ length: versionFiles.files.length })
-    let next = 0
-    let downloadIssue: string | null = null
-    const worker = async (): Promise<void> => {
-      while (next < versionFiles.files.length && downloadIssue === null) {
-        const index = next++
-        const file = versionFiles.files[index]!
-        const res = await ask<{ data: string; sha256?: string }>({
-          kind: 'file',
-          id: listing.id,
-          version: listing.version,
-          path: file.path,
-        })
-        if (!res.ok) {
-          downloadIssue ??= res.issue
-          return
-        }
-        const data = Buffer.from(res.value.data, 'base64')
-        const actual = await hostKernel().sha256(data)
-        const sent = res.value.sha256?.toLowerCase() ?? null
-        if (
-          data.byteLength !== file.size ||
-          actual !== file.sha256.toLowerCase() ||
-          (sent !== null && sent !== actual)
-        ) {
-          downloadIssue ??= 'mismatch'
-          return
-        }
-        downloaded[index] = { path: file.path, data }
-      }
-    }
-    await Promise.all(
-      Array.from(
-        { length: Math.min(PREVIEW_DOWNLOAD_PARALLEL, versionFiles.files.length) },
-        worker,
-      ),
-    )
-    if (downloadIssue) return fallbackSummary(downloadIssue)
-
-    const checked = validateThemePackage(downloaded, { appVersion: getThemeAppVersion() })
-    if (!checked.ok) {
-      const extra = themeIssueExtra(checked.error)
-      return fallbackSummary(checked.error.code, {
-        compatibilityIssue: checked.error.code,
-        ...(extra.requiredVersion ? { requiredVersion: extra.requiredVersion } : {}),
-        ...(extra.detail ? { compatibilityDetail: extra.detail } : {}),
-      })
-    }
-
-    const result = projectMarketplaceThemePreview(listing, checked.pkg, locale, this.generation)
-    this.listingPreview = { listingId, assets: result.assets }
-    return { listingPreview: result.manifest }
   }
 
   private async inspectGithubTheme(store: ThemeStore, rawUrl: string) {
@@ -829,10 +595,10 @@ export class LiveThemes {
     }
   }
 
-  handle(data: Record<string, unknown>, host?: ThemePackageContext): Promise<unknown> {
+  handle(data: Record<string, unknown>): Promise<unknown> {
     return this.serial(async () => {
       try {
-        return await this.run(data, host)
+        return await this.run(data)
       } catch (error) {
         if (error instanceof PreviewError) throw error
         throw new PreviewError('request_failed')
@@ -840,7 +606,7 @@ export class LiveThemes {
     })
   }
 
-  private async run(data: Record<string, unknown>, host?: ThemePackageContext): Promise<unknown> {
+  private async run(data: Record<string, unknown>): Promise<unknown> {
     const { action } = data
     if (action === 'themeState') {
       only(data, ['icons', 'safeMode'])
@@ -882,7 +648,7 @@ export class LiveThemes {
     if (store.isSafeMode() !== (action === 'themeExitSafeMode'))
       throw new PreviewError('operation_restricted')
     if (packageActions.includes(action)) {
-      return this.packages.run(store, data, installedId(store, data.id), host)
+      return this.packages.run(store, data, installedId(store, data.id))
     }
     const fields = (...keys: string[]) => only(data, ['generation', ...keys])
     if (action === 'themeCssOpen') {
@@ -924,27 +690,6 @@ export class LiveThemes {
         ...(await this.preview.assets.page(store, data.offset)),
       }
     }
-    if (action === 'themeListingPreview') {
-      fields('listingId')
-      if (typeof data.listingId !== 'string' || !LISTING_ID.test(data.listingId))
-        throw new PreviewError('invalid_request')
-      return this.previewMarketplaceListing(store, data.listingId)
-    }
-    if (action === 'themeListingPreviewAssets') {
-      fields('listingId', 'offset')
-      if (
-        typeof data.listingId !== 'string' ||
-        !LISTING_ID.test(data.listingId) ||
-        typeof data.offset !== 'number'
-      )
-        throw new PreviewError('invalid_request')
-      if (!this.listingPreview || this.listingPreview.listingId !== data.listingId)
-        throw new PreviewError('conflict')
-      return {
-        generation: this.generation,
-        ...(await this.listingPreview.assets.page(store, data.offset)),
-      }
-    }
     if (action === 'themeInspectGithub') {
       fields('url')
       if (!isSafeGithubUrlInput(data.url)) throw new PreviewError('invalid_request')
@@ -962,7 +707,7 @@ export class LiveThemes {
       return this.inspectLocalTheme(store, data.path)
     }
     this.select = undefined
-    let result: ThemeInstallResult | ThemeMarketplaceInstallResult | undefined
+    let result: ThemeInstallResult | undefined
     switch (action) {
       case 'themeReveal': {
         fields('id', 'confirmed')
@@ -1078,42 +823,7 @@ export class LiveThemes {
       }
       case 'themeInstall': {
         if (data.confirmed !== true) throw new PreviewError('invalid_request')
-        if (data.listingId !== undefined) {
-          fields('listingId', 'confirmed', 'update', 'use', 'reviewed')
-          if (
-            typeof data.listingId !== 'string' ||
-            !LISTING_ID.test(data.listingId) ||
-            (data.update !== undefined && typeof data.update !== 'boolean') ||
-            (data.use !== undefined && typeof data.use !== 'boolean') ||
-            (data.update === true && data.use === true)
-          )
-            throw new PreviewError('invalid_request')
-          const review = data.reviewed
-          let reviewed: { installed: string; offered: string } | undefined
-          if (review !== undefined) {
-            if (
-              data.update !== true ||
-              !review ||
-              typeof review !== 'object' ||
-              Array.isArray(review) ||
-              Object.keys(review).length !== 2 ||
-              !('installed' in review) ||
-              !('offered' in review) ||
-              typeof review.installed !== 'string' ||
-              typeof review.offered !== 'string' ||
-              !VERSION.test(review.installed) ||
-              !VERSION.test(review.offered) ||
-              review.installed === review.offered
-            )
-              throw new PreviewError('invalid_request')
-            reviewed = { installed: review.installed, offered: review.offered }
-          }
-          result = await store.installMarketplace(data.listingId, {
-            update: data.update === true,
-            use: data.use === true,
-            reviewed,
-          })
-        } else if (data.githubUrl !== undefined) {
+        if (data.githubUrl !== undefined) {
           fields('githubUrl', 'confirmed', 'use')
           if (
             !isSafeGithubUrlInput(data.githubUrl) ||

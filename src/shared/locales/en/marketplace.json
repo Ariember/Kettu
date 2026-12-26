@@ -3741,7 +3741,7 @@
       },
       "saveDialog": {
         "title": "Save as theme",
-        "description": "Export this theme merged with your tweaks as a validated format 2 theme package ready to share or publish to the Marketplace.",
+        "description": "Save the theme and your tweaks as a validated format 2 theme package.",
         "nameLabel": "Theme name",
         "nameInvalid": "Enter a name up to 64 characters.",
         "authorLabel": "Author",
@@ -3752,7 +3752,7 @@
         "descriptionLabel": "Description",
         "descriptionPlaceholder": "Short summary of your theme",
         "formatLabel": "Package format",
-        "formatHint": "Folders can be published directly in Marketplace > Publish; .zip files are easy to share.",
+        "formatHint": "Choose a folder to edit individual files or a .zip archive to share the theme.",
         "formatFolder": "Theme folder",
         "formatZip": "Zip archive (.zip)",
         "submit": "Export package",
@@ -3837,7 +3837,7 @@
       },
       "export": {
         "title": "Export or edit source files",
-        "desc": "Save your current configuration as a standalone theme package ready to share or publish.",
+        "desc": "Save your current configuration as a standalone theme package.",
         "savePackage": "Save as theme package…"
       },
       "css": {

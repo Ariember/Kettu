@@ -58,7 +58,6 @@ fn tile_for_brand(brand: Option<&str>, id: &str, kind: &str) -> TileBrand {
         match kind {
             "skill" | "builtin-skill" => TileBrand::ReviewViolet,
             "workflow" => TileBrand::WorkflowTeal,
-            "theme" => TileBrand::ThemePaper,
             "plugin" | "agent-plugin" => TileBrand::DesignTeal,
             _ => TileBrand::Kettu,
         }

@@ -1,6 +1,6 @@
 // Run alone with `node native/desktop/preview/live-market-images.test.mjs`.
-// Verifies MarketImages: verified data URL validation (PNG/WebP/JPEG/sanitized SVG),
-// strict rejection of external URLs & SVG in icon/theme/screenshot slots & XSS SVGs,
+// Verifies raster image validation,
+// strict rejection of external URLs and SVGs,
 // record/merge/clear semantics, on-demand images.get / images.batch / images.meta
 // (with both `images.*` and `market.images.*` action names), ETag `ifNoneMatch`,
 // batch response byte budget deferral, LRU eviction, and close().
@@ -31,25 +31,13 @@ const WEBP_BYTES = Buffer.from([
 ])
 const WEBP_URL = `data:image/webp;base64,${WEBP_BYTES.toString('base64')}`
 
-// Safe SVG for avatarPackPreviews
+// SVG is not allowed in any marketplace image slot.
 const SAFE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="28" fill="#4f46e5"/></svg>'
 const SAFE_SVG_URL = `data:image/svg+xml;base64,${Buffer.from(SAFE_SVG).toString('base64')}`
 
-// Malicious SVG with script / external href
-const EVIL_SVG = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
-const EVIL_SVG_URL = `data:image/svg+xml;base64,${Buffer.from(EVIL_SVG).toString('base64')}`
-
-const EXTERNAL_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.example/x.png"/></svg>'
-const EXTERNAL_SVG_URL = `data:image/svg+xml;base64,${Buffer.from(EXTERNAL_SVG).toString('base64')}`
-
-export async function verifyLiveMarketImages({
-  MarketImages,
-  validateRasterDataUrl,
-  validateAvatarPreviewDataUrl,
-}) {
-  // 1. Strict data URL validation: accepts verified raster/SVG, rejects external URLs & spoofing.
+export async function verifyLiveMarketImages({ MarketImages, validateRasterDataUrl }) {
+  // 1. Strict data URL validation: accepts verified raster images, rejects external URLs & spoofing.
   assert.ok(validateRasterDataUrl(PNG_1X1_URL, 512 * 1024))
   assert.ok(validateRasterDataUrl(JPEG_URL, 512 * 1024))
   assert.ok(validateRasterDataUrl(WEBP_URL, 512 * 1024))
@@ -70,16 +58,7 @@ export async function verifyLiveMarketImages({
   // Oversized raster payload
   assert.equal(validateRasterDataUrl(PNG_1X1_URL, 10), null, 'oversized payload must be rejected')
 
-  // Avatar preview validation: accepts PNG/WebP/sanitized SVG, rejects JPEG & unsafe SVG
-  assert.ok(validateAvatarPreviewDataUrl(PNG_1X1_URL))
-  assert.ok(validateAvatarPreviewDataUrl(WEBP_URL))
-  assert.ok(validateAvatarPreviewDataUrl(SAFE_SVG_URL))
-  assert.equal(validateAvatarPreviewDataUrl(JPEG_URL), null)
-  assert.equal(validateAvatarPreviewDataUrl(EVIL_SVG_URL), null)
-  assert.equal(validateAvatarPreviewDataUrl(EXTERNAL_SVG_URL), null)
-  assert.equal(validateAvatarPreviewDataUrl('https://cdn.example.com/a.svg'), null)
-
-  // 2. Record community items, installed plugin icons, themeImage, avatarPackPreviews, screenshots.
+  // 2. Record community items, installed plugin icons and screenshots.
   const images = new MarketImages()
 
   const pluginSum = images.recordInstalledPlugin({
@@ -88,9 +67,6 @@ export async function verifyLiveMarketImages({
   })
   assert.deepEqual(pluginSum, {
     hasIcon: true,
-    hasThemeImage: false,
-    avatarPreviewCount: 0,
-    avatarPreviewIds: [],
     screenshotCount: 0,
     revision: 1,
   })
@@ -103,39 +79,20 @@ export async function verifyLiveMarketImages({
   const pluginSumUpdated = images.record('p0123456789ab', { icon: PNG_1X1_WHITE_URL })
   assert.equal(pluginSumUpdated.revision, 2)
 
-  // Community item with themeImage + screenshots merge from detail
-  const themeSum = images.recordCommunityItem({
-    id: 'theme12345',
-    themeImage: JPEG_URL,
+  // Community item icon and screenshots merge from detail.
+  const listingSum = images.recordCommunityItem({
+    id: 'listing123',
+    icon: JPEG_URL,
   })
-  assert.equal(themeSum.hasThemeImage, true)
-  assert.equal(themeSum.screenshotCount, 0)
+  assert.equal(listingSum.hasIcon, true)
+  assert.equal(listingSum.screenshotCount, 0)
 
-  const listingMerge = images.recordCommunityListing('theme12345', {
+  const listingMerge = images.recordCommunityListing('listing123', {
     state: 'listed',
     screenshots: [PNG_1X1_URL, 'https://attacker.example/bad.png', WEBP_URL],
   })
-  assert.equal(listingMerge.hasThemeImage, true, 'existing themeImage preserved when omitted')
+  assert.equal(listingMerge.hasIcon, true, 'existing icon preserved when omitted')
   assert.equal(listingMerge.screenshotCount, 2, 'external URL screenshot stripped')
-
-  // Avatar pack previews with sanitized SVG + PNG and rejected evil SVG
-  const avatarSum = images.record('avpack0001', {
-    avatarPackPreviews: {
-      kitsune: {
-        idle: SAFE_SVG_URL,
-        working: PNG_1X1_URL,
-        needs: EVIL_SVG_URL,
-      },
-      '../escape': {
-        idle: PNG_1X1_URL,
-      },
-      mochi: {
-        idle: WEBP_URL,
-      },
-    },
-  })
-  assert.deepEqual(avatarSum.avatarPreviewIds, ['kitsune', 'mochi'])
-  assert.equal(avatarSum.avatarPreviewCount, 2)
 
   // 3. On-demand images.get & market.images.get + ETag ifNoneMatch
   const gotIcon = await images.handle(0, 1, {
@@ -163,46 +120,10 @@ export async function verifyLiveMarketImages({
   assert.equal(notMod.dataUrl, null)
   assert.equal(notMod.etag, gotIcon.etag)
 
-  // Default avatar lookup picks first avatar (`kitsune`) and `idle`, falling back from missing state.
-  const gotDefaultAvatar = await images.handle(0, 3, {
-    action: 'images.get',
-    id: 'avpack0001',
-    slot: 'avatar',
-  })
-  assert.equal(gotDefaultAvatar.found, true)
-  assert.equal(gotDefaultAvatar.avatarId, 'kitsune')
-  assert.equal(gotDefaultAvatar.state, 'idle')
-  assert.equal(gotDefaultAvatar.mime, 'image/svg+xml')
-  assert.equal(gotDefaultAvatar.dataUrl, SAFE_SVG_URL)
-
-  // Missing state `needs` (evil SVG was dropped) falls back cleanly to `idle`.
-  const gotFallbackState = await images.handle(0, 4, {
-    action: 'images.get',
-    id: 'avpack0001',
-    slot: 'avatar',
-    avatarId: 'kitsune',
-    state: 'needs',
-  })
-  assert.equal(gotFallbackState.found, true)
-  assert.equal(gotFallbackState.state, 'idle')
-  assert.equal(gotFallbackState.dataUrl, SAFE_SVG_URL)
-
-  // Specific avatar + state `working` returns PNG.
-  const gotWorkingAvatar = await images.handle(0, 5, {
-    action: 'images.get',
-    id: 'avpack0001',
-    slot: 'avatar',
-    avatarId: 'kitsune',
-    state: 'working',
-  })
-  assert.equal(gotWorkingAvatar.found, true)
-  assert.equal(gotWorkingAvatar.state, 'working')
-  assert.equal(gotWorkingAvatar.mime, 'image/png')
-
   // Screenshot lookup by index + clean miss
   const gotShot1 = await images.handle(0, 6, {
     action: 'images.get',
-    id: 'theme12345',
+    id: 'listing123',
     slot: 'screenshot',
     index: 1,
   })
@@ -224,24 +145,21 @@ export async function verifyLiveMarketImages({
     action: 'images.batch',
     items: [
       { id: 'p0123456789ab', slot: 'icon' },
-      { id: 'theme12345', slot: 'themeImage' },
-      { id: 'avpack0001', slot: 'avatar', avatarId: 'mochi', state: 'idle' },
+      { id: 'listing123', slot: 'icon' },
       { id: 'missing-id', slot: 'icon' },
     ],
   })
-  assert.equal(batch.results.length, 4)
+  assert.equal(batch.results.length, 3)
   assert.equal(batch.results[0].found, true)
   assert.equal(batch.results[1].mime, 'image/jpeg')
-  assert.equal(batch.results[2].avatarId, 'mochi')
-  assert.equal(batch.results[3].found, false)
+  assert.equal(batch.results[2].found, false)
 
   const meta = await images.handle(0, 9, {
     action: 'market.images.meta',
-    ids: ['theme12345', 'avpack0001', 'missing-id'],
+    ids: ['listing123', 'missing-id'],
   })
-  assert.equal(meta.metas.theme12345.hasThemeImage, true)
-  assert.equal(meta.metas.theme12345.screenshotCount, 2)
-  assert.deepEqual(meta.metas.avpack0001.avatarStatesById.kitsune, ['idle', 'working'])
+  assert.equal(meta.metas.listing123.hasIcon, true)
+  assert.equal(meta.metas.listing123.screenshotCount, 2)
   assert.equal(meta.metas['missing-id'].hasIcon, false)
   // Ensure meta response contains zero base64 data URLs.
   assert.equal(JSON.stringify(meta).includes('data:image/'), false)
@@ -256,11 +174,11 @@ export async function verifyLiveMarketImages({
   })
   assert.equal(afterClear.found, false)
 
-  images.recordCommunityListing('theme12345', { state: 'taken-down' })
+  images.recordCommunityListing('listing123', { state: 'taken-down' })
   const afterTakedown = await images.handle(0, 11, {
     action: 'images.get',
-    id: 'theme12345',
-    slot: 'themeImage',
+    id: 'listing123',
+    slot: 'icon',
   })
   assert.equal(afterTakedown.found, false)
 
@@ -269,7 +187,7 @@ export async function verifyLiveMarketImages({
     () =>
       images.handle(0, 12, {
         action: 'images.get',
-        id: 'avpack0001',
+        id: 'listing123',
         slot: 'icon',
         extra: true,
       }),
@@ -288,7 +206,7 @@ export async function verifyLiveMarketImages({
     () =>
       images.handle(0, 14, {
         action: 'images.get',
-        id: 'avpack0001',
+        id: 'listing123',
         slot: 'screenshot',
       }),
     { name: 'PreviewError', code: 'invalid_request' },
@@ -297,13 +215,17 @@ export async function verifyLiveMarketImages({
     () =>
       images.handle(0, 15, {
         action: 'images.get',
-        id: 'avpack0001',
+        id: 'listing123',
         slot: 'icon',
         avatarId: 'kitsune',
       }),
-    { name: 'PreviewError', code: 'invalid_request' },
+    { name: 'PreviewError', code: 'unexpected_field' },
   )
-
+  for (const slot of ['themeImage', 'avatar']) {
+    await assert.rejects(images.handle(0, 16, { action: 'images.get', id: 'listing123', slot }), {
+      code: 'invalid_request',
+    })
+  }
   // 7. Batch response byte budget defers trailing large images instead of blowing up one IPC frame.
   const largeJpegBytes = Buffer.alloc(2.5 * 1024 * 1024, 0)
   largeJpegBytes[0] = 0xff
@@ -314,13 +236,13 @@ export async function verifyLiveMarketImages({
   largeJpegBytes[4] = 0x01
   const largeJpegUrlB = `data:image/jpeg;base64,${largeJpegBytes.toString('base64')}`
   const budgeted = new MarketImages()
-  budgeted.record('big-theme-1', { themeImage: largeJpegUrlA })
-  budgeted.record('big-theme-2', { themeImage: largeJpegUrlB })
+  budgeted.record('big-shot-1', { screenshots: [largeJpegUrlA] })
+  budgeted.record('big-shot-2', { screenshots: [largeJpegUrlB] })
   const bigBatch = await budgeted.handle(0, 19, {
     action: 'images.batch',
     items: [
-      { id: 'big-theme-1', slot: 'themeImage' },
-      { id: 'big-theme-2', slot: 'themeImage' },
+      { id: 'big-shot-1', slot: 'screenshot', index: 0 },
+      { id: 'big-shot-2', slot: 'screenshot', index: 0 },
     ],
   })
   assert.equal(bigBatch.results[0].found, true)
@@ -344,11 +266,13 @@ export async function verifyLiveMarketImages({
   assert.equal(lru.summary('item-c').hasIcon, true)
 
   // 8. receive() is safe no-op and close() releases memory and rejects subsequent calls.
+  images.record('listing123', { icon: JPEG_URL })
+  assert.equal(images.summary('listing123').hasIcon, true)
   images.receive({ event: 'plugins.changed' })
   await images.close()
-  assert.equal(images.summary('avpack0001').avatarPreviewCount, 0)
+  assert.equal(images.summary('listing123').hasIcon, false)
   await assert.rejects(
-    () => images.handle(0, 30, { action: 'images.get', id: 'avpack0001', slot: 'avatar' }),
+    () => images.handle(0, 30, { action: 'images.get', id: 'listing123', slot: 'icon' }),
     { name: 'PreviewError', code: 'request_failed' },
   )
 
@@ -371,7 +295,6 @@ if (import.meta.main) {
     await verifyLiveMarketImages({
       MarketImages: mod.MarketImages,
       validateRasterDataUrl: mod.validateRasterDataUrl,
-      validateAvatarPreviewDataUrl: mod.validateAvatarPreviewDataUrl,
     })
   } finally {
     await server.close()

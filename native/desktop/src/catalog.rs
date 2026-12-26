@@ -120,28 +120,6 @@ impl McpCategory {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ThemeModeFilter {
-    #[default]
-    All,
-    Both,
-    Light,
-    Dark,
-}
-
-impl ThemeModeFilter {
-    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Both, Self::Light, Self::Dark];
-
-    pub(crate) fn label(self, t: Theme) -> &'static str {
-        match self {
-            Self::All => t.tr("All", "全部"),
-            Self::Both => t.tr("Light & Dark", "浅色和深色"),
-            Self::Light => t.tr("Light", "浅色"),
-            Self::Dark => t.tr("Dark", "深色"),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketKindFilter {
     All,
@@ -149,17 +127,15 @@ pub(crate) enum MarketKindFilter {
     Skills,
     Mcp,
     Workflows,
-    Themes,
 }
 
 impl MarketKindFilter {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::All,
         Self::Plugins,
         Self::Skills,
         Self::Mcp,
         Self::Workflows,
-        Self::Themes,
     ];
 
     pub(crate) fn matches(self, kind: MarketKind) -> bool {
@@ -169,7 +145,6 @@ impl MarketKindFilter {
             Self::Skills => kind == MarketKind::Skill,
             Self::Mcp => kind == MarketKind::Mcp,
             Self::Workflows => kind == MarketKind::Workflow,
-            Self::Themes => kind == MarketKind::Theme,
         }
     }
 
@@ -180,7 +155,6 @@ impl MarketKindFilter {
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
-            Self::Themes => t.tr("Appearance", "外观"),
         }
     }
 
@@ -213,10 +187,6 @@ impl MarketKindFilter {
                 "Repeatable multi-step routines with clear review and handoff checkpoints.",
                 "包含清晰审批与交接节点的可复用多步骤工作流。",
             ),
-            Self::Themes => t.tr(
-                "Color themes and visual styles for Kettu on this computer.",
-                "适用于这台电脑上 Kettu 的配色主题与外观风格。",
-            ),
         }
     }
 }
@@ -228,17 +198,15 @@ pub(crate) enum InstalledFilter {
     Skills,
     Mcp,
     Workflows,
-    Themes,
 }
 
 impl InstalledFilter {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::All,
         Self::Plugins,
         Self::Mcp,
         Self::Skills,
         Self::Workflows,
-        Self::Themes,
     ];
 
     pub(crate) fn matches(self, kind: MarketKind) -> bool {
@@ -248,7 +216,6 @@ impl InstalledFilter {
             Self::Skills => kind == MarketKind::Skill,
             Self::Mcp => kind == MarketKind::Mcp,
             Self::Workflows => kind == MarketKind::Workflow,
-            Self::Themes => kind == MarketKind::Theme,
         }
     }
 
@@ -259,7 +226,6 @@ impl InstalledFilter {
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
-            Self::Themes => t.tr("Appearance", "外观"),
         }
     }
 }
@@ -355,7 +321,6 @@ pub(crate) struct Catalog {
     pub(crate) inbox_drawer_open: bool,
     pub(crate) skill_scenario: Option<SkillScenario>,
     pub(crate) mcp_category: Option<McpCategory>,
-    pub(crate) theme_mode_filter: ThemeModeFilter,
     pub(crate) expanded_section: Option<String>,
     pub(crate) smart_add_open: Option<SmartAddKind>,
     pub(crate) publish_callout_open: bool,
@@ -397,7 +362,6 @@ impl Default for Catalog {
             inbox_drawer_open: false,
             skill_scenario: None,
             mcp_category: None,
-            theme_mode_filter: ThemeModeFilter::All,
             expanded_section: None,
             smart_add_open: None,
             publish_callout_open: false,

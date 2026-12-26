@@ -762,7 +762,8 @@ pub(crate) fn render_avatar_state_bar<V: AvatarStatePreviewHost>(
                             preview.avatar,
                             preview.bot_name,
                             preview.raster,
-                            Some(active_state),
+                            active_state,
+                            true,
                             44.0,
                             t,
                         ))

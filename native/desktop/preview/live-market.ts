@@ -16,7 +16,6 @@ import {
 import {
   DIRECTORY_CURSOR,
   HANDLE,
-  isPublishableKind,
   type MarketDirectorySort,
   LISTING_ID,
   type MarketRuntimeTier,
@@ -110,8 +109,7 @@ import type { LiveMcpInstall } from './live-mcp-install'
 import type { Service, ServiceContext } from './live-services'
 import type { LiveNative } from './live-native'
 import type { LiveSettings } from './live-settings'
-import { MarketAdd } from './live-market-add'
-import { MarketAvatars } from './live-market-avatars'
+import { MarketAdd, isDesktopMarketKind } from './live-market-add'
 import { MarketContributions } from './live-market-contributions'
 import { MarketControls } from './live-market-controls'
 import { MarketNativeExtensions } from './live-market-nativeext'
@@ -150,8 +148,8 @@ const MAX_ABOUT_CHARS = THOUGHT_TRANSLATE_MAX_CHARS
 const MAX_SKILL_MD_CHARS = 256 * 1024
 const EVENT_COALESCE_MS = 500
 
-const MARKET_KINDS = new Set(['all', 'plugins', 'skills', 'mcp', 'workflows', 'themes'] as const)
-export type MarketKindFilter = 'all' | 'plugins' | 'skills' | 'mcp' | 'workflows' | 'themes'
+const MARKET_KINDS = new Set(['all', 'plugins', 'skills', 'mcp', 'workflows'] as const)
+export type MarketKindFilter = 'all' | 'plugins' | 'skills' | 'mcp' | 'workflows'
 
 const DETAIL_KINDS = new Set([
   'mcp',
@@ -250,7 +248,7 @@ function directoryScope(data: Record<string, unknown>): DirectoryScope {
     (q !== undefined &&
       (typeof q !== 'string' || !q.trim() || q.length > MAX_QUERY_CHARS || hasForbiddenChars(q))) ||
     (sort !== undefined && sort !== 'popular' && sort !== 'recent' && sort !== 'official') ||
-    (kind !== undefined && !isPublishableKind(kind)) ||
+    (kind !== undefined && !isDesktopMarketKind(kind)) ||
     (publisher !== undefined && (typeof publisher !== 'string' || !HANDLE.test(publisher))) ||
     (category !== undefined &&
       (typeof category !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(category))) ||
@@ -278,13 +276,17 @@ function projectCommunityPage(res: CommunityDirectory, locale: string, images: M
     (Array.isArray(items) ? items : [])
       .map((item) => projectCommunityItem(item, locale, images))
       .filter((item) => item !== null)
+  const items = projectItems(res.items)
   return {
-    items: projectItems(res.items),
+    items,
     yours: projectItems(res.yours),
     signedIn: res.signedIn === true,
     next: res.next && DIRECTORY_CURSOR.test(res.next) ? res.next : null,
     total:
-      typeof res.total === 'number' && Number.isSafeInteger(res.total) && res.total >= 0
+      items.length === res.items.length &&
+      typeof res.total === 'number' &&
+      Number.isSafeInteger(res.total) &&
+      res.total >= 0
         ? res.total
         : null,
     hasMore: Boolean(res.next),
@@ -422,7 +424,6 @@ export interface WireCommunityItem {
   name: string
   description: string
   kind: CommunityItem['kind']
-  themeModes?: ('light' | 'dark')[]
   official: boolean
   version: string | null
   installs: number | null
@@ -681,7 +682,6 @@ export type WireMarketDetailPayload =
       state: 'listed' | 'taken-down' | 'gone'
       item: WireCommunityItem | null
       about: string | null
-      avatarPreviewIds?: string[]
       screenshotCount?: number
       adds: { label: string; items: string[] }[]
       hasServer: boolean
@@ -918,21 +918,12 @@ function projectCommunityItem(
   images?: MarketImages,
 ): WireCommunityItem | null {
   if (!item || typeof item.id !== 'string' || !LISTING_ID.test(item.id)) return null
-  images?.recordCommunityItem(item)
   const handle =
     typeof item.handle === 'string' && HANDLE.test(item.handle) ? item.handle : 'community'
   const slug = safeTokenLabel(item.slug, 80) ?? item.id
-  const kind =
-    item.kind === 'agent-plugin' ||
-    item.kind === 'skill' ||
-    item.kind === 'mcp-server' ||
-    item.kind === 'workflow' ||
-    item.kind === 'theme' ||
-    item.kind === 'avatar-pack' ||
-    item.kind === 'plugin'
-      ? item.kind
-      : null
+  const kind = item.kind === 'plugin' || isDesktopMarketKind(item.kind) ? item.kind : null
   if (!kind) return null
+  images?.recordCommunityItem(item)
   const visibility =
     item.visibility === 'public' || item.visibility === 'private' || item.visibility === 'unlisted'
       ? item.visibility
@@ -953,9 +944,6 @@ function projectCommunityItem(
     name: sanitizeText(communityName(item, locale), MAX_TITLE_CHARS) || slug,
     description: sanitizeText(communityDescription(item, locale) ?? '', MAX_DESC_CHARS),
     kind,
-    ...(kind === 'theme' && Array.isArray(item.theme?.modes)
-      ? { themeModes: item.theme.modes.filter((mode) => mode === 'dark' || mode === 'light') }
-      : {}),
     official: item.official === true,
     version: safeTokenLabel(item.version, 48),
     installs:
@@ -1310,8 +1298,6 @@ function toPublishableKind(kind: MarketKindFilter): PublishableKind | undefined 
       return 'mcp-server'
     case 'workflows':
       return 'workflow'
-    case 'themes':
-      return 'theme'
     default:
       return undefined
   }
@@ -1394,7 +1380,6 @@ export class MarketService {
   ) {
     this.modules = new Map<string, Required<Service>>([
       ['add', new MarketAdd(ctx, settings, mcpInstaller, remoteAdmin)],
-      ['avatars', new MarketAvatars(ctx, settings)],
       ['images', this.images],
       ['slots', new MarketSlots(ctx, settings ?? appearance)],
       ['computers', new MarketComputers(ctx, settings, hub, native, mcpInstaller)],
@@ -2308,7 +2293,11 @@ export class MarketService {
       community,
       next: communityS.value?.next ?? null,
       total:
-        communityS.value && 'total' in communityS.value ? (communityS.value.total ?? null) : null,
+        communityS.value &&
+        community.length === communityS.value.items.length &&
+        'total' in communityS.value
+          ? (communityS.value.total ?? null)
+          : null,
       mcpHasError: searchMcp && (!mcpS.ok || Boolean(mcpS.value?.error)),
       communityHasError: cloudEnabled && (!communityS.ok || Boolean(communityS.value?.error)),
     }
@@ -2431,6 +2420,15 @@ export class MarketService {
       throw new PreviewError('operation_restricted')
     }
     const listing = await this.ctx.port.request('market.communityListing', { id })
+    if (
+      listing?.state === 'listed' &&
+      listing.listing.kind !== 'plugin' &&
+      !isDesktopMarketKind(listing.listing.kind)
+    ) {
+      this.pluginLifecycle.recordCommunityListing(null, id)
+      this.images.forget(id)
+      throw new PreviewError('operation_restricted')
+    }
     const media = this.images.recordCommunityListing(id, listing)
     if (!listing || listing.state === 'gone' || listing.state === 'taken-down') {
       this.pluginLifecycle.recordCommunityListing(null, id)
@@ -2503,7 +2501,6 @@ export class MarketService {
         state: 'listed',
         item,
         about: sanitizeMultilineText(communityAbout(raw, locale) ?? '', MAX_ABOUT_CHARS) || null,
-        avatarPreviewIds: media?.avatarPreviewIds ?? [],
         screenshotCount: media?.screenshotCount ?? 0,
         adds,
         hasServer: Boolean(listing.server),
@@ -2527,12 +2524,6 @@ export class MarketService {
         const workflows = await this.ctx.port.request('workflows.list', undefined)
         return workflows.find(
           (entry) => entry.origin?.kind === 'community' && entry.origin.listingId === item.id,
-        )?.id
-      }
-      case 'avatar-pack': {
-        const { packs } = await this.ctx.port.request('avatarPacks.list', undefined)
-        return packs.find(
-          (pack) => pack.source.kind === 'marketplace' && pack.source.listingId === item.id,
         )?.id
       }
       default:

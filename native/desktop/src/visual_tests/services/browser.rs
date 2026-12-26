@@ -1,9 +1,58 @@
 //! Exercise profile management and direct connection with an offline host.
 use super::{frame, wait_for};
-use crate::{Workbench, links::Engine, visual_tests::controls::hit};
+use crate::{
+    Workbench,
+    links::Engine,
+    visual_tests::{
+        controls::{bounds, hit},
+        input::key,
+    },
+};
 use gpui::{AsyncWindowContext, Entity, Result};
 use serde_json::{Value, json};
 use std::path::Path;
+
+pub(super) async fn session_tools(
+    path: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let board = bounds("session-board")?;
+    let files = bounds("show-files")?;
+    let panel = bounds("toggle-panel")?;
+    // At 125% DPI, successive 30px steps alternate between 37 and 38 device pixels.
+    let scale = cx.update(|window, _| window.scale_factor())?;
+    let aligned = |actual: gpui::Pixels, expected: f32| {
+        let delta = (actual.as_f32() - expected).abs() * scale;
+        assert!(
+            delta <= 0.501,
+            "expected {expected}px, got {actual:?} at {scale}x"
+        );
+    };
+    for icon in [board, files, panel] {
+        aligned(icon.size.width, 16.);
+        aligned(icon.size.height, 16.);
+        aligned(icon.center().y, crate::layout::HEADER / 2.);
+    }
+    for (left, right) in [(board, files), (files, panel)] {
+        aligned(right.center().x - left.center().x, 30.);
+    }
+    assert!(bounds("composer-external-browser").is_err());
+    hit("composer-plus-btn", cx).await?;
+    frame(path, "external-browser-menu", cx).await?;
+    hit("composer-external-browser", cx).await?;
+    wait_for("external browser controls", view, cx, |app| {
+        app.composer.open_menu.is_none()
+            && app.session_browser.open_row == Some(app.active)
+            && app.session_browser.session(app.active).is_some()
+            && !app.session_browser.loading_tabs
+    })
+    .await?;
+    frame(path, "external-browser-controls", cx).await?;
+    key("escape", cx).await?;
+    assert!(cx.update(|_, cx| view.read(cx).session_browser.open_row.is_none())?);
+    Ok(())
+}
 
 #[derive(Default)]
 pub(super) struct Connector {

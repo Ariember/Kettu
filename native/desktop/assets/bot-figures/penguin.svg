@@ -1,0 +1,28 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.06) translate(-50 -50); }
+    .paused .pose { transform: translate(50 86) translate(0 2.128) translate(-50 -86); }
+    .needs .flipL { transform: translate(30 46) rotate(45) translate(-30 -46); }
+    .paused .flipL { transform: translate(30 46) rotate(-12) scale(0.9) translate(-30 -46); }
+    .needs .flipR { transform: translate(71 57) rotate(-45) translate(-71 -57); }
+    .paused .flipR { transform: translate(71 57) rotate(10) scale(0.9) translate(-71 -57); }
+  </style>
+  <g class="body" transform="translate(53 55) scale(0.94) translate(-50 -50)">
+    <g class="pose">
+      <polygon class="md" points="26,38 49,21 52,34 42,52 38,86 22,86 22,64"/>
+      <polygon class="m" points="49,21 70,21 81,33 52,34"/>
+      <polygon class="w" points="52,34 81,33 78,62 70,86 40,86 42,52"/>
+      <polygon class="w2" points="42,52 52,62 48,86 40,86"/>
+      <path class="pleat" d="M58 68 L53 84 M65 66 L60 84"/>
+      <g class="flipL">
+        <polygon class="m" points="10,72 26,42 36,56"/>
+      </g>
+      <g class="flipR">
+        <polygon class="m" points="70,54 83,75 68,75"/>
+      </g>
+      <polygon class="beak" points="62,40 70,40 66,44"/>
+      <use href="#eye" transform="translate(52 40) scale(2.1)"/>
+      <use href="#eye" transform="translate(78 40) scale(2.1)"/>
+    </g>
+  </g>
+</g>

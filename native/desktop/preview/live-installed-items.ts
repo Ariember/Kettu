@@ -114,13 +114,7 @@ export class InstalledItems {
     })
     this.rows = targets
     const workflows = this.workflows.inventory(input)
-    const themes = (input.installedThemes ?? []).flatMap((item) => {
-      const from = item.marketplace
-      if (!from) return []
-      const next = version(communityUpdateVersion(standings?.[from.listingId], from.version))
-      return next ? [{ id: from.listingId, current: from.version, next }] : []
-    })
-    return { skills, workflows, themes }
+    return { skills, workflows }
   }
 
   async handle(data: Record<string, unknown>) {

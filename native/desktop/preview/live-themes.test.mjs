@@ -2,7 +2,6 @@
 // confined to an isolated temporary profile, without Marketplace/network I/O.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,7 +37,7 @@ function makeGithubTarGz(entries) {
 const profile = await mkdtemp(join(tmpdir(), 'gpui-themes-'))
 const icons = ['Settings01Icon', 'ComputerTerminal01Icon', 'Alert01Icon']
 
-const start = (market) => openProfile(profile, market)
+const start = () => openProfile(profile)
 
 try {
   let { settings, request } = await start()
@@ -284,265 +283,13 @@ try {
   assert.equal(current.name, 'Kettu')
   assert.equal(current.assetCount, 0)
   unsubscribe()
-  const listingId = 'themeaaa23'
-  let version = '1.0.0'
-  let badDigest = true
-  const data = Buffer.from(
-    JSON.stringify({
-      kettuTheme: 2,
-      name: 'Sample Ink',
-      version: '1.0.0',
-      dark: { colors: { 'bg-app': '#111827' } },
-    }),
-  )
-  const digest = createHash('sha256').update(data).digest('hex')
-  const market = {
-    cloudEnabled: () => true,
-    call: async (call) => {
-      if (call.kind === 'listing')
-        return {
-          result: {
-            id: listingId,
-            kind: 'theme',
-            handle: 'themes',
-            version,
-            visibility: 'public',
-            mine: false,
-          },
-        }
-      if (call.kind === 'version')
-        return {
-          result: {
-            files: [
-              {
-                path: 'theme.json',
-                size: data.length,
-                sha256: badDigest ? '0'.repeat(64) : digest,
-              },
-            ],
-          },
-        }
-      if (call.kind === 'file') return { result: { data: data.toString('base64'), sha256: digest } }
-      if (call.kind === 'install') return { result: null }
-      throw new Error('unexpected market call')
-    },
+  await assert.rejects(action('themeInstall', { listingId: 'themeaaa23', confirmed: true }), {
+    code: 'unexpected_field',
+  })
+  for (const name of ['themeListingPreview', 'themeListingPreviewAssets']) {
+    await assert.rejects(action(name, { listingId: 'themeaaa23' }), { code: 'invalid_request' })
   }
-  ;({ settings, request } = await start(market))
-  await action('themeState')
-  const install = { confirmed: true, listingId, use: true }
-  assert.equal((await action('themeInstall', install)).issue, 'mismatch')
-  assert.equal(settings.snapshot().appearance.colorTheme, 'kettu')
-  await assert.rejects(action('themeInstall', { ...install, update: true }), {
-    code: 'invalid_request',
-  })
-  badDigest = false
-  await action('themeInstall', install)
-  assert.equal(current.name, 'Sample Ink')
-  const ink = current.chosen
-  assert.equal(current.installed.find((item) => item.id === ink).listingId, listingId)
-  await action('themeChoose', { id: 'kettu' })
-  version = '2.0.0'
-  const update = { confirmed: true, listingId, update: true }
-  const reviewed = { installed: '1.0.0', offered: version }
-  await assert.rejects(action('themeInstall', { ...install, reviewed }), {
-    code: 'invalid_request',
-  })
-  await assert.rejects(
-    action('themeInstall', { ...update, reviewed: { ...reviewed, extra: true } }),
-    { code: 'invalid_request' },
-  )
-  for (const stale of [
-    { ...reviewed, installed: '0.9.0' },
-    { ...reviewed, offered: '1.1.0' },
-  ]) {
-    assert.equal((await action('themeInstall', { ...update, reviewed: stale })).issue, 'mismatch')
-    await action('themeState')
-    assert.equal(current.installed.find((item) => item.id === ink).listingVersion, '1.0.0')
-  }
-  await action('themeInstall', { ...update, reviewed })
-  assert.equal(current.installed.find((item) => item.id === ink).listingVersion, version)
-  assert.equal(settings.snapshot().appearance.colorTheme, 'kettu')
-
-  // Reinstalling an already-installed Marketplace listing with `use: true`
-  // (no `update: true`) updates in place without conflict and activates immediately.
-  await action('themeInstall', { confirmed: true, listingId, use: true })
-  assert.equal(current.chosen, ink)
-  assert.equal(settings.snapshot().appearance.colorTheme, ink)
-
-  // Updating an already-active Marketplace theme immediately applies the new palette.
-  version = '2.1.0'
-  const v21Data = Buffer.from(
-    JSON.stringify({
-      kettuTheme: 2,
-      name: 'Sample Ink',
-      version: '2.1.0',
-      dark: { colors: { 'bg-app': '#1e293b' } },
-    }),
-  )
-  const v21Digest = createHash('sha256').update(v21Data).digest('hex')
-  const prevMarketCall = market.call
-  market.call = async (call) => {
-    if (call.kind === 'version' && version === '2.1.0') {
-      return {
-        result: { files: [{ path: 'theme.json', size: v21Data.length, sha256: v21Digest }] },
-      }
-    }
-    if (call.kind === 'file' && version === '2.1.0') {
-      return { result: { data: v21Data.toString('base64'), sha256: v21Digest } }
-    }
-    return prevMarketCall(call)
-  }
-  await action('themeInstall', { confirmed: true, listingId, update: true, use: false })
-  assert.equal(current.chosen, ink)
-  assert.equal(current.installed.find((item) => item.id === ink).listingVersion, '2.1.0')
-  assert.equal(current.dark.colors['bg-app'], 0x1e293bff)
-  market.call = prevMarketCall
-  await action('themeChoose', { id: 'kettu' })
-
-  // Real Marketplace community theme preview (full verified package, cover image,
-  // HTML component compatibility notice, summary fallback, and installed fast-path).
-  const communityId = 'themecom23'
-  const coverPng = Buffer.from([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-  ])
-  const communityManifest = Buffer.from(
-    JSON.stringify({
-      kettuTheme: 2,
-      name: 'Community Atelier',
-      version: '1.0.0',
-      preview: 'assets/cover.png',
-      light: { colors: { 'bg-app': '#f8fafc', 'text-primary': '#0f172a' } },
-      dark: { colors: { 'bg-app': '#0b1020', 'text-primary': '#e2e8f0' } },
-    }),
-  )
-  const communityCss = Buffer.from(':root { --radius: 10px; }\n')
-  const communityComponent = Buffer.from('<span>{mode}</span>')
-  const communityFiles = {
-    'theme.json': communityManifest,
-    'theme.css': communityCss,
-    'assets/cover.png': coverPng,
-    'components/composer.foot.html': communityComponent,
-  }
-  let cloudOn = true
-  let failDownload = false
-  const communityMarket = {
-    cloudEnabled: () => cloudOn,
-    call: async (call) => {
-      if (call.kind === 'listing' && call.id === communityId) {
-        return {
-          result: {
-            id: communityId,
-            kind: 'theme',
-            handle: 'atelier-studio',
-            slug: 'community-atelier',
-            name: 'Community Atelier',
-            description: 'Community theme with preview cover and HTML components.',
-            version: '1.0.0',
-            versions: ['1.0.0'],
-            visibility: 'public',
-            official: true,
-            installs: 42,
-            updatedAt: '2026-12-01T00:00:00Z',
-            mine: false,
-            theme: {
-              modes: ['light', 'dark'],
-              preview: {
-                light: { 'bg-app': '#f8fafc', 'text-primary': '#0f172a' },
-                dark: { 'bg-app': '#0b1020', 'text-primary': '#e2e8f0' },
-              },
-              parts: ['colors', 'css'],
-              contrast: { light: 0, dark: 1 },
-              css: true,
-            },
-          },
-        }
-      }
-      if (call.kind === 'version' && call.id === communityId) {
-        if (failDownload) return { error: { code: 'network', message: 'offline' } }
-        return {
-          result: {
-            files: Object.entries(communityFiles).map(([p, buf]) => ({
-              path: p,
-              size: buf.length,
-              sha256: createHash('sha256').update(buf).digest('hex'),
-            })),
-          },
-        }
-      }
-      if (call.kind === 'file' && call.id === communityId) {
-        const buf = communityFiles[call.path]
-        return {
-          result: {
-            data: buf.toString('base64'),
-            sha256: createHash('sha256').update(buf).digest('hex'),
-          },
-        }
-      }
-      if (call.kind === 'install') return { result: null }
-      return { error: { code: 'not_found', status: 404, message: 'not found' } }
-    },
-  }
-  ;({ settings, request } = await start(communityMarket))
-  await action('themeState')
-  await assert.rejects(action('themeListingPreview', { listingId: 'bad id!' }), {
-    code: 'invalid_request',
-  })
-  const installedCountBefore = current.installed.length
-  const { listingPreview } = await action('themeListingPreview', { listingId: communityId })
-  assert.equal(listingPreview.chosen, communityId)
-  assert.equal(listingPreview.name, 'Community Atelier')
-  assert.equal(listingPreview.listing.previewSource, 'package')
-  assert.equal(listingPreview.listing.hasCss, true)
-  assert.equal(listingPreview.listing.hasComponents, true)
-  assert.equal(listingPreview.light.colors['bg-app'], 0xf8fafcff)
-  assert.equal(listingPreview.dark.colors['bg-app'], 0x0b1020ff)
-  assert.equal(typeof listingPreview.light.cover, 'number')
-  assert.equal(listingPreview.light.cover, listingPreview.dark.cover)
-  assert(listingPreview.unsupported.includes('htmlComponents'))
-  // Preview never writes to disk or modifies installed list/active theme.
-  assert.equal(current.installed.length, installedCountBefore)
-  assert.equal(settings.snapshot().appearance.colorTheme, 'kettu')
-  const coverPage = await action('themeListingPreviewAssets', {
-    listingId: communityId,
-    offset: 0,
-  })
-  assert.equal(coverPage.resources.length, listingPreview.assetCount)
-  assert.deepEqual(
-    Buffer.from(coverPage.resources[listingPreview.light.cover].bytes, 'base64'),
-    coverPng,
-  )
-  await assert.rejects(
-    action('themeListingPreviewAssets', { listingId: 'otheraaa23', offset: 0 }),
-    { code: 'conflict' },
-  )
-  // Download failure falls back to real MarketThemeSummary colors instead of failing blindly.
-  failDownload = true
-  const { listingPreview: summaryPreview } = await action('themeListingPreview', {
-    listingId: communityId,
-  })
-  assert.equal(summaryPreview.listing.previewSource, 'summary')
-  assert.equal(summaryPreview.light.colors['bg-app'], 0xf8fafcff)
-  assert.equal(summaryPreview.dark.contrastCount, 1)
-  assert.equal(summaryPreview.assetCount, 0)
-  // Cloud off before install returns explicit cloud-off issue.
-  cloudOn = false
-  assert.equal((await action('themeListingPreview', { listingId: communityId })).issue, 'cloud-off')
-  // Install community theme and verify installed preview works even offline.
-  cloudOn = true
-  failDownload = false
-  await action('themeInstall', { confirmed: true, listingId: communityId, use: true })
-  assert.equal(current.name, 'Community Atelier')
-  assert(current.unsupported.includes('htmlComponents'))
-  assert.equal(current.installed.find((item) => item.listingId === communityId).hasComponents, true)
-  cloudOn = false
-  const { listingPreview: installedPreview } = await action('themeListingPreview', {
-    listingId: communityId,
-  })
-  assert.equal(installedPreview.listing.previewSource, 'installed')
-  assert.equal(installedPreview.listing.hasComponents, true)
-  assert.equal(typeof installedPreview.light.cover, 'number')
-
+  assert.equal(current.name, 'Kettu')
   // GitHub and local theme compatibility inspection, minKettuVersion checks,
   // direct installation (use: true / use: false), conflict handling, and host:theme-call bridge.
   const ghTarball = makeGithubTarGz([
@@ -644,93 +391,6 @@ try {
     assert.equal(missingInstall.issue, 'missing-asset')
     assert.equal(missingInstall.detail, 'assets/missing-bg.png')
 
-    // Marketplace listing preview flags minKettuVersion incompatibility while preserving summary colors.
-    const futureId = 'themefut23'
-    const futureJson = Buffer.from(
-      JSON.stringify({
-        kettuTheme: 2,
-        name: 'Future Glass',
-        version: '1.0.0',
-        minKettuVersion: '9.0.0',
-        dark: { colors: { 'bg-app': '#090d16', 'text-primary': '#f8fafc' } },
-      }),
-    )
-    const futureDigest = createHash('sha256').update(futureJson).digest('hex')
-    let futureHasSummary = true
-    const futureMarket = {
-      cloudEnabled: () => true,
-      call: async (call) => {
-        if (call.kind === 'listing' && call.id === futureId) {
-          return {
-            result: {
-              id: futureId,
-              kind: 'theme',
-              handle: 'future-lab',
-              slug: 'future-glass',
-              name: 'Future Glass',
-              description: 'Requires newer Kettu.',
-              version: '1.0.0',
-              versions: ['1.0.0'],
-              visibility: 'public',
-              official: false,
-              installs: 3,
-              updatedAt: '2026-12-01T00:00:00Z',
-              mine: false,
-              ...(futureHasSummary
-                ? {
-                    theme: {
-                      modes: ['dark'],
-                      preview: { dark: { 'bg-app': '#090d16', 'text-primary': '#f8fafc' } },
-                      parts: ['colors'],
-                    },
-                  }
-                : {}),
-            },
-          }
-        }
-        if (call.kind === 'version' && call.id === futureId) {
-          return {
-            result: {
-              files: [{ path: 'theme.json', size: futureJson.length, sha256: futureDigest }],
-            },
-          }
-        }
-        if (call.kind === 'file' && call.id === futureId) {
-          return { result: { data: futureJson.toString('base64'), sha256: futureDigest } }
-        }
-        return { error: { code: 'not_found', status: 404, message: 'not found' } }
-      },
-    }
-    const { request: futureRequest } = await start(futureMarket)
-    const futureState = await futureRequest({ action: 'themeState', icons })
-    const futureGen = futureState.manifest.generation
-    const futurePreview = await futureRequest({
-      action: 'themeListingPreview',
-      generation: futureGen,
-      listingId: futureId,
-    })
-    assert.equal(futurePreview.listingPreview.listing.previewSource, 'summary')
-    assert.equal(futurePreview.listingPreview.listing.compatibilityIssue, 'newer-kettu')
-    assert.equal(futurePreview.listingPreview.listing.requiredVersion, '9.0.0')
-    assert.equal(futurePreview.listingPreview.dark.colors['bg-app'], 0x090d16ff)
-    futureHasSummary = false
-    const futureNoSummary = await futureRequest({
-      action: 'themeListingPreview',
-      generation: futureGen,
-      listingId: futureId,
-    })
-    assert.equal(futureNoSummary.issue, 'newer-kettu')
-    assert.equal(futureNoSummary.requiredVersion, '9.0.0')
-    const futureInstallFail = await futureRequest({
-      action: 'themeInstall',
-      generation: futureGen,
-      listingId: futureId,
-      confirmed: true,
-      use: true,
-    })
-    assert.equal(futureInstallFail.issue, 'newer-kettu')
-    assert.equal(futureInstallFail.requiredVersion, '9.0.0')
-
     settings.themes.setAppVersion('0.3.0')
     const localOk = await action('themeInspectLocal', { path: localJsonPath })
     assert.equal(localOk.inspection.compatible, true)
@@ -769,7 +429,7 @@ try {
   }
 
   console.log(
-    'Installed theme projection, switching, options, mix, resource validation, community listing preview, GitHub/local install and restoration passed.',
+    'Installed theme projection, switching, options, mix, resource validation, blocked Marketplace actions, GitHub/local install and restoration passed.',
   )
 } finally {
   await rm(profile, { recursive: true, force: true })

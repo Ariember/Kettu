@@ -1,3 +1,7 @@
+Origami Bot avatar SVG fragments: Kettu, Copyright (C) 2026 Amigoer (AGPL-3.0-only).
+Adapted from bot-figures.ts, bot-figure.tsx and bot-figure.css. See LICENSE and LICENSE-EXCEPTION.
+https://github.com/KettuAI/Kettu/tree/2f4d4a98e03c388f7e0931f6aa424295f120d2bc/src/renderer/src/features/bots
+
 Claude, Antigravity, Devin and GitHub Copilot marks: ACP Registry (Apache-2.0).
 https://github.com/agentclientprotocol/registry
 Codex mark: https://github.com/lobehub/lobe-icons (MIT), Copyright (c) LobeHub.

@@ -23,7 +23,7 @@ use super::components::{
     render_featured_card, render_featured_grid, render_filter_chip, render_icon_refresh_button,
     render_import_overview_card, render_kind_overview_card, render_market_page_head,
     render_needs_inbox_button, render_needs_inbox_drawer, render_overview_cards_grid,
-    render_sort_popover, render_sort_trigger, render_theme_stack_tile,
+    render_sort_popover, render_sort_trigger,
 };
 use super::rail::{
     AddMenuAction, MarketLayout, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget,
@@ -38,7 +38,6 @@ use crate::catalog::widgets::{
 };
 use crate::catalog::{
     InstalledFilter, MarketKindFilter, MarketSort, MarketSpace, McpCategory, SkillScenario,
-    ThemeModeFilter,
 };
 use crate::host::live as host_live;
 use crate::market_live::{
@@ -83,7 +82,6 @@ pub(crate) fn tile_for_brand(brand: Option<&str>, id: &str, kind: &str) -> TileB
         match kind {
             "skill" | "builtin-skill" => TileBrand::ReviewViolet,
             "workflow" => TileBrand::WorkflowTeal,
-            "theme" => TileBrand::ThemePaper,
             "plugin" | "agent-plugin" => TileBrand::DesignTeal,
             _ => TileBrand::Kettu,
         }
@@ -144,8 +142,6 @@ pub(crate) fn community_kind_label(kind: &str, t: Theme) -> &'static str {
         "skill" => t.tr("Skill", "技能"),
         "mcp-server" => t.tr("MCP server", "MCP 服务器"),
         "workflow" => t.tr("Workflow", "工作流"),
-        "avatar-pack" => t.tr("Bot avatars", "Bot 头像包"),
-        "theme" => t.tr("Theme", "外观"),
         _ => t.tr("Extension", "扩展"),
     }
 }
@@ -157,20 +153,11 @@ pub(crate) fn community_matches_filter(kind: &str, filter: MarketKindFilter) -> 
         MarketKindFilter::Skills => kind == "skill",
         MarketKindFilter::Mcp => kind == "mcp-server",
         MarketKindFilter::Workflows => kind == "workflow",
-        MarketKindFilter::Themes => matches!(kind, "theme" | "avatar-pack"),
     }
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(needle)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThemeCardAction {
-    InUse,
-    Update,
-    UseInstalled,
-    InstallAndUse,
 }
 
 #[derive(Clone)]
@@ -186,12 +173,10 @@ struct LiveEntryItem {
     why_text: Option<String>,
     verified: bool,
     installed: bool,
-    theme_action: Option<ThemeCardAction>,
     installs: u64,
     use_group: DiscoverUseGroup,
     skill_scenario: Option<SkillScenario>,
     mcp_category: Option<McpCategory>,
-    theme_mode: Option<ThemeModeFilter>,
     target: LiveDetailTarget,
 }
 
@@ -203,27 +188,16 @@ impl LiveEntryItem {
         image: Option<crate::market_live::images::ResolvedTileImage>,
         t: Theme,
     ) -> MarketEntryView {
-        let (pill_state, pill_label) = match self.theme_action {
-            Some(ThemeCardAction::InUse) => (
-                GetPillState::Done,
-                SharedString::from(t.setting("marketplace:themes.inUse")),
-            ),
-            Some(ThemeCardAction::Update) => (
-                GetPillState::Update,
-                SharedString::from(t.setting("marketplace:themes.update")),
-            ),
-            Some(ThemeCardAction::UseInstalled | ThemeCardAction::InstallAndUse) => (
-                GetPillState::Use,
-                SharedString::from(t.setting("marketplace:themes.use")),
-            ),
-            None if self.installed => (
+        let (pill_state, pill_label) = if self.installed {
+            (
                 GetPillState::Done,
                 SharedString::from(t.tr("Installed", "已安装")),
-            ),
-            None => (
+            )
+        } else {
+            (
                 GetPillState::Install,
                 SharedString::from(t.tr("Install", "安装")),
-            ),
+            )
         };
         MarketEntryView {
             id: SharedString::from(format!("{id_prefix}-{}", self.id)),
@@ -246,7 +220,6 @@ struct LiveInstalledCounts {
     mcp: usize,
     skills: usize,
     workflows: usize,
-    themes: usize,
     total: usize,
     needs_count: usize,
     updates_count: usize,
@@ -264,7 +237,6 @@ impl Workbench {
                 mcp: 0,
                 skills: 0,
                 workflows: 0,
-                themes: 0,
                 total: 0,
                 needs_count: 0,
                 updates_count: 0,
@@ -282,12 +254,7 @@ impl Workbench {
         let skills = self.installed_skill_count();
         let plugin_workflows: usize = ov.plugins.installed.iter().map(|p| p.workflows_count).sum();
         let workflows = self.installed_workflow_count().unwrap_or(plugin_workflows);
-        let themes = if remote {
-            ov.plugins.installed.iter().map(|p| p.themes_count).sum()
-        } else {
-            self.installed_theme_count()
-        };
-        let total = plugins + mcp + skills + workflows + themes;
+        let total = plugins + mcp + skills + workflows;
 
         let mut needs_count = 0;
         let mut plugin_updates = 0;
@@ -332,7 +299,6 @@ impl Workbench {
             mcp,
             skills,
             workflows,
-            themes,
             total,
             needs_count,
             updates_count,
@@ -558,7 +524,6 @@ impl Workbench {
         self.live_market.sort_menu_open = false;
         self.live_market.rail_drawer_open = false;
         self.leave_market_extension(window, cx);
-        self.clear_theme_listing_preview();
         self.live_market.directory.leave_filters();
         self.live_market.expanded_section = None;
         self.close_live_manual_mcp(cx);
@@ -591,12 +556,6 @@ impl Workbench {
             RailNavTarget::Workflows => {
                 self.live_market.space = Some(MarketSpace::Discover);
                 self.live_market.discover_kind = Some(MarketKindFilter::Workflows);
-            }
-            RailNavTarget::Themes => {
-                self.live_market.space = Some(MarketSpace::Discover);
-                self.live_market.discover_kind = Some(MarketKindFilter::Themes);
-                self.live_market.theme_mode_filter = ThemeModeFilter::All;
-                self.sync_native_theme(cx);
             }
             RailNavTarget::Installed => {
                 self.live_market.space = Some(MarketSpace::Installed);
@@ -1270,31 +1229,9 @@ impl Workbench {
         target: LiveDetailTarget,
         installed: bool,
         community_kind: Option<String>,
-        theme_action: Option<ThemeCardAction>,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if let (LiveDetailTarget::Community(id), Some("theme"), Some(action)) =
-            (&target, community_kind.as_deref(), theme_action)
-        {
-            match action {
-                ThemeCardAction::InUse => {
-                    self.open_live_market_detail(target, cx);
-                }
-                ThemeCardAction::Update => {
-                    self.install_theme_listing(id, true, false, cx);
-                }
-                ThemeCardAction::UseInstalled => {
-                    if !self.use_installed_theme_listing(id, cx) {
-                        self.open_live_market_detail(target, cx);
-                    }
-                }
-                ThemeCardAction::InstallAndUse => {
-                    self.install_theme_listing(id, false, true, cx);
-                }
-            }
-            return;
-        }
         if installed {
             self.open_live_market_detail(target, cx);
             return;
@@ -1321,18 +1258,6 @@ impl Workbench {
                 }
                 Some("workflow") => {
                     self.open_live_community_workflow(id, window, cx);
-                }
-                Some("theme") => {
-                    if !self.is_remote_workspace() {
-                        self.install_theme_listing(&id, false, true, cx);
-                    } else {
-                        self.open_live_market_detail(LiveDetailTarget::Community(id), cx);
-                    }
-                }
-                Some("avatar-pack") => {
-                    self.live_market.extension_panel = Some(ExtensionPanel::Avatars);
-                    self.open_market_avatars_page(window, cx);
-                    self.request_avatars_community_detail(id, cx);
                 }
                 _ => {
                     self.open_live_market_detail(LiveDetailTarget::Community(id), cx);
@@ -1363,7 +1288,6 @@ impl Workbench {
         let act_target = item.target.clone();
         let act_installed = item.installed;
         let act_kind = item.image_kind.clone();
-        let act_theme = item.theme_action;
         render_discover_row(
             &view,
             show_top_divider,
@@ -1377,7 +1301,6 @@ impl Workbench {
                     act_target.clone(),
                     act_installed,
                     act_kind.clone(),
-                    act_theme,
                     window,
                     cx,
                 );
@@ -1403,7 +1326,6 @@ impl Workbench {
         let act_target = item.target.clone();
         let act_installed = item.installed;
         let act_kind = item.image_kind.clone();
-        let act_theme = item.theme_action;
         render_featured_card(
             &view,
             t,
@@ -1416,7 +1338,6 @@ impl Workbench {
                     act_target.clone(),
                     act_installed,
                     act_kind.clone(),
-                    act_theme,
                     window,
                     cx,
                 );
@@ -1432,27 +1353,8 @@ impl Workbench {
         installed_plugin_origins: &HashSet<&str>,
     ) -> LiveEntryItem {
         let t = self.theme;
-        if item.kind == "theme" && !self.is_remote_workspace() {
-            let status = self.theme_listing_state(&item.id, item.version.as_deref());
-            let installed = status.installed_id.is_some();
-            let theme_action = if status.in_use {
-                ThemeCardAction::InUse
-            } else if status.update_available {
-                ThemeCardAction::Update
-            } else if installed {
-                ThemeCardAction::UseInstalled
-            } else {
-                ThemeCardAction::InstallAndUse
-            };
-            return community_item_entry(item, installed, Some(theme_action), t);
-        }
         let origin = format!("@{}/{}", item.handle, item.slug);
-        community_item_entry(
-            item,
-            installed_plugin_origins.contains(origin.as_str()),
-            None,
-            t,
-        )
+        community_item_entry(item, installed_plugin_origins.contains(origin.as_str()), t)
     }
 
     fn collect_live_entries(
@@ -1742,7 +1644,7 @@ impl Workbench {
             return container;
         }
 
-        // Kind pages (`插件`, `技能`, `MCP 服务器`, `工作流`, `外观`)
+        // Kind pages
         if kind_filter == MarketKindFilter::Workflows {
             container = container.child(render_workflows_entry_slot(
                 "live-mkt-open-workflows-discover",
@@ -1823,7 +1725,7 @@ impl Workbench {
         if kind_filter == MarketKindFilter::Plugins && overview.cloud_enabled {
             container = container.child(self.render_directory_filters(cx));
         }
-        // Category / scenario / mode filter chips for Skills, MCP, Appearance
+        // Category and scenario filters for MCP and skills.
         if kind_filter == MarketKindFilter::Skills && !entries.is_empty() {
             let active = self.live_market.skill_scenario;
             let mut chips =
@@ -1917,35 +1819,6 @@ impl Workbench {
             container = container.child(chips);
             if let Some(cat) = active {
                 entries.retain(|e| e.mcp_category == Some(cat));
-            }
-        } else if kind_filter == MarketKindFilter::Themes {
-            let active = self.live_market.theme_mode_filter;
-            let mut chips = row().flex_wrap().gap(px(6.)).mt(px(16.)).mb(px(8.));
-            for mode in ThemeModeFilter::ALL {
-                chips = chips.child(render_filter_chip(
-                    SharedString::from(format!("live-theme-mode-{mode:?}")),
-                    mode.label(t),
-                    Some(
-                        entries
-                            .iter()
-                            .filter(|item| {
-                                mode == ThemeModeFilter::All || item.theme_mode == Some(mode)
-                            })
-                            .count(),
-                    ),
-                    None,
-                    active == mode,
-                    t,
-                    move |this, cx| {
-                        this.live_market.theme_mode_filter = mode;
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            container = container.child(chips);
-            if active != ThemeModeFilter::All {
-                entries.retain(|item| item.theme_mode == Some(active));
             }
         }
 
@@ -2099,11 +1972,6 @@ impl Workbench {
         } else {
             0
         };
-        let theme_hits = if show(MarketKindFilter::Themes) && !self.is_remote_workspace() {
-            self.market_theme_matches(&needle)
-        } else {
-            0
-        };
         let installed_plugin_hits: Vec<&LiveInstalledPlugin> = overview
             .plugins
             .installed
@@ -2125,7 +1993,6 @@ impl Workbench {
             + installed_mcp_hits.len()
             + skill_hits
             + workflow_hits
-            + theme_hits
             + native.as_ref().map_or(0, |hit| hit.0);
         let directory_total = matches.len() + new_native.as_ref().map_or(0, |hit| hit.0);
 
@@ -2336,9 +2203,6 @@ impl Workbench {
                     })
                     .when(workflow_hits > 0, |el| {
                         el.children(self.managed_workflow_rows(&needle, cx))
-                    })
-                    .when(theme_hits > 0, |el| {
-                        el.child(self.render_installed_themes(&needle, !two_cols, cx))
                     }),
             );
         }
@@ -2422,13 +2286,12 @@ impl Workbench {
             MarketKindFilter::Skills => t.tr("No catalog skills loaded", "暂无目录技能"),
             MarketKindFilter::Mcp => t.tr("No MCP servers loaded", "暂无 MCP 目录条目"),
             MarketKindFilter::Workflows => t.tr("No community workflows loaded", "暂无社区工作流"),
-            MarketKindFilter::Themes => t.tr("No community themes loaded", "暂无外观主题"),
             MarketKindFilter::All => t.tr("No catalog items loaded yet", "暂未加载到目录内容"),
         };
         let detail = if !overview.cloud_enabled
             && matches!(
                 filter,
-                MarketKindFilter::Plugins | MarketKindFilter::Workflows | MarketKindFilter::Themes
+                MarketKindFilter::Plugins | MarketKindFilter::Workflows
             ) {
             t.tr(
                 "Kettu cloud is turned off. Installed plugins, built-in skills and MCP servers remain available under Installed.",
@@ -2560,9 +2423,6 @@ impl Workbench {
                 t,
                 |this, cx| {
                     this.live_market.last_checked_ms = Some(now_unix_ms());
-                    if !this.is_remote_workspace() {
-                        this.refresh_native_themes(cx);
-                    }
                     this.refresh_market_updates(cx);
                 },
                 cx,
@@ -2576,11 +2436,10 @@ impl Workbench {
                 InstalledFilter::Mcp => Some(counts.mcp),
                 InstalledFilter::Skills => Some(counts.skills),
                 InstalledFilter::Workflows => Some(counts.workflows),
-                InstalledFilter::Themes => Some(counts.themes),
             }
         };
 
-        // Horizontal pill tabs (`概览`, `插件 2`, `MCP 服务器 2`, `技能 0`, `工作流 2`, `外观 2`)
+        // Installed filters
         let tabs_row = row().flex_wrap().gap(px(2.)).mt(px(18.)).children(
             InstalledFilter::ALL.into_iter().map(|f| {
                 let active = filter == f;
@@ -2613,9 +2472,6 @@ impl Workbench {
                             this.close_live_manual_mcp(cx);
                         }
                         this.live_market.installed_filter = Some(f);
-                        if f == InstalledFilter::Themes {
-                            this.show_theme_library(cx);
-                        }
                         cx.notify();
                     }))
                     .child(lbl)
@@ -2664,59 +2520,6 @@ impl Workbench {
         }
 
         // Individual kind subtabs
-        if filter == InstalledFilter::Themes {
-            if !self.is_remote_workspace() {
-                return body.child(
-                    div()
-                        .w_full()
-                        .mt(px(18.))
-                        .child(self.render_installed_themes("", false, cx)),
-                );
-            }
-            let themed_plugins: Vec<&LiveInstalledPlugin> = overview
-                .plugins
-                .installed
-                .iter()
-                .filter(|p| p.themes_count > 0)
-                .collect();
-            let mut remote_themes = col().w_full().mt(px(18.)).gap(px(14.)).child(
-                card_surface(t).p(px(14.)).child(
-                    row()
-                        .gap(px(10.))
-                        .items_start()
-                        .child(icon("PaintBoardIcon", 15., t.c("shell-muted")))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.5))
-                                .line_height(px(18.))
-                                .text_color(t.c("shell-muted"))
-                                .child(t.tr(
-                                    "Desktop appearance themes are installed and applied on this computer. Switch to the local workspace to manage your theme library.",
-                                    "桌面外观主题仅在本机安装与生效；请切换回本机工作区管理主题库。",
-                                )),
-                        ),
-                ),
-            );
-            if !themed_plugins.is_empty() {
-                remote_themes = remote_themes.child(
-                    col()
-                        .gap(px(10.))
-                        .child(section_header_row(
-                            t.tr("Remote plugins bundling themes", "包含主题的远端插件"),
-                            themed_plugins.len(),
-                            t,
-                        ))
-                        .child(card_surface(t).overflow_hidden().children(
-                            themed_plugins.iter().enumerate().map(|(idx, plugin)| {
-                                self.render_live_market_plugin_row(plugin, idx > 0, cx)
-                            }),
-                        )),
-                );
-            }
-            return body.child(remote_themes);
-        }
-
         let mut content = col().w_full().mt(px(18.)).gap(px(18.));
         let mut rendered_any = false;
 
@@ -3025,7 +2828,7 @@ impl Workbench {
         }
 
         if !rendered_any {
-            content = content.child(self.render_live_installed_empty_card(filter, cx));
+            content = content.child(self.render_live_installed_empty_card(cx));
         }
 
         body.child(content)
@@ -3206,53 +3009,7 @@ impl Workbench {
         )
         .into_any_element();
 
-        // 5. Appearance overview card (with mini theme swatches & active theme name)
-        let active_theme = self.active_theme_name();
-        let mut theme_tiles: Vec<AnyElement> = vec![render_theme_stack_tile(
-            t.c("bg-sidebar"),
-            t.c("bg-app"),
-            t.c("send"),
-            t,
-        )];
-        if counts.themes > 1 {
-            theme_tiles.push(render_theme_stack_tile(
-                t.c("shell-frame"),
-                t.c("shell-card"),
-                t.c("tile-violet"),
-                t,
-            ));
-        }
-        let appearance_status = if counts.themes == 0 {
-            SharedString::from(t.tr("None installed", "尚未安装"))
-        } else if t.zh {
-            SharedString::from(format!("正在使用 {active_theme}"))
-        } else {
-            SharedString::from(format!("Using {active_theme}"))
-        };
-        let appearance_card = render_kind_overview_card(
-            "live-ov-themes",
-            "PaintBoardIcon",
-            t.tr("Appearance", "外观"),
-            counts.themes,
-            if counts.themes > 0 {
-                theme_tiles
-            } else {
-                Vec::new()
-            },
-            counts.themes.saturating_sub(2),
-            appearance_status,
-            KindOverviewStatusTone::Muted,
-            t,
-            |this, cx| {
-                this.live_market.installed_filter = Some(InstalledFilter::Themes);
-                this.show_theme_library(cx);
-                cx.notify();
-            },
-            cx,
-        )
-        .into_any_element();
-
-        // 6. Dashed "In your agents" import card
+        // 5. Import from agents
         let mut agent_names: BTreeSet<&'static str> = BTreeSet::new();
         let mut agent_marks: Vec<&'static str> = Vec::new();
         for p in &overview.plugins.own {
@@ -3298,49 +3055,20 @@ impl Workbench {
         )
         .into_any_element();
 
-        // 7. Bot avatar packs first-class overview card (matching upstream's 6-kind layout)
-        let avatars_card = render_kind_overview_card(
-            "live-ov-avatars",
-            "BotIcon",
-            t.tr("Bot avatars", "Bot 头像包"),
-            0,
-            vec![item_tile_sized(TileBrand::Kettu, 30., t).into_any_element()],
-            0,
-            SharedString::from(t.tr("Manage avatar packs", "管理与预览 Bot 头像包")),
-            KindOverviewStatusTone::Muted,
-            t,
-            |this, cx| {
-                this.live_market.extension_panel = Some(ExtensionPanel::Avatars);
-                cx.notify();
-            },
-            cx,
-        )
-        .into_any_element();
-
         let cards = vec![
             plugins_card,
             mcp_card,
             skills_card,
             workflows_card,
-            appearance_card,
-            avatars_card,
             import_card,
         ];
 
         section.child(render_overview_cards_grid(cards, col_w))
     }
 
-    fn render_live_installed_empty_card(
-        &self,
-        filter: InstalledFilter,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    fn render_live_installed_empty_card(&self, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
-        let empty_title = if filter == InstalledFilter::Themes {
-            t.tr("No themes installed", "尚未安装外观主题")
-        } else {
-            t.tr("Nothing installed in this category", "此分类下尚未安装扩展")
-        };
+        let empty_title = t.tr("Nothing installed in this category", "此分类下尚未安装扩展");
         card_surface(t)
             .items_center()
             .py(px(36.))
@@ -3901,7 +3629,6 @@ fn catalog_server_entry(
         why_text: Some(why.to_owned()),
         verified: server.official,
         installed,
-        theme_action: None,
         installs: 0,
         use_group: classify_mcp_use_group(
             section_id,
@@ -3910,7 +3637,6 @@ fn catalog_server_entry(
             &server.description,
         ),
         skill_scenario: None,
-        theme_mode: None,
         mcp_category: Some(infer_mcp_category(
             Some(section_id),
             &server.id,
@@ -3942,7 +3668,6 @@ fn catalog_skill_entry(skill: &LiveCatalogSkill, t: Theme) -> LiveEntryItem {
         ),
         verified,
         installed: false,
-        theme_action: None,
         installs: 0,
         use_group: classify_skill_use_group(
             skill.category.as_deref(),
@@ -3954,44 +3679,12 @@ fn catalog_skill_entry(skill: &LiveCatalogSkill, t: Theme) -> LiveEntryItem {
             &skill.name,
             &skill.description,
         )),
-        theme_mode: None,
         mcp_category: None,
         target: LiveDetailTarget::CatalogSkill(skill.id.clone()),
     }
 }
 
-fn theme_mode_bucket(modes: &[String]) -> ThemeModeFilter {
-    match (
-        modes.iter().any(|m| m == "light"),
-        modes.iter().any(|m| m == "dark"),
-    ) {
-        (true, false) => ThemeModeFilter::Light,
-        (false, true) => ThemeModeFilter::Dark,
-        _ => ThemeModeFilter::Both,
-    }
-}
-
-#[test]
-fn theme_gallery_uses_exact_modes_and_defaults_legacy_packages_to_both() {
-    for (modes, bucket) in [
-        (vec![], ThemeModeFilter::Both),
-        (vec!["light"], ThemeModeFilter::Light),
-        (vec!["dark"], ThemeModeFilter::Dark),
-        (vec!["dark", "light"], ThemeModeFilter::Both),
-    ] {
-        assert_eq!(
-            theme_mode_bucket(&modes.into_iter().map(String::from).collect::<Vec<_>>()),
-            bucket
-        );
-    }
-}
-
-fn community_item_entry(
-    item: &LiveCommunityItem,
-    installed: bool,
-    theme_action: Option<ThemeCardAction>,
-    t: Theme,
-) -> LiveEntryItem {
+fn community_item_entry(item: &LiveCommunityItem, installed: bool, t: Theme) -> LiveEntryItem {
     let why = match item.kind.as_str() {
         "workflow" => {
             if item.steps_count > 0 {
@@ -4015,12 +3708,6 @@ fn community_item_entry(
         "skill" => t
             .tr("Works in every agent", "适用于你的所有智能体")
             .to_owned(),
-        "theme" => match theme_mode_bucket(&item.theme_modes) {
-            ThemeModeFilter::Light => t.tr("Light appearance", "浅色外观"),
-            ThemeModeFilter::Dark => t.tr("Dark appearance", "深色外观"),
-            _ => t.tr("Light and dark appearance", "支持浅色与深色外观"),
-        }
-        .to_owned(),
         _ => t
             .tr(
                 "Sign in once, shared by every agent",
@@ -4040,10 +3727,8 @@ fn community_item_entry(
         why_text: Some(why),
         verified: item.official,
         installed,
-        theme_action,
         installs: item.installs.unwrap_or(0),
         use_group: classify_community_use_group(
-            &item.kind,
             item.category.as_deref(),
             &item.slug,
             &item.name,
@@ -4052,7 +3737,6 @@ fn community_item_entry(
         ),
         skill_scenario: (item.kind == "skill")
             .then(|| infer_skill_scenario(item.category.as_deref(), &item.slug, &item.description)),
-        theme_mode: (item.kind == "theme").then(|| theme_mode_bucket(&item.theme_modes)),
         mcp_category: (item.kind == "mcp-server").then(|| {
             infer_mcp_category(
                 item.category.as_deref(),

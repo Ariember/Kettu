@@ -941,13 +941,10 @@ impl Workbench {
                 "{title} {} {raw_handle} {bio}",
                 handle_tag.as_deref().unwrap_or("")
             ));
-            let badge = bot.avatar.badge_name(&title).to_owned();
             out.push(SearchCandidate {
                 kind: EntryKind::Bot,
-                visual: LeadingVisual::Bot {
-                    palette: bot.avatar.palette(),
-                    label: badge,
-                },
+                // The resource stamp tracks Bot order. Resolve the latest avatar at paint time.
+                visual: LeadingVisual::Bot(idx),
                 title,
                 meta,
                 detail: None,

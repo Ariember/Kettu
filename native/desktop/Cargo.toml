@@ -36,6 +36,7 @@ url = "2.5"
 brotli = "7"
 resvg = { version = "0.49", default-features = false }
 ttf-parser = "=0.25.1"
+unicode-script = "0.5"
 woff2-patched = "0.4"
 global-hotkey = "0.11.0"
 

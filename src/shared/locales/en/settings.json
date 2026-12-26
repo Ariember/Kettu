@@ -270,7 +270,7 @@
     "marketplaceCatalog": {
       "name": "Marketplace catalog",
       "description": "Browse and install what’s published on Kettu, with no account. Requests carry no account and no id for this computer. Turn it off and the Marketplace lists only GitHub and the MCP Registry.",
-      "keywords": "marketplace catalog local mode anonymous public read-only browse install workflows themes avatar packs"
+      "keywords": "marketplace catalog local mode anonymous public read-only browse install workflows"
     },
     "others": {
       "name": "Other connections",
@@ -480,7 +480,7 @@
         "taken-down": "the theme listing is no longer available",
         "signed-out": "sign in to access this theme listing"
       },
-      "manageInMarketplace": "Choose, install, or mix themes in Marketplace",
+      "manageLocal": "Manage themes on this computer.",
       "loadFailedShort": "Could not load \"{{id}}\" - using Kettu",
       "installErrorTitle": "Could not install theme"
     },
@@ -2782,8 +2782,8 @@
     },
     "autoUpdateSafeExtensions": {
       "name": "Auto-update safe extensions",
-      "description": "Automatically update skills, themes, and unchanged-permission plugins in the background. Desktop plugins, permission expansions and new workflow versions always wait for you.",
-      "keywords": "marketplace plugins skills themes extensions auto update background"
+      "description": "Automatically update skills and unchanged-permission plugins in the background. Desktop plugins, permission expansions and new workflow versions always wait for you.",
+      "keywords": "marketplace plugins skills extensions auto update background"
     },
     "github": {
       "name": "GitHub",

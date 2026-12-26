@@ -427,15 +427,15 @@ async function exerciseTheme(app, chosen) {
     return
   }
   const path = join(import.meta.dirname, '../../../src/shared/theme-fixtures/frosted-glass')
-  const {
-    items: [theme],
-  } = await app.market('add.inspectLocal', { path })
-  assert.equal(theme.kind, 'theme')
-  assert.ok(theme.valid && theme.handle)
-  const result = await app.market('add.installTheme', { handle: theme.handle, use: true })
-  assert.equal(result.status, 'installed')
-  const installed = await app.call('settings', { action: 'themeState', icons: ['Settings01Icon'] })
-  assert.equal(installed.manifest.chosen, result.id)
+  const { items } = await app.market('add.inspectLocal', { path })
+  assert.deepEqual(items, [])
+  const installed = await app.call('settings', {
+    action: 'themeInstall',
+    generation: manifest.generation,
+    path,
+    confirmed: true,
+    use: true,
+  })
   assert.equal(installed.manifest.name, 'Frosted Glass')
   assert.equal(installed.manifest.light.colors['bg-app'], 0xf7faffff)
   assert.notEqual(

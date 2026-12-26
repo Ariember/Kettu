@@ -1,0 +1,29 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.06) translate(-50 -50); }
+    .paused .wingL { transform: translate(30 44) scale(0.9 1) translate(-30 -44); }
+    .paused .wingR { transform: translate(76 46) scale(0.9 1) translate(-76 -46); }
+    .needs .head { transform: translate(52 46) rotate(-14) translate(-52 -46); }
+    .paused .head { transform: translate(52 46) translate(0 3.191) rotate(4) translate(-52 -46); }
+  </style>
+  <g class="body" transform="translate(53 55) scale(0.94) translate(-50 -50)">
+    <g class="wingL">
+      <polygon class="dd" points="22,44 40,60 32,86"/>
+      <polygon class="md" points="22,44 32,86 10,79"/>
+    </g>
+    <polygon class="w" points="56,45 73,57 73,80 66,86 32,86 40,60"/>
+    <path class="pleat" d="M52 66 L46 84 M60 64 L55 84 M67 64 L63 84"/>
+    <g class="wingR">
+      <polygon class="md" points="80,44 78,78 72,80 72,56"/>
+    </g>
+    <g class="head">
+      <polygon class="md" points="18,18 38,28 66,28 86,16 76,36 28,38"/>
+      <polygon class="l" points="30,38 48,36 52,46 40,52 26,46"/>
+      <polygon class="l" points="52,36 74,36 80,46 70,54 56,46"/>
+      <polygon class="m" points="26,46 40,52 40,60 22,44"/>
+      <polygon class="beak" points="53,45 61,45 57,52"/>
+      <use href="#eye" transform="translate(46 42) scale(2.1)"/>
+      <use href="#eye" transform="translate(68 42) scale(2.1)"/>
+    </g>
+  </g>
+</g>

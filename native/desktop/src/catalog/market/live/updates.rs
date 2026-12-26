@@ -1,5 +1,5 @@
 //! Multi-kind Marketplace Updates view covering all 6 extension kinds (plugins, Tier 3 native
-//! plugins, skills, MCP servers, workflows, and themes), batch "Update all", and remote-host
+//! plugins, skills, MCP servers, and workflows), batch "Update all", and remote-host
 //! compatibility without contradictory "All caught up" states.
 
 use std::collections::HashSet;
@@ -55,7 +55,11 @@ fn collect_unified_updates(
 
     if !remote {
         for item in summary_items {
-            if seen.insert(item.key.clone()) {
+            if matches!(
+                item.kind.as_str(),
+                "plugin" | "native" | "skill" | "mcp" | "workflow"
+            ) && seen.insert(item.key.clone())
+            {
                 rows.push(UnifiedUpdateRow { item: item.clone() });
             }
         }
@@ -95,7 +99,6 @@ fn kind_badge_label(kind: &str, t: Theme) -> &'static str {
         "skill" => t.tr("Skill", "技能"),
         "mcp" => t.tr("MCP server", "MCP 服务器"),
         "workflow" => t.tr("Workflow", "工作流"),
-        "theme" => t.tr("Appearance", "外观"),
         _ => t.tr("Extension", "扩展"),
     }
 }
@@ -106,7 +109,6 @@ fn tile_for_update_kind(kind: &str, id: &str) -> TileBrand {
         "native" => TileBrand::Kettu,
         "skill" => TileBrand::ReviewViolet,
         "workflow" => TileBrand::WorkflowTeal,
-        "theme" => TileBrand::ThemePaper,
         "plugin" => TileBrand::DesignTeal,
         _ => super::tile_for_brand(None, id, kind),
     }
@@ -256,8 +258,8 @@ impl Workbench {
                                 .line_height(px(18.))
                                 .text_color(t.c("shell-muted"))
                                 .child(t.tr(
-                                    "Showing updates for plugins on this remote host. Desktop themes and native extensions are updated on this computer.",
-                                    "当前显示此远端宿主机的插件更新。桌面外观主题与客户端原生扩展请在本机工作区更新。",
+                                    "Showing updates for plugins on this remote host. Native extensions are updated on this computer.",
+                                    "当前显示此远端宿主机的插件更新。客户端原生扩展请在本机工作区更新。",
                                 )),
                         ),
                 ),
@@ -411,8 +413,8 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                                "Plugins, native extensions, skills, MCP servers, workflows, and themes are up to date.",
-                                "插件、原生扩展、技能、MCP 服务器、工作流与主题均已是最新版本。",
+                                "Plugins, native extensions, skills, MCP servers, and workflows are up to date.",
+                                "插件、原生扩展、技能、MCP 服务器和工作流均已是最新版本。",
                             )),
                     ),
             );
@@ -471,11 +473,7 @@ impl Workbench {
             open_update_item_page(this, &open_kind, &open_id, window, cx);
         });
         let run_action: WindowAction = Box::new(move |this, window, cx| {
-            if act_kind == "theme" && !this.is_remote_workspace() {
-                this.install_theme_listing(&act_id, true, false, cx);
-            } else {
-                open_update_item_page(this, &act_kind, &act_id, window, cx);
-            }
+            open_update_item_page(this, &act_kind, &act_id, window, cx);
         });
 
         row()
@@ -657,9 +655,6 @@ fn open_update_item_page(
             this.open_live_workflows(window, cx);
             this.select_live_workflow(id.to_owned(), cx);
         }
-        "theme" => {
-            this.open_live_market_detail(LiveDetailTarget::Community(id.to_owned()), cx);
-        }
         _ => {}
     }
 }
@@ -727,13 +722,13 @@ mod tests {
         ];
 
         let local = collect_unified_updates(&summary_items, &plugins, false);
-        assert_eq!(local.len(), 4);
+        assert_eq!(local.len(), 3);
         assert!(
             local
                 .iter()
                 .any(|r| r.item.key == "native:sh.kettu.remote-desktop")
         );
-        assert!(local.iter().any(|r| r.item.key == "theme:th1"));
+        assert!(!local.iter().any(|r| r.item.key == "theme:th1"));
         assert!(
             local
                 .iter()

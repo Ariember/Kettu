@@ -1,11 +1,9 @@
-//! Save-as and explicit Marketplace publishing. The server builds a package
-//! snapshot, the desktop writes it to a native picker destination, and a
-//! separate review is mandatory before the host is asked to publish.
+//! Save a host-built theme package to a user-selected local destination.
 mod form;
 mod save;
 mod view;
 use super::*;
-use form::{Editor, Review};
+use form::Editor;
 use gpui::{FocusHandle, KeyDownEvent, PathPromptOptions, ScrollHandle};
 use save::{Bundle, Format, Transfer};
 use std::path::PathBuf;
@@ -14,15 +12,12 @@ use std::path::PathBuf;
 pub(super) enum Op {
     Prepare,
     Page,
-    Review,
-    Publish,
     Release,
 }
 
 pub(super) struct Dialog {
     key: Arc<()>,
     id: String,
-    name: String,
     previous: Option<FocusHandle>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -31,23 +26,12 @@ pub(super) struct Dialog {
     local_busy: bool,
     transfer: Option<Transfer>,
     saved: Option<Saved>,
-    review: Option<Review>,
-    published: Option<Published>,
     error: Option<String>,
 }
 
 struct Saved {
     info: Bundle,
     path: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Published {
-    id: String,
-    name: String,
-    version: String,
-    held: bool,
 }
 
 impl Dialog {
@@ -64,19 +48,11 @@ impl Dialog {
     }
 
     fn composing(&self, cx: &gpui::App) -> bool {
-        self.review.as_ref().is_some_and(|r| r.editing(cx))
-            || self.editor.as_ref().is_some_and(|e| e.editing(cx))
+        self.editor.as_ref().is_some_and(|e| e.editing(cx))
     }
 
     fn focus(&self, window: &mut Window, cx: &mut Context<Workbench>) {
-        if let Some(field) = self
-            .review
-            .as_ref()
-            .and_then(|review| review.handle.as_ref().or(review.notes.as_ref()))
-        {
-            field.focus(window, cx)
-        } else if self.review.is_none()
-            && self.saved.is_none()
+        if self.saved.is_none()
             && let Some(editor) = &self.editor
         {
             editor.name.focus(window, cx)
@@ -90,17 +66,16 @@ impl Workbench {
     pub(super) fn open_theme_package(
         &mut self,
         id: &str,
-        publish: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         #[cfg(feature = "visual-tests")]
-        let preview = !publish && self.show_fixture_themes();
+        let preview = self.show_fixture_themes();
         #[cfg(not(feature = "visual-tests"))]
         let preview = false;
         if (self.live.is_none() && !preview)
             || self.is_remote_workspace()
-            || self.page != Page::Marketplace
+            || !self.theme_library_open()
             || self.pending_theme_css(false, cx)
         {
             return;
@@ -118,14 +93,11 @@ impl Workbench {
         else {
             return;
         };
-        let direct =
-            publish && entry.source != "builtin" && entry.source != "plugin" && !entry.tweaked;
         let previous = window.focused(cx);
         let focus = cx.focus_handle();
-        let editor = (!direct).then(|| Editor::new(self.theme, entry, window, cx));
+        let editor = Some(Editor::new(self.theme, entry, window, cx));
         let dialog = Dialog {
             id: id.to_owned(),
-            name: entry.name.clone(),
             key: Arc::new(()),
             previous,
             focus,
@@ -135,19 +107,11 @@ impl Workbench {
             local_busy: false,
             transfer: None,
             saved: None,
-            review: None,
-            published: None,
             error: None,
         };
         state.manager.clear_menu();
         dialog.focus(window, cx);
         state.dialog = Some(dialog);
-        if direct {
-            self.send_theme_action(
-                json!({"action":"themePackageReview","id":id,"confirmed":true}),
-                cx,
-            )
-        }
         cx.notify();
     }
 
@@ -162,10 +126,7 @@ impl Workbench {
         if let Some(previous) = dialog.previous {
             previous.focus(window, cx)
         }
-        if let Some(ticket) = dialog
-            .ticket
-            .or_else(|| dialog.review.map(|review| review.proposal.token))
-        {
+        if let Some(ticket) = dialog.ticket {
             self.send_theme_action(
                 json!({"action":"themePackageRelease","id":dialog.id,"ticket":ticket}),
                 cx,
@@ -182,7 +143,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.overlay.is_some() || self.page != Page::Marketplace {
+        if !self.theme_library_open() {
             return false;
         }
         let state = &mut self.settings.appearance.themes;
@@ -229,25 +190,16 @@ impl Workbench {
         let Some(dialog) = state.dialog.as_mut() else {
             return;
         };
-        if dialog.local_busy || dialog.published.is_some() {
+        if dialog.local_busy || dialog.saved.is_some() {
             return;
         }
-        let request = if let Some(review) = &dialog.review {
-            review.publish(&dialog.id, cx)
-        } else if dialog.saved.is_some() {
-            Some(
-                json!({"action":"themePackageReview","id":dialog.id,"ticket":dialog.ticket,"confirmed":true}),
-            )
-        } else if let Some(editor) = &dialog.editor {
-            editor.prepare(&dialog.id, cx)
-        } else {
-            Some(json!({"action":"themePackageReview","id":dialog.id,"confirmed":true}))
-        };
+        let request = dialog
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.prepare(&dialog.id, cx));
         if let Some(data) = request {
-            if data["action"] == "themePackagePrepare" {
-                // The host discards a previous transfer before a fresh build.
-                dialog.ticket = None;
-            }
+            // The host discards a previous transfer before a fresh build.
+            dialog.ticket = None;
             dialog.error = None;
             self.send_theme_action(data, cx);
         }
@@ -269,7 +221,6 @@ impl Workbench {
         &mut self,
         op: Op,
         result: Result<Value, String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.settings.appearance.themes;
@@ -285,11 +236,6 @@ impl Workbench {
         let mut data = match result {
             Ok(data) => data,
             Err(code) => {
-                if let Some(d) = &mut state.dialog
-                    && op == Op::Publish
-                {
-                    d.review = None
-                }
                 self.package_failure(&code, cx);
                 return;
             }
@@ -304,9 +250,6 @@ impl Workbench {
             return;
         };
         if let Some(code) = data["issue"].as_str() {
-            if op == Op::Publish {
-                dialog.review = None
-            }
             self.package_failure(code, cx);
             return;
         }
@@ -335,24 +278,6 @@ impl Workbench {
                         self.send_theme_action(data, cx);
                     }
                     None => self.package_failure("export", cx),
-                }
-            }
-            Op::Review => {
-                if let Some(review) = Review::new(data["review"].take(), self.theme, window, cx) {
-                    dialog.review = Some(review);
-                    dialog.scroll = ScrollHandle::new();
-                    dialog.focus(window, cx);
-                } else {
-                    self.package_failure("market-check", cx)
-                }
-            }
-            Op::Publish => {
-                dialog.review = None;
-                if let Ok(result) = serde_json::from_value::<Published>(data["published"].take()) {
-                    dialog.published = Some(result);
-                    dialog.focus.focus(window, cx);
-                } else {
-                    self.package_failure("market-publish", cx)
                 }
             }
             Op::Release => unreachable!(),
@@ -397,10 +322,7 @@ impl Workbench {
                 Err(())
             };
             let _ = view.update(cx, |this, cx| {
-                if this.live.is_none()
-                    || this.is_remote_workspace()
-                    || this.page != Page::Marketplace
-                {
+                if this.live.is_none() || this.is_remote_workspace() || !this.theme_library_open() {
                     return;
                 }
                 let Some(dialog) = this

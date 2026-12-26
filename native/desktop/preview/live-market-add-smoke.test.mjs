@@ -4,7 +4,7 @@
 // Run alone with `node native/desktop/preview/live-market-add-smoke.test.mjs`.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -110,11 +110,8 @@ export async function verifyUnifiedWizardSmoke({
   MarketSkillsService,
   McpDiscoveryService,
   WorkflowLibrary,
-  AvatarPackStore,
-  answerThemeCall,
   inspectGithubToAdd,
   inspectLocalPath,
-  extractGithubThemeFiles,
   workflowsFile,
 }) {
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-wizard-smoke-'))
@@ -194,14 +191,12 @@ export async function verifyUnifiedWizardSmoke({
   // Real local multi-package drop folder with 4+ valid types + 1 invalid package.
   const localSkillDir = path.join(dropDir, 'skills', 'real-helper')
   const localThemeDir = path.join(dropDir, 'themes', 'sunset')
-  const localThemeConflictDir = path.join(root, 'sunset-v2')
   const localWorkflowFile = path.join(dropDir, 'workflows', 'check-pr.yaml')
   const localAvatarDir = path.join(dropDir, 'avatars', 'fox-pack')
   const localBrokenPluginDir = path.join(dropDir, 'broken-plugin')
   await Promise.all([
     mkdir(localSkillDir, { recursive: true }),
     mkdir(localThemeDir, { recursive: true }),
-    mkdir(localThemeConflictDir, { recursive: true }),
     mkdir(path.dirname(localWorkflowFile), { recursive: true }),
     mkdir(path.join(localAvatarDir, 'assets'), { recursive: true }),
     mkdir(localBrokenPluginDir, { recursive: true }),
@@ -213,10 +208,6 @@ export async function verifyUnifiedWizardSmoke({
     ),
     writeFile(path.join(localSkillDir, 'notes.txt'), 'Extra supporting note'),
     writeFile(path.join(localThemeDir, 'theme.json'), validThemeJson('Sunset Smoke', '#1b1420')),
-    writeFile(
-      path.join(localThemeConflictDir, 'theme.json'),
-      validThemeJson('Sunset Smoke', '#26141a'),
-    ),
     writeFile(localWorkflowFile, validWorkflowYaml('Check PR Smoke')),
     writeFile(path.join(localAvatarDir, 'avatars.json'), validAvatarPackJson('Fox Smoke')),
     writeFile(path.join(localAvatarDir, 'assets', 'idle.svg'), VALID_SVG),
@@ -282,19 +273,10 @@ export async function verifyUnifiedWizardSmoke({
   })
   await workflowLibrary.load()
 
-  const avatarPacks = new AvatarPackStore(profileDir)
-
   // Mirror real AgentHost.saveSkill (host:settings-call -> LiveSettings.applyHostMarketplaceEdit).
   const saveSkill = async (skill) => {
     await settings.applyHostMarketplaceEdit({ skillsEdit: { put: [skill] } }, true)
     return settings.snapshot()
-  }
-
-  // Mirror real AgentHost.themeCall (host:theme-call -> LiveThemes.answerCall -> ThemeStore).
-  const themeCall = async (call) => {
-    const answer = await settings.themes.answerCall(call)
-    if ('error' in answer) throw new Error(answer.error)
-    return answer.result
   }
 
   const port = {
@@ -308,24 +290,6 @@ export async function verifyUnifiedWizardSmoke({
           return await skillsService.releaseLocal(params.path)
         case 'market.inspectGithub':
           return await inspectGithubToAdd(params.url, '1.0.0', mockGithubFetch)
-        case 'market.installLocalTheme': {
-          const res = await themeCall({
-            kind: 'installLocal',
-            path: params.path,
-            use: params.use !== false,
-          })
-          return res.result
-        }
-        case 'market.installGithubTheme': {
-          const { files, github } = await extractGithubThemeFiles(params.url, mockGithubFetch)
-          const res = await themeCall({
-            kind: 'installGithub',
-            files,
-            github,
-            use: params.use !== false,
-          })
-          return res.result
-        }
         case 'market.previewLocalSkill':
           return await skillsService.previewLocalSkill(params.path)
         case 'market.addSkill':
@@ -334,8 +298,6 @@ export async function verifyUnifiedWizardSmoke({
           return await skillsService.importExternalSkill(params, saveSkill)
         case 'workflows.add':
           return await workflowLibrary.add(params)
-        case 'avatarPacks.installFolder':
-          return await avatarPacks.installFromFolder(params.path)
         case 'market.discoverMcp':
           return await mcpDiscovery.scan()
         case 'market.importMcp': {
@@ -391,52 +353,22 @@ export async function verifyUnifiedWizardSmoke({
     const marketSkills = new MarketSkills(ctx, settings)
 
     // -------------------------------------------------------------------------
-    // 1. Local multi-package folder: 4 real package kinds + 1 invalid package
+    // Only the skill, workflow and invalid plugin should be visible.
     // -------------------------------------------------------------------------
     const localInspected = await marketAdd.handle(0, 1, {
       action: 'add.inspectLocal',
       path: dropDir,
     })
-    assert.equal(localInspected.items.length, 5)
+    assert.deepEqual(localInspected.items.map((item) => item.kind).sort(), [
+      'agent-plugin',
+      'skill',
+      'workflow',
+    ])
     const brokenLocal = localInspected.items.find((i) => !i.valid)
     assert.ok(brokenLocal, 'invalid plugin is surfaced with valid=false')
     assert.equal(brokenLocal.handle, null)
     assert.ok(brokenLocal.problem)
 
-    // 1a. Theme (cold start, generation never initialized before!) -> real files on disk + settings.json colorTheme!
-    const localThemeItem = localInspected.items.find((i) => i.kind === 'theme')
-    assert.ok(localThemeItem?.valid && localThemeItem.handle)
-    const themeInstalled = await marketAdd.handle(0, 2, {
-      action: 'add.installTheme',
-      handle: localThemeItem.handle,
-      use: true,
-    })
-    assert.equal(themeInstalled.status, 'installed')
-    assert.equal(
-      settings.snapshot().appearance.colorTheme,
-      themeInstalled.id,
-      'theme install activates colorTheme in LiveSettings',
-    )
-
-    // 1b. Same-name local theme conflict -> returns conflict token -> add.replaceTheme replaces on disk!
-    const conflictInspect = await marketAdd.handle(0, 3, {
-      action: 'add.inspectLocal',
-      path: localThemeConflictDir,
-    })
-    const conflictRes = await marketAdd.handle(0, 4, {
-      action: 'add.installTheme',
-      handle: conflictInspect.items[0].handle,
-      use: true,
-    })
-    assert.equal(conflictRes.status, 'conflict')
-    assert.equal(conflictRes.canReplace, true)
-    const replacedRes = await marketAdd.handle(0, 5, {
-      action: 'add.replaceTheme',
-      token: conflictRes.token,
-    })
-    assert.equal(replacedRes.status, 'installed')
-
-    // Re-inspect dropDir to get fresh handles for workflow & avatar pack.
     const dropAgain = await marketAdd.handle(0, 6, {
       action: 'add.inspectLocal',
       path: dropDir,
@@ -468,18 +400,6 @@ export async function verifyUnifiedWizardSmoke({
     const wfDisk = await readFile(path.join(workflowsDir, `${wfRes.id}.yaml`), 'utf8')
     assert.ok(wfDisk.includes('Check PR Smoke'), 'workflow YAML persisted to workflows/ on disk')
 
-    // 1e. Local Avatar Pack -> persisted in <profile>/avatar-packs/ on disk!
-    const localAvatarItem = dropAgain.items.find((i) => i.kind === 'avatar-pack')
-    const avRes = await marketAdd.handle(0, 9, {
-      action: 'add.installAvatarPack',
-      handle: localAvatarItem.handle,
-    })
-    assert.equal(avRes.ok, true)
-    const avManifest = await stat(
-      path.join(profileDir, 'avatar-packs', avRes.packId, 'avatars.json'),
-    )
-    assert.ok(avManifest.isFile(), 'avatar pack persisted on disk')
-
     // -------------------------------------------------------------------------
     // 2. Multi-package GitHub repository (2 plugins + skill + theme + workflow + invalid)
     // -------------------------------------------------------------------------
@@ -487,21 +407,12 @@ export async function verifyUnifiedWizardSmoke({
       action: 'add.inspectGithub',
       url: 'github.com/acme/multi',
     })
-    assert.equal(ghInspected.items.length, 6)
+    assert.equal(ghInspected.items.length, 5)
+    assert.ok(!ghInspected.items.some((item) => item.kind === 'theme'))
     const ghPlugins = ghInspected.items.filter((i) => i.kind === 'agent-plugin' && i.valid)
     assert.equal(ghPlugins.length, 2, 'both valid plugins discovered in multi-package repo')
     const ghBroken = ghInspected.items.find((i) => !i.valid)
     assert.ok(ghBroken && ghBroken.handle === null)
-
-    // Install GitHub theme to disk via extractGithubThemeFiles + ThemeStore.
-    const ghThemeItem = ghInspected.items.find((i) => i.kind === 'theme')
-    const ghThemeRes = await marketAdd.handle(0, 11, {
-      action: 'add.installTheme',
-      handle: ghThemeItem.handle,
-      use: true,
-    })
-    assert.equal(ghThemeRes.status, 'installed')
-    assert.equal(settings.snapshot().appearance.colorTheme, ghThemeRes.id)
 
     // Install GitHub skill AND re-install (update) it to verify zero deadlock with saveSkill!
     const ghSkillItem = ghInspected.items.find((i) => i.kind === 'skill')
@@ -577,12 +488,6 @@ export async function verifyUnifiedWizardSmoke({
       persisted.marketplace.skills.some((s) => s.name === 'gh-helper'),
       'GitHub wizard skill survives restart from settings.json on disk',
     )
-    assert.equal(
-      persisted.appearance.colorTheme,
-      ghThemeRes.id,
-      'GitHub theme selection survives restart from settings.json on disk',
-    )
-    assert.ok(answerThemeCall)
   } finally {
     await rm(root, { recursive: true, force: true }).catch(() => {})
   }
@@ -631,8 +536,6 @@ if (import.meta.main) {
       hostSkillsMod,
       mcpDiscoveryMod,
       workflowMod,
-      avatarMod,
-      themeCallMod,
       inspectMod,
     ] = await Promise.all([
       server.ssrLoadModule(path.join(import.meta.dirname, 'live-market-add.ts')),
@@ -649,12 +552,6 @@ if (import.meta.main) {
         path.resolve(import.meta.dirname, '../../../src/agent-host/workflow/library.ts'),
       ),
       server.ssrLoadModule(
-        path.resolve(import.meta.dirname, '../../../src/agent-host/bots/avatar-packs.ts'),
-      ),
-      server.ssrLoadModule(
-        path.resolve(import.meta.dirname, '../../../src/host-services/theme-call.ts'),
-      ),
-      server.ssrLoadModule(
         path.resolve(import.meta.dirname, '../../../src/agent-host/marketplace/inspect.ts'),
       ),
     ])
@@ -666,11 +563,8 @@ if (import.meta.main) {
       MarketSkillsService: hostSkillsMod.MarketSkillsService,
       McpDiscoveryService: mcpDiscoveryMod.McpDiscoveryService,
       WorkflowLibrary: workflowMod.WorkflowLibrary,
-      AvatarPackStore: avatarMod.AvatarPackStore,
-      answerThemeCall: themeCallMod.answerThemeCall,
       inspectGithubToAdd: inspectMod.inspectGithubToAdd,
       inspectLocalPath: inspectMod.inspectLocalPath,
-      extractGithubThemeFiles: inspectMod.extractGithubThemeFiles,
       workflowsFile: workflowMod.workflowsFile,
     })
     console.log('Unified wizard isolated disk smoke test passed.')

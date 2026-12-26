@@ -308,26 +308,7 @@ pub(super) fn configure(
             ),
         ));
     }
-    let direct = !matches!(entry.source.as_str(), "builtin" | "plugin") && !entry.tweaked;
-    let publish = if direct {
-        t.setting("marketplace:themes.home.publishToMarket")
-    } else {
-        t.setting("marketplace:themes.home.exportAndPublish")
-    };
-    let publish_id = entry.id.clone();
-    top = top
-        .child(
-            crate::settings::controls::secondary_btn(
-                t,
-                "theme-export-publish",
-                publish,
-                Some("Upload01Icon"),
-                cx,
-                move |this, window, cx| this.open_theme_package(&publish_id, true, window, cx),
-            )
-            .when(locked, |el| el.opacity(0.5).cursor_default()),
-        )
-        .child(menu::trigger(t, state, entry, 0, cx));
+    top = top.child(menu::trigger(t, state, entry, 0, cx));
     body = body.child(top);
     if let Some(desc) = entry.description.as_deref().filter(|s| !s.is_empty()) {
         body = body.child(note(t, desc.to_owned()));
@@ -448,7 +429,7 @@ fn customize(
             // Like askAgent(text, null), open a new draft and preserve any
             // existing text. Only the user can submit the resulting message.
             this.new_session(None, window, cx);
-            if this.page != Page::Chat
+            if this.page != crate::Page::Chat
                 || !this.sessions[this.active].is_draft()
                 || !this.sessions[this.active].project.is_empty()
             {
@@ -492,7 +473,7 @@ fn customize(
                 t.setting("marketplace:themes.home.export.savePackage"),
                 Some("FileExportIcon"),
                 cx,
-                move |this, window, cx| this.open_theme_package(&save_id, false, window, cx),
+                move |this, window, cx| this.open_theme_package(&save_id, window, cx),
             )
             .when(locked, |el| el.opacity(0.5).cursor_default()),
         ),

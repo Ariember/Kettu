@@ -1,0 +1,31 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.06) translate(-50 -50); }
+    .needs .earL { transform: translate(43 40) scale(1.08) translate(-43 -40); }
+    .paused .earL { transform: translate(43 40) rotate(-18) scale(1 0.5) translate(-43 -40); }
+    .needs .earR { transform: translate(59 40) scale(1.08) translate(-59 -40); }
+    .paused .earR { transform: translate(59 40) rotate(18) scale(1 0.5) translate(-59 -40); }
+  </style>
+  <g class="body" transform="translate(51 52) scale(0.96) translate(-50 -50)">
+    <g class="earL">
+      <polygon class="m" points="33,3 44,13 47,40 39,40"/>
+      <polygon class="w" points="35,9 42,15 44,33 40,28"/>
+    </g>
+    <g class="earR">
+      <polygon class="md" points="70,3 60,13 56,40 64,40"/>
+      <polygon class="w" points="68,9 61,15 59,33 63,28"/>
+    </g>
+    <polygon class="m" points="36,62 51,62 51,94 34,94 29,80"/>
+    <polygon class="md" points="51,62 66,62 73,80 68,94 51,94"/>
+    <polygon class="w" points="45,64 57,64 56,80 51,90 46,80"/>
+    <polygon class="w" points="33,88 42,94 32,94"/>
+    <polygon class="w" points="60,88 70,94 59,94"/>
+    <polygon class="m" points="41,36 61,36 51,54"/>
+    <polygon class="ml" points="41,36 32,50 43,62 51,54"/>
+    <polygon class="md" points="61,36 70,50 59,62 51,54"/>
+    <polygon class="d" points="43,62 51,54 59,62 51,65"/>
+    <polygon class="w" points="48,55 54,55 51,59"/>
+    <use href="#eye" transform="translate(42 49) scale(2.1)"/>
+    <use href="#eye" transform="translate(60 49) scale(2.1)"/>
+  </g>
+</g>

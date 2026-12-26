@@ -861,17 +861,13 @@ export async function verifyLiveMarket(MarketService) {
           case 'market.keys':
             return { 'io.github.github/github-mcp-server': ['GITHUB_PERSONAL_ACCESS_TOKEN'] }
           case 'market.communityFeatured':
-            return [{ ...rawCommunityItem, id: 'zzzzzzzzzz' }]
+            return [
+              { ...rawCommunityItem, kind: 'theme' },
+              { ...rawCommunityItem, id: 'zzzzzzzzzz' },
+            ]
           case 'market.translateListing':
             return { translation: '翻译结果' }
           case 'market.community':
-            if (params?.kind === 'theme')
-              return {
-                items: [{ ...rawCommunityItem, kind: 'theme', theme: { modes: ['dark'] } }],
-                total: 1,
-                next: null,
-                yours: [],
-              }
             if (params?.cursor)
               return {
                 signedIn: true,
@@ -882,16 +878,29 @@ export async function verifyLiveMarket(MarketService) {
                 error: null,
               }
             return {
-              total: 2,
+              total: 4,
               signedIn: true,
-              items: [rawCommunityItem],
+              items: [
+                rawCommunityItem,
+                { ...rawCommunityItem, kind: 'theme' },
+                { ...rawCommunityItem, kind: 'avatar-pack' },
+              ],
               next: 'cursor123',
-              yours: [],
+              yours: [{ ...rawCommunityItem, kind: 'avatar-pack' }],
               error: null,
             }
           case 'workflows.list':
             return [{ id: 'tdd-installed', origin: { kind: 'community', listingId } }]
           case 'market.communityListing':
+            if (params.id === 'themeaaa23' || params.id === 'avatarab23')
+              return {
+                state: 'listed',
+                listing: {
+                  ...rawCommunityItem,
+                  id: params.id,
+                  kind: params.id === 'themeaaa23' ? 'theme' : 'avatar-pack',
+                },
+              }
             if (params.id === 'tttttttttt') return { state: 'taken-down' }
             if (params.id === pluginListingId) {
               return {
@@ -1262,9 +1271,12 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(cachedOverview.community.featured[0].id, 'zzzzzzzzzz')
   assert.equal(cachedOverview.community.featuredError, false)
   assert.equal(cachedOverview.community.next, 'cursor123')
-  assert.equal(cachedOverview.community.total, 2)
+  assert.equal(cachedOverview.community.total, null)
+  assert.deepEqual(cachedOverview.community.yours, [])
+  assert.equal(cachedOverview.community.items.length, 1)
+  assert.equal(cachedOverview.community.featured.length, 1)
   assert.equal(midSearch.next, 'cursor123')
-  assert.equal(midSearch.total, 2)
+  assert.equal(midSearch.total, null)
   const scope = {
     q: 'test',
     kind: 'workflow',
@@ -1282,8 +1294,20 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(page.total, 2)
   assert.equal(page.hasMore, false)
   assertNoCanaries(page, 'scoped page')
-  const themes = await service.handle(0, 74, { action: 'communityPage', kind: 'theme' })
-  assert.deepEqual(themes.items[0].themeModes, ['dark'])
+  for (const [kind, id] of [
+    ['theme', 'themeaaa23'],
+    ['avatar-pack', 'avatarab23'],
+  ]) {
+    await assert.rejects(service.handle(0, 74, { action: 'communityPage', kind }), {
+      code: 'invalid_request',
+    })
+    await assert.rejects(service.handle(0, 74, { action: 'detail', kind: 'community', id }), {
+      code: 'operation_restricted',
+    })
+  }
+  await assert.rejects(service.handle(0, 74, { action: 'search', query: 'test', kind: 'themes' }), {
+    code: 'invalid_request',
+  })
   const translation = await service.handle(0, 72, { action: 'translateListing', text: 'original' })
   assert.equal(translation.translation, '翻译结果')
   assert.deepEqual(calls.at(-1), [

@@ -1300,6 +1300,10 @@ impl Workbench {
                 ScrollHandle::new()
             });
         let page_scroll = page_scroll.read(cx).clone();
+        #[cfg(feature = "visual-tests")]
+        if self.settings.section == SectionId::Appearance {
+            self.track_fixture_themes(&page_scroll);
+        }
         if self.settings.flashed_row.is_some() && self.settings.flash_timer.is_none() {
             self.settings
                 .reveal_scroll

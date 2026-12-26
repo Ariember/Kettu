@@ -1,12 +1,12 @@
 //! The native side panel keeps tab order per conversation. Only the tab strip
 //! scrolls, so the add, expand and hide controls stay reachable on narrow sheets.
-use super::{button, icon_button};
+use super::{TOOL_GAP, TOOL_SIZE, button, icon_button};
 use crate::{
     Page, Pane, Workbench,
     artifacts_live::{
         ArtifactContent, ArtifactDetail, ArtifactSummary, LiveKind, deck::session_slides,
     },
-    layout::{CAPTION_ROOM, HEADER},
+    layout::HEADER,
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
@@ -468,23 +468,22 @@ impl Workbench {
         let owner = self.active;
         let open = self.visible_side_tabs();
         let left_pad = self.header_left_padding(cornered, 10.);
+        let right_pad = super::header_right_padding(captioned);
         let mut header = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .w_full()
             .pl(px(left_pad))
-            .pr(px(10.))
-            .gap(px(2.));
+            .pr(px(right_pad))
+            .gap(px(TOOL_GAP));
         let show_move_bottom =
             !self.layout.narrow && !self.terminal_in_bottom() && active == Pane::Terminal;
         let show_expand = self
             .layout
             .show_expand_pane(window.viewport_size().width.as_f32());
-        let caption_room = if captioned { CAPTION_ROOM } else { 0. };
-        let tools_w = if show_expand { 114. } else { 84. }
-            + if show_move_bottom { 30. } else { 0. }
-            + (left_pad - 10.).max(0.)
-            + caption_room;
+        let buttons = 2 + usize::from(show_expand) + usize::from(show_move_bottom);
+        let tools_w =
+            left_pad + right_pad + buttons as f32 * (TOOL_SIZE + TOOL_GAP) + 2. * TOOL_GAP;
         let available = (width - tools_w).max(0.);
         let selected = open.iter().position(|&p| p == active).unwrap_or(0);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
@@ -817,9 +816,6 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_panel(window, cx))),
             )
-            .when(captioned, |el| {
-                el.child(div().w(px(CAPTION_ROOM)).flex_shrink_0())
-            })
     }
 }
 

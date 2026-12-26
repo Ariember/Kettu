@@ -39,7 +39,6 @@ enum RequestKind {
     Reset,
     Darken,
     Preview,
-    ListingPreview,
     Inspect,
     Bundle(package::Op),
     Export,
@@ -50,7 +49,6 @@ enum RequestKind {
 enum PreviewTarget {
     Active,
     Local,
-    Listing,
 }
 
 impl RequestKind {
@@ -60,12 +58,9 @@ impl RequestKind {
             Some("themeCssSave") => Self::CssSave,
             Some("themeReset") => Self::Reset,
             Some("themePreview" | "themePreviewAssets") => Self::Preview,
-            Some("themeListingPreview" | "themeListingPreviewAssets") => Self::ListingPreview,
             Some("themeInspectGithub" | "themeInspectLocal") => Self::Inspect,
             Some("themePackagePrepare") => Self::Bundle(package::Op::Prepare),
             Some("themePackagePage") => Self::Bundle(package::Op::Page),
-            Some("themePackageReview") => Self::Bundle(package::Op::Review),
-            Some("themePackagePublish") => Self::Bundle(package::Op::Publish),
             Some("themePackageRelease") => Self::Bundle(package::Op::Release),
             Some("themeExport") => Self::Export,
             Some("themeReveal") => Self::Reveal,
@@ -276,30 +271,15 @@ fn theme_error_text(t: Theme, code: &str) -> &'static str {
             "The theme preference could not be saved.",
             "无法保存主题偏好。",
         ),
-        "cloud-off" => t.tr(
-            "Turn on Kettu Cloud to preview or install a Marketplace theme.",
-            "请开启 Kettu 云以预览或安装市场主题。",
-        ),
-        "signed-out" => t.tr(
-            "Sign in before accessing this theme.",
-            "请先登录再访问此主题。",
-        ),
         "rate-limited" => t.tr(
             "Too many requests. Try again in a moment.",
             "请求过于频繁，请稍后重试。",
         ),
         "network" | "unreachable" => t.tr(
-            "Could not reach the Marketplace. Check your connection.",
-            "无法连接市场，请检查网络连接。",
+            "Could not download the theme. Check your connection.",
+            "无法下载主题，请检查网络连接。",
         ),
-        "taken-down" => t.tr(
-            "This theme listing has been taken down.",
-            "此主题条目已被下架。",
-        ),
-        "not-found" => t.tr(
-            "This theme listing is no longer available.",
-            "此主题已下架或不存在。",
-        ),
+        "not-found" => t.tr("This theme is no longer available.", "此主题已不可用。"),
         "mismatch" => t.tr(
             "The theme package changed or failed verification. Reload and try again.",
             "主题包已变化或校验失败，请刷新后重试。",
@@ -442,7 +422,7 @@ impl Workbench {
         }
         let continuation = matches!(
             data["action"].as_str(),
-            Some("themeAssets" | "themePreviewAssets" | "themeListingPreviewAssets")
+            Some("themeAssets" | "themePreviewAssets")
         );
         let kind = if data["action"] == "themeEdit" && data["field"] == "darken" {
             RequestKind::Darken
@@ -498,15 +478,6 @@ impl Workbench {
         state.mutation = PackageMutation::None;
         state.staging = None;
         state.recovery.leaving = false;
-        if request == RequestKind::ListingPreview {
-            let message = theme_error_detail(self.theme, code, required_version, detail);
-            state.manager.fail_listing_preview(message);
-            if std::mem::take(&mut state.reload) {
-                self.refresh_native_themes(cx);
-            }
-            cx.notify();
-            return;
-        }
         if request == RequestKind::Inspect {
             let message = theme_error_detail(self.theme, code, required_version, detail);
             state.manager.fail_inspection(message);
@@ -554,7 +525,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let RequestKind::Bundle(op) = self.settings.appearance.themes.request {
-            self.receive_theme_package(op, result, window, cx);
+            self.receive_theme_package(op, result, cx);
             return;
         }
         let mut data = match result {
@@ -578,11 +549,11 @@ impl Workbench {
         }
         // Only open an OS save dialog in response to a matching explicit
         // export request. A theme refresh or a preference sync cannot open it.
+        let library_open = self.theme_library_open();
         let state = &mut self.settings.appearance.themes;
         let request = std::mem::take(&mut state.request);
         let target = match request {
             RequestKind::Preview => PreviewTarget::Local,
-            RequestKind::ListingPreview => PreviewTarget::Listing,
             _ => PreviewTarget::Active,
         };
         let preview = target != PreviewTarget::Active;
@@ -606,7 +577,7 @@ impl Workbench {
                 state.pending = None;
                 if std::mem::take(&mut state.reload) {
                     self.refresh_native_themes(cx);
-                } else if self.page == Page::Marketplace && state.recovery.reason.is_none() {
+                } else if library_open && state.recovery.reason.is_none() {
                     self.export_native_theme(data["exported"].take(), cx);
                 }
                 cx.notify();
@@ -640,7 +611,7 @@ impl Workbench {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if !data["manifest"].is_object() {
-                if request == RequestKind::ListingPreview || request == RequestKind::Inspect {
+                if request == RequestKind::Inspect {
                     self.settings.appearance.themes.request = request;
                     self.theme_error_detail(issue, required.as_deref(), detail.as_deref(), cx);
                 } else {
@@ -679,7 +650,6 @@ impl Workbench {
         // installation. Validate its identity before allocating resources.
         let key = match target {
             PreviewTarget::Local => "preview",
-            PreviewTarget::Listing => "listingPreview",
             PreviewTarget::Active => "manifest",
         };
         let package = if data[key].is_object() {
@@ -690,7 +660,6 @@ impl Workbench {
         let package = package.filter(|p| match target {
             PreviewTarget::Active => true,
             PreviewTarget::Local => self.settings.appearance.themes.accepts_preview(p),
-            PreviewTarget::Listing => self.settings.appearance.themes.accepts_listing_preview(p),
         });
         let Some(mut package) = package else {
             self.settings.appearance.themes.request = request;
@@ -751,6 +720,7 @@ impl Workbench {
     ) {
         let preview = target != PreviewTarget::Active;
         let prefs = self.theme_prefs();
+        let library_open = self.theme_library_open();
         let state = &mut self.settings.appearance.themes;
         state.pending = None;
         if std::mem::take(&mut state.reload)
@@ -771,9 +741,6 @@ impl Workbench {
                 PreviewTarget::Local => {
                     json!({"action":"themePreviewAssets","id":package.manifest.chosen,"offset":package.bytes.len()})
                 }
-                PreviewTarget::Listing => {
-                    json!({"action":"themeListingPreviewAssets","listingId":package.manifest.chosen,"offset":package.bytes.len()})
-                }
                 PreviewTarget::Active => {
                     json!({"action":"themeAssets","generation":package.manifest.generation,"offset":package.bytes.len()})
                 }
@@ -783,17 +750,10 @@ impl Workbench {
             return;
         }
         if target == PreviewTarget::Local {
-            if self.page == Page::Marketplace && state.accepts_preview(&package) {
+            if library_open && state.accepts_preview(&package) {
                 state.manager.install_preview(package, cx);
             }
             self.commit_theme_css(false, cx);
-            cx.notify();
-            return;
-        }
-        if target == PreviewTarget::Listing {
-            if self.page == Page::Marketplace && state.accepts_listing_preview(&package) {
-                state.manager.install_listing_preview(package, cx);
-            }
             cx.notify();
             return;
         }
@@ -838,11 +798,6 @@ impl Workbench {
         self.apply_window_appearance(window, cx);
         self.reload_theme_preview(cx);
         if mutation != PackageMutation::None {
-            if self.page == Page::Marketplace
-                && self.live_market.space == Some(crate::catalog::MarketSpace::Updates)
-            {
-                self.ensure_extension_status(cx);
-            }
             let switched = next_chosen != prev_chosen && !active_name.trim().is_empty();
             let message = match mutation {
                 PackageMutation::Install if switched => {
@@ -908,18 +863,10 @@ mod tests {
         );
         assert!(theme_error_detail(en, "css-import", None, None).contains("@import"));
         assert!(theme_error_detail(en, "unsafe-svg", None, None).contains("SVG"));
-        assert!(theme_error_detail(en, "taken-down", None, None).contains("taken down"));
     }
 
     #[test]
-    fn listing_preview_action_routes_to_isolated_request_kind() {
-        assert!(
-            RequestKind::for_action(&json!("themeListingPreview")) == RequestKind::ListingPreview
-        );
-        assert!(
-            RequestKind::for_action(&json!("themeListingPreviewAssets"))
-                == RequestKind::ListingPreview
-        );
+    fn local_preview_and_inspection_have_separate_request_kinds() {
         assert!(RequestKind::for_action(&json!("themePreview")) == RequestKind::Preview);
         assert!(RequestKind::for_action(&json!("themeInspectGithub")) == RequestKind::Inspect);
         assert!(RequestKind::for_action(&json!("themeInspectLocal")) == RequestKind::Inspect);

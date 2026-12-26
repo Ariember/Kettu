@@ -1,6 +1,6 @@
 // Run alone with `node native/desktop/preview/live-market-add.test.mjs`.
 // Verifies unified Marketplace "+ Add" multi-kind discovery/install (plugins, skills, MCP bundles,
-// themes, workflows, avatar packs), invalid-package refusal, unpacked .zip cleanup, and unified
+// workflows), invalid-package refusal, unpacked .zip cleanup, and unified
 // "Import from your agents" checklist combining MCP servers (via LiveMcpInstall.approve) and Skills.
 import assert from 'node:assert/strict'
 import console from 'node:console'
@@ -12,8 +12,6 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
   const profile = await mkdtemp(path.join(tmpdir(), 'gpui-market-add-'))
   let currentSettings = structuredClone(DEFAULT_SETTINGS)
   let writeQueue = Promise.resolve()
-  const themeServiceCalls = []
-  let themeGeneration = 3
 
   const settings = {
     snapshot: () => currentSettings,
@@ -29,26 +27,6 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
       })
       writeQueue = run.catch(() => {})
       return run
-    },
-    themes: {
-      async handle(data) {
-        themeServiceCalls.push(data)
-        if (data.action === 'themeState') {
-          assert.equal(
-            Object.hasOwn(data, 'icons'),
-            false,
-            'themeState must not overwrite registered iconNames',
-          )
-          themeGeneration += 1
-          return { manifest: { generation: themeGeneration } }
-        }
-        if (data.action === 'themeReplace') {
-          assert.equal(data.confirmed, true)
-          assert.equal(data.generation, themeGeneration)
-          return { manifest: { generation: themeGeneration + 1 } }
-        }
-        throw new Error(`Unexpected theme action: ${data.action}`)
-      },
     },
   }
 
@@ -78,8 +56,6 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
       remotes: [{ type: 'streamable-http', url: 'https://mcp.local-srv.example/sse' }],
     }),
   )
-  const themeConflictToken = '11111111-1111-4111-8111-111111111111'
-  let localThemeCallCount = 0
   const extSkillCleanDir = path.join(profile, 'claude-skills', 'clean-helper')
   const extSkillConflictDir = path.join(profile, 'claude-skills', 'dup-skill')
   const extSkillUnnamedDir = path.join(profile, 'claude-skills', '中文技能')
@@ -278,30 +254,8 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
           }
         case 'market.releaseLocal':
           return undefined
-        case 'market.installGithubTheme':
-          return { status: 'installed', id: 'theme-nord' }
-        case 'market.installLocalTheme':
-          localThemeCallCount += 1
-          if (localThemeCallCount === 1) {
-            return {
-              status: 'conflict',
-              token: themeConflictToken,
-              name: 'Solar',
-              installedName: 'Solar',
-            }
-          }
-          if (localThemeCallCount === 2) {
-            return {
-              status: 'failed',
-              file: 'theme.json',
-              error: { code: 'newer-kettu', version: '9.0.0', file: 'theme.json', line: 1 },
-            }
-          }
-          return { status: 'cancelled' }
         case 'workflows.add':
           return { id: `wf-${params.kind}`, name: params.name ?? 'Triage PR' }
-        case 'avatarPacks.installFolder':
-          return { ok: true, pack: { id: 'pack-fox', name: 'Fox Pack' } }
         case 'market.discoverMcp':
           return {
             servers: [
@@ -428,20 +382,13 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
   try {
     const svc = new MarketAdd(ctx, settings, mcpInstaller)
 
-    // 1. Unified GitHub inspection returns all asset kinds and disables invalid packages.
+    // GitHub discovery excludes appearance packages and disables invalid plugins.
     const gh = await svc.handle(0, 1, { action: 'add.inspectGithub', url: 'acme/everything' })
     assert.equal(gh.action, 'add.inspectGithub')
-    assert.equal(gh.items.length, 6)
+    assert.equal(gh.items.length, 5)
     const kinds = gh.items.map((i) => i.kind)
-    assert.deepEqual(kinds, [
-      'agent-plugin',
-      'skill',
-      'theme',
-      'workflow',
-      'mcp-server',
-      'agent-plugin',
-    ])
-    const broken = gh.items[5]
+    assert.deepEqual(kinds, ['agent-plugin', 'skill', 'workflow', 'mcp-server', 'agent-plugin'])
+    const broken = gh.items[4]
     assert.equal(broken.valid, false)
     assert.equal(broken.handle, null)
     assert.equal(broken.problem, 'Missing manifest.json')
@@ -453,35 +400,26 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
     })
     assert.equal(addedGhWf.id, 'wf-url')
 
-    const ghTheme = gh.items.find((i) => i.kind === 'theme')
-    const addedGhTheme = await svc.handle(0, 201, {
-      action: 'add.installTheme',
-      handle: ghTheme.handle,
-      use: true,
-    })
-    assert.equal(addedGhTheme.status, 'installed')
-    assert.equal(addedGhTheme.id, 'theme-nord')
-
     // Accepts upstream GitHub URL variants: github.com/owner/repo, /releases/tag/..., /blob/...
     const ghNoScheme = await svc.handle(0, 202, {
       action: 'add.inspectGithub',
       url: 'github.com/acme/everything',
     })
-    assert.equal(ghNoScheme.items.length, 6)
+    assert.equal(ghNoScheme.items.length, 5)
     const ghReleaseTag = await svc.handle(0, 203, {
       action: 'add.inspectGithub',
       url: 'https://github.com/acme/everything/releases/tag/v1.2.3',
     })
-    assert.equal(ghReleaseTag.items.length, 6)
+    assert.equal(ghReleaseTag.items.length, 5)
     const ghBlob = await svc.handle(0, 204, {
       action: 'add.inspectGithub',
       url: 'https://github.com/acme/everything/blob/main/workflows/triage.yaml',
     })
-    assert.equal(ghBlob.items.length, 6)
+    assert.equal(ghBlob.items.length, 5)
 
-    // 2. Unified Local inspection returns plugins, skills, .mcpb bundles, server.json, themes, workflows, avatar packs.
+    // Local discovery excludes appearance packages, including their install handles.
     const local = await svc.handle(0, 3, { action: 'add.inspectLocal', path: localRoot })
-    assert.equal(local.items.length, 7)
+    assert.equal(local.items.length, 5)
     const mcpb = local.items.find((i) => i.kind === 'mcp-server' && i.isMcpb)
     assert.equal(mcpb.isMcpb, true)
     const localSrv = local.items.find((i) => i.kind === 'mcp-server' && !i.isMcpb)
@@ -491,43 +429,10 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
     })
     assert.equal(preparedSrv.pasteText, 'https://mcp.local-srv.example/sse')
 
-    const localTheme = local.items.find((i) => i.kind === 'theme')
-    const conflictTheme = await svc.handle(0, 302, {
-      action: 'add.installTheme',
-      handle: localTheme.handle,
-      use: true,
-    })
-    assert.equal(conflictTheme.status, 'conflict')
-    assert.equal(conflictTheme.token, themeConflictToken)
-    assert.equal(conflictTheme.canReplace, true)
-
-    const replacedTheme = await svc.handle(0, 303, {
-      action: 'add.replaceTheme',
-      token: themeConflictToken,
-    })
-    assert.equal(replacedTheme.status, 'installed')
-    assert.equal(replacedTheme.name, 'Solar')
-    assert.equal(themeServiceCalls.length, 2)
-    await assert.rejects(
-      () => svc.handle(0, 304, { action: 'add.replaceTheme', token: themeConflictToken }),
-      { code: 'not_found' },
-      'replace token is one-shot',
-    )
-
-    const failedTheme = await svc.handle(0, 305, {
-      action: 'add.installTheme',
-      handle: localTheme.handle,
-    })
-    assert.equal(failedTheme.status, 'failed')
-    assert.equal(failedTheme.issue, 'newer-kettu')
-    assert.equal(failedTheme.requiredVersion, '9.0.0')
-
-    const cancelledTheme = await svc.handle(0, 306, {
-      action: 'add.installTheme',
-      handle: localTheme.handle,
-    })
-    assert.equal(cancelledTheme.status, 'cancelled')
-    assert.equal(cancelledTheme.name, 'Solar')
+    assert.ok(!local.items.some((item) => ['theme', 'avatar-pack'].includes(item.kind)))
+    for (const action of ['add.installTheme', 'add.replaceTheme', 'add.installAvatarPack']) {
+      await assert.rejects(svc.handle(0, 302, { action }), { code: 'invalid_request' })
+    }
 
     const localWf = local.items.find((i) => i.kind === 'workflow')
     assert.equal('workflowText' in localWf, false, 'workflowText stays staged server-side')
@@ -536,14 +441,6 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
       handle: localWf.handle,
     })
     assert.equal(addedLocalWf.id, 'wf-file')
-
-    const localAv = local.items.find((i) => i.kind === 'avatar-pack')
-    const addedAv = await svc.handle(0, 5, {
-      action: 'add.installAvatarPack',
-      handle: localAv.handle,
-    })
-    assert.equal(addedAv.ok, true)
-    assert.equal(addedAv.packId, 'pack-fox')
 
     // Release unpacked .zip copy cleanly.
     await svc.handle(0, 6, { action: 'add.releaseLocal' })

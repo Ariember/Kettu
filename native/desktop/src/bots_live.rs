@@ -218,6 +218,9 @@ impl LiveBotAvatar {
     }
 
     pub(crate) fn available_expression_states(&self) -> Vec<BotAvatarExpressionState> {
+        if self.kind == "preset" {
+            return BotAvatarExpressionState::ALL.to_vec();
+        }
         let mut out: Vec<BotAvatarExpressionState> = self
             .states
             .iter()
@@ -7550,6 +7553,15 @@ impl Workbench {
     /// Unified Bot avatar renderer with live 5-state expressions (including 1.8s `Done` flourish),
     /// SVG/raster/tinted pack decoding, crop framing, and corner status indicator.
     pub(crate) fn render_live_bot_avatar(&self, bot: &LiveBot, size_px: f32) -> Div {
+        self.live_bot_avatar_tile(bot, size_px, true)
+    }
+
+    /// Quiet variant of `render_live_bot_avatar` (no corner status dot, for sidebar/compact rows).
+    pub(crate) fn render_live_bot_avatar_quiet(&self, bot: &LiveBot, size_px: f32) -> Div {
+        self.live_bot_avatar_tile(bot, size_px, false)
+    }
+
+    fn live_bot_avatar_tile(&self, bot: &LiveBot, size_px: f32, show_status: bool) -> Div {
         let allow_preview = self.live_bots.selected_bot_id.as_deref() == Some(bot.id.as_str());
         let expr = self.live_bots.bot_expression_state(bot, allow_preview);
         let raster = self
@@ -7559,20 +7571,11 @@ impl Workbench {
             &bot.avatar,
             &bot.name,
             raster,
-            Some(expr),
+            expr,
+            show_status,
             size_px,
             self.theme,
         )
-    }
-
-    /// Quiet variant of `render_live_bot_avatar` (no corner status dot, for sidebar/compact rows).
-    pub(crate) fn render_live_bot_avatar_quiet(&self, bot: &LiveBot, size_px: f32) -> Div {
-        let allow_preview = self.live_bots.selected_bot_id.as_deref() == Some(bot.id.as_str());
-        let expr = self.live_bots.bot_expression_state(bot, allow_preview);
-        let raster = self
-            .live_bots
-            .avatar_image_for_state(bot, expr, self.theme.dark);
-        render_bot_avatar_with_state(&bot.avatar, &bot.name, raster, None, size_px, self.theme)
     }
 
     /// Renders the active drag-and-zoom Bot avatar crop modal overlay when open.

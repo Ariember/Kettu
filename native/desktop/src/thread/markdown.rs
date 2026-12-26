@@ -7,8 +7,9 @@ use gpui::{
     WhiteSpace, div, prelude::FluentBuilder as _, px,
 };
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd,
 };
+use unicode_script::{Script, UnicodeScript as _};
 
 use crate::{
     Workbench,
@@ -108,6 +109,7 @@ pub(super) struct InlineSpan {
     pub range: Range<usize>,
     pub bold: bool,
     pub italic: bool,
+    pub han_emphasis: bool,
     pub strike: bool,
     pub code: bool,
     pub link: bool,
@@ -150,11 +152,15 @@ impl RichTextData {
             } else if span.link {
                 hs.color = Some(t.c("link"));
             } else if span.bold {
-                hs.color = Some(t.c("thread-ink"));
+                hs.color = Some(t.c("foreground"));
+            } else if span.strike {
+                hs.color = Some(t.c("text-tertiary"));
             }
 
             if span.bold {
                 hs.font_weight = Some(FontWeight::SEMIBOLD);
+            } else if span.han_emphasis {
+                hs.font_weight = Some(FontWeight::MEDIUM);
             } else if let Some(w) = base_bold {
                 hs.font_weight = Some(w);
             }
@@ -165,7 +171,7 @@ impl RichTextData {
             if span.strike {
                 hs.strikethrough = Some(StrikethroughStyle {
                     thickness: px(1.0),
-                    color: Some(t.c("thread-muted")),
+                    color: Some(t.c("text-tertiary")),
                 });
             }
 
@@ -199,8 +205,8 @@ impl RichTextData {
             self.pad_bytes.clone(),
             pills,
             self.links.clone(),
-            t.c("border-strong"),
-            t.c("link-hover"),
+            t.c("link-underline-color"),
+            t.c("link-underline-hover-color"),
             t.c("text-tertiary"),
             t.c("thread-fox"),
         )
@@ -230,7 +236,7 @@ pub(super) struct ListItemData {
 
 #[derive(Clone)]
 pub(super) struct TableBlockData {
-    pub alignments: Vec<Alignment>,
+    columns: Vec<TableColumn>,
     pub headers: Vec<RichTextData>,
     pub rows: Vec<Vec<RichTextData>>,
 }
@@ -479,6 +485,7 @@ struct InlineAcc {
     links: Vec<LinkSpan>,
     bold_depth: usize,
     italic_depth: usize,
+    emphasis_start: (usize, usize),
     strike_depth: usize,
     link_stack: Vec<(SharedString, bool)>,
     image_stack: Vec<(usize, SharedString)>,
@@ -497,6 +504,8 @@ impl InlineAcc {
             && prev.range.end == range.start
             && prev.bold == bold
             && prev.italic == italic
+            && !prev.han_emphasis
+            && (!italic || range.start != self.emphasis_start.0)
             && prev.strike == strike
             && prev.code == is_code
             && prev.link == link
@@ -507,6 +516,7 @@ impl InlineAcc {
                 range,
                 bold,
                 italic,
+                han_emphasis: false,
                 strike,
                 code: is_code,
                 link,
@@ -550,7 +560,7 @@ impl InlineAcc {
         };
         let end = self.buf.len();
         if is_code {
-            self.code_pills.push(start..end);
+            self.code_pills.push(code_start..code_end);
         }
         if let Some(url) = active_link_url {
             if icon_range.is_none()
@@ -614,6 +624,7 @@ impl InlineAcc {
     }
 
     fn finish(&mut self) -> RichTextData {
+        self.emphasis_start = (0, 0);
         let trimmed_len = self.buf.trim_end_matches('\n').len();
         if trimmed_len < self.buf.len() {
             self.buf.truncate(trimmed_len);
@@ -682,7 +693,7 @@ enum ContainerFrame {
 }
 
 fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
-    let parser = Parser::new_ext(slice, md_options()).into_offset_iter();
+    let prepared = kettu_markdown::CjkEmphasisPrepared::prepare(slice);
     let mut top_blocks: Vec<MdBlock> = Vec::new();
     let mut stack: Vec<(usize, ContainerFrame)> = Vec::new();
 
@@ -712,7 +723,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
         });
     };
 
-    for (event, range) in parser {
+    for (event, range) in prepared.events(md_options()) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -844,6 +855,9 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                 }
                 Tag::Emphasis => {
                     if let Some(inline) = active_inline(&mut stack) {
+                        if inline.italic_depth == 0 {
+                            inline.emphasis_start = (inline.buf.len(), inline.spans.len());
+                        }
                         inline.italic_depth += 1;
                     }
                 }
@@ -1034,7 +1048,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                             &mut top_blocks,
                             start..range.end,
                             MdBlockKind::Table(TableBlockData {
-                                alignments,
+                                columns: table_columns(&alignments, &headers, &rows),
                                 headers,
                                 rows,
                             }),
@@ -1049,6 +1063,17 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                 TagEnd::Emphasis => {
                     if let Some(inline) = active_inline(&mut stack) {
                         inline.italic_depth = inline.italic_depth.saturating_sub(1);
+                        let (start, first_span) = inline.emphasis_start;
+                        if inline.italic_depth == 0
+                            && inline.buf[start..]
+                                .chars()
+                                .any(|c| c.script() == Script::Han)
+                        {
+                            for span in &mut inline.spans[first_span..] {
+                                span.italic = false;
+                                span.han_emphasis = true;
+                            }
+                        }
                     }
                 }
                 TagEnd::Strikethrough => {
@@ -1102,12 +1127,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                 let data = build_code_block_data_with_fence("math", &math, false);
                 push_kind(&mut stack, &mut top_blocks, range, MdBlockKind::Code(data));
             }
-            Event::SoftBreak => {
-                if let Some(inline) = active_inline(&mut stack) {
-                    inline.push_styled(" ", false);
-                }
-            }
-            Event::HardBreak => {
+            Event::SoftBreak | Event::HardBreak => {
                 if let Some(inline) = active_inline(&mut stack) {
                     inline.push_styled("\n", false);
                 }
@@ -1557,6 +1577,69 @@ pub(super) fn code_block_is_folded(
 struct MarkdownExtras<'a> {
     reply_commands: Option<&'a command::ReplyCommandContext>,
     fence_slots: Option<&'a CodeFenceSlots>,
+    list_depth: usize,
+    parent_unordered: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HeadingStyle {
+    size: f32,
+    line_height: f32,
+    before: f32,
+    after: f32,
+    weight: FontWeight,
+}
+
+fn heading_style(level: u8, prose: f32) -> HeadingStyle {
+    let (scale, line_height, before, after) = match level {
+        1 => (1.3333, 1.35, 1.2, 0.6),
+        2 => (1.1, 1.4, 1.3333, 0.4848),
+        _ => (1., 1.5, 1.2, 0.4),
+    };
+    let size = prose * scale;
+    HeadingStyle {
+        size,
+        line_height: size * line_height,
+        before: size * before,
+        after: size * after,
+        weight: if level == 1 {
+            FontWeight::BOLD
+        } else {
+            FontWeight::SEMIBOLD
+        },
+    }
+}
+
+// The thread uses collapsed margins. Attach each gap to the following block
+// so a measured streaming prefix can be replaced by a single spacer.
+fn block_gap(prev: Option<&MdBlockKind>, next: &MdBlockKind, prose: f32) -> f32 {
+    use MdBlockKind::*;
+    let Some(prev) = prev else { return 0. };
+    if matches!((prev, next), (Paragraph(_), List { .. })) {
+        return 0.4 * prose;
+    }
+    let after = match prev {
+        Heading { level, .. } => heading_style(*level, prose).after,
+        List { .. } => 1.0667 * prose,
+        BlockQuote { .. } | Rule => 0.9333 * prose,
+        Table(_) => 0.15 * prose,
+        _ => 0.8 * prose,
+    };
+    let before = match next {
+        Paragraph(_) => 0.,
+        Heading { level, .. } => heading_style(*level, prose).before,
+        Rule => 1.3333 * prose,
+        BlockQuote { .. } => 0.9333 * prose,
+        Table(_) => 0.9 * prose,
+        _ => 0.8 * prose,
+    };
+    after.max(before)
+}
+
+pub(super) fn thread_code_size(t: Theme, settings: &crate::settings::Settings) -> f32 {
+    let zoom = f32::from(settings.zoom_pct) / 100.;
+    let offset = settings.code_px() - f32::from(crate::settings::DEFAULT_CODE_SIZE) * zoom;
+    t.prose - 2.5 * zoom + offset
 }
 
 pub(super) fn render_markdown_doc_with_slots(
@@ -1570,6 +1653,8 @@ pub(super) fn render_markdown_doc_with_slots(
     let extras = MarkdownExtras {
         reply_commands,
         fence_slots,
+        list_depth: 0,
+        parent_unordered: false,
     };
     let block_count = doc.blocks.len();
     let mut tail = doc.tail.prepare(rctx, block_count);
@@ -1580,11 +1665,10 @@ pub(super) fn render_markdown_doc_with_slots(
     let mut container = col()
         .w_full()
         .min_w_0()
-        .gap(px(10.0))
         .font(rctx.settings.prose_font())
         .text_size(px(t.prose))
-        .line_height(px((t.prose * 1.65).round()))
-        .text_color(t.c("shell-row"));
+        .line_height(px(t.prose * 1.65))
+        .text_color(t.c("message-agent-fg"));
 
     if doc.blocks.is_empty() && rctx.is_streaming_tail {
         return container.child(streaming_caret(rctx.msg_ix, t));
@@ -1604,7 +1688,8 @@ pub(super) fn render_markdown_doc_with_slots(
             is_last_block,
             cx,
         );
-        container = container.child(el);
+        let prev = b_idx.checked_sub(1).map(|ix| &doc.blocks[ix].kind);
+        container = container.child(el.mt(px(block_gap(prev, &block.kind, t.prose))));
         tail.rendered(seg_ix, code_ix);
     }
 
@@ -1619,7 +1704,7 @@ fn render_block_kind(
     code_ix: &mut usize,
     is_last_block: bool,
     cx: &mut Context<Workbench>,
-) -> AnyElement {
+) -> Div {
     let t = rctx.theme;
     match kind {
         MdBlockKind::Paragraph(rich) => {
@@ -1628,18 +1713,11 @@ fn render_block_kind(
                 seg_ix: *seg_ix,
             };
             *seg_ix += 1;
-            let text_el = rich.render("md-p", node, rctx, None);
-            if rctx.is_streaming_tail && is_last_block {
-                col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(4.0))
-                    .child(text_el)
-                    .child(streaming_caret(rctx.msg_ix, t))
-                    .into_any_element()
-            } else {
-                div().w_full().min_w_0().child(text_el).into_any_element()
-            }
+            let text = rich.render("md-p", node, rctx, None);
+            div()
+                .w_full()
+                .min_w_0()
+                .child(reply_text(text, rctx, is_last_block))
         }
         MdBlockKind::Heading { level, text } => {
             let node = SelectableId {
@@ -1647,26 +1725,21 @@ fn render_block_kind(
                 seg_ix: *seg_ix,
             };
             *seg_ix += 1;
-            let (font_px, line_mult, top_pad, weight) = match level {
-                1 => ((t.prose * 1.34).round(), 1.32, 6.0, FontWeight::SEMIBOLD),
-                2 => ((t.prose * 1.16).round(), 1.36, 4.0, FontWeight::SEMIBOLD),
-                3 => ((t.prose * 1.06).round(), 1.40, 2.0, FontWeight::SEMIBOLD),
-                _ => (t.prose, 1.45, 1.0, FontWeight::MEDIUM),
-            };
-            let text_el = text.render("md-h", node, rctx, Some(weight));
+            let style = heading_style(*level, t.prose);
+            let text = text.render("md-h", node, rctx, Some(style.weight));
             div()
                 .w_full()
                 .min_w_0()
-                .pt(px(top_pad))
-                .text_size(px(font_px))
-                .line_height(px((font_px * line_mult).round()))
-                .font_weight(weight)
-                .text_color(t.c("thread-ink"))
-                .child(text_el)
-                .when(rctx.is_streaming_tail && is_last_block, |d| {
-                    d.child(streaming_caret(rctx.msg_ix, t))
-                })
-                .into_any_element()
+                .when(*level == 1, |d| d.font(rctx.settings.ui_font()))
+                .text_size(px(style.size))
+                .line_height(px(style.line_height))
+                .font_weight(style.weight)
+                .text_color(t.c(if *level >= 4 {
+                    "text-secondary"
+                } else {
+                    "foreground"
+                }))
+                .child(reply_text(text, rctx, is_last_block))
         }
         MdBlockKind::Code(code) => {
             let node = SelectableId {
@@ -1678,114 +1751,114 @@ fn render_block_kind(
             *code_ix += 1;
             let is_incomplete = rctx.is_streaming_tail && is_last_block && rctx.unclosed_fence;
             render_code_frame(code, node, cur_code_ix, is_incomplete, rctx, extras, cx)
-                .into_any_element()
         }
         MdBlockKind::BlockQuote { kind, blocks } => {
-            let mut inner = col().w_full().min_w_0().gap(px(6.0));
-            let len = blocks.len();
+            let mut inner = col().w_full().min_w_0();
             for (idx, sub) in blocks.iter().enumerate() {
-                inner = inner.child(render_block_kind(
-                    sub,
-                    rctx,
-                    extras,
-                    seg_ix,
-                    code_ix,
-                    is_last_block && idx + 1 == len,
-                    cx,
-                ));
-            }
-
-            if let Some(alert_kind) = kind {
-                let (accent, bg_tint, glyph, label) = match alert_kind {
-                    BlockQuoteKind::Note => (
-                        t.c("control-on"),
-                        t.c("info-tint"),
-                        "InformationCircleIcon",
-                        t.tr("Note", "说明"),
-                    ),
-                    BlockQuoteKind::Tip => (
-                        t.c("success"),
-                        t.c("success-tint"),
-                        "InformationCircleIcon",
-                        t.tr("Tip", "技巧"),
-                    ),
-                    BlockQuoteKind::Important => (
-                        t.c("attention"),
-                        t.c("warning-tint"),
-                        "AlertCircleIcon",
-                        t.tr("Important", "重要"),
-                    ),
-                    BlockQuoteKind::Warning => (
-                        t.c("warning"),
-                        t.c("warning-tint"),
-                        "Alert02Icon",
-                        t.tr("Warning", "警告"),
-                    ),
-                    BlockQuoteKind::Caution => (
-                        t.c("danger"),
-                        t.c("danger-tint"),
-                        "AlertCircleIcon",
-                        t.tr("Caution", "注意"),
-                    ),
-                };
-                col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(6.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(bg_tint)
-                    .border_l_2()
-                    .border_color(accent)
-                    .child(
-                        row()
-                            .gap(px(6.0))
-                            .text_size(px(12.5))
-                            .line_height(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(accent)
-                            .child(icon(glyph, 14.0, accent))
-                            .child(label),
-                    )
-                    .child(inner.text_color(t.c("text-primary")))
-                    .into_any_element()
-            } else {
-                inner
-                    .pl(px(12.0))
-                    .py(px(1.0))
-                    .border_l_2()
-                    .border_color(t.c("border-strong"))
-                    .text_color(t.c("text-secondary"))
-                    .into_any_element()
-            }
-        }
-        MdBlockKind::List { items } => {
-            let mut list_col = col().w_full().min_w_0().gap(px(5.0));
-            let item_count = items.len();
-            for (i_idx, item) in items.iter().enumerate() {
-                let last_item = is_last_block && i_idx + 1 == item_count;
-                let mut item_body = col().flex_1().min_w_0().gap(px(5.0));
-                let sub_len = item.blocks.len();
-                for (s_idx, sub) in item.blocks.iter().enumerate() {
-                    item_body = item_body.child(render_block_kind(
+                let prev = idx.checked_sub(1).map(|i| &blocks[i]);
+                inner = inner.child(
+                    render_block_kind(
                         sub,
                         rctx,
                         extras,
                         seg_ix,
                         code_ix,
-                        last_item && s_idx + 1 == sub_len,
+                        is_last_block && idx + 1 == blocks.len(),
                         cx,
-                    ));
+                    )
+                    .mt(px(block_gap(prev, sub, t.prose))),
+                );
+            }
+
+            let quote = col().w_full().min_w_0().pl(px(12.)).py(px(2.)).border_l_2();
+            if let Some(alert_kind) = kind {
+                let (role, glyph, label) = match alert_kind {
+                    BlockQuoteKind::Note => ("info", "InformationCircleIcon", t.tr("Note", "说明")),
+                    BlockQuoteKind::Tip => {
+                        ("success", "InformationCircleIcon", t.tr("Tip", "技巧"))
+                    }
+                    BlockQuoteKind::Important => {
+                        ("merged", "AlertCircleIcon", t.tr("Important", "重要"))
+                    }
+                    BlockQuoteKind::Warning => ("warning", "Alert02Icon", t.tr("Warning", "警告")),
+                    BlockQuoteKind::Caution => {
+                        ("danger", "AlertCircleIcon", t.tr("Caution", "注意"))
+                    }
+                };
+                let accent = t.c(role);
+                let size = t.prose * 0.9333;
+                quote
+                    .border_color(accent)
+                    .gap(px(size * 0.4))
+                    .child(
+                        row()
+                            .gap(px(size * 0.4667))
+                            .font(rctx.settings.ui_font())
+                            .text_size(px(size))
+                            .line_height(px(size * 1.4))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(icon(glyph, size * 1.1429, accent))
+                            .child(label),
+                    )
+                    .child(inner)
+            } else {
+                quote
+                    .border_color(t.c("border-default"))
+                    .text_color(t.c("text-secondary"))
+                    .child(inner)
+            }
+        }
+        MdBlockKind::List { items } => {
+            let unordered = items.first().is_some_and(|item| item.marker == "•");
+            let nested = MarkdownExtras {
+                list_depth: extras.list_depth + 1,
+                parent_unordered: unordered,
+                ..extras
+            };
+            let indent = t.prose * if unordered { 1.7333 } else { 1.8667 };
+            let mut list_col = col()
+                .min_w_0()
+                .gap(px(t.prose * 0.4))
+                .line_height(px(t.prose * 1.6))
+                .when(unordered && extras.parent_unordered, |d| {
+                    d.ml(px(-0.2667 * t.prose))
+                });
+            for (i_idx, item) in items.iter().enumerate() {
+                let last_item = is_last_block && i_idx + 1 == items.len();
+                let mut item_body = col()
+                    .flex_1()
+                    .min_w_0()
+                    .when(item.checked == Some(true), |d| {
+                        d.line_through().text_color(t.c("text-tertiary"))
+                    });
+                for (s_idx, sub) in item.blocks.iter().enumerate() {
+                    let gap = if s_idx == 0 || matches!(sub, MdBlockKind::Paragraph(_)) {
+                        0.
+                    } else if matches!(sub, MdBlockKind::List { .. }) {
+                        t.prose * 0.4
+                    } else {
+                        t.prose * 0.8
+                    };
+                    item_body = item_body.child(
+                        render_block_kind(
+                            sub,
+                            rctx,
+                            nested,
+                            seg_ix,
+                            code_ix,
+                            last_item && s_idx + 1 == item.blocks.len(),
+                            cx,
+                        )
+                        .mt(px(gap)),
+                    );
                 }
 
-                let marker_el = if let Some(done) = item.checked {
+                let marker = if let Some(done) = item.checked {
                     div()
-                        .flex_none()
-                        .mt(px(4.0))
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .rounded(px(4.0))
+                        .mt(px(t.prose * 0.2667))
+                        .size(px(16.))
+                        .rounded(px(4.2))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1793,25 +1866,34 @@ fn render_block_kind(
                             if done {
                                 d.bg(t.c("control-on")).child(icon(
                                     "Tick02Icon",
-                                    11.0,
-                                    t.c("on-fill"),
+                                    10.,
+                                    t.c("switch-thumb"),
                                 ))
                             } else {
                                 d.bg(t.c("bg-surface"))
-                                    .border_1()
+                                    .border(px(1.5))
                                     .border_color(t.c("border-strong"))
                             }
                         })
-                        .into_any_element()
+                } else if unordered {
+                    div()
+                        .size(px(5.))
+                        .rounded_full()
+                        .mt(px(0.6667 * t.prose))
+                        .ml(px(0.5333 * t.prose - 2.5))
+                        .map(|d| {
+                            if extras.list_depth == 0 {
+                                d.bg(t.c("text-disabled"))
+                            } else {
+                                d.border(px(1.2)).border_color(t.c("text-tertiary"))
+                            }
+                        })
                 } else {
                     div()
                         .flex_none()
-                        .min_w(px(18.0))
-                        .text_size(px(t.prose))
-                        .line_height(px((t.prose * 1.65).round()))
-                        .text_color(t.c("thread-muted"))
+                        .whitespace_nowrap()
+                        .text_color(t.c("text-tertiary"))
                         .child(item.marker.clone())
-                        .into_any_element()
                 };
 
                 list_col = list_col.child(
@@ -1820,20 +1902,23 @@ fn render_block_kind(
                         .min_w_0()
                         .flex()
                         .items_start()
-                        .gap(px(6.0))
-                        .child(marker_el)
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .w(px(indent))
+                                .when(!unordered && item.checked.is_none(), |d| {
+                                    d.justify_end().pr(px(0.6667 * t.prose))
+                                })
+                                .child(marker),
+                        )
                         .child(item_body),
                 );
             }
-            list_col.into_any_element()
+            list_col
         }
-        MdBlockKind::Table(table) => render_table(table, rctx, seg_ix).into_any_element(),
-        MdBlockKind::Rule => div()
-            .w_full()
-            .my(px(6.0))
-            .h(px(1.0))
-            .bg(t.c("border-subtle"))
-            .into_any_element(),
+        MdBlockKind::Table(table) => render_table(table, rctx, seg_ix),
+        MdBlockKind::Rule => div().w_full().h(px(1.)).bg(t.c("border-subtle")),
     }
 }
 
@@ -1912,7 +1997,8 @@ fn render_code_frame(
         && code.line_count <= 2;
 
     let digits = shown_line_count.max(1).to_string().len();
-    let gutter_w = (digits as f32 * 7.5 + 16.0).max(28.0);
+    let code_size = thread_code_size(t, rctx.settings);
+    let gutter_w = (digits as f32 * code_size * 0.6).max(18.) + 14.;
 
     let mut line_nums = String::with_capacity(shown_line_count * (digits + 1));
     for n in 1..=shown_line_count {
@@ -2045,12 +2131,12 @@ fn render_code_frame(
         .min_w_0()
         .flex()
         .items_start()
-        .px(px(12.0))
-        .pt(px(if compact { 9.0 } else { 4.0 }))
-        .pb(px(10.0))
+        .px(px(14.))
+        .pt(px(if compact { 10. } else { 2. }))
+        .pb(px(if compact { 10. } else { 11. }))
         .font(rctx.settings.code_font())
-        .text_size(px(rctx.settings.code_px()))
-        .line_height(px((rctx.settings.code_px() * 1.65).round()))
+        .text_size(px(code_size))
+        .line_height(px(code_size * 1.7))
         .text_color(crate::settings::themes::syntax_color(
             t,
             "editor",
@@ -2062,7 +2148,7 @@ fn render_code_frame(
                 div()
                     .flex_none()
                     .w(px(gutter_w))
-                    .pr(px(12.0))
+                    .pr(px(14.))
                     .text_align(TextAlign::Right)
                     .text_color(crate::settings::themes::syntax_color(
                         t,
@@ -2095,11 +2181,12 @@ fn render_code_frame(
         .relative()
         .rounded(px(crate::settings::themes::radius(
             "code-block-radius",
-            10.,
+            9.6,
         )))
+        .font(rctx.settings.ui_font())
         .bg(t.c("bg-code-block"))
-        .border_1()
-        .border_color(t.c("border-subtle"))
+        .border(px(0.5))
+        .border_color(t.c("code-block-border"))
         .overflow_hidden();
 
     if compact {
@@ -2117,12 +2204,11 @@ fn render_code_frame(
     } else {
         let header = row()
             .w_full()
-            .h(px(32.0))
-            .pl(px(12.0))
-            .pr(px(6.0))
-            .gap(px(8.0))
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
+            .h(px(32.))
+            .pl(px(14.))
+            .pr(px(8.))
+            .gap(px(8.))
+            .bg(t.c("code-block-header-bg"))
             .when_some(code.filename.clone(), |d, file| {
                 let is_file_link = crate::links::is_explicit_code_file_path(file.as_ref());
                 let file_row = row()
@@ -2173,8 +2259,8 @@ fn render_code_frame(
             .when(!code.lang.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-secondary"))
+                        .text_size(px(12.5))
+                        .text_color(t.c("code-block-header-fg"))
                         .child(code.lang.clone()),
                 )
             })
@@ -2281,138 +2367,196 @@ fn render_code_frame(
     frame
 }
 
+#[derive(Clone, Copy)]
+struct TableColumn {
+    align: TextAlign,
+    width_em: f32,
+    numeric: bool,
+}
+
+fn table_columns(
+    alignments: &[Alignment],
+    headers: &[RichTextData],
+    rows: &[Vec<RichTextData>],
+) -> Vec<TableColumn> {
+    let count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    (0..count)
+        .map(|i| {
+            let cells = rows
+                .iter()
+                .filter_map(|row| row.get(i))
+                .filter(|cell| !cell.is_empty());
+            let align = alignments.get(i).copied().unwrap_or(Alignment::None);
+            let mut numeric = None;
+            let mut width = headers.get(i).map_or(0., cell_width_em);
+            for cell in cells {
+                width = width.max(cell_width_em(cell));
+                let value = cell.raw_text.trim().trim_end_matches('%');
+                numeric =
+                    Some(numeric.unwrap_or(true) && value.parse::<f64>().is_ok_and(f64::is_finite));
+            }
+            let numeric = align == Alignment::None && numeric == Some(true);
+            let align = match align {
+                Alignment::Center => TextAlign::Center,
+                Alignment::Right => TextAlign::Right,
+                _ if numeric => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            TableColumn {
+                align,
+                numeric,
+                width_em: width.clamp(3., 16.),
+            }
+        })
+        .collect()
+}
+
+// Estimate once at parse time. Keep CJK text at full width and cap prose
+// columns at the same comfortable measure as the desktop reader.
+fn cell_width_em(cell: &RichTextData) -> f32 {
+    cell.raw_text
+        .chars()
+        .map(|ch| match ch {
+            ' ' | 'i' | 'l' | '.' | ',' => 0.34,
+            '0'..='9' | 'A'..='Z' => 0.66,
+            c if c.is_ascii() => 0.58,
+            _ => 1.02,
+        })
+        .sum()
+}
+
 fn render_table(table: &TableBlockData, rctx: &MarkdownRenderCtx<'_>, seg_ix: &mut usize) -> Div {
     let t = rctx.theme;
-    let col_count = table
-        .headers
-        .len()
-        .max(table.rows.iter().map(Vec::len).max().unwrap_or(0))
-        .max(1);
-
-    let align_for = |c_ix: usize| match table
-        .alignments
-        .get(c_ix)
-        .copied()
-        .unwrap_or(Alignment::None)
-    {
-        Alignment::Center => TextAlign::Center,
-        Alignment::Right => TextAlign::Right,
-        Alignment::None | Alignment::Left => TextAlign::Left,
-    };
-
-    let mut wrapper = col()
+    let id = ("md-table", ((rctx.msg_ix as u64) << 24) | *seg_ix as u64);
+    let mut natural_width = 0.;
+    let mut minimum_width = 0.;
+    let widths: Vec<_> = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let right = if i + 1 < table.columns.len() { 18. } else { 0. };
+            let left = if i > 0 && col.numeric { 16. } else { 0. };
+            let width = col.width_em * (t.prose - 1.5) + left + right + 4.;
+            let minimum = if col.numeric {
+                width
+            } else {
+                left + right + t.prose * 2.
+            };
+            natural_width += width;
+            minimum_width += minimum;
+            (width, minimum, left, right)
+        })
+        .collect();
+    let mut body = col()
+        .flex_none()
+        .w(px(natural_width))
+        .max_w_full()
+        .min_w(px(minimum_width))
+        .font(rctx.settings.ui_font());
+    let rows = std::iter::once(&table.headers).chain(&table.rows);
+    for (r, cells) in rows.enumerate() {
+        let header = r == 0;
+        let mut line = div()
+            .flex()
+            .min_w_0()
+            .w_full()
+            .when(header, |d| {
+                d.items_end()
+                    .border_b_1()
+                    .border_color(t.c("border-default"))
+            })
+            .when(!header, |d| {
+                d.items_start()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .when(r < table.rows.len(), |d| {
+                        d.border_b(px(0.5)).border_color(t.c("border-subtle"))
+                    })
+            });
+        for (i, col) in table.columns.iter().enumerate() {
+            let (width, minimum, left, right) = widths[i];
+            let mut cell = div()
+                .w(px(width))
+                .min_w(px(minimum))
+                .pl(px(left))
+                .pr(px(right))
+                .text_align(col.align)
+                .map(|d| {
+                    if header {
+                        d.pt(px(6.))
+                            .pb(px(8.))
+                            .text_size(px(t.prose - 2.5))
+                            .line_height(px(t.prose + 2.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-tertiary"))
+                    } else {
+                        d.py(px(9.))
+                            .text_size(px(t.prose - 1.5))
+                            .line_height(px(t.prose + 6.))
+                            .text_color(t.c("text-primary"))
+                    }
+                });
+            if let Some(text) = cells.get(i) {
+                let node = SelectableId {
+                    msg_ix: rctx.msg_ix,
+                    seg_ix: *seg_ix,
+                };
+                *seg_ix += 1;
+                cell = cell.child(text.render(
+                    if header { "md-th" } else { "md-td" },
+                    node,
+                    rctx,
+                    None,
+                ));
+            }
+            line = line.child(cell);
+        }
+        body = body.child(line);
+    }
+    div()
         .w_full()
         .min_w_0()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(t.c("border-default"))
-        .bg(t.c("bg-surface"))
-        .overflow_hidden();
+        .child(div().id(id).max_w_full().overflow_x_scroll().child(body))
+}
 
-    if !table.headers.is_empty() {
-        let mut head_row = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .bg(t.c("bg-subtle"))
-            .border_b_1()
-            .border_color(t.c("border-default"));
+fn caret_animation() -> Animation {
+    Animation::new(Duration::from_secs(1))
+        .repeat_synced()
+        .with_steps(10)
+}
 
-        for c_ix in 0..col_count {
-            let cell_el = if let Some(cell) = table.headers.get(c_ix) {
-                let node = SelectableId {
-                    msg_ix: rctx.msg_ix,
-                    seg_ix: *seg_ix,
-                };
-                *seg_ix += 1;
-                cell.render("md-th", node, rctx, Some(FontWeight::SEMIBOLD))
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            };
+fn caret_opacity(progress: f32) -> f32 {
+    0.3 + 0.7 * (2. * progress - 1.).abs()
+}
 
-            head_row = head_row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .text_size(px(12.5))
-                    .line_height(px(18.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("thread-ink"))
-                    .text_align(align_for(c_ix))
-                    .when(c_ix + 1 < col_count, |d| {
-                        d.border_r_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(cell_el),
-            );
-        }
-        wrapper = wrapper.child(head_row);
+fn reply_text(text: SelectableText, ctx: &MarkdownRenderCtx<'_>, last: bool) -> AnyElement {
+    if !ctx.is_streaming_tail || !last {
+        return text.into_any_element();
     }
-
-    let row_len = table.rows.len();
-    for (r_ix, cells) in table.rows.iter().enumerate() {
-        let mut body_row = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .when(r_ix + 1 < row_len, |d| {
-                d.border_b_1().border_color(t.c("border-subtle"))
-            });
-
-        for c_ix in 0..col_count {
-            let cell_el = if let Some(cell) = cells.get(c_ix) {
-                let node = SelectableId {
-                    msg_ix: rctx.msg_ix,
-                    seg_ix: *seg_ix,
-                };
-                *seg_ix += 1;
-                cell.render("md-td", node, rctx, None).into_any_element()
-            } else {
-                div().into_any_element()
-            };
-
-            body_row = body_row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(10.0))
-                    .py(px(6.5))
-                    .text_size(px(13.0))
-                    .line_height(px(19.0))
-                    .text_color(t.c("text-primary"))
-                    .text_align(align_for(c_ix))
-                    .when(c_ix + 1 < col_count, |d| {
-                        d.border_r_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(cell_el),
-            );
-        }
-        wrapper = wrapper.child(body_row);
+    let color = ctx.theme.c("thread-fox");
+    if ctx.theme.reduce_motion {
+        return text.with_caret(color).into_any_element();
     }
-
-    wrapper
+    text.with_animation(
+        ("stream-caret", ctx.msg_ix as u64),
+        caret_animation(),
+        move |text, progress| text.with_caret(color.opacity(caret_opacity(progress))),
+    )
+    .into_any_element()
 }
 
 fn streaming_caret(msg_ix: usize, t: Theme) -> AnyElement {
-    let caret = div().w(px(6.0)).h(px(6.0)).rounded(px(1.5)).bg(t.c("send"));
-
+    let caret = div().size(px(6.)).rounded(px(1.5)).bg(t.c("thread-fox"));
     if t.reduce_motion {
         return caret.into_any_element();
     }
-
     caret
         .with_animation(
             ("stream-caret", msg_ix as u64),
-            Animation::new(Duration::from_millis(1000))
-                .repeat_synced()
-                .with_steps(10),
-            |el, delta| {
-                let alpha = if delta < 0.5 { 1.0 } else { 0.32 };
-                el.opacity(alpha)
-            },
+            caret_animation(),
+            |el, progress| el.opacity(caret_opacity(progress)),
         )
         .into_any_element()
 }
@@ -2444,7 +2588,85 @@ fn image_fallback_label(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MdBlockKind, parse_markdown_slice};
+    use super::{CachedMarkdown, MdBlockKind, block_gap, heading_style, parse_markdown_slice};
+
+    #[test]
+    fn streaming_preserves_cjk_emphasis_breaks_and_source_offsets() {
+        let source = "用**方案（甲）**完成\n*中文 **API** 示例* and *English*  \nDone\n\n## Next\n\n- item\n\nend";
+        let mut doc = CachedMarkdown::default();
+        for (pos, ch) in source.char_indices() {
+            doc.sync(&source[..pos + ch.len_utf8()]);
+        }
+        let MdBlockKind::Paragraph(text) = &doc.blocks[0].kind else {
+            panic!("expected paragraph")
+        };
+        assert_eq!(
+            &*text.raw_text,
+            "用方案（甲）完成\n中文 API 示例 and English\nDone"
+        );
+        let span = |label: &str| {
+            text.spans
+                .iter()
+                .find(|s| &text.raw_text[s.range.clone()] == label)
+                .unwrap()
+        };
+        assert!(span("方案（甲）").bold);
+        assert!(span("中文 ").han_emphasis && !span("中文 ").italic);
+        assert!(span("API").bold && span("API").han_emphasis);
+        assert!(span("English").italic && !span("English").han_emphasis);
+        let mut segments = Vec::new();
+        doc.collect_segments(7, &mut segments);
+        assert_eq!(segments[0].raw_text, text.raw_text);
+        assert_eq!(segments[3].raw_text.as_ref(), "end");
+        assert_eq!(doc.blocks[1].source_range.start, source.find("##").unwrap());
+        assert_eq!(
+            doc.blocks[2].source_range.start,
+            source.find("- item").unwrap()
+        );
+    }
+
+    #[test]
+    fn adjacent_emphasis_keeps_english_italic_and_han_upright() {
+        let blocks = parse_markdown_slice("*English*_中文_", 0);
+        let MdBlockKind::Paragraph(text) = &blocks[0].kind else {
+            panic!("expected paragraph")
+        };
+        assert_eq!(text.raw_text.as_ref(), "English中文");
+        assert!(text.spans[0].italic && !text.spans[0].han_emphasis);
+        assert!(text.spans[1].han_emphasis && !text.spans[1].italic);
+    }
+
+    #[test]
+    fn heading_and_list_spacing_follows_the_surrounding_prose() {
+        let blocks = parse_markdown_slice("## Topic\n\nIntro\n\n- one\n- two\n\nEnd\n\n# Next", 0);
+        let gap = |i: usize| {
+            let prev = i.checked_sub(1).map(|j| &blocks[j].kind);
+            block_gap(prev, &blocks[i].kind, 15.)
+        };
+        assert_eq!(gap(0), 0.);
+        assert!((gap(1) - 8.).abs() < 0.01);
+        assert!((gap(2) - 6.).abs() < 0.01);
+        assert!((gap(3) - 16.).abs() < 0.01);
+        assert!((gap(4) - 24.).abs() < 0.01);
+        let h2 = heading_style(2, 20.);
+        assert!((h2.size - 22.).abs() < 0.01);
+        assert!((h2.line_height - 30.8).abs() < 0.01);
+        assert_eq!(heading_style(4, 14.).size, 14.);
+    }
+
+    #[test]
+    fn table_uses_body_widths_and_respects_explicit_alignment() {
+        let blocks = parse_markdown_slice(
+            "| Name | Rate | Key |\n| --- | --- | :--- |\n| 项目进展说明 | 12% | 123 |\n| x | 95% | 1 |",
+            0,
+        );
+        let MdBlockKind::Table(table) = &blocks[0].kind else {
+            panic!("expected table")
+        };
+        assert!(table.columns[0].width_em > table.columns[1].width_em);
+        assert_eq!(table.columns[1].align, gpui::TextAlign::Right);
+        assert_eq!(table.columns[2].align, gpui::TextAlign::Left);
+    }
 
     #[test]
     fn empty_alt_image_emits_clickable_fallback_link_span() {
@@ -2490,6 +2712,7 @@ mod tests {
         );
         // Backticked URL became a hyperlink rather than an inline-code pill; `HTTP 200` stayed a pill.
         assert_eq!(rich.code_pills.len(), 1);
+        assert_eq!(&rich.raw_text[rich.code_pills[0].clone()], "HTTP 200");
         assert!(rich.links.iter().all(|l| l.icon_range.is_some()));
         assert_eq!(rich.links[0].icon, super::LinkIcon::Web);
         assert_eq!(rich.links[2].icon, super::LinkIcon::LocalWeb);

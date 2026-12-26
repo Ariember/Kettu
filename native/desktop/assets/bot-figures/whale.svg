@@ -1,0 +1,30 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.04) translate(-50 -50); }
+    .paused .pose { transform: translate(50 80) translate(0 6.522) rotate(4) translate(-50 -80); }
+    .needs .spout { transform: translate(70 37) scale(1.25) translate(-70 -37); }
+    .paused .tail { transform: translate(26 56) rotate(-24) translate(-26 -56); }
+  </style>
+  <g class="body" transform="translate(54 58) scale(0.92) translate(-50 -50)">
+    <g class="pose">
+      <g class="spout">
+        <path class="jet" d="M70 35 V22 M67 35 Q63 29 59 26 M73 35 Q77 29 81 26"/>
+        <circle class="drop" cx="58" cy="24" r="1.6"/>
+        <circle class="drop" cx="82" cy="24" r="1.6"/>
+        <circle class="drop" cx="70" cy="19" r="1.8"/>
+      </g>
+      <g class="tail">
+        <polygon class="m" points="20.6,35.6 28,35.4 30,51.6 15,58.6"/>
+        <polygon class="l" points="11,21 24.4,26.4 20.6,35.6"/>
+        <polygon class="m" points="24.4,26.4 39,21.4 30.6,34"/>
+        <polygon class="md" points="20.6,35.6 24.4,26.4 30.6,34 28,36"/>
+      </g>
+      <polygon class="md" points="15,58.6 54.6,37 40,72.6 30.4,78.2"/>
+      <polygon class="ml" points="54.6,37 79,37 89.4,47.6 89.4,59 40,72.6"/>
+      <polygon class="w" points="89.4,59 72.6,79.4 30.4,78.2 40,72.6"/>
+      <path class="pleat" d="M81 61.3 L73 79 M71 64.1 L61 79 M61 66.8 L50 78.8"/>
+      <use href="#eye" transform="translate(65.4 51.6) scale(2.3)"/>
+      <use href="#eye" transform="translate(83.4 51.6) scale(2.3)"/>
+    </g>
+  </g>
+</g>

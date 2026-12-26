@@ -2,12 +2,10 @@
 // paths, CSS, arbitrary attributes and scripts never travel to the renderer.
 import type { ThemeStore } from '../../../src/host-services/themes'
 import { NOTIFICATION_SOUND_SCENARIOS } from '@shared/notification-sounds'
-import { communityName } from '@shared/market-community'
-import type { MarketListing, MarketThemePart } from '@shared/market-publish'
+import type { MarketThemePart } from '@shared/market-publish'
 import type { SettingsFile } from '@shared/settings'
 import { resolveThemeFileIcon, resolveThemeUiIcon } from '@shared/theme-icons'
 import { readThemeMix, resolveMixOwner, type ThemeMixSlot } from '@shared/theme-mix'
-import { resolvePreviewStageColors } from '@shared/theme-style'
 import {
   BUILTIN_THEME_ID,
   PREVIEW_TOKENS,
@@ -35,7 +33,7 @@ import {
   type Rgba,
 } from '@shared/themes'
 import { codeChoices, themeEditor } from './live-theme-edit'
-import { BUILTIN_COLORS, darkenFixes, themeColors, themeContrast } from './live-theme-colors'
+import { darkenFixes, themeColors, themeContrast } from './live-theme-colors'
 import { ThemeAssets } from './live-theme-assets'
 import { cssTokens } from './live-theme-css-tokens'
 import {
@@ -43,7 +41,7 @@ import {
   liftColorContrast,
   sanitizePackageCodeTheme,
 } from '@shared/code-contrast'
-import { validateThemeAssetBytes, type CheckedThemePackage } from '@shared/theme-package'
+import { validateThemeAssetBytes } from '@shared/theme-package'
 import { CODE_PRESETS } from './theme-presets'
 import { SYNTAX_KEYS, syntaxRoles } from './theme-scopes'
 
@@ -439,7 +437,6 @@ export async function projectNativeThemes(
       version: item?.theme.version,
       description: item?.theme.description,
       plugin: item?.plugin?.title,
-      pluginId: item?.plugin?.id,
       repo: item?.github?.repo,
       badges: item && value ? themePartsOf(value, item.hasCss).slice(0, 4) : [],
       source: item?.plugin
@@ -451,8 +448,6 @@ export async function projectNativeThemes(
             : item
               ? 'file'
               : 'builtin',
-      listingId: item?.marketplace?.listingId,
-      listingVersion: item?.marketplace?.version,
       parts: value ? THEME_MIX_PARTS.filter((key) => themeHasMixPart(value, key)) : [],
       icons: !!(
         value &&
@@ -518,257 +513,6 @@ export async function projectNativeThemes(
     unsupported: [...assets.unsupported],
   }
   return { manifest, assets }
-}
-
-export interface MarketplaceListingPreviewMeta {
-  id: string
-  version: string
-  handle?: string
-  official: boolean
-  previewSource: 'installed' | 'package' | 'summary'
-  modes: ThemeMode[]
-  parts: MarketThemePart[]
-  hasCss: boolean
-  hasComponents: boolean
-  contrastLight: number
-  contrastDark: number
-}
-
-function listingModes(listing: MarketListing, theme: Theme | null): ThemeMode[] {
-  const fromSummary = listing.theme?.modes
-  if (fromSummary && fromSummary.length > 0) return [...fromSummary]
-  if (theme) {
-    const modes = THEME_MODES.filter((mode) => theme[mode] !== undefined)
-    if (modes.length > 0) return modes
-  }
-  return ['light', 'dark']
-}
-
-function pinnedFromModes(modes: readonly ThemeMode[]): ThemeMode | null {
-  return modes.length === 1 ? modes[0]! : null
-}
-
-/**
- * Projects a published Marketplace theme listing for live preview inside GPUI
- * without installing or writing any files to disk. When a verified package was
- * downloaded, renders its real colors, CSS token overrides, backgrounds, fonts,
- * cover image, file icons, and contrast diagnostics; otherwise falls back to
- * the listing's declared `MarketThemeSummary`.
- */
-export function projectMarketplaceThemePreview(
-  listing: MarketListing,
-  pkg: CheckedThemePackage | null,
-  locale: string,
-  generation: number,
-) {
-  const assets = new ThemeAssets()
-  const name = communityName(listing, locale) || pkg?.theme.name || listing.name || listing.id
-  const summary = listing.theme
-
-  if (pkg) {
-    const theme = pkg.theme
-    const filesByPath = new Map(pkg.files.map((item) => [item.path, item.data]))
-    const hasCss = pkg.cssText !== null && pkg.cssText.trim().length > 0
-    const hasComponents = pkg.components.length > 0
-    if (hasComponents) assets.unsupported.add('htmlComponents')
-    const previewIssues = themeContrast(theme).sort((a, b) => a.ratio - b.ratio)
-    const modes = listingModes(listing, theme)
-    const parts = summary?.parts?.length ? [...summary.parts] : themePartsOf(theme, hasCss)
-
-    const fontFaces = (theme.fonts?.faces ?? []).map((face) => ({
-      family: face.family,
-      id: assets.addMemory(face.src, filesByPath.get(face.src), ['font']),
-    }))
-    const fonts = {
-      ui: theme.fonts?.ui,
-      prose: theme.fonts?.prose,
-      code: theme.fonts?.code,
-      heading: theme.fonts?.heading,
-      faces: fontFaces,
-    }
-
-    const icons = (values: Record<string, string> | undefined) => {
-      const result: Record<string, number> = Object.create(null)
-      for (const [key, path] of Object.entries(values ?? {})) {
-        const index = assets.addMemory(path, filesByPath.get(path), images)
-        if (index !== null) result[key.trim().toLowerCase()] = index
-      }
-      return result
-    }
-
-    const variant = (mode: ThemeMode) => {
-      const own = resolveThemeIcons(theme, mode)
-      const layers = resolveThemeBackgrounds(theme, mode)
-      const pictures: Record<string, unknown> = {}
-      for (const region of THEME_BACKGROUND_REGIONS) {
-        const layer = layers?.[region]
-        if (!layer) continue
-        const id = assets.addMemory(layer.src, filesByPath.get(layer.src), images)
-        if (id === null) continue
-        const overlay = layer.overlay ? parseColor(layer.overlay) : null
-        pictures[region] = {
-          id,
-          fit: layer.fit ?? 'cover',
-          position: layer.position ?? 'center',
-          overlay: overlay ? packed(overlay) : null,
-          overlayOpacity: layer.overlayOpacity ?? 0.5,
-          opacity: layer.opacity ?? 1,
-          blur: layer.blur ?? 0,
-        }
-      }
-      const frame = resolveThemeWindow(theme, mode)
-      if (frame?.material && frame.material !== 'none') assets.unsupported.add('material')
-      const style = cssTokens(pkg.cssText ?? '', theme, mode)
-      if (style.partial) assets.unsupported.add('css')
-      const palette = colors(theme, mode, assets, true, style.colors)
-      const tokens = { ...theme.tokens, ...themeVariant(theme, mode)?.tokens, ...style.tokens }
-      const values = { ...nativeGeometry(tokens, assets), ...style.sizes }
-      for (const token of previewDimensions) {
-        const n = tokens[token]
-        if (typeof n === 'number' && Number.isFinite(n)) values[token] = n
-      }
-      const previewIcon = (key: string, folder: boolean) => {
-        const path = resolveThemeFileIcon(own, key, folder ? 'folder' : 'file', folder)
-        return path ? icons({ [key]: path }) : {}
-      }
-      const coverPath = themePreviewAsset(theme, mode) ?? undefined
-      const cover = assets.addMemory(
-        coverPath,
-        coverPath ? filesByPath.get(coverPath) : undefined,
-        images,
-      )
-      const issues = previewIssues.filter((item) => item.mode === mode)
-      const syntax = themeVariant(theme, mode)?.code
-      const syntaxFile = syntax?.startsWith('assets/') ? syntax : null
-      return {
-        colors: palette,
-        values,
-        cursor: tokens['terminal-cursor-style'],
-        contrast: issues.slice(0, 6),
-        contrastCount: issues.length,
-        darken: [],
-        cover,
-        reduceMotion: tokens['motion-none'] === 'on',
-        backgrounds: pictures,
-        app: null,
-        tray: null,
-        ui: {},
-        files: previewIcon('theme.json', false),
-        folders: previewIcon('src', true),
-        code: syntaxFile ? null : syntax,
-        syntax: {},
-      }
-    }
-
-    const light = variant('light')
-    const dark = variant('dark')
-    const listingMeta: MarketplaceListingPreviewMeta = {
-      id: listing.id,
-      version: listing.version,
-      ...(listing.handle ? { handle: listing.handle } : {}),
-      official: listing.official === true,
-      previewSource: 'package',
-      modes,
-      parts,
-      hasCss,
-      hasComponents,
-      contrastLight: light.contrastCount,
-      contrastDark: dark.contrastCount,
-    }
-    return {
-      manifest: {
-        generation,
-        chosen: listing.id,
-        mix: readThemeMix(undefined),
-        fallback: false,
-        pinned: themePinnedMode(theme) ?? pinnedFromModes(modes),
-        name,
-        installed: [{ id: BUILTIN_THEME_ID, name: 'Kettu', source: 'builtin' }],
-        codeChoices: [],
-        failedCount: 0,
-        fonts,
-        sounds: {},
-        light,
-        dark,
-        assetCount: assets.length,
-        unsupported: [...assets.unsupported],
-        listing: listingMeta,
-      },
-      assets,
-    }
-  }
-
-  // Summary-only preview derived from MarketListing.theme when package files
-  // were unavailable (e.g. restricted listing or lightweight catalog record).
-  const modes = listingModes(listing, null)
-  const parts = summary?.parts?.length ? [...summary.parts] : (['colors'] as MarketThemePart[])
-  const hasCss = summary?.css === true
-  const summaryVariant = (mode: ThemeMode) => {
-    const resolved = resolvePreviewStageColors(
-      summary?.preview[mode] as ThemeColors | undefined,
-      BUILTIN_COLORS[mode],
-    )
-    const palette: Record<string, number> = Object.create(null)
-    for (const [token, value] of Object.entries(resolved)) {
-      if (!isThemeToken(token) || typeof value !== 'string') continue
-      const parsed = parseColor(value)
-      if (parsed) palette[token] = packed(parsed)
-    }
-    const contrastCount = summary?.contrast?.[mode] ?? 0
-    return {
-      colors: palette,
-      values: {},
-      contrast: [],
-      contrastCount,
-      darken: [],
-      cover: null,
-      reduceMotion: false,
-      backgrounds: {},
-      app: null,
-      tray: null,
-      ui: {},
-      files: {},
-      folders: {},
-      code: null,
-      syntax: {},
-    }
-  }
-  const light = summaryVariant('light')
-  const dark = summaryVariant('dark')
-  const listingMeta: MarketplaceListingPreviewMeta = {
-    id: listing.id,
-    version: listing.version,
-    ...(listing.handle ? { handle: listing.handle } : {}),
-    official: listing.official === true,
-    previewSource: 'summary',
-    modes,
-    parts,
-    hasCss,
-    hasComponents: false,
-    contrastLight: light.contrastCount,
-    contrastDark: dark.contrastCount,
-  }
-  return {
-    manifest: {
-      generation,
-      chosen: listing.id,
-      mix: readThemeMix(undefined),
-      fallback: false,
-      pinned: pinnedFromModes(modes),
-      name,
-      installed: [{ id: BUILTIN_THEME_ID, name: 'Kettu', source: 'builtin' }],
-      codeChoices: [],
-      failedCount: 0,
-      fonts: { faces: [] },
-      sounds: {},
-      light,
-      dark,
-      assetCount: 0,
-      unsupported: [],
-      listing: listingMeta,
-    },
-    assets,
-  }
 }
 
 export interface ThemeCompatibilitySummary {

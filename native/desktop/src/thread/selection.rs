@@ -695,6 +695,7 @@ pub(super) struct SelectableText {
     link_hover_line_color: Hsla,
     link_icon_color: Hsla,
     link_local_icon_color: Hsla,
+    caret: Option<Hsla>,
     selection_color: Hsla,
     selection: Rc<RefCell<SelectionState>>,
 }
@@ -728,9 +729,15 @@ impl SelectableText {
             link_hover_line_color: gpui::transparent_black(),
             link_icon_color: gpui::transparent_black(),
             link_local_icon_color: gpui::transparent_black(),
+            caret: None,
             selection_color,
             selection,
         }
+    }
+
+    pub fn with_caret(mut self, color: Hsla) -> Self {
+        self.caret = Some(color);
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -883,19 +890,8 @@ impl Element for SelectableText {
             hitbox,
         );
 
-        for pill in self.pills.iter() {
-            paint_span_quads(
-                layout,
-                &self.raw_text,
-                bounds,
-                pill.range.clone(),
-                SpanPaint {
-                    color: pill.bg,
-                    radius: px(4.),
-                    inset_y: px(2.5),
-                },
-                window,
-            );
+        if !self.pills.is_empty() {
+            paint_inline_code(layout, &self.pills, window);
         }
 
         for (link_ix, link) in self.links.iter().enumerate() {
@@ -965,6 +961,15 @@ impl Element for SelectableText {
         }
 
         let _ = layout.paint_foreground(window, cx);
+
+        // Paint after the shaped last glyph without adding a selectable character or a row.
+        if let Some(color) = self.caret
+            && let Some(end) = layout.position_for_index(self.raw_text.len())
+        {
+            let origin = end + point(px(4.), layout.line_height() * 0.6 - px(6.));
+            let rect = Bounds::new(origin, size(px(6.), px(6.)));
+            window.paint_quad(fill(rect, color).corner_radii(Corners::all(px(1.5))));
+        }
 
         for (link_ix, link) in self.links.iter().enumerate() {
             if let Some(icon_range) = &link.icon_range {
@@ -1065,6 +1070,55 @@ fn paint_link_icon(
                 cx,
             );
         }
+    }
+}
+
+// A byte at a soft wrap has two caret positions. Intersect code with
+// each painted row so neither a leading nor a trailing pad paints alone.
+fn paint_inline_code(layout: &TextLayout, pills: &[InlinePill], window: &mut Window) {
+    let bounds = layout.bounds();
+    let line_height = layout.line_height();
+    let mut y = bounds.top();
+    let mut offset = 0;
+    let mut pending = pills.iter().peekable();
+    for line in layout.line_layouts() {
+        let mut row_start = 0;
+        let row_ends = line
+            .wrap_boundaries()
+            .iter()
+            .map(|b| line.runs()[b.run_ix].glyphs[b.glyph_ix].index)
+            .chain([line.len()]);
+        for row_end in row_ends {
+            while let Some(pill) = pending.peek() {
+                if pill.range.start >= offset + row_end {
+                    break;
+                }
+                let start = pill.range.start.saturating_sub(offset).max(row_start);
+                let end = (pill.range.end - offset).min(row_end);
+                if start < end {
+                    let rim = line.font_size() * 0.29;
+                    let x = |i| line.unwrapped_layout.x_for_index(i);
+                    let left = bounds.left() - x(row_start) + x(start);
+                    let right = left + x(end) - x(start);
+                    let left = (left - rim).max(bounds.left());
+                    let right = (right + rim).min(bounds.right());
+                    let height = (line.font_size() * 1.27).min(line_height);
+                    let origin = point(left, y + (line_height - height) * 0.5);
+                    let rect = Bounds::new(origin, size((right - left).max(px(0.)), height));
+                    window.paint_quad(fill(rect, pill.bg).corner_radii(Corners::all(px(4.2))));
+                }
+                if pill.range.end > offset + row_end {
+                    break;
+                }
+                pending.next();
+            }
+            if pending.peek().is_none() {
+                return;
+            }
+            row_start = row_end;
+            y += line_height;
+        }
+        offset += line.len() + 1;
     }
 }
 

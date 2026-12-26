@@ -7,6 +7,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{shimmer::ShimmerText, tooltip::Tooltip};
+use unicode_script::{Script, UnicodeScript as _};
 
 use crate::{
     Message, Pane, Workbench,
@@ -15,7 +16,7 @@ use crate::{
 
 use super::{
     CopiedTarget,
-    markdown::highlight_code_tokens,
+    markdown::{highlight_code_tokens, thread_code_size},
     selection::{
         LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment,
         link_icon_for_url, push_link_icon_pad,
@@ -512,7 +513,7 @@ pub(super) fn render_user_message(
         .min_w_0()
         .max_w_full()
         .gap(px(6.0))
-        .font(settings.prose_font())
+        .font(settings.ui_font())
         .text_size(px(t.prose))
         .line_height(px(t.prose * 1.55))
         .text_color(t.c("message-user-fg"));
@@ -552,6 +553,7 @@ pub(super) fn render_user_message(
                     bubble_body.child(div().relative().min_w_0().child(el).children(button));
             }
             UserSegment::Quote(q) => {
+                let quote_size = t.prose - 1.5;
                 let rich = build_user_rich_segment(&q, None, Some(t));
                 let el = SelectableText::new(
                     ("usr-qt", ((msg_ix as u64) << 16) | (seg_ix as u64)),
@@ -574,12 +576,12 @@ pub(super) fn render_user_message(
                 bubble_body = bubble_body.child(
                     div()
                         .min_w_0()
-                        .pl(px(10.0))
-                        .py(px(1.0))
+                        .pl(px(8.))
+                        .py(px(1.))
                         .border_l_2()
                         .border_color(t.c("border-strong"))
-                        .text_size(px((t.prose - 1.5).max(11.5)))
-                        .line_height(px(19.0))
+                        .text_size(px(quote_size))
+                        .line_height(px(quote_size * 1.45))
                         .text_color(t.c("text-secondary"))
                         .child(el),
                 );
@@ -604,6 +606,7 @@ pub(super) fn render_user_message(
                     selection.clone(),
                 );
 
+                let code_size = thread_code_size(t, settings);
                 let mut code_card = col()
                     .w_full()
                     .min_w_0()
@@ -617,10 +620,11 @@ pub(super) fn render_user_message(
                     .child(
                         row()
                             .w_full()
-                            .h(px(28.0))
-                            .pl(px(10.0))
-                            .pr(px(6.0))
-                            .text_size(px(11.5))
+                            .h(px(30.))
+                            .pl(px(12.))
+                            .pr(px(6.))
+                            .font(settings.ui_font())
+                            .text_size(px(12.5))
                             .text_color(t.c("text-secondary"))
                             .child(if lang.is_empty() {
                                 SharedString::from("code")
@@ -668,13 +672,13 @@ pub(super) fn render_user_message(
                             .id(("usr-code-sc", ((msg_ix as u64) << 16) | (seg_ix as u64)))
                             .w_full()
                             .min_w_0()
-                            .px(px(10.0))
-                            .pt(px(2.0))
-                            .pb(px(9.0))
+                            .px(px(12.))
+                            .pt(px(2.))
+                            .pb(px(10.))
                             .overflow_x_scroll()
                             .font(settings.code_font())
-                            .text_size(px(settings.code_px()))
-                            .line_height(px(19.5))
+                            .text_size(px(code_size))
+                            .line_height(px(code_size * 1.65))
                             .text_color(t.c("text-primary"))
                             .map(|mut d| {
                                 d.style().text.white_space = Some(WhiteSpace::Nowrap);
@@ -2317,8 +2321,7 @@ pub(super) fn render_tool_message(
             selection.clone(),
         );
 
-        let prose_size = (t.prose - 0.5).max(12.5);
-        let prose_lh = (t.prose * 1.58).round();
+        let prose_size = t.prose * 0.88;
 
         let thought_view = col()
             .w_full()
@@ -2424,8 +2427,12 @@ pub(super) fn render_tool_message(
                             .min_w_0()
                             .font(settings.prose_font())
                             .text_size(px(prose_size))
-                            .line_height(px(prose_lh))
-                            .text_color(t.c("text-secondary"))
+                            .line_height(px(prose_size * 1.55))
+                            .when(
+                                !display_body.chars().any(|ch| ch.script() == Script::Han),
+                                |d| d.italic(),
+                            )
+                            .text_color(t.c("text-tertiary"))
                             .whitespace_normal()
                             .child(selectable),
                     )

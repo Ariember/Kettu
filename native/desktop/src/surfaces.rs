@@ -86,20 +86,14 @@ impl Item {
         }
         match self.tab {
             Some(tab) => tab.label(t),
-            None => match self.id {
-                "surface-browser" => t.tr("Page", "网页"),
-                _ => t.tr("Computer", "电脑"),
-            },
+            None => t.tr("Computer", "电脑"),
         }
     }
 
     fn icon(self) -> &'static str {
         match self.tab {
             Some(tab) => tab.icon(),
-            None => match self.id {
-                "surface-browser" => "BrowserIcon",
-                _ => "ComputerIcon",
-            },
+            None => "ComputerIcon",
         }
     }
 }
@@ -107,7 +101,7 @@ impl Item {
 fn has_divider_before(items: &[Item], index: usize) -> bool {
     items
         .get(index)
-        .is_some_and(|item| index == 3 || item.tab == Some(Pane::Deck))
+        .is_some_and(|item| matches!(item.tab, Some(Pane::Files | Pane::Deck)))
 }
 
 // The scroll handle addresses direct children, including group dividers
@@ -136,7 +130,6 @@ impl Availability {
         let mut items = Vec::with_capacity(12);
         let mut push = |id, tab, key, off| items.push(Item { id, tab, key, off });
         push("surface-terminal", Some(Pane::Terminal), Some("T"), project);
-        push("surface-browser", None, None, Some(Unsupported));
         let devices_off = if self.live && !self.remote {
             first
         } else {
@@ -176,8 +169,7 @@ impl Availability {
             push("surface-deck", Some(Pane::Deck), None, None);
         }
         if self.live {
-            // Keep the native picker limited to working tools. The preview's
-            // disabled page and computer rows have no live panel behind them, and
+            // The preview's disabled computer row has no live panel, and
             // remote host windows hide tools that open local machine resources.
             items.retain(|item| {
                 item.tab
@@ -992,6 +984,9 @@ mod tests {
         assert_eq!(selection(&demo, None, "d"), None);
         assert_eq!(selection(&demo, None, "r"), None);
         assert_eq!(selection(&demo, None, "end"), Some(Pane::Deck));
+        assert!(demo.iter().all(|item| item.id != "surface-browser"));
+        assert_eq!(demo[2].tab, Some(Pane::Files));
+        assert_eq!(child_index(&demo, 2), 3);
         assert_eq!(child_index(&demo, demo.len() - 1), demo.len() + 2);
     }
 
@@ -1107,8 +1102,9 @@ mod tests {
         assert_eq!(selection(&remote_ready, None, "home"), Some(Pane::Terminal));
         assert_eq!(selection(&remote_ready, None, "end"), Some(Pane::Requests));
         assert_eq!(child_index(&remote_ready, 0), 0);
-        assert_eq!(child_index(&remote_ready, 1), 1);
-        assert_eq!(child_index(&remote_ready, 2), 2);
+        assert_eq!(remote_ready[1].tab, Some(Pane::Files));
+        assert_eq!(child_index(&remote_ready, 1), 2);
+        assert_eq!(child_index(&remote_ready, 2), 3);
         assert_eq!(child_index(&remote_ready, 3), 4);
         assert_eq!(child_index(&remote_ready, 4), 5);
 

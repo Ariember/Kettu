@@ -21,8 +21,7 @@ use super::{
     },
 };
 use crate::{
-    Page, Workbench,
-    catalog::{InstalledFilter, MarketSpace, MarketSubView},
+    Workbench,
     ui::{Theme, col, icon, row},
 };
 pub(crate) use effort::{EffortOptions, effort_control, effort_glow};
@@ -38,6 +37,7 @@ pub(super) struct State {
     fonts: fonts::FontState,
     icons: icons::IconState,
     themes: themes::NativeThemes,
+    library_open: bool,
 }
 
 impl Settings {
@@ -84,22 +84,20 @@ impl Workbench {
         }
     }
 
-    fn show_installed_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_settings(window, cx);
-        self.catalog.market_view = MarketSubView::Directory;
-        self.catalog.market_space = MarketSpace::Installed;
-        self.catalog.installed_filter = InstalledFilter::Themes;
-        if let Some(query) = &self.catalog.inputs.market_search {
-            query.update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        self.navigate(Page::Marketplace, window, cx);
-        if self.live.is_some() {
+    fn theme_library_open(&self) -> bool {
+        self.overlay == Some(crate::actions::Overlay::Settings)
+            && self.settings.section == super::SectionId::Appearance
+            && self.settings.appearance.library_open
+    }
+
+    pub(crate) fn hide_theme_library(&mut self) {
+        self.settings.appearance.library_open = false;
+    }
+
+    fn toggle_theme_library(&mut self, cx: &mut Context<Self>) {
+        self.settings.appearance.library_open = !self.settings.appearance.library_open;
+        if self.settings.appearance.library_open {
             self.show_theme_library(cx);
-            self.ensure_live_market_loaded(cx);
-            self.live_market.active_detail = None;
-            self.live_market.expanded_section = None;
-            self.live_market.space = Some(MarketSpace::Installed);
-            self.live_market.installed_filter = Some(InstalledFilter::Themes);
         }
         cx.notify();
     }
@@ -280,7 +278,7 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         t.setting("appearance.theme.loadFailedShort")
             .replace("{{id}}", &this.settings.color_theme)
     } else {
-        t.setting("appearance.theme.manageInMarketplace").to_owned()
+        t.setting("appearance.theme.manageLocal").to_owned()
     };
     let motion_desc = if cfg!(target_os = "macos") {
         t.setting("appearance.reduceMotion.description")
@@ -305,7 +303,15 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 }))
             })
             .child(div().max_w(px(196.)).truncate().child(name.to_owned()))
-            .child(icon("ArrowRight01Icon", 14., t.c("shell-faint"))),
+            .child(icon(
+                if this.theme_library_open() {
+                    "ArrowDown01Icon"
+                } else {
+                    "ArrowRight01Icon"
+                },
+                14.,
+                t.c("shell-faint"),
+            )),
     )
     .role(Role::Button)
     .aria_label(format!("{label}: {name}"))
@@ -315,9 +321,23 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     .tab_stop(true)
     .hover(|s| s.bg(t.c("shell-hover")))
     .focus_visible(|s| s.bg(t.c("control-on-tint")))
-    .on_click(cx.listener(|this, _, window, cx| this.show_installed_themes(window, cx)));
+    .aria_expanded(this.theme_library_open())
+    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme_library(cx)));
     card(t, false)
-        .child(theme)
+        .when(
+            (this.live.is_some() && !this.is_remote_workspace())
+                || this.installed_theme_count() > 0,
+            |el| {
+                el.child(theme).when(this.theme_library_open(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .p(px(12.))
+                            .child(this.render_installed_themes(cx)),
+                    )
+                })
+            },
+        )
         .child(setting_row(
             t,
             "appearance-color-mode",

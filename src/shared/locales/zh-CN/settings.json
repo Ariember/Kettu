@@ -269,7 +269,7 @@
     "marketplaceCatalog": {
       "name": "市场目录",
       "description": "无需登录即可浏览和安装 Kettu 上发布的项目。请求不携带账号，也不包含这台电脑的任何标识。关闭后，市场仅显示 GitHub 和 MCP Registry。",
-      "keywords": "市场目录 本地模式 匿名 公开 只读 浏览 安装 工作流 主题 头像包 marketplace catalog"
+      "keywords": "市场目录 本地模式 匿名 公开 只读 浏览 安装 工作流 marketplace catalog"
     },
     "others": {
       "name": "其他连接",
@@ -478,7 +478,7 @@
         "taken-down": "该主题已下架",
         "signed-out": "需要登录才能访问该主题"
       },
-      "manageInMarketplace": "在市场中选择、安装或混搭主题",
+      "manageLocal": "管理此电脑上的主题。",
       "loadFailedShort": "无法加载“{{id}}”，已改用 Kettu",
       "installErrorTitle": "无法安装主题"
     },
@@ -2760,8 +2760,8 @@
     },
     "autoUpdateSafeExtensions": {
       "name": "自动更新安全扩展",
-      "description": "在后台自动更新技能、主题与权限未变化的插件，并保留回退版本。桌面插件、新增权限的更新和工作流的新版本始终由你确认。",
-      "keywords": "市场 插件 技能 主题 扩展 自动更新 后台 marketplace plugins extensions"
+      "description": "在后台自动更新技能与权限未变化的插件，并保留回退版本。桌面插件、新增权限的更新和工作流的新版本始终由你确认。",
+      "keywords": "市场 插件 技能 扩展 自动更新 后台 marketplace plugins extensions"
     },
     "github": {
       "name": "GitHub",

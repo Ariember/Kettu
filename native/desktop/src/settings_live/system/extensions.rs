@@ -46,7 +46,7 @@ impl ExtensionUpdateItem {
             && !self.key.contains(char::is_control)
             && matches!(
                 self.kind.as_str(),
-                "plugin" | "native" | "skill" | "mcp" | "workflow" | "theme"
+                "plugin" | "native" | "skill" | "mcp" | "workflow"
             )
             && !self.id.is_empty()
             && self.id.len() <= 220
@@ -326,7 +326,6 @@ impl State {
             InstalledFilter::Skills => "skills",
             InstalledFilter::Mcp => "mcp",
             InstalledFilter::Workflows => "workflows",
-            InstalledFilter::Themes => "themes",
         };
         let count = summary.by_kind.get(key)?;
         if count.attention > 0 {
@@ -445,7 +444,6 @@ impl Workbench {
                         if !self.is_remote_workspace() {
                             self.request_live_market_overview(cx);
                             self.refresh_market_nativeext(false, cx);
-                            self.refresh_native_themes(cx);
                         }
                     }
                     Err(_) => {
@@ -544,8 +542,8 @@ impl Workbench {
             .map(|s| s.names.clone())
             .unwrap_or_else(|| {
                 t.tr(
-                    "Plugins, skills, servers, workflows, and themes are managed in Marketplace.",
-                    "插件、技能、服务、工作流与主题统一在市场中管理。",
+                    "Plugins, skills, servers, and workflows are managed in Marketplace.",
+                    "插件、技能、服务和工作流统一在市场中管理。",
                 )
                 .to_owned()
             });
@@ -696,7 +694,7 @@ mod tests {
     #[test]
     fn summary_parses_multi_kind_update_items_and_formats_batch_notice() {
         let reply = json!({
-            "available": 3,
+            "available": 2,
             "review": 1,
             "deferred": 1,
             "names": "Remote Desktop, Alpha Skill",
@@ -704,8 +702,7 @@ mod tests {
             "byKind": {
                 "plugins": { "updates": 1, "attention": 0 },
                 "skills": { "updates": 1, "attention": 0 },
-                "workflows": { "updates": 0, "attention": 1 },
-                "themes": { "updates": 1, "attention": 0 }
+                "workflows": { "updates": 0, "attention": 1 }
             },
             "updates": [
                 {

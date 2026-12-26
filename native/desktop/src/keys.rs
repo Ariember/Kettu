@@ -570,7 +570,9 @@ impl Workbench {
                 return;
             }
             if self.overlay.is_none()
-                && (self.dismiss_session_controls_dialog(cx) || self.clear_session_selection(cx))
+                && (self.dismiss_session_controls_dialog(cx)
+                    || self.close_session_browser_panel(cx)
+                    || self.clear_session_selection(cx))
             {
                 cx.stop_propagation();
                 return;

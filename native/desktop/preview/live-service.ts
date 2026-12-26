@@ -449,7 +449,6 @@ export async function startLiveService(
     const pluginRemote = new LivePluginRemote(remoteHub, { settings })
     remoteCalls = new LiveRemoteCalls(remoteHub, { pluginRemote, settings })
     marketCalls = new LiveMarketCalls()
-    settings.themes.bindMarket(marketCalls.themeClient())
     terminalBinding = new LiveTerminalBinding()
     deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
     native = new LiveNative(profile.dir, settings)

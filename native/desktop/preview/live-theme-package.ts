@@ -1,25 +1,17 @@
 // Export immutable validated bytes, never a destination path. The save
-// dialog and writes stay in GPUI. Publishing requires a separate review.
+// dialog and writes stay in GPUI.
 import { randomUUID } from 'node:crypto'
 import type { ThemePackageFile } from '@shared/theme-package'
 import { BUILTIN_THEME_ID, themeField, themeSlug } from '@shared/themes'
 import type { ThemePackageExportMetadata } from '@shared/theme-tweaks'
 import { zipThemePackageFiles, type ThemeStore } from '../../../src/host-services/themes'
-import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
-import { ThemePublication, type PublishSource } from './live-theme-publication'
 
-export type ThemePackageContext = Pick<ServiceContext, 'cloud' | 'port'>
-export const packageActions = [
-  'themePackagePrepare',
-  'themePackagePage',
-  'themePackageReview',
-  'themePackagePublish',
-  'themePackageRelease',
-]
+export const packageActions = ['themePackagePrepare', 'themePackagePage', 'themePackageRelease']
 
 const PAGE_BYTES = 2 * 1024 * 1024
-type Exported = PublishSource & {
+type Exported = {
+  id: string
   ticket: string
   payload: Buffer
 }
@@ -53,19 +45,12 @@ function inventory(files: ThemePackageFile[]) {
 
 export class ThemePackages {
   private exported?: Exported
-  private publication = new ThemePublication()
 
   clear() {
     this.exported = undefined
-    this.publication.clear()
   }
 
-  async run(
-    store: ThemeStore,
-    data: Record<string, unknown>,
-    id: string,
-    host?: ThemePackageContext,
-  ): Promise<unknown> {
+  async run(store: ThemeStore, data: Record<string, unknown>, id: string): Promise<unknown> {
     const fields = (...keys: string[]) => {
       if (Object.keys(data).some((k) => !['action', 'generation', 'id', ...keys].includes(k)))
         throw new PreviewError('unexpected_field')
@@ -80,11 +65,13 @@ export class ThemePackages {
         if (!built.ok) return { issue: built.error.code }
         const { theme, files } = built.pkg
         const slug = themeSlug(theme.name) || 'theme'
-        const zip = await zipThemePackageFiles(files)
-        const payload = data.format === 'zip' ? zip : Buffer.concat(files.map((f) => f.data))
+        const payload =
+          data.format === 'zip'
+            ? await zipThemePackageFiles(files)
+            : Buffer.concat(files.map((f) => f.data))
         const ticket = randomUUID()
         const entries = inventory(files)
-        this.exported = { ticket, id, slug, zip, files: entries, payload }
+        this.exported = { ticket, id, payload }
         return {
           bundle: {
             ticket,
@@ -117,49 +104,10 @@ export class ThemePackages {
       case 'themePackageRelease': {
         fields('ticket')
         const saved = this.exported?.id === id && this.exported.ticket === data.ticket
-        if (!saved && !this.publication.matches(id, data.ticket)) throw new PreviewError('conflict')
+        if (!saved) throw new PreviewError('conflict')
         this.clear()
         return { released: true }
       }
-      case 'themePackageReview': {
-        fields('ticket', 'confirmed')
-        invalidUnless(data.confirmed === true)
-        this.publication.clear()
-        if (!host?.cloud?.()) return { issue: 'cloud-off' }
-        let source: PublishSource
-        if (data.ticket !== undefined) {
-          if (!this.exported || this.exported.ticket !== data.ticket || this.exported.id !== id)
-            throw new PreviewError('conflict')
-          source = this.exported
-        } else {
-          // Only an unmodified, independently installed theme can skip Save as.
-          const base = store.themeById(id)
-          if (!base || base.plugin || store.state().tweaks?.[id])
-            throw new PreviewError('operation_restricted')
-          const { name, author, description, license, version } = base.theme
-          const built = await store.buildMergedPackage(id, {
-            name,
-            author,
-            description,
-            license,
-            version,
-          })
-          if (!built.ok) return { issue: built.error.code }
-          const { files } = built.pkg
-          source = {
-            id,
-            slug: themeSlug(name) || 'theme',
-            zip: await zipThemePackageFiles(files),
-            files: inventory(files),
-          }
-        }
-        return this.publication.review(host, source)
-      }
-      case 'themePackagePublish':
-        fields('review', 'confirmed', 'visibility', 'handle', 'notes')
-        invalidUnless(data.confirmed === true)
-        if (!host?.cloud?.()) return { issue: 'cloud-off' }
-        return this.publication.publish(host, id, data)
       default:
         throw new PreviewError('invalid_request')
     }

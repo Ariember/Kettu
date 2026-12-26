@@ -421,24 +421,6 @@ pub(crate) struct WirePublishDiffChange {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WireThemeCheckSummary {
-    pub(crate) format: u8,
-    #[serde(default)]
-    pub(crate) options_count: usize,
-    #[serde(default)]
-    pub(crate) font_count: usize,
-    #[serde(default)]
-    pub(crate) image_count: usize,
-    #[serde(default)]
-    pub(crate) has_css: bool,
-    #[serde(default)]
-    pub(crate) contrast_issues: usize,
-    #[serde(default)]
-    pub(crate) modes: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct WirePublishAsk {
     pub(crate) name: String,
     pub(crate) slug: String,
@@ -497,8 +479,6 @@ pub(crate) struct WirePublishAsk {
     pub(crate) plugin_permissions: Vec<String>,
     #[serde(default)]
     pub(crate) plugin_notes: Vec<String>,
-    #[serde(default)]
-    pub(crate) theme: Option<WireThemeCheckSummary>,
     #[serde(default)]
     pub(crate) converted: Option<WirePluginConversion>,
 }
@@ -1210,8 +1190,6 @@ pub(crate) fn kind_label(kind: &str, t: Theme) -> &'static str {
         "skill" => t.tr("Skill", "技能"),
         "workflow" => t.tr("Workflow", "工作流"),
         "mcp-server" => t.tr("MCP Server", "MCP 服务"),
-        "theme" => t.tr("Theme", "主题"),
-        "avatar-pack" => t.tr("Avatar Pack", "头像包"),
         _ => t.tr("Plugin", "插件"),
     }
 }

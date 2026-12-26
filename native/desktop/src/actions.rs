@@ -507,6 +507,7 @@ impl Workbench {
             return;
         }
         if closing_settings {
+            self.hide_theme_library();
             self.settings.cancel_recording();
             self.leave_settings_host(window, cx);
             self.settings.close_confirmation(window, cx);

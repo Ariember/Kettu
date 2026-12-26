@@ -37,14 +37,9 @@ const MENTION_SEARCH_KEYS = new Set(['action', 'pluginId', 'source', 'query'])
 const LINK_CARD_KEYS = new Set(['action', 'pluginId', 'link', 'url'])
 const RESOURCES_KEYS = new Set(['action', 'kind'])
 
-export type ContributionResourceKind = 'commands' | 'roles' | 'themes' | 'templates'
+export type ContributionResourceKind = 'commands' | 'roles' | 'templates'
 
-const RESOURCE_KINDS: readonly ContributionResourceKind[] = [
-  'commands',
-  'roles',
-  'themes',
-  'templates',
-]
+const RESOURCE_KINDS: readonly ContributionResourceKind[] = ['commands', 'roles', 'templates']
 
 type ParsedContributionsRequest =
   | { action: 'contributions.refs' }
@@ -509,12 +504,7 @@ export class MarketContributions {
         if (rawKind === undefined || rawKind === 'all') {
           return { action, kind: 'all' }
         }
-        if (
-          rawKind !== 'commands' &&
-          rawKind !== 'roles' &&
-          rawKind !== 'themes' &&
-          rawKind !== 'templates'
-        ) {
+        if (rawKind !== 'commands' && rawKind !== 'roles' && rawKind !== 'templates') {
           throw new PreviewError('invalid_request')
         }
         return { action, kind: rawKind }
@@ -742,7 +732,6 @@ export class MarketContributions {
     supported: boolean
     commands: WireContributionResource[]
     roles: WireContributionResource[]
-    themes: WireContributionResource[]
     templates: WireContributionResource[]
   }> {
     const kinds = kind === 'all' ? RESOURCE_KINDS : [kind]
@@ -753,7 +742,6 @@ export class MarketContributions {
     const byKind: Record<ContributionResourceKind, WireContributionResource[]> = {
       commands: [],
       roles: [],
-      themes: [],
       templates: [],
     }
     let supported = false
@@ -767,7 +755,6 @@ export class MarketContributions {
       supported,
       commands: byKind.commands,
       roles: byKind.roles,
-      themes: byKind.themes,
       templates: byKind.templates,
     }
   }

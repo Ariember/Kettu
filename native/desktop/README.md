@@ -30,7 +30,7 @@ Combine the scene with `--en` or `--zh`, `--light` or `--dark`, `--reduce-motion
 
 ## Appearance and theme recovery
 
-In a connected local window, open **Settings › Appearance › Theme** to select or configure an installed theme. The desktop loads validated colors, fonts, code highlighting, images, icons, sounds and supported control dimensions. Local changes and the theme mix are saved in the GPUI profile. **Export** creates a JSON palette with the theme’s font and code selections. Use **Save theme package** in the theme detail view to save a complete folder or ZIP with assets and valid custom CSS. Publishing requires a separate review and confirmation.
+In a connected local window, open **Settings › Appearance › Theme** to select or configure an installed theme. The desktop loads validated colors, fonts, code highlighting, images, icons, sounds and supported control dimensions. Local changes and the theme mix are saved in the GPUI profile. **Export** creates a JSON palette with the theme’s font and code selections. Use **Save theme package** in the theme detail view to save a complete folder or ZIP with assets and valid custom CSS. Theme packages stay local.
 
 The theme detail view previews light and dark styles independently for sessions, files and settings. Editing custom CSS validates and saves the personal stylesheet in the local profile. Wait for validation before exporting. Choosing to customize with an agent adds instructions to an unsent draft.
 
@@ -94,7 +94,7 @@ Start `pnpm dev` from the repository root. Open **Overview**, **Artifacts**, **R
 
 - **Overview and Tasks** show pending inbox items and active workflow tasks, retaining task drafts per step and round.
 - **Board and Swarm** inspect a session's background processes (logs, output, confirmed stop and an optional floating board, off by default) and live swarm activity.
-- **Marketplace** searches the public catalog and installed extensions. Open a listing to review its contents, install it, configure it and choose where its controls appear. Plugins can also come from GitHub or a local folder. The desktop runs script plugins in the QuickJS worker and supports updates, disable, removal and undo. The installed view also manages skills, MCP servers, workflows, themes and Bot avatar packs.
+- **Marketplace** searches the public catalog and installed extensions. Open a listing to review its contents, install it, configure it and choose where its controls appear. Plugins can also come from GitHub or a local folder. The desktop runs script plugins in the QuickJS worker and supports updates, disable, removal and undo. The installed view also manages skills, MCP servers and workflows. Themes and Bot avatar packs are excluded from the desktop Marketplace.
 - **MCP** accepts server URLs, commands and pasted configuration. You can import an existing client configuration, switch a server on or off directly, inspect its running instances and tools, sign in and review tool changes. Servers may run local programs or contact remote endpoints.
 - **Bots** manages roles, agents, permissions, chats and work requests. Installed channel plugins add their own connections. Configure them from the Bot, and choose which system notices to forward under Notifications.
 - **Workflows** opens the workflow library to edit YAML and review workflow drafts before running.
@@ -186,7 +186,7 @@ Rust holds the profile lock, saves state files atomically and opens SQLite conne
 
 For a focused check, run `cargo test --locked` in `native/host-kernel`, then `node native/host-kernel/verify.mjs` from the repository root. The second command loads the native module in a temporary bundle and checks file conflicts, undo, streamed ZIP exports, compression compatibility, worker storage, search, directory notifications, terminal adapters and local SSH fixtures without starting an agent or contacting a remote host.
 
-For a separate end-to-end check against the public Marketplace, run `node native/desktop/preview/live-market-online-check.mjs` from the repository root. It uses a fresh profile, downloads the GitHub and Telegram plugins, opens a Bot without connecting a messaging account, runs a local plugin, exercises a local skill, a stdio MCP server and a theme, then checks persistence and removal after restarting the service. It requires network access and sends no agent prompts.
+For a separate end-to-end check against the public Marketplace, run `node native/desktop/preview/live-market-online-check.mjs` from the repository root. It uses a fresh profile, downloads the GitHub and Telegram plugins, opens a Bot without connecting a messaging account, runs a local plugin, exercises a local skill, a stdio MCP server and a local theme through Settings, then checks persistence and removal after restarting the service. It requires network access and sends no agent prompts.
 
 Two other opt-in checks start the real Node host. Both use a temporary profile and Git repository, run a shell command and send no agent prompts. They need Git and a working local shell. See the [live acceptance checks](../../docs/gpui-desktop.md#acceptance-checks) for manual checks that use an account.
 

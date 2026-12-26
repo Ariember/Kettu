@@ -18,7 +18,6 @@ import {
   communityUpdateVersion,
   deriveMarketplaceUpdateSummary,
   executeBatchUpdates,
-  mapThemeMarketplaceUpdateOutcome,
   settledVersion,
   type BatchUpdateCounts,
   type BatchUpdateOutcome,
@@ -47,7 +46,7 @@ const MAX_DISPLAY_NAME_CHARS = 120
 const SAFE_VERSION_RE = /^[a-z0-9][a-z0-9_.+-]*$/i
 const HEX_REVISION_RE = /^[a-f0-9]{40,64}$/i
 
-export type WireExtensionUpdateKind = 'plugin' | 'native' | 'skill' | 'mcp' | 'workflow' | 'theme'
+export type WireExtensionUpdateKind = 'plugin' | 'native' | 'skill' | 'mcp' | 'workflow'
 
 export interface WireExtensionUpdateItem {
   key: string
@@ -172,7 +171,6 @@ interface BatchSnapshot {
   nativePlugins: NativePluginRecord[]
   skills: { item: MarketSkill; next: string; title: string }[]
   servers: { item: MarketServer; listingId: string; next: string; title: string }[]
-  themes: { listingId: string; current: string; next: string; title: string }[]
 }
 
 export class ExtensionUpdates {
@@ -203,7 +201,6 @@ export class ExtensionUpdates {
       nativePlugins: [],
       skills: [],
       servers: [],
-      themes: [],
     }
 
     const push = (item: WireExtensionUpdateItem) => {
@@ -334,33 +331,6 @@ export class ExtensionUpdates {
       })
     }
 
-    // 6. Marketplace themes (local computer only)
-    for (const theme of input.includeLocalThemes ? (input.installedThemes ?? []) : []) {
-      const from = theme.marketplace
-      if (!from) continue
-      const nextRaw = communityUpdateVersion(standings?.[from.listingId], from.version)
-      const next = safeVersion(nextRaw)
-      if (!next || !nextRaw) continue
-      const title = sanitizeLabel(theme.name, 'Theme')
-      push({
-        key: `theme:${from.listingId}`,
-        kind: 'theme',
-        id: from.listingId,
-        title,
-        currentVersion: safeVersion(from.version),
-        nextVersion: next,
-        needsReview: false,
-        deferred: false,
-        batchEligible: true,
-      })
-      batch.themes.push({
-        listingId: from.listingId,
-        current: from.version,
-        next: nextRaw,
-        title,
-      })
-    }
-
     return { items, batch }
   }
 
@@ -380,40 +350,31 @@ export class ExtensionUpdates {
       }
     }
 
-    const [
-      plugins,
-      nativePlugins,
-      workflows,
-      themes,
-      checks,
-      connections,
-      changes,
-      terminal,
-      skills,
-    ] = await Promise.all([
-      read(() =>
-        check ? port.request('plugins.checkUpdates', {}) : port.request('plugins.list', undefined),
-      ),
-      this.native
-        ? read(() =>
-            check ? this.native!.checkNativePluginUpdates() : this.native!.listNativePlugins(),
-          )
-        : Promise.resolve<NativePluginRecord[] | undefined>(undefined),
-      read(() => port.request('workflows.list', undefined)),
-      read(() => this.settings.themes.summaryForUpdates()),
-      servers.length ? read(() => port.request('market.mcpChecks', undefined)) : undefined,
-      servers.length ? read(() => port.request('market.connections', undefined)) : undefined,
-      servers.length ? read(() => port.request('market.mcpToolChanges', undefined)) : undefined,
-      servers.length ? read(() => port.request('market.mcpTerminal', undefined)) : undefined,
-      check && keptSkills.length
-        ? read(() => port.request('market.checkSkillUpdates', {}))
-        : undefined,
-    ])
+    const [plugins, nativePlugins, workflows, checks, connections, changes, terminal, skills] =
+      await Promise.all([
+        read(() =>
+          check
+            ? port.request('plugins.checkUpdates', {})
+            : port.request('plugins.list', undefined),
+        ),
+        this.native
+          ? read(() =>
+              check ? this.native!.checkNativePluginUpdates() : this.native!.listNativePlugins(),
+            )
+          : Promise.resolve<NativePluginRecord[] | undefined>(undefined),
+        read(() => port.request('workflows.list', undefined)),
+        servers.length ? read(() => port.request('market.mcpChecks', undefined)) : undefined,
+        servers.length ? read(() => port.request('market.connections', undefined)) : undefined,
+        servers.length ? read(() => port.request('market.mcpToolChanges', undefined)) : undefined,
+        servers.length ? read(() => port.request('market.mcpTerminal', undefined)) : undefined,
+        check && keptSkills.length
+          ? read(() => port.request('market.checkSkillUpdates', {}))
+          : undefined,
+      ])
     const community =
       servers.some((s) => s.source === 'kettu') ||
       keptSkills.some((s) => s.source === 'kettu') ||
-      workflows?.some((w) => w.origin?.kind === 'community') ||
-      themes?.some((t) => t.marketplace)
+      workflows?.some((w) => w.origin?.kind === 'community')
     if (!community || !(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())) {
       this.standings = undefined
     } else if (check) {
@@ -465,8 +426,6 @@ export class ExtensionUpdates {
       includeLocalNative: Boolean(this.native),
       workflows,
       standings: this.standings,
-      installedThemes: themes,
-      includeLocalThemes: true,
     }
     const summary = deriveMarketplaceUpdateSummary(input)
     const { items: updates, batch } = this.collectUpdates(input, locale)
@@ -477,7 +436,12 @@ export class ExtensionUpdates {
       review: summary.attentionCount,
       deferred: summary.deferredUpdateCount,
       names: displayNames(summary),
-      byKind: summary.byKind,
+      byKind: {
+        plugins: summary.byKind.plugins,
+        skills: summary.byKind.skills,
+        mcp: summary.byKind.mcp,
+        workflows: summary.byKind.workflows,
+      },
       failed: failed || this.failedCheck,
       updates,
     }
@@ -631,42 +595,6 @@ export class ExtensionUpdates {
                 .request('market.checkMcp', { serverId: entry.item.id })
                 .catch(() => {})
               return 'updated'
-            },
-          })
-        }
-
-        // 5. Community themes (local ThemeStore via serialized LiveThemes.handle).
-        for (const entry of batch.themes) {
-          tasks.push({
-            name: entry.title,
-            run: async (): Promise<BatchUpdateOutcome> => {
-              if (!(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())) return 'skipped'
-              const state = (await this.settings.themes.handle({
-                action: 'themeState',
-              })) as { generation?: unknown }
-              if (typeof state?.generation !== 'number') return 'failed'
-              const res = (await this.settings.themes.handle({
-                action: 'themeInstall',
-                generation: state.generation,
-                listingId: entry.listingId,
-                confirmed: true,
-                update: true,
-                use: false,
-                reviewed: { installed: entry.current, offered: entry.next },
-              })) as { status?: unknown; issue?: unknown; conflict?: unknown }
-              if (res && typeof res === 'object') {
-                if (res.conflict) return mapThemeMarketplaceUpdateOutcome('conflict')
-                if (res.issue) return mapThemeMarketplaceUpdateOutcome('failed')
-                if (
-                  res.status === 'installed' ||
-                  res.status === 'conflict' ||
-                  res.status === 'failed'
-                ) {
-                  return mapThemeMarketplaceUpdateOutcome(res.status)
-                }
-                return 'updated'
-              }
-              return 'failed'
             },
           })
         }

@@ -3618,7 +3618,7 @@
       },
       "saveDialog": {
         "title": "另存为主题",
-        "description": "将当前主题与微调合并导出为通过整包校验的第 2 版主题包，可直接分享或发布到 Marketplace。",
+        "description": "将当前主题与微调合并导出为通过校验的第 2 版主题包。",
         "nameLabel": "主题名称",
         "nameInvalid": "请输入不超过 64 个字符的名称。",
         "authorLabel": "作者",
@@ -3629,7 +3629,7 @@
         "descriptionLabel": "简介",
         "descriptionPlaceholder": "用一句话介绍这个主题",
         "formatLabel": "导出格式",
-        "formatHint": "主题文件夹可直接用于 Marketplace 发布；.zip 压缩包便于分享或从文件安装。",
+        "formatHint": "选择文件夹便于单独编辑文件，选择 .zip 压缩包便于分享主题。",
         "formatFolder": "主题文件夹",
         "formatZip": "压缩包（.zip）",
         "submit": "导出主题包",
@@ -3711,7 +3711,7 @@
       },
       "export": {
         "title": "导出或编辑源文件",
-        "desc": "将当前配置另存为独立主题包（可直接发布到市场），或在本地文件夹中查看。",
+        "desc": "将当前配置另存为独立主题包，或在本地文件夹中查看。",
         "savePackage": "另存为主题包…"
       },
       "css": {

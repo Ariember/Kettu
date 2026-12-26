@@ -200,13 +200,16 @@ pub(super) async fn appearance(
         }
         cx.update(|_, cx| view.update(cx, |app, _| saved.save_navigation(app)))?;
         hit("manage-installed-themes", cx).await?;
-        check(view, cx, "Appearance opens Installed > Themes", |app, _| {
-            app.page == crate::Page::Marketplace
-                && app.overlay.is_none()
-                && app.catalog.market_space == crate::catalog::MarketSpace::Installed
-                && app.catalog.installed_filter == crate::catalog::InstalledFilter::Themes
-                && app.installed_theme_count() == 3
-        })?;
+        check(
+            view,
+            cx,
+            "Theme library stays in Appearance settings",
+            |app, _| {
+                app.overlay == Some(crate::actions::Overlay::Settings)
+                    && app.settings.section == crate::settings::SectionId::Appearance
+                    && app.installed_theme_count() == 3
+            },
+        )?;
         frame(dir, "settings-theme-library", cx).await?;
         reveal_theme_control("theme-more-1", view, cx).await?;
         hit("theme-more-1", cx).await?;
@@ -287,7 +290,7 @@ pub(super) async fn appearance(
             cx,
             "inspecting an inactive theme preserves the chosen theme",
             |app, _| {
-                app.page == crate::Page::Marketplace
+                app.overlay == Some(crate::actions::Overlay::Settings)
                     && app.settings.color_theme == "kettu"
                     && Demo::closed_package(app)
             },

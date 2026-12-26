@@ -1,4 +1,4 @@
-//! Publish Review page: Edit/Preview mode, automated checks, theme checks,
+//! Publish Review page: Edit/Preview mode, automated checks,
 //! multi-package candidate selection, legacy plugin conversion, and file/diff inspection.
 
 use gpui::prelude::*;
@@ -2001,71 +2001,6 @@ impl Workbench {
                 adds_card = adds_card.child(notes_col);
             }
             col_el = col_el.child(adds_card);
-        }
-
-        // Theme check grid
-        if let Some(theme) = &ask.theme {
-            col_el = col_el.child(
-                card_surface(t)
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("shell-ink"))
-                            .child(t.tr("Theme verification", "主题包预检")),
-                    )
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .flex_wrap()
-                            .child(status_pill(
-                                t,
-                                format!("Format v{}", theme.format),
-                                PillTone::Neutral,
-                            ))
-                            .child(status_pill(
-                                t,
-                                format!("{} {}", theme.options_count, t.tr("options", "个配置项")),
-                                PillTone::Neutral,
-                            ))
-                            .child(status_pill(
-                                t,
-                                format!(
-                                    "{} {} · {} {}",
-                                    theme.font_count,
-                                    t.tr("fonts", "字体"),
-                                    theme.image_count,
-                                    t.tr("images", "图片")
-                                ),
-                                PillTone::Info,
-                            ))
-                            .child(status_pill(
-                                t,
-                                if theme.contrast_issues == 0 {
-                                    t.tr("Contrast OK", "对比度通过").to_owned()
-                                } else {
-                                    format!(
-                                        "{} {}",
-                                        theme.contrast_issues,
-                                        t.tr("contrast warnings", "项对比度告警")
-                                    )
-                                },
-                                if theme.contrast_issues == 0 {
-                                    PillTone::Ok
-                                } else {
-                                    PillTone::Warn
-                                },
-                            ))
-                            .when(!theme.modes.is_empty(), |el| {
-                                el.child(status_pill(t, theme.modes.join(" / "), PillTone::Neutral))
-                            })
-                            .when(theme.has_css, |el| {
-                                el.child(status_pill(t, "theme.css", PillTone::Info))
-                            }),
-                    ),
-            );
         }
 
         // Diff changes (for new versions)

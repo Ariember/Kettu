@@ -144,18 +144,16 @@ pub(crate) enum ResourceKind {
     #[default]
     Commands,
     Roles,
-    Themes,
     Templates,
 }
 
 impl ResourceKind {
-    pub(crate) const ALL: [Self; 4] = [Self::Commands, Self::Roles, Self::Themes, Self::Templates];
+    pub(crate) const ALL: [Self; 3] = [Self::Commands, Self::Roles, Self::Templates];
 
     pub(crate) fn as_wire(self) -> &'static str {
         match self {
             Self::Commands => "commands",
             Self::Roles => "roles",
-            Self::Themes => "themes",
             Self::Templates => "templates",
         }
     }
@@ -164,7 +162,6 @@ impl ResourceKind {
         match self {
             Self::Commands => t.tr("Commands", "命令"),
             Self::Roles => t.tr("Roles", "角色"),
-            Self::Themes => t.tr("Themes", "主题"),
             Self::Templates => t.tr("Templates", "模板"),
         }
     }

@@ -188,7 +188,7 @@ fn normalized_community_kind(kind: &str) -> &str {
 }
 
 /// Selects related community items of the same kind (workflows, skills, MCP servers,
-/// plugins, avatar packs, themes), prioritized by same category, shared tags, same
+/// plugins), prioritized by same category, shared tags, same
 /// publisher handle, and installs.
 pub(super) fn select_related_community_items(
     current: &LiveCommunityItem,
@@ -644,8 +644,6 @@ impl Workbench {
             "workflow" => t.tr("Related workflows", "相关工作流"),
             "skill" => t.tr("Related skills", "相关技能"),
             "mcp-server" => t.tr("Related servers", "相关服务器"),
-            "avatar-pack" => t.tr("Related avatar packs", "相关头像包"),
-            "theme" => t.tr("Related themes", "相关主题"),
             _ => t.tr("Related plugins", "相关插件"),
         }
         .to_owned();
@@ -743,7 +741,6 @@ mod tests {
     ) -> LiveCommunityItem {
         LiveCommunityItem {
             installed_id: None,
-            theme_modes: vec![],
             id: id.to_owned(),
             handle: handle.to_owned(),
             slug: id.to_owned(),

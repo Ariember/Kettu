@@ -16,7 +16,6 @@ const STAGING_DIR_SOURCE = '/tmp/kettu-publish-staging/secret-src-334455'
 const SOURCE_DRAFT_ID = 'src-draft-001'
 const LOCAL_PLUGIN_PATH = '/Users/mock/projects/my-plugin'
 const LOCAL_SKILL_PATH = '/Users/mock/skills/my-skill'
-const LOCAL_THEME_PATH = '/Users/mock/themes/nord-custom'
 const LOCAL_WORKFLOW_FILE = '/Users/mock/workflows/release/workflow.yaml'
 const LOCAL_UNPACKED_COPY = '/tmp/kettu-skill-copies/unpacked-zip-001'
 const LOCAL_UNPACKED_BAD = '/tmp/kettu-skill-copies/unpacked-zip-bad'
@@ -273,20 +272,6 @@ export async function verifyLiveMarketPublish({ MarketPublish, PortRequestError 
               origins: {
                 [LISTING_ID_1]: { path: LOCAL_PLUGIN_PATH, sessions: { '1.0.0': 'sess-0' } },
               },
-            }
-          case 'market.localThemes':
-            return {
-              themes: [
-                {
-                  id: 'nord-custom',
-                  name: 'Nord Custom',
-                  version: '1.0.0',
-                  format: 2,
-                  optionsCount: 2,
-                  hasCss: false,
-                  path: LOCAL_THEME_PATH,
-                },
-              ],
             }
           case 'plugins.list':
             return {
@@ -634,9 +619,9 @@ export async function verifyLiveMarketPublish({ MarketPublish, PortRequestError 
                 item: {
                   name: 'Uploaded Zip',
                   slug: 'uploaded-zip',
-                  kind: 'theme',
+                  kind: params.fileName === 'theme.zip' ? 'theme' : 'workflow',
                   harness: null,
-                  description: 'Custom theme',
+                  description: 'Uploaded package',
                 },
               }),
               problems: [],
@@ -783,7 +768,8 @@ export async function verifyLiveMarketPublish({ MarketPublish, PortRequestError 
   assert.equal(overview.listings[1].installable, false)
   assert.equal(overview.drafts.length, 1)
   assert.equal(overview.drafts[0].id, DRAFT_ID_1)
-  assert.equal(overview.localCandidates.length, 4)
+  assert.equal(overview.localCandidates.length, 3)
+  assert.ok(!overview.localCandidates.some((c) => c.kind === 'theme'))
   const localPluginCand = overview.localCandidates.find((c) => c.kind === 'agent-plugin')
   assert.equal(localPluginCand.listedId, LISTING_ID_1)
 
@@ -977,7 +963,10 @@ export async function verifyLiveMarketPublish({ MarketPublish, PortRequestError 
     url: 'https://github.com/acme/multi-repo',
   })
   assert.equal(ghMulti.mode, 'candidates')
-  assert.equal(ghMulti.candidates.length, 2)
+  assert.deepEqual(
+    ghMulti.candidates.map((c) => c.kind),
+    ['skill'],
+  )
 
   discardedPaths.length = 0
   const ghEmpty = await service.handle(0, 28, {
@@ -1024,7 +1013,13 @@ export async function verifyLiveMarketPublish({ MarketPublish, PortRequestError 
   })
   assert.equal(badZip.mode, 'failed')
   assert.deepEqual(discardedPaths, [STAGING_DIR_2])
-
+  const themeZip = await service.handle(0, 32, {
+    action: 'publish.checkZip',
+    fileName: 'theme.zip',
+    dataBase64: Buffer.from('PK0304').toString('base64'),
+  })
+  assert.equal(themeZip.mode, 'failed')
+  assert.ok(discardedPaths.includes(STAGING_DIR_ZIP))
   const pickedDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-publish-picker-'))
   try {
     const picked = path.join(pickedDir, 'from-picker.ZIP')
@@ -1040,7 +1035,7 @@ export async function verifyLiveMarketPublish({ MarketPublish, PortRequestError 
   }
   const goodZip = await service.handle(0, 33, {
     action: 'publish.checkZip',
-    fileName: 'theme.zip',
+    fileName: 'workflow.zip',
     dataBase64: Buffer.from('PK0304').toString('base64'),
   })
   assert.equal(goodZip.mode, 'review')

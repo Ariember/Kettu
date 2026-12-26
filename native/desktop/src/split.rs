@@ -6,7 +6,7 @@ mod model;
 use crate::{
     Page, Workbench,
     keys::matches_binding,
-    layout::{CAPTION_ROOM, HAS_CAPTION_BUTTONS, HEADER},
+    layout::{HAS_CAPTION_BUTTONS, HEADER},
     session::Session,
     sidebar,
     ui::{self, Theme, col, icon, row},
@@ -940,7 +940,6 @@ impl Workbench {
         } = edges;
         let t = self.theme;
         let focused = index == self.active;
-        let pane = focused.then_some(self.pane).flatten();
         let project_tag = self
             .sessions
             .get(index)
@@ -949,13 +948,14 @@ impl Workbench {
         let can_right = self.can_open_new_session_in_split(false, window);
         let can_below = self.can_open_new_session_in_split(true, window);
         let left_pad = self.header_left_padding(cornered, if width < 480. { 12. } else { 16. });
+        let right_pad = crate::shell::header_right_padding(captioned);
 
         let mut head = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .gap(px(6.))
             .pl(px(left_pad))
-            .pr(px(10.))
+            .pr(px(right_pad))
             .child(
                 row()
                     .id(("new-chat-pane-title", index))
@@ -1063,49 +1063,10 @@ impl Workbench {
                     .child(icon("SidebarBottomIcon", 14., t.c("text-secondary"))),
             );
         }
-        head = head.child(
-            div()
-                .id(("new-chat-close-pane", index))
-                .size(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.c("bg-hover")))
-                .role(gpui::Role::Button)
-                .aria_label(t.tr("Close pane", "关闭窗格"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_split(index, window, cx);
-                }))
-                .child(icon("Cancel01Icon", 14., t.c("text-secondary"))),
-        );
-        if pane.is_none() {
-            head = head.child(
-                div()
-                    .id(("new-chat-toggle-panel", index))
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.c("bg-hover")))
-                    .role(gpui::Role::Button)
-                    .aria_label(t.tr("Open side panel", "打开侧面板"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_split(index, window, cx);
-                        if this.pane.is_none() {
-                            this.toggle_panel(window, cx);
-                        }
-                    }))
-                    .child(icon("SidebarRightIcon", 14., t.c("text-secondary"))),
-            );
-        }
-        if captioned {
-            head = head.child(div().w(px(CAPTION_ROOM)).flex_shrink_0());
-        }
-        head.into_any_element()
+        let split_actions = usize::from(can_right) + usize::from(can_below);
+        let remaining = width - left_pad - right_pad - split_actions as f32 * (26. + 6.);
+        head.child(self.session_header_tools(index, remaining, cx))
+            .into_any_element()
     }
 
     pub(crate) fn session_area(

@@ -17,13 +17,12 @@ const {
   logLevel: 'silent',
 })
 export const fixture = (name) => join(shared, 'theme-fixtures', name)
-export async function openProfile(profile, market, launchLocale, packageHost) {
+export async function openProfile(profile, launchLocale) {
   const settings = new LiveSettings(profile, 'en', launchLocale)
   await settings.load()
   await settings.bind(async () => {})
-  if (market) settings.themes.bindMarket(market)
   const service = new SettingsService(
-    { profile, locale: () => settings.locale(), emit: () => {}, ...packageHost },
+    { profile, locale: () => settings.locale(), emit: () => {} },
     settings,
     async () => {},
   )
@@ -77,7 +76,7 @@ export async function visualThemes(output, icons) {
     }
     // The library opens on the restored profile. Reopen it with the other
     // launch language so screenshots use the real localized option labels.
-    const zh = await openProfile(profile, undefined, 'zh-CN')
+    const zh = await openProfile(profile, 'zh-CN')
     const state = await zh.request({ action: 'themeState', icons })
     restored.zhOptions = Object.fromEntries(
       state.manifest.installed.map(({ id, options }) => [id, options]),

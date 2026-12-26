@@ -21,7 +21,6 @@ fn kind_icon(kind: &str) -> &'static str {
         "skill" => "File01Icon",
         "workflow" => "RefreshIcon",
         "mcp-server" => "PlugSocketIcon",
-        "theme" => "ViewIcon",
         _ => "PlugSocketIcon",
     }
 }
@@ -296,9 +295,9 @@ impl Workbench {
                     .text_size(px(13.))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
-                        "Publish skills, workflows, plugins, MCP servers, and themes to the Kettu Marketplace.",
-                        "将技能、工作流、插件、MCP 服务与主题发布到 Kettu 市场。",
-                    )),
+                    "Publish skills, workflows, plugins, and MCP servers to the Kettu Marketplace.",
+                    "将技能、工作流、插件和 MCP 服务器发布到 Kettu 市场。",
+                )),
             )
     }
 

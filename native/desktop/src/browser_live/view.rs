@@ -1,6 +1,4 @@
-//! GPUI rendering for the session header external browser button and anchored Share Tab /
-//! control panel. Mirrors upstream `ExternalBrowserPanel` and `BrowserEngineSwitcher` without
-//! implementing an embedded side browser.
+//! External tab sharing and control from the composer's Add menu.
 
 use super::{
     Action, AskOutcome, ControlKind, Engine, ExtensionProfile, SessionSnapshot, SessionTab,
@@ -15,10 +13,7 @@ use crate::{
     },
     ui::{self, Theme, col, icon, row},
 };
-use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, MouseButton, SharedString, Window, div, prelude::*,
-    px,
-};
+use gpui::{AnyElement, Context, Div, FontWeight, Hsla, MouseButton, Window, div, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
 
 fn status_dot(color: Hsla) -> Div {
@@ -29,7 +24,7 @@ fn status_dot(color: Hsla) -> Div {
         .bg(color)
 }
 
-fn header_status_color(
+fn browser_status_color(
     t: Theme,
     snap: Option<&SessionSnapshot>,
     any_connected: bool,
@@ -107,7 +102,7 @@ fn header_label(
     t.tr("Browser", "浏览器").to_string()
 }
 
-fn header_tooltip(
+fn browser_tooltip(
     t: Theme,
     snap: Option<&SessionSnapshot>,
     profiles: &[ExtensionProfile],
@@ -178,15 +173,14 @@ fn header_tooltip(
 }
 
 impl Workbench {
-    pub(crate) fn render_session_browser_header_button(
+    pub(crate) fn render_external_browser_menu_item(
         &self,
-        index: usize,
-        width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.local_external_browser_available() {
             return None;
         }
+        let index = self.active;
         let session = self.sessions.get(index)?;
         let read_only = session.live.source.origin.as_deref() == Some("bot_work");
         if read_only {
@@ -201,12 +195,10 @@ impl Workbench {
             .map(|s| s.profiles.as_slice())
             .unwrap_or(overview.profiles.as_slice());
         let any_connected = !profiles.is_empty() || overview.direct_connected;
-        let open = self.session_browser.open_row == Some(index);
-        let dot_color = header_status_color(t, snap, any_connected, overview.pending_shared);
+        let dot_color = browser_status_color(t, snap, any_connected, overview.pending_shared);
         let tab_count = snap.map_or(0, |s| s.tabs.len());
-        let show_label = width >= 540.;
-        let label = header_label(t, snap, profiles, overview.direct_connected);
-        let tip = header_tooltip(
+        let label = t.tr("External browser…", "外部浏览器…");
+        let tip = browser_tooltip(
             t,
             snap,
             profiles,
@@ -219,40 +211,36 @@ impl Workbench {
             "Globe02Icon"
         };
 
-        let mut btn = row()
-            .id(("session-browser-trigger", index))
+        let mut btn = ui::test_target(row(), "composer-external-browser")
+            .id("composer-external-browser")
             .role(gpui::Role::Button)
-            .aria_label(SharedString::new(label.clone()))
-            .h(px(28.))
-            .px(px(if show_label { 8. } else { 6. }))
-            .gap(px(6.))
+            .aria_label(label)
+            .h(px(32.))
+            .px(px(8.))
+            .gap(px(8.))
             .flex_shrink_0()
             .rounded(px(8.))
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
-            .when(open, |el| el.bg(t.c("shell-select")))
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .hover(|s| s.bg(t.c("shell-hover")))
+            .hover(|s| s.bg(t.c("bg-hover")))
             .active(|s| s.bg(t.c("shell-select")))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.composer.open_menu = None;
                 this.toggle_session_browser_panel(index, window, cx);
             }))
-            .child(icon(glyph, 15., t.c("shell-muted")))
-            .child(status_dot(dot_color));
-
-        if show_label {
-            btn = btn.child(
+            .child(icon(glyph, 15., t.c("text-secondary")))
+            .child(
                 div()
-                    .max_w(px(136.))
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
-                    .text_size(px(t.ui - 1.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("shell-ink"))
+                    .text_size(px(t.ui))
                     .child(label),
-            );
-        }
+            )
+            .child(status_dot(dot_color));
 
         if tab_count > 0 {
             btn = btn.child(
@@ -266,10 +254,6 @@ impl Workbench {
                     .text_color(t.c("shell-muted"))
                     .child(tab_count.to_string()),
             );
-        }
-
-        if show_label {
-            btn = btn.child(icon("ArrowDown01Icon", 12., t.c("shell-faint")));
         }
 
         Some(btn.into_any_element())

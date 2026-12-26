@@ -26,29 +26,6 @@ pub(super) struct Manifest {
     pub light: Variant,
     pub dark: Variant,
     pub asset_count: usize,
-    pub listing: Option<ListingMeta>,
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ListingMeta {
-    pub id: String,
-    pub version: String,
-    #[allow(dead_code)]
-    pub handle: Option<String>,
-    #[allow(dead_code)]
-    pub official: bool,
-    pub preview_source: String,
-    #[allow(dead_code)]
-    pub modes: Vec<String>,
-    pub parts: Vec<String>,
-    pub has_css: bool,
-    pub has_components: bool,
-    pub contrast_light: usize,
-    pub contrast_dark: usize,
-    pub compatibility_issue: Option<String>,
-    pub required_version: Option<String>,
-    pub compatibility_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -121,12 +98,10 @@ pub(super) struct Entry {
     pub description: Option<String>,
     pub source: String,
     pub plugin: Option<String>,
-    pub plugin_id: Option<String>,
     pub repo: Option<String>,
     pub badges: Vec<String>,
     pub contrast: Vec<Contrast>,
     pub contrast_count: usize,
-    pub listing_id: Option<String>,
     pub listing_version: Option<String>,
     pub pinned: Option<String>,
     pub light: BTreeMap<String, u32>,
@@ -403,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_preview_manifest_parses_cover_and_metadata() {
+    fn local_preview_manifest_parses_cover() {
         let pkg = Package::start(json!({
             "generation": 4,
             "chosen": "themeaaa23",
@@ -412,34 +387,9 @@ mod tests {
             "assetCount": 1,
             "light": {"cover": 0, "colors": {"bg-app": 0xffffffffu32}},
             "dark": {"colors": {"bg-app": 0x111827ffu32}},
-            "listing": {
-                "id": "themeaaa23",
-                "version": "1.2.0",
-                "handle": "kettu",
-                "official": true,
-                "previewSource": "package",
-                "modes": ["light", "dark"],
-                "parts": ["colors", "background", "css"],
-                "hasCss": true,
-                "hasComponents": true,
-                "contrastLight": 1,
-                "contrastDark": 0,
-                "compatibilityIssue": "newer-kettu",
-                "requiredVersion": "0.9.0",
-                "compatibilityDetail": "theme.json"
-            }
         }))
         .unwrap();
         assert_eq!(pkg.manifest.light.cover, Some(0));
-        let meta = pkg.manifest.listing.as_ref().unwrap();
-        assert_eq!(meta.id, "themeaaa23");
-        assert_eq!(meta.preview_source, "package");
-        assert!(meta.has_css);
-        assert!(meta.has_components);
-        assert_eq!(meta.contrast_light, 1);
-        assert_eq!(meta.compatibility_issue.as_deref(), Some("newer-kettu"));
-        assert_eq!(meta.required_version.as_deref(), Some("0.9.0"));
-        assert_eq!(meta.compatibility_detail.as_deref(), Some("theme.json"));
     }
 
     #[test]

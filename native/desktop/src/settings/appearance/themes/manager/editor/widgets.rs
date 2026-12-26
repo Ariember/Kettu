@@ -49,7 +49,7 @@ impl Binding {
             if state.locked()
                 || state.active.manifest.generation != self.generation
                 || state.manager.configure.as_deref() != self.command["id"].as_str()
-                || this.page != Page::Marketplace
+                || !this.theme_library_open()
             {
                 return;
             }

@@ -1,7 +1,6 @@
 //! Live marketplace state and service protocol handling for GPUI `--live` mode.
 //! Keeps local snapshot reads separate from asynchronous remote discovery so
 //! network errors or slow registries never block local plugin/MCP management.
-pub(crate) mod avatars;
 mod channels;
 pub(crate) mod computers;
 pub(crate) mod contributions;
@@ -208,8 +207,6 @@ struct RemoteSkillsPatch {
 pub(crate) struct LiveCommunityItem {
     #[serde(default)]
     pub(crate) installed_id: Option<String>,
-    #[serde(default)]
-    pub(crate) theme_modes: Vec<String>,
     pub(crate) id: String,
     pub(crate) handle: String,
     pub(crate) slug: String,
@@ -789,8 +786,6 @@ pub(crate) enum LiveDetailPayload {
         #[serde(default)]
         screenshot_count: usize,
         #[serde(default)]
-        avatar_preview_ids: Vec<String>,
-        #[serde(default)]
         adds: Vec<LiveCommunityAdds>,
         #[serde(default)]
         has_server: bool,
@@ -1211,7 +1206,6 @@ pub(crate) enum ExtensionPanel {
     Computers,
     Slots,
     Resources,
-    Avatars,
     Skills,
     Native,
 }
@@ -1222,7 +1216,6 @@ pub(crate) struct State {
     pub(crate) bound_row: Option<usize>,
     channels: channels::State,
     pub(crate) mcp_extras: mcp_extras::State,
-    pub(crate) avatars: avatars::State,
     pub(crate) contributions: contributions::State,
     pub(crate) controls: controls::State,
     pub(crate) directory: directory::State,
@@ -1253,7 +1246,6 @@ pub(crate) struct State {
     pub(crate) inbox_drawer_open: bool,
     pub(crate) skill_scenario: Option<crate::catalog::SkillScenario>,
     pub(crate) mcp_category: Option<crate::catalog::McpCategory>,
-    pub(crate) theme_mode_filter: crate::catalog::ThemeModeFilter,
     pub(crate) last_checked_ms: Option<u64>,
     pub(crate) expanded_section: Option<String>,
     pub(crate) active_detail: Option<LiveDetailTarget>,
@@ -1563,7 +1555,6 @@ impl State {
         self.extension_panel = None;
         self.channels = channels::State::default();
         self.mcp_extras = Default::default();
-        self.avatars = avatars::State::default();
         self.contributions = contributions::State::default();
         self.controls = controls::State::default();
         self.install = install::State::default();
@@ -2496,7 +2487,6 @@ pub(crate) fn kind_filter_wire(filter: MarketKindFilter) -> &'static str {
         MarketKindFilter::Skills => "skills",
         MarketKindFilter::Mcp => "mcp",
         MarketKindFilter::Workflows => "workflows",
-        MarketKindFilter::Themes => "themes",
     }
 }
 
@@ -2773,7 +2763,6 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_market_detail(&mut self, cx: &mut Context<Self>) {
-        self.clear_theme_listing_preview();
         self.live_settings.system.installed.group = None;
         self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
@@ -3438,15 +3427,13 @@ impl Workbench {
     ) {
         if token == 0
             && let Ok(event) = &result
-            && (self.receive_market_skills_event(event, cx)
-                || self.receive_market_avatars_event(event, cx))
+            && self.receive_market_skills_event(event, cx)
         {
             return;
         }
         if self.receive_workbench_slots(id, token, &result, cx)
             || self.receive_installed_edit(token, &result, cx)
             || self.receive_market_directory(id, token, &result, cx)
-            || self.receive_market_avatars(id, token, &result, window, cx)
             || self.receive_market_contributions(id, token, &result, window, cx)
             || self.receive_market_mcp_extras(id, token, &result, cx)
             || self.receive_market_controls(id, token, &result, window, cx)

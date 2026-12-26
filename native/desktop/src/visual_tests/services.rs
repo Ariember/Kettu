@@ -162,6 +162,8 @@ pub(super) async fn exercise(
                             Some("overview") => json!({"action":"sessionBrowser","command":"overview",
                                 "profiles":[],"directConnected":false,"pendingShared":false}),
                             Some("focusSession") => json!({"action":"sessionBrowser","command":"focusSession","ok":true}),
+                            Some("state") => json!({"action":"sessionBrowser","rowId":id,"engine":"builtin","connected":false}),
+                            Some("listTabs") => json!({"action":"sessionBrowser","command":"listTabs","tabs":[]}),
                             command => panic!("unexpected session browser command {command:?}"),
                         };
                         assert!(app.receive_session_browser(id,token,&Ok(reply),window,cx));
@@ -488,6 +490,26 @@ pub(super) async fn exercise(
                     ("projects","list") => {
                         app.receive_projects(id,token,Ok(pages::projects_list()),cx)
                     }
+                    ("projects","folderChange") => {
+                        assert_eq!(data, json!({"action":"folderChange"}));
+                        app.receive_projects(id,token,Ok(json!({
+                            "action":"folderChange","change":{"current":null,"last":null}
+                        })),cx)
+                    }
+                    ("files","agentFolder") => {
+                        assert_eq!(data, json!({"action":"agentFolder","project":PROJECT}));
+                        app.receive_files(id,token,Ok(json!({"folder":null})),window,cx)
+                    }
+                    ("files","changes") => {
+                        assert_eq!(data, json!({"action":"changes","project":PROJECT}));
+                        app.receive_files(id,token,Ok(json!({"files":[],"truncated":false})),window,cx)
+                    }
+                    ("files","roots") => {
+                        assert_eq!(data, json!({"action":"roots","project":PROJECT}));
+                        app.receive_files(id,token,Ok(json!({
+                            "roots":[{"path":PROJECT,"name":"Orbit","label":"Orbit","isPrimary":true}]
+                        })),window,cx)
+                    }
                     ("files","list") => app.receive_files(id,token,Ok(json!({
                         "paths":["src/main.rs","src/lib.rs","Cargo.toml","README.md"], "folders":["src"],
                         "ignored":[], "ignoredFolders":[], "externalSymlinks":[], "truncated":false
@@ -561,6 +583,12 @@ pub(super) async fn exercise(
                     ("tasks","list") => {
                         app.receive_tasks(id,token,Ok(pages::tasks_list()),window,cx);
                         response_tracker.mark_tasks_list();
+                    }
+                    ("reminders","list") => {
+                        assert_eq!(data, json!({"action":"list"}));
+                        app.receive_reminders(id,token,Ok(json!({
+                            "action":"list","supported":true,"reminders":[]
+                        })),window,cx)
                     }
                     ("workflows","list") => {
                         app.receive_workflows(id,token,Ok(pages::workflows_list()),window,cx)
@@ -707,6 +735,7 @@ pub(super) async fn exercise(
     )
     .await?;
     frame(path, "default-model", cx).await?;
+    browser::session_tools(path, view, cx).await?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             let menu = crate::composer::ComposerMenu::Model;

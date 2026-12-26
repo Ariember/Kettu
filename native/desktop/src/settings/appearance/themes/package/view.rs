@@ -5,19 +5,23 @@ use gpui_component::input::Input;
 
 pub(super) fn error(t: Theme, code: &str) -> &'static str {
     match code {
-        "exists"=>t.tr("Choose a new filename. The existing file was left unchanged.","请另存为新文件，已有文件未更改。"),
-        "signed-out"|"auth_required"=>t.setting("marketplace:redesign.publish.signInFirst"),
-        "cloud-off"=>t.tr("Turn on Kettu Cloud to publish themes.","请开启 Kettu 云后再发布主题。"),
-        "market-check"=>t.tr("Marketplace could not approve this package for publishing. Check your account, version and package files.",
-            "市场未能通过此主题包的发布检查，请检查账号、版本和文件。"),
-        "market-changed"|"conflict"=>t.tr("The theme, account or listing changed. Review it again before publishing.",
-            "主题、账号或市场条目发生了变化，请重新检查后再发布。"),
-        "market-publish"=>t.tr("Could not confirm publication. Check your listings before trying again.",
-            "无法确认发布结果，请先检查已发布的条目，再决定是否重试。"),
-        "too-large"=>t.tr("The package exceeds the size or file count limit.","主题包超过大小或文件数量限制。"),
-        "invalid_request"|"invalid-field"=>t.tr("Check the theme name, version and other fields.","请检查主题名称、版本和其他字段。"),
-        "reserved-name"=>t.setting("appearance.theme.errors.reserved-name"),
-        _=>t.tr("Could not export this theme. Check its files and destination.","无法导出此主题，请检查主题文件和保存位置。"),
+        "exists" => t.tr(
+            "Choose a new filename. The existing file was left unchanged.",
+            "请另存为新文件，已有文件未更改。",
+        ),
+        "too-large" => t.tr(
+            "The package exceeds the size or file count limit.",
+            "主题包超过大小或文件数量限制。",
+        ),
+        "invalid_request" | "invalid-field" => t.tr(
+            "Check the theme name, version and other fields.",
+            "请检查主题名称、版本和其他字段。",
+        ),
+        "reserved-name" => t.setting("appearance.theme.errors.reserved-name"),
+        _ => t.tr(
+            "Could not export this theme. Check its files and destination.",
+            "无法导出此主题，请检查主题文件和保存位置。",
+        ),
     }
 }
 
@@ -152,139 +156,6 @@ fn editor(t: Theme, draft: &Editor, busy: bool, cx: &mut Context<Workbench>) -> 
         )
 }
 
-fn review(t: Theme, form: &Review, busy: bool, cx: &mut Context<Workbench>) -> Div {
-    let proposal = &form.proposal;
-    let files = t
-        .setting(if proposal.files.len() == 1 {
-            "session:marketPublish.filesSize_one"
-        } else {
-            "session:marketPublish.filesSize_other"
-        })
-        .replace("{{count}}", &proposal.files.len().to_string())
-        .replace("{{size}}", &format_size_bytes(proposal.bytes as u64));
-    let mut body = col().gap(px(12.)).child(
-        col()
-            .gap(px(4.))
-            .child(label(
-                t,
-                format!("{} · {}", proposal.name, proposal.version),
-            ))
-            .child(text(
-                t,
-                proposal.owner.as_ref().map_or_else(
-                    || proposal.slug.clone(),
-                    |owner| format!("@{owner}/{}", proposal.slug),
-                ),
-            ))
-            .child(text(t, proposal.description.clone())),
-    );
-    if let Some(handle) = &form.handle {
-        body = body
-            .child(field(
-                t,
-                t.setting("session:marketPublish.publisherName"),
-                handle,
-                busy,
-            ))
-            .when(!form.valid(cx) && !form.editing(cx), |el| {
-                el.child(
-                    text(t, t.setting("session:marketPublish.handleInvalid"))
-                        .text_color(t.c("danger")),
-                )
-            })
-    }
-    if let Some(notes) = &form.notes {
-        let visibility = t.setting(match proposal.visibility.as_str() {
-            "public" => "session:marketPublish.visibility.public",
-            "private" => "session:marketPublish.visibility.private",
-            _ => "session:marketPublish.visibility.unlisted",
-        });
-        body = body
-            .child(text(
-                t,
-                format!(
-                    "{} · {} · {}",
-                    t.setting("session:marketPublish.visibleTo"),
-                    visibility,
-                    t.setting("session:marketPublish.asBefore")
-                ),
-            ))
-            .when_some(proposal.previous.as_ref(), |el, previous| {
-                el.child(label(t, format!("{previous} → {}", proposal.version)))
-            })
-            .child(field(
-                t,
-                t.setting("session:marketPublish.notesYours"),
-                notes,
-                busy,
-            ));
-    } else {
-        body = body.child(
-            col()
-                .gap(px(5.))
-                .child(label(t, t.setting("session:marketPublish.visibleTo")))
-                .child(segmented_enabled(
-                    t,
-                    "theme-package-visibility",
-                    form.visible,
-                    &[
-                        (true, t.setting("session:marketPublish.visibility.public")),
-                        (false, t.setting("session:marketPublish.visibility.private")),
-                    ],
-                    !busy,
-                    cx,
-                    |this, visible, _, cx| {
-                        if let Some(review) = this
-                            .settings
-                            .appearance
-                            .themes
-                            .dialog
-                            .as_mut()
-                            .and_then(|d| d.review.as_mut())
-                        {
-                            review.visible = visible;
-                            cx.notify();
-                        }
-                    },
-                ))
-                .child(text(
-                    t,
-                    t.setting(if form.visible {
-                        "session:marketPublish.visibilityHint.public"
-                    } else {
-                        "session:marketPublish.visibilityHint.private"
-                    }),
-                )),
-        );
-    }
-    body.child(
-        col()
-            .gap(px(6.))
-            .child(label(
-                t,
-                format!("{} · {files}", t.setting("session:marketPublish.uploads")),
-            ))
-            .child(
-                col()
-                    .gap(px(3.))
-                    .p(px(10.))
-                    .bg(t.c("bg-subtle"))
-                    .rounded(px(8.))
-                    .children(proposal.files.iter().map(|file| {
-                        row()
-                            .gap(px(10.))
-                            .justify_between()
-                            .child(text(t, file.path.clone()).flex_1())
-                            .child(text(t, format_size_bytes(file.size as u64)).flex_none())
-                    })),
-            ),
-    )
-    .child(text(
-        t,
-        t.setting("marketplace:redesign.publish.noUploadUntilPublish"),
-    ))
-}
-
 fn saved(t: Theme, data: &Saved, cx: &mut Context<Workbench>) -> Div {
     let files = t
         .setting(if data.info.files.len() == 1 {
@@ -334,10 +205,6 @@ fn saved(t: Theme, data: &Saved, cx: &mut Context<Workbench>) -> Div {
             cx,
             move |_, _, cx| cx.reveal_path(&path),
         )))
-        .child(text(
-            t,
-            t.setting("marketplace:themes.tweaks.saveDialog.doneReadyNote"),
-        ))
 }
 
 impl Workbench {
@@ -347,70 +214,33 @@ impl Workbench {
         h: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if self.page != Page::Marketplace || self.overlay.is_some() {
+        if !self.theme_library_open() {
             return None;
         }
         let state = &self.settings.appearance.themes;
         let d = state.dialog.as_ref()?;
         let t = self.theme;
         let busy = state.pending.is_some() || d.local_busy;
-        let mut title = t.setting("marketplace:redesign.publish.title").to_owned();
-        let mut submit = t
-            .setting("marketplace:redesign.publish.stepCheck")
-            .to_owned();
-        let mut valid = !busy && self.live.is_some() && !self.is_remote_workspace();
-        let content = if let Some(data) = &d.published {
-            title = t
-                .setting(if data.held {
-                    "marketplace:redesign.publish.doneHeldTitle"
-                } else {
-                    "marketplace:redesign.publish.doneLiveTitle"
-                })
-                .replace("{{name}}", &data.name);
-            submit = t
-                .setting("marketplace:redesign.publish.viewListing")
-                .to_owned();
-            col()
-                .gap(px(10.))
-                .child(label(t, format!("{} · {}", data.name, data.version)))
-                .when(data.held, |el| {
-                    el.child(text(t, t.setting("session:marketPublish.heldMeta")))
-                })
-        } else if let Some(form) = &d.review {
-            submit = if form.proposal.listing_id.is_some() {
-                t.setting("session:marketPublish.publishVersion")
-                    .replace("{{version}}", &form.proposal.version)
-            } else {
-                t.setting("session:marketPublish.publish").to_owned()
-            };
-            valid &= form.valid(cx);
-            review(t, form, busy, cx)
-        } else if let Some(result) = &d.saved {
-            title = t
-                .setting("marketplace:themes.tweaks.saveDialog.doneTitle")
-                .to_owned();
-            submit = t
-                .setting("marketplace:themes.tweaks.saveDialog.publishNow")
-                .to_owned();
-            saved(t, result, cx)
-        } else if let Some(draft) = &d.editor {
-            title = t
-                .setting("marketplace:themes.tweaks.saveDialog.title")
-                .to_owned();
-            submit = t
-                .setting("marketplace:themes.tweaks.saveDialog.submit")
-                .to_owned();
-            valid &= draft.issue(cx).is_none() && !draft.editing(cx);
-            editor(t, draft, busy, cx)
+        let (title, content, valid) = if let Some(result) = &d.saved {
+            (
+                t.setting("marketplace:themes.tweaks.saveDialog.doneTitle"),
+                saved(t, result, cx),
+                false,
+            )
         } else {
-            col()
-                .gap(px(8.))
-                .child(label(t, d.name.clone()))
-                .child(text(
-                    t,
-                    t.setting("marketplace:redesign.publish.noUploadUntilPublish"),
-                ))
+            let draft = d.editor.as_ref()?;
+            let valid = !busy
+                && self.live.is_some()
+                && !self.is_remote_workspace()
+                && draft.issue(cx).is_none()
+                && !draft.editing(cx);
+            (
+                t.setting("marketplace:themes.tweaks.saveDialog.title"),
+                editor(t, draft, busy, cx),
+                valid,
+            )
         };
+        let submit = t.setting("marketplace:themes.tweaks.saveDialog.submit");
         let content = col()
             .id("theme-package-body")
             .min_h_0()
@@ -423,8 +253,7 @@ impl Workbench {
             .when_some(d.error.as_ref(), |el, error| {
                 el.child(text(t, error.clone()).text_color(t.c("danger")))
             });
-        let target = d.published.as_ref().map(|item| item.id.clone());
-        let dismiss = if target.is_some() || d.saved.is_some() {
+        let dismiss = if d.saved.is_some() {
             t.tr("Done", "完成")
         } else {
             t.tr("Cancel", "取消")
@@ -443,35 +272,29 @@ impl Workbench {
                 })
                 .when(busy, |el| el.opacity(0.5).cursor_default()),
             )
-            .child(
-                primary_btn(
-                    t,
-                    "theme-package-confirm",
-                    &submit,
-                    None,
-                    cx,
-                    move |this, w, cx| {
-                        if !valid {
-                            return;
-                        }
-                        if let Some(id) = &target {
-                            this.close_theme_package(w, cx);
-                            this.open_live_market_detail(
-                                crate::market_live::LiveDetailTarget::Community(id.clone()),
-                                cx,
-                            )
-                        } else {
+            .when(d.saved.is_none(), |el| {
+                el.child(
+                    primary_btn(
+                        t,
+                        "theme-package-confirm",
+                        submit,
+                        None,
+                        cx,
+                        move |this, _, cx| {
+                            if !valid {
+                                return;
+                            }
                             this.submit_theme_package(cx)
-                        }
-                    },
+                        },
+                    )
+                    .when(!valid, |el| el.opacity(0.5).cursor_default()),
                 )
-                .when(!valid, |el| el.opacity(0.5).cursor_default()),
-            );
+            });
         let panel =
             crate::ui::test_target(col(), "theme-package-editor")
                 .id("theme-package-dialog")
                 .role(Role::Dialog)
-                .aria_label(title.clone())
+                .aria_label(title)
                 .track_focus(&d.focus)
                 .w(px((w - 32.).clamp(240., 552.)))
                 .max_h(px((h - 42.).max(220.)))

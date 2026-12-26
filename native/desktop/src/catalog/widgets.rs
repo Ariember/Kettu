@@ -449,7 +449,6 @@ pub(crate) fn tile_accent_color(brand: TileBrand, t: Theme) -> Hsla {
         TileBrand::DesignTeal => t.c("tile-cyan"),
         TileBrand::WorkflowTeal => t.c("tile-teal"),
         TileBrand::ReviewViolet => t.c("tile-violet"),
-        TileBrand::ThemePaper | TileBrand::ThemeDefault => t.c("tile-pink"),
         TileBrand::Kettu => t.c("send"),
     }
 }
@@ -472,9 +471,6 @@ pub(crate) fn tile_watermark_svg(brand: TileBrand, size: f32, color: Hsla) -> gp
         TileBrand::DesignTeal => icon("Edit02Icon", size, color).into_any_element(),
         TileBrand::WorkflowTeal => icon("Flowchart01Icon", size, color).into_any_element(),
         TileBrand::ReviewViolet => icon("Doc01Icon", size, color).into_any_element(),
-        TileBrand::ThemePaper | TileBrand::ThemeDefault => {
-            icon("PaintBoardIcon", size, color).into_any_element()
-        }
         TileBrand::Kettu => icon("PlugSocketIcon", size, color).into_any_element(),
     }
 }
@@ -482,7 +478,6 @@ pub(crate) fn tile_watermark_svg(brand: TileBrand, size: f32, color: Hsla) -> gp
 pub(crate) fn item_tile_sized(brand: TileBrand, box_sz: f32, t: Theme) -> Div {
     let radius = (box_sz * 0.25).clamp(8., 17.);
     let mark_sz = (box_sz * 0.52).clamp(15., 34.);
-    let big = box_sz >= 56.;
 
     let base = row()
         .flex_none()
@@ -523,86 +518,6 @@ pub(crate) fn item_tile_sized(brand: TileBrand, box_sz: f32, t: Theme) -> Div {
             .border_1()
             .border_color(t.c("border-subtle"))
             .child(icon("Flowchart01Icon", mark_sz, t.c("tile-ink"))),
-        // Paper theme preview.
-        TileBrand::ThemePaper => {
-            let pad = if big { 6. } else { 4. };
-            let side_w = if big { 13. } else { 8. };
-            let bar_h = if big { 3. } else { 2. };
-            let btn_w = if big { 14. } else { 9. };
-            let btn_h = if big { 5. } else { 3.5 };
-            base.bg(t.c("bot-figure-paper-2"))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .p(px(pad))
-                .gap(px(if big { 4. } else { 3. }))
-                .child(
-                    col()
-                        .w(px(side_w))
-                        .h_full()
-                        .pt(px(2.))
-                        .gap(px(if big { 3. } else { 2. }))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(bar_h))
-                                .rounded(px(2.))
-                                .bg(t.c("bot-figure-ink").opacity(0.42)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(bar_h + 1.5))
-                                .rounded(px(2.))
-                                .bg(t.c("bot-figure-paper")),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(bar_h))
-                                .rounded(px(2.))
-                                .bg(t.c("bot-figure-ink").opacity(0.28)),
-                        ),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .h_full()
-                        .p(px(if big { 5. } else { 3.5 }))
-                        .gap(px(if big { 3.5 } else { 2.5 }))
-                        .rounded(px(if big { 6. } else { 4. }))
-                        .bg(t.c("bot-figure-paper"))
-                        .child(
-                            div()
-                                .w(px(if big { 22. } else { 14. }))
-                                .h(px(bar_h + 0.5))
-                                .rounded(px(1.5))
-                                .bg(t.c("bot-figure-ink").opacity(0.8)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(bar_h))
-                                .rounded(px(1.5))
-                                .bg(t.c("bot-figure-ink").opacity(0.24)),
-                        )
-                        .child(
-                            div()
-                                .w(px(if big { 18. } else { 11. }))
-                                .h(px(bar_h))
-                                .rounded(px(1.5))
-                                .bg(t.c("bot-figure-ink").opacity(0.24)),
-                        )
-                        .child(
-                            row().mt_auto().justify_end().child(
-                                div()
-                                    .w(px(btn_w))
-                                    .h(px(btn_h))
-                                    .rounded(px(999.))
-                                    .bg(t.c("control-on")),
-                            ),
-                        ),
-                )
-        }
         TileBrand::Notion => base
             .bg(t.c("shell-card"))
             .border_1()
@@ -713,11 +628,6 @@ pub(crate) fn item_tile_sized(brand: TileBrand, box_sz: f32, t: Theme) -> Div {
             .border_1()
             .border_color(t.c("border-subtle"))
             .child(icon("SparklesIcon", mark_sz, t.c("tile-ink"))),
-        TileBrand::ThemeDefault => base
-            .bg(t.c("control-on-tint"))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .child(icon("PaintBoardIcon", mark_sz, t.c("control-on"))),
         TileBrand::Kettu => base
             .bg(t.c("send"))
             .border_1()

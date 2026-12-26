@@ -99,7 +99,7 @@ pub(super) fn metadata(t: Theme, entry: &Entry) -> Div {
             .replace("{{plugin}}", entry.plugin.as_deref().unwrap_or_default()),
         _ => t.setting("appearance.theme.file").to_owned(),
     };
-    let version = entry.listing_version.as_ref().or(entry.version.as_ref());
+    let version = entry.version.as_ref();
     let source = match version.filter(|v| !v.is_empty() && entry.source != "plugin") {
         Some(version) => format!("{label} · v{version}"),
         None => label,

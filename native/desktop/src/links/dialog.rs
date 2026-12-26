@@ -356,92 +356,40 @@ fn preview_section(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbench>
     Some(content)
 }
 
-fn destination(app: &Workbench, browser: bool) -> Stateful<Div> {
+fn destination(app: &Workbench) -> Stateful<Div> {
     let t = app.theme;
-    let handler = app.links.browser.as_ref().filter(|_| browser);
-    let (id, glyph, name, hint) = if browser {
-        (
-            "link-browser",
-            "LinkSquare02Icon",
-            handler.map_or(t.tr("Default browser", "默认浏览器"), |h| {
-                h.name.as_str()
-            }),
-            t.tr("Your own browser and sign-ins", "你自己的浏览器和登录状态"),
-        )
-    } else {
-        (
-            "link-session-browser",
-            "Globe02Icon",
-            t.tr("Session browser", "会话浏览器"),
-            t.tr(
-                "Unavailable in this local preview",
-                "本地预览暂不支持会话浏览器",
-            ),
-        )
-    };
-    let card = t.c("bg-surface");
-    let active = t.c("control-on");
-    let dot = row()
-        .size(px(16.))
-        .flex_shrink_0()
-        .rounded_full()
-        .justify_center()
-        .bg(if browser { active } else { card })
-        .when(!browser, |d| {
-            d.border(px(1.5)).border_color(t.c("border-strong"))
-        })
-        .child(div().size(px(6.)).rounded_full().bg(card));
+    let handler = app.links.browser.as_ref();
+    let name = handler.map_or(t.tr("Default browser", "默认浏览器"), |h| {
+        h.name.as_str()
+    });
+    let hint = t.tr("Your own browser and sign-ins", "你自己的浏览器和登录状态");
     row()
-        .id(id)
-        .role(Role::RadioButton)
-        .aria_label(name.to_owned())
-        .aria_description(hint)
-        .aria_toggled(browser.into())
+        .id("link-browser")
+        .mt(px(12.))
         .min_w_0()
-        .flex_1()
-        .items_start()
         .gap(px(9.))
         .px(px(11.))
         .py(px(10.))
         .rounded(px(7.))
-        .bg(if browser {
-            t.c("control-on-tint")
-        } else {
-            card
+        .bg(t.c("bg-surface"))
+        .child(match handler.and_then(|handler| handler.icon.clone()) {
+            Some(image) => gpui::img(image)
+                .size(px(15.))
+                .flex_shrink_0()
+                .into_any_element(),
+            None => icon("LinkSquare02Icon", 15., t.c("text-secondary")).into_any_element(),
         })
-        .shadow(vec![
-            BoxShadow::new(
-                px(0.),
-                px(0.),
-                if browser {
-                    active
-                } else {
-                    t.c("border-default")
-                },
-            )
-            .spread_radius(px(if browser { 1.5 } else { 0.5 }))
-            .inset(),
-        ])
-        .when(!browser, |d| d.opacity(0.4))
-        .child(dot)
         .child(
             col()
                 .min_w_0()
                 .flex_1()
                 .gap(px(2.))
                 .child(
-                    row()
-                        .gap(px(6.))
+                    div()
                         .text_color(t.c("text-primary"))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(match handler.and_then(|handler| handler.icon.clone()) {
-                            Some(image) => gpui::img(image)
-                                .size(px(15.))
-                                .flex_shrink_0()
-                                .into_any_element(),
-                            None => icon(glyph, 15., t.c("text-secondary")).into_any_element(),
-                        })
-                        .child(div().min_w_0().whitespace_normal().child(name.to_owned())),
+                        .whitespace_normal()
+                        .child(name.to_owned()),
                 )
                 .child(
                     div()
@@ -641,17 +589,7 @@ pub(super) fn render(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbenc
                     .child(note),
             )
         })
-        .child(
-            row()
-                .id("link-destination")
-                .role(Role::RadioGroup)
-                .aria_label(title)
-                .mt(px(12.))
-                .items_stretch()
-                .gap(px(8.))
-                .child(destination(app, true))
-                .child(destination(app, false)),
-        )
+        .child(destination(app))
         .children(attribution(app, prompt.session))
         .when(prompt.can_remember && !prompt.userinfo, |d| {
             d.child(remember(prompt, app, cx))

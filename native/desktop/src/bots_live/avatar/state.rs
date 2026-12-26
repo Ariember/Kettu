@@ -7,13 +7,13 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{Div, FontWeight, Image, ObjectFit, SharedString, div, img, prelude::*, px};
+use gpui::{Div, Image, ObjectFit, div, img, prelude::*, px};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    LiveBotAvatar, crop::AvatarCrop, picker::AvatarCropModalState, render_monogram_tile,
-    render_origami_tile, svg::palette_tint_hex,
+    LiveBotAvatar, crop::AvatarCrop, figure::render_figure, picker::AvatarCropModalState,
+    render_monogram_tile, svg::palette_tint_hex,
 };
 use crate::ui::Theme;
 
@@ -414,14 +414,14 @@ pub(crate) fn render_bot_avatar_with_state(
     avatar: &LiveBotAvatar,
     name: &str,
     raster: Option<&Arc<Image>>,
-    expression: Option<BotAvatarExpressionState>,
+    expr: BotAvatarExpressionState,
+    show_status: bool,
     size_px: f32,
     t: Theme,
 ) -> Div {
     let palette = avatar.palette();
     let (bg, fg) = palette.colors(t);
     let radius = (size_px * 0.28).round();
-    let expr = expression.unwrap_or(BotAvatarExpressionState::Idle);
     let paused = expr == BotAvatarExpressionState::Paused;
 
     let base = if let Some(image) = raster {
@@ -440,25 +440,13 @@ pub(crate) fn render_bot_avatar_with_state(
     } else if avatar.kind == "monogram" {
         render_monogram_tile(palette, avatar.badge_name(name), size_px, t)
             .when(paused, |el| el.opacity(0.65))
+    } else if avatar.is_image {
+        // Keep the Bot identifiable while its image or pack is loading.
+        let initial = name.trim().chars().take(1).collect::<String>();
+        render_monogram_tile(palette, &initial, size_px, t).when(paused, |el| el.opacity(0.65))
     } else {
-        let preset = avatar.preset();
-        let initial: SharedString = name
-            .trim()
-            .chars()
-            .next()
-            .map(|ch| ch.to_uppercase().to_string())
-            .unwrap_or_else(|| "B".to_string())
-            .into();
-        render_origami_tile(preset, palette, size_px, t)
-            .when(paused, |el| el.opacity(0.65))
-            .child(
-                div()
-                    .mt(px(size_px * 0.04))
-                    .text_size(px((size_px * 0.36).round().max(9.5)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(fg)
-                    .child(initial),
-            )
+        render_figure(avatar.preset(), palette, expr, size_px, t)
+            .when(paused, |el| el.opacity(0.55))
     };
 
     let dot_color = match expr {
@@ -469,7 +457,8 @@ pub(crate) fn render_bot_avatar_with_state(
         BotAvatarExpressionState::Idle => None,
     };
 
-    if let Some(color) = dot_color
+    if show_status
+        && let Some(color) = dot_color
         && size_px >= 20.0
     {
         let dot_size = if size_px <= 24.0 {

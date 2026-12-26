@@ -3516,6 +3516,7 @@ dependencies = [
  "tempfile",
  "time",
  "ttf-parser",
+ "unicode-script",
  "url",
  "webview2-com",
  "windows 0.62.2",

@@ -1,0 +1,44 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.06) translate(-50 -50); }
+    .paused .pose { transform: translate(51 92) translate(0 8.511) translate(-51 -92); }
+    .paused .legL { transform: translate(35 78) scale(1 0.35) translate(-35 -78); }
+    .paused .legM { transform: translate(49 82) scale(1 0.35) translate(-49 -82); }
+    .paused .legR { transform: translate(70 78) scale(1 0.35) translate(-70 -78); }
+    .needs .earL { transform: translate(31 42) rotate(14) translate(-31 -42); }
+    .paused .earL { transform: translate(31 42) rotate(-20) translate(-31 -42); }
+    .needs .earR { transform: translate(69 42) rotate(-14) translate(-69 -42); }
+    .paused .earR { transform: translate(69 42) rotate(20) translate(-69 -42); }
+  </style>
+  <g class="body" transform="translate(52 53) scale(0.94) translate(-50 -50)">
+    <g class="pose">
+      <g class="legL">
+        <polygon class="md" points="30,77 40,78 40,92 32,92"/>
+      </g>
+      <g class="legM">
+        <polygon class="m" points="44,82 54,82 52,92 45,92"/>
+      </g>
+      <g class="legR">
+        <polygon class="md" points="64,78 76,78 72,92 66,92"/>
+      </g>
+      <polygon class="w" points="22,56 28,50 38,56 62,56 74,50 84,56 86,68 74,78 60,80 40,80 24,76 20,66"/>
+      <polygon class="w2" points="62,56 74,50 84,56 86,68 74,78 60,80 66,66"/>
+      <polygon class="w2" points="24,76 20,66 32,68 40,80"/>
+      <g class="earL">
+        <polygon class="m" points="12,41 21,34 31,38 30,45 18,47"/>
+        <polygon class="dd" points="24,40 31,38 30,45 19,47"/>
+      </g>
+      <g class="earR">
+        <polygon class="md" points="88,41 79,34 69,38 70,45 82,47"/>
+        <polygon class="dd" points="76,40 69,38 70,45 81,47"/>
+      </g>
+      <polygon class="w" points="24,26 30,16 52,12 66,15 74,26 72,36 62,40 40,40 24,36"/>
+      <polygon class="w2" points="52,12 66,15 74,26 72,36 62,40 54,28"/>
+      <polygon class="m" points="32,38 46,40 50,62 38,58 34,50"/>
+      <polygon class="md" points="46,40 56,40 68,38 66,52 62,58 50,62"/>
+      <polygon class="w" points="46,53 54,53 50,57"/>
+      <use href="#eye" transform="translate(40 45) scale(2.1)"/>
+      <use href="#eye" transform="translate(59 45) scale(2.1)"/>
+    </g>
+  </g>
+</g>

@@ -142,7 +142,6 @@ impl Workbench {
         self.live_market.install.modal_mode = None;
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.theme_conflicts.clear();
         self.live_market.install.wizard.pending_plugins.clear();
         self.live_market.install.wizard.plugin_batch_total = 0;
         self.live_market.install.wizard.plugin_batch_index = 0;

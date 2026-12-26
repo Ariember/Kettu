@@ -107,7 +107,6 @@ impl Workbench {
                     .py(px(16.))
                     .child(self.render_market_contributions_resources_panel(window, cx))
                     .into_any_element(),
-                ExtensionPanel::Avatars => self.render_market_avatars(window, cx),
                 ExtensionPanel::Skills => self.render_market_skills(window, cx),
                 ExtensionPanel::Native => self.render_market_nativeext(window, cx),
                 ExtensionPanel::Slots => self.render_plugin_entries(cx),
@@ -199,21 +198,6 @@ impl Workbench {
             })
             .when(all || filter == InstalledFilter::Plugins, |buttons| {
                 buttons
-                    .child(
-                        button_base(
-                            "market-installed-avatars",
-                            t.tr("Bot avatars", "Bot 头像包"),
-                            None,
-                            BtnVariant::Secondary,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.live_market.extension_panel = Some(ExtensionPanel::Avatars);
-                            this.open_market_avatars_page(window, cx);
-                            cx.notify();
-                        })),
-                    )
                     .child(
                         button_base(
                             "market-installed-resources",

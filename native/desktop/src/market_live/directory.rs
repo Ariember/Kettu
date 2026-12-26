@@ -41,7 +41,6 @@ impl Scope {
             MarketKindFilter::Skills => Some("skill"),
             MarketKindFilter::Mcp => Some("mcp-server"),
             MarketKindFilter::Workflows => Some("workflow"),
-            MarketKindFilter::Themes => Some("theme"),
         };
         if let Some(kind) = kind {
             value["kind"] = kind.into();

@@ -126,54 +126,6 @@ impl Workbench {
         }
         let rd_init_back = rd_initialized.clone();
 
-        if let LiveDetailTarget::Community(listing_id) = &target {
-            if !self.is_remote_workspace() {
-                let theme_kind = self
-                    .live_market
-                    .detail_data
-                    .as_ref()
-                    .filter(|d| d.kind == "community" && d.id == *listing_id)
-                    .and_then(|d| match &d.detail {
-                        Some(LiveDetailPayload::Community { state, item, .. }) => Some(
-                            state != "taken-down"
-                                && state != "gone"
-                                && item.as_ref().is_some_and(|it| it.kind == "theme"),
-                        ),
-                        _ => None,
-                    })
-                    .or_else(|| {
-                        self.live_market
-                            .overview
-                            .as_ref()
-                            .and_then(|ov| {
-                                ov.community
-                                    .items
-                                    .iter()
-                                    .chain(ov.community.featured.iter())
-                                    .chain(ov.community.yours.iter())
-                                    .find(|c| c.id == *listing_id)
-                            })
-                            .or_else(|| {
-                                self.live_market.search_result.as_ref().and_then(|sr| {
-                                    sr.community.iter().find(|c| c.id == *listing_id)
-                                })
-                            })
-                            .map(|c| c.kind == "theme")
-                    });
-                match theme_kind {
-                    Some(true) => self.ensure_theme_listing_preview(listing_id, cx),
-                    Some(false) if self.has_theme_listing_preview() => {
-                        self.clear_theme_listing_preview();
-                    }
-                    _ => {}
-                }
-            } else if self.has_theme_listing_preview() {
-                self.clear_theme_listing_preview();
-            }
-        } else if self.has_theme_listing_preview() {
-            self.clear_theme_listing_preview();
-        }
-
         let computer_item = match &target {
             LiveDetailTarget::InstalledPlugin(id) => Some(("plugin", id.clone(), None)),
             LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
@@ -230,7 +182,6 @@ impl Workbench {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         rd_init_back.read(cx).set(false);
                         this.close_market_controls(window, cx);
-                        this.clear_theme_listing_preview();
                         this.close_live_market_detail(cx);
                     }))
                     .child(icon("ArrowLeft01Icon", 15., t.c("shell-muted")))
@@ -3600,7 +3551,6 @@ impl Workbench {
                     has_bundle,
                     can_preview_install,
                     screenshot_count,
-                    avatar_preview_ids,
                 }) => Some((
                     state.clone(),
                     item.clone(),
@@ -3610,7 +3560,6 @@ impl Workbench {
                     *has_bundle,
                     *can_preview_install,
                     *screenshot_count,
-                    avatar_preview_ids.clone(),
                 )),
                 _ => None,
             });
@@ -3683,14 +3632,9 @@ impl Workbench {
             .cloned();
         let listing_for_inspect = listing_id.to_owned();
 
-        let theme_listing = item.kind == "theme"
-            && !self.is_remote_workspace()
-            && detail_payload
-                .as_ref()
-                .is_none_or(|(state, ..)| state == "listed");
-        let hero_actions = if theme_listing {
-            self.theme_listing_actions(listing_id, item.version.as_deref(), cx)
-        } else if let Some(installed_id) = item.installed_id.clone().or(installed_plugin_id) {
+        let hero_actions = if let Some(installed_id) =
+            item.installed_id.clone().or(installed_plugin_id)
+        {
             let installed_kind = item.kind.clone();
             row()
                 .flex_none()
@@ -3717,10 +3661,6 @@ impl Workbench {
                             "workflow" => {
                                 this.open_live_workflows(window, cx);
                                 this.select_live_workflow(installed_id.clone(), cx);
-                            }
-                            "avatar-pack" => {
-                                this.open_market_avatars_page(window, cx);
-                                this.open_installed_avatar_pack_detail(installed_id.clone(), cx);
                             }
                             _ => this.open_live_market_detail(
                                 LiveDetailTarget::InstalledPlugin(installed_id.clone()),
@@ -3821,24 +3761,6 @@ impl Workbench {
                     this.open_live_community_workflow(listing.clone(), window, cx)
                 })),
             )
-        } else if item.kind == "avatar-pack" {
-            let listing = item.id.clone();
-            row().flex_none().gap(px(8.)).child(
-                button_base(
-                    "market-community-avatar-pack",
-                    t.tr("Preview avatars", "预览头像包"),
-                    Some("ArrowRight01Icon"),
-                    BtnVariant::Primary,
-                    BtnSize::Sm,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.live_market.extension_panel =
-                        Some(crate::market_live::ExtensionPanel::Avatars);
-                    this.open_market_avatars_page(window, cx);
-                    this.request_avatars_community_detail(listing.clone(), cx);
-                })),
-            )
         } else {
             row()
         };
@@ -3919,21 +3841,10 @@ impl Workbench {
             )
             .child(hero_actions);
 
-        let (third_fact_label, third_fact_value) = if item.kind == "theme" {
-            let has_light = item.theme_modes.iter().any(|m| m == "light");
-            let has_dark = item.theme_modes.iter().any(|m| m == "dark");
-            let mode_val = match (has_light, has_dark) {
-                (true, false) => t.setting("marketplace:themes.modeOnly.light"),
-                (false, true) => t.setting("marketplace:themes.modeOnly.dark"),
-                _ => t.setting("marketplace:themes.modesBoth"),
-            };
-            (t.tr("Modes", "配色模式"), mode_val.to_owned())
-        } else {
-            (
-                t.tr("Runtime", "隔离层"),
-                item.runtime_tier.clone().unwrap_or_else(|| "—".to_owned()),
-            )
-        };
+        let (third_fact_label, third_fact_value) = (
+            t.tr("Runtime", "隔离层"),
+            item.runtime_tier.clone().unwrap_or_else(|| "—".to_owned()),
+        );
 
         let facts = row()
             .w_full()
@@ -4029,34 +3940,9 @@ impl Workbench {
             );
         }
 
-        if theme_listing {
-            main_col = main_col.child(self.render_theme_listing_preview(&item.id, &item.name, cx));
-        } else if item.kind == "theme"
-            && let Some(preview) = self.render_market_theme_preview(&item.id, !two_cols, cx)
+        if let Some((_, _, about, adds, has_server, has_bundle, _, screenshot_count)) =
+            detail_payload
         {
-            main_col = main_col.child(preview);
-        }
-
-        if let Some((
-            _,
-            _,
-            about,
-            adds,
-            has_server,
-            has_bundle,
-            _,
-            screenshot_count,
-            avatar_preview_ids,
-        )) = detail_payload
-        {
-            if item.kind == "avatar-pack"
-                && let Some(strip) =
-                    self.render_market_avatar_preview_strip(&item.id, &avatar_preview_ids, 48., cx)
-            {
-                main_col = main_col
-                    .child(section_title(t.tr("Avatar previews", "头像预览"), t))
-                    .child(card_surface(t).p(px(14.)).child(strip));
-            }
             if let Some(shots) =
                 self.render_market_screenshots(&item.id, screenshot_count, !two_cols, cx)
             {
@@ -4189,9 +4075,7 @@ impl Workbench {
                     ),
             );
         }
-        if theme_listing {
-            side_col = side_col.child(self.theme_listing_notice(cx));
-        } else if can_preview_install {
+        if can_preview_install {
             side_col = side_col.child(controlled_plugin_preview_notice(t));
         }
         let report_id = item.id.clone();

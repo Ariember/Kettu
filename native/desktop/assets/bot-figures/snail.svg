@@ -1,0 +1,20 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.06) translate(-50 -50); }
+    .needs .neck { transform: translate(66 80) scale(1 1.12) rotate(-6) translate(-66 -80); }
+    .paused .neck { transform: translate(66 80) translate(-14.894) scale(0.55) translate(-66 -80); }
+  </style>
+  <g class="body" transform="translate(52 51) scale(0.94) translate(-50 -50)">
+    <g class="neck">
+      <polygon class="ml" points="60,52 74,34 80,44 70,80 56,80"/>
+      <polygon class="w" points="80,44 86,44 76,82 68,82"/>
+      <polygon class="ml" points="74,32 88,30 92,34 92,42 78,42"/>
+      <use href="#eye" transform="translate(80 36) scale(1.9)"/>
+      <use href="#eye" transform="translate(89 36) scale(1.9)"/>
+    </g>
+    <polygon class="m" points="40,78 76,78 74,82 40,82"/>
+    <polygon class="md" points="8,46 28,24 52,24 62,36 62,66 50,82 22,82 8,66"/>
+    <polygon class="d" points="8,66 22,82 50,82 35,53"/>
+    <path class="spiral" d="M20 70 L20 50 L32 38 L50 38 L56 50 L52 66 L38 70 L30 62 L32 52 L42 48 L46 56 L40 60"/>
+  </g>
+</g>

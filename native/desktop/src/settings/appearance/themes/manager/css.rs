@@ -156,7 +156,7 @@ impl Workbench {
     }
 
     fn toggle_theme_css(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.page != Page::Marketplace || self.live.is_none() || self.is_remote_workspace() {
+        if !self.theme_library_open() || self.live.is_none() || self.is_remote_workspace() {
             return;
         }
         let state = &mut self.settings.appearance.themes;
@@ -234,6 +234,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let library_open = self.theme_library_open();
         let state = &mut self.settings.appearance.themes;
         let request = state.request;
         state.request = RequestKind::default();
@@ -243,7 +244,7 @@ impl Workbench {
                 self.refresh_native_themes(cx);
                 return true;
             }
-            if self.page != Page::Marketplace || state.recovery.reason.is_some() {
+            if !library_open || state.recovery.reason.is_some() {
                 return true;
             }
             let source = serde_json::from_value::<Source>(data["cssDraft"].take())

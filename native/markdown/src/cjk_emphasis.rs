@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag};
 
 /// Result of CJK-friendly emphasis preprocessing for a Markdown body slice.
-pub(crate) struct CjkEmphasisPrepared<'a> {
+pub struct CjkEmphasisPrepared<'a> {
     text: Cow<'a, str>,
     sentinel: char,
     /// Strictly ascending byte start offsets of each inserted sentinel inside `self.text`.
@@ -29,7 +29,7 @@ impl<'a> CjkEmphasisPrepared<'a> {
     /// Prepares `body` for `pulldown-cmark` parsing.
     ///
     /// Returns a zero-allocation borrowed view whenever no CJK delimiter adjustment is needed.
-    pub(crate) fn prepare(body: &'a str) -> Self {
+    pub fn prepare(body: &'a str) -> Self {
         if body.is_ascii() || !body.as_bytes().iter().any(|&b| b == b'*' || b == b'~') {
             return Self::unchanged(body);
         }
@@ -231,15 +231,27 @@ impl<'a> CjkEmphasisPrepared<'a> {
         }
     }
 
-    pub(crate) fn as_str(&self) -> &str {
-        &self.text
+    /// Parse with CJK emphasis while keeping the original source byte ranges.
+    pub fn events(
+        &self,
+        options: pulldown_cmark::Options,
+    ) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
+        pulldown_cmark::Parser::new_ext(&self.text, options)
+            .into_offset_iter()
+            .filter_map(|(event, range)| {
+                let event = self.strip_event(event)?;
+                Some((
+                    event,
+                    self.map_offset(range.start)..self.map_offset(range.end),
+                ))
+            })
     }
 
     pub(crate) fn has_insertions(&self) -> bool {
         !self.inserted_starts.is_empty()
     }
 
-    /// Maps a byte offset inside `self.as_str()` back to the exact byte offset in the original `body`.
+    /// Maps a byte offset in the prepared text back to the exact byte offset in the original `body`.
     pub(crate) fn map_offset(&self, transformed_pos: usize) -> usize {
         if self.inserted_starts.is_empty() {
             return transformed_pos;

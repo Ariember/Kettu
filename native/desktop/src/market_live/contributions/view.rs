@@ -4,7 +4,7 @@
 //! - Reply message link cards (all 5 upstream templates: `summary`, `grid`, `media-row`,
 //!   `media-banner`, `reference`, plus loading & retryable error cards)
 //! - Plugin slash command suggestions and enabled plugin resources panel (`commands`,
-//!   `roles`, `themes`, `templates`).
+//!   `roles`, `templates`).
 use std::sync::Arc;
 
 use gpui::{
@@ -764,7 +764,6 @@ impl Workbench {
                     let glyph = match active_kind {
                         ResourceKind::Commands => "CommandLineIcon",
                         ResourceKind::Roles => "UserMultiple02Icon",
-                        ResourceKind::Themes => "SparklesIcon",
                         ResourceKind::Templates => "File01Icon",
                     };
                     let cmd_insert = res.qualified_command.clone();

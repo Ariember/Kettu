@@ -1,0 +1,39 @@
+<g xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .compact .body { transform: translate(50 51) scale(1.06) translate(-50 -50); }
+    .paused .tail { transform: translate(42 80) rotate(26) translate(-42 -80); }
+    .needs .head { transform: translate(66 62) rotate(-8) translate(-66 -62); }
+    .paused .head { transform: translate(66 62) rotate(6) translate(0 2.128) translate(-66 -62); }
+    .needs .earL { transform: translate(49 40) scale(1.12) translate(-49 -40); }
+    .paused .earL { transform: translate(49 40) scale(1 0.45) translate(-49 -40); }
+    .needs .earR { transform: translate(84 40) scale(1.12) translate(-84 -40); }
+    .paused .earR { transform: translate(84 40) scale(1 0.45) translate(-84 -40); }
+  </style>
+  <g class="body" transform="translate(52 55) scale(0.94) translate(-50 -50)">
+    <polygon class="md" points="44,58 66,62 62,86 42,86"/>
+    <g class="tail">
+      <polygon class="w" points="8,42 15,21 34,30"/>
+      <polygon class="m" points="8,42 34,30 42,52 52,84"/>
+      <polygon class="ml" points="8,42 52,84 24,84"/>
+      <polygon class="md" points="8,42 52,84 36,70"/>
+    </g>
+    <polygon class="w" points="52,58 68,62 76,56 74,86 54,86"/>
+    <polygon class="w2" points="68,62 76,56 74,86 66,86"/>
+    <path class="pleat" d="M62 70 L58 83 M68 68 L64 84"/>
+    <g class="head">
+      <g class="earL">
+        <polygon class="md" points="47,21 56,32 50,40"/>
+        <polygon class="d" points="47,21 50,40 41,47"/>
+      </g>
+      <g class="earR">
+        <polygon class="md" points="89,21 75,32 84,40"/>
+        <polygon class="d" points="89,21 84,40 92,47"/>
+      </g>
+      <polygon class="ml" points="40,48 56,32 68,62"/>
+      <polygon class="m" points="56,32 75,32 68,62"/>
+      <polygon class="md" points="75,32 92,48 68,62"/>
+      <use href="#eye" transform="translate(58 50) scale(2.1)"/>
+      <use href="#eye" transform="translate(78 50) scale(2.1)"/>
+    </g>
+  </g>
+</g>

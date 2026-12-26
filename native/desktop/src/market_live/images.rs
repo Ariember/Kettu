@@ -11,19 +11,15 @@ mod render;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 
-use gpui::{Context, Div, Image};
+use gpui::{Context, Div};
 use serde_json::{Value, json};
 
 use crate::Workbench;
 use crate::catalog::data::TileBrand;
 
 use self::decode::{DecodeKind, DecodedAsset, decode_market_data_url};
-use self::render::{
-    default_slot_for_kind, render_avatar_preview_strip, render_screenshots_section,
-    render_theme_preview_card,
-};
+use self::render::render_screenshots_section;
 
 #[allow(unused_imports)]
 pub(crate) use self::render::{
@@ -37,37 +33,9 @@ const MAX_IN_FLIGHT_BATCHES: usize = 2;
 const MAX_QUEUED_KEYS: usize = 48;
 const MAX_SCREENSHOTS_PER_LISTING: usize = 8;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
-pub(crate) enum AvatarPreviewState {
-    #[default]
-    Idle,
-    Working,
-    Needs,
-    Paused,
-    Done,
-}
-
-impl AvatarPreviewState {
-    fn as_wire(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Working => "working",
-            Self::Needs => "needs",
-            Self::Paused => "paused",
-            Self::Done => "done",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ImageSlot {
     Icon,
-    ThemeImage,
-    Avatar {
-        avatar_id: Option<String>,
-        state: AvatarPreviewState,
-    },
     Screenshot(usize),
 }
 
@@ -75,14 +43,8 @@ impl ImageSlot {
     fn decode_kind(&self) -> DecodeKind {
         match self {
             Self::Icon => DecodeKind::Icon,
-            Self::ThemeImage => DecodeKind::ThemeImage,
-            Self::Avatar { .. } => DecodeKind::AvatarPreview,
             Self::Screenshot(_) => DecodeKind::Screenshot,
         }
-    }
-
-    fn is_theme(&self) -> bool {
-        matches!(self, Self::ThemeImage)
     }
 
     fn to_wire_object(&self, id: &str, etag: Option<&str>) -> Value {
@@ -91,16 +53,6 @@ impl ImageSlot {
         match self {
             Self::Icon => {
                 map.insert("slot".into(), json!("icon"));
-            }
-            Self::ThemeImage => {
-                map.insert("slot".into(), json!("themeImage"));
-            }
-            Self::Avatar { avatar_id, state } => {
-                map.insert("slot".into(), json!("avatar"));
-                if let Some(av) = avatar_id {
-                    map.insert("avatarId".into(), json!(av));
-                }
-                map.insert("state".into(), json!(state.as_wire()));
             }
             Self::Screenshot(index) => {
                 map.insert("slot".into(), json!("screenshot"));
@@ -553,8 +505,7 @@ impl Workbench {
         }
     }
 
-    /// Resolves a tile image for `image_id` and item `kind` (`"agent-plugin"`, `"plugin"`,
-    /// `"theme"`, `"avatar-pack"`, etc.), queuing an asynchronous on-demand fetch if not yet cached.
+    /// Queues a fetch when the requested icon is not cached.
     /// Takes `&self` so card and row builders (`MarketEntryView`) can call it directly during render.
     pub(crate) fn resolve_market_tile_image(
         &self,
@@ -565,7 +516,7 @@ impl Workbench {
         if image_id.is_empty() || !market_tile_kind_supports_image(kind) {
             return None;
         }
-        let slot = default_slot_for_kind(kind);
+        let slot = ImageSlot::Icon;
         self.resolve_market_image_slot(image_id, slot, cx)
     }
 
@@ -579,10 +530,9 @@ impl Workbench {
         if image_id.is_empty() {
             return None;
         }
-        let is_theme = slot.is_theme();
         let key = ImageKey::new(image_id, slot);
         if let Some(asset) = self.live_market.images.touch_and_clone_asset(&key) {
-            return Some(ResolvedTileImage::from_asset(&asset, is_theme));
+            return Some(ResolvedTileImage::from_asset(&asset));
         }
         self.schedule_market_image_fetch(key, cx);
         None
@@ -613,74 +563,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         self.market_tile_sized(image_id, kind, fallback, if big { 64. } else { 40. }, cx)
-    }
-
-    /// Renders a tile for an explicit slot (e.g. a specific avatar character/state or `ThemeImage`).
-    #[allow(dead_code)]
-    pub(crate) fn market_tile_for_slot(
-        &self,
-        image_id: &str,
-        slot: ImageSlot,
-        fallback: TileBrand,
-        box_sz: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let resolved = self.resolve_market_image_slot(image_id, slot, cx);
-        render_market_tile_sized(resolved.as_ref(), fallback, box_sz, self.theme)
-    }
-
-    /// Renders the wide theme preview card (`themeImage`) for a community theme detail page.
-    #[allow(dead_code)]
-    pub(crate) fn render_market_theme_preview(
-        &self,
-        listing_id: &str,
-        narrow: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if listing_id.is_empty() {
-            return None;
-        }
-        let key = ImageKey::new(listing_id, ImageSlot::ThemeImage);
-        let asset = self.live_market.images.touch_and_clone_asset(&key);
-        if asset.is_none() {
-            self.schedule_market_image_fetch(key.clone(), cx);
-        }
-        let loading = self.live_market.images.is_loading(&key);
-        render_theme_preview_card(asset.as_ref(), loading, narrow, self.theme)
-    }
-
-    /// Renders a compact horizontal strip of sample avatar previews for an `avatar-pack` card/detail.
-    #[allow(dead_code)]
-    pub(crate) fn render_market_avatar_preview_strip(
-        &self,
-        listing_id: &str,
-        avatar_ids: &[String],
-        tile_sz: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if listing_id.is_empty() || avatar_ids.is_empty() {
-            return None;
-        }
-        let mut resolved: Vec<(String, Option<Arc<Image>>)> = Vec::new();
-        for avatar_id in avatar_ids.iter().take(4) {
-            let key = ImageKey::new(
-                listing_id,
-                ImageSlot::Avatar {
-                    avatar_id: Some(avatar_id.clone()),
-                    state: AvatarPreviewState::Idle,
-                },
-            );
-            let im = self
-                .live_market
-                .images
-                .touch_and_clone_asset(&key)
-                .map(|a| a.for_theme(self.theme.dark));
-            if im.is_none() {
-                self.schedule_market_image_fetch(key, cx);
-            }
-            resolved.push((avatar_id.clone(), im));
-        }
-        render_avatar_preview_strip(&resolved, tile_sz, self.theme)
     }
 
     /// Renders the responsive Screenshots section (`screenshots`) on a community listing detail page.
@@ -717,7 +599,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::ImageFormat;
+    use gpui::{Image, ImageFormat};
+    use std::sync::Arc;
 
     fn dummy_asset(bytes: usize) -> DecodedAsset {
         let img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![0; 8]));
@@ -769,7 +652,7 @@ mod tests {
     fn state_reset_increments_generation_and_clears_all_tables() {
         let mut state = State::default();
         let before = state.generation;
-        let k = ImageKey::new("theme001", ImageSlot::ThemeImage);
+        let k = ImageKey::new("listing", ImageSlot::Screenshot(0));
         state.insert_decoded(k.clone(), None, dummy_asset(2048));
         state
             .misses
@@ -785,8 +668,8 @@ mod tests {
     fn kind_filter_only_requests_visual_kinds() {
         assert!(market_tile_kind_supports_image("agent-plugin"));
         assert!(market_tile_kind_supports_image("plugin"));
-        assert!(market_tile_kind_supports_image("theme"));
-        assert!(market_tile_kind_supports_image("avatar-pack"));
+        assert!(!market_tile_kind_supports_image("theme"));
+        assert!(!market_tile_kind_supports_image("avatar-pack"));
         assert!(!market_tile_kind_supports_image("skill"));
         assert!(!market_tile_kind_supports_image("workflow"));
         assert!(!market_tile_kind_supports_image("mcp"));
@@ -806,9 +689,9 @@ mod tests {
     #[test]
     fn byte_budget_evicts_lru_entries() {
         let mut state = State::default();
-        let k1 = ImageKey::new("theme-1", ImageSlot::ThemeImage);
-        let k2 = ImageKey::new("theme-2", ImageSlot::ThemeImage);
-        let k3 = ImageKey::new("theme-3", ImageSlot::ThemeImage);
+        let k1 = ImageKey::new("listing-1", ImageSlot::Screenshot(0));
+        let k2 = ImageKey::new("listing-2", ImageSlot::Screenshot(0));
+        let k3 = ImageKey::new("listing-3", ImageSlot::Screenshot(0));
         let half = (MAX_CACHE_BYTES / 2) + 1024;
         state.insert_decoded(k1.clone(), None, dummy_asset(half));
         state.insert_decoded(k2.clone(), None, dummy_asset(half));

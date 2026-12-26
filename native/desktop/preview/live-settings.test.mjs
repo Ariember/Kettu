@@ -1299,13 +1299,12 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         deferred: 0,
         names: 'Review, Update',
         failed: false,
-        inventory: { skills: [], workflows: [], themes: [] },
+        inventory: { skills: [], workflows: [] },
         byKind: {
           plugins: { attention: 1, updates: 1 },
           skills: { attention: 0, updates: 0 },
           mcp: { attention: 0, updates: 0 },
           workflows: { attention: 0, updates: 0 },
-          themes: { attention: 0, updates: 0 },
         },
       }
       assert.deepEqual((await invoke(passive)).data, expected)

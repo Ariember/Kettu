@@ -7,8 +7,7 @@ use gpui_component::{
 };
 
 use super::kit::{
-    BotPalette, action_btn, agent_display_name, bot_avatar_box, chip_btn, kettu_checkbox,
-    pill_badge, surface_card,
+    BotPalette, action_btn, agent_display_name, chip_btn, kettu_checkbox, pill_badge, surface_card,
 };
 use crate::{
     Page, Workbench,
@@ -400,7 +399,7 @@ impl Workbench {
                                 this.pages.bots.palette = pal;
                                 cx.notify();
                             }))
-                            .child(bot_avatar_box(pal, trimmed_name, 22.0, t))
+                            .child(render_origami_tile(self.pages.bots.preset, pal, 22.0, t))
                             .child(
                                 div()
                                     .text_size(px(12.0))

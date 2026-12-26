@@ -9,8 +9,8 @@ use crate::{
     links::{Engine, IdleDetach, OpenLinksIn},
     settings::controls::{
         card, css_shadow, first_group_head, ghost_btn, group_head, inline_select_menu, page_header,
-        secondary_btn, segmented_small, segmented_when, select_trigger, setting_block_row,
-        setting_row, switch_btn,
+        secondary_btn, segmented, segmented_small, select_trigger, setting_block_row, setting_row,
+        switch_btn,
     },
     ui::{Theme, col, icon, row},
 };
@@ -392,14 +392,12 @@ fn links(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 "Where links in agent replies open. Choose Ask to confirm each link unless you remember a site.",
                 "智能体回复中的链接在哪里打开。选择“每次询问”后，打开未记住的站点时都会先询问。",
             )),
-            segmented_when(
-                t, "seg-open-links-in", this.settings.browser_open_links_in,
+            segmented(
+                t, "seg-open-links-in", this.settings.browser_open_links_in.desktop_destination(),
                 &[
                     (OpenLinksIn::Browser, browser),
-                    (OpenLinksIn::Session, t.setting("browser.openLinksIn.session")),
                     (OpenLinksIn::Ask, t.setting("browser.openLinksIn.ask")),
                 ],
-                |mode| mode != OpenLinksIn::Session,
                 cx,
                 |this, mode, _, cx| {
                     this.settings.browser_open_links_in = mode;
@@ -468,7 +466,7 @@ impl Workbench {
                             .text_color(t.c("shell-muted"))
                             .child(
                                 if session {
-                                    t.setting("browser.openLinksIn.session")
+                                    t.setting("browser.openLinksIn.ask")
                                 } else {
                                     browser
                                 }

@@ -617,7 +617,7 @@ impl Workbench {
         let Some(payload) = request_payload(&action) else {
             return;
         };
-        // The toolbar probes once per connection. Opening the panel always
+        // Probe once per connection. Opening the panel always
         // refreshes explicitly, including after a failed background probe.
         if matches!(action, Action::Overview) {
             self.session_browser.overview_requested = true;
@@ -646,6 +646,7 @@ impl Workbench {
             return;
         }
         self.session_browser.open_row = Some(row_id);
+        self.focus.focus(window, cx);
         self.session_browser.picker_tabs.clear();
         self.session_browser.error = None;
         self.request_session_browser(row_id, Action::Overview, cx);

@@ -28,6 +28,40 @@ pub(crate) struct HeaderEdges {
     pub(crate) captioned: bool,
 }
 
+const TOOL_SIZE: f32 = 28.;
+const TOOL_GAP: f32 = 2.;
+
+// The panel toggle moves between the session and tab headers without moving on screen.
+pub(crate) fn header_right_padding(captioned: bool) -> f32 {
+    const RIGHT: f32 = 12.;
+    const GAP_BEFORE_CAPTION: f32 = 10.;
+    if captioned {
+        RIGHT + GAP_BEFORE_CAPTION + CAPTION_ROOM
+    } else {
+        RIGHT
+    }
+}
+
+fn shortcut_slots(room: f32, fixed: usize) -> usize {
+    // Keep the title and a draggable strip even when tools collapse into the panel.
+    const TITLE_RESERVE: f32 = 150.;
+    const DRAG_ROOM: f32 = 48.;
+    let slots = ((room - TITLE_RESERVE - DRAG_ROOM) / (TOOL_SIZE + TOOL_GAP)) as usize;
+    slots.saturating_sub(fixed)
+}
+
+#[cfg(test)]
+#[test]
+fn session_header_reserves_drag_space_and_fixed_controls_before_shortcuts() {
+    // A panel toggle and two shortcuts fit at 288px. A split adds a close button.
+    assert_eq!(shortcut_slots(288., 1), 2);
+    assert_eq!(shortcut_slots(287., 1), 1);
+    assert_eq!(shortcut_slots(288., 2), 1);
+    assert_eq!(shortcut_slots(257., 2), 0);
+    assert_eq!(shortcut_slots(100., 1), 0);
+    assert_eq!(shortcut_slots(258., 0), 2);
+}
+
 pub(super) fn button(
     id: &'static str,
     name: &'static str,
@@ -44,18 +78,18 @@ fn icon_button(
     t: Theme,
     size: f32,
 ) -> Stateful<Div> {
-    row()
-        .when(
-            matches!(
-                id,
-                "close-side-panel" | "add-pane" | "toggle-panel" | "expand-pane"
-            ),
-            |d| ui::test_target(d, id),
-        )
+    tool_button(id, label, t)
+        .hover(|s| s.bg(t.c("shell-hover")))
+        .active(|s| s.bg(t.c("shell-select")))
+        .child(icon(name, size, t.c("shell-muted")))
+}
+
+fn tool_button(id: &'static str, label: &'static str, t: Theme) -> Stateful<Div> {
+    ui::test_target(row(), id)
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .size(px(28.))
+        .size(px(TOOL_SIZE))
         .flex_shrink_0()
         .justify_center()
         .rounded(px(8.))
@@ -63,10 +97,7 @@ fn icon_button(
         .focusable()
         .tab_stop(true)
         .focus_visible(|style| style.bg(t.c("control-on-tint")))
-        .hover(|s| s.bg(t.c("shell-hover")))
-        .active(|s| s.bg(t.c("shell-select")))
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        .child(icon(name, size, t.c("shell-muted")))
 }
 
 impl Render for Workbench {
@@ -900,14 +931,14 @@ impl Workbench {
         let focused = index == self.active;
         let renaming = self.overlay == Some(crate::actions::Overlay::Rename(index, true));
         let session = &self.sessions[index];
-        let pane = focused.then_some(self.pane).flatten();
-        let left_pad = self.header_left_padding(cornered, if width < 480. { 12. } else { 20. });
+        let left_pad = self.header_left_padding(cornered, if width < 480. { 14. } else { 20. });
+        let right_pad = header_right_padding(captioned);
         let mut head = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .gap(px(6.))
             .pl(px(left_pad))
-            .pr(px(12.));
+            .pr(px(right_pad));
         if let Some(live) = &self.live {
             if let Some(code) = self.live_reason(index) {
                 let failed = live.error.is_some()
@@ -1021,7 +1052,7 @@ impl Workbench {
         }
         head = head.child(
             div()
-                .min_w(px(6.))
+                .min_w(px(12.))
                 .flex_1()
                 .h_full()
                 .when(focused, |bar| {
@@ -1034,58 +1065,7 @@ impl Workbench {
                     )
                 }),
         );
-        head = head.children(self.render_session_browser_header_button(index, width, cx));
-        if !session.messages.is_empty() || !session.project.is_empty() {
-            head = head
-                .child(
-                    button("session-board", Pane::Board.icon(), Pane::Board.label(t), t)
-                        .when(self.board_is_open(index), |b| b.bg(t.c("shell-select")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_split(index, window, cx);
-                            this.toggle_board(None, window, cx);
-                        })),
-                )
-                .child(
-                    button("show-files", Pane::Files.icon(), Pane::Files.label(t), t)
-                        .when(pane == Some(Pane::Files), |b| b.bg(t.c("shell-select")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_split(index, window, cx);
-                            this.toggle_tab(Pane::Files, window, cx);
-                        })),
-                );
-        }
-        if self.split.is_split() {
-            head = head.child(
-                button(
-                    "close-pane",
-                    "Cancel01Icon",
-                    t.tr("Close pane", "关闭窗格"),
-                    t,
-                )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.close_split(index, window, cx)),
-                ),
-            );
-        }
-        if pane.is_none() {
-            head = head.child(
-                button(
-                    "toggle-panel",
-                    "SidebarRightIcon",
-                    t.tr("Open side panel", "打开侧面板"),
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus_split(index, window, cx);
-                    if this.pane.is_none() {
-                        this.toggle_panel(window, cx);
-                    }
-                })),
-            );
-        }
-        if captioned {
-            head = head.child(div().w(px(CAPTION_ROOM)).flex_shrink_0());
-        }
+        head = head.child(self.session_header_tools(index, width - left_pad - right_pad, cx));
         #[cfg(feature = "visual-tests")]
         let head = if focused && !session.messages.is_empty() {
             head.on_children_prepainted(move |bounds, _, _| {
@@ -1097,6 +1077,122 @@ impl Workbench {
             head
         };
         head.into_any_element()
+    }
+
+    pub(crate) fn session_header_tools(
+        &self,
+        index: usize,
+        room: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let session = &self.sessions[index];
+        let pane = (index == self.active).then_some(self.pane).flatten();
+        let split = self.split.is_split();
+        let slots = shortcut_slots(room, usize::from(split) + usize::from(pane.is_none()));
+        let fill = ui::motion::GlideFill::default();
+        let tool = |id: &'static str,
+                    glyph: &'static str,
+                    label: &'static str,
+                    pressed: Option<bool>,
+                    cx: &mut Context<Self>| {
+            let selected = pressed == Some(true);
+            let key = (index, id);
+            let ink = if selected {
+                "text-primary"
+            } else {
+                "pane-muted"
+            };
+            tool_button(id, label, t)
+                .group("header-tool")
+                .when_some(pressed, |d, value| d.aria_toggled(value.into()))
+                .relative()
+                .when(selected, |d| d.bg(t.c("bg-selected")))
+                .active(|s| s.bg(t.c("bg-selected")))
+                .on_hover(cx.listener(move |this, &over, _, cx| {
+                    if over || this.header_hover == Some(key) {
+                        this.header_hover = over.then_some(key);
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    icon(glyph, 16., t.c(ink))
+                        .group_hover("header-tool", |s| s.text_color(t.c("text-primary"))),
+                )
+                .when(self.header_hover == Some(key), |d| d.child(fill.target()))
+        };
+        let mut tools = row()
+            .id(("header-tools", index))
+            .relative()
+            .flex_none()
+            .gap(px(TOOL_GAP))
+            .child(fill.layer(ui::motion::Fill::Rail, t));
+        if !session.is_draft() || !session.project.is_empty() {
+            let board = session.live.source.origin.as_deref() != Some("subagent")
+                && !self.is_remote_workspace();
+            if board && slots > 0 {
+                tools = tools.child(
+                    tool(
+                        "session-board",
+                        Pane::Board.icon(),
+                        Pane::Board.label(t),
+                        Some(self.board_is_open(index)),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_split(index, window, cx);
+                        this.toggle_board(None, window, cx);
+                    })),
+                );
+            }
+            if slots > usize::from(board) {
+                tools = tools.child(
+                    tool(
+                        "show-files",
+                        Pane::Files.icon(),
+                        Pane::Files.label(t),
+                        Some(pane == Some(Pane::Files)),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_split(index, window, cx);
+                        this.toggle_tab(Pane::Files, window, cx);
+                    })),
+                );
+            }
+        }
+        if split {
+            tools = tools.child(
+                tool(
+                    "close-pane",
+                    "Cancel01Icon",
+                    t.tr("Close pane", "关闭窗格"),
+                    None,
+                    cx,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.close_split(index, window, cx)),
+                ),
+            );
+        }
+        if pane.is_none() {
+            tools = tools.child(
+                tool(
+                    "toggle-panel",
+                    "SidebarRightIcon",
+                    t.tr("Open side panel", "打开侧边面板"),
+                    None,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_split(index, window, cx);
+                    if this.pane.is_none() {
+                        this.toggle_panel(window, cx);
+                    }
+                })),
+            );
+        }
+        tools
     }
 
     pub(crate) fn chat(

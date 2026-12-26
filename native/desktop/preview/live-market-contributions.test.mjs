@@ -331,13 +331,17 @@ export async function verifyLiveMarketContributions({ MarketContributions }) {
   assertNoCanaries(cardErr, 'linkCard error')
   linkCardMode = 'ready'
 
-  // 5. plugins.resources: all 4 kinds + single kind + older-host fallback.
+  // Plugin resources expose supported kinds only, including on older hosts.
   const allRes = await contrib.handle(0, 15, { action: 'contributions.resources' })
   assert.equal(allRes.supported, true)
   assert.equal(allRes.commands.length, 1)
   assert.equal(allRes.commands[0].qualifiedCommand, '/triage')
   assert.equal(allRes.roles.length, 1)
-  assert.equal(allRes.themes.length, 1)
+  assert.ok(!('themes' in allRes))
+  await assert.rejects(
+    contrib.handle(0, 15, { action: 'contributions.resources', kind: 'themes' }),
+    { code: 'invalid_request' },
+  )
   assert.equal(allRes.templates.length, 1)
 
   const cmdOnly = await contrib.handle(0, 16, {

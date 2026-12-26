@@ -16,8 +16,11 @@ pub(super) async fn fresh(
     view: &Entity<Workbench>,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
+    let toggle = bounds("toggle-panel")?.center();
     hit("toggle-panel", cx).await?;
     frame(path, "surfaces", cx).await?;
+    assert_eq!(bounds("close-side-panel")?.center(), toggle);
+    assert!(bounds("surface-browser").is_err());
     check(
         view,
         cx,

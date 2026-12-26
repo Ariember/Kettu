@@ -27,6 +27,19 @@ fn test_theme() -> Theme {
     }
 }
 
+#[test]
+fn thread_code_tracks_prose_code_preference_and_zoom() {
+    let mut t = test_theme();
+    let mut settings = Settings::default();
+    settings.sync_typography_to_theme(&mut t);
+    assert_eq!(super::markdown::thread_code_size(t, &settings), 11.5);
+    settings.text_size = 17;
+    settings.code_size = 13;
+    settings.zoom_pct = 150;
+    settings.sync_typography_to_theme(&mut t);
+    assert_eq!(super::markdown::thread_code_size(t, &settings), 21.75);
+}
+
 fn links(doc: &CachedMarkdown) -> Vec<&str> {
     doc.blocks
         .iter()

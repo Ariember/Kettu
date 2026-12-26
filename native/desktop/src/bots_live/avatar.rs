@@ -1,18 +1,16 @@
 //! Bot avatar presets (12 origami animals), monogram rendering, bounded raster + safe SVG
 //! decoding, 5-state expression tracking, and background-thread cropped image compression.
 pub(crate) mod crop;
+mod figure;
 pub(crate) mod picker;
 pub(crate) mod state;
 pub(crate) mod svg;
 
 use std::sync::Arc;
 
-use gpui::{Div, FontWeight, Image, PathBuilder, SharedString, div, point, prelude::*, px};
+use gpui::{Div, FontWeight, Image, SharedString, div, prelude::*, px};
 
-use crate::{
-    pages::kit::{BotPalette, px_val},
-    ui::Theme,
-};
+use crate::{pages::kit::BotPalette, ui::Theme};
 
 use super::LiveBotAvatar;
 
@@ -21,6 +19,7 @@ pub(crate) use self::{
         AvatarCrop, compress_avatar_file_with_crop, decode_avatar_data_url_with_options,
         load_crop_preview_image,
     },
+    figure::render_origami_tile,
     picker::{
         AvatarCropHost, AvatarCropModalState, AvatarStatePreview, AvatarStatePreviewHost,
         render_avatar_crop_modal, render_avatar_state_bar,
@@ -31,7 +30,7 @@ pub(crate) use self::{
     svg::palette_tint_hex,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum BotPreset {
     Whale,
     #[default]
@@ -116,127 +115,6 @@ impl BotPreset {
     }
 }
 
-/// Origami facets (normalized 0..1 triangle lists with opacity) for each of the 12 animals.
-fn preset_facets(preset: BotPreset) -> &'static [([(f32, f32); 3], f32)] {
-    match preset {
-        BotPreset::Fox => &[
-            ([(0.16, 0.36), (0.28, 0.12), (0.44, 0.30)], 0.28),
-            ([(0.84, 0.36), (0.72, 0.12), (0.56, 0.30)], 0.34),
-            ([(0.18, 0.38), (0.50, 0.86), (0.82, 0.38)], 0.22),
-            ([(0.34, 0.56), (0.50, 0.86), (0.66, 0.56)], 0.30),
-        ],
-        BotPreset::Whale => &[
-            ([(0.14, 0.56), (0.46, 0.26), (0.76, 0.56)], 0.26),
-            ([(0.14, 0.56), (0.76, 0.56), (0.48, 0.78)], 0.32),
-            ([(0.70, 0.52), (0.88, 0.26), (0.84, 0.58)], 0.34),
-            ([(0.72, 0.56), (0.88, 0.76), (0.62, 0.68)], 0.22),
-        ],
-        BotPreset::Elephant => &[
-            ([(0.12, 0.34), (0.36, 0.20), (0.34, 0.64)], 0.30),
-            ([(0.88, 0.34), (0.64, 0.20), (0.66, 0.64)], 0.24),
-            ([(0.32, 0.24), (0.68, 0.24), (0.50, 0.74)], 0.28),
-            ([(0.44, 0.58), (0.56, 0.58), (0.50, 0.88)], 0.34),
-        ],
-        BotPreset::Penguin => &[
-            ([(0.50, 0.14), (0.24, 0.78), (0.76, 0.78)], 0.28),
-            ([(0.50, 0.30), (0.34, 0.78), (0.66, 0.78)], 0.16),
-            ([(0.24, 0.44), (0.14, 0.66), (0.32, 0.64)], 0.34),
-            ([(0.76, 0.44), (0.86, 0.66), (0.68, 0.64)], 0.34),
-        ],
-        BotPreset::Rabbit => &[
-            ([(0.26, 0.44), (0.30, 0.10), (0.44, 0.40)], 0.32),
-            ([(0.74, 0.44), (0.70, 0.10), (0.56, 0.40)], 0.26),
-            ([(0.24, 0.46), (0.76, 0.46), (0.50, 0.84)], 0.24),
-        ],
-        BotPreset::Bear => &[
-            ([(0.16, 0.26), (0.32, 0.14), (0.38, 0.34)], 0.34),
-            ([(0.84, 0.26), (0.68, 0.14), (0.62, 0.34)], 0.34),
-            ([(0.20, 0.36), (0.80, 0.36), (0.50, 0.82)], 0.24),
-            ([(0.34, 0.52), (0.66, 0.52), (0.50, 0.76)], 0.30),
-        ],
-        BotPreset::Owl => &[
-            ([(0.18, 0.22), (0.34, 0.14), (0.42, 0.34)], 0.34),
-            ([(0.82, 0.22), (0.66, 0.14), (0.58, 0.34)], 0.34),
-            ([(0.22, 0.34), (0.50, 0.86), (0.78, 0.34)], 0.24),
-            ([(0.42, 0.48), (0.58, 0.48), (0.50, 0.64)], 0.36),
-        ],
-        BotPreset::Lion => &[
-            ([(0.50, 0.12), (0.16, 0.46), (0.84, 0.46)], 0.24),
-            ([(0.16, 0.46), (0.50, 0.86), (0.84, 0.46)], 0.30),
-            ([(0.28, 0.32), (0.72, 0.32), (0.50, 0.72)], 0.26),
-        ],
-        BotPreset::Turtle => &[
-            ([(0.20, 0.58), (0.50, 0.24), (0.80, 0.58)], 0.32),
-            ([(0.24, 0.58), (0.76, 0.58), (0.50, 0.76)], 0.24),
-            ([(0.74, 0.48), (0.90, 0.44), (0.82, 0.62)], 0.30),
-        ],
-        BotPreset::Snail => &[
-            ([(0.16, 0.74), (0.84, 0.74), (0.70, 0.54)], 0.24),
-            ([(0.24, 0.56), (0.46, 0.24), (0.66, 0.56)], 0.34),
-            ([(0.34, 0.56), (0.48, 0.36), (0.58, 0.56)], 0.22),
-        ],
-        BotPreset::Bat => &[
-            ([(0.08, 0.36), (0.36, 0.42), (0.28, 0.72)], 0.34),
-            ([(0.92, 0.36), (0.64, 0.42), (0.72, 0.72)], 0.34),
-            ([(0.34, 0.26), (0.50, 0.78), (0.66, 0.26)], 0.26),
-        ],
-        BotPreset::Lamb => &[
-            ([(0.14, 0.40), (0.34, 0.28), (0.32, 0.58)], 0.28),
-            ([(0.86, 0.40), (0.66, 0.28), (0.68, 0.58)], 0.28),
-            ([(0.26, 0.26), (0.74, 0.26), (0.50, 0.82)], 0.24),
-            ([(0.36, 0.20), (0.64, 0.20), (0.50, 0.38)], 0.34),
-        ],
-    }
-}
-
-pub(crate) fn render_origami_tile(
-    preset: BotPreset,
-    palette: BotPalette,
-    size_px: f32,
-    t: Theme,
-) -> Div {
-    let (bg, fg) = palette.colors(t);
-    let radius = (size_px * 0.28).round();
-    div()
-        .relative()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(size_px))
-        .h(px(size_px))
-        .rounded(px(radius))
-        .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.20))
-        .overflow_hidden()
-        .child(
-            gpui::canvas(
-                move |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let ox = px_val(bounds.origin.x);
-                    let oy = px_val(bounds.origin.y);
-                    let w = px_val(bounds.size.width);
-                    let h = px_val(bounds.size.height);
-                    for (pts, alpha) in preset_facets(preset) {
-                        let mut b = PathBuilder::fill();
-                        b.move_to(point(px(ox + w * pts[0].0), px(oy + h * pts[0].1)));
-                        b.line_to(point(px(ox + w * pts[1].0), px(oy + h * pts[1].1)));
-                        b.line_to(point(px(ox + w * pts[2].0), px(oy + h * pts[2].1)));
-                        b.close();
-                        if let Ok(path) = b.build() {
-                            window.paint_path(path, fg.opacity(*alpha));
-                        }
-                    }
-                },
-            )
-            .size_full()
-            .absolute()
-            .top_0()
-            .left_0(),
-        )
-}
-
 pub(crate) fn render_monogram_tile(palette: BotPalette, text: &str, size_px: f32, t: Theme) -> Div {
     let (bg, fg) = palette.colors(t);
     let radius = (size_px * 0.28).round();
@@ -278,11 +156,20 @@ pub(crate) fn render_bot_avatar(
     size_px: f32,
     t: Theme,
 ) -> Div {
-    render_bot_avatar_with_state(avatar, name, raster, None, size_px, t)
+    render_bot_avatar_with_state(
+        avatar,
+        name,
+        raster,
+        BotAvatarExpressionState::Idle,
+        false,
+        size_px,
+        t,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use gpui::point;
     use std::collections::BTreeMap;
 
     use super::{
@@ -308,7 +195,6 @@ mod tests {
         assert_eq!(BotPreset::ALL.len(), 12);
         for preset in BotPreset::ALL {
             assert_eq!(BotPreset::from_wire(preset.as_wire()), preset);
-            assert!(!preset_facets(preset).is_empty());
         }
         assert_eq!(BotPreset::from_wire("architect"), BotPreset::Fox);
         assert_eq!(BotPreset::from_wire("sentinel"), BotPreset::Penguin);

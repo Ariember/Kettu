@@ -1,6 +1,7 @@
 //! These are the exact service responses from an isolated profile using
 //! two bundled themes. No user profile, network or installer is touched.
 use super::*;
+use crate::Page;
 use std::sync::OnceLock;
 
 fn fixtures() -> &'static Value {
@@ -97,7 +98,6 @@ pub(crate) struct Demo {
     page: Page,
     overlay: Option<crate::actions::Overlay>,
     history: Option<crate::actions::History>,
-    market: (MarketSubView, MarketSpace, InstalledFilter),
 }
 
 impl Demo {
@@ -111,11 +111,6 @@ impl Demo {
             page: app.page,
             overlay: app.overlay,
             history: None,
-            market: (
-                app.catalog.market_view.clone(),
-                app.catalog.market_space,
-                app.catalog.installed_filter,
-            ),
         }
     }
 
@@ -255,16 +250,12 @@ impl Demo {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
+        app.hide_theme_library();
         app.page = self.page;
         app.overlay = self.overlay;
         if let Some(history) = self.history {
             app.history = history;
         }
-        (
-            app.catalog.market_view,
-            app.catalog.market_space,
-            app.catalog.installed_filter,
-        ) = self.market;
         app.focus.focus(window, cx);
         app.settings.color_theme = self.id;
         app.settings.theme_mix = self.mix;

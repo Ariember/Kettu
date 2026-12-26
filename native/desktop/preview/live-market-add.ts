@@ -2,10 +2,10 @@
 // Aligns with upstream SmartAddDialog (add-dialogs.tsx + market-add-host.tsx) and
 // ImportFromAgentsDialog (import-dialog.tsx + @shared/marketplace-import):
 // - Multi-kind GitHub/URL and Local folder/file/.zip discovery across plugins, skills,
-//   MCP bundles (.mcpb), MCP servers, themes, workflows, and avatar packs.
-// - Direct workflow & avatar-pack installation for staged valid handles; other kinds
+//   MCP bundles (.mcpb), MCP servers and workflows.
+// - Direct workflow installation for staged valid handles. Other kinds
 //   hand off to their existing native GPUI flows (plugin consent preview, skill preview,
-//   local .mcpb bundle installer, manual MCP paste/review, theme installer).
+//   local .mcpb bundle installer and manual MCP paste/review).
 // - Unified "Import from your agents" scan & batch import combining external MCP servers
 //   (through LiveMcpInstall.approve on local host) and external agent skills.
 
@@ -37,7 +37,6 @@ import { PreviewError, toSafeErrorCode } from './protocol'
 const ITEM_HANDLE_RE = /^additem_[0-9a-f]{32}$/
 const AGENT_MCP_HANDLE_RE = /^agtmcp_[0-9a-f]{32}$/
 const AGENT_SKILL_HANDLE_RE = /^agtskill_[0-9a-f]{32}$/
-const THEME_REPLACE_TOKEN_RE = /^[0-9A-Fa-f-]{36}$/
 const NO_SKILLS_EDIT_RE = /Unknown setting "marketplace\.skillsEdit"/
 const MAX_LOCAL_SERVER_JSON_BYTES = 131_072
 
@@ -50,23 +49,19 @@ const MAX_DESC_CHARS = 1_024
 const MAX_PROBLEM_CHARS = 1_024
 const MAX_STAGED_HANDLES = 512
 
-const VALID_KINDS = new Set<PublishableKind>([
-  'agent-plugin',
-  'skill',
-  'mcp-server',
-  'theme',
-  'workflow',
-  'avatar-pack',
-])
+const VALID_KINDS = new Set<PublishableKind>(['agent-plugin', 'skill', 'mcp-server', 'workflow'])
+
+export function isDesktopMarketKind(
+  kind: unknown,
+): kind is Exclude<PublishableKind, 'theme' | 'avatar-pack'> {
+  return VALID_KINDS.has(kind as PublishableKind)
+}
 
 const ACTION_KEYS: Record<string, ReadonlySet<string>> = {
   'add.inspectGithub': new Set(['action', 'url']),
   'add.inspectLocal': new Set(['action', 'path']),
   'add.releaseLocal': new Set(['action']),
-  'add.installTheme': new Set(['action', 'handle', 'use']),
-  'add.replaceTheme': new Set(['action', 'token']),
   'add.installWorkflow': new Set(['action', 'handle']),
-  'add.installAvatarPack': new Set(['action', 'handle']),
   'add.prepareLocalMcp': new Set(['action', 'handle']),
   'add.importAgentsScan': new Set(['action']),
   'add.importAgentsApply': new Set(['action', 'mcpHandles', 'skillHandles']),
@@ -81,13 +76,6 @@ export interface WireAddInspectSummary {
   tools: number
   views: number
   permissionsCount: number
-  format: number | null
-  modes: string[]
-  options: number
-  hasFonts: boolean
-  hasCss: boolean
-  swatchBg: string | null
-  swatchFg: string | null
   steps: number
   waits: number
   fileCount: number | null
@@ -439,18 +427,6 @@ function projectSummary(summary: MarketInspectSummary | undefined): WireAddInspe
     tools: typeof raw.tools === 'number' && Number.isFinite(raw.tools) ? Math.max(0, raw.tools) : 0,
     views: typeof raw.views === 'number' && Number.isFinite(raw.views) ? Math.max(0, raw.views) : 0,
     permissionsCount: Array.isArray(raw.permissions) ? raw.permissions.length : 0,
-    format: raw.format === 1 || raw.format === 2 ? raw.format : null,
-    modes: Array.isArray(raw.modes)
-      ? raw.modes.filter((m): m is 'light' | 'dark' => m === 'light' || m === 'dark')
-      : [],
-    options:
-      typeof raw.options === 'number' && Number.isFinite(raw.options)
-        ? Math.max(0, raw.options)
-        : 0,
-    hasFonts: raw.hasFonts === true,
-    hasCss: raw.hasCss === true,
-    swatchBg: safeToken(raw.swatch?.bg, 40),
-    swatchFg: safeToken(raw.swatch?.fg, 40),
     steps: typeof raw.steps === 'number' && Number.isFinite(raw.steps) ? Math.max(0, raw.steps) : 0,
     waits: typeof raw.waits === 'number' && Number.isFinite(raw.waits) ? Math.max(0, raw.waits) : 0,
     fileCount:
@@ -495,7 +471,6 @@ export class MarketAdd {
   private readonly stagedItems = new Map<string, StagedInspectItem>()
   private readonly stagedAgentMcp = new Map<string, StagedAgentMcp>()
   private readonly stagedAgentSkills = new Map<string, StagedAgentSkill>()
-  private readonly stagedThemeReplaceTokens = new Map<string, string>()
   private pendingUnpackedReleasePath: string | null = null
 
   constructor(
@@ -540,7 +515,6 @@ export class MarketAdd {
     this.stagedItems.clear()
     this.stagedAgentMcp.clear()
     this.stagedAgentSkills.clear()
-    this.stagedThemeReplaceTokens.clear()
     await this.releasePendingLocalCopy()
     await this.writeChain
   }
@@ -552,8 +526,9 @@ export class MarketAdd {
   ): WireAddInspectItem[] {
     this.stagedItems.clear()
     const out: WireAddInspectItem[] = []
-    for (const item of rawItems.slice(0, MAX_INSPECT_ITEMS)) {
-      if (!item || !VALID_KINDS.has(item.kind)) continue
+    for (const item of rawItems) {
+      if (out.length >= MAX_INSPECT_ITEMS) break
+      if (!item || !isDesktopMarketKind(item.kind)) continue
       const githubUrl =
         sourceKind === 'github'
           ? typeof item.githubUrl === 'string' && parseGithubInput(item.githubUrl)
@@ -664,117 +639,6 @@ export class MarketAdd {
     }
   }
 
-  private async handleInstallTheme(handle: string, use: boolean): Promise<unknown> {
-    if (!ITEM_HANDLE_RE.test(handle)) throw new PreviewError('invalid_request')
-    const staged = this.stagedItems.get(handle)
-    if (!staged || staged.kind !== 'theme') throw new PreviewError('not_found')
-
-    const res =
-      staged.sourceKind === 'github'
-        ? staged.githubUrl
-          ? await this.ctx.port.request('market.installGithubTheme', {
-              url: staged.githubUrl,
-              use,
-            })
-          : (() => {
-              throw new PreviewError('invalid_request')
-            })()
-        : staged.localPath
-          ? await this.ctx.port.request('market.installLocalTheme', {
-              path: staged.localPath,
-              use,
-            })
-          : (() => {
-              throw new PreviewError('invalid_request')
-            })()
-
-    if (res.status === 'installed') {
-      return {
-        action: 'add.installTheme',
-        status: 'installed',
-        id: res.id,
-        name: staged.name,
-      }
-    }
-    if (res.status === 'conflict') {
-      const name = sanitizeText(res.name, MAX_DISPLAY_CHARS) || staged.name
-      const installedName = sanitizeText(res.installedName, MAX_DISPLAY_CHARS) || name
-      if (THEME_REPLACE_TOKEN_RE.test(res.token)) {
-        if (this.stagedThemeReplaceTokens.size >= 32) {
-          const oldest = this.stagedThemeReplaceTokens.keys().next().value
-          if (oldest) this.stagedThemeReplaceTokens.delete(oldest)
-        }
-        this.stagedThemeReplaceTokens.set(res.token, name)
-      }
-      return {
-        action: 'add.installTheme',
-        status: 'conflict',
-        token: res.token,
-        name,
-        installedName,
-        canReplace: Boolean(this.settings?.themes),
-      }
-    }
-    if (res.status === 'cancelled') {
-      return {
-        action: 'add.installTheme',
-        status: 'cancelled',
-        name: staged.name,
-      }
-    }
-    const err = res.error
-    return {
-      action: 'add.installTheme',
-      status: 'failed',
-      name: staged.name,
-      issue: err.code,
-      requiredVersion: err.code === 'newer-kettu' ? err.version : null,
-    }
-  }
-
-  private async handleReplaceTheme(token: string): Promise<unknown> {
-    if (!THEME_REPLACE_TOKEN_RE.test(token)) throw new PreviewError('invalid_request')
-    const name = this.stagedThemeReplaceTokens.get(token)
-    if (!name) throw new PreviewError('not_found')
-    const themes = this.settings?.themes
-    if (!themes) throw new PreviewError('operation_restricted')
-    this.stagedThemeReplaceTokens.delete(token)
-
-    // Sync generation without passing `icons` so LiveThemes keeps its registered icon names.
-    const state = (await themes.handle({ action: 'themeState' })) as {
-      manifest?: { generation?: number }
-    }
-    const generation = state?.manifest?.generation
-    if (typeof generation !== 'number' || !Number.isFinite(generation)) {
-      throw new PreviewError('request_failed')
-    }
-    const replaced = (await themes.handle({
-      action: 'themeReplace',
-      token,
-      confirmed: true,
-      generation,
-    })) as {
-      manifest?: unknown
-      issue?: string
-      requiredVersion?: string
-    }
-    if (replaced?.manifest) {
-      return {
-        action: 'add.replaceTheme',
-        status: 'installed',
-        name,
-      }
-    }
-    return {
-      action: 'add.replaceTheme',
-      status: 'failed',
-      name,
-      issue: typeof replaced?.issue === 'string' ? replaced.issue : 'request_failed',
-      requiredVersion:
-        typeof replaced?.requiredVersion === 'string' ? replaced.requiredVersion : null,
-    }
-  }
-
   private async handlePrepareLocalMcp(handle: string): Promise<unknown> {
     if (!ITEM_HANDLE_RE.test(handle)) throw new PreviewError('invalid_request')
     const staged = this.stagedItems.get(handle)
@@ -834,33 +698,6 @@ export class MarketAdd {
       action: 'add.installWorkflow',
       id: entry.id,
       name: staged.name,
-    }
-  }
-
-  private async handleInstallAvatarPack(handle: string): Promise<unknown> {
-    if (!ITEM_HANDLE_RE.test(handle)) throw new PreviewError('invalid_request')
-    const staged = this.stagedItems.get(handle)
-    if (!staged || staged.kind !== 'avatar-pack' || !staged.localPath) {
-      throw new PreviewError('not_found')
-    }
-    const res = await this.ctx.port.request('avatarPacks.installFolder', {
-      path: staged.localPath,
-    })
-    if (!res.ok) {
-      const firstProblem = res.problems?.[0]?.message
-      return {
-        action: 'add.installAvatarPack',
-        ok: false,
-        name: staged.name,
-        problem:
-          sanitizeText(firstProblem ?? '', MAX_PROBLEM_CHARS) || 'Could not install avatar pack.',
-      }
-    }
-    return {
-      action: 'add.installAvatarPack',
-      ok: true,
-      packId: res.pack.id,
-      name: sanitizeText(res.pack.name, MAX_DISPLAY_CHARS) || staged.name,
     }
   }
 
@@ -1131,22 +968,6 @@ export class MarketAdd {
           await this.releasePendingLocalCopy()
           return { action: 'add.releaseLocal', released: true }
         }
-        case 'add.installTheme': {
-          if (
-            typeof data.handle !== 'string' ||
-            (data.use !== undefined && typeof data.use !== 'boolean')
-          ) {
-            throw new PreviewError('invalid_request')
-          }
-          const handle = data.handle
-          const use = data.use !== false
-          return await this.serializeWrite(() => this.handleInstallTheme(handle, use))
-        }
-        case 'add.replaceTheme': {
-          if (typeof data.token !== 'string') throw new PreviewError('invalid_request')
-          const token = data.token
-          return await this.serializeWrite(() => this.handleReplaceTheme(token))
-        }
         case 'add.prepareLocalMcp': {
           if (typeof data.handle !== 'string') throw new PreviewError('invalid_request')
           return await this.handlePrepareLocalMcp(data.handle)
@@ -1155,11 +976,6 @@ export class MarketAdd {
           if (typeof data.handle !== 'string') throw new PreviewError('invalid_request')
           const handle = data.handle
           return await this.serializeWrite(() => this.handleInstallWorkflow(handle))
-        }
-        case 'add.installAvatarPack': {
-          if (typeof data.handle !== 'string') throw new PreviewError('invalid_request')
-          const handle = data.handle
-          return await this.serializeWrite(() => this.handleInstallAvatarPack(handle))
         }
         case 'add.importAgentsScan': {
           return await this.handleImportAgentsScan()

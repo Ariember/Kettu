@@ -1,7 +1,7 @@
 //! Unified Smart "+ Add" modal wizard (`GitHub / Link`, `Local / .zip`, `MCP Server`).
 //! Mirrors upstream `SmartAddDialog` (`add-dialogs.tsx`) & `useMarketAddController`
 //! (`market-add-host.tsx`): inspects any GitHub repo/URL or local folder/file/`.zip` across
-//! plugins, skills, MCP bundles (`.mcpb`), MCP servers, themes, workflows, and avatar packs,
+//! plugins, skills, MCP bundles (`.mcpb`), MCP servers, and workflows,
 //! refuses invalid manifests, and routes each chosen item directly to its native GPUI workflow
 //! without adding duplicate confirmations.
 
@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, VecDeque};
 use gpui::prelude::*;
 use gpui::{
     Context, Div, Entity, FontWeight, MouseButton, PathPromptOptions, ScrollHandle, SharedString,
-    Stateful, Subscription, Window, div, px, rgb,
+    Stateful, Subscription, Window, div, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use crate::{
             status_pill, text_medium,
         },
     },
-    market_live::{ExtensionPanel, LiveDetailTarget, market_error_label},
+    market_live::market_error_label,
     ui::{Theme, col, icon, row, scrollbar},
 };
 
@@ -52,20 +52,6 @@ pub(crate) struct WireAddInspectSummary {
     pub(crate) views: usize,
     #[serde(default)]
     pub(crate) permissions_count: usize,
-    #[serde(default)]
-    pub(crate) format: Option<u8>,
-    #[serde(default)]
-    pub(crate) modes: Vec<String>,
-    #[serde(default)]
-    pub(crate) options: usize,
-    #[serde(default)]
-    pub(crate) has_fonts: bool,
-    #[serde(default)]
-    pub(crate) has_css: bool,
-    #[serde(default)]
-    pub(crate) swatch_bg: Option<String>,
-    #[serde(default)]
-    pub(crate) swatch_fg: Option<String>,
     #[serde(default)]
     pub(crate) steps: usize,
     #[serde(default)]
@@ -140,50 +126,11 @@ struct WireWorkflowAddedResponse {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireAvatarPackInstallResponse {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    problem: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireThemeInstallResponse {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    installed_name: Option<String>,
-    #[serde(default)]
-    can_replace: bool,
-    #[serde(default)]
-    issue: Option<String>,
-    #[serde(default)]
-    required_version: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct WireLocalMcpPrepareResponse {
     #[serde(default)]
     name: String,
     #[serde(default)]
     paste_text: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ThemeReplaceConflict {
-    pub(super) token: String,
-    pub(super) name: String,
-    pub(super) installed_name: String,
-    pub(super) can_replace: bool,
-    pub(super) open_after: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -214,12 +161,8 @@ pub(crate) struct WizardState {
     pub(crate) selected_keys: BTreeSet<String>,
     pub(crate) error: Option<String>,
     has_unpacked_local: bool,
-    theme_pending: Vec<PendingInstallAction>,
-    theme_replace_pending: Option<PendingInstallAction>,
-    pub(super) theme_conflicts: VecDeque<ThemeReplaceConflict>,
     local_mcp_pending: Vec<PendingToken>,
     workflow_pending: Vec<PendingInstallAction>,
-    avatar_pending: Vec<PendingInstallAction>,
     pub(super) pending_plugins: VecDeque<PendingPluginStep>,
     pub(super) plugin_batch_total: usize,
     pub(super) plugin_batch_index: usize,
@@ -228,16 +171,13 @@ pub(crate) struct WizardState {
 
 impl WizardState {
     pub(crate) fn is_open(&self) -> bool {
-        self.tab.is_some() || !self.theme_conflicts.is_empty()
+        self.tab.is_some()
     }
 
     pub(crate) fn is_busy(&self) -> bool {
         self.inspect_pending.is_some()
-            || !self.theme_pending.is_empty()
-            || self.theme_replace_pending.is_some()
             || !self.local_mcp_pending.is_empty()
             || !self.workflow_pending.is_empty()
-            || !self.avatar_pending.is_empty()
     }
 
     pub(crate) fn clear_results(&mut self) {
@@ -248,48 +188,10 @@ impl WizardState {
     }
 }
 
-fn theme_issue_message(
-    issue: &str,
-    required_version: Option<&str>,
-    name: &str,
-    t: Theme,
-) -> String {
-    match issue {
-        "newer-kettu" => {
-            if let Some(ver) = required_version {
-                if t.zh {
-                    format!("主题「{name}」需要 Kettu {ver} 或更高版本。")
-                } else {
-                    format!("Theme \"{name}\" requires Kettu {ver} or newer.")
-                }
-            } else if t.zh {
-                format!("主题「{name}」需要更新版本的 Kettu。")
-            } else {
-                format!("Theme \"{name}\" requires a newer version of Kettu.")
-            }
-        }
-        "unsafe-path" | "symlink" => {
-            if t.zh {
-                format!("主题「{name}」包含不安全路径或符号链接，已拒绝安装。")
-            } else {
-                format!("Theme \"{name}\" contains unsafe paths or symlinks and was refused.")
-            }
-        }
-        _ => {
-            if t.zh {
-                format!("未能安装主题「{name}」（{issue}）。")
-            } else {
-                format!("Could not install theme \"{name}\" ({issue}).")
-            }
-        }
-    }
-}
-
 fn kind_icon(kind: &str) -> &'static str {
     match kind {
         "agent-plugin" => "PuzzleIcon",
         "skill" => "SparklesIcon",
-        "theme" | "avatar-pack" => "PaintBoardIcon",
         "workflow" => "WorkflowSquare03Icon",
         _ => "PlugSocketIcon",
     }
@@ -307,15 +209,7 @@ fn kind_badge(item: &WireAddInspectItem, is_local: bool, t: Theme) -> &'static s
             }
         }
         "skill" => t.tr("Skill", "技能"),
-        "theme" => {
-            if item.summary.format == Some(2) {
-                t.tr("Theme v2", "主题 v2")
-            } else {
-                t.tr("Theme", "主题")
-            }
-        }
         "workflow" => t.tr("Workflow", "工作流"),
-        "avatar-pack" => t.tr("Avatar pack", "头像包"),
         "mcp-server" => {
             if item.is_mcpb {
                 t.tr("MCP Bundle (.mcpb)", "MCP 工具包 (.mcpb)")
@@ -327,22 +221,6 @@ fn kind_badge(item: &WireAddInspectItem, is_local: bool, t: Theme) -> &'static s
     }
 }
 
-fn parse_swatch_rgb(raw: &str) -> Option<u32> {
-    let hex = raw.trim().strip_prefix('#')?;
-    match hex.len() {
-        3 => {
-            let mut value = 0u32;
-            for b in hex.bytes() {
-                let d = (b as char).to_digit(16)?;
-                value = (value << 8) | (d * 17);
-            }
-            Some(value)
-        }
-        6 => u32::from_str_radix(hex, 16).ok(),
-        _ => None,
-    }
-}
-
 fn selection_kind_summary(
     items: &[WireAddInspectItem],
     selected: &BTreeSet<String>,
@@ -350,10 +228,8 @@ fn selection_kind_summary(
 ) -> String {
     let mut plugins = 0usize;
     let mut skills = 0usize;
-    let mut themes = 0usize;
     let mut workflows = 0usize;
     let mut mcps = 0usize;
-    let mut avatars = 0usize;
     for item in items {
         if !item.valid || !selected.contains(&item.key) {
             continue;
@@ -361,10 +237,8 @@ fn selection_kind_summary(
         match item.kind.as_str() {
             "agent-plugin" => plugins += 1,
             "skill" => skills += 1,
-            "theme" => themes += 1,
             "workflow" => workflows += 1,
             "mcp-server" => mcps += 1,
-            "avatar-pack" => avatars += 1,
             _ => {}
         }
     }
@@ -383,9 +257,7 @@ fn selection_kind_summary(
     push(plugins, "plugin", "plugins", "插件");
     push(skills, "skill", "skills", "技能");
     push(mcps, "MCP", "MCPs", "MCP");
-    push(themes, "theme", "themes", "主题");
     push(workflows, "workflow", "workflows", "工作流");
-    push(avatars, "avatar pack", "avatar packs", "头像包");
     parts.join(" · ")
 }
 
@@ -439,30 +311,6 @@ fn item_summary_line(item: &WireAddInspectItem, is_local: bool, t: Theme) -> Str
                         t.tr("Edits apply on reload", "修改目录内容后重载即可生效")
                             .to_owned(),
                     );
-                }
-            }
-            "theme" => {
-                if item.summary.modes.len() == 2 {
-                    parts.push(t.tr("Light & dark", "明暗双模式").to_owned());
-                } else if let Some(mode) = item.summary.modes.first() {
-                    parts.push(if mode == "dark" {
-                        t.tr("Dark only", "仅深色").to_owned()
-                    } else {
-                        t.tr("Light only", "仅浅色").to_owned()
-                    });
-                }
-                if item.summary.options > 0 {
-                    parts.push(if t.zh {
-                        format!("{} 个可调项", item.summary.options)
-                    } else {
-                        format!("{} options", item.summary.options)
-                    });
-                }
-                if item.summary.has_fonts {
-                    parts.push(t.tr("Includes fonts", "含字体").to_owned());
-                }
-                if item.summary.has_css {
-                    parts.push(t.tr("Custom CSS", "含自定义样式").to_owned());
                 }
             }
             "workflow" => {
@@ -560,8 +408,8 @@ impl Workbench {
         let placeholder = self
             .theme
             .tr(
-                "Folder, .zip, .mcpb, theme .json, or workflow .yaml path",
-                "文件夹、.zip、.mcpb、主题 .json 或工作流 .yaml 绝对路径",
+                "Folder, .zip, .mcpb, or workflow .yaml path",
+                "文件夹、.zip、.mcpb 或工作流 .yaml 绝对路径",
             )
             .to_owned();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -641,7 +489,6 @@ impl Workbench {
         self.live_market.install.agent_import.close();
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.theme_conflicts.clear();
         self.live_market.install.wizard.pending_plugins.clear();
         self.live_market.install.wizard.plugin_batch_total = 0;
         self.live_market.install.wizard.plugin_batch_index = 0;
@@ -670,7 +517,6 @@ impl Workbench {
         self.live_market.install.agent_import.close();
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.theme_conflicts.clear();
         self.live_market.install.wizard.pending_plugins.clear();
         self.live_market.install.wizard.plugin_batch_total = 0;
         self.live_market.install.wizard.plugin_batch_index = 0;
@@ -699,7 +545,6 @@ impl Workbench {
         self.live_market.install.agent_import.close();
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.theme_conflicts.clear();
         self.live_market.install.wizard.pending_plugins.clear();
         self.live_market.install.wizard.plugin_batch_total = 0;
         self.live_market.install.wizard.plugin_batch_index = 0;
@@ -719,7 +564,6 @@ impl Workbench {
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
         self.live_market.install.wizard.tab = None;
-        self.live_market.install.wizard.theme_conflicts.clear();
         self.live_market.install.wizard.pending_plugins.clear();
         self.live_market.install.wizard.plugin_batch_total = 0;
         self.live_market.install.wizard.plugin_batch_index = 0;
@@ -769,14 +613,6 @@ impl Workbench {
             }
             Some("workflow") => {
                 self.open_live_community_workflow(id, window, cx);
-            }
-            Some("avatar-pack") => {
-                self.live_market.extension_panel = Some(ExtensionPanel::Avatars);
-                self.open_market_avatars_page(window, cx);
-                self.request_avatars_community_detail(id, cx);
-            }
-            Some("theme") => {
-                self.open_live_market_detail(LiveDetailTarget::Community(id), cx);
             }
             _ => {
                 self.live_market.install.plugin_suppress_nav = false;
@@ -1095,28 +931,6 @@ impl Workbench {
                             .or_else(|| (!canonical_url.is_empty()).then(|| canonical_url.clone()));
                     }
                 }
-                "theme" => {
-                    if let Some(ref handle) = item.handle {
-                        let id = self.active;
-                        if let Some(token) = self.send_service(
-                            "market",
-                            id,
-                            json!({
-                                "action": "add.installTheme",
-                                "handle": handle,
-                                "use": true
-                            }),
-                            cx,
-                        ) {
-                            self.live_market.install.wizard.theme_pending.push(
-                                PendingInstallAction {
-                                    token: PendingToken { id, token },
-                                    open_after: single,
-                                },
-                            );
-                        }
-                    }
-                }
                 "workflow" => {
                     if let Some(ref handle) = item.handle {
                         let id = self.active;
@@ -1127,24 +941,6 @@ impl Workbench {
                             cx,
                         ) {
                             self.live_market.install.wizard.workflow_pending.push(
-                                PendingInstallAction {
-                                    token: PendingToken { id, token },
-                                    open_after: single,
-                                },
-                            );
-                        }
-                    }
-                }
-                "avatar-pack" => {
-                    if let Some(ref handle) = item.handle {
-                        let id = self.active;
-                        if let Some(token) = self.send_service(
-                            "market",
-                            id,
-                            json!({ "action": "add.installAvatarPack", "handle": handle }),
-                            cx,
-                        ) {
-                            self.live_market.install.wizard.avatar_pending.push(
                                 PendingInstallAction {
                                     token: PendingToken { id, token },
                                     open_after: single,
@@ -1180,53 +976,6 @@ impl Workbench {
                     .push_back(step);
             }
             let _ = self.advance_wizard_plugin_queue(cx);
-        }
-        cx.notify();
-    }
-
-    fn confirm_wizard_theme_replace(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none()
-            || !self.services_ready()
-            || self
-                .live_market
-                .install
-                .wizard
-                .theme_replace_pending
-                .is_some()
-        {
-            return;
-        }
-        let Some(conflict) = self
-            .live_market
-            .install
-            .wizard
-            .theme_conflicts
-            .front()
-            .cloned()
-        else {
-            return;
-        };
-        if !conflict.can_replace {
-            self.live_market.install.wizard.theme_conflicts.pop_front();
-            cx.notify();
-            return;
-        }
-        let id = self.active;
-        if self.live_market.bound_row != Some(id) {
-            return;
-        }
-        if let Some(token) = self.send_service(
-            "market",
-            id,
-            json!({ "action": "add.replaceTheme", "token": conflict.token }),
-            cx,
-        ) {
-            self.live_market.install.wizard.theme_replace_pending = Some(PendingInstallAction {
-                token: PendingToken { id, token },
-                open_after: conflict.open_after,
-            });
-        } else {
-            self.notice(market_error_label("request_failed", self.theme), cx);
         }
         cx.notify();
     }
@@ -1302,127 +1051,6 @@ impl Workbench {
                 Err(code) => {
                     self.live_market.install.wizard.error = Some(code.clone());
                 }
-            }
-            cx.notify();
-            return true;
-        }
-
-        if let Some(pos) = self
-            .live_market
-            .install
-            .wizard
-            .theme_pending
-            .iter()
-            .position(|p| p.token.id == id && p.token.token == token)
-        {
-            let pending = self.live_market.install.wizard.theme_pending.remove(pos);
-            if !row_matches {
-                return true;
-            }
-            match result {
-                Ok(val) => match serde_json::from_value::<WireThemeInstallResponse>(val.clone()) {
-                    Ok(resp) if resp.status == "installed" => {
-                        if !self.is_remote_workspace() {
-                            self.refresh_native_themes(cx);
-                            self.live_settings.system.extensions.invalidate();
-                        }
-                        self.request_live_market_overview(cx);
-                        let msg = if self.theme.zh {
-                            format!("已安装主题：{}", resp.name)
-                        } else {
-                            format!("Installed theme: {}", resp.name)
-                        };
-                        self.notice(msg, cx);
-                        if pending.open_after && !self.is_remote_workspace() {
-                            self.live_market.space = Some(MarketSpace::Installed);
-                            self.live_market.installed_filter = Some(InstalledFilter::Themes);
-                        }
-                    }
-                    Ok(resp) if resp.status == "cancelled" => {}
-                    Ok(resp) if resp.status == "conflict" => {
-                        if let Some(replace_token) = resp.token {
-                            self.live_market.install.wizard.theme_conflicts.push_back(
-                                ThemeReplaceConflict {
-                                    token: replace_token,
-                                    name: resp.name.clone(),
-                                    installed_name: resp
-                                        .installed_name
-                                        .unwrap_or_else(|| resp.name.clone()),
-                                    can_replace: resp.can_replace,
-                                    open_after: pending.open_after,
-                                },
-                            );
-                        } else {
-                            self.notice(
-                                self.theme.tr(
-                                    "A theme with the same name is already installed.",
-                                    "已存在同名主题。",
-                                ),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(resp) => {
-                        let issue = resp.issue.as_deref().unwrap_or("request_failed");
-                        let msg = theme_issue_message(
-                            issue,
-                            resp.required_version.as_deref(),
-                            &resp.name,
-                            self.theme,
-                        );
-                        self.notice(msg, cx);
-                    }
-                    Err(_) => self.notice(market_error_label("request_failed", self.theme), cx),
-                },
-                Err(code) => self.notice(market_error_label(code, self.theme), cx),
-            }
-            cx.notify();
-            return true;
-        }
-
-        if let Some(pending) = self
-            .live_market
-            .install
-            .wizard
-            .theme_replace_pending
-            .take_if(|p| p.token.id == id && p.token.token == token)
-        {
-            if !row_matches {
-                return true;
-            }
-            self.live_market.install.wizard.theme_conflicts.pop_front();
-            match result {
-                Ok(val) => match serde_json::from_value::<WireThemeInstallResponse>(val.clone()) {
-                    Ok(resp) if resp.status == "installed" => {
-                        if !self.is_remote_workspace() {
-                            self.refresh_native_themes(cx);
-                            self.live_settings.system.extensions.invalidate();
-                        }
-                        self.request_live_market_overview(cx);
-                        let msg = if self.theme.zh {
-                            format!("已替换主题：{}", resp.name)
-                        } else {
-                            format!("Replaced theme: {}", resp.name)
-                        };
-                        self.notice(msg, cx);
-                        if pending.open_after && !self.is_remote_workspace() {
-                            self.live_market.space = Some(MarketSpace::Installed);
-                            self.live_market.installed_filter = Some(InstalledFilter::Themes);
-                        }
-                    }
-                    Ok(resp) => {
-                        let issue = resp.issue.as_deref().unwrap_or("request_failed");
-                        let msg = theme_issue_message(
-                            issue,
-                            resp.required_version.as_deref(),
-                            &resp.name,
-                            self.theme,
-                        );
-                        self.notice(msg, cx);
-                    }
-                    Err(_) => self.notice(market_error_label("request_failed", self.theme), cx),
-                },
-                Err(code) => self.notice(market_error_label(code, self.theme), cx),
             }
             cx.notify();
             return true;
@@ -1511,244 +1139,7 @@ impl Workbench {
             return true;
         }
 
-        if let Some(pos) = self
-            .live_market
-            .install
-            .wizard
-            .avatar_pending
-            .iter()
-            .position(|p| p.token.id == id && p.token.token == token)
-        {
-            let pending = self.live_market.install.wizard.avatar_pending.remove(pos);
-            if !row_matches {
-                return true;
-            }
-            match result {
-                Ok(val) => {
-                    match serde_json::from_value::<WireAvatarPackInstallResponse>(val.clone()) {
-                        Ok(resp) if resp.ok => {
-                            self.refresh_market_avatars(false, cx);
-                            if !self.is_remote_workspace() {
-                                self.live_settings.system.extensions.invalidate();
-                            }
-                            self.request_live_market_overview(cx);
-                            let msg = if self.theme.zh {
-                                format!("已安装头像包：{}", resp.name)
-                            } else {
-                                format!("Installed avatar pack: {}", resp.name)
-                            };
-                            self.notice(msg, cx);
-                            if pending.open_after {
-                                self.live_market.extension_panel = Some(ExtensionPanel::Avatars);
-                                self.open_market_avatars_page(window, cx);
-                            }
-                        }
-                        Ok(resp) => {
-                            let msg = resp.problem.unwrap_or_else(|| {
-                                market_error_label("request_failed", self.theme).to_owned()
-                            });
-                            self.notice(msg, cx);
-                        }
-                        Err(_) => self.notice(market_error_label("request_failed", self.theme), cx),
-                    }
-                }
-                Err(code) => self.notice(market_error_label(code, self.theme), cx),
-            }
-            cx.notify();
-            return true;
-        }
-
         false
-    }
-
-    fn render_theme_replace_conflict_modal(
-        &mut self,
-        conflict: ThemeReplaceConflict,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let t = self.theme;
-        let narrow = window.viewport_size().width <= px(760.);
-        let replacing = self
-            .live_market
-            .install
-            .wizard
-            .theme_replace_pending
-            .is_some();
-
-        let title = if t.zh {
-            format!("替换已有主题「{}」？", conflict.installed_name)
-        } else {
-            format!("Replace \"{}\"?", conflict.installed_name)
-        };
-        let detail = if conflict.can_replace {
-            if t.zh {
-                format!(
-                    "已安装同名主题「{}」。确认后将用新主题「{}」覆盖并立即启用。",
-                    conflict.installed_name, conflict.name
-                )
-            } else {
-                format!(
-                    "An installed theme named \"{}\" already exists. Replace it with \"{}\" and switch to it now?",
-                    conflict.installed_name, conflict.name
-                )
-            }
-        } else if t.zh {
-            format!(
-                "远端主机已存在同名主题「{}」，请在该主机本机界面替换。",
-                conflict.installed_name
-            )
-        } else {
-            format!(
-                "A theme named \"{}\" already exists on the remote host. Replace it on that host directly.",
-                conflict.installed_name
-            )
-        };
-
-        let card = card_surface(t)
-            .w(px(if narrow { 400. } else { 460. }))
-            .max_w_full()
-            .p(px(18.))
-            .gap(px(12.))
-            .flex()
-            .flex_col()
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_start()
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(8.))
-                            .child(icon("PaintBoardIcon", 16., t.c("tone-amber")))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(15.))
-                                    .font_weight(text_medium(&title))
-                                    .text_color(t.c("shell-strong"))
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        button_base(
-                            "market-add-theme-replace-x",
-                            "",
-                            Some("Cancel01Icon"),
-                            BtnVariant::Ghost,
-                            BtnSize::Xs,
-                            t,
-                        )
-                        .when(replacing, |b| b.opacity(0.5))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this
-                                .live_market
-                                .install
-                                .wizard
-                                .theme_replace_pending
-                                .is_none()
-                            {
-                                this.live_market.install.wizard.theme_conflicts.pop_front();
-                                cx.notify();
-                            }
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
-                    .whitespace_normal()
-                    .text_color(t.c("shell-muted"))
-                    .child(detail),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .justify_end()
-                    .gap(px(8.))
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .child(
-                        button_base(
-                            "market-add-theme-replace-cancel",
-                            t.tr("Cancel", "取消"),
-                            None,
-                            BtnVariant::Ghost,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(replacing, |b| b.opacity(0.5))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this
-                                .live_market
-                                .install
-                                .wizard
-                                .theme_replace_pending
-                                .is_none()
-                            {
-                                this.live_market.install.wizard.theme_conflicts.pop_front();
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .when(conflict.can_replace, |r| {
-                        r.child(
-                            button_base(
-                                "market-add-theme-replace-confirm",
-                                if replacing {
-                                    t.tr("Replacing…", "替换中…")
-                                } else {
-                                    t.tr("Replace theme", "替换主题")
-                                },
-                                Some("RefreshIcon"),
-                                BtnVariant::Primary,
-                                BtnSize::Sm,
-                                t,
-                            )
-                            .when(replacing, |b| b.opacity(0.5))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_wizard_theme_replace(cx);
-                            })),
-                        )
-                    }),
-            );
-
-        div()
-            .id("market-add-theme-replace-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(t
-                .c("shell-strong")
-                .opacity(if t.dark { 0.56 } else { 0.34 }))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(16.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this
-                    .live_market
-                    .install
-                    .wizard
-                    .theme_replace_pending
-                    .is_none()
-                {
-                    this.live_market.install.wizard.theme_conflicts.pop_front();
-                    cx.notify();
-                }
-            }))
-            .child(
-                card.id("market-add-theme-replace-card")
-                    .shadow(float_shadow(t))
-                    .border_color(t.c("border-default"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation()),
-            )
     }
 
     pub(super) fn render_smart_add_modal(
@@ -1756,16 +1147,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let Some(tab) = self.live_market.install.wizard.tab else {
-            let conflict = self
-                .live_market
-                .install
-                .wizard
-                .theme_conflicts
-                .front()
-                .cloned()?;
-            return Some(self.render_theme_replace_conflict_modal(conflict, window, cx));
-        };
+        let tab = self.live_market.install.wizard.tab?;
         let t = self.theme;
         let narrow = window.viewport_size().width <= px(760.);
         let busy = self.live_market.install.wizard.is_busy();
@@ -1808,8 +1190,8 @@ impl Workbench {
                                     .text_size(px(12.5))
                                     .text_color(t.c("shell-muted"))
                                     .child(t.tr(
-                                        "Auto-detects plugins, skills, MCP bundles (.mcpb), themes, workflows, and avatar packs.",
-                                        "自动识别插件、技能、MCP 工具包 (.mcpb)、主题、工作流与头像包，并路由到对应安装流程。",
+                                        "Auto-detects plugins, skills, MCP bundles (.mcpb), and workflows.",
+                                        "自动识别插件、技能、MCP 工具包 (.mcpb) 和工作流。",
                                     )),
                             ),
                     )
@@ -2081,12 +1463,12 @@ impl Workbench {
         if let Some(ref err) = self.live_market.install.wizard.error {
             let msg = match err.as_str() {
                 "github_empty" => t.tr(
-                    "No installable plugins, skills, themes, workflows, or MCP configs were found in this repository.",
-                    "该仓库中未检测到可安装的插件、技能、主题、工作流或 MCP 配置。",
+                    "No installable plugins, skills, workflows, or MCP configs were found in this repository.",
+                    "该仓库中未检测到可安装的插件、技能、工作流或 MCP 配置。",
                 ),
                 "local_empty" => t.tr(
-                    "No installable plugin, skill, .mcpb bundle, theme, workflow, or avatar pack found at this path.",
-                    "该路径下未检测到可安装的插件、技能、.mcpb 工具包、主题、工作流或头像包。",
+                    "No installable plugin, skill, .mcpb bundle, or workflow found at this path.",
+                    "该路径下未检测到可安装的插件、技能、.mcpb 工具包或工作流。",
                 ),
                 other => market_error_label(other, t),
             };
@@ -2228,42 +1610,8 @@ impl Workbench {
                 let key_clone = item.key.clone();
                 let can_toggle = selectable && item.valid;
                 let summary_line = item_summary_line(item, is_local, t);
-                let leading_visual = if item.kind == "theme"
-                    && (item.summary.swatch_bg.is_some() || item.summary.swatch_fg.is_some())
-                {
-                    let bg_col = item
-                        .summary
-                        .swatch_bg
-                        .as_deref()
-                        .and_then(parse_swatch_rgb)
-                        .map(rgb)
-                        .map(Into::into)
-                        .unwrap_or_else(|| t.c("shell-card"));
-                    let fg_col = item
-                        .summary
-                        .swatch_fg
-                        .as_deref()
-                        .and_then(parse_swatch_rgb)
-                        .map(rgb)
-                        .map(Into::into)
-                        .unwrap_or_else(|| t.c("shell-ink"));
-                    div()
-                        .size(px(22.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .bg(bg_col)
-                        .text_color(fg_col)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child("Aa")
-                        .into_any_element()
-                } else {
-                    icon(kind_icon(&item.kind), 15., t.c("shell-ink")).into_any_element()
-                };
+                let leading_visual =
+                    icon(kind_icon(&item.kind), 15., t.c("shell-ink")).into_any_element();
 
                 let mut row_card = col()
                     .id(SharedString::from(format!("market-add-item-{idx}")))
@@ -2631,48 +1979,12 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_theme_install_and_local_mcp_prepare_responses() {
-        let installed: WireThemeInstallResponse = serde_json::from_str(
-            r##"{"action":"add.installTheme","status":"installed","id":"theme-sunset","name":"Sunset"}"##,
-        )
-        .expect("valid installed theme");
-        assert_eq!(installed.status, "installed");
-        assert_eq!(installed.name, "Sunset");
-
-        let conflict: WireThemeInstallResponse = serde_json::from_str(
-            r##"{"action":"add.installTheme","status":"conflict","token":"11111111-1111-4111-8111-111111111111","name":"Sunset","installedName":"Sunset","canReplace":true}"##,
-        )
-        .expect("valid conflict theme");
-        assert_eq!(conflict.status, "conflict");
-        assert!(conflict.can_replace);
-        assert_eq!(
-            conflict.token.as_deref(),
-            Some("11111111-1111-4111-8111-111111111111")
-        );
-
-        let failed: WireThemeInstallResponse = serde_json::from_str(
-            r##"{"action":"add.installTheme","status":"failed","name":"Future","issue":"newer-kettu","requiredVersion":"9.0.0"}"##,
-        )
-        .expect("valid failed theme");
-        assert_eq!(failed.issue.as_deref(), Some("newer-kettu"));
-        assert_eq!(failed.required_version.as_deref(), Some("9.0.0"));
-
-        let cancelled: WireThemeInstallResponse = serde_json::from_str(
-            r##"{"action":"add.installTheme","status":"cancelled","name":"Sunset"}"##,
-        )
-        .expect("valid cancelled theme");
-        assert_eq!(cancelled.status, "cancelled");
-        assert_eq!(cancelled.name, "Sunset");
-
+    fn deserializes_local_mcp_prepare_response() {
         let mcp: WireLocalMcpPrepareResponse = serde_json::from_str(
             r##"{"action":"add.prepareLocalMcp","name":"Demo Server","pasteText":"https://mcp.demo.test"}"##,
         )
         .expect("valid local mcp prepare");
         assert_eq!(mcp.name, "Demo Server");
         assert_eq!(mcp.paste_text.as_deref(), Some("https://mcp.demo.test"));
-
-        assert_eq!(parse_swatch_rgb("#1e222a"), Some(0x1e222a));
-        assert_eq!(parse_swatch_rgb("#abc"), Some(0xaabbcc));
-        assert_eq!(parse_swatch_rgb("invalid"), None);
     }
 }

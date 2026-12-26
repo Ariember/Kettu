@@ -240,22 +240,6 @@ export class LiveMarketCalls {
     this.getAccount = getAccount
   }
 
-  // A theme install is initiated from the native Marketplace. Reuse the
-  // existing authenticated, origin-restricted account bridge for its files.
-  themeClient(): import('../../../src/host-services/themes').ThemeMarketClient {
-    return {
-      cloudEnabled: () => {
-        if (this.closed) return false
-        const account = this.getAccount?.()
-        return !!account && (account.catalogEnabled?.() ?? account.cloudEnabled())
-      },
-      call: (call) =>
-        new Promise<MarketCallAnswer>((resolve) => {
-          this.handleMarketCall({ marketResult: (_, answer) => resolve(answer) }, 0, call)
-        }),
-    }
-  }
-
   handle(host: MarketCallHost, message: HostToMain): boolean {
     if (message.type !== 'host:market-call') return false
     if (!Number.isSafeInteger(message.callId)) return true

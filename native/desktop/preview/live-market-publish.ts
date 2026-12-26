@@ -8,10 +8,10 @@ import { randomBytes } from 'node:crypto'
 import { lstat, readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { HostEvent, LocalThemePublishCandidate, PublishPlan } from '@shared/agent-host'
+import type { HostEvent, PublishPlan } from '@shared/agent-host'
 import { guessListingLanguage, UNKNOWN_LANGUAGE } from '@shared/listing-locale'
 import { CATEGORIES } from '@shared/market-categories'
-import type { PublishCandidate, PublishThemeCheckSummary } from '@shared/market-inspect'
+import type { PublishCandidate } from '@shared/market-inspect'
 import { publishLanguages } from '@shared/market-listing-text'
 import {
   CATEGORY_SLUG,
@@ -98,7 +98,16 @@ import type { MarketPublishAsk, MarketPublishChange } from '@shared/thread'
 import type { WireWorkflowEntry } from '@shared/workflow'
 import type { ServiceContext } from './live-services'
 import type { LiveSettings } from './live-settings'
+import { isDesktopMarketKind } from './live-market-add'
 import { PreviewError, toSafeErrorCode } from './protocol'
+
+function supportedPlan(plan: PublishPlan): PublishPlan {
+  const candidates = plan.candidates?.filter((candidate) => isDesktopMarketKind(candidate.kind))
+  if (plan.ask && plan.ask.item.kind !== 'plugin' && !isDesktopMarketKind(plan.ask.item.kind)) {
+    return { stagedPath: plan.stagedPath, ask: null, problems: [] }
+  }
+  return { ...plan, candidates }
+}
 
 export const PUBLISH_REPORT_CATEGORIES = PLUGIN_REPORT_CATEGORIES
 export type PublishReportCategory = PluginReportCategory
@@ -460,7 +469,6 @@ export interface WirePublishAsk {
   pluginScriptApi: number | null
   pluginPermissions: string[]
   pluginNotes: string[]
-  theme: PublishThemeCheckSummary | null
   converted: WirePluginConversion | null
 }
 
@@ -1221,7 +1229,6 @@ function projectAsk(ask: MarketPublishAsk, plan: PublishPlan): WirePublishAsk {
       }
     }
   }
-  const categoryRequired = ask.item.kind !== 'theme' && ask.item.kind !== 'avatar-pack'
   const rawExamples = (() => {
     const byLang = facts?.examples
     if (!byLang || typeof byLang !== 'object') return []
@@ -1254,7 +1261,7 @@ function projectAsk(ask: MarketPublishAsk, plan: PublishPlan): WirePublishAsk {
     locales: projectLocalesMap(facts?.locales ?? undefined),
     category: rawCategory,
     categories: rawCategory ? [rawCategory] : [],
-    categoryRequired,
+    categoryRequired: true,
     examples: rawExamples,
     homepage: rawHomepage,
     license: rawLicense,
@@ -1292,7 +1299,6 @@ function projectAsk(ask: MarketPublishAsk, plan: PublishPlan): WirePublishAsk {
     pluginNotes: (ask.plugin?.notes ?? [])
       .slice(0, 20)
       .map((n) => sanitizeLine(n, MAX_TEXT_SNIPPET_CHARS)),
-    theme: ask.theme ?? null,
     converted: ask.converted ? projectConversion(ask.converted) : null,
   }
 }
@@ -2389,8 +2395,7 @@ export class MarketPublish {
   ): Promise<WireLocalPublishable[]> {
     this.localPaths.clear()
     const locale = this.ctx.locale()
-    const [themesRes, pluginsRes, workflowsRes] = await Promise.allSettled([
-      this.ctx.port.request('market.localThemes', undefined),
+    const [pluginsRes, workflowsRes] = await Promise.allSettled([
       this.ctx.port.request('plugins.list', undefined),
       this.ctx.port.request('workflows.list', undefined),
     ])
@@ -2427,19 +2432,6 @@ export class MarketPublish {
         listedVisibility: listed ? listed.visibility : null,
         listedVersion: listed?.current ?? null,
       })
-    }
-
-    if (themesRes.status === 'fulfilled' && Array.isArray(themesRes.value?.themes)) {
-      for (const theme of themesRes.value.themes as LocalThemePublishCandidate[]) {
-        if (!theme || typeof theme.id !== 'string' || typeof theme.path !== 'string') continue
-        addCandidate(
-          `theme:${sanitizeLine(theme.id, 120)}`,
-          'theme',
-          theme.name,
-          toHandle(theme.name),
-          theme.path,
-        )
-      }
     }
 
     if (pluginsRes.status === 'fulfilled' && Array.isArray(pluginsRes.value?.plugins)) {
@@ -2560,7 +2552,9 @@ export class MarketPublish {
     this.lastAccount = account
 
     const published: MarketPublished = await this.ctx.port.request('market.published', undefined)
-    const rawListings = published.mine?.listings ?? []
+    const rawListings = (published.mine?.listings ?? []).filter(
+      (listing) => listing.kind === 'plugin' || isDesktopMarketKind(listing.kind),
+    )
     const origins = published.origins ?? {}
     this.originPaths.clear()
     this.listingDescriptions.clear()
@@ -2575,7 +2569,9 @@ export class MarketPublish {
     this.draftPaths.clear()
     this.draftEditsById.clear()
     const activeDrafts = (published.drafts ?? [])
-      .filter((draft) => !isSpentDraft(draft, published.mine))
+      .filter(
+        (draft) => isDesktopMarketKind(draft.manifest.kind) && !isSpentDraft(draft, published.mine),
+      )
       .slice(0, MAX_DRAFTS)
     for (const draft of activeDrafts) {
       if (draft.id && draft.path) this.draftPaths.set(draft.id, draft.path)
@@ -2630,6 +2626,7 @@ export class MarketPublish {
       if (!found) {
         const res = await this.ctx.port.request('market.publishDrafts', undefined)
         for (const draft of res?.drafts ?? []) {
+          if (!isDesktopMarketKind(draft.manifest.kind)) continue
           if (draft.id && draft.path) this.draftPaths.set(draft.id, draft.path)
           if (draft.id && draft.edits) this.draftEditsById.set(draft.id, draft.edits)
         }
@@ -2664,10 +2661,12 @@ export class MarketPublish {
 
     let plan: PublishPlan
     try {
-      plan = await this.ctx.port.request('market.checkFolder', {
-        path: folder,
-        ...(draftId ? { draftId } : {}),
-      })
+      plan = supportedPlan(
+        await this.ctx.port.request('market.checkFolder', {
+          path: folder,
+          ...(draftId ? { draftId } : {}),
+        }),
+      )
     } catch (error) {
       if (releaseLocalPath) await this.releaseLocalQuiet(releaseLocalPath)
       const domain = extractDomainFailure(error)
@@ -2736,12 +2735,14 @@ export class MarketPublish {
 
     let plan: PublishPlan
     try {
-      plan = await this.ctx.port.request('market.checkGithubPublish', {
-        url: req.url,
-        ...(req.subpath !== undefined ? { subpath: req.subpath } : {}),
-        ...(req.commit !== undefined ? { commit: req.commit } : {}),
-        ...(req.follow !== undefined ? { follow: req.follow } : {}),
-      })
+      plan = supportedPlan(
+        await this.ctx.port.request('market.checkGithubPublish', {
+          url: req.url,
+          ...(req.subpath !== undefined ? { subpath: req.subpath } : {}),
+          ...(req.commit !== undefined ? { commit: req.commit } : {}),
+          ...(req.follow !== undefined ? { follow: req.follow } : {}),
+        }),
+      )
     } catch (error) {
       const domain = extractDomainFailure(error)
       if (domain) {
@@ -2813,10 +2814,12 @@ export class MarketPublish {
 
     let plan: PublishPlan
     try {
-      plan = await this.ctx.port.request('market.checkZipPublish', {
-        fileName,
-        dataBase64,
-      })
+      plan = supportedPlan(
+        await this.ctx.port.request('market.checkZipPublish', {
+          fileName,
+          dataBase64,
+        }),
+      )
     } catch (error) {
       const domain = extractDomainFailure(error)
       if (domain) {
@@ -2874,10 +2877,12 @@ export class MarketPublish {
 
     let plan: PublishPlan
     try {
-      plan = await this.ctx.port.request('market.checkSourceDraft', {
-        id: listingId,
-        draft: draftId,
-      })
+      plan = supportedPlan(
+        await this.ctx.port.request('market.checkSourceDraft', {
+          id: listingId,
+          draft: draftId,
+        }),
+      )
     } catch (error) {
       const domain = extractDomainFailure(error)
       if (domain) {
@@ -2954,10 +2959,12 @@ export class MarketPublish {
     })
     this.syncFlowMap(pickedFlows, rowId)
 
-    const plan = await this.ctx.port.request('market.checkFolder', {
-      path: targetPath,
-      ...(owned.record.draftId ? { draftId: owned.record.draftId } : {}),
-    })
+    const plan = supportedPlan(
+      await this.ctx.port.request('market.checkFolder', {
+        path: targetPath,
+        ...(owned.record.draftId ? { draftId: owned.record.draftId } : {}),
+      }),
+    )
     const adopted = adoptPublishFlowPlan(this.flowMap(), flowId, plan)
     this.syncFlowMap(adopted.flows, rowId)
     await this.discardStagingQuiet(adopted.discardFolder)
@@ -2973,10 +2980,12 @@ export class MarketPublish {
     const owned = this.getOwnedFlow(rowId, flowId)
     if (owned.record.published) throw new PreviewError('conflict')
 
-    const plan = await this.ctx.port.request('market.checkFolder', {
-      path: owned.record.folder,
-      ...(owned.record.draftId ? { draftId: owned.record.draftId } : {}),
-    })
+    const plan = supportedPlan(
+      await this.ctx.port.request('market.checkFolder', {
+        path: owned.record.folder,
+        ...(owned.record.draftId ? { draftId: owned.record.draftId } : {}),
+      }),
+    )
     const adopted = adoptPublishFlowPlan(this.flowMap(), flowId, plan)
     this.syncFlowMap(adopted.flows, rowId)
     await this.discardStagingQuiet(adopted.discardFolder)
@@ -3009,9 +3018,11 @@ export class MarketPublish {
       await this.discardStagingQuiet(adopted.discardFolder)
 
       const updatedOwned = this.getOwnedFlow(rowId, req.flowId)
-      const plan = await this.ctx.port.request('market.checkFolder', {
-        path: updatedOwned.record.folder,
-      })
+      const plan = supportedPlan(
+        await this.ctx.port.request('market.checkFolder', {
+          path: updatedOwned.record.folder,
+        }),
+      )
       const withPlan = adoptPublishFlowPlan(this.flowMap(), req.flowId, plan)
       this.syncFlowMap(withPlan.flows, rowId)
       await this.discardStagingQuiet(withPlan.discardFolder)
@@ -3035,9 +3046,11 @@ export class MarketPublish {
       }
       let plan: PublishPlan
       try {
-        plan = await this.ctx.port.request('market.checkFolder', {
-          path: converted.path,
-        })
+        plan = supportedPlan(
+          await this.ctx.port.request('market.checkFolder', {
+            path: converted.path,
+          }),
+        )
       } catch (error) {
         if (converted.staged === true) await this.discardStagingQuiet(converted.path)
         throw error

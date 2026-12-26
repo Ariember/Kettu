@@ -32,6 +32,7 @@ mod table;
 pub(crate) mod text_shaper;
 pub mod theme;
 
+pub use cjk_emphasis::CjkEmphasisPrepared;
 pub use code_block::CodeBlockView;
 pub use hscroll::{HScrollBarColors, HorizontalScrollBox};
 pub use icons::MdIcon;

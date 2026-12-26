@@ -2764,7 +2764,7 @@ export class SettingsService {
     }
     if (isThemeAction(action)) {
       if (action !== 'themeState' && action !== 'themeAssets') await this.agentsReady()
-      return this.settings.themes.handle(data, this.ctx)
+      return this.settings.themes.handle(data)
     }
     const isAgentAction =
       typeof action === 'string' &&

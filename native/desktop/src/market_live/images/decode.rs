@@ -1,7 +1,7 @@
 //! Background-thread decoding, validation, scaling, and dark/light contrast adaptation
 //! for Marketplace images (`crate::market_live::images`).
 //!
-//! Mirrors upstream `src/agent-host/plugins/icon.ts`, `src/shared/avatar-packs.ts`, and
+//! Mirrors upstream `src/agent-host/plugins/icon.ts` and
 //! `SiteIconImage` (`poorOnTheme` CIE lightness check + `invert(1) hue-rotate(180deg)`).
 
 use std::io::Cursor;
@@ -15,10 +15,8 @@ use crate::base64::decode_base64;
 
 const MAX_ICON_BYTES: usize = 512 * 1024;
 const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
-const MAX_AVATAR_BYTES: usize = 128 * 1024;
 
 const ICON_MAX_EDGE: u32 = 128;
-const AVATAR_MAX_EDGE: u32 = 128;
 const PREVIEW_MAX_EDGE: u32 = 768;
 
 const SAMPLE_EDGE: u32 = 32;
@@ -30,8 +28,6 @@ const LIGHT_ABOVE_LSTAR: f32 = 85.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DecodeKind {
     Icon,
-    ThemeImage,
-    AvatarPreview,
     Screenshot,
 }
 
@@ -60,9 +56,8 @@ impl DecodedAsset {
 pub(super) fn decode_market_data_url(data_url: &str, kind: DecodeKind) -> Option<DecodedAsset> {
     let (header, encoded) = data_url.split_once(',')?;
     match kind {
-        DecodeKind::AvatarPreview => decode_avatar_preview(header, encoded),
         DecodeKind::Icon => decode_icon(header, encoded),
-        DecodeKind::ThemeImage | DecodeKind::Screenshot => decode_preview(header, encoded),
+        DecodeKind::Screenshot => decode_preview(header, encoded),
     }
 }
 
@@ -185,108 +180,6 @@ fn decode_preview(header: &str, encoded: &str) -> Option<DecodedAsset> {
     })
 }
 
-fn decode_avatar_preview(header: &str, encoded: &str) -> Option<DecodedAsset> {
-    match header {
-        "data:image/svg+xml;base64" => {
-            let bytes = decode_base64(encoded, MAX_AVATAR_BYTES)?;
-            if !is_safe_svg_bytes(&bytes) {
-                return None;
-            }
-            let estimated_bytes =
-                estimated_texture_bytes(AVATAR_MAX_EDGE, AVATAR_MAX_EDGE, bytes.len(), 1);
-            let img = Arc::new(Image::from_bytes(ImageFormat::Svg, bytes));
-            Some(DecodedAsset {
-                light: img.clone(),
-                dark: img,
-                width: AVATAR_MAX_EDGE,
-                height: AVATAR_MAX_EDGE,
-                full_bleed: true,
-                estimated_bytes,
-            })
-        }
-        "data:image/png;base64" | "data:image/webp;base64" => {
-            let format = if header == "data:image/png;base64" {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::WebP
-            };
-            let bytes = decode_base64(encoded, MAX_AVATAR_BYTES)?;
-            let decoded = decode_raster(bytes, format, 1024, 16 * 1024 * 1024)?;
-            let side = decoded.width().min(decoded.height());
-            if side == 0 {
-                return None;
-            }
-            let square = decoded.crop_imm(
-                (decoded.width() - side) / 2,
-                (decoded.height() - side) / 2,
-                side,
-                side,
-            );
-            let thumb = if side > AVATAR_MAX_EDGE {
-                square.thumbnail(AVATAR_MAX_EDGE, AVATAR_MAX_EDGE)
-            } else {
-                square
-            };
-            let width = thumb.width();
-            let height = thumb.height();
-            let png = encode_png(&thumb)?;
-            let estimated_bytes = estimated_texture_bytes(width, height, png.len(), 1);
-            let img = Arc::new(Image::from_bytes(ImageFormat::Png, png));
-            Some(DecodedAsset {
-                light: img.clone(),
-                dark: img,
-                width,
-                height,
-                full_bleed: true,
-                estimated_bytes,
-            })
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn is_safe_svg_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let lower = text.trim().to_ascii_lowercase();
-    if !lower.contains("<svg") || !lower.ends_with("</svg>") {
-        return false;
-    }
-    for banned in [
-        "<!doctype",
-        "<!entity",
-        "<script",
-        "<foreignobject",
-        "<iframe",
-        "<object",
-        "<embed",
-        "<image",
-        "<use",
-        "javascript:",
-        "vbscript:",
-        "data:text/html",
-        "xlink:href",
-        "onload=",
-        "onerror=",
-        "onclick=",
-        "onmouseover=",
-    ] {
-        if lower.contains(banned) {
-            return false;
-        }
-    }
-    // Reject any embedded remote URLs except standard XML/SVG namespace declarations.
-    let stripped = lower
-        .replace("http://www.w3.org/2000/svg", "")
-        .replace("https://www.w3.org/2000/svg", "")
-        .replace("http://www.w3.org/1999/xlink", "");
-    !(stripped.contains("http://") || stripped.contains("https://") || stripped.contains("url("))
-}
-
 fn srgb_to_linear(channel: u8) -> f32 {
     let c = f32::from(channel) / 255.0;
     if c <= 0.04045 {
@@ -390,27 +283,7 @@ mod tests {
             encode_base64(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
         );
         assert!(decode_market_data_url(&svg, DecodeKind::Icon).is_none());
-        assert!(decode_market_data_url(&svg, DecodeKind::ThemeImage).is_none());
         assert!(decode_market_data_url(&svg, DecodeKind::Screenshot).is_none());
-        assert!(decode_market_data_url(&svg, DecodeKind::AvatarPreview).is_some());
-    }
-
-    #[test]
-    fn rejects_unsafe_svg_in_avatar_previews() {
-        let evil = format!(
-            "data:image/svg+xml;base64,{}",
-            encode_base64(
-                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
-            )
-        );
-        assert!(decode_market_data_url(&evil, DecodeKind::AvatarPreview).is_none());
-        let remote = format!(
-            "data:image/svg+xml;base64,{}",
-            encode_base64(
-                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"https://evil.example\"></a></svg>"
-            )
-        );
-        assert!(decode_market_data_url(&remote, DecodeKind::AvatarPreview).is_none());
     }
 
     #[test]
@@ -440,7 +313,7 @@ mod tests {
     fn downscales_oversized_preview_preserving_aspect_ratio() {
         let img = RgbaImage::from_pixel(1600, 800, Rgba([80, 120, 200, 255]));
         let url = make_png_data_url(&img);
-        let decoded = decode_market_data_url(&url, DecodeKind::ThemeImage).expect("decode preview");
+        let decoded = decode_market_data_url(&url, DecodeKind::Screenshot).expect("decode preview");
         assert_eq!(decoded.width, PREVIEW_MAX_EDGE);
         assert_eq!(decoded.height, PREVIEW_MAX_EDGE / 2);
     }

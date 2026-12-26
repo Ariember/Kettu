@@ -13,7 +13,7 @@ use self::components::{
     render_discover_section_head, render_featured_card, render_featured_grid, render_filter_chip,
     render_icon_refresh_button, render_import_overview_card, render_kind_overview_card,
     render_market_page_head, render_needs_inbox_button, render_needs_inbox_drawer,
-    render_overview_cards_grid, render_sort_popover, render_sort_trigger, render_theme_stack_tile,
+    render_overview_cards_grid, render_sort_popover, render_sort_trigger,
 };
 use self::rail::{
     AddMenuAction, MarketLayout, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget,
@@ -28,7 +28,7 @@ use crate::catalog::widgets::{
 };
 use crate::catalog::{
     InstalledFilter, MarketKindFilter, MarketSort, MarketSpace, MarketSubView, McpCategory,
-    SkillScenario, SmartAddKind, ThemeModeFilter,
+    SkillScenario, SmartAddKind,
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
@@ -81,7 +81,7 @@ impl DiscoverGroup {
     fn purpose(item: &MarketItem) -> Self {
         match (item.kind, item.tile) {
             (MarketKind::Plugin, _) => Self::Bots,
-            (MarketKind::Theme, _) | (_, TileBrand::DesignTeal | TileBrand::Figma) => Self::Design,
+            (_, TileBrand::DesignTeal | TileBrand::Figma) => Self::Design,
             (_, TileBrand::Notion) => Self::Documents,
             _ => Self::Development,
         }
@@ -102,7 +102,6 @@ fn discover_items<'a>(items: &'a [MarketItem], demo: bool, query: &str) -> Vec<&
                     MarketKind::Plugin => 1,
                     MarketKind::Skill => 2,
                     MarketKind::Workflow => 3,
-                    MarketKind::Theme => 4,
                 },
             )
         });
@@ -116,7 +115,7 @@ struct DiscoverSection<'a> {
 }
 
 // discover-model.ts::buildFeatured: balanced 3-up Featured set across MCP, plugins,
-// skills, workflows, and themes without duplicating entries into the use shelves.
+// skills and workflows without duplicating entries into the use shelves.
 fn discover_sections<'a>(
     items: &[&'a MarketItem],
     filter: MarketKindFilter,
@@ -143,7 +142,6 @@ fn discover_sections<'a>(
         MarketKind::Plugin,
         MarketKind::Skill,
         MarketKind::Workflow,
-        MarketKind::Theme,
     ]
     .map(|kind| {
         let mut candidates: Vec<_> = items
@@ -197,7 +195,6 @@ fn demo_why_text(item: &MarketItem, t: Theme) -> &'static str {
         MarketKind::Plugin => t.tr("Runs on this computer", "在这台电脑上运行"),
         MarketKind::Skill => t.tr("Works in every agent", "适用于你的所有智能体"),
         MarketKind::Workflow => t.tr("Multi-step workflow", "多步骤工作流"),
-        MarketKind::Theme => t.tr("Light and dark appearance", "支持浅色与深色外观"),
     }
 }
 
@@ -328,12 +325,6 @@ impl Workbench {
                 self.catalog.market_space = MarketSpace::Discover;
                 self.catalog.discover_kind = MarketKindFilter::Workflows;
             }
-            RailNavTarget::Themes => {
-                self.catalog.market_view = MarketSubView::Directory;
-                self.catalog.market_space = MarketSpace::Discover;
-                self.catalog.discover_kind = MarketKindFilter::Themes;
-                self.catalog.theme_mode_filter = ThemeModeFilter::All;
-            }
             RailNavTarget::Installed => {
                 self.catalog.market_view = MarketSubView::Directory;
                 self.catalog.market_space = MarketSpace::Installed;
@@ -384,17 +375,15 @@ impl Workbench {
     }
 
     fn demo_installed_total(&self) -> usize {
-        let base = if self.demo {
+        if self.demo {
             self.catalog
                 .market_items
                 .iter()
-                .filter(|it| it.installed && it.kind != MarketKind::Theme)
+                .filter(|it| it.installed)
                 .count()
         } else {
             0
-        };
-        let themes = self.installed_theme_count();
-        base + themes
+        }
     }
 
     fn render_market_shell(
@@ -620,8 +609,6 @@ impl Workbench {
         ));
         let scroll = window.use_keyed_state(key, cx, |_, _| gpui::ScrollHandle::new());
         let scroll = scroll.read(cx).clone();
-        #[cfg(feature = "visual-tests")]
-        self.track_fixture_themes(&scroll);
 
         let publish_callout = self
             .catalog
@@ -1001,7 +988,7 @@ impl Workbench {
         ));
 
         if sections.is_empty() {
-            return body.child(self.market_empty(filter, "", cx));
+            return body.child(self.market_empty(""));
         }
 
         // Discover Home (`发现`)
@@ -1115,7 +1102,7 @@ impl Workbench {
             return body;
         }
 
-        // Kind pages (`插件`, `技能`, `MCP 服务器`, `工作流`, `外观`)
+        // Kind pages use a dedicated filter above their entries.
         let mut items: Vec<&MarketItem> = sections
             .into_iter()
             .flat_map(|s| s.entries.into_iter())
@@ -1215,25 +1202,6 @@ impl Workbench {
             if let Some(cat) = active {
                 items.retain(|it| infer_mcp_category(None, it.id, it.name_en, it.desc_en) == cat);
             }
-        } else if filter == MarketKindFilter::Themes {
-            let active = self.catalog.theme_mode_filter;
-            let mut chips = row().flex_wrap().gap(px(6.)).mt(px(16.)).mb(px(8.));
-            for mode in ThemeModeFilter::ALL {
-                chips = chips.child(render_filter_chip(
-                    SharedString::from(format!("demo-theme-mode-{mode:?}")),
-                    mode.label(t),
-                    None,
-                    None,
-                    active == mode,
-                    t,
-                    move |this, cx| {
-                        this.catalog.theme_mode_filter = mode;
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            body = body.child(chips);
         }
 
         if self.catalog.market_sort == MarketSort::Az {
@@ -1311,7 +1279,7 @@ impl Workbench {
         out = out.child(filter_bar);
 
         if visible.is_empty() {
-            return out.child(self.market_empty(filter, query, cx));
+            return out.child(self.market_empty(query));
         }
 
         let first_row_limit = if two_cols { 2 } else { 1 };
@@ -1339,12 +1307,7 @@ impl Workbench {
         )
     }
 
-    fn market_empty(
-        &self,
-        filter: MarketKindFilter,
-        query: &str,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    fn market_empty(&self, query: &str) -> Div {
         let t = self.theme;
         let searching = !query.trim().is_empty();
         let (title, body) = if searching {
@@ -1355,15 +1318,6 @@ impl Workbench {
                 } else {
                     format!("Nothing matches “{}”.", query.trim())
                 },
-            )
-        } else if filter == MarketKindFilter::Themes {
-            (
-                t.tr("No community themes yet", "还没有社区外观"),
-                t.tr(
-                    "Connect a Kettu host to browse community themes, or manage installed themes under Installed.",
-                    "连接本机服务后即可浏览社区外观，或在「已安装 › 外观」中管理现有主题。",
-                )
-                .to_owned(),
             )
         } else {
             (
@@ -1398,23 +1352,6 @@ impl Workbench {
                     .text_color(t.c("text-secondary"))
                     .child(body),
             )
-            .when(filter == MarketKindFilter::Themes && !searching, |el| {
-                el.child(
-                    button_base(
-                        "demo-empty-open-themes",
-                        t.tr("Manage installed appearance", "管理已安装外观"),
-                        None,
-                        BtnVariant::Secondary,
-                        BtnSize::Sm,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.catalog.market_space = MarketSpace::Installed;
-                        this.catalog.installed_filter = InstalledFilter::Themes;
-                        cx.notify();
-                    })),
-                )
-            })
     }
 
     fn render_installed_space(
@@ -1430,7 +1367,7 @@ impl Workbench {
             self.catalog
                 .market_items
                 .iter()
-                .filter(|it| it.installed && it.kind != MarketKind::Theme)
+                .filter(|it| it.installed)
                 .collect()
         } else {
             Vec::new()
@@ -1452,8 +1389,7 @@ impl Workbench {
             .iter()
             .filter(|it| it.kind == MarketKind::Workflow)
             .count();
-        let themes_cnt = self.installed_theme_count();
-        let total_cnt = plugins_cnt + mcp_cnt + skills_cnt + wf_cnt + themes_cnt;
+        let total_cnt = plugins_cnt + mcp_cnt + skills_cnt + wf_cnt;
 
         let subtitle = if t.zh {
             format!("这台电脑上共 {total_cnt} 项 · 刚刚检查过")
@@ -1496,7 +1432,6 @@ impl Workbench {
                 InstalledFilter::Mcp => Some(mcp_cnt),
                 InstalledFilter::Skills => Some(skills_cnt),
                 InstalledFilter::Workflows => Some(wf_cnt),
-                InstalledFilter::Themes => Some(themes_cnt),
             }
         };
 
@@ -1556,15 +1491,6 @@ impl Workbench {
                 t,
             ))
             .child(tabs_row);
-
-        if filter == InstalledFilter::Themes {
-            return body.child(
-                div()
-                    .w_full()
-                    .mt(px(18.))
-                    .child(self.render_installed_themes("", false, cx)),
-            );
-        }
 
         // Overview tab (`概览`): 3-column By kind cards + dashed import card
         if filter == InstalledFilter::All {
@@ -1691,51 +1617,6 @@ impl Workbench {
             )
             .into_any_element();
 
-            let active_theme = self.active_theme_name();
-            let theme_tiles = if themes_cnt > 0 {
-                let mut list = vec![render_theme_stack_tile(
-                    t.c("bg-sidebar"),
-                    t.c("bg-app"),
-                    t.c("send"),
-                    t,
-                )];
-                if themes_cnt > 1 {
-                    list.push(render_theme_stack_tile(
-                        t.c("shell-frame"),
-                        t.c("shell-card"),
-                        t.c("tile-violet"),
-                        t,
-                    ));
-                }
-                list
-            } else {
-                Vec::new()
-            };
-            let theme_status = if themes_cnt == 0 {
-                SharedString::from(t.tr("None installed", "尚未安装"))
-            } else if t.zh {
-                SharedString::from(format!("正在使用 {active_theme}"))
-            } else {
-                SharedString::from(format!("Using {active_theme}"))
-            };
-            let theme_card = render_kind_overview_card(
-                "demo-ov-themes",
-                "PaintBoardIcon",
-                t.tr("Appearance", "外观"),
-                themes_cnt,
-                theme_tiles,
-                themes_cnt.saturating_sub(2),
-                theme_status,
-                KindOverviewStatusTone::Muted,
-                t,
-                |this, cx| {
-                    this.catalog.installed_filter = InstalledFilter::Themes;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element();
-
             let import_card = render_import_overview_card(
                 "demo-ov-import",
                 if self.demo { 3 } else { 0 },
@@ -1771,14 +1652,7 @@ impl Workbench {
                             .child(t.tr("By kind", "按类型")),
                     )
                     .child(render_overview_cards_grid(
-                        vec![
-                            plugins_card,
-                            mcp_card,
-                            skills_card,
-                            wf_card,
-                            theme_card,
-                            import_card,
-                        ],
+                        vec![plugins_card, mcp_card, skills_card, wf_card, import_card],
                         col_w,
                     )),
             );
@@ -1997,9 +1871,9 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                            "Plugins, skills, MCP servers, workflows, and themes are up to date.",
-                            "插件、技能、MCP 服务器、工作流与主题均已是最新版本。",
-                        )),
+                                "Plugins, skills, MCP servers, and workflows are up to date.",
+                                "插件、技能、MCP 服务器和工作流均已是最新版本。",
+                            )),
                     ),
             )
     }
@@ -2017,7 +1891,7 @@ impl Workbench {
                 t.tr("Your listings", "你发布的内容"),
                 Some(SharedString::from(t.tr(
                     "Extensions you published to Kettu Marketplace.",
-                    "你发布到 Kettu 市场的插件、技能、工作流与外观。",
+                    "你发布到 Kettu 市场的扩展。",
                 ))),
                 self.demo_rail_toggle(show_rail_toggle, "demo-you-head-rail", cx),
                 Some(
@@ -2066,8 +1940,8 @@ impl Workbench {
                             .line_height(px(19.5))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                                "Sign in with your Kettu account in Settings > Account to publish plugins, skills, workflows, or themes.",
-                                "在「设置 › 账号」登录 Kettu 账号后，即可发布和管理插件、技能、工作流与外观主题。",
+                                "Sign in with your Kettu account in Settings > Account to publish plugins, skills, or workflows.",
+                                "在「设置 › 账号」登录 Kettu 账号后，即可发布和管理插件、技能和工作流。",
                             )),
                     ),
             )
@@ -2186,6 +2060,42 @@ mod tests {
     }
 
     #[test]
+    fn market_navigation_only_offers_supported_extensions() {
+        use RailNavTarget::*;
+        assert_eq!(
+            rail::BROWSE_TARGETS,
+            [Discover, Plugins, Skills, Mcp, Workflows]
+        );
+        let kinds = [
+            MarketKind::Plugin,
+            MarketKind::Mcp,
+            MarketKind::Skill,
+            MarketKind::Workflow,
+        ];
+        for kind in kinds {
+            assert_eq!(
+                MarketKindFilter::ALL
+                    .iter()
+                    .filter(|f| f.matches(kind))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                InstalledFilter::ALL
+                    .iter()
+                    .filter(|f| f.matches(kind))
+                    .count(),
+                2
+            );
+        }
+        assert!(
+            initial_market_items()
+                .iter()
+                .all(|item| kinds.contains(&item.kind))
+        );
+    }
+
+    #[test]
     fn rail_modes_and_content_column_follow_upstream_breakpoints() {
         assert_eq!(RailMode::for_width(1400.), RailMode::Wide);
         assert_eq!(RailMode::for_width(1180.), RailMode::Wide);
@@ -2224,14 +2134,7 @@ mod tests {
             DiscoverUseGroup::Design
         );
         assert_eq!(
-            classify_community_use_group(
-                "agent-plugin",
-                None,
-                "telegram-bot",
-                "Telegram Bot",
-                "Chat channel",
-                &[]
-            ),
+            classify_community_use_group(None, "telegram-bot", "Telegram Bot", "Chat channel", &[]),
             DiscoverUseGroup::Bots
         );
         assert_eq!(format_publisher_label("kettu-labs", true), "Kettu");

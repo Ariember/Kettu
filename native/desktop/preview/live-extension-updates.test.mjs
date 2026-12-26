@@ -1,7 +1,7 @@
 // Standalone verification for `ExtensionUpdates` (`native/desktop/preview/live-extension-updates.ts`):
 // covers all 6 extension kinds in summary + updates[], Tier 3 native plugin integration,
 // sequential `updateAll()` safety boundaries (held plugins, active-session native defer,
-// MCP input review, workflows always held, skill & theme updates), and failure isolation.
+// MCP input review, workflows always held, skill updates), and failure isolation.
 // Run with `node native/desktop/preview/live-extension-updates.test.mjs`.
 import assert from 'node:assert/strict'
 import console from 'node:console'
@@ -196,7 +196,6 @@ async function run() {
     }),
   ]
 
-  let themeVersion = '1.0.0'
   const calls = []
 
   const nativeProvider = {
@@ -360,33 +359,6 @@ async function run() {
       settingsSnapshot = await fn(structuredClone(settingsSnapshot))
       return settingsSnapshot
     },
-    themes: {
-      async summaryForUpdates() {
-        return [
-          {
-            id: 'theme-paper',
-            name: 'Paper Plus',
-            marketplace: { listingId: themeListing, version: themeVersion },
-          },
-        ]
-      },
-      async handle(data) {
-        calls.push(`themes.${data.action}`)
-        if (data.action === 'themeState') {
-          return { generation: 7 }
-        }
-        if (data.action === 'themeInstall') {
-          assert.equal(data.generation, 7)
-          assert.equal(data.listingId, themeListing)
-          assert.equal(data.update, true)
-          assert.equal(data.use, false)
-          assert.equal(data.confirmed, true)
-          themeVersion = data.reviewed.offered
-          return { status: 'installed', id: 'theme-paper' }
-        }
-        throw new Error(`Unexpected theme action: ${data.action}`)
-      },
-    },
   }
 
   const ctx = {
@@ -398,15 +370,15 @@ async function run() {
 
   const updater = new ExtensionUpdates(ctx, settings, nativeProvider)
 
-  // 1. Full check aggregates all 6 kinds, including Tier 3 native plugins.
+  // Aggregate supported update kinds, including native plugins.
   const first = await updater.summary(true)
   assert.equal(first.failed, false)
-  // Routine updates: 2 native + 1 plugin + 1 skill + 2 mcp + 1 theme = 7
-  assert.equal(first.available, 7)
+  // Two native extensions, one plugin, one skill and two MCP servers.
+  assert.equal(first.available, 6)
   // Attention/review: 1 held plugin + 1 community workflow = 2
   assert.equal(first.review, 2)
   assert.equal(first.deferred, 0)
-  assert.equal(first.updates.length, 9)
+  assert.equal(first.updates.length, 8)
 
   const byKey = new Map(first.updates.map((item) => [item.key, item]))
   assert.equal(byKey.get(`native:${REMOTE_DESKTOP_PLUGIN_ID}`)?.batchEligible, true)
@@ -418,14 +390,14 @@ async function run() {
   assert.equal(byKey.get(`mcp:kettu:${mcpCleanListing}`)?.batchEligible, true)
   assert.equal(byKey.get('workflow:wf-community')?.needsReview, true)
   assert.equal(byKey.get('workflow:wf-community')?.batchEligible, false)
-  assert.equal(byKey.get(`theme:${themeListing}`)?.batchEligible, true)
+  assert.equal(byKey.has(`theme:${themeListing}`), false)
 
   // 2. Batch updateAll applies routine updates across kinds, defers active-session native,
   // marks input-asking MCP as needs-review, and never auto-applies held plugin or workflow.
   const batch = await updater.updateAll()
   assert.equal(batch.action, 'updateAllExtensions')
   assert.deepEqual(batch.counts, {
-    updated: 5, // protocol-bridge native + p_routine plugin + alpha skill + clean MCP + Paper Plus theme
+    updated: 4, // Native extension, plugin, skill and MCP server.
     deferred: 1, // remote-desktop native (activeSessionCount === 1)
     needsReview: 1, // keyed MCP (requires API key input)
     failed: 0,
@@ -437,7 +409,6 @@ async function run() {
   assert.equal(settingsSnapshot.marketplace.skills[0].on, true)
   assert.equal(settingsSnapshot.marketplace.mcp[0].version, '1.5.0')
   assert.equal(settingsSnapshot.marketplace.mcp[1].version, '1.0.0')
-  assert.equal(themeVersion, '1.4.0')
   assert.equal(batch.summary.deferred, 1)
   assert.equal(batch.summary.review, 2) // held plugin + workflow still waiting review
   assert.equal(batch.summary.available, 1) // keyed MCP still available until reviewed

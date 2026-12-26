@@ -44,18 +44,10 @@ struct Workflow {
     review: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct ThemeUpdate {
-    id: String,
-    current: String,
-    next: String,
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct Inventory {
     skills: Vec<Skill>,
     workflows: Vec<Workflow>,
-    themes: Vec<ThemeUpdate>,
 }
 
 fn valid_skill_id(id: &str) -> bool {
@@ -153,14 +145,6 @@ impl Workbench {
     pub(crate) fn installed_workflow_count(&self) -> Option<usize> {
         self.installed_inventory().map(|i| i.workflows.len())
     }
-    pub(crate) fn theme_update_target(&self, id: &str, current: &str) -> Option<String> {
-        self.installed_inventory()?
-            .themes
-            .iter()
-            .find(|e| e.id == id && e.current == current)
-            .map(|e| e.next.clone())
-    }
-
     fn can_edit_installed(&self) -> bool {
         self.live.is_some()
             && self.services_ready()
@@ -715,7 +699,6 @@ mod tests {
             let inv: Inventory = serde_json::from_value(json!({
                 "skills": [sample_skill(id, &valid_key)],
                 "workflows": [],
-                "themes": []
             }))
             .expect("valid inventory payload");
             assert!(inv.valid(), "expected skill id {id} to pass validation");
@@ -725,7 +708,6 @@ mod tests {
             let inv: Inventory = serde_json::from_value(json!({
                 "skills": [sample_skill(bad_id, &valid_key)],
                 "workflows": [],
-                "themes": []
             }))
             .expect("deserializable inventory payload");
             assert!(

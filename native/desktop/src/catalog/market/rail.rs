@@ -49,7 +49,6 @@ pub(crate) enum RailNavTarget {
     Skills,
     Mcp,
     Workflows,
-    Themes,
     Installed,
     Updates,
     Builtin,
@@ -81,9 +80,6 @@ impl RailNavTarget {
             Self::Workflows => {
                 space == MarketSpace::Discover && discover_kind == MarketKindFilter::Workflows
             }
-            Self::Themes => {
-                space == MarketSpace::Discover && discover_kind == MarketKindFilter::Themes
-            }
             Self::Installed => space == MarketSpace::Installed,
             Self::Updates => space == MarketSpace::Updates,
             Self::Builtin => space == MarketSpace::Builtin,
@@ -99,7 +95,6 @@ impl RailNavTarget {
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
-            Self::Themes => t.tr("Appearance", "外观"),
             Self::Installed => t.tr("Installed", "已安装"),
             Self::Updates => t.tr("Updates", "更新"),
             Self::Builtin => t.tr("Built into Kettu", "Kettu 内置能力"),
@@ -115,7 +110,6 @@ impl RailNavTarget {
             Self::Skills => Some("SparklesIcon"),
             Self::Mcp => Some("PlugSocketIcon"),
             Self::Workflows => Some("WorkflowSquare03Icon"),
-            Self::Themes => Some("PaintBoardIcon"),
             Self::Installed => Some("PackageIcon"),
             Self::Updates => Some("ArrowReloadHorizontalIcon"),
             Self::Builtin => None,
@@ -131,7 +125,6 @@ impl RailNavTarget {
             Self::Skills => "skills",
             Self::Mcp => "mcp",
             Self::Workflows => "workflows",
-            Self::Themes => "themes",
             Self::Installed => "installed",
             Self::Updates => "updates",
             Self::Builtin => "builtin",
@@ -142,13 +135,12 @@ impl RailNavTarget {
     }
 }
 
-pub(crate) const BROWSE_TARGETS: [RailNavTarget; 6] = [
+pub(crate) const BROWSE_TARGETS: [RailNavTarget; 5] = [
     RailNavTarget::Discover,
     RailNavTarget::Plugins,
     RailNavTarget::Skills,
     RailNavTarget::Mcp,
     RailNavTarget::Workflows,
-    RailNavTarget::Themes,
 ];
 
 pub(crate) const LIBRARY_TARGETS: [RailNavTarget; 3] = [

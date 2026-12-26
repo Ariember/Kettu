@@ -1,6 +1,4 @@
-//! The same theme manager serves Appearance → Theme and Installed → Themes.
-//! Only a user-selected local path or a known marketplace listing is sent to
-//! the local ThemeStore. Replacements and removals always require confirmation.
+//! Manage themes installed on this computer.
 mod css;
 mod editor;
 mod menu;
@@ -26,34 +24,12 @@ enum InspectionTarget {
 }
 
 #[derive(Default)]
-pub(super) struct ListingPreview {
-    pub listing_id: Option<String>,
-    pub package: Option<Package>,
-    pub error: Option<String>,
-    pub dark: Option<bool>,
-    screen: Option<stage::Screen>,
-}
-
-/// Read-only snapshot of a Marketplace theme listing's local installation status,
-/// exposed for Marketplace community detail and cards.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ThemeListingStatus {
-    pub installed_id: Option<String>,
-    pub in_use: bool,
-    pub update_available: bool,
-    pub offered_version: Option<String>,
-    pub cloud_off: bool,
-    pub busy: bool,
-}
-
-#[derive(Default)]
 pub(super) struct Manager {
     configure: Option<String>,
     menu: Option<String>,
     picking: Option<Arc<()>>,
     edit_dark: Option<bool>,
     preview: Option<Package>,
-    pub(super) listing_preview: ListingPreview,
     github_input: Option<GithubInput>,
     inspection: Option<ThemeInspection>,
     inspection_target: Option<InspectionTarget>,
@@ -129,16 +105,6 @@ impl Manager {
         package.bytes.clear();
         self.preview = Some(package);
     }
-    pub(super) fn install_listing_preview(&mut self, mut package: Package, cx: &gpui::App) {
-        package.register_fonts(cx);
-        package.bytes.clear();
-        self.listing_preview.error = None;
-        self.listing_preview.package = Some(package);
-    }
-    pub(super) fn fail_listing_preview(&mut self, message: String) {
-        self.listing_preview.package = None;
-        self.listing_preview.error = Some(message);
-    }
     pub(super) fn set_inspection(&mut self, inspection: ThemeInspection) {
         self.inspection_error = None;
         self.inspection = Some(inspection);
@@ -160,14 +126,6 @@ impl Manager {
         self.inspection_target = None;
         self.inspection_error = None;
         if self
-            .listing_preview
-            .package
-            .as_ref()
-            .is_some_and(|p| p.manifest.generation != manifest.generation)
-        {
-            self.listing_preview.package = None;
-        }
-        if self
             .configure
             .as_ref()
             .is_some_and(|id| !manifest.installed.iter().any(|item| &item.id == id))
@@ -183,18 +141,6 @@ impl NativeThemes {
     pub(super) fn accepts_preview(&self, package: &Package) -> bool {
         let next = &package.manifest;
         self.manager.configure.as_ref() == Some(&next.chosen)
-            && next.generation == self.active.manifest.generation
-            && next.safe_mode.is_none()
-            && self.recovery.reason.is_none()
-            && next.light.app.is_none()
-            && next.light.tray.is_none()
-            && next.dark.app.is_none()
-            && next.dark.tray.is_none()
-    }
-
-    pub(super) fn accepts_listing_preview(&self, package: &Package) -> bool {
-        let next = &package.manifest;
-        self.manager.listing_preview.listing_id.as_ref() == Some(&next.chosen)
             && next.generation == self.active.manifest.generation
             && next.safe_mode.is_none()
             && self.recovery.reason.is_none()
@@ -350,7 +296,7 @@ impl Workbench {
                 cx.notify();
                 if state.active.manifest.generation != epoch
                     || this.is_remote_workspace()
-                    || this.page != Page::Marketplace
+                    || !this.theme_library_open()
                 {
                     return;
                 }
@@ -395,7 +341,7 @@ impl Workbench {
                 cx.notify();
                 if state.active.manifest.generation != epoch
                     || this.is_remote_workspace()
-                    || this.page != Page::Marketplace
+                    || !this.theme_library_open()
                 {
                     return;
                 }
@@ -446,7 +392,7 @@ impl Workbench {
     }
 
     pub(super) fn reload_theme_preview(&mut self, cx: &mut Context<Workbench>) {
-        if self.page != Page::Marketplace || self.is_remote_workspace() {
+        if !self.theme_library_open() || self.is_remote_workspace() {
             return;
         }
         let state = &mut self.settings.appearance.themes;
@@ -476,29 +422,6 @@ impl Workbench {
         cx.notify()
     }
 
-    pub(crate) fn market_theme_matches(&self, query: &str) -> usize {
-        self.settings
-            .appearance
-            .themes
-            .active
-            .manifest
-            .installed
-            .iter()
-            .filter(|entry| {
-                query.is_empty()
-                    || [
-                        Some(&entry.name),
-                        entry.author.as_ref(),
-                        entry.description.as_ref(),
-                        entry.plugin.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| value.to_lowercase().contains(query))
-            })
-            .count()
-    }
-
     pub(crate) fn installed_theme_count(&self) -> usize {
         self.settings
             .appearance
@@ -509,180 +432,6 @@ impl Workbench {
             .len()
     }
 
-    pub(crate) fn active_theme_name(&self) -> String {
-        let manifest = &self.settings.appearance.themes.active.manifest;
-        if !manifest.name.trim().is_empty() {
-            return manifest.name.clone();
-        }
-        if let Some(entry) = manifest
-            .installed
-            .iter()
-            .find(|item| item.id == manifest.chosen)
-            && !entry.name.trim().is_empty()
-        {
-            return entry.name.clone();
-        }
-        "Kettu".to_owned()
-    }
-
-    pub(crate) fn theme_listing_state(
-        &self,
-        listing_id: &str,
-        offered_version: Option<&str>,
-    ) -> ThemeListingStatus {
-        let state = &self.settings.appearance.themes;
-        let manifest = &state.active.manifest;
-        let item = manifest
-            .installed
-            .iter()
-            .find(|row| row.listing_id.as_deref() == Some(listing_id));
-        let in_use = item.is_some_and(|entry| entry.id == manifest.chosen && !manifest.fallback);
-        let inventory_offered = item
-            .and_then(|entry| entry.listing_version.as_deref())
-            .and_then(|current| self.theme_update_target(listing_id, current));
-        let effective_offered = inventory_offered.as_deref().or(offered_version);
-        let update_available = item.is_some_and(|entry| {
-            effective_offered
-                .is_some_and(|ver| !ver.is_empty() && entry.listing_version.as_deref() != Some(ver))
-        });
-        ThemeListingStatus {
-            installed_id: item.map(|entry| entry.id.clone()),
-            in_use,
-            update_available,
-            offered_version: effective_offered
-                .filter(|ver| !ver.is_empty())
-                .map(str::to_owned),
-            cloud_off: !(self.settings.use_kettu_cloud || self.settings.marketplace_catalog),
-            busy: state.locked() || manifest.generation == 0,
-        }
-    }
-
-    pub(crate) fn has_theme_listing_preview(&self) -> bool {
-        let lp = &self.settings.appearance.themes.manager.listing_preview;
-        lp.listing_id.is_some() || lp.package.is_some() || lp.error.is_some()
-    }
-
-    pub(crate) fn ensure_theme_listing_preview(
-        &mut self,
-        listing_id: &str,
-        cx: &mut Context<Workbench>,
-    ) {
-        if self.live.is_none() || self.is_remote_workspace() || listing_id.is_empty() {
-            return;
-        }
-        let state = &self.settings.appearance.themes;
-        if state.active.manifest.generation == 0 {
-            self.sync_native_theme(cx);
-            return;
-        }
-        if state.locked() {
-            return;
-        }
-        let lp = &state.manager.listing_preview;
-        let same = lp.listing_id.as_deref() == Some(listing_id);
-        if same && (lp.package.is_some() || lp.error.is_some()) {
-            return;
-        }
-        self.load_theme_listing_preview(listing_id, cx);
-    }
-
-    pub(crate) fn load_theme_listing_preview(
-        &mut self,
-        listing_id: &str,
-        cx: &mut Context<Workbench>,
-    ) {
-        if self.live.is_none() || self.is_remote_workspace() || listing_id.is_empty() {
-            return;
-        }
-        let state = &mut self.settings.appearance.themes;
-        if state.locked() || state.active.manifest.generation == 0 {
-            return;
-        }
-        let lp = &mut state.manager.listing_preview;
-        let already_loaded = lp.listing_id.as_deref() == Some(listing_id)
-            && lp.package.as_ref().is_some_and(|p| {
-                p.manifest.chosen == listing_id
-                    && p.manifest.generation == state.active.manifest.generation
-            });
-        if already_loaded {
-            return;
-        }
-        if lp.listing_id.as_deref() != Some(listing_id) {
-            lp.dark = Some(self.theme.dark);
-            lp.screen = None;
-        }
-        lp.listing_id = Some(listing_id.to_owned());
-        lp.package = None;
-        lp.error = None;
-        self.send_theme_action(
-            json!({"action":"themeListingPreview","listingId":listing_id}),
-            cx,
-        );
-    }
-
-    pub(crate) fn clear_theme_listing_preview(&mut self) {
-        self.settings.appearance.themes.manager.listing_preview = ListingPreview::default();
-    }
-
-    pub(crate) fn install_theme_listing(
-        &mut self,
-        listing_id: &str,
-        update: bool,
-        use_after: bool,
-        cx: &mut Context<Workbench>,
-    ) {
-        if self.live.is_none() || self.is_remote_workspace() || listing_id.is_empty() {
-            return;
-        }
-        if self.settings.appearance.themes.active.manifest.generation == 0 {
-            self.refresh_native_themes(cx);
-            return;
-        }
-        let use_flag = if update { false } else { use_after };
-        self.send_theme_action(
-            json!({
-                "action": "themeInstall",
-                "listingId": listing_id,
-                "confirmed": true,
-                "update": update,
-                "use": use_flag
-            }),
-            cx,
-        );
-    }
-
-    pub(crate) fn use_installed_theme_listing(
-        &mut self,
-        listing_id: &str,
-        cx: &mut Context<Workbench>,
-    ) -> bool {
-        let Some(id) = self
-            .settings
-            .appearance
-            .themes
-            .active
-            .manifest
-            .installed
-            .iter()
-            .find(|row| row.listing_id.as_deref() == Some(listing_id))
-            .map(|row| row.id.clone())
-        else {
-            return false;
-        };
-        self.send_theme_action(json!({"action":"themeChoose","id":id}), cx);
-        true
-    }
-
-    pub(crate) fn render_theme_listing_preview(
-        &self,
-        listing_id: &str,
-        title: &str,
-        cx: &mut Context<Workbench>,
-    ) -> Div {
-        stage::render_listing_stage(self.theme, &self.settings, listing_id, title, cx)
-    }
-
-    /// Opens the inline GitHub theme URL installer and compatibility checker inside Installed -> Themes.
     pub(crate) fn open_github_theme_installer(
         &mut self,
         window: &mut Window,
@@ -1057,139 +806,12 @@ impl Workbench {
         card
     }
 
-    pub(crate) fn theme_listing_actions(
-        &self,
-        listing: &str,
-        version: Option<&str>,
-        cx: &mut Context<Workbench>,
-    ) -> Div {
-        let status = self.theme_listing_state(listing, version);
-        let t = self.theme;
-        let locked = status.busy;
-        let mut buttons = row().gap(px(6.)).flex_wrap().items_center();
-
-        if let Some(id) = status.installed_id.clone() {
-            if status.update_available {
-                let listing_id = listing.to_owned();
-                let label = match status.offered_version.as_deref() {
-                    Some(ver) if !ver.is_empty() => {
-                        format!("{} · v{ver}", t.setting("marketplace:themes.update"))
-                    }
-                    _ => t.setting("marketplace:themes.update").to_owned(),
-                };
-                buttons = buttons.child(secondary(
-                    t,
-                    action(
-                        t,
-                        "theme-update-listing",
-                        &label,
-                        locked || status.cloud_off,
-                        cx,
-                        move |this, cx| this.install_theme_listing(&listing_id, true, false, cx),
-                    ),
-                ));
-            }
-            if status.in_use {
-                buttons = buttons.child(
-                    row()
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .text_size(px(12.5))
-                        .text_color(t.c("shell-muted"))
-                        .child(icon("Tick02Icon", 14., t.c("shell-muted")))
-                        .child(t.setting("marketplace:themes.inUse")),
-                );
-            } else {
-                let listing_id = listing.to_owned();
-                buttons = buttons.child(secondary(
-                    t,
-                    action(
-                        t,
-                        "theme-use-listing",
-                        t.setting("marketplace:themes.use"),
-                        locked,
-                        cx,
-                        move |this, cx| {
-                            this.use_installed_theme_listing(&listing_id, cx);
-                        },
-                    ),
-                ));
-            }
-            buttons = buttons.child(action(
-                t,
-                "theme-view-installed",
-                t.setting("marketplace:themes.manageInstalled"),
-                locked,
-                cx,
-                move |this, cx| {
-                    this.clear_theme_listing_preview();
-                    this.close_live_market_detail(cx);
-                    this.live_market.space = Some(MarketSpace::Installed);
-                    this.live_market.installed_filter = Some(InstalledFilter::Themes);
-                    this.configure_theme(Some(id.clone()), cx)
-                },
-            ));
-            if !status.update_available {
-                let listing_id = listing.to_owned();
-                let recover = self.settings.appearance.themes.active.manifest.fallback;
-                buttons = buttons.child(action(
-                    t,
-                    "theme-reinstall-listing",
-                    t.setting("marketplace:themes.reinstall"),
-                    locked || status.cloud_off,
-                    cx,
-                    move |this, cx| this.install_theme_listing(&listing_id, !recover, recover, cx),
-                ));
-            }
-            return buttons;
-        }
-
-        let listing_id = listing.to_owned();
-        buttons.child(secondary(
-            t,
-            action(
-                t,
-                "theme-install-listing",
-                t.setting("marketplace:themes.installAndUse"),
-                locked || status.cloud_off,
-                cx,
-                move |this, cx| this.install_theme_listing(&listing_id, false, true, cx),
-            ),
-        ))
-    }
-
-    pub(crate) fn theme_listing_notice(&self, cx: &mut Context<Workbench>) -> Div {
-        let t = self.theme;
-        let state = &self.settings.appearance.themes;
-        let mut view = col().gap(px(8.));
-        if !(self.settings.use_kettu_cloud || self.settings.marketplace_catalog) {
-            view = view.child(note(t, t.setting("marketplace:themes.cloudOffNote")));
-        }
-        if let Some(confirm) = &state.manager.confirm {
-            view = view.child(paint::always_protected(|| confirmation(t, confirm, cx)));
-        }
-        if let Some(error) = &state.error {
-            view = view.child(paint::always_protected(|| {
-                note(t, error.clone()).text_color(t.c("danger"))
-            }));
-        }
-        if state.pending.is_some() && state.request != RequestKind::ListingPreview {
-            view = view.child(note(t, t.setting("marketplace:themes.tweaks.saving")))
-        }
-        view
-    }
-
     pub(crate) fn show_theme_library(&mut self, cx: &mut Context<Workbench>) {
         self.settings.appearance.themes.manager = Manager::default();
         self.refresh_native_themes(cx)
     }
 
-    pub(crate) fn render_installed_themes(
-        &self,
-        query: &str,
-        compact: bool,
-        cx: &mut Context<Workbench>,
-    ) -> Div {
+    pub(crate) fn render_installed_themes(&self, cx: &mut Context<Workbench>) -> Div {
         let t = self.theme;
         let state = &self.settings.appearance.themes;
         let manifest = &state.active.manifest;
@@ -1246,37 +868,17 @@ impl Workbench {
                     .child(use_builtin(t, state.locked(), cx))
             }));
         }
-        if !compact {
-            if !(self.settings.use_kettu_cloud || self.settings.marketplace_catalog) {
-                body = body.child(note(t, t.setting("marketplace:themes.cloudOffNote")))
-            }
-            if !manifest.unsupported.is_empty() {
-                body = body.child(paint::always_protected(|| {
-                    unsupported(t, &manifest.unsupported)
-                }))
-            }
-            if let Some(id) = &state.manager.configure
-                && let Some(entry) = manifest.installed.iter().find(|e| e.id == *id)
-            {
-                return body.child(options::configure(t, &self.settings, entry, cx));
-            }
+        if !manifest.unsupported.is_empty() {
+            body = body.child(paint::always_protected(|| {
+                unsupported(t, &manifest.unsupported)
+            }))
         }
-        let entries: Vec<_> = manifest
-            .installed
-            .iter()
-            .filter(|entry| {
-                query.is_empty()
-                    || [
-                        Some(&entry.name),
-                        entry.author.as_ref(),
-                        entry.description.as_ref(),
-                        entry.plugin.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| value.to_lowercase().contains(query))
-            })
-            .collect();
+        if let Some(id) = &state.manager.configure
+            && let Some(entry) = manifest.installed.iter().find(|e| e.id == *id)
+        {
+            return body.child(options::configure(t, &self.settings, entry, cx));
+        }
+        let entries = &manifest.installed;
         let mut header = row()
             .w_full()
             .flex_wrap()
@@ -1291,33 +893,19 @@ impl Workbench {
                     ))
                     .child(note(t, entries.len().to_string())),
             );
-        if compact {
-            header = header.child(action(
+        header = header.child(secondary(
+            t,
+            action(
                 t,
-                "themes-mix-open",
-                t.setting("marketplace:themes.customizeMix"),
+                "themes-install",
+                t.setting("marketplace:themes.installFromFile"),
                 state.locked(),
                 cx,
-                |this, cx| {
-                    this.live_market.installed_filter = Some(InstalledFilter::Themes);
-                    this.show_theme_library(cx);
-                },
-            ));
-        } else {
-            header = header.child(secondary(
-                t,
-                action(
-                    t,
-                    "themes-install",
-                    t.setting("marketplace:themes.installFromFile"),
-                    state.locked(),
-                    cx,
-                    |this, cx| this.set_theme_menu(Some("install".into()), cx),
-                ),
-            ));
-        }
+                |this, cx| this.set_theme_menu(Some("install".into()), cx),
+            ),
+        ));
         body = body.child(header);
-        if !compact && state.manager.menu.as_deref() == Some("install") {
+        if state.manager.menu.as_deref() == Some("install") {
             body = body.child(
                 panel(t)
                     .p(px(5.))
@@ -1370,7 +958,7 @@ impl Workbench {
                     ),
             );
         }
-        if !compact && let Some(github) = &state.manager.github_input {
+        if let Some(github) = &state.manager.github_input {
             let current_url = github.input.read(cx).value().trim().to_owned();
             let composing = github.input.read(cx).is_composing();
             let can_submit = !state.locked() && !composing && !current_url.is_empty();
@@ -1458,31 +1046,17 @@ impl Workbench {
                     ),
             );
         }
-        if !compact
-            && (state.manager.inspection.is_some()
-                || state.manager.inspection_error.is_some()
-                || (state.request == RequestKind::Inspect && state.pending.is_some()))
+        if state.manager.inspection.is_some()
+            || state.manager.inspection_error.is_some()
+            || (state.request == RequestKind::Inspect && state.pending.is_some())
         {
             body = body.child(self.render_theme_inspection_card(cx));
         }
-        if entries.is_empty() {
-            body = body.child(note(t, t.tr("No matching themes", "没有匹配的主题")))
-        } else {
-            let mut list = panel(t);
-            for (index, entry) in entries.iter().enumerate() {
-                let update = entry
-                    .listing_id
-                    .as_deref()
-                    .zip(entry.listing_version.as_deref())
-                    .and_then(|(id, version)| self.theme_update_target(id, version));
-                list = list.child(theme_row(t, state, entry, index, compact, update, cx));
-            }
-            body = body.child(list)
+        let mut list = panel(t);
+        for (index, entry) in entries.iter().enumerate() {
+            list = list.child(theme_row(t, state, entry, index, cx));
         }
-        if !compact && query.is_empty() {
-            body = body.child(options::mix(t, state, cx))
-        }
-        body
+        body.child(list).child(options::mix(t, state, cx))
     }
 }
 
@@ -1603,17 +1177,12 @@ fn theme_row(
     state: &NativeThemes,
     entry: &Entry,
     index: usize,
-    compact: bool,
-    update: Option<String>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let active = entry.id == state.active.manifest.chosen && !state.active.manifest.fallback;
     let locked = state.locked();
     let configure = |id: String| {
         move |this: &mut Workbench, cx: &mut Context<Workbench>| {
-            if compact {
-                this.live_market.installed_filter = Some(InstalledFilter::Themes)
-            }
             this.configure_theme(Some(id.clone()), cx)
         }
     };
@@ -1638,21 +1207,6 @@ fn theme_row(
                 locked,
                 cx,
                 move |this, cx| this.send_theme_action(json!({"action":"themeChoose","id":id}), cx),
-            ),
-        ));
-    }
-    if let (Some(offered), Some(listing)) = (update, entry.listing_id.as_ref()) {
-        let label = format!("{} · {offered}", t.setting("marketplace:themes.update"));
-        let listing = listing.clone();
-        actions = actions.child(secondary(
-            t,
-            action(
-                t,
-                ("theme-update", index),
-                &label,
-                locked,
-                cx,
-                move |this, cx| this.install_theme_listing(&listing, true, false, cx),
             ),
         ));
     }

@@ -82,14 +82,13 @@ pub(crate) struct State {
     // Background-decoded `data:image/*` cache (media banners, thumbnails, footer/plugin icons).
     decoded_images: HashMap<String, DecodedImage>,
 
-    // Enabled plugin resources (`commands`, `roles`, `themes`, `templates`).
+    // Enabled plugin resources (`commands`, `roles`, `templates`).
     pub(super) resources_loaded: bool,
     pub(super) resources_supported: bool,
     resources_pending: Option<PendingToken>,
     resources_dirty: bool,
     pub(super) commands: Vec<ContributionResource>,
     pub(super) roles: Vec<ContributionResource>,
-    pub(super) themes: Vec<ContributionResource>,
     pub(super) templates: Vec<ContributionResource>,
     pub(super) active_resource_kind: ResourceKind,
 }
@@ -631,7 +630,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Returns cached plugin resources for a specific kind (`commands`, `roles`, `themes`, `templates`).
+    /// Returns cached plugin resources for a specific kind (`commands`, `roles`, `templates`).
     pub(crate) fn market_contributions_resources_of(
         &self,
         kind: ResourceKind,
@@ -639,7 +638,6 @@ impl Workbench {
         match kind {
             ResourceKind::Commands => &self.live_market.contributions.commands,
             ResourceKind::Roles => &self.live_market.contributions.roles,
-            ResourceKind::Themes => &self.live_market.contributions.themes,
             ResourceKind::Templates => &self.live_market.contributions.templates,
         }
     }
@@ -880,13 +878,6 @@ impl Workbench {
                         )
                     {
                         self.live_market.contributions.roles = list;
-                    }
-                    if matches!(kind_str, "all" | "themes")
-                        && let Ok(list) = serde_json::from_value::<Vec<ContributionResource>>(
-                            val["themes"].clone(),
-                        )
-                    {
-                        self.live_market.contributions.themes = list;
                     }
                     if matches!(kind_str, "all" | "templates")
                         && let Ok(list) = serde_json::from_value::<Vec<ContributionResource>>(

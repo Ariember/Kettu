@@ -8,7 +8,7 @@
 //! - `[[wikilink]]`, `![[embed]]`, `#tag`, `==highlight==`, `^sup^`, `~sub~`, `~~strike~~`
 //! - Raw HTML: passive native text formatting with literal fallback for other markup.
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd};
 
 use crate::theme::CalloutKind;
 
@@ -326,13 +326,8 @@ impl MarkdownDocument {
 
         let prepared = crate::cjk_emphasis::CjkEmphasisPrepared::prepare(body);
         let mut builder = DocBuilder::new(input, bom_len, &line_index);
-        for (event, rel_range) in Parser::new_ext(prepared.as_str(), opts).into_offset_iter() {
-            let Some(event) = prepared.strip_event(event) else {
-                continue;
-            };
-            let abs_start = body_start + prepared.map_offset(rel_range.start);
-            let abs_end = body_start + prepared.map_offset(rel_range.end);
-            builder.handle_event(event, abs_start, abs_end);
+        for (event, range) in prepared.events(opts) {
+            builder.handle_event(event, body_start + range.start, body_start + range.end);
         }
 
         let (blocks, footnotes) = builder.finish();

@@ -31,8 +31,6 @@ pub(crate) enum GetPillState {
     Install,
     Busy,
     Done,
-    Update,
-    Use,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,16 +173,12 @@ pub(crate) fn classify_skill_use_group(
 }
 
 pub(crate) fn classify_community_use_group(
-    kind: &str,
     category: Option<&str>,
     slug: &str,
     name: &str,
     description: &str,
     tags: &[String],
 ) -> DiscoverUseGroup {
-    if kind == "theme" || kind == "avatar-pack" {
-        return DiscoverUseGroup::Design;
-    }
     let cat = category.unwrap_or("").to_ascii_lowercase();
     let text = format!("{slug} {name} {description} {}", tags.join(" ")).to_ascii_lowercase();
     if matches!(
@@ -429,15 +423,7 @@ pub(crate) fn render_get_pill(
             .text_color(t.c("shell-muted"))
             .cursor_default()
             .child(label),
-        GetPillState::Update => base
-            .min_w(px(64.))
-            .px(px(11.))
-            .bg(t.c("primary-from"))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.c("primary-foreground"))
-            .hover(|s| s.bg(t.c("primary-hover-from")))
-            .child(label),
-        GetPillState::Install | GetPillState::Use => base
+        GetPillState::Install => base
             .min_w(px(64.))
             .px(px(11.))
             .bg(t.c("segment-track"))
@@ -989,7 +975,7 @@ pub(crate) fn render_sort_popover(
         .into_any_element()
 }
 
-/// Filter chip (`mx-fchip`) used on Skills (scenario chips), MCP (category chips), Appearance (mode chips).
+/// Filter chip (`mx-fchip`) used on Skills (scenario chips), MCP (category chips).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_filter_chip(
     id: impl Into<ElementId>,
@@ -1038,34 +1024,6 @@ pub(crate) fn render_filter_chip(
                     .child(n.to_string()),
             )
         })
-}
-
-/// Mini 30×30 theme swatch tile (`mk4-theme-tile`) for the Appearance Overview card stack (Screenshot 3).
-pub(crate) fn render_theme_stack_tile(
-    side_bg: Hsla,
-    app_bg: Hsla,
-    accent: Hsla,
-    t: Theme,
-) -> AnyElement {
-    row()
-        .flex_none()
-        .w(px(30.))
-        .h(px(30.))
-        .rounded(px(9.))
-        .overflow_hidden()
-        .bg(app_bg)
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .child(div().w(px(10.)).h_full().bg(side_bg))
-        .child(
-            row()
-                .flex_1()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(accent)),
-        )
-        .into_any_element()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

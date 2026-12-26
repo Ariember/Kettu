@@ -451,7 +451,7 @@ impl GlobalAction {
                 "open routines schedule cron timer 打开定时任务 定时任务 计划 定时"
             }
             Self::OpenMarketplace => {
-                "open marketplace market plugins skills mcp themes 打开市场 市场 插件 技能 主题"
+                "open marketplace market plugins skills mcp 打开市场 市场 插件 技能"
             }
             Self::OpenWorkflows => {
                 "open workflows workflow library pipeline flow yaml 打开工作流 工作流 工作流库 编排"
@@ -541,15 +541,9 @@ pub(super) enum GlobalTarget {
 pub(super) enum LeadingVisual {
     Glyph(&'static str),
     Agent(&'static str),
-    Bot {
-        palette: crate::pages::kit::BotPalette,
-        label: String,
-    },
+    Bot(usize),
     Folder,
-    Project {
-        path: String,
-        is_git: bool,
-    },
+    Project { path: String, is_git: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -2556,10 +2550,17 @@ impl Workbench {
                             LeadingVisual::Agent(agent) => {
                                 icon(agent, 16., agent_mark_color(agent, t)).into_any_element()
                             }
-                            LeadingVisual::Bot { palette, label } => {
-                                crate::pages::kit::bot_avatar_box(*palette, label, 20., t)
-                                    .into_any_element()
-                            }
+                            LeadingVisual::Bot(index) => self
+                                .live_bots
+                                .bots
+                                .get(*index)
+                                .map(|bot| {
+                                    self.render_live_bot_avatar_quiet(bot, 20.)
+                                        .into_any_element()
+                                })
+                                .unwrap_or_else(|| {
+                                    icon("BotIcon", 17., muted(t)).into_any_element()
+                                }),
                             LeadingVisual::Folder => {
                                 icon("FolderMark", 17., t.c("project-folder-body"))
                                     .into_any_element()
