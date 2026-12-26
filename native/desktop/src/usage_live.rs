@@ -1988,6 +1988,19 @@ pub(crate) fn format_local_month_day(ms: i64, t: Theme) -> String {
     }
 }
 
+pub(crate) fn format_usage_day(ms: i64, today: i64, t: Theme) -> String {
+    let date = local_datetime(ms);
+    let weekday = crate::catalog::data::weekday_short(date.weekday().number_days_from_sunday(), t);
+    let day = format_local_month_day(ms, t);
+    let year = date.year();
+    match (t.zh, year == local_datetime(today).year()) {
+        (true, true) => format!("{day}{weekday}"),
+        (true, false) => format!("{year}年{day}{weekday}"),
+        (false, true) => format!("{weekday}, {day}"),
+        (false, false) => format!("{weekday}, {day}, {year}"),
+    }
+}
+
 pub(crate) fn local_utc_offset_label(ms: i64) -> String {
     let offset = local_datetime(ms).offset();
     let total_min = offset.whole_minutes();

@@ -62,7 +62,7 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
-        _window: &mut gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         self.ensure_live_usage_loaded(cx);
@@ -156,7 +156,8 @@ impl Workbench {
             let view = self.live_usage.view;
             let plan_cards = self.live_usage.plan_cards().to_vec();
             let external = self.live_usage.external_quotas().clone();
-            let tiles = self.render_live_usage_tiles(None, &plan_cards, &external, inner, now, cx);
+            let tiles =
+                self.render_live_usage_tiles(None, &plan_cards, &external, inner, now, window, cx);
             let body = if view == LiveUsageView::Quota {
                 self.render_live_quota_view(&plan_cards, &external, &[], inner, now, cx)
             } else {
@@ -226,6 +227,7 @@ impl Workbench {
                 &snapshot.external_quotas,
                 inner,
                 now,
+                window,
                 cx,
             );
             let mut content = col()
@@ -295,6 +297,7 @@ impl Workbench {
             &snapshot.external_quotas,
             inner,
             now,
+            window,
             cx,
         );
 
@@ -4832,7 +4835,7 @@ fn format_versus_hint(
     }
 }
 
-pub(super) fn render_mini_bars(
+fn render_mini_bars(
     id: &'static str,
     days: &[&DayAggregate],
     value_of: impl Fn(&DayAggregate) -> f64,

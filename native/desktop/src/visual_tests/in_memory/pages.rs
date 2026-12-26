@@ -16,6 +16,49 @@ fn page(zh: bool, dark: bool, width: f32, height: f32, page: Page) -> Harness {
 }
 
 #[test]
+fn usage_tile_tracks_the_pointer_across_days_and_resets_on_leave() {
+    use crate::usage_live::LiveUsageView;
+    use gpui::{point, px};
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = page(zh, dark, width, height, Page::Usage);
+        let text = bounds("live-usg-tile-usage").unwrap();
+        let chart = bounds("usage-recent").unwrap();
+        let slot = chart.size.width / 30.;
+        assert!(bounds("usage-recent-active").is_err());
+        for (pos, index, y) in [
+            (0.5, 0, chart.top() + px(8.)),
+            (19.5, 19, chart.bottom() - px(17.)),
+            (18.5, 18, chart.center().y),
+            (30.5, 29, chart.center().y),
+            (-0.5, 0, chart.center().y),
+        ] {
+            h.window
+                .simulate_mouse_move(point(chart.left() + slot * pos, y));
+            h.draw();
+            let active = bounds("usage-recent-active").unwrap();
+            let expected = chart.left() + slot * (index as f32 + 0.5);
+            assert!((active.center().x - expected).abs() <= px(1.));
+            assert_eq!(bounds("usage-recent").unwrap(), chart);
+        }
+        h.window.simulate_mouse_move(text.center());
+        h.draw();
+        assert!(bounds("usage-recent-active").is_err());
+
+        let quota = bounds("live-usg-tile-quota").unwrap();
+        h.window.simulate_click(quota.center(), MouseButton::Left);
+        h.draw();
+        h.window.simulate_mouse_move(chart.center());
+        h.draw();
+        assert!(bounds("usage-recent-active").is_ok());
+        h.read(|app, _| assert_eq!(app.live_usage.view, LiveUsageView::Quota));
+        h.window.simulate_click(chart.center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert_eq!(app.live_usage.view, LiveUsageView::Usage));
+    }
+}
+
+#[test]
 fn empty_library_tile_starts_a_localized_draft_without_sending() {
     for (zh, dark, width, height) in CASES {
         let mut h = page(zh, dark, width, height, Page::Artifacts);
