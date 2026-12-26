@@ -3,6 +3,76 @@ use crate::{Message, Session, composer::ComposerMenu};
 use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
 
 #[test]
+fn cache_notice_keeps_both_actions_inline_and_distinguishes_dismiss_from_disable() {
+    use crate::session::PromptCacheExpiry;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![Message::User("Earlier".into())],
+        );
+        let (mut fixture, _requests) = super::host::Host::fixture();
+        fixture.ready = true;
+        let cache = PromptCacheExpiry {
+            used: 21_000,
+            last_request_at: 1_000,
+            expires_at: 301_000,
+            estimate: true,
+        };
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.settings.usage_local_scan = false;
+            app.settings.prompt_cache_notices = true;
+            app.sessions[0]
+                .live
+                .bind_test_hierarchy("cached", None, true);
+            app.sessions[0].host_info.cache_expiry = Some(cache);
+            app.composer.set_value("Continue".into(), window, cx);
+            cx.notify();
+        });
+        h.draw();
+        let notice = bounds("cache-expiry-notice").unwrap();
+        let text = bounds("cache-expiry-text").unwrap();
+        let disable = bounds("cache-expiry-disable").unwrap();
+        let dismiss = bounds("cache-expiry-dismiss").unwrap();
+        assert!(notice.size.height <= px(32.));
+        assert!(text.right() <= disable.left() && disable.right() <= dismiss.left());
+        for rect in [text, disable, dismiss] {
+            assert!(notice.contains(&rect.center()));
+            assert!((rect.center().y - notice.center().y).abs() <= px(1.));
+        }
+        h.window.simulate_click(dismiss.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("cache-expiry-notice").is_err());
+        h.read(|app, _| assert!(app.settings.prompt_cache_notices));
+
+        h.update(|app, _, cx| {
+            app.sessions[0].host_info.cache_expiry = Some(PromptCacheExpiry {
+                last_request_at: 302_000,
+                expires_at: 602_000,
+                estimate: false,
+                ..cache
+            });
+            cx.notify();
+        });
+        h.draw();
+        let disable = bounds("cache-expiry-disable").unwrap();
+        h.window.simulate_click(disable.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("cache-expiry-notice").is_err());
+        h.read(|app, cx| {
+            assert!(!app.settings.prompt_cache_notices);
+            assert_eq!(app.composer.value(cx), "Continue");
+        });
+    }
+}
+
+#[test]
 fn mention_navigation_in_newline_mode_wraps_files_and_preserves_the_prefix() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(

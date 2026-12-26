@@ -1,6 +1,10 @@
 //! Pre-send cache expiration and post-turn hit drop notices share one surface.
 //! Each can be dismissed independently for a single request in a single session.
-use gpui::{Context, Div, FontWeight, MouseButton, Role, Task, div, prelude::*, px};
+use gpui::{
+    Context, Div, FontWeight, HighlightStyle, MouseButton, Role, Stateful, StyledText, Task, div,
+    prelude::*, px,
+};
+use gpui_component::tooltip::Tooltip;
 use std::time::Duration;
 
 use crate::{
@@ -9,7 +13,7 @@ use crate::{
     session::{CacheDropReason, PromptCacheDrop, PromptCacheExpiry},
     settings::TokenUnit,
     sidebar::plan_ring::now_ms,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target, ui_medium},
 };
 
 const MAX_DISMISSED_SESSIONS: usize = 64;
@@ -113,30 +117,62 @@ pub(super) fn should_show(input: Visibility<'_>) -> Option<&PromptCacheDrop> {
     (input.enabled && input.dismissed_at != Some(drop.at)).then_some(drop)
 }
 
-fn expiry_lines(cache: PromptCacheExpiry, t: Theme, unit: TokenUnit) -> (&'static str, String) {
+fn expiry_lines(
+    cache: PromptCacheExpiry,
+    t: Theme,
+    unit: TokenUnit,
+) -> (&'static str, String, String) {
     let tokens = super::usage::token_count(cache.used, t.zh, unit);
-    if cache.estimate {
-        (
-            t.tr("Prompt cache probably expired", "提示词缓存可能已过期"),
-            if t.zh {
-                format!("如果已过期，下一条消息会按全价重新读取约 {tokens} token。")
-            } else {
-                format!(
-                    "If it has expired, the next message reads about {tokens} tokens again at full price."
-                )
-            },
-        )
+    let estimate = cache.estimate;
+    let title = if estimate {
+        t.tr("Prompt cache probably expired", "提示词缓存可能已过期")
     } else {
-        (
-            t.tr("Prompt cache expired", "提示词缓存已过期"),
-            if t.zh {
-                format!("下一条消息会按全价重新读取约 {tokens} token。")
-            } else {
-                format!("The next message reads about {tokens} tokens again at full price.")
-            },
-        )
-    }
+        t.tr("Prompt cache expired", "提示词缓存已过期")
+    };
+    let cost = if t.zh {
+        let condition = if estimate { "如果已过期，" } else { "" };
+        format!("{condition}下一条消息会按全价重新读取约 {tokens} token")
+    } else {
+        let subject = if estimate {
+            "If it has expired, the"
+        } else {
+            "The"
+        };
+        format!("{subject} next message reads about {tokens} tokens again at full price")
+    };
+    (title, cost, tokens)
 }
+
+fn expiry_message(t: Theme, width: f32, title: &str, cost: &str, tokens: &str) -> StyledText {
+    let (short, full) = if t.zh { (450., 680.) } else { (590., 960.) };
+    let line = if width < short {
+        format!("{title} · ~{tokens}")
+    } else if width < full {
+        if t.zh {
+            format!("{title} · 下一条全价重读约 {tokens}")
+        } else {
+            format!("{title} · Next message rereads ~{tokens}")
+        }
+    } else {
+        format!("{title} · {cost}")
+    };
+    let emphasis = |weight| HighlightStyle {
+        color: Some(t.c("composer-ink")),
+        font_weight: Some(weight),
+        ..Default::default()
+    };
+    let token_start = line
+        .find(tokens)
+        .expect("expiry notice includes the token count");
+    StyledText::new(line).with_highlights([
+        (0..title.len(), emphasis(ui_medium(t))),
+        (
+            token_start..token_start + tokens.len(),
+            emphasis(FontWeight::SEMIBOLD),
+        ),
+    ])
+}
+
 fn reason_label(reason: CacheDropReason, t: Theme) -> &'static str {
     match reason {
         CacheDropReason::ModelChanged => t.tr("Model changed", "切换了模型"),
@@ -222,34 +258,26 @@ impl Workbench {
                 && notices.show_expiry(key, *cache, now_ms())
         });
         let t = self.theme;
-        let narrow = width < NARROW_NOTICE_WIDTH;
-        let unit = self.settings.usage_token_unit;
-        let (title, change, detail, at, glyph) = if let Some(cache) = expiry {
-            let (title, change) = expiry_lines(cache, t, unit);
-            (title, change, None, cache.last_request_at, "Timer02Icon")
+        let (at, card) = if let Some(cache) = expiry {
+            (
+                cache.last_request_at,
+                self.cache_expiry_row(index, width, cache, cx),
+            )
         } else {
             let drop = should_show(visibility)?;
-            let (title, change, detail) = summary_lines(drop, t, unit);
-            let glyph = if drop.reason == Some(CacheDropReason::Expired) {
-                "Timer02Icon"
-            } else {
-                "Database02Icon"
-            };
-            (title, change, detail, drop.at, glyph)
+            (drop.at, self.cache_drop_card(index, width, drop))
         };
         let expired = expiry.is_some();
         let key = key.to_owned();
         let dismiss_label = t.tr("Dismiss", "关闭");
 
-        let dismiss = row()
-            .id((
-                if expired {
-                    "cache-expiry-dismiss"
-                } else {
-                    "cache-drop-dismiss"
-                },
-                index,
-            ))
+        let dismiss_id = if expired {
+            "cache-expiry-dismiss"
+        } else {
+            "cache-drop-dismiss"
+        };
+        let dismiss = test_target(row(), dismiss_id)
+            .id((dismiss_id, index))
             .size(px(24.))
             .justify_center()
             .flex_shrink_0()
@@ -278,15 +306,95 @@ impl Workbench {
             }))
             .child(icon("Cancel01Icon", 12., t.c("composer-muted")));
 
-        let card = row()
-            .id((
-                if expired {
-                    "cache-expiry-notice"
-                } else {
-                    "cache-drop-notice"
-                },
-                index,
-            ))
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(4.))
+                .pt(px(4.))
+                .when(expired, |tray| {
+                    test_target(tray, "cache-expiry-notice").pb(px(4.))
+                })
+                .child(card.child(dismiss)),
+        )
+    }
+
+    fn cache_expiry_row(
+        &self,
+        index: usize,
+        width: f32,
+        cache: PromptCacheExpiry,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let (title, cost, tokens) = expiry_lines(cache, t, self.settings.usage_token_unit);
+        let message = expiry_message(t, width / t.ui_scale(), title, &cost, &tokens);
+        let tip = format!("{title} · {cost}");
+        let label = t.tr("Don’t show again", "不再提示");
+        row()
+            .id(("cache-expiry-notice", index))
+            .w_full()
+            .min_w_0()
+            .gap(px(8.))
+            .pl(px(10.))
+            .pr(px(4.))
+            .py(px(3.))
+            .rounded(px(12.))
+            .bg(t.c("tone-amber-fill"))
+            .text_size(px(t.ui))
+            .line_height(px(t.ui + 5.))
+            .text_color(t.c("composer-muted"))
+            .role(Role::Status)
+            .aria_label(title)
+            .aria_description(cost)
+            .child(icon("Timer02Icon", 14., t.c("tone-amber")))
+            .child(
+                test_target(div(), "cache-expiry-text")
+                    .id(("cache-expiry-text", index))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(message),
+            )
+            .child(
+                test_target(row(), "cache-expiry-disable")
+                    .id(("cache-expiry-disable", index))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("composer-chip-hover")))
+                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                    .text_color(t.c("text-secondary"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.prompt_cache_notices = false;
+                        this.sync_live_settings(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .child(label),
+            )
+    }
+
+    fn cache_drop_card(&self, index: usize, width: f32, drop: &PromptCacheDrop) -> Stateful<Div> {
+        let t = self.theme;
+        let narrow = width < NARROW_NOTICE_WIDTH;
+        let (title, change, detail) = summary_lines(drop, t, self.settings.usage_token_unit);
+        let glyph = if drop.reason == Some(CacheDropReason::Expired) {
+            "Timer02Icon"
+        } else {
+            "Database02Icon"
+        };
+        row()
+            .id(("cache-drop-notice", index))
             .w_full()
             .min_w_0()
             .items_start()
@@ -329,34 +437,6 @@ impl Workbench {
                             .whitespace_normal()
                             .child(change),
                     )
-                    .when(expired, |d| {
-                        let label = t.tr("Don’t show again", "不再提示");
-                        d.child(
-                            row()
-                                .id(("cache-expiry-disable", index))
-                                .self_start()
-                                .h(px(24.))
-                                .px(px(6.))
-                                .rounded(px(6.))
-                                .role(Role::Button)
-                                .aria_label(label)
-                                .focusable()
-                                .tab_stop(true)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.c("composer-chip-hover")))
-                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                .text_color(t.c("composer-ink"))
-                                .text_size(px(12.))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.prompt_cache_notices = false;
-                                    this.sync_live_settings(cx);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }))
-                                .child(label),
-                        )
-                    })
                     .when_some(detail, |d, line| {
                         d.child(
                             div()
@@ -369,9 +449,6 @@ impl Workbench {
                         )
                     }),
             )
-            .child(dismiss);
-
-        Some(div().w_full().min_w_0().px(px(4.)).pt(px(4.)).child(card))
     }
 }
 
@@ -463,7 +540,8 @@ mod tests {
             expiry_lines(expiry, en, TokenUnit::Kmb),
             (
                 "Prompt cache expired",
-                "The next message reads about 25K tokens again at full price.".into()
+                "The next message reads about 25K tokens again at full price".into(),
+                "25K".into()
             )
         );
         assert_eq!(
@@ -477,7 +555,8 @@ mod tests {
             ),
             (
                 "提示词缓存可能已过期",
-                "如果已过期，下一条消息会按全价重新读取约 25K token。".into()
+                "如果已过期，下一条消息会按全价重新读取约 25K token".into(),
+                "25K".into()
             )
         );
     }
