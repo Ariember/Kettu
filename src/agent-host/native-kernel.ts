@@ -97,6 +97,15 @@ export interface HostKernel
   compactEdit(before: string, after: string): Promise<string | null>
   compactEditSync(before: string, after: string, options?: CompactDiffOptions): string | null
   diffCounts(before: string, after: string): { added: number; removed: number } | null
+  pdfPreview(bytes: Buffer): Promise<{
+    version: string
+    encrypted: boolean
+    pageCount: number
+    title: string[]
+    author: string[]
+    pages: string[][]
+    truncated: boolean
+  } | null>
   fileDiffPreview(
     before: string,
     after: string,

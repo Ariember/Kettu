@@ -2165,7 +2165,7 @@ export class FilesService {
         }
       }
       if (loaded.kind === 'bytes') {
-        const pdf = extractPdfPreview(loaded.bytes)
+        const pdf = await extractPdfPreview(loaded.bytes)
         if (pdf) return pdf
       }
       return {
@@ -3300,7 +3300,7 @@ export class FilesService {
                 sessionId,
               )
               if (loaded.kind === 'bytes') {
-                preview = extractPdfPreview(loaded.bytes)
+                preview = await extractPdfPreview(loaded.bytes)
               }
             } else if (
               grant.kind === 'document' &&

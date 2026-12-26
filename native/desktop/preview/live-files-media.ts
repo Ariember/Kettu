@@ -2,10 +2,11 @@
 // PDF, audio, and video files served to the GPUI Files pane.
 
 import { Buffer } from 'node:buffer'
-import { inflateSync } from 'node:zlib'
+import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { MEDIA_EMBED_BYTES } from '@shared/attachments'
 import { redactLogText } from '@shared/log/process-log'
 import { DOCX_TYPE, OFFICE_PREVIEW_LIMIT, PPTX_TYPE, XLSX_TYPE } from '@shared/media'
+import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { PreviewError } from './protocol'
 
 export const AUDIO_PREVIEW_LIMIT = MEDIA_EMBED_BYTES // 10 MB
@@ -22,9 +23,7 @@ const MAX_XLSX_ROWS = 120
 const MAX_XLSX_COLS = 24
 const MAX_PPTX_SLIDES = 60
 const MAX_PPTX_BLOCKS_PER_SLIDE = 40
-const MAX_PDF_PAGES = 40
 const MAX_PDF_TEXT_BYTES = 200 * 1024
-const MAX_PDF_INFLATE_BYTES = 2 * 1024 * 1024
 const MAX_XML_ENTRY_BYTES = 4 * 1024 * 1024
 
 export const PLAYABLE_AUDIO_TYPES = new Set([
@@ -138,7 +137,10 @@ function cleanText(raw: string, maxChars = 4000): string {
     .trim()
   const redacted = redactLogText(cleaned)
   if (redacted.length <= maxChars) return redacted
-  return `${Array.from(redacted).slice(0, maxChars).join('')}…`
+  // A code point takes at most two UTF-16 units. Avoid expanding the entire document.
+  return `${Array.from(redacted.slice(0, maxChars * 2))
+    .slice(0, maxChars)
+    .join('')}…`
 }
 
 function decodeXmlEntities(xml: string): string {
@@ -505,269 +507,53 @@ export async function extractPptxPreview(bytes: Buffer): Promise<OfficePptxPrevi
   }
 }
 
-function decodePdfLiteralString(raw: string): string {
-  let out = ''
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!
-    if (ch !== '\\') {
-      out += ch
-      continue
-    }
-    i += 1
-    if (i >= raw.length) break
-    const next = raw[i]!
-    switch (next) {
-      case 'n':
-        out += '\n'
-        break
-      case 'r':
-        out += '\r'
-        break
-      case 't':
-        out += '\t'
-        break
-      case 'b':
-        out += '\b'
-        break
-      case 'f':
-        out += '\f'
-        break
-      case '(':
-      case ')':
-      case '\\':
-        out += next
-        break
-      case '\r':
-        if (raw[i + 1] === '\n') i += 1
-        break
-      case '\n':
-        break
-      default:
-        if (next >= '0' && next <= '7') {
-          let oct = next
-          for (let k = 0; k < 2 && i + 1 < raw.length; k += 1) {
-            const d = raw[i + 1]!
-            if (d < '0' || d > '7') break
-            oct += d
-            i += 1
-          }
-          out += String.fromCharCode(Number.parseInt(oct, 8) & 0xff)
-        } else {
-          out += next
-        }
-        break
-    }
-  }
-  return out
-}
-
-function decodePdfHexString(hex: string): string {
-  const cleaned = hex.replace(/\s+/g, '')
-  if (cleaned.length === 0) return ''
-  const padded = cleaned.length % 2 === 1 ? `${cleaned}0` : cleaned
-  const bytes = Buffer.from(padded, 'hex')
-  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    let out = ''
-    for (let i = 2; i + 1 < bytes.length; i += 2) {
-      out += String.fromCharCode(bytes.readUInt16BE(i))
-    }
-    return out
-  }
-  return bytes.toString('latin1')
-}
-
-function extractPdfInfoField(latin1: string, key: 'Title' | 'Author'): string | null {
-  const litRe = new RegExp(`/${key}\\s*\\(((?:\\\\.|[^\\\\()])*)\\)`)
-  const lit = litRe.exec(latin1)
-  if (lit && lit[1] !== undefined) {
-    const val = cleanText(decodePdfLiteralString(lit[1]), 256)
-    if (val) return val
-  }
-  const hexRe = new RegExp(`/${key}\\s*<([0-9a-fA-F\\s]+)>`)
-  const hex = hexRe.exec(latin1)
-  if (hex && hex[1] !== undefined) {
-    const val = cleanText(decodePdfHexString(hex[1]), 256)
-    if (val) return val
+function pdfInfo(candidates: string[]): string | null {
+  for (const candidate of candidates) {
+    const value = cleanText(candidate, 256)
+    if (value) return value
   }
   return null
 }
 
-function extractTextFromPdfStream(content: string): string {
-  const lines: string[] = []
-  const btRe = /\bBT\b([\s\S]*?)\bET\b/g
-  let bt: RegExpExecArray | null
-  while ((bt = btRe.exec(content)) !== null) {
-    const block = bt[1]!
-    const chunks: string[] = []
-    let i = 0
-    while (i < block.length) {
-      const ch = block[i]!
-      if (ch === '(') {
-        let depth = 1
-        let j = i + 1
-        while (j < block.length && depth > 0) {
-          if (block[j] === '\\') {
-            j += 2
-            continue
-          }
-          if (block[j] === '(') depth += 1
-          else if (block[j] === ')') depth -= 1
-          j += 1
-        }
-        const literal = block.slice(i + 1, Math.max(i + 1, j - 1))
-        const tail = block.slice(j, j + 16)
-        if (/^\s*(?:Tj|'|")/.test(tail)) {
-          chunks.push(decodePdfLiteralString(literal))
-        }
-        i = j
-        continue
-      }
-      if (ch === '[') {
-        let j = i + 1
-        const arrParts: string[] = []
-        while (j < block.length && block[j] !== ']') {
-          if (block[j] === '(') {
-            let depth = 1
-            let k = j + 1
-            while (k < block.length && depth > 0) {
-              if (block[k] === '\\') {
-                k += 2
-                continue
-              }
-              if (block[k] === '(') depth += 1
-              else if (block[k] === ')') depth -= 1
-              k += 1
-            }
-            arrParts.push(decodePdfLiteralString(block.slice(j + 1, Math.max(j + 1, k - 1))))
-            j = k
-            continue
-          }
-          if (block[j] === '<' && block[j + 1] !== '<') {
-            const end = block.indexOf('>', j + 1)
-            if (end < 0) break
-            arrParts.push(decodePdfHexString(block.slice(j + 1, end)))
-            j = end + 1
-            continue
-          }
-          const numMatch = /^-?\d+(?:\.\d+)?/.exec(block.slice(j, j + 16))
-          if (numMatch) {
-            const kerning = Number(numMatch[0])
-            if (kerning <= -180 && arrParts.length > 0) arrParts.push(' ')
-            j += numMatch[0].length
-            continue
-          }
-          j += 1
-        }
-        if (j < block.length && block[j] === ']') {
-          const tail = block.slice(j + 1, j + 16)
-          if (/^\s*TJ\b/.test(tail) && arrParts.length > 0) {
-            chunks.push(arrParts.join(''))
-          }
-          i = j + 1
-          continue
-        }
-      }
-      if (ch === '<' && block[i + 1] !== '<') {
-        const end = block.indexOf('>', i + 1)
-        if (end > i) {
-          const tail = block.slice(end + 1, end + 16)
-          if (/^\s*(?:Tj|'|")/.test(tail)) {
-            chunks.push(decodePdfHexString(block.slice(i + 1, end)))
-          }
-          i = end + 1
-          continue
-        }
-      }
-      i += 1
-    }
-    const line = cleanText(chunks.join(' '), 4000)
-    if (line) lines.push(line)
-  }
-  return cleanText(lines.join('\n'), 12_000)
-}
+export async function extractPdfPreview(bytes: Buffer): Promise<PdfPreviewWire | null> {
+  if (bytes.length < 8 || bytes.length > PDF_PREVIEW_LIMIT) return null
+  const pdf = await hostKernel().pdfPreview(bytes)
+  if (!pdf) return null
 
-export function extractPdfPreview(bytes: Buffer): PdfPreviewWire | null {
-  if (bytes.length < 8) return null
-  const head = bytes.subarray(0, Math.min(bytes.length, 32)).toString('latin1')
-  const verMatch = /^%PDF-(\d+\.\d+)/.exec(head)
-  if (!verMatch) return null
-  const version = verMatch[1]!
-  const latin1 = bytes.toString('latin1')
-  const encrypted = /\/Encrypt\b/.test(latin1)
-  const title = encrypted ? null : extractPdfInfoField(latin1, 'Title')
-  const author = encrypted ? null : extractPdfInfoField(latin1, 'Author')
-
-  let pageCount = 0
-  const countRe = /\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g
-  let cm: RegExpExecArray | null
-  while ((cm = countRe.exec(latin1)) !== null) {
-    const n = Number(cm[1])
-    if (Number.isSafeInteger(n) && n > pageCount && n <= 100_000) {
-      pageCount = n
-    }
-  }
-  if (pageCount === 0) {
-    const pageMatches = latin1.match(/\/Type\s*\/Page\b(?!s)/g)
-    pageCount = pageMatches ? pageMatches.length : 0
-  }
-
+  // Secrets and home paths belong to the host. Redact each complete block
+  // before clipping it, then apply the wire budget to the final page text.
   const pages: PdfPageWire[] = []
-  let truncated = false
-  if (!encrypted) {
-    let remainingBytes = MAX_PDF_TEXT_BYTES
-    const streamRe = /(<<[\s\S]{0,1200}?>>)\s*stream\r?\n/g
-    let sm: RegExpExecArray | null
-    while ((sm = streamRe.exec(latin1)) !== null) {
-      if (pages.length >= MAX_PDF_PAGES || remainingBytes <= 0) {
-        truncated = true
-        break
-      }
-      const dict = sm[1]!
-      const start = sm.index + sm[0].length
-      const end = latin1.indexOf('endstream', start)
-      if (end < 0 || end <= start) continue
-      let streamEnd = end
-      if (streamEnd > start && bytes[streamEnd - 1] === 0x0a) streamEnd -= 1
-      if (streamEnd > start && bytes[streamEnd - 1] === 0x0d) streamEnd -= 1
-      const rawSlice = bytes.subarray(start, streamEnd)
-      if (rawSlice.length === 0 || rawSlice.length > MAX_PDF_INFLATE_BYTES) continue
-      // Skip image XObject streams and font streams.
-      if (/\/Subtype\s*\/Image\b/.test(dict) || /\/Subtype\s*\/Type1C\b/.test(dict)) continue
-      let decodedStr: string | null = null
-      if (/\/Filter\s*(?:\[\s*)?\/FlateDecode\b/.test(dict)) {
-        try {
-          const inflated = inflateSync(rawSlice, { maxOutputLength: MAX_PDF_INFLATE_BYTES })
-          decodedStr = inflated.toString('latin1')
-        } catch {
-          decodedStr = null
-        }
-      } else if (!/\/Filter\b/.test(dict)) {
-        decodedStr = rawSlice.toString('latin1')
-      }
-      if (!decodedStr || !decodedStr.includes('BT')) continue
-      const text = extractTextFromPdfStream(decodedStr)
-      if (!text) continue
-      const cost = Buffer.byteLength(text, 'utf8') + 16
-      if (cost > remainingBytes && pages.length > 0) {
-        truncated = true
-        break
-      }
-      remainingBytes -= cost
-      pages.push({ number: pages.length + 1, text })
+  let remainingBytes = MAX_PDF_TEXT_BYTES
+  let truncated = pdf.truncated
+  let processed = 0
+  for (const blocks of pdf.pages) {
+    const lines: string[] = []
+    for (const block of blocks) {
+      const line = cleanText(block)
+      if (line) lines.push(line)
+      if (++processed % 128 === 0) await yieldToHost()
     }
+    const text = cleanText(lines.join('\n'), 12_000)
+    if (!text) continue
+    const cost = Buffer.byteLength(text, 'utf8') + 16
+    if (cost > remainingBytes) {
+      truncated = true
+      break
+    }
+    remainingBytes -= cost
+    pages.push({ number: pages.length + 1, text })
   }
-
   return {
     kind: 'pdf',
     mimeType: 'application/pdf',
     size: bytes.length,
-    version,
-    title,
-    author,
-    pageCount: Math.max(pageCount, pages.length),
+    version: pdf.version,
+    title: pdfInfo(pdf.title),
+    author: pdfInfo(pdf.author),
+    pageCount: Math.max(pdf.pageCount, pages.length),
     pages,
-    encrypted,
-    truncated: truncated || pageCount > MAX_PDF_PAGES,
+    encrypted: pdf.encrypted,
+    truncated,
   }
 }
 

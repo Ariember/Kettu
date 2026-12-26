@@ -21,6 +21,7 @@ mod js_text;
 mod mcp_config;
 mod message_diff;
 mod network;
+mod pdf_preview;
 #[cfg(windows)]
 mod power;
 mod process_status;
@@ -78,6 +79,7 @@ pub use mcp_config::{
     read_mcp_config_names, resolve_mcp_watch_targets, scan_mcp_configs,
 };
 pub use message_diff::{extract_message_diff_lines, extract_structured_message_diff_lines};
+pub use pdf_preview::pdf_preview;
 #[cfg(windows)]
 pub use power::{NativePowerMonitor, monitor_power, set_idle_sleep_blocked};
 pub use process_tree::*;

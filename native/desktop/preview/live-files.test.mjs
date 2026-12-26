@@ -2329,10 +2329,28 @@ export async function verifyLiveFiles(FilesService) {
       ])
       await writeFile(path.join(richRoot, 'docs', 'spec.pdf'), pdfBytes)
       const encPdfBytes = Buffer.from(
-        '%PDF-1.7\n1 0 obj << /Type /Pages /Count 3 >> endobj\n2 0 obj << /Encrypt 5 0 R >> endobj\n%%EOF\n',
+        '%PDF-1.7\n1 0 obj << /Type /Pages /Count 3 /Title (Hidden) /Author (Hidden) >> endobj\n' +
+          '<<>>stream\nBT (Hidden text) Tj ET\nendstream\n2 0 obj << /Encrypt 5 0 R >> endobj\n%%EOF\n',
         'latin1',
       )
       await writeFile(path.join(richRoot, 'docs', 'locked.pdf'), encPdfBytes)
+      const textPdf = Buffer.from(
+        '%PDF-1.7\n<< /Title (Bearer ' +
+          secretToken +
+          ') /Author () /Author <feff0041> >>\n' +
+          '<< /Subtype /Image >>stream\nBT (Skip image) Tj ET\nendstream\n' +
+          '<<>>stream\nBT [(Bearer) -180 (' +
+          secretToken +
+          ')] TJ ET\n' +
+          'BT <feff0041202e0042> Tj ET\nendstream\n' +
+          '<<>>stream\n' +
+          'BT (row) Tj ET\n'.repeat(130) +
+          'endstream\n%%EOF\n',
+        'latin1',
+      )
+      await writeFile(path.join(richRoot, 'docs', 'text.pdf'), textPdf)
+      const longPage = '<<>>stream\nBT <feff' + 'd83edd8a'.repeat(4001) + '> Tj ET\nendstream\n'
+      await writeFile(path.join(richRoot, 'docs', 'long.pdf'), '%PDF-1.7\n' + longPage.repeat(20))
 
       // Synthetic WAV audio (44-byte header + 160 bytes PCM)
       const wavBytes = Buffer.alloc(44 + 160)
@@ -2426,6 +2444,8 @@ export async function verifyLiveFiles(FilesService) {
                   },
                   'docs/spec.pdf': { kind: 'document', mimeType: 'application/pdf' },
                   'docs/locked.pdf': { kind: 'document', mimeType: 'application/pdf' },
+                  'docs/text.pdf': { kind: 'document', mimeType: 'application/pdf' },
+                  'docs/long.pdf': { kind: 'document', mimeType: 'application/pdf' },
                   'media/clip.wav': { kind: 'audio', mimeType: 'audio/wav' },
                   'media/demo.mp4': { kind: 'video', mimeType: 'video/mp4' },
                 }
@@ -2589,7 +2609,23 @@ export async function verifyLiveFiles(FilesService) {
       const lockedPdf = await richSend('preview', { path: 'docs/locked.pdf' })
       assert.equal(lockedPdf.kind, 'pdf')
       assert.equal(lockedPdf.encrypted, true)
+      assert.equal(lockedPdf.title, null)
+      assert.equal(lockedPdf.author, null)
       assert.equal(lockedPdf.pages.length, 0)
+
+      const extracted = await richSend('preview', { path: 'docs/text.pdf' })
+      assert.equal(extracted.title, 'Bearer <redacted>')
+      assert.equal(extracted.author, 'A')
+      assert.deepEqual(extracted.pages, [
+        { number: 1, text: 'Bearer <redacted>\nAB' },
+        { number: 2, text: Array(130).fill('row').join('\n') },
+      ])
+      assert(!JSON.stringify(extracted).includes(secretToken))
+      const long = await richSend('preview', { path: 'docs/long.pdf' })
+      assert.equal(long.truncated, true)
+      const clipped = '🦊'.repeat(4000) + '…'
+      assert.equal(long.pages[0].text, clipped)
+      assert.equal(long.pages.length, Math.floor((200 * 1024) / (Buffer.byteLength(clipped) + 16)))
 
       const audioPrev = await richSend('preview', { path: 'media/clip.wav' })
       assert.equal(audioPrev.kind, 'audio')
