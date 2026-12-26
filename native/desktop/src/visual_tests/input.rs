@@ -97,6 +97,29 @@ pub(super) fn check(
     Ok(())
 }
 
+pub(super) fn check_thread_find(
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+    expected: usize,
+    label: &str,
+) -> Result<()> {
+    let bar = super::controls::bounds("thread-inpage-find-bar")?;
+    let focused = cx.update(|window, cx| {
+        view.update(cx, |app, cx| app.thread_find_input_focused(window, cx))
+    })?;
+    check(view, cx, label, |app, _| {
+        let viewport = app.sessions[expected].list.viewport_bounds();
+        app.active == expected
+            && app.overlay.is_none()
+            && app.thread.find.is_open_for(expected)
+            && focused
+            && bar.top() >= viewport.top()
+            && bar.bottom() <= viewport.bottom()
+            && bar.left() >= gpui::px(0.)
+            && bar.size.height == gpui::px(36.)
+    })
+}
+
 pub(super) async fn terminal(
     path: &Path,
     view: &Entity<Workbench>,
@@ -336,15 +359,13 @@ pub(super) async fn exercise(
     key("escape", cx).await?;
     check(view, cx, "settings closed", |a, _| a.overlay.is_none())?;
     history(path, view, cx).await?;
-    let nonempty = cx.update(|_, cx| {
+    let active_session = cx.update(|_, cx| {
         let app = view.read(cx);
-        !app.sessions[app.active].messages.is_empty()
+        (!app.sessions[app.active].messages.is_empty()).then_some(app.active)
     })?;
-    if nonempty {
+    if let Some(active) = active_session {
         key("mod-f", cx).await?;
-        check(view, cx, "in-thread search", |a, _| {
-            a.overlay == Some(Overlay::Find(Mode::Find))
-        })?;
+        check_thread_find(view, cx, active, "in-thread search")?;
         frame(path, "find", cx).await?;
         key("mod-shift-j", cx).await?;
         check(view, cx, "jump to message", |a, _| {

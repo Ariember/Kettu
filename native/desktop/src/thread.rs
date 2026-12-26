@@ -33,7 +33,6 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, canvas, div, fill, linear_color_stop,
     linear_gradient, list, point, prelude::FluentBuilder as _, px, size,
 };
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 use crate::{Message, Pane, Workbench, settings::Settings, ui::col};
 
@@ -201,6 +200,7 @@ impl ToolRows {
 #[derive(Default)]
 struct SessionTrack {
     reveal: Option<usize>,
+    activity: turn::Activity,
     secondary_selection: Option<Rc<RefCell<SelectionState>>>,
     handler_bound: bool,
     width_q: i32,
@@ -236,6 +236,7 @@ pub(crate) struct ThreadState {
     pub(super) manual_tools: HashMap<(usize, usize), bool>,
     pub(super) open_groups: HashMap<(usize, usize), bool>,
     pub(super) jump_hovered: bool,
+    jump_focus: Option<FocusHandle>,
     pub(super) stage_hovered: bool,
     pub(super) deck_hovered: Option<usize>,
     copied: Option<(CopiedTarget, u64)>,
@@ -317,6 +318,7 @@ impl ThreadState {
         // A page can complete a turn whose first tool used to be off the loaded page.
         track.changes_by_reply.retain(|&reply, _| reply < from);
         if prepended > 0 {
+            track.activity.prepend(from, prepended);
             if let Some(index) = &mut track.reveal
                 && *index >= from
             {
@@ -1080,11 +1082,10 @@ fn anchor_list_before_collapse(list: &ListState, start_ix: usize, end_ix: usize)
     }
 }
 
-fn reveal_adjustment(offset: Pixels) -> Option<Pixels> {
+fn reveal_adjustment(offset: Pixels, header: Pixels) -> Option<Pixels> {
     // The difference between two fractional layout positions can be a
     // fraction below zero even when both paint on the same pixel.
     let offset = offset.round();
-    let header = px(cards::TOOL_GROUP_STICKY_HEIGHT);
     (offset >= px(0.) && offset < header).then_some(offset - header)
 }
 
@@ -1112,8 +1113,7 @@ fn adjust_find_occurrence_scroll(
     Some(false)
 }
 
-fn sticky_offset(remaining: Option<Pixels>) -> Option<Pixels> {
-    let height = px(cards::TOOL_GROUP_STICKY_HEIGHT);
+fn sticky_offset(remaining: Option<Pixels>, height: Pixels) -> Option<Pixels> {
     // Off-screen rows need not be measured just to position the header.
     let available = remaining.unwrap_or(height);
     (available > px(0.)).then_some((available - height).min(px(0.)))
@@ -1217,6 +1217,9 @@ impl Workbench {
         };
 
         let msg_count = session.messages.len();
+        let phase = self.thread.sessions[session_ix]
+            .activity
+            .phase(session_ix, session, cx);
         let running = session.running;
         let waiting = session.waiting;
         let archived = session.archived;
@@ -1234,11 +1237,12 @@ impl Workbench {
             return div()
                 .size_full()
                 .min_h_0()
-                .when(running || waiting, |d| {
+                .when_some(phase, |d, phase| {
                     d.flex().flex_col().justify_end().pb(px(28.0)).child(
                         div().w(px(content_width)).max_w_full().mx_auto().child(
                             render_turn_progress(
-                                &session.messages,
+                                phase,
+                                false,
                                 waiting.then(|| self.waiting_label(session_ix)),
                                 t,
                                 &session.host_info,
@@ -1488,6 +1492,7 @@ impl Workbench {
             self.thread.sessions[session_ix].unseen_ended = false;
         }
 
+        let tool_header = px(cards::ToolMetrics::new(t.ui_scale()).header);
         // Initial tail following and any newly loaded rows must be bound first.
         if let Some(item_ix) = reveal {
             list_state.pause_following_tail();
@@ -1518,8 +1523,10 @@ impl Workbench {
                         {
                             cx.notify(owner);
                         } else if let Some(row) = list.bounds_for_item(item_ix)
-                            && let Some(adjustment) =
-                                reveal_adjustment(row.top() - list.viewport_bounds().top())
+                            && let Some(adjustment) = reveal_adjustment(
+                                row.top() - list.viewport_bounds().top(),
+                                tool_header,
+                            )
                         {
                             list.scroll_by(adjustment);
                             cx.notify(owner);
@@ -1554,8 +1561,10 @@ impl Workbench {
                     let owner = cx.entity_id();
                     window.on_next_frame(move |_, cx| {
                         if let Some(row) = list.bounds_for_item(item_ix)
-                            && let Some(adjustment) =
-                                reveal_adjustment(row.top() - list.viewport_bounds().top())
+                            && let Some(adjustment) = reveal_adjustment(
+                                row.top() - list.viewport_bounds().top(),
+                                tool_header,
+                            )
                         {
                             list.scroll_by(adjustment);
                             cx.notify(owner);
@@ -1576,11 +1585,16 @@ impl Workbench {
 
         let scrolled_up = is_list_scrolled_up(&list_state);
         let track = &mut self.thread.sessions[session_ix];
-        if ((track.was_running && !running) || (!track.was_failed && failed)) && scrolled_up {
-            track.unseen_ended = true;
-        }
-        if !scrolled_up {
+        if !scrolled_up || phase.is_some() {
             track.unseen_ended = false;
+        } else if track.was_running || track.was_waiting || (!track.was_failed && failed) {
+            let cancelled = self
+                .host
+                .as_ref()
+                .and_then(|host| host.message_turn_meta(session_ix, msg_count - 1))
+                .and_then(|meta| meta.turn_end.as_ref())
+                .is_some_and(|end| end.stop_reason == "cancelled");
+            track.unseen_ended = failed || !cancelled;
         }
         track.was_running = running;
         track.was_waiting = waiting;
@@ -1606,14 +1620,13 @@ impl Workbench {
                     ix,
                     content_width,
                     tail_viewport,
+                    phase,
+                    entrance,
                     &tool_rows,
                     window,
                     cx,
                 );
-                if let Some(frame) = &entrance {
-                    return frame.row(ix, row);
-                }
-                row
+                motion::Frame::reveal(entrance, motion::Part::Session, ix, row)
             }),
         )
         .size_full()
@@ -1629,7 +1642,10 @@ impl Workbench {
                 .child(build_scroll_fade_canvas(list_state, t.c("bg-app")))
                 .into_any_element();
         }
-        let sticky = self.thread.sticky.layer(session_ix, content_width, cx);
+        let sticky = self
+            .thread
+            .sticky
+            .layer(session_ix, content_width, tool_header, cx);
         let focus_handle = self
             .thread
             .focus_handle
@@ -1641,28 +1657,32 @@ impl Workbench {
 
         let pointer_moved = self.thread.selection.borrow().pointer_moved;
         let stage_hovered = pointer_moved && self.thread.stage_hovered;
-        let scrollbar = stage_hovered.then(|| {
-            div().absolute().inset_0().child(
-                Scrollbar::vertical(&list_state)
-                    .id(("thread-scrollbar", session_ix as u64))
-                    .mode(ScrollbarMode::Always)
-                    .viewport_from_layout()
-                    .styles(|styles| {
-                        styles
-                            .track(|s| s.width(px(SCROLLBAR_GUTTER)).bg(gpui::transparent_black()))
-                            .thumb(|s| s.width(px(4.5)).inset(px(2.5)).bg(t.c("scrollbar-thumb")))
-                            .thumb_hover(|s| {
-                                s.width(px(5.5)).inset(px(2.0)).bg(t.c("text-tertiary"))
-                            })
-                            .thumb_active(|s| {
-                                s.width(px(5.5)).inset(px(2.0)).bg(t.c("text-secondary"))
-                            })
-                    }),
-            )
-        });
+        let scrollbar = stage_hovered
+            .then(|| crate::ui::scrollbar(("thread-scrollbar", session_ix as u64), &list_state, t));
 
         let selection_overlay = self.build_selection_overlay_canvas(session_ix, archived, cx);
-        let jump_hovered = self.thread.jump_hovered;
+        let jump = if scrolled_up {
+            let focus = self
+                .thread
+                .jump_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            let hovered = self.thread.jump_hovered
+                || (focus.is_focused(window) && window.last_input_was_keyboard());
+            Some(render_jump_to_latest(
+                phase,
+                unseen_ended,
+                failed,
+                hovered,
+                focus,
+                t,
+                cx,
+            ))
+        } else {
+            self.thread.jump_hovered = false;
+            self.thread.jump_focus = None;
+            None
+        };
 
         // Keep the scrollbar in the reserved gutter at the pane edge. The
         // list also receives wheel events in the margins around the text.
@@ -1679,25 +1699,7 @@ impl Workbench {
             .child(selection_overlay)
             .children(self.render_thread_plugin_menu(session_ix, cx))
             .children(self.render_turn_usage_popover(session_ix, cx))
-            .when(scrolled_up, |d| {
-                d.child(render_jump_to_latest(
-                    if waiting {
-                        Some(turn::Phase::Waiting)
-                    } else {
-                        running.then(|| {
-                            turn::Phase::running(
-                                &session.messages,
-                                session.host_info.thinking_tokens.is_some(),
-                            )
-                        })
-                    },
-                    unseen_ended,
-                    failed,
-                    jump_hovered,
-                    t,
-                    cx,
-                ))
-            });
+            .children(jump);
         div()
             .id("kettu-thread-stage")
             .key_context("KettuThread")
@@ -1732,6 +1734,8 @@ impl Workbench {
         msg_ix: usize,
         width: f32,
         tail_viewport: Option<Pixels>,
+        phase: Option<turn::Phase>,
+        entrance: Option<motion::Frame>,
         tool_rows: &ToolRows,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
@@ -1797,9 +1801,10 @@ impl Workbench {
                 return div().w_full().h(px(0.0)).into_any_element();
             }
             let mut tail_spacer = col().w(px(width)).max_w_full().min_w_0().mx_auto();
-            if running || waiting {
+            if let Some(phase) = phase {
                 tail_spacer = tail_spacer.child(render_turn_progress(
-                    &session.messages,
+                    phase,
+                    false,
                     waiting_label,
                     t,
                     &session.host_info,
@@ -1986,7 +1991,9 @@ impl Workbench {
         let docs = &mut track.docs;
 
         let card = cards::CardContext {
+            entrance,
             actions_opacity,
+            actions_focus: actions.as_ref().map(|a| &a.focus),
             review: self
                 .host
                 .as_ref()
@@ -2041,6 +2048,7 @@ impl Workbench {
                     edit_mode,
                     rewind_panel,
                     user_plugin_actions,
+                    window,
                     cx,
                 )
                 .when_some(user_end_tag, |el, tag| el.child(tag))
@@ -2054,12 +2062,14 @@ impl Workbench {
                 let doc = docs[msg_ix].get_or_insert_with(CachedMarkdown::default);
                 doc.sync(raw_md);
 
+                let writing = is_last && phase == Some(turn::Phase::Writing);
                 let rctx = MarkdownRenderCtx {
                     session_ix,
                     msg_ix,
                     theme: t,
                     settings: &self.settings,
                     is_streaming_tail,
+                    writing,
                     started_live: is_streaming_tail || live_streamed,
                     tail_layout: tail_viewport.map(|height| (px(width), height)),
                     unclosed_fence: doc.unclosed_fence,
@@ -2077,6 +2087,17 @@ impl Workbench {
                     cx,
                 );
                 let mut wrapper = col().w_full().min_w_0().child(md_view);
+                if writing || (live_streamed && phase.is_none()) {
+                    wrapper = wrapper.children(motion::writing_label(
+                        session_ix,
+                        msg_ix,
+                        writing,
+                        &session.host_info,
+                        t,
+                        window,
+                        cx,
+                    ));
+                }
                 if let Some(cards) = plugin_link_cards {
                     wrapper = wrapper.child(cards);
                 }
@@ -2181,6 +2202,12 @@ impl Workbench {
                                 tool_slots.as_ref(),
                                 cx,
                             );
+                            let item = motion::Frame::reveal(
+                                entrance,
+                                motion::Part::GroupItem,
+                                msg_ix,
+                                item,
+                            );
                             if show_header {
                                 let (rs, re, summary) = group_summary.expect("summary computed");
                                 col()
@@ -2199,7 +2226,7 @@ impl Workbench {
                                     ))
                                     .into_any_element()
                             } else {
-                                item.into_any_element()
+                                item
                             }
                         }
                         ToolRowPlan::Standalone {
@@ -2272,9 +2299,10 @@ impl Workbench {
             .child(body);
 
         if is_last {
-            if running || waiting {
+            if let Some(phase) = phase.filter(|p| *p != turn::Phase::Writing) {
                 row_box = row_box.child(render_turn_progress(
-                    &session.messages,
+                    phase,
+                    matches!(msg, Message::User(_)),
                     waiting_label,
                     t,
                     &session.host_info,
@@ -2295,6 +2323,7 @@ impl Workbench {
                     row,
                     run_start..=run_end,
                     msg_ix,
+                    cards::ToolMetrics::new(t.ui_scale()),
                     if is_first { px(32.) } else { top_gap },
                     if is_last {
                         px(THREAD_END_PADDING)

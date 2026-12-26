@@ -1,7 +1,7 @@
 //! Drag the actual sidebar row and divider. No desktop events are injected.
 use super::{
     frame,
-    input::{check, click, key},
+    input::{check, check_thread_find, click, key},
 };
 use crate::{
     Workbench,
@@ -272,11 +272,36 @@ async fn menu(
     )?;
     frame(path, "split-stack", cx).await?;
     key("mod-f", cx).await?;
-    check(view, cx, "find in the focused lower pane", |a, _| {
-        a.active == other && a.overlay == Some(Overlay::Find(crate::search::Mode::Find))
-    })?;
+    check_thread_find(view, cx, other, "find in the focused lower pane")?;
+    // Both languages of the daylight-saving example mention the 23-hour day.
+    key("2", cx).await?;
+    key("3", cx).await?;
+    check(
+        view,
+        cx,
+        "only the lower pane highlights the matching reply",
+        |app, _| {
+            app.thread.find.outline_hits(other, 1..2) == Some((1, true))
+                && app
+                    .thread
+                    .find
+                    .outline_hits(first, 0..app.sessions[first].messages.len())
+                    .is_none()
+        },
+    )?;
     frame(path, "split-find", cx).await?;
     key("escape", cx).await?;
+    check(
+        view,
+        cx,
+        "Escape closes Find and preserves the split",
+        |app, _| {
+            app.active == other
+                && app.split.is_split()
+                && !app.is_thread_find_open()
+                && app.overlay.is_none()
+        },
+    )?;
     key("mod-w", cx).await?;
     check(
         view,

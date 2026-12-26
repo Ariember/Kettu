@@ -4,7 +4,77 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, Bounds, Hsla, IntoElement, ParentElement as _,
     SharedString, Styled as _, canvas, div, fill, point, px, size,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const WRITING_STALL: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+pub(super) struct Activity {
+    writing: Option<(usize, usize, Instant)>,
+    wake: Option<gpui::Task<()>>,
+}
+
+impl Activity {
+    pub(super) fn prepend(&mut self, from: usize, count: usize) {
+        if let Some((row, _, _)) = &mut self.writing
+            && *row >= from
+        {
+            *row += count;
+        }
+    }
+
+    fn remaining(&mut self, row: usize, bytes: usize, now: Instant) -> Duration {
+        let previous = self.writing.get_or_insert((row, bytes, now));
+        if previous.0 != row || (bytes != 0 && previous.1 != bytes) {
+            *previous = (row, bytes, now);
+        }
+        WRITING_STALL.saturating_sub(now.saturating_duration_since(previous.2))
+    }
+
+    pub(super) fn phase(
+        &mut self,
+        index: usize,
+        session: &crate::session::Session,
+        cx: &mut gpui::Context<crate::Workbench>,
+    ) -> Option<Phase> {
+        let phase = if session.waiting {
+            Some(Phase::Waiting)
+        } else if session.running {
+            Some(Phase::running(
+                &session.messages,
+                session.host_info.thinking_tokens.is_some(),
+            ))
+        } else {
+            None
+        };
+        let (Some(Phase::Writing), Some(Message::Assistant(text))) =
+            (phase, session.messages.last())
+        else {
+            self.writing = None;
+            self.wake = None;
+            return phase;
+        };
+        let delay = self.remaining(session.messages.len() - 1, text.len(), Instant::now());
+        if delay.is_zero() {
+            self.wake = None;
+            return Some(Phase::Working);
+        }
+        // Recheck on the existing deadline instead of creating a timer for
+        // every chunk. This also works with reduced motion and no frame loop.
+        if self.wake.is_none() {
+            self.wake = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(track) = this.thread.sessions.get_mut(index) {
+                        track.activity.wake = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        phase
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -138,26 +208,40 @@ impl Phase {
         edge: f32,
         color: Hsla,
     ) -> AnyElement {
+        self.scaled_dots(id, t, edge, color, 1.)
+    }
+
+    pub(super) fn scaled_dots(
+        self,
+        id: impl Into<gpui::ElementId>,
+        t: Theme,
+        edge: f32,
+        color: Hsla,
+        scale: f32,
+    ) -> AnyElement {
         let grid = move |phase: f32| {
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let jump = edge == 16.;
-                    let step = if jump { 5. } else { edge / 3. };
+                    let step = if jump { 5. * scale } else { edge / 3. };
                     for i in 0..9 {
                         let pulse = i == 4 && self == Self::Waiting;
-                        let alpha = if t.reduce_motion && !pulse {
-                            0.22
-                        } else {
-                            self.opacity(i, phase)
-                        };
+                        let alpha =
+                            if jump && i == 4 && matches!(self, Self::Working | Self::Execute(_)) {
+                                1.
+                            } else if t.reduce_motion && !pulse {
+                                0.22
+                            } else {
+                                self.opacity(i, phase)
+                            };
                         let beat = if pulse {
                             1. - (2. * phase - 1.).abs()
                         } else {
                             0.
                         };
                         let diameter = px(if jump {
-                            3.2 * (1. + 0.45 * beat)
+                            3.2 * scale * (1. + 0.45 * beat)
                         } else {
                             step * 0.7
                         });
@@ -274,6 +358,20 @@ pub(crate) fn render_thinking_dots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writing_timeout_tracks_prose_growth_not_redraws_or_older_pages() {
+        let now = Instant::now();
+        let mut activity = Activity::default();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(activity.remaining(2, 8, now), WRITING_STALL);
+        assert_eq!(activity.remaining(2, 8, at(5999)), Duration::from_millis(1));
+        activity.prepend(0, 100);
+        assert_eq!(activity.remaining(102, 8, at(6000)), Duration::ZERO);
+        assert_eq!(activity.remaining(102, 9, at(6500)), WRITING_STALL);
+        assert_eq!(activity.remaining(102, 0, at(12500)), Duration::ZERO);
+        assert_eq!(activity.remaining(104, 9, at(12500)), WRITING_STALL);
+    }
 
     #[test]
     fn working_dots_travel_clockwise_with_a_dim_centre_and_fading_tail() {

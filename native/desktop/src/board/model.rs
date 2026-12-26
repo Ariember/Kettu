@@ -161,28 +161,28 @@ pub(super) fn classify_context_level(percent: u8) -> ContextLevel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlanStepState {
+pub(crate) enum PlanStepState {
     Pending,
     InProgress,
     Completed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PlanStepItem {
-    pub(super) state: PlanStepState,
-    pub(super) text: String,
+pub(crate) struct PlanStepItem {
+    pub(crate) state: PlanStepState,
+    pub(crate) text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PlanProgress {
-    pub(super) msg_ix: Option<usize>,
-    pub(super) done: usize,
-    pub(super) total: usize,
-    pub(super) steps: Vec<PlanStepItem>,
+pub(crate) struct PlanProgress {
+    pub(crate) msg_ix: Option<usize>,
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    pub(crate) steps: Vec<PlanStepItem>,
 }
 
 impl PlanProgress {
-    fn parse(msg_ix: usize, body: &str) -> Option<Self> {
+    pub(crate) fn parse(msg_ix: usize, body: &str) -> Option<Self> {
         let steps: Vec<_> = body
             .lines()
             .filter_map(|line| {

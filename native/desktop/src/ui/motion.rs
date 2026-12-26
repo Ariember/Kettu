@@ -2,8 +2,9 @@
 use super::Theme;
 use crate::shell::glide::bezier;
 use gpui::{
-    Animation, AnimationExt, Bounds, ContentMask, Hsla, Pixels, canvas, point, prelude::*, px,
-    quad, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ContentMask, Element, ElementId,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, RenderOnce, Window, canvas, point,
+    prelude::*, px, quad, size,
 };
 use std::{
     cell::Cell,
@@ -86,6 +87,8 @@ impl<const N: usize> Tween<N> {
 #[derive(Clone, Copy)]
 pub(crate) enum Fill {
     Sidebar,
+    Search,
+    Menu,
     Pickup,
     Title,
     Model,
@@ -131,6 +134,8 @@ impl GlideFill {
                 crate::settings::themes::radius("sidebar-item-radius", 8.),
             ),
             Fill::Model => ("model-fill", 190., t.c("bg-selected"), 6.),
+            Fill::Search => ("search-fill", 90., t.c("bg-selected"), 6.),
+            Fill::Menu => ("menu-fill", 190., t.c("bg-hover"), 6.),
             Fill::Pickup => ("pickup-fill", 180., t.c("composer-hover-fill"), 9.),
             Fill::Title => ("title-fill", 190., t.c("bg-hover"), 7.),
             Fill::Rail => ("rail-fill", 190., t.c("bg-hover"), 8.),
@@ -223,6 +228,72 @@ impl GlideFill {
     }
 }
 
+// Translate at prepaint so selection, child hitboxes and text all move together.
+pub(crate) struct Translate {
+    pub(crate) offset: gpui::Point<Pixels>,
+    pub(crate) child: AnyElement,
+}
+
+impl Element for Translate {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_element_offset(self.offset, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+#[derive(IntoElement)]
+struct Entry<E: IntoElement + Styled + 'static> {
+    element: E,
+    offset: gpui::Point<Pixels>,
+}
+
+impl<E: IntoElement + Styled + 'static> RenderOnce for Entry<E> {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        Translate {
+            offset: self.offset,
+            child: self.element.into_any_element(),
+        }
+    }
+}
+
 fn enter_opacity(progress: f32, ms: u64) -> f32 {
     // Long slides finish their fade early. Short menus still reach full opacity.
     bezier(progress * ms.max(200) as f32 / 200., [0.25, 0.1, 0.25, 1.])
@@ -238,18 +309,21 @@ pub(crate) fn enter<E: IntoElement + Styled + 'static>(
     if t.reduce_motion || ms == 0 {
         return element.into_any_element();
     }
-    element
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(ms)),
-            move |el, p| {
-                let shift = 1. - bezier(p, PICKER_EASE);
-                el.when(offset.0 != 0., |el| el.left(px(shift * offset.0)))
-                    .when(offset.1 != 0., |el| el.top(px(shift * offset.1)))
-                    .opacity(enter_opacity(p, ms))
-            },
-        )
-        .into_any_element()
+    Entry {
+        element,
+        offset: point(px(0.), px(0.)),
+    }
+    .with_animation(
+        id,
+        Animation::new(Duration::from_millis(ms)),
+        move |mut entry, p| {
+            let shift = 1. - bezier(p, PICKER_EASE);
+            entry.offset = point(px(shift * offset.0), px(shift * offset.1));
+            entry.element = entry.element.opacity(enter_opacity(p, ms));
+            entry
+        },
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

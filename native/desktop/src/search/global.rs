@@ -18,7 +18,7 @@ use crate::{
     session::{ExampleArtifact, Session},
     settings::{SectionId, SidebarPage},
     sidebar::agent_mark_color,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, motion, row, test_target},
     worktrees_live::icons::ProjectIcon,
 };
 
@@ -693,16 +693,20 @@ fn coerce_remote_scope(current: GlobalScope, requested: GlobalScope) -> GlobalSc
 }
 
 impl GlobalState {
+    pub(super) fn reset_selection(&mut self) {
+        self.selected = 0;
+        self.list_scroll.scroll_to_item(0);
+    }
+
     pub(super) fn reset_for_open(&mut self) {
         self.scope = GlobalScope::All;
         self.include_archived = false;
         self.has_remote_matches = false;
         self.expanded_scopes = 0;
         self.expanded_actions = false;
-        self.selected = 0;
+        self.reset_selection();
         self.cache_key = None;
         self.scopes_scroll.scroll_to_item(0);
-        self.list_scroll.scroll_to_item(0);
     }
 
     pub(super) fn clear_expanded(&mut self) {
@@ -725,7 +729,7 @@ impl GlobalState {
     pub(super) fn clear_results(&mut self) {
         self.invalidate();
         self.has_remote_matches = false;
-        self.selected = 0;
+        self.reset_selection();
         self.words.clear();
         self.counts.fill(0);
         self.blocks.clear();
@@ -746,11 +750,10 @@ impl GlobalState {
         };
         if self.scope != scope {
             self.scope = scope;
-            self.selected = 0;
+            self.reset_selection();
             self.cache_key = None;
             self.scopes_scroll
                 .scroll_to_item(scope.tab_index_for(live, remote_workspace));
-            self.list_scroll.scroll_to_item(0);
         }
     }
 
@@ -929,15 +932,17 @@ fn global_shadow(t: Theme) -> Vec<BoxShadow> {
 }
 
 fn kbd_chip(label: impl Into<SharedString>, t: Theme) -> Div {
+    let scale = t.ui_scale();
     row()
         .justify_center()
-        .min_w(px(20.))
-        .h(px(20.))
+        .min_w(px(18.))
+        .h(px(20. * scale))
         .px(px(5.))
         .rounded(px(5.))
         .border(px(0.5))
         .border_color(t.c("border-default"))
-        .text_size(px(11.))
+        .text_size(px(11. * scale))
+        .line_height(px(16. * scale))
         .font_weight(FontWeight::MEDIUM)
         .text_color(muted(t))
         .child(label.into())
@@ -1830,7 +1835,7 @@ impl Workbench {
         self.finder.global.blocks = blocks;
         self.finder.global.rows = rows;
         if self.finder.global.selected >= self.finder.global.rows.len() {
-            self.finder.global.selected = 0;
+            self.finder.global.reset_selection();
         }
     }
 
@@ -2244,13 +2249,14 @@ impl Workbench {
         } else {
             resource_banner
         };
-        let card_w = (w - 32.).clamp(320., 600.);
-        let compact = card_w < 480.;
+        let scale = t.ui_scale();
+        let card_w = (w - 32.).max(0.).min(600. * scale);
+        let compact = card_w < 480. * scale;
         let left = ((w - card_w) * 0.5).max(16.);
         let top = (h * 0.12).clamp(16., 96.);
-        let notice_h = if notice.is_some() { 40. } else { 0. }
+        let notice_h = if notice.is_some() { 40. * scale } else { 0. }
             + if top_resource_banner.is_some() {
-                40.
+                40. * scale
             } else {
                 0.
             };
@@ -2283,14 +2289,18 @@ impl Workbench {
             include_local,
             remote_active,
         );
+        let chrome_h = top + (74. + if compact { 0. } else { 40. }) * scale + 36.;
+        let list_budget = (h - chrome_h.max(240.) - notice_h)
+            .max(36. * scale)
+            .min(420. * scale);
         let remote_h = if remote_replaces_empty {
-            (h - 240. - notice_h).clamp(160., 420.)
+            list_budget
         } else if remote_matches.is_some() {
-            (h * 0.22).min(140.)
+            (h * 0.22).min(140. * scale).min(list_budget * 0.5)
         } else {
             0.
         };
-        let max_list_h = (h - 240. - notice_h - remote_h).clamp(120., 420.);
+        let max_list_h = list_budget - remote_h;
 
         // 1. Top search bar
         let field = Input::new(input)
@@ -2299,7 +2309,7 @@ impl Workbench {
         let clear_input = input.clone();
         let search_bar = row()
             .w_full()
-            .h(px(48.))
+            .h(px(48. * scale))
             .flex_shrink_0()
             .pl(px(14.))
             .pr(px(12.))
@@ -2307,15 +2317,15 @@ impl Workbench {
             .border_b(px(0.5))
             .border_color(t.c("border-subtle"))
             .child(icon("Search01Icon", 16., muted(t)))
-            .child(div().flex_1().min_w_0().child(field))
+            .child(super::finder_field(field, cx))
             .when(!query_raw.is_empty(), |el| {
                 let clear_tip = t.tr("Clear (Esc)", "清空（Esc）");
                 el.child(
-                    row()
+                    test_target(row(), "global-search-clear")
                         .id("global-search-clear")
                         .role(gpui::Role::Button)
                         .aria_label(clear_tip)
-                        .size(px(22.))
+                        .size(px(22. * scale))
                         .flex_shrink_0()
                         .justify_center()
                         .rounded(px(6.))
@@ -2327,7 +2337,7 @@ impl Workbench {
                                 state.set_value(String::new(), window, cx);
                                 state.focus(window, cx);
                             });
-                            this.finder.global.selected = 0;
+                            this.finder.global.reset_selection();
                             this.finder.global.clear_expanded();
                             this.finder.global.invalidate();
                             this.finder.history = Default::default();
@@ -2343,7 +2353,7 @@ impl Workbench {
                     row()
                         .justify_center()
                         .min_w(px(22.))
-                        .h(px(20.))
+                        .h(px(20. * scale))
                         .px(px(5.))
                         .flex_shrink_0()
                         .rounded(px(5.))
@@ -2359,7 +2369,6 @@ impl Workbench {
             .flex_1()
             .min_w_0()
             .p(px(8.))
-            .gap(px(2.))
             .overflow_x_scroll()
             .track_scroll(&self.finder.global.scopes_scroll);
 
@@ -2384,17 +2393,27 @@ impl Workbench {
             let count = (sc != GlobalScope::All)
                 .then(|| self.finder.global.counts[i].saturating_add(remote_count));
             let focus_inp = focus_for_scope.clone();
+            let tab = row();
+            #[cfg(feature = "visual-tests")]
+            let tab = test_target(
+                tab,
+                &format!(
+                    "global-scope-{}{i}",
+                    if active_tab { "active-" } else { "" }
+                ),
+            );
             scopes_strip = scopes_strip.child(
-                row()
-                    .id(("global-scope", i))
+                tab.id(("global-scope", i))
                     .role(gpui::Role::Button)
+                    .aria_label(sc.label(t))
+                    .aria_selected(active_tab)
                     .flex_shrink_0()
-                    .h(px(26.))
-                    .px(px(9.))
-                    .gap(px(5.))
+                    .h(px(26. * scale))
+                    .px(px(6.))
+                    .gap(px(4.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(12.5 * scale))
                     .text_color(if active_tab {
                         t.c("shell-row")
                     } else {
@@ -2413,7 +2432,7 @@ impl Workbench {
                     .when_some(count, |el, c| {
                         el.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(tone(t, 0.27, 0.30))
                                 .child(SharedString::from(c.to_string())),
                         )
@@ -2424,7 +2443,7 @@ impl Workbench {
         let focus_for_arch = input.clone();
         let scopes_bar = row()
             .w_full()
-            .h(px(52.))
+            .h(px(26. * scale + 16.))
             .flex_shrink_0()
             .border_b(px(0.5))
             .border_color(t.c("border-subtle"))
@@ -2451,15 +2470,16 @@ impl Workbench {
                         .border_l_1()
                         .border_color(t.c("border-subtle"))
                         .child(
-                            row()
+                            test_target(row(), "global-search-archived")
                                 .id("global-archived-toggle")
                                 .role(gpui::Role::Button)
-                                .h(px(26.))
+                                .h(px(26. * scale))
                                 .px(px(9.))
                                 .gap(px(5.))
                                 .rounded(px(7.))
                                 .cursor_pointer()
-                                .text_size(px(12.))
+                                .text_size(px(12. * scale))
+                                .line_height(px(16. * scale))
                                 .when(include_archived, |s| {
                                     s.bg(t.c("control-on-tint"))
                                         .border_1()
@@ -2474,7 +2494,7 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.finder.global.include_archived =
                                         !this.finder.global.include_archived;
-                                    this.finder.global.selected = 0;
+                                    this.finder.global.reset_selection();
                                     this.finder.global.clear_expanded();
                                     this.finder.plugins.expanded_plugins.clear();
                                     this.finder.global.invalidate();
@@ -2482,7 +2502,7 @@ impl Workbench {
                                     cx.notify();
                                 }))
                                 .child(icon(
-                                    "Archive01Icon",
+                                    "Archive03Icon",
                                     13.,
                                     if include_archived {
                                         t.c("control-on")
@@ -2505,6 +2525,7 @@ impl Workbench {
         } else if self.finder.global.rows.is_empty() {
             self.render_global_empty(trimmed, input, cx)
         } else {
+            let fill = motion::GlideFill::default();
             let mut list_col = col()
                 .id("global-search-list")
                 .w_full()
@@ -2534,8 +2555,8 @@ impl Workbench {
                                 .pt(px(10.))
                                 .pb(px(4.))
                                 .px(px(8.))
-                                .text_size(px(10.))
-                                .line_height(px(16.))
+                                .text_size(px(10. * scale))
+                                .line_height(px(16. * scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted(t))
                                 .child(text),
@@ -2601,7 +2622,7 @@ impl Workbench {
                             div()
                                 .min_w_0()
                                 .when(item.meta.is_some() && !compact, |s| {
-                                    s.max_w(px(card_w * 0.58))
+                                    s.flex_shrink_0().max_w(gpui::relative(0.70))
                                 })
                                 .truncate()
                                 .text_color(t.c("shell-row"))
@@ -2630,7 +2651,8 @@ impl Workbench {
                                     div()
                                         .w_full()
                                         .truncate()
-                                        .text_size(px(12.))
+                                        .text_size(px(12. * scale))
+                                        .line_height(px(16. * scale))
                                         .text_color(muted(t))
                                         .child(detail_el),
                                 )
@@ -2645,17 +2667,23 @@ impl Workbench {
 
                         let target = item.target.clone();
                         let mut item_el = row()
+                            .when(is_selected, |r| test_target(r, "global-selected-item"))
                             .id(("global-item", row_ix))
+                            .role(gpui::Role::Button)
+                            .aria_label(item.title.clone())
+                            .relative()
                             .w_full()
                             .flex_shrink_0()
-                            .when(!has_detail, |s| s.h(px(36.)))
-                            .when(has_detail, |s| s.min_h(px(52.)).py(px(7.)))
+                            .when(!has_detail, |s| s.h(px(36. * scale)))
+                            .when(has_detail, |s| s.min_h(px(52. * scale)).py(px(8.)))
                             .px(px(8.))
                             .gap(px(10.))
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .when(is_selected, |s| s.bg(t.c("bg-selected")))
-                            .when(!is_selected, |s| s.hover(|h| h.bg(t.c("bg-hover"))))
+                            .when(is_selected, |s| s.child(fill.target()))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                 if this.finder.global.selected != row_ix {
                                     this.finder.global.selected = row_ix;
@@ -2679,7 +2707,7 @@ impl Workbench {
                             item_el = item_el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(12.))
+                                    .text_size(px(12. * scale))
                                     .text_color(muted(t))
                                     .child(SharedString::from(trail.clone())),
                             );
@@ -2705,6 +2733,7 @@ impl Workbench {
             div()
                 .relative()
                 .max_h(px(max_list_h))
+                .child(fill.layer(motion::Fill::Search, t))
                 .child(list_col.pr(px(crate::ui::SCROLLBAR_WIDTH + 4.)))
                 .child(crate::ui::scrollbar(
                     "global-search-bar",
@@ -2715,12 +2744,12 @@ impl Workbench {
         };
 
         // 4. Footer hints bar
-        let mut card = col()
+        let mut card = test_target(col(), "global-search-dialog")
             .id("finder-global-card")
-            .absolute()
-            .top(px(top))
-            .left(px(left))
-            .w(px(card_w))
+            .relative()
+            .w_full()
+            .text_size(px(t.ui))
+            .line_height(px(20. * scale))
             .rounded(px(12.))
             .bg(t.c("bg-surface"))
             .shadow(global_shadow(t))
@@ -2742,7 +2771,7 @@ impl Workbench {
                         .min_h(px(40.))
                         .px(px(14.))
                         .gap(px(8.))
-                        .text_size(px(12.5))
+                        .text_size(px(12.5 * scale))
                         .text_color(t.c("text-secondary"))
                         .child(
                             div()
@@ -2758,7 +2787,7 @@ impl Workbench {
                                     .aria_label(retry)
                                     .cursor_pointer()
                                     .flex_shrink_0()
-                                    .h(px(26.))
+                                    .h(px(26. * scale))
                                     .px(px(8.))
                                     .rounded(px(6.))
                                     .text_color(t.c("shell-row"))
@@ -2783,7 +2812,7 @@ impl Workbench {
                         .min_h(px(40.))
                         .px(px(14.))
                         .gap(px(8.))
-                        .text_size(px(12.5))
+                        .text_size(px(12.5 * scale))
                         .text_color(t.c("text-secondary"))
                         .child(
                             div()
@@ -2799,7 +2828,7 @@ impl Workbench {
                                     .aria_label(retry)
                                     .cursor_pointer()
                                     .flex_shrink_0()
-                                    .h(px(26.))
+                                    .h(px(26. * scale))
                                     .px(px(8.))
                                     .rounded(px(6.))
                                     .text_color(t.c("shell-row"))
@@ -2855,13 +2884,14 @@ impl Workbench {
 
             let footer = row()
                 .w_full()
-                .h(px(40.))
+                .h(px(40. * scale))
                 .flex_shrink_0()
                 .px(px(12.))
                 .justify_between()
                 .border_t_1()
                 .border_color(t.c("border-subtle"))
-                .text_size(px(12.))
+                .text_size(px(12. * scale))
+                .line_height(px(16. * scale))
                 .text_color(muted(t))
                 .child(hints)
                 .when(
@@ -2869,7 +2899,9 @@ impl Workbench {
                     |f| {
                         f.child(
                             div()
-                                .text_size(px(11.5))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5 * scale))
                                 .text_color(muted(t))
                                 .child(t.tr("Searching plugins…", "正在搜索插件…")),
                         )
@@ -2878,7 +2910,9 @@ impl Workbench {
                 .when(include_archived && show_archived_toggle, |f| {
                     f.child(
                         div()
-                            .text_size(px(11.5))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5 * scale))
                             .text_color(t.c("control-on"))
                             .child(t.tr("Archived included", "已包含归档")),
                     )
@@ -2886,7 +2920,19 @@ impl Workbench {
             card = card.child(footer);
         }
 
-        card.into_any_element()
+        div()
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(card_w))
+            .child(motion::enter(
+                card,
+                "global-search-enter",
+                (0., -6.),
+                260,
+                t,
+            ))
+            .into_any_element()
     }
 
     fn render_global_resource_empty(
@@ -2908,7 +2954,7 @@ impl Workbench {
             .child(
                 div()
                     .max_w(px(460.))
-                    .text_size(px(13.))
+                    .text_size(px(t.ui))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-row"))
                     .text_center()
@@ -2920,7 +2966,7 @@ impl Workbench {
                         .id("empty-resource-retry")
                         .role(gpui::Role::Button)
                         .aria_label(retry)
-                        .h(px(28.))
+                        .h(px(28. * t.ui_scale()))
                         .px(px(12.))
                         .rounded(px(7.))
                         .cursor_pointer()
@@ -2928,7 +2974,7 @@ impl Workbench {
                         .border_1()
                         .border_color(t.c("border-default"))
                         .hover(|s| s.bg(t.c("bg-hover")).border_color(t.c("border-strong")))
-                        .text_size(px(12.))
+                        .text_size(px(12. * t.ui_scale()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("shell-row"))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3023,7 +3069,7 @@ impl Workbench {
             .gap(px(5.))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(t.ui))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-row"))
                     .text_center()
@@ -3033,7 +3079,7 @@ impl Workbench {
                 el.child(
                     div()
                         .max_w(px(460.))
-                        .text_size(px(12.5))
+                        .text_size(px(12.5 * t.ui_scale()))
                         .text_color(muted(t))
                         .text_center()
                         .child(sub),
@@ -3057,7 +3103,7 @@ impl Workbench {
                         .when_some(count_note, |c, txt| {
                             c.child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(12. * t.ui_scale()))
                                     .text_color(t.c("text-secondary"))
                                     .child(txt),
                             )
@@ -3066,7 +3112,7 @@ impl Workbench {
                             row()
                                 .id("empty-try-archived")
                                 .role(gpui::Role::Button)
-                                .h(px(28.))
+                                .h(px(28. * t.ui_scale()))
                                 .px(px(11.))
                                 .gap(px(6.))
                                 .rounded(px(7.))
@@ -3075,12 +3121,12 @@ impl Workbench {
                                 .border_1()
                                 .border_color(t.c("border-default"))
                                 .hover(|s| s.bg(t.c("bg-hover")).border_color(t.c("border-strong")))
-                                .text_size(px(12.))
+                                .text_size(px(12. * t.ui_scale()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.c("shell-row"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.finder.global.include_archived = true;
-                                    this.finder.global.selected = 0;
+                                    this.finder.global.reset_selection();
                                     this.finder.global.clear_expanded();
                                     this.finder.plugins.expanded_plugins.clear();
                                     this.finder.global.invalidate();

@@ -10,7 +10,8 @@ use super::{
 use crate::{
     Workbench,
     keys::matches_binding,
-    ui::{Theme, col, icon, row},
+    shell::terminal_dock::dock_actions,
+    ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight,
@@ -26,6 +27,100 @@ use gpui_component::{
 enum TermSide {
     Left,
     Right,
+}
+
+fn in_bottom_sheet(this: &Workbench) -> bool {
+    // The closing sheet still draws its tab strip after the open flag clears.
+    this.page == crate::Page::Chat
+        && this.pane != Some(crate::Pane::Terminal)
+        && this.terminal_in_bottom()
+}
+
+fn strip_height(t: Theme, docked: bool) -> f32 {
+    let height = if docked { 38. } else { 34. };
+    (height * t.ui_scale()).round().max(28.)
+}
+
+fn tab_strip(t: Theme, docked: bool) -> Div {
+    test_target(row(), "terminal-strip")
+        .flex_none()
+        .w_full()
+        .h(px(strip_height(t, docked)))
+        .px(px(if docked { 10. } else { 6. }))
+        .gap(px(if docked { 2. } else { 4. }))
+        .bg(t.c("bg-app"))
+        .when(!docked, |strip| {
+            strip.border_b_1().border_color(t.c("border-subtle"))
+        })
+}
+
+fn terminal_tab(
+    id: impl Into<gpui::ElementId>,
+    name: &str,
+    visible: bool,
+    focused: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .role(gpui::Role::Tab)
+        .aria_label(name.to_owned())
+        .aria_selected(visible)
+        .focusable()
+        .tab_stop(focused)
+        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+        .group("terminal-tab")
+        .relative()
+        .flex_none()
+        .h(px((28. * t.ui_scale()).round().max(22.)))
+        .max_w(px(180. * t.ui_scale()))
+        .gap(px(6.))
+        .pl(px(9.))
+        .pr(px(24.))
+        .rounded(px(crate::settings::themes::radius("tab-radius", 8.)))
+        .cursor_pointer()
+        .text_size(px(t.ui))
+        .line_height(px(20. * t.ui_scale()))
+        .text_color(t.c(if visible {
+            "pane-tab-ink-active"
+        } else {
+            "pane-tab-ink"
+        }))
+        .when(visible, |tab| {
+            tab.bg(t.c("tab-active-bg"))
+                .font_weight(crate::ui::text_medium(name))
+        })
+        .when(!visible, |tab| {
+            tab.hover(|s| {
+                s.bg(t.c("pane-tab-hover"))
+                    .text_color(t.c("pane-tab-ink-active"))
+            })
+        })
+}
+
+fn terminal_close(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    visible: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(visible)
+        .absolute()
+        .right(px(4.))
+        .top(px(((28. * t.ui_scale()).round().max(22.) - 18.) * 0.5))
+        .size(px(18.))
+        .justify_center()
+        .rounded(px(5.))
+        .opacity(if visible { 0.54 } else { 0. })
+        .group_hover("terminal-tab", |s| s.opacity(1.))
+        .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
+        .hover(|s| s.bg(t.c("pane-tab-x-hover")))
+        .child(icon("Cancel01Icon", 11., t.c("text-tertiary")))
 }
 
 #[derive(Clone)]
@@ -604,6 +699,7 @@ fn render_terminal_tabbar(
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let docked = in_bottom_sheet(this);
     let ui = &this.panes.terminal.per_project[proj_idx];
     let tabs_snapshot = ui.tabs.clone();
     let active_id = ui.active_id;
@@ -619,7 +715,12 @@ fn render_terminal_tabbar(
         .cloned()
         .unwrap_or_else(|| format!("~/workspace/{}", this.panes.projects[proj_idx].key));
 
-    let mut strip = row().h_full().gap(px(3.)).pr(px(4.));
+    let mut strip = row()
+        .id("terminal-tabs")
+        .role(gpui::Role::TabList)
+        .h_full()
+        .gap(px(3.))
+        .pr(px(4.));
 
     for tab in &tabs_snapshot {
         let tab_id = tab.id;
@@ -675,34 +776,7 @@ fn render_terminal_tabbar(
         let current_name_for_rename = tab.name.clone();
 
         strip = strip.child(
-            div()
-                .id(item_id)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .h(px(26.))
-                .pl(px(8.))
-                .pr(px(5.))
-                .max_w(px(184.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .when(is_focused, |d| {
-                    d.bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .text_color(t.c("text-primary"))
-                })
-                .when(is_visible && !is_focused, |d| {
-                    d.bg(t.c("bg-subtle"))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .text_color(t.c("text-secondary"))
-                })
-                .when(!is_visible, |d| {
-                    d.text_color(t.c("text-tertiary"))
-                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
-                })
+            terminal_tab(item_id, &tab.name, is_visible, is_focused, t)
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     let ui = &mut this.panes.terminal.per_project[proj_idx];
                     if ev.is_middle_click() {
@@ -732,6 +806,7 @@ fn render_terminal_tabbar(
                         ui.active_id = Some(tab_id);
                         ui.focused_side = TermSide::Left;
                     }
+                    this.focus_terminal_pane(window, cx);
                     cx.notify();
                 }))
                 .child(icon(
@@ -743,41 +818,22 @@ fn render_terminal_tabbar(
                         t.c("text-tertiary")
                     },
                 ))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .font_weight(if is_focused {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .child(tab.name.clone()),
-                )
+                .child(div().min_w(px(0.)).truncate().child(tab.name.clone()))
                 .when(tab.linked_session, |d| {
                     d.child(icon(session_ctx.agent, 11.5, t.c("pane-fox")))
                 })
                 .child(
-                    div()
-                        .id(close_id)
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(t.c("pane-tab-x-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            close_terminal_tab(
-                                &mut this.panes.terminal.per_project[proj_idx],
-                                tab_id,
-                            );
-                            cx.notify();
-                        }))
-                        .child(icon("Cancel01Icon", 10.5, t.c("text-tertiary"))),
+                    terminal_close(
+                        close_id,
+                        format!("{} {}", t.tr("Close", "关闭"), tab.name),
+                        is_visible,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        close_terminal_tab(&mut this.panes.terminal.per_project[proj_idx], tab_id);
+                        cx.notify();
+                    })),
                 ),
         );
     }
@@ -787,15 +843,7 @@ fn render_terminal_tabbar(
     let cwd_for_plus = default_cwd.clone();
     let cwd_for_split = default_cwd;
 
-    row()
-        .flex_none()
-        .w_full()
-        .h(px(34.))
-        .px(px(6.))
-        .gap(px(4.))
-        .bg(t.c("bg-app"))
-        .border_b_1()
-        .border_color(t.c("border-subtle"))
+    tab_strip(t, docked)
         .child(
             div()
                 .flex_1()
@@ -917,6 +965,7 @@ fn render_terminal_tabbar(
                     })),
                 ),
         )
+        .when(docked, |strip| strip.child(dock_actions(t, cx)))
 }
 
 fn render_folder_dropdown(
@@ -931,7 +980,7 @@ fn render_folder_dropdown(
     let choices = this.panes.projects[proj_idx].folder_choices.clone();
     let mut menu = col()
         .absolute()
-        .top(px(36.))
+        .top(px(strip_height(t, in_bottom_sheet(this)) + 2.))
         .right(px(8.))
         .w(px(232.))
         .p(px(5.))

@@ -120,7 +120,7 @@ fn render_live_agent_row(agent: &Agent, idx: usize, t: Theme) -> AnyElement {
                 .py(px(3.))
                 .rounded(px(6.))
                 .bg(bg)
-                .text_size(px(11.5))
+                .text_size(px(11.5 * t.ui_scale()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .child(status_label),
@@ -407,46 +407,48 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        row()
-                            .id("onboarding-migration-dismiss")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(7.))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(t.ui - 0.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("shell-muted"))
-                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.live_migration.dismiss_onboarding_strip();
-                                cx.notify();
-                            }))
-                            .child(t.tr("Not now", "暂不")),
+                        super::setup_action(
+                            "onboarding-migration-dismiss",
+                            t.tr("Not now", "暂不"),
+                            t,
+                        )
+                        .h(px(28. * t.ui_scale()))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-muted"))
+                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_migration.dismiss_onboarding_strip();
+                            cx.notify();
+                        }))
+                        .child(t.tr("Not now", "暂不")),
                     )
                     .child(
-                        row()
-                            .id("onboarding-migration-start")
-                            .h(px(28.))
-                            .px(px(11.))
-                            .rounded(px(7.))
-                            .items_center()
-                            .cursor_pointer()
-                            .bg(t.c("control-on-tint"))
-                            .border(px(0.5))
-                            .border_color(primary_border)
-                            .text_size(px(t.ui - 0.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("control-on"))
-                            .hover(move |s| s.bg(primary_hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_migration_from_onboarding(
-                                    primary_source.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(t.tr("Migrate…", "去迁移…")),
+                        super::setup_action(
+                            "onboarding-migration-start",
+                            t.tr("Migrate…", "去迁移…"),
+                            t,
+                        )
+                        .h(px(28. * t.ui_scale()))
+                        .px(px(11.))
+                        .rounded(px(7.))
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(t.c("control-on-tint"))
+                        .border(px(0.5))
+                        .border_color(primary_border)
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("control-on"))
+                        .hover(move |s| s.bg(primary_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_migration_from_onboarding(primary_source.clone(), window, cx);
+                        }))
+                        .child(t.tr("Migrate…", "去迁移…")),
                     ),
             );
 
@@ -477,7 +479,7 @@ impl Workbench {
         }
         let ob = self.onboarding.as_ref();
         let lang_mode = ob.map_or(self.settings.language, |o| o.lang_mode);
-        let lang_open = ob.is_some_and(|o| o.lang_open);
+        let lang_open = ob.is_some_and(|o| o.lang_cursor.is_some());
         let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
         let saving = self.live_settings.onboarding.is_saving_complete();
         let migration_strip = self.render_onboarding_migration_strip(t, cx);
@@ -492,9 +494,9 @@ impl Workbench {
             ))
             .child(
                 div()
-                    .max_w(px(390.))
+                    .max_w(px(390. * t.ui_scale()))
                     .mt(px(11.))
-                    .text_size(px(t.prose))
+                    .text_size(px(14. * t.ui_scale()))
                     .line_height(relative(1.55))
                     .text_color(t.c("shell-row"))
                     .child(t.tr(
@@ -511,7 +513,7 @@ impl Workbench {
                         t.tr("Continue", "继续"),
                         Some("ArrowRight01Icon"),
                         !saving,
-                        true,
+                        ob.and_then(|o| o.welcome_action.as_ref()),
                         t,
                         cx.listener(|this, _, _, cx| {
                             this.advance_live_onboarding_to_agents(cx);
@@ -542,7 +544,8 @@ impl Workbench {
             .when_some(error_block, |el, card| el.child(card));
 
         let foot = div()
-            .w(px(220.))
+            .w(px(220. * t.ui_scale()))
+            .max_w_full()
             .child(language_select_trigger(lang_mode, sys_zh, lang_open, t, cx));
 
         render_split(
@@ -552,7 +555,7 @@ impl Workbench {
             body.into_any_element(),
             foot.into_any_element(),
             |geom| render_fox_stage(geom, t),
-            t,
+            self,
         )
     }
 
@@ -581,9 +584,9 @@ impl Workbench {
                 ))
                 .child(
                     div()
-                        .max_w(px(390.))
+                        .max_w(px(390. * t.ui_scale()))
                         .mt(px(11.))
-                        .text_size(px(t.prose))
+                        .text_size(px(14. * t.ui_scale()))
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(t.tr(
@@ -600,9 +603,9 @@ impl Workbench {
                 ))
                 .child(
                     div()
-                        .max_w(px(390.))
+                        .max_w(px(390. * t.ui_scale()))
                         .mt(px(11.))
-                        .text_size(px(t.prose))
+                        .text_size(px(14. * t.ui_scale()))
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(t.tr(
@@ -619,9 +622,9 @@ impl Workbench {
                 ))
                 .child(
                     div()
-                        .max_w(px(390.))
+                        .max_w(px(390. * t.ui_scale()))
                         .mt(px(11.))
-                        .text_size(px(t.prose))
+                        .text_size(px(14. * t.ui_scale()))
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(t.tr(
@@ -672,9 +675,9 @@ impl Workbench {
                 ))
                 .child(
                     div()
-                        .max_w(px(390.))
+                        .max_w(px(390. * t.ui_scale()))
                         .mt(px(11.))
-                        .text_size(px(t.prose))
+                        .text_size(px(14. * t.ui_scale()))
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(summary),
@@ -724,7 +727,7 @@ impl Workbench {
                         .bg(t.c("warning-tint"))
                         .border(px(0.5))
                         .border_color(t.c("warning").opacity(0.3))
-                        .text_size(px(12.5))
+                        .text_size(px(12.5 * t.ui_scale()))
                         .text_color(t.c("shell-ink"))
                         .child(SharedString::from(msg)),
                 )
@@ -759,7 +762,7 @@ impl Workbench {
                 },
                 Some("ArrowRight01Icon"),
                 !saving,
-                true,
+                None,
                 t,
                 cx.listener(|this, _, _, cx| {
                     this.complete_live_onboarding(cx);
@@ -780,7 +783,7 @@ impl Workbench {
                     render_agents_stage(geom, &stage_kinds, t)
                 }
             },
-            t,
+            self,
         )
     }
 }

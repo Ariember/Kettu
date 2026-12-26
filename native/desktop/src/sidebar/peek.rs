@@ -195,6 +195,9 @@ impl Workbench {
         let closing = self.sidebar.peek.phase == Phase::Closing;
         let panel = div()
             .id("sidebar-peek")
+            .when_some(self.layout.sidebar_focus.as_ref(), |d, focus| {
+                d.track_focus(focus).tab_stop(false)
+            })
             .absolute()
             .top_0()
             .left_0()

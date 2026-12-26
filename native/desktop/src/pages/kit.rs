@@ -298,6 +298,46 @@ pub(crate) fn status_dot(color: Hsla, size_px: f32) -> Div {
         .bg(color)
 }
 
+fn pulse(seconds: f32) -> (f32, f32) {
+    let phase = 1. - (seconds.rem_euclid(1.8) / 0.9 - 1.).abs();
+    let p = crate::shell::glide::bezier(phase, [0.42, 0., 0.58, 1.]);
+    (0.38 + 0.62 * p, 0.92 + 0.14 * p)
+}
+
+pub(super) fn running_dot(color: Hsla, size: f32, t: Theme) -> Div {
+    if t.reduce_motion {
+        return status_dot(color, size);
+    }
+    div().flex_none().size(px(size)).child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                if !window.is_visible() || !bounds.intersects(&window.content_mask().bounds) {
+                    return;
+                }
+                let now = cx.background_executor().now();
+                let seconds = window.with_global_id("running-dot".into(), |id, window| {
+                    window.with_element_state(id, |start, _| {
+                        let start = start.unwrap_or(now);
+                        (now.saturating_duration_since(start).as_secs_f32(), start)
+                    })
+                });
+                let (alpha, scale) = pulse(seconds);
+                let radius = px(size * scale * 0.5);
+                let dot = gpui::Bounds::new(
+                    bounds.center() - point(radius, radius),
+                    gpui::size(radius * 2., radius * 2.),
+                );
+                window.paint_quad(
+                    gpui::fill(dot, color.opacity(alpha)).corner_radii(gpui::Corners::all(radius)),
+                );
+                window.request_animation_frame();
+            },
+        )
+        .size_full(),
+    )
+}
+
 pub(crate) fn kbd_cap(label: &'static str, t: Theme) -> Div {
     row()
         .flex_none()
@@ -470,8 +510,8 @@ pub(crate) fn empty_card(
         )
         .child(
             div()
-                .text_size(px(13.5))
-                .line_height(px(19.0))
+                .text_size(px(13.5 * t.ui_scale()))
+                .line_height(px(19.0 * t.ui_scale()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.c("text-primary"))
                 .text_center()
@@ -480,8 +520,8 @@ pub(crate) fn empty_card(
         .child(
             div()
                 .max_w(px(420.0))
-                .text_size(px(12.5))
-                .line_height(px(18.5))
+                .text_size(px(12.5 * t.ui_scale()))
+                .line_height(px(18.5 * t.ui_scale()))
                 .text_color(t.c("text-secondary"))
                 .text_center()
                 .child(desc),
@@ -529,6 +569,16 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_status_pulses_symmetrically_every_eighteen_tenths() {
+        assert_eq!(pulse(0.), (0.38, 0.92));
+        assert_eq!(pulse(0.), pulse(1.8));
+        let (opacity, scale) = pulse(0.9);
+        assert_eq!(opacity, 1.);
+        assert!((scale - 1.06).abs() < 0.001);
+        assert!((pulse(0.45).0 - pulse(1.35).0).abs() < 0.001);
+    }
 
     #[test]
     fn mix_weights_visible_channels_by_alpha() {

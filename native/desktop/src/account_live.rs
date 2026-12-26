@@ -124,6 +124,21 @@ enum Problem {
 }
 
 impl State {
+    pub(crate) fn greeting_name(&self) -> Option<&str> {
+        let snapshot = self.snapshot.as_ref()?;
+        let Account::SignedIn(profile) = &snapshot.account else {
+            return None;
+        };
+        if !snapshot.cloud || snapshot.hide_account {
+            return None;
+        }
+        profile
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+    }
+
     fn account(&self) -> Option<&Account> {
         self.snapshot.as_ref().map(|s| &s.account)
     }
@@ -492,6 +507,9 @@ mod tests {
             panic!("missing profile")
         };
         assert_eq!(profile.label(), "Dev");
+        assert_eq!(state.greeting_name(), Some("Dev"));
+        state.snapshot.as_mut().unwrap().hide_account = true;
+        assert_eq!(state.greeting_name(), None);
         let agents = state.snapshot.unwrap().agents.unwrap();
         assert_eq!(agents[0].state, Availability::AuthRequired);
     }
@@ -510,6 +528,9 @@ mod tests {
             }
         });
         assert!(state.receive(3, 7, Some("project"), Ok(data)));
+        assert_eq!(state.greeting_name(), None);
+        state.snapshot.as_mut().unwrap().cloud = true;
+        assert_eq!(state.greeting_name(), None);
         let snapshot = state.snapshot.unwrap();
         let Account::SignedIn(profile) = snapshot.account else {
             panic!("missing profile")

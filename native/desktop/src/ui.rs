@@ -10,35 +10,63 @@ use gpui::{
     App, AssetSource, Div, Hsla, SharedString, Svg, WindowAppearance, div, prelude::*, px, rgba,
     svg,
 };
+use gpui_base::{Scrollbar, ScrollbarHandle, ScrollbarMode, ScrollbarMotion, ScrollbarStyles};
 use gpui_component::{Theme as Components, ThemeMode};
 use std::{borrow::Cow, time::Duration};
 
 pub(crate) const SCROLLBAR_WIDTH: f32 = 10.;
 
-pub(crate) fn scrollbar(id: &'static str, handle: &gpui::ScrollHandle, t: Theme) -> Div {
-    styled_scrollbar(id, gpui_component::scroll::Scrollbar::vertical(handle), t)
+// At weight 500 DirectWrite can choose a semibold Latin face and then
+// synthesize heavy YaHei. The renderer maps this CJK range to regular.
+pub(crate) fn text_medium(text: &str) -> gpui::FontWeight {
+    use unicode_script::{Script, UnicodeScript as _};
+    if cfg!(windows) && !text.is_ascii() && text.chars().any(|c| c.script() == Script::Han) {
+        gpui::FontWeight::NORMAL
+    } else {
+        gpui::FontWeight::MEDIUM
+    }
+}
+
+pub(crate) fn ui_medium(t: Theme) -> gpui::FontWeight {
+    if cfg!(windows) && t.zh {
+        gpui::FontWeight::NORMAL
+    } else {
+        gpui::FontWeight::MEDIUM
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn medium_distinguishes_han_from_accented_latin_and_symbols() {
+    assert_eq!(text_medium("Résumé · 50%"), gpui::FontWeight::MEDIUM);
+    assert_eq!(
+        text_medium("中文 · Kettu"),
+        if cfg!(windows) {
+            gpui::FontWeight::NORMAL
+        } else {
+            gpui::FontWeight::MEDIUM
+        }
+    );
+}
+
+pub(crate) fn scrollbar(
+    id: impl Into<gpui::ElementId>,
+    handle: &(impl ScrollbarHandle + Clone),
+    t: Theme,
+) -> Div {
+    styled_scrollbar(id, Scrollbar::vertical(handle), t)
 }
 
 pub(crate) fn horizontal_scrollbar(id: &'static str, handle: &gpui::ScrollHandle, t: Theme) -> Div {
-    styled_scrollbar(id, gpui_component::scroll::Scrollbar::horizontal(handle), t)
+    styled_scrollbar(id, Scrollbar::horizontal(handle), t)
 }
 
-fn styled_scrollbar(id: &'static str, bar: gpui_component::scroll::Scrollbar, t: Theme) -> Div {
+fn styled_scrollbar(id: impl Into<gpui::ElementId>, bar: Scrollbar, t: Theme) -> Div {
     div().absolute().inset_0().child(
         bar.id(id)
-            .mode(gpui_component::scroll::ScrollbarMode::Always)
+            .mode(ScrollbarMode::Hover)
             .viewport_from_layout()
-            .styles(move |styles| {
-                styles
-                    .track(|s| s.width(px(SCROLLBAR_WIDTH)).bg(gpui::transparent_black()))
-                    .thumb(|s| s.width(px(4.)).inset(px(3.)).bg(t.c("scrollbar-thumb")))
-                    .thumb_hover(|s| {
-                        s.width(px(6.))
-                            .inset(px(2.))
-                            .bg(t.c("scrollbar-thumb-hover"))
-                    })
-                    .thumb_active(|s| s.width(px(6.)).inset(px(2.)).bg(t.c("text-secondary")))
-            }),
+            .styles(|styles| t.scrollbar_styles(styles)),
     )
 }
 
@@ -176,6 +204,26 @@ pub(crate) struct Theme {
 }
 
 impl Theme {
+    fn scrollbar_styles(self, styles: ScrollbarStyles) -> ScrollbarStyles {
+        styles
+            .track(|s| {
+                s.width(px(SCROLLBAR_WIDTH))
+                    .border_color(gpui::transparent_black())
+                    .bg(self.c("scrollbar-track"))
+            })
+            .track_hover(|s| s.bg(self.c("scrollbar-track-hover")))
+            .track_active(|s| s.bg(self.c("scrollbar-track-active")))
+            .thumb(|s| {
+                s.width(px(4.))
+                    .inset(px(2.))
+                    .min_length(px(32.))
+                    .radius(px(4.))
+                    .bg(self.c("scrollbar-thumb"))
+            })
+            .thumb_hover(|s| s.width(px(8.)).bg(self.c("scrollbar-thumb-hover")))
+            .thumb_active(|s| s.width(px(8.)).bg(self.c("scrollbar-thumb-active")))
+    }
+
     pub(crate) fn ui_scale(self) -> f32 {
         self.ui / f32::from(crate::settings::DEFAULT_UI_SIZE)
     }
@@ -248,6 +296,18 @@ impl Theme {
             theme.selection = self.c("shell-accent").opacity(0.23);
             theme.motion.duration_fast = Duration::from_millis(120);
         });
+        // Components projects its defaults onto Base on every theme update.
+        // Install the workbench timings last, including for embedded scroll views.
+        gpui_base::Theme::global_mut(cx).scrollbar = gpui_base::ScrollbarTheme::new()
+            .with_mode(ScrollbarMode::Hover)
+            .with_styles(self.scrollbar_styles(ScrollbarStyles::default()))
+            .with_motion(
+                ScrollbarMotion::default()
+                    .with_idle(Duration::from_millis(800))
+                    .with_enter(Duration::from_millis(120))
+                    .with_exit(Duration::from_millis(180))
+                    .with_expand(Duration::from_millis(140)),
+            );
     }
 }
 

@@ -4,8 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    Anchor, App, Context, Div, Entity, FontWeight, MouseButton, MouseDownEvent, Subscription,
-    Window, div, prelude::*, px,
+    Anchor, App, Context, Div, Entity, FontWeight, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Sizable as _,
@@ -2429,8 +2428,9 @@ impl Workbench {
         let is_existing = tray.active_existing.is_some();
         let is_worktree = tray.effective_where == DraftWhere::Worktree;
         let open = focused && self.composer.open_menu == Some(ComposerMenu::Worktree);
-        let wash = t.c("composer-hover-fill").opacity(0.65);
-        let mono = self.settings.code_family();
+        let compact = width - 14. < 350.;
+        let size = if compact { 11.5 } else { 12. } * t.ui_scale();
+        let mono = self.settings.code_font();
 
         let icon_name = if is_existing || is_worktree {
             "GitForkIcon"
@@ -2447,8 +2447,8 @@ impl Workbench {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .text_size(px(size))
+                        .line_height(px(16. * t.ui_scale()))
                         .text_color(t.c(if open {
                             "text-primary"
                         } else {
@@ -2460,9 +2460,9 @@ impl Workbench {
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .font(mono)
+                        .text_size(px(size))
+                        .line_height(px(16. * t.ui_scale()))
                         .text_color(t.c(if open {
                             "text-primary"
                         } else {
@@ -2488,8 +2488,8 @@ impl Workbench {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .text_size(px(size))
+                        .line_height(px(16. * t.ui_scale()))
                         .text_color(t.c(if open {
                             "text-primary"
                         } else {
@@ -2501,8 +2501,8 @@ impl Workbench {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .text_size(px(size))
+                        .line_height(px(16. * t.ui_scale()))
                         .text_color(t.c(if open {
                             "text-primary"
                         } else {
@@ -2526,8 +2526,8 @@ impl Workbench {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .text_size(px(size))
+                        .line_height(px(16. * t.ui_scale()))
                         .text_color(t.c(if open {
                             "text-primary"
                         } else {
@@ -2539,9 +2539,9 @@ impl Workbench {
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .font(mono)
+                        .text_size(px(size))
+                        .line_height(px(16. * t.ui_scale()))
                         .text_color(t.c(if open {
                             "text-primary"
                         } else {
@@ -2554,9 +2554,9 @@ impl Workbench {
             div()
                 .min_w_0()
                 .truncate()
-                .font_family(mono)
-                .text_size(px(12.))
-                .line_height(px(16.))
+                .font(mono)
+                .text_size(px(size))
+                .line_height(px(16. * t.ui_scale()))
                 .text_color(t.c(if open {
                     "text-primary"
                 } else {
@@ -2568,8 +2568,8 @@ impl Workbench {
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.))
-                .line_height(px(16.))
+                .text_size(px(size))
+                .line_height(px(16. * t.ui_scale()))
                 .text_color(t.c(if open {
                     "text-primary"
                 } else {
@@ -2584,42 +2584,35 @@ impl Workbench {
                 .relative()
                 .min_w_0()
                 .child(
-                    row()
-                        .id("composer-tray-worktree")
-                        .h(px(26.))
-                        .px(px(8.))
-                        .gap(px(6.))
-                        .max_w(px(210.))
-                        .min_w_0()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .role(gpui::Role::Button)
-                        .aria_label(t.tr("Where the session works", "会话在哪里工作"))
-                        .when(open, |d| d.bg(wash))
-                        .hover(move |s| s.bg(wash))
-                        .when(focused, |d| {
-                            d.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_composer_menu(
-                                        ComposerMenu::Worktree,
-                                        ev.position,
-                                        cx,
-                                    );
-                                }),
-                            )
+                    self.tray_menu_button(
+                        "composer-tray-worktree",
+                        ComposerMenu::Worktree,
+                        t.tr("Where the session works", "会话在哪里工作"),
+                        focused,
+                        cx,
+                    )
+                    .h(px(26. * t.ui_scale()))
+                    .px(px(if compact { 4. } else { 8. }))
+                    .gap(px(if compact { 3. } else { 6. }))
+                    .max_w(px(210. * t.ui_scale()))
+                    .min_w_0()
+                    .when(is_existing, |d| d.bg(t.c("control-on-tint")))
+                    .when(!open, |d| {
+                        d.tooltip(move |window, cx| {
+                            Tooltip::new(t.tr("Where the session works", "会话在哪里工作"))
+                                .build(window, cx)
                         })
-                        .child(icon(
-                            icon_name,
-                            13.5,
-                            t.c(if open {
-                                "text-primary"
-                            } else {
-                                "composer-muted"
-                            }),
-                        ))
-                        .child(trigger_label),
+                    })
+                    .child(icon(
+                        icon_name,
+                        13.5,
+                        t.c(if open {
+                            "text-primary"
+                        } else {
+                            "composer-muted"
+                        }),
+                    ))
+                    .when(!compact, |d| d.child(trigger_label)),
                 )
                 .when(open, |d| {
                     d.child(
@@ -2633,9 +2626,9 @@ impl Workbench {
         )
     }
 
-    pub(super) fn render_active_worktree_tag(&self, wt: &SessionWorktree) -> Div {
+    pub(super) fn render_active_worktree_tag(&self, wt: &SessionWorktree, show_label: bool) -> Div {
         let t = self.theme;
-        let mono = self.settings.code_family();
+        let mono = self.settings.code_font();
         let folder = wt
             .cwd
             .as_deref()
@@ -2657,24 +2650,28 @@ impl Workbench {
         div().min_w_0().child(
             row()
                 .id("composer-tray-worktree-active")
-                .h(px(26.))
-                .px(px(7.))
-                .gap(px(5.))
-                .max_w(px(200.))
+                .h(px(26. * t.ui_scale()))
+                .pl(px(7.))
+                .pr(px(9.))
+                .gap(px(6.))
                 .min_w_0()
                 .rounded_full()
+                .aria_label(label.to_owned())
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .child(icon("GitForkIcon", 13.5, t.c("composer-muted")))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .text_color(t.c("composer-muted"))
-                        .child(label.to_owned()),
-                ),
+                .when(show_label, |d| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(180. * t.ui_scale()))
+                            .truncate()
+                            .font(mono)
+                            .text_size(px(12. * t.ui_scale()))
+                            .line_height(px(16. * t.ui_scale()))
+                            .text_color(t.c("composer-muted"))
+                            .child(label.to_owned()),
+                    )
+                }),
         )
     }
 

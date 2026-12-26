@@ -133,8 +133,13 @@ impl Settings {
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_theme_prose_font(&mut self, font: &str) {
+    pub(crate) fn set_test_theme_prose_font(&mut self, font: &str) {
         self.appearance.themes.active.manifest.fonts.prose = Some(font.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_theme_heading_font(&mut self, font: &str) {
+        self.appearance.themes.active.manifest.fonts.heading = Some(font.to_owned());
     }
 
     pub(super) fn themed_font_family(&self, key: &str) -> Option<&'static str> {

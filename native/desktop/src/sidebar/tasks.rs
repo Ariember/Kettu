@@ -1,8 +1,6 @@
 //! Sidebar workflow task rows and session worktree status badges / detail jumps.
 
-use gpui::{
-    Context, Div, FontWeight, Hsla, Role, SharedString, Stateful, Window, div, prelude::*, px,
-};
+use gpui::{Context, Div, Hsla, Role, SharedString, Stateful, Window, div, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
 
 use super::{
@@ -34,10 +32,6 @@ pub(crate) struct WorktreeBadge {
 impl WorktreeBadge {
     pub(crate) fn is_abnormal(&self) -> bool {
         self.kind != WorktreeBadgeKind::Ready
-    }
-
-    pub(crate) fn can_remove(&self) -> bool {
-        !matches!(self.state, "removed" | "gone" | "creating" | "setup")
     }
 
     pub(crate) fn icon_name(&self) -> &'static str {
@@ -412,7 +406,7 @@ impl Workbench {
             .mt(m.nav_gap)
             .when(!has_sub, |el| el.h(m.row_h))
             .when(has_sub, |el| {
-                el.min_h(m.snap(44.0)).py(m.snap(5.0)).items_start()
+                el.min_h(m.text(44.)).py(m.snap(5.0)).items_start()
             })
             .pl(if params.indented {
                 m.indent_pad
@@ -420,7 +414,10 @@ impl Workbench {
                 m.row_pad
             })
             .pr(m.row_pad)
-            .rounded(px(ROW_RADIUS))
+            .rounded(px(crate::settings::themes::radius(
+                "sidebar-item-radius",
+                ROW_RADIUS,
+            )))
             .flex_shrink_0()
             .cursor_pointer()
             .focusable()
@@ -479,7 +476,7 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .when(task.unread && !params.is_active, |el| {
-                                        el.font_weight(FontWeight::MEDIUM)
+                                        el.font_weight(crate::ui::text_medium(task.title))
                                     })
                                     .child(task.title.to_owned()),
                             ),
@@ -488,10 +485,11 @@ impl Workbench {
                         el.child(
                             div()
                                 .pl(m.snap(24.0))
-                                .mt(px(1.))
+                                .mt(m.snap(2.))
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(m.text(11.5))
+                                .line_height(m.text(16.))
                                 .text_color(if has_question && !task.error {
                                     t.c("warning")
                                 } else {
@@ -511,7 +509,7 @@ impl Workbench {
                             end.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(11.5))
+                                    .text_size(m.text(11.5))
                                     .text_color(t.c("shell-faint"))
                                     .child(prog),
                             )

@@ -20,6 +20,17 @@ static PLATFORM_CHINESE: LazyLock<FontFallbacks> = LazyLock::new(|| {
     FontFallbacks::from_fonts(vec!["Microsoft YaHei".into(), "Noto Sans CJK SC".into()])
 });
 
+#[cfg(windows)]
+static SERIF_CHINESE: LazyLock<FontFallbacks> = LazyLock::new(|| {
+    let mut faces = vec![
+        "Noto Serif CJK SC".into(),
+        "Source Han Serif SC".into(),
+        "STSong".into(),
+    ];
+    faces.extend_from_slice(PLATFORM_CHINESE.fallback_list());
+    FontFallbacks::from_fonts(faces)
+});
+
 static CODE_LIGATURES_ON: LazyLock<FontFeatures> = LazyLock::new(|| {
     FontFeatures(Arc::new(vec![
         ("calt".into(), 1),
@@ -103,26 +114,31 @@ impl Settings {
 
     fn face(&self, family: &'static str, role: &str, cjk_key: &str) -> Font {
         let mut face = font(family);
-        if family == "Inter"
-            && self.themed_font_family(role) == Some("Inter")
-            && !self.fonts.contains_key(role)
-        {
+        let from_theme =
+            !self.fonts.contains_key(role) && self.themed_font_family(role) == Some(family);
+        if family == "Inter" && from_theme {
             face.features = INTER_FEATURES.clone();
         }
         #[cfg(windows)]
         {
-            face.fallbacks = Some(PLATFORM_CHINESE.clone());
+            // An explicit Latin font uses neutral CJK unless the user picked a CJK face.
+            face.fallbacks = Some(if from_theme && family == "Source Serif 4" {
+                SERIF_CHINESE.clone()
+            } else {
+                PLATFORM_CHINESE.clone()
+            });
         }
         if let Some(cjk) = self.fonts.get(cjk_key) {
             let mut families = vec![cjk.clone()];
-            #[cfg(windows)]
-            families.extend(
-                PLATFORM_CHINESE
-                    .fallback_list()
-                    .iter()
-                    .filter(|name| !name.eq_ignore_ascii_case(cjk))
-                    .cloned(),
-            );
+            if let Some(fallbacks) = &face.fallbacks {
+                families.extend(
+                    fallbacks
+                        .fallback_list()
+                        .iter()
+                        .filter(|name| !name.eq_ignore_ascii_case(cjk))
+                        .cloned(),
+                );
+            }
             face.fallbacks = Some(FontFallbacks::from_fonts(families));
         }
         face
@@ -130,6 +146,19 @@ impl Settings {
 
     pub(crate) fn ui_font(&self) -> Font {
         self.face(self.ui_family(), "ui", "uiCjk")
+    }
+
+    pub(crate) fn display_family(&self) -> &'static str {
+        self.themed_font_family("heading")
+            .unwrap_or_else(|| self.ui_family())
+    }
+
+    pub(crate) fn display_font(&self) -> Font {
+        if let Some(family) = self.themed_font_family("heading") {
+            self.face(family, "heading", "uiCjk")
+        } else {
+            self.ui_font()
+        }
     }
 
     pub(crate) fn code_font_features(&self) -> FontFeatures {
@@ -144,6 +173,16 @@ impl Settings {
         let mut face = self.face(self.code_family(), "code", "codeCjk");
         face.features = self.code_font_features();
         face
+    }
+
+    pub(crate) fn prose_scale(&self) -> f32 {
+        if !self.fonts.contains_key("prose")
+            && self.themed_font_family("prose") == Some("Source Serif 4")
+        {
+            1.1
+        } else {
+            1.
+        }
     }
 
     pub(crate) fn prose_font(&self) -> Font {
@@ -1101,6 +1140,59 @@ mod tests {
         assert_eq!(
             families(settings.code_font()),
             families(settings.prose_font())
+        );
+    }
+
+    #[test]
+    fn display_face_tracks_ui_until_a_heading_face_is_installed() {
+        let mut settings = Settings::default();
+        settings.fonts.insert("ui".into(), "Manrope".into());
+        settings.fonts.insert("uiCjk".into(), "Custom SC".into());
+        assert_eq!(settings.display_font(), settings.ui_font());
+        settings.set_test_theme_heading_font("inter");
+        assert_eq!(settings.display_family(), "Inter");
+        let heading = settings.display_font();
+        assert_eq!(heading.family.as_ref(), "Inter");
+        assert_eq!(heading.fallbacks, settings.ui_font().fallbacks);
+        assert!(
+            heading
+                .features
+                .tag_value_list()
+                .iter()
+                .any(|(tag, value)| tag == "cv11" && *value == 1)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn serif_cjk_follows_the_theme_but_explicit_fonts_use_neutral_fallbacks() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.prose_scale(), 1.);
+        settings.set_test_theme_prose_font("source-serif-4");
+        assert_eq!(settings.prose_scale(), 1.1);
+        let families = |font: Font| font.fallbacks.unwrap().fallback_list().to_vec();
+        assert_eq!(families(settings.prose_font())[0], "Noto Serif CJK SC");
+        settings
+            .fonts
+            .insert("proseCjk".into(), "Source Han Serif SC".into());
+        assert_eq!(
+            families(settings.prose_font()),
+            [
+                "Source Han Serif SC",
+                "Noto Serif CJK SC",
+                "STSong",
+                "Microsoft YaHei",
+                "Noto Sans CJK SC"
+            ]
+        );
+        settings.fonts.remove("proseCjk");
+        settings
+            .fonts
+            .insert("prose".into(), "Source Serif 4".into());
+        assert_eq!(settings.prose_scale(), 1.);
+        assert_eq!(
+            families(settings.prose_font()),
+            families(settings.ui_font())
         );
     }
 

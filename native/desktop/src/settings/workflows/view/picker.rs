@@ -140,7 +140,9 @@ impl Workbench {
                     .child(icon("ArrowRight01Icon", 14., t.c("shell-faint"))),
             );
         }
+        let mut enabled = vec![true; items.len()];
         if agents.is_empty() {
+            enabled.push(false);
             let label = if self.live_settings.workflow_choices.models_pending.is_some() {
                 t.setting("general.lightModel.reading")
             } else {
@@ -157,7 +159,7 @@ impl Workbench {
             .iter()
             .find(|a| Some(&a.id) == editor.pin_agent.as_ref())
             .map(|agent| self.pin_panel(agent, cx));
-        select::menu_with_panel(t, "wf-default-opt", items, selected, sub, cx)
+        select::menu_with_panel(t, "wf-default-opt", items, selected, enabled, sub, cx)
     }
 
     fn pin_panel(&self, agent: &Agent, cx: &mut Context<Self>) -> Div {

@@ -1,28 +1,33 @@
 //! The native side panel keeps tab order per conversation. Only the tab strip
 //! scrolls, so the add, expand and hide controls stay reachable on narrow sheets.
-use super::{TOOL_GAP, TOOL_SIZE, button, icon_button};
+use super::{TOOL_GAP, TOOL_SIZE, tool_button};
 use crate::{
     Page, Pane, Workbench,
     artifacts_live::{
         ArtifactContent, ArtifactDetail, ArtifactSummary, LiveKind, deck::session_slides,
     },
     layout::HEADER,
-    ui::{Theme, col, icon, row, test_target},
+    ui::{Theme, col, icon, motion, row, test_target},
 };
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, Role, ScrollHandle,
-    SharedString, Window, WindowControlArea, anchored, deferred, div, prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, Context, Div, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, Role, ScrollHandle, SharedString, Window,
+    WindowControlArea, anchored, deferred, div, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
+use std::{cell::Cell, time::Instant};
 
 #[derive(Default)]
 pub(crate) struct TabStrip {
     pub(crate) focus: Option<FocusHandle>,
     pub(crate) used: bool,
     scroll: ScrollHandle,
-    last: Option<(usize, Pane, Vec<Pane>, u32)>,
+    last: Option<(usize, Pane, Vec<Pane>, u32, u32)>,
+    tab_focus: Vec<(Pane, FocusHandle)>,
+    count_focus: Option<FocusHandle>,
+    hovered: Option<Pane>,
     menu: Option<Menu>,
+    menu_scroll: ScrollHandle,
     highlighted: usize,
 }
 
@@ -45,33 +50,79 @@ impl TabStrip {
     pub(crate) fn dismiss(&mut self) {
         self.menu = None;
     }
+
+    fn handle(&mut self, tab: Pane, cx: &mut Context<Workbench>) -> FocusHandle {
+        if let Some((_, focus)) = self.tab_focus.iter().find(|(p, _)| *p == tab) {
+            return focus.clone();
+        }
+        let focus = cx.focus_handle();
+        self.tab_focus.push((tab, focus.clone()));
+        focus
+    }
 }
 
 const TAB_GAP: f32 = 3.;
+const TAB_INSET: f32 = 4.;
+const ICON_TAB: f32 = 28.;
+const TITLED_TAB_MIN: f32 = 88.;
+// Keep the icon and the close button independently clickable at minimum width.
+const ICON_AND_CLOSE: f32 = 6. + 16. + 4. + 18. + 4.;
 
-fn selected_shadow(t: Theme) -> Vec<BoxShadow> {
-    let edge = if t.dark {
-        t.c("canvas").opacity(0.09)
+fn tool_size(t: Theme) -> f32 {
+    (TOOL_SIZE * t.ui_scale()).round().clamp(22., HEADER)
+}
+
+fn tab_button(
+    id: &'static str,
+    name: &'static str,
+    label: &'static str,
+    t: Theme,
+    width: f32,
+) -> gpui::Stateful<Div> {
+    tool_button(id, label, t)
+        .group(id)
+        .w(px(width))
+        .h(px(tool_size(t)))
+        .hover(|s| s.bg(t.c("pane-tab-tool-hover")))
+        .active(|s| s.bg(t.c("shell-select")))
+        .child(
+            icon(name, 16., t.c("pane-tab-icon"))
+                .group_hover(id, |s| s.text_color(t.c("pane-tab-ink-active"))),
+        )
+}
+
+fn close_opacity(
+    tab: Pane,
+    active: bool,
+    revealed: bool,
+    t: Theme,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> f32 {
+    let alpha = if revealed {
+        1.
+    } else if active {
+        0.54
     } else {
-        t.c("border-default")
+        0.
     };
-    let ink = t.c("canvas-ink");
-    vec![
-        BoxShadow::new(px(0.), px(0.), edge).spread_radius(px(1.)),
-        BoxShadow::new(
-            px(0.),
-            px(1.),
-            ink.opacity(if t.dark { 0.45 } else { 0.04 }),
-        )
-        .blur_radius(px(1.)),
-        BoxShadow::new(
-            px(0.),
-            px(2.),
-            ink.opacity(if t.dark { 0.40 } else { 0.06 }),
-        )
-        .blur_radius(px(if t.dark { 3. } else { 2. }))
-        .spread_radius(px(-2.)),
-    ]
+    let now = Instant::now();
+    let state = window.use_keyed_state(("tab-close-fade", tab as usize), cx, |_, _| {
+        Cell::new(motion::Tween::new([alpha], now))
+    });
+    let mut fade = state.read(cx).get();
+    let ([value], moving) = fade.sample(
+        [alpha],
+        now,
+        if revealed { 140. } else { 120. },
+        [0.22, 1., 0.36, 1.],
+        t.reduce_motion,
+    );
+    state.read(cx).set(fade);
+    if moving {
+        window.request_animation_frame();
+    }
+    value
 }
 
 // Match computeTabRowFit. Preserve the selected title, let the shorter
@@ -287,6 +338,7 @@ impl Workbench {
     ) {
         self.tab_strip.menu = Some(Menu { at, tab });
         self.tab_strip.highlighted = 0;
+        self.tab_strip.menu_scroll.scroll_to_item(0);
         self.layout.tabs_menu = false;
         self.focus.focus(window, cx);
         cx.notify();
@@ -298,6 +350,42 @@ impl Workbench {
             self.terminal_in_bottom(),
             self.live.is_some() && self.is_remote_workspace(),
         )
+    }
+
+    fn tab_key(
+        &mut self,
+        tab: Pane,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some()
+            || self.tab_strip.menu.is_some()
+            || self.layout.tabs_menu
+            || crate::keys::is_ime_preedit(&event.keystroke)
+            || event.keystroke.modifiers.modified()
+            || !self.tab_strip.handle(tab, cx).is_focused(window)
+        {
+            return;
+        }
+        let tabs = self.visible_side_tabs();
+        let Some(index) = tabs.iter().position(|p| *p == tab) else {
+            return;
+        };
+        let target = match event.keystroke.key.as_str() {
+            "left" => (index + tabs.len() - 1) % tabs.len(),
+            "right" => (index + 1) % tabs.len(),
+            "home" => 0,
+            "end" => tabs.len() - 1,
+            _ => return,
+        };
+        let next = tabs[target];
+        self.show_pane(Some(next), cx);
+        self.tab_strip.handle(next, cx).focus(window, cx);
+        self.tab_strip.scroll.scroll_to_item(target);
+        cx.stop_propagation();
+        window.prevent_default();
+        cx.notify();
     }
 
     fn tab_actions(&self, menu: Menu) -> Vec<(SharedString, Action)> {
@@ -391,9 +479,21 @@ impl Workbench {
             "down" => self.tab_strip.highlighted = (old + 1) % n,
             "home" => self.tab_strip.highlighted = 0,
             "end" => self.tab_strip.highlighted = n - 1,
-            "escape" => self.tab_strip.dismiss(),
+            "escape" => {
+                self.tab_strip.dismiss();
+                if let Some(tab) = menu.tab {
+                    self.tab_strip.handle(tab, cx).focus(window, cx);
+                } else if let Some(focus) = self.tab_strip.count_focus.as_ref() {
+                    focus.focus(window, cx);
+                }
+            }
             "enter" | "space" => self.run_tab_action(actions[old].1, window, cx),
             _ => return false,
+        }
+        if self.tab_strip.menu.is_some() {
+            self.tab_strip
+                .menu_scroll
+                .scroll_to_item(self.tab_strip.highlighted);
         }
         cx.notify();
         cx.stop_propagation();
@@ -401,12 +501,26 @@ impl Workbench {
         true
     }
 
-    fn render_tab_menu(&self, menu: Menu, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tab_menu(&self, menu: Menu, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let scale = t.ui_scale();
+        let viewport = window.viewport_size();
+        let heading = if menu.tab.is_none() {
+            20. * scale + 8.
+        } else {
+            0.
+        };
+        let max_h = (viewport.height.as_f32() - 32. - heading)
+            .max(0.)
+            .min(360. * scale);
         let mut panel = col()
             .id("tabs-popup")
             .role(Role::Menu)
-            .w(px(224.))
+            .w(px(
+                (224. * scale).min((viewport.width.as_f32() - 16.).max(0.))
+            ))
+            .text_size(px(t.ui))
+            .line_height(px(20. * scale))
             .p(px(5.))
             .occlude()
             .rounded(px(12.))
@@ -425,7 +539,7 @@ impl Workbench {
                 div()
                     .px(px(8.))
                     .py(px(4.))
-                    .text_size(px(12.))
+                    .text_size(px(12. * scale))
                     .text_color(t.c("text-tertiary"))
                     .child(if t.zh {
                         format!("{count} 个标签页")
@@ -434,11 +548,19 @@ impl Workbench {
                     }),
             );
         }
+        let mut items = col()
+            .id("tab-actions-list")
+            .w_full()
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .track_scroll(&self.tab_strip.menu_scroll);
         for (i, (label, action)) in self.tab_actions(menu).into_iter().enumerate() {
             let mut item = test_target(row(), &format!("tab-action-{i}"))
                 .id(("panel-tab-action", i))
                 .role(Role::MenuItem)
-                .h(px(32.))
+                .aria_label(label.clone())
+                .flex_none()
+                .h(px(32. * scale))
                 .gap(px(8.))
                 .px(px(8.))
                 .rounded(px(6.))
@@ -446,8 +568,8 @@ impl Workbench {
                 .when(i == self.tab_strip.highlighted, |el| {
                     el.bg(t.c("shell-hover"))
                 })
-                .on_hover(cx.listener(move |app, hot: &bool, _, cx| {
-                    if *hot && app.tab_strip.highlighted != i {
+                .on_mouse_move(cx.listener(move |app, _, _, cx| {
+                    if app.tab_strip.highlighted != i {
                         app.tab_strip.highlighted = i;
                         cx.notify();
                     }
@@ -464,12 +586,19 @@ impl Workbench {
             if matches!(action,Action::Open(p) if Some(p)==self.pane) {
                 item = item.child(icon("Tick02Icon", 14., t.c("control-on")));
             }
-            panel = panel.child(item);
+            items = items.child(item);
         }
+        panel = panel.child(div().relative().max_h(px(max_h)).child(items).child(
+            crate::ui::scrollbar("tab-actions-scrollbar", &self.tab_strip.menu_scroll, t),
+        ));
         deferred(
             anchored()
                 .position(menu.at)
-                .anchor(Anchor::TopLeft)
+                .anchor(if menu.tab.is_some() {
+                    Anchor::TopLeft
+                } else {
+                    Anchor::TopRight
+                })
                 .snap_to_window_with_margin(px(8.))
                 .child(crate::ui::motion::enter(
                     panel,
@@ -512,12 +641,13 @@ impl Workbench {
         let show_expand = self
             .layout
             .show_expand_pane(window.viewport_size().width.as_f32());
-        let buttons = 2 + usize::from(show_expand) + usize::from(show_move_bottom);
-        let tools_w =
-            left_pad + right_pad + buttons as f32 * (TOOL_SIZE + TOOL_GAP) + 2. * TOOL_GAP;
-        let available = (width - tools_w).max(0.);
+        let buttons = (2 + usize::from(show_expand) + usize::from(show_move_bottom)) as f32;
+        // The spacer after Add is a separate flex child. The count menu only
+        // participates after we decide whether tab titles can fit.
+        let budget = width - left_pad - right_pad - 2. * TAB_INSET - (buttons + 1.) * TOOL_GAP;
+        let available = (budget - buttons * tool_size(t)).max(0.);
         let selected = open.iter().position(|&p| p == active).unwrap_or(0);
-        let tab_height = (28. * t.ui_scale()).round().clamp(22., HEADER);
+        let tab_height = tool_size(t);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
         let widths: Vec<_> = labels
             .iter()
@@ -526,7 +656,7 @@ impl Workbench {
                 let mut run = window.text_style().to_run(label.len());
                 run.font = self.settings.ui_font();
                 if i == selected {
-                    run.font.weight = FontWeight::MEDIUM;
+                    run.font.weight = crate::ui::text_medium(label);
                 }
                 let preview = open[i] == Pane::Diff;
                 if preview {
@@ -543,9 +673,23 @@ impl Workbench {
             .collect();
         let limit = fit(&widths, selected, available);
         let compact = limit.is_none();
-        let room = (available - if compact { 32. } else { 0. }).max(0.);
-        let current = (owner, active, open.clone(), width.to_bits());
+        let count = open.len().to_string();
+        let count_width = 32. + (count.len() as f32 * 8. * t.ui_scale()).ceil();
+        let count_only = compact && available < ICON_AND_CLOSE + TOOL_GAP + count_width;
+        let count_width = if count_only { 32. } else { count_width };
+        let budget = budget - if compact { count_width + TOOL_GAP } else { 0. };
+        let tool_width = if open.is_empty() {
+            tool_size(t)
+        } else {
+            ((budget - ICON_AND_CLOSE) / buttons)
+                .floor()
+                .max(24.)
+                .min(tool_size(t))
+        };
+        let room = (budget - buttons * tool_width).max(0.);
+        let current = (owner, active, open.clone(), room.to_bits(), t.ui.to_bits());
         if self.tab_strip.last.as_ref() != Some(&current) {
+            self.tab_strip.hovered = None;
             if !open.is_empty() {
                 self.tab_strip.scroll.scroll_to_item(selected);
             }
@@ -554,11 +698,14 @@ impl Workbench {
         let mut tabs = row()
             .id("panel-tabs")
             .role(Role::TabList)
+            .aria_label(t.tr("Side panel tabs", "侧边面板标签页"))
+            .text_size(px(t.ui))
+            .line_height(px(20. * t.ui_scale()))
             .min_w_0()
             .h_full()
             .gap(px(TAB_GAP))
-            .px(px(1.))
-            .max_w(px(room))
+            .px(px(TAB_INSET))
+            .max_w(px(room + 2. * TAB_INSET))
             .overflow_x_scroll()
             .track_scroll(&self.tab_strip.scroll);
         for (i, &tab) in open.iter().enumerate() {
@@ -569,14 +716,21 @@ impl Workbench {
             let tip = label.clone();
             let ghost = label.clone();
             let tight = compact && !on;
-            let cap = if on {
-                if compact {
-                    (room - (open.len() - 1) as f32 * (28. + TAB_GAP)).max(88.)
-                } else {
-                    room
-                }
+            let icon_and_close = on && room < TITLED_TAB_MIN;
+            let focus = self.tab_strip.handle(tab, cx);
+            let reveal_close = self.tab_strip.hovered == Some(tab)
+                || (focus.is_focused(window) && window.last_input_was_keyboard());
+            let tab_width = if tight {
+                ICON_TAB
+            } else if icon_and_close {
+                ICON_AND_CLOSE
+            } else if compact {
+                let cap = room - (open.len() - 1) as f32 * (ICON_TAB + TAB_GAP);
+                widths[i].min(cap).max(TITLED_TAB_MIN)
+            } else if on {
+                widths[i].min(room)
             } else {
-                limit.unwrap_or(28.)
+                widths[i].min(limit.unwrap_or(ICON_TAB))
             };
             let mut item = test_target(row(), &format!("tab-{tab:?}"))
                 .id(("pane", tab as usize))
@@ -585,27 +739,23 @@ impl Workbench {
                 .role(Role::Tab)
                 .aria_selected(on)
                 .aria_label(label.clone())
-                .focusable()
-                .tab_stop(true)
+                .track_focus(&focus)
+                .tab_stop(on || (active == Pane::Surfaces && i == 0))
                 .h(px(tab_height))
                 .min_w_0()
                 .flex_none()
-                .w(px(if tight {
-                    28.
-                } else {
-                    widths[i].min(cap).max(28.)
-                }))
+                .w(px(tab_width))
                 .rounded(px(crate::settings::themes::radius("tab-radius", 8.)))
                 .gap(px(6.))
                 .cursor_pointer()
                 .when(tight, |d| d.justify_center())
-                .when(!tight, |d| d.pl(px(9.)).pr(px(24.)))
+                .when(icon_and_close, |d| d.pl(px(6.)))
+                .when(!tight && !icon_and_close, |d| d.pl(px(9.)).pr(px(24.)))
                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .when(on, |d| {
-                    d.bg(t.c("pane-tab-card"))
-                        .font_weight(FontWeight::MEDIUM)
-                        .shadow(selected_shadow(t))
+                    d.bg(t.c("tab-active-bg"))
+                        .font_weight(crate::ui::text_medium(&label))
                 })
                 .when(!on, |d| {
                     d.hover(|s| {
@@ -617,6 +767,15 @@ impl Workbench {
                     "pane-tab-ink-active"
                 } else {
                     "pane-tab-ink"
+                }))
+                .on_hover(cx.listener(move |app, &over: &bool, _, cx| {
+                    if app.active == owner && over != (app.tab_strip.hovered == Some(tab)) {
+                        app.tab_strip.hovered = over.then_some(tab);
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(move |app, event, window, cx| {
+                    app.tab_key(tab, event, window, cx);
                 }))
                 .on_click(cx.listener(move |app, _, window, cx| app.activate_tab(tab, window, cx)))
                 .on_mouse_down(
@@ -671,7 +830,7 @@ impl Workbench {
                         .group_hover("pane-tab", |s| s.text_color(t.c("pane-tab-icon-active"))),
                     ),
                 );
-            if !tight {
+            if !tight && !icon_and_close {
                 item = item.child(
                     div()
                         .min_w_0()
@@ -680,6 +839,8 @@ impl Workbench {
                         .when(preview, |d| d.italic().pr(px(2.)))
                         .child(label),
                 );
+            }
+            if !tight {
                 let close = if reviewing_turn {
                     t.tr("Back to Git", "返回 Git")
                 } else {
@@ -698,18 +859,17 @@ impl Workbench {
                         .role(Role::Button)
                         .aria_label(close)
                         .focusable()
-                        .tab_stop(true)
+                        .tab_stop(on)
                         .justify_center()
                         .absolute()
                         .right(px(4.))
                         .top(px((tab_height - 18.) * 0.5))
                         .size(px(18.))
                         .flex_none()
-                        .opacity(if on { 0.54 } else { 0. })
-                        .group_hover("pane-tab", |s| s.opacity(1.))
+                        .opacity(close_opacity(tab, on, reveal_close, t, window, cx))
                         .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
                         .rounded(px(5.))
-                        .hover(|s| s.bg(t.c("pane-tab-x-hover")))
+                        .hover(|s| s.bg(t.c("pane-tab-x-hover")).opacity(1.))
                         .on_click(cx.listener(move |app, _, window, cx| {
                             cx.stop_propagation();
                             app.close_surface(tab, window, cx);
@@ -717,6 +877,17 @@ impl Workbench {
                         .child(icon("Cancel01Icon", 11., t.c("text-tertiary"))),
                 );
             }
+            #[cfg(feature = "visual-tests")]
+            let item = item.when(on, |tab| {
+                tab.child(
+                    gpui::canvas(
+                        |rect, _, _| crate::visual_tests::record_target("selected-tab-face", rect),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            });
             tabs = if t.reduce_motion {
                 tabs.child(item)
             } else {
@@ -730,63 +901,96 @@ impl Workbench {
         if !open.is_empty() {
             header = header.child(tabs);
         }
-        if compact {
-            header = header.child(
-                test_target(row(), "panel-tabs-list")
-                    .id("panel-tab-count")
-                    .role(Role::Button)
-                    .aria_label(t.tr("List tabs", "标签页列表"))
-                    .focusable()
-                    .tab_stop(true)
-                    .size(px(28.))
-                    .rounded(px(7.))
-                    .flex_none()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.c("shell-hover")))
-                    .text_size(px(12.))
-                    .child(open.len().to_string())
-                    .on_click(cx.listener(|app, e: &gpui::ClickEvent, window, cx| {
-                        app.open_tab_menu(None, e.position(), window, cx)
-                    })),
-            );
-        }
         let maximized = self.layout.maximized;
         let mut add = div().relative().flex_none().child(
-            icon_button("add-pane", "Add01Icon", Pane::Surfaces.label(t), t, 15.)
-                .aria_expanded(self.layout.tabs_menu)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.tab_strip.dismiss();
-                    app.layout.tabs_menu =
-                        app.pane != Some(Pane::Surfaces) && !app.layout.tabs_menu;
-                    if app.layout.tabs_menu || app.pane == Some(Pane::Surfaces) {
-                        app.focus_surfaces(window, cx);
-                    }
-                    cx.notify();
-                })),
+            tab_button(
+                "add-pane",
+                "Add01Icon",
+                Pane::Surfaces.label(t),
+                t,
+                tool_width,
+            )
+            .aria_expanded(self.layout.tabs_menu)
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.tab_strip.dismiss();
+                app.layout.tabs_menu = app.pane != Some(Pane::Surfaces) && !app.layout.tabs_menu;
+                if app.layout.tabs_menu || app.pane == Some(Pane::Surfaces) {
+                    app.focus_surfaces(window, cx);
+                }
+                cx.notify();
+            })),
         );
         if self.layout.tabs_menu {
             add = add.child(self.surface_menu(width, height, window, cx));
         }
         if let Some(menu) = self.tab_strip.menu {
-            add = add.child(self.render_tab_menu(menu, cx));
+            add = add.child(self.render_tab_menu(menu, window, cx));
+        }
+        header = header.child(add).child(
+            div()
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .window_control_area(WindowControlArea::Drag),
+        );
+        if compact {
+            let label = t.tr("List tabs", "标签页列表");
+            let focus = self
+                .tab_strip
+                .count_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            header = header.child(
+                test_target(row(), "panel-tabs-list")
+                    .id("panel-tab-count")
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_expanded(self.tab_strip.menu.is_some_and(|m| m.tab.is_none()))
+                    .track_focus(&focus)
+                    .tab_stop(true)
+                    .w(px(count_width))
+                    .h(px((24. * t.ui_scale()).round().min(HEADER)))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(t.c("pane-tab-hover"))
+                    .text_color(t.c("pane-tab-ink"))
+                    .focus_visible(|style| style.bg(t.c("control-on-tint")))
+                    .hover(|s| {
+                        s.bg(t.c("pane-tab-tool-hover"))
+                            .text_color(t.c("pane-tab-ink-active"))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .child(
+                        row()
+                            .size_full()
+                            .justify_center()
+                            .gap(px(4.))
+                            .text_size(px(if count_only {
+                                (12. * t.ui_scale()).min(16.)
+                            } else {
+                                12. * t.ui_scale()
+                            }))
+                            .child(count)
+                            .when(!count_only, |row| {
+                                row.child(icon("ArrowDown01Icon", 12., t.c("pane-tab-icon")))
+                            }),
+                    )
+                    .on_click(cx.listener(|app, e: &gpui::ClickEvent, window, cx| {
+                        app.open_tab_menu(None, e.position(), window, cx)
+                    })),
+            );
         }
         header
-            .child(add)
-            .child(
-                div()
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
-                    .window_control_area(WindowControlArea::Drag),
-            )
             .when(show_move_bottom, |el| {
                 el.child(
-                    button(
+                    tab_button(
                         "move-terminal-bottom",
                         "SidebarBottomIcon",
                         t.tr("Move terminal to bottom", "将终端移到底部"),
                         t,
+                        tool_width,
                     )
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.move_terminal_placement(
@@ -799,7 +1003,7 @@ impl Workbench {
             })
             .when(show_expand, |el| {
                 el.child(
-                    button(
+                    tab_button(
                         "expand-pane",
                         if maximized {
                             "ArrowShrink01Icon"
@@ -812,6 +1016,7 @@ impl Workbench {
                             t.tr("Maximize side panel", "最大化侧边面板")
                         },
                         t,
+                        tool_width,
                     )
                     .on_click(cx.listener(|app, _, window, cx| {
                         let w = window.viewport_size().width.as_f32();
@@ -829,11 +1034,12 @@ impl Workbench {
                 )
             })
             .child(
-                button(
+                tab_button(
                     "close-side-panel",
                     "SidebarRightIcon",
                     t.tr("Hide side panel", "隐藏侧边面板"),
                     t,
+                    tool_width,
                 )
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_panel(window, cx))),
             )

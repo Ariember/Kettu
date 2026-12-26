@@ -18,8 +18,8 @@ pub(super) struct Prefix {
 struct Layout {
     width: Pixels,
     viewport: Pixels,
-    fonts: [&'static str; 6],
-    sizes: [f32; 3],
+    fonts: [&'static str; 7],
+    sizes: [f32; 4],
     zoom_pct: u16,
     code_ligatures: bool,
     wrap: bool,
@@ -54,11 +54,17 @@ impl Layout {
                 settings.prose_family(),
                 settings.code_family(),
                 settings.ui_family(),
+                settings.display_family(),
                 settings.font_family("proseCjk", ""),
                 settings.font_family("codeCjk", ""),
                 settings.font_family("uiCjk", ""),
             ],
-            sizes: [ctx.theme.prose, settings.code_px(), ctx.theme.ui],
+            sizes: [
+                ctx.theme.prose,
+                ctx.prose_size(),
+                settings.code_px(),
+                ctx.theme.ui,
+            ],
             zoom_pct: settings.zoom_pct,
             code_ligatures: settings.code_ligatures,
             wrap: settings.wrap_code_blocks,
@@ -258,6 +264,7 @@ mod tests {
                 reduce_transparency: false,
             },
             is_streaming_tail: true,
+            writing: true,
             started_live: true,
             tail_layout: Some((px(470.), px(50.))),
             code_wrap: &wrap_overrides,
@@ -299,6 +306,30 @@ mod tests {
         ctx.theme.prose += 2.;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.theme.prose -= 2.;
+        let mut ui = Settings::default();
+        ui.fonts.insert("ui".into(), "Manrope".into());
+        ctx.settings = &ui;
+        cache.0.set(Some((Layout::for_tail(&ctx).unwrap(), prefix)));
+        let mut heading = Settings::default();
+        heading.fonts.insert("ui".into(), "Manrope".into());
+        heading.set_test_theme_heading_font("inter");
+        ctx.settings = &heading;
+        assert_eq!(ctx.settings.display_family(), "Inter");
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        let mut themed = Settings::default();
+        themed.set_test_theme_prose_font("source-serif-4");
+        ctx.settings = &themed;
+        assert_eq!(ctx.prose_size(), ctx.theme.prose * 1.1);
+        cache.0.set(Some((Layout::for_tail(&ctx).unwrap(), prefix)));
+        assert_eq!(cache.prepare(&ctx, 8).prefix, prefix);
+        let mut manual = Settings::default();
+        manual.set_test_theme_prose_font("source-serif-4");
+        manual.fonts.insert("prose".into(), "Source Serif 4".into());
+        ctx.settings = &manual;
+        assert_eq!(ctx.settings.prose_family(), "Source Serif 4");
+        assert_eq!(ctx.prose_size(), ctx.theme.prose);
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.settings = &settings;
         cache.0.set(Some(seed));
         ctx.started_live = false;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);

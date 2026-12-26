@@ -5,9 +5,8 @@
 
 use gpui::{
     Anchor, AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, SharedString,
-    StatefulInteractiveElement as _, Styled as _, anchored, deferred, div,
-    prelude::FluentBuilder as _, px,
+    MouseButton, ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _,
+    Styled as _, anchored, deferred, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::tooltip::Tooltip;
 use time::{Month, OffsetDateTime, UtcOffset};
@@ -525,9 +524,10 @@ pub(super) fn render_footer_tail(
 
     let mut tail = row()
         .min_w_0()
-        .gap(px(0.0))
-        .pl(px(4.0))
-        .text_size(px(11.5))
+        .max_w_full()
+        .pl(px(6.))
+        .text_size(px(12. * t.ui_scale()))
+        .line_height(px(16. * t.ui_scale()))
         .text_color(t.c("thread-faint"));
 
     if let Some(text) = meta_text {
@@ -575,11 +575,10 @@ pub(super) fn render_footer_tail(
                 })
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .flex_shrink_0()
-                .h(px(20.0))
+                .h(px(20. * t.ui_scale()))
                 .px(px(5.0))
                 .rounded(px(5.0))
                 .cursor_pointer()
-                .text_size(px(11.5))
                 .text_color(if popover_open {
                     t.c("thread-ink")
                 } else {
@@ -587,31 +586,31 @@ pub(super) fn render_footer_tail(
                 })
                 .when(popover_open, |el| el.bg(t.c("thread-hover")))
                 .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-ink")))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        let same = this
-                            .thread
-                            .turn_usage_popover
-                            .as_ref()
-                            .is_some_and(|p| p.session_ix == session_ix && p.msg_ix == msg_ix);
-                        if same {
-                            this.thread.turn_usage_popover = None;
-                        } else {
-                            this.thread.plugin_menu = None;
-                            this.thread.turn_usage_popover = Some(TurnUsagePopover {
-                                session_ix,
-                                msg_ix,
-                                pos: gpui::point(ev.position.x, ev.position.y - px(8.0)),
-                                usage: usage_clone.clone(),
-                                subscription,
-                            });
-                        }
-                        cx.notify();
-                    }),
-                )
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let same = this
+                        .thread
+                        .turn_usage_popover
+                        .as_ref()
+                        .is_some_and(|p| p.session_ix == session_ix && p.msg_ix == msg_ix);
+                    if same {
+                        this.thread.turn_usage_popover = None;
+                    } else {
+                        this.thread.plugin_menu = None;
+                        this.thread.turn_usage_popover = Some(TurnUsagePopover {
+                            session_ix,
+                            msg_ix,
+                            pos: ev.position() - gpui::point(px(0.), px(8.)),
+                            usage: usage_clone.clone(),
+                            subscription,
+                        });
+                    }
+                    cx.notify();
+                }))
                 .child(SharedString::from(summary.text)),
         );
     }

@@ -240,23 +240,17 @@ pub(crate) async fn remembered_sites(
     view: &Entity<Workbench>,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
+    use crate::settings::{SectionId, SubPage};
     let sites = serde_json::from_value(serde_json::json!({
         "example.org": "browser",
         "example.net": "session",
     }))?;
     let original = cx.update(|_, cx| {
         view.update(cx, |app, cx| {
-            let previous = std::mem::replace(&mut app.settings.browser_sites, sites);
-            app.flash_setting("remembered-sites", cx);
-            previous
-        })
-    })?;
-    frame(dir, "settings-browser-remembered-sites", cx).await?;
-    cx.update(|_, cx| {
-        view.update(cx, |app, cx| {
             assert!(app.live.is_none());
             app.links.capture_visit();
             app.flash_setting("clear-data", cx);
+            std::mem::replace(&mut app.settings.browser_sites, sites)
         })
     })?;
     super::super::wait_for_frame("clear-data", cx).await?;
@@ -291,8 +285,25 @@ pub(crate) async fn remembered_sites(
                 && app.toast.as_deref() == Some(app.theme.setting("browser.clearData.cleared"))
         },
     )?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.settings.open_section(SectionId::Permissions);
+            app.flash_setting("permissions-browser-sites", cx);
+        })
+    })?;
+    super::super::wait_for_frame("permissions-browser-sites", cx).await?;
+    hit("flashed-permissions-browser-sites", cx).await?;
+    check(
+        view,
+        cx,
+        "the sites row opens the saved destinations in Permissions",
+        |app, _| {
+            app.settings.section == SectionId::Permissions
+                && app.settings.subpage == Some(SubPage::AlwaysAllowSites)
+        },
+    )?;
     cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("remembered-sites", cx)))?;
-    super::super::wait_for_frame("remembered-sites", cx).await?;
+    frame(dir, "settings-browser-remembered-sites", cx).await?;
     hit("forget-link-site-0", cx).await?;
     check(
         view,

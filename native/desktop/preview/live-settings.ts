@@ -653,13 +653,15 @@ export interface SavedBoardView {
   placement: BoardPlacement
   newSession: NewSessionBoardMode
   lastOpen: boolean
+  width?: number
 }
 
 export function parseSavedBoardView(raw: unknown): SavedBoardView | null {
   if (!isPlainObject(raw)) return null
   const keys = Object.keys(raw)
+  const hasWidth = Object.hasOwn(raw, 'width')
   if (
-    keys.length !== 3 ||
+    keys.length !== (hasWidth ? 4 : 3) ||
     !Object.hasOwn(raw, 'placement') ||
     !Object.hasOwn(raw, 'newSession') ||
     !Object.hasOwn(raw, 'lastOpen')
@@ -671,11 +673,19 @@ export function parseSavedBoardView(raw: unknown): SavedBoardView | null {
     return null
   }
   if (typeof raw.lastOpen !== 'boolean') return null
-  return {
+  const view: SavedBoardView = {
     placement: raw.placement,
     newSession: raw.newSession,
     lastOpen: raw.lastOpen,
   }
+  if (hasWidth) {
+    const width = raw.width
+    if (typeof width !== 'number' || !Number.isInteger(width) || width < 260 || width > 560) {
+      return null
+    }
+    view.width = width
+  }
+  return view
 }
 
 export type TerminalDockPlacement = 'side' | 'bottom'

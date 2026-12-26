@@ -71,7 +71,10 @@ impl Workbench {
         }
         if current != Some(super::SectionId::Agents) {
             let extra = &mut self.live_settings.agents_extra;
-            extra.light = Default::default();
+            // Conversation shares this picker for thought translation.
+            if current != Some(super::SectionId::Conversation) {
+                extra.light = Default::default();
+            }
             extra.commands = None;
             extra.commands_error = None;
             extra.commands_expanded = false;

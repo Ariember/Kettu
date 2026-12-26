@@ -146,7 +146,11 @@ impl Workbench {
                 div()
                     .flex_none()
                     .text_size(px(t.ui - 1.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(if self.board.floating {
+                        crate::ui::text_medium(label)
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
                     .text_color(if open {
                         t.c("text-secondary")
                     } else {
@@ -294,11 +298,20 @@ impl Workbench {
                 this.board.reorder(*from, id);
                 cx.notify();
             }))
-            .pt(px(if first { 0. } else { 8. }))
-            .when(!first, |d| {
+            .when(!self.board.floating && !first, |d| {
+                let d = d.pt(px(8.));
                 d.child(div().mx(px(14.)).h(px(1.)).bg(t.c("border-subtle")))
             })
-            .child(top.mt(px(9.)).mb(px(if open { 3. } else { 1. })))
+            .child(
+                top.when(!self.board.floating, |d| d.mt(px(9.)))
+                    .mb(px(if open {
+                        3.
+                    } else if self.board.floating {
+                        0.
+                    } else {
+                        1.
+                    })),
+            )
     }
 
     pub(super) fn board_drawer(&self, id: Section, cx: &mut Context<Self>) -> Div {
@@ -319,8 +332,9 @@ impl Workbench {
             .mx(px(14.))
             .mt(px(4.))
             .pt(px(4.))
-            .border_t_1()
-            .border_color(t.c("border-subtle"))
+            .when(!self.board.floating, |d| {
+                d.border_t_1().border_color(t.c("border-subtle"))
+            })
             .child(
                 trigger(("board-history", id.index()), label.clone(), t)
                     .h(px(t.ui + 13.))
@@ -391,8 +405,10 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .px(px(14.))
-            .pt(px(8.))
-            .pb(px(6.))
+            .when(!self.board.floating, |d| d.pt(px(8.)).pb(px(6.)))
+            .when(self.board.floating && open && !plan.steps.is_empty(), |d| {
+                d.pb(px(6.))
+            })
             .gap(px(4.));
         plan_row = if plan.steps.is_empty() {
             plan_row.child(body)

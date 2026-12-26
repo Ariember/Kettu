@@ -1,0 +1,270 @@
+//! Exercise the thread's real list rows, handlers and label transitions.
+use super::{CASES, Harness, Message, MouseButton, bounds, px, size};
+
+#[test]
+fn copy_feedback_keeps_the_adjacent_quote_button_in_place() {
+    for (zh, dark, width, height) in CASES {
+        let reply = if zh {
+            "已完成检查。"
+        } else {
+            "Checked the change."
+        };
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![
+                Message::User("Review".into()),
+                Message::Assistant(reply.into()),
+            ],
+        );
+        let copy = bounds("message-action-1-0").unwrap();
+        let quote = bounds("message-action-1-1").unwrap();
+        assert_eq!(copy.size, size(px(28.), px(28.)));
+        assert_eq!(quote.left() - copy.right(), px(2.));
+        h.window.simulate_mouse_move(copy.center());
+        h.draw();
+        h.window.simulate_click(copy.center(), MouseButton::Left);
+        h.draw();
+        h.read(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(reply)
+            )
+        });
+        assert_eq!(bounds("message-action-1-1").unwrap(), quote);
+        h.window.simulate_mouse_move(quote.center());
+        h.window.simulate_click(quote.center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| {
+            let quotes = app.composer.persisted_draft_quotes(0, 0);
+            assert_eq!(quotes.len(), 1);
+            assert_eq!(quotes[0].text, reply);
+            assert_eq!(app.sessions[0].messages.len(), 2);
+        });
+    }
+}
+
+#[test]
+fn sent_quote_clamps_at_four_lines_and_keeps_full_copy_text() {
+    for (zh, dark, width, height) in CASES {
+        let prompt = if zh {
+            "> 甲\n> 乙\n> 丙\n> 丁\n> 戊\n> 己\n继续"
+        } else {
+            "> a\n> b\n> c\n> d\n> e\n> f\nContinue"
+        };
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User(prompt.into())]);
+        let collapsed = bounds("user-quote").unwrap().size.height;
+        let line = px((14. - 1.5) * 1.45);
+        assert!((collapsed - (line * 4. + px(2.))).abs() <= px(1.));
+        let toggle = bounds("user-quote-toggle").unwrap();
+        h.window.simulate_click(toggle.center(), MouseButton::Left);
+        h.draw();
+        let expanded = bounds("user-quote").unwrap().size.height;
+        assert!((expanded - collapsed - line * 2.).abs() <= px(1.));
+        h.window.simulate_click(
+            bounds("user-quote-toggle").unwrap().center(),
+            MouseButton::Left,
+        );
+        h.draw();
+        assert_eq!(bounds("user-quote").unwrap().size.height, collapsed);
+        let copy = bounds("message-action-0-1").unwrap();
+        h.window.simulate_mouse_move(copy.center());
+        h.draw();
+        h.window.simulate_click(copy.center(), MouseButton::Left);
+        h.read(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(prompt)
+            )
+        });
+    }
+}
+
+#[test]
+fn dragging_past_the_fourth_quote_line_copies_only_visible_text() {
+    for (zh, dark, width, height) in CASES {
+        let (prompt, visible, full) = if zh {
+            (
+                "> 甲\n> 乙\n> 丙\n> 丁\n> 戊\n> 己",
+                "甲\n乙\n丙\n丁",
+                "甲\n乙\n丙\n丁\n戊\n己",
+            )
+        } else {
+            (
+                "> a\n> b\n> c\n> d\n> e\n> f",
+                "a\nb\nc\nd",
+                "a\nb\nc\nd\ne\nf",
+            )
+        };
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User(prompt.into())]);
+        for expected in [visible, full] {
+            let quote = bounds("user-quote").unwrap();
+            let start = gpui::point(quote.left() + px(11.), quote.top() + px(5.));
+            let end = gpui::point(start.x, quote.bottom() + px(1.));
+            h.window.simulate_mouse_down(start, MouseButton::Left);
+            h.window.simulate_event(gpui::MouseMoveEvent {
+                position: end,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            });
+            h.window.simulate_mouse_up(end, MouseButton::Left);
+            h.draw();
+            h.update(|app, _, cx| {
+                assert!(app.copy_thread_selection(cx));
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().as_deref(),
+                    Some(expected)
+                );
+            });
+            if expected == visible {
+                h.window.simulate_click(
+                    bounds("user-quote-toggle").unwrap().center(),
+                    MouseButton::Left,
+                );
+                h.draw();
+            }
+        }
+    }
+}
+
+#[test]
+fn find_highlights_matches_in_a_quote_and_the_following_text_of_one_message() {
+    for (zh, dark, width, height) in CASES {
+        let prompt = "> a\n> b\n> c\n> d\n> needle in the quote\nneedle in the body";
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User(prompt.into())]);
+        let folded = bounds("user-quote").unwrap().size.height;
+        h.update(|app, window, cx| app.open_thread_find(window, cx));
+        h.draw();
+        h.window.simulate_input("needle");
+        h.draw();
+        for key in [None, Some("enter"), Some("shift-enter")] {
+            if let Some(key) = key {
+                h.window.simulate_keystroke(key);
+                h.draw();
+            }
+            h.read(|app, _| assert_eq!(app.thread.find.outline_hits(0, 0..1), Some((2, true))));
+            assert!(bounds("user-quote").unwrap().size.height > folded);
+        }
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        assert_eq!(bounds("user-quote").unwrap().size.height, folded);
+    }
+}
+
+#[test]
+fn one_turn_mark_follows_thinking_streaming_waiting_and_completion() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![
+                Message::User("Review".into()),
+                Message::Assistant("First line".into()),
+            ],
+        );
+        for (running, waiting, thinking, writing, progress) in [
+            (true, false, Some(32), false, true),
+            (true, false, None, true, false),
+            (true, true, None, false, true),
+            (true, false, None, true, false),
+            (false, false, None, false, false),
+        ] {
+            h.update(|app, _, cx| {
+                let session = &mut app.sessions[0];
+                session.running = running;
+                session.waiting = waiting;
+                session.host_info.thinking_tokens = thinking;
+                cx.notify();
+            });
+            h.draw();
+            assert_eq!(bounds("writing-label").is_ok(), writing);
+            assert_eq!(bounds("turn-progress").is_ok(), progress);
+            assert_eq!(bounds("message-action-1-0").is_ok(), !running);
+        }
+    }
+}
+
+#[test]
+fn jump_to_latest_restores_tail_following_in_a_running_turn() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            (0..48)
+                .map(|i| Message::User(format!("Prompt {i}")))
+                .collect(),
+        );
+        let list = h.update(|app, _, cx| {
+            let session = &mut app.sessions[0];
+            session.running = true;
+            session.list.pause_following_tail();
+            session.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+            session.list.clone()
+        });
+        h.draw();
+        h.draw();
+        assert!(!list.is_following_tail());
+        let jump = bounds("jump-to-latest").unwrap();
+        assert_eq!(jump.size, size(px(34.), px(34.)));
+        h.window.simulate_mouse_move(jump.center());
+        h.draw();
+        h.window.simulate_click(jump.center(), MouseButton::Left);
+        h.draw();
+        assert!(list.is_following_tail());
+        assert!(bounds("jump-to-latest").is_err());
+        assert!(bounds("turn-progress").is_ok());
+    }
+}
+
+#[test]
+fn tool_group_opens_from_summary_and_collapses_from_footer_at_larger_text_size() {
+    for (zh, dark, width, height) in CASES {
+        let read = |name| Message::Tool {
+            title: format!("Read {name}"),
+            body: "export const value = 1".into(),
+            expanded: false,
+            info: None,
+        };
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![
+                Message::User("Review".into()),
+                read("a.ts"),
+                read("b.ts"),
+                Message::Assistant("Done.".into()),
+            ],
+        );
+        h.update(|app, _, cx| {
+            app.settings.collapse_after_turn = true;
+            app.theme.ui *= 1.5;
+            cx.notify();
+        });
+        h.draw();
+        let summary = bounds("tool-group-summary").unwrap();
+        assert_eq!(summary.size.height, px(48.));
+        h.window.simulate_click(summary.center(), MouseButton::Left);
+        h.draw();
+        let header = bounds("tool-group-open").unwrap();
+        assert_eq!(header.size.height, summary.size.height);
+        let end = bounds("tool-group-end").unwrap();
+        assert_eq!(end.size.height, px(42.));
+        assert!(end.top() > header.bottom());
+        h.window.simulate_click(end.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("tool-group-end").is_err());
+        assert_eq!(bounds("tool-group-summary").unwrap(), summary);
+    }
+}

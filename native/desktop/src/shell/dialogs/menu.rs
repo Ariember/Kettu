@@ -13,7 +13,11 @@ use crate::{
             PinScope, session_pin_scope, supports_project_pin, unselected_listed_subsession_count,
         },
     },
-    ui::{Theme, col, icon, row},
+    ui::{
+        Theme, col, icon,
+        motion::{self, Fill, GlideFill},
+        row,
+    },
 };
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
@@ -103,6 +107,7 @@ enum Command {
     PinGlobal,
     Unpin,
     Read,
+    Remind,
     Fork,
     ForkSame,
     Handoff,
@@ -273,6 +278,7 @@ impl Item {
 #[derive(Default)]
 struct Placement {
     is_live: bool,
+    can_remind: bool,
     disconnected: bool,
     in_header: bool,
     split: bool,
@@ -453,6 +459,7 @@ impl Menu {
             app.theme,
             Placement {
                 is_live: app.live.is_some(),
+                can_remind: app.can_set_sidebar_reminder(id),
                 disconnected: app.live.is_some() && !app.services_ready(),
                 in_header,
                 split: app.split.is_split(),
@@ -954,8 +961,16 @@ impl Menu {
                 ),
                 rename,
                 regenerate,
-                fork.separated(),
             ]);
+            if place.can_remind {
+                items.push(Item::new(
+                    Remind,
+                    "Clock01Icon",
+                    t.tr("Remind me later", "稍后提醒"),
+                    None,
+                ));
+            }
+            items.push(fork.separated());
             if let Some(same) = fork_same {
                 items.push(same);
             }
@@ -1291,6 +1306,8 @@ struct MenuState {
     focus: FocusHandle,
     scroll: ScrollHandle,
     sub_scroll: ScrollHandle,
+    highlight: GlideFill,
+    sub_highlight: GlideFill,
     selected: Option<Command>,
     submenu: Option<Submenu>,
     opened: Instant,
@@ -1424,6 +1441,13 @@ impl Workbench {
                 self.refresh_session_models(id, cx);
             }
             Command::Rename => self.rename_session(id, in_header, window, cx),
+            Command::Remind => {
+                if let Some(Overlay::Session(_, at)) = self.overlay {
+                    // The reminder popup belongs to the sidebar. Dismiss would also close the drawer.
+                    self.overlay = None;
+                    self.open_sidebar_reminder(id, at, cx);
+                }
+            }
             Command::Regenerate => {
                 if self.regenerate_live_session_title(id, cx) {
                     self.dismiss(window, cx);
@@ -1651,12 +1675,29 @@ impl Workbench {
         };
         let selected = state.read(cx).selected;
         if matches("Esc") || (active_submenu.is_some() && matches("Left")) {
+            let drawer_escape = self.layout.drawer
+                && matches!(self.overlay, Some(Overlay::Session(..)))
+                && matches("Esc");
+            if drawer_escape
+                && (event.is_held
+                    || self.dismiss_session_delete_dialog(cx)
+                    || self.dismiss_session_controls_dialog(cx)
+                    || self.close_session_browser_panel(cx))
+            {
+                return;
+            }
             if let Some(sub) = active_submenu {
                 state.update(cx, |s, cx| {
                     s.submenu = None;
                     s.selected = Some(sub.trigger());
                     cx.notify();
                 });
+            } else if drawer_escape {
+                self.overlay = None;
+                if let Some(drawer) = &self.layout.sidebar_focus {
+                    drawer.focus(window, cx);
+                }
+                cx.notify();
             } else {
                 self.dismiss(window, cx);
             }
@@ -1750,6 +1791,8 @@ impl Workbench {
                 focus,
                 scroll: ScrollHandle::new(),
                 sub_scroll: ScrollHandle::new(),
+                highlight: GlideFill::default(),
+                sub_highlight: GlideFill::default(),
                 selected: None,
                 submenu: None,
                 opened: Instant::now(),
@@ -1783,7 +1826,8 @@ impl Workbench {
             }
             height += row_h;
         }
-        let rect = MenuRect::fit(at, w, h, if in_header { 272. } else { 228. }, height);
+        let width = if in_header { 272. } else { 228. };
+        let rect = MenuRect::fit(at, w, h, width * t.ui_scale(), height);
         let main_overflows = height > rect.height + 1.;
         let scroll = state.read(cx).scroll.clone();
         let sub_scroll = state.read(cx).sub_scroll.clone();
@@ -1837,7 +1881,7 @@ impl Workbench {
                     .h(px(28.))
                     .px(px(8.))
                     .text_size(px(t.ui - 1.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::text_medium(&label))
                     .text_color(t.c("text-tertiary"))
                     .child(label),
             );
@@ -1848,7 +1892,9 @@ impl Workbench {
 
         let panel = rect
             .surface(t)
+            .id("session-menu-panel")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(state.read(cx).highlight.layer(Fill::Menu, t))
             .child(list)
             .when(main_overflows, |el| {
                 el.child(crate::ui::scrollbar("session-menu-scroll", &scroll, t))
@@ -1861,7 +1907,13 @@ impl Workbench {
             .role(Role::Menu)
             .aria_label(t.tr("More actions", "更多操作"))
             .track_focus(&focus)
-            .child(panel);
+            .child(motion::enter(
+                panel,
+                ("session-menu-enter", id),
+                (0., -4.),
+                150,
+                t,
+            ));
         if let Some(active_sub) = state.read(cx).submenu {
             let sub_items = menu.submenu_items(active_sub);
             if !sub_items.is_empty() {
@@ -1875,7 +1927,7 @@ impl Workbench {
                 let extra_h = sub_items.iter().filter(|i| i.separator).count() as f32 * SEPARATOR;
                 let y = rect.y + trigger_top + scroll.offset().y.as_f32();
                 let sub_natural_h = sub_items.len() as f32 * row_h + extra_h + MENU_PADDING * 2.;
-                let sub = rect.submenu(y, w, h, active_sub.width(), sub_natural_h);
+                let sub = rect.submenu(y, w, h, active_sub.width() * t.ui_scale(), sub_natural_h);
                 let sub_overflows = sub_natural_h > sub.height + 1.;
                 let mut sub_list = col()
                     .id(active_sub.element_id())
@@ -1903,11 +1955,19 @@ impl Workbench {
                     .role(Role::Menu)
                     .aria_label(active_sub.aria_label(t))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(state.read(cx).sub_highlight.layer(Fill::Menu, t))
                     .child(sub_list)
                     .when(sub_overflows, |el| {
                         el.child(crate::ui::scrollbar(active_sub.scroll_id(), &sub_scroll, t))
                     });
-                container = container.child(sub_panel);
+                let dx = if sub.x < rect.x { 4. } else { -4. };
+                container = container.child(motion::enter(
+                    sub_panel,
+                    ("session-submenu-enter", active_sub as usize),
+                    (dx, 0.),
+                    150,
+                    t,
+                ));
             }
         }
         let menu_for_keys = menu.clone();
@@ -1962,7 +2022,15 @@ fn menu_item(
         .line_height(px(18.))
         .when(item.disabled.is_none(), |r| r.cursor_pointer())
         .when(destructive, |r| r.text_color(t.c("danger")))
-        .when(selected || expanded, |r| r.bg(t.c("bg-hover")))
+        .when(selected || expanded, |r| {
+            let state = state.read(cx);
+            let fill = if in_submenu.is_some() {
+                &state.sub_highlight
+            } else {
+                &state.highlight
+            };
+            r.child(fill.target())
+        })
         .when(selected, |r| r.aria_active_descendant())
         .when(opens_sub.is_some(), |r| r.aria_expanded(expanded))
         .child(icon(item.glyph, 15., glyph_color))
@@ -2079,6 +2147,34 @@ mod tests {
             .iter()
             .find(|i| i.activated_by(&key, None))
             .map(|i| i.command)
+    }
+
+    #[test]
+    fn reminders_are_available_in_supported_sidebar_menus_only() {
+        let t = sample_theme(false);
+        let session = Session::new("example".into(), "Example", "CodexMark", Vec::new());
+        for (can_remind, in_header, expected) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let menu = Menu::for_session(
+                &session,
+                t,
+                Placement {
+                    is_live: true,
+                    can_remind,
+                    in_header,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                menu.items
+                    .iter()
+                    .any(|item| item.command == Command::Remind),
+                expected
+            );
+        }
     }
 
     #[test]

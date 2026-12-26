@@ -1,10 +1,11 @@
 mod live;
+mod motion;
 
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, BoxShadow, Div, Entity, FontWeight, Hsla, PathBuilder, SharedString, div, point,
-    prelude::*, px,
+    AnyElement, BoxShadow, Div, Entity, Focusable as _, FontWeight, Hsla, PathBuilder,
+    SharedString, div, point, prelude::*, px,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -17,6 +18,7 @@ use super::kit::{
 };
 use crate::{
     Pane, Workbench,
+    artifacts_live::LiveKind,
     session::{ExampleArtifact, Session},
     sidebar::agent_mark_color,
     ui::{SCROLLBAR_WIDTH, Theme, col, elevated_card_shadow, icon, row},
@@ -110,29 +112,19 @@ impl ArtifactKind {
         }
     }
 
-    fn colors(self, t: Theme) -> (Hsla, Hsla, Hsla) {
-        match self {
-            Self::Document => (
-                t.c("kind-document"),
-                t.c("kind-document-tint"),
-                t.c("kind-document-glow"),
-            ),
-            Self::Slides => (
-                t.c("kind-slides"),
-                t.c("kind-slides-tint"),
-                t.c("kind-slides-glow"),
-            ),
-            Self::Sheet => (
-                t.c("kind-sheet"),
-                t.c("kind-sheet-tint"),
-                t.c("kind-sheet-glow"),
-            ),
-            Self::Web => (t.c("kind-web"), t.c("kind-web-tint"), t.c("kind-web-glow")),
-            Self::Canvas => (
-                t.c("kind-canvas"),
-                t.c("kind-canvas-tint"),
-                t.c("kind-canvas-glow"),
-            ),
+    fn colors(self, t: Theme) -> (Hsla, Hsla) {
+        LiveKind::from(self).colors(t)
+    }
+}
+
+impl From<ArtifactKind> for LiveKind {
+    fn from(kind: ArtifactKind) -> Self {
+        match kind {
+            ArtifactKind::Document => Self::Document,
+            ArtifactKind::Slides => Self::Slides,
+            ArtifactKind::Sheet => Self::Sheet,
+            ArtifactKind::Web => Self::Web,
+            ArtifactKind::Canvas => Self::Canvas,
         }
     }
 }
@@ -363,6 +355,79 @@ impl Workbench {
             .collect(self.demo, &self.sessions, self.theme)
     }
 
+    pub(crate) fn artifact_library_search(&self) -> Option<&Entity<InputState>> {
+        if self.live.is_some() {
+            let library = &self.live_artifacts;
+            if !library.loaded
+                || (library.items.is_empty() && library.deleted.is_empty())
+                || library.selected_id.is_some()
+                || library.renaming.is_some()
+                || library.saving_to_project.is_some()
+                || library.confirm_erase.is_some()
+                || library.confirm_save_back.is_some()
+                || library.open_office.is_some()
+                || library.consents_open
+            {
+                return None;
+            }
+            return library.search_input.as_ref();
+        }
+        // Empty libraries render creation tiles in place of the toolbar.
+        if !self
+            .sessions
+            .iter()
+            .any(|s| self.pages.artifacts.example(self.demo, s).is_some())
+        {
+            return None;
+        }
+        self.pages.artifacts.search_input.as_ref()
+    }
+
+    pub(crate) fn focus_artifacts_search(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let Some(input) = self.artifact_library_search() else {
+            return false;
+        };
+        if input.read(cx).is_composing() {
+            return false;
+        }
+        input.update(cx, |field, cx| {
+            field.focus(window, cx);
+            field.select_all(window, cx);
+        });
+        true
+    }
+
+    pub(crate) fn artifacts_escape(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let Some(input) = self.artifact_library_search().cloned() else {
+            return false;
+        };
+        let field = input.read(cx);
+        if field.is_composing() {
+            return false;
+        }
+        if self.live.is_none()
+            && self.pages.artifacts.select_mode
+            && !field.focus_handle(cx).is_focused(window)
+        {
+            self.pages.artifacts.select_mode = false;
+            self.pages.artifacts.selected_ids.clear();
+            return true;
+        }
+        if field.value().is_empty() {
+            return false;
+        }
+        input.update(cx, |field, cx| field.set_value(String::new(), window, cx));
+        true
+    }
+
     pub(crate) fn live_example_artifact(&self, session: &Session) -> Option<ExampleArtifact> {
         self.pages.artifacts.visible_example(self.demo, session)
     }
@@ -415,6 +480,7 @@ impl Workbench {
             );
 
         let (mut live, trashed) = self.collect_artifacts();
+        let motion = motion::Grid::new(window, cx, t);
 
         if live.is_empty() && trashed.is_empty() {
             return div()
@@ -436,7 +502,7 @@ impl Workbench {
                         .child(
                             div()
                                 .mt(px(36.0))
-                                .child(self.render_no_artifacts(container, inner_w, cx)),
+                                .child(self.render_no_artifacts(container, inner_w, &motion, cx)),
                         ),
                 )
                 .into_any_element();
@@ -554,13 +620,13 @@ impl Workbench {
                                         .child(format!("{} ({})", g, slice.len())),
                                 ),
                         )
-                        .child(self.render_artifact_rows(&slice, cols, card_w, gap_x, cx)),
+                        .child(self.render_artifact_rows(&slice, cols, card_w, gap_x, &motion, cx)),
                 );
             }
             grouped
         } else {
             let refs: Vec<&LiveArtifact> = live.iter().collect();
-            self.render_artifact_rows(&refs, cols, card_w, gap_x, cx)
+            self.render_artifact_rows(&refs, cols, card_w, gap_x, &motion, cx)
         };
 
         let mut page_col = col()
@@ -603,6 +669,7 @@ impl Workbench {
         &self,
         container: f32,
         inner_w: f32,
+        motion: &motion::Grid,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -612,79 +679,87 @@ impl Workbench {
         for chunk in ArtifactKind::ALL.chunks(cols) {
             let mut r = row().items_stretch().gap(px(gap));
             for &kind in chunk {
-                let (fg, _, _) = kind.colors(t);
+                let (fg, _) = kind.colors(t);
                 let mark_bg = mix(t.c("shell-card"), fg, 0.11);
                 let panel_w = (tile_w - 14.0).max(0.);
                 r = r.child(
-                    col()
-                        .when(kind == ArtifactKind::Slides, |d| {
-                            crate::ui::test_target(d, "new-slide-deck")
-                        })
-                        .id(("arts-empty-kind", kind.idx()))
-                        .role(gpui::Role::Button)
-                        .aria_label(kind.label(t))
-                        .aria_description(kind.hint(t))
-                        .group("artifact-tile")
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(move |s| s.border_color(t.c("focus")))
-                        .w(px(tile_w))
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .p(px(6.0))
-                        .rounded(px(20.0))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .bg(t.c("bg-surface"))
-                        .shadow(artifact_card_shadow(t, false))
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.border_color(t.c("shell-line-strong"))
-                                .shadow(artifact_card_shadow(t, true))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.ask_for_artifact(kind, window, cx);
-                        }))
-                        .child(
-                            col()
-                                .px(px(9.0))
-                                .pt(px(7.0))
-                                .pb(px(9.0))
-                                .gap(px(4.0))
-                                .child(
-                                    row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            row()
-                                                .justify_center()
-                                                .flex_shrink_0()
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded(px(6.0))
-                                                .bg(mark_bg)
-                                                .child(icon(kind.icon_name(), 13.0, fg)),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(13.0))
-                                                .line_height(px(20.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.c("shell-strong"))
-                                                .child(kind.label(t)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .line_height(px(16.0))
-                                        .text_color(t.c("shell-muted"))
-                                        .child(kind.hint(t)),
-                                ),
-                        )
-                        .child(render_kind_sketch(kind, panel_w, t)),
+                    motion.tile(
+                        col()
+                            .when(kind == ArtifactKind::Slides, |d| {
+                                crate::ui::test_target(d, "new-slide-deck")
+                            })
+                            .id(("arts-empty-kind", kind.idx()))
+                            .role(gpui::Role::Button)
+                            .aria_label(kind.label(t))
+                            .aria_description(kind.hint(t))
+                            .group("artifact-tile")
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.border_color(t.c("focus")))
+                            .w(px(tile_w))
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .p(px(6.0))
+                            .rounded(px(20.0))
+                            .border_1()
+                            .border_color(t.c("border-subtle"))
+                            .bg(t.c("bg-surface"))
+                            .shadow(artifact_card_shadow(t, false))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.border_color(t.c("shell-line-strong"))
+                                    .shadow(artifact_card_shadow(t, true))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.ask_for_artifact(kind, window, cx);
+                            }))
+                            .child(
+                                col()
+                                    .px(px(9.0))
+                                    .pt(px(7.0))
+                                    .pb(px(9.0))
+                                    .gap(px(4.0))
+                                    .child(
+                                        row()
+                                            .gap(px(8.0))
+                                            .child(
+                                                row()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(mark_bg)
+                                                    .child(icon(kind.icon_name(), 13.0, fg)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(13.0))
+                                                    .line_height(px(20.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.c("shell-strong"))
+                                                    .child(kind.label(t)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .text_color(t.c("shell-muted"))
+                                            .child(kind.hint(t)),
+                                    ),
+                            )
+                            .child(motion.sketch(
+                                kind.icon_name(),
+                                kind.into(),
+                                kind.label(t),
+                                panel_w,
+                            )),
+                        kind.icon_name(),
+                    ),
                 );
             }
             grid = grid.child(r);
@@ -791,7 +866,7 @@ impl Workbench {
         );
 
         for kind in ArtifactKind::ALL {
-            let (fg, _, _) = kind.colors(t);
+            let (fg, _) = kind.colors(t);
             let tint = mix(t.c("bg-surface"), fg, 0.11);
             kinds_row = kinds_row.child(
                 row()
@@ -1073,13 +1148,16 @@ impl Workbench {
         cols: usize,
         card_w: f32,
         gap_x: f32,
+        motion: &motion::Grid,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let mut out = col().gap(px(18.0));
         for chunk in items.chunks(cols.max(1)) {
             let mut r = row().items_stretch().gap(px(gap_x));
             for item in chunk {
-                r = r.child(self.render_artifact_card(item, card_w, cx));
+                r = r.child(
+                    motion.tile(self.render_artifact_card(item, card_w, motion, cx), item.id),
+                );
             }
             out = out.child(r);
         }
@@ -1091,6 +1169,7 @@ impl Workbench {
         &self,
         item: &LiveArtifact,
         card_w: f32,
+        motion: &motion::Grid,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Stateful<Div> {
         let t = self.theme;
@@ -1100,7 +1179,7 @@ impl Workbench {
         let is_deck = item.is_deck;
         let select_mode = self.pages.artifacts.select_mode;
         let is_selected = self.pages.artifacts.selected_ids.contains(&id);
-        let (kind_fg, _, _) = item.kind.colors(t);
+        let (kind_fg, _) = item.kind.colors(t);
         let mark_bg = mix(t.c("bg-surface"), kind_fg, 0.11);
         let panel_w = (card_w - 14.).max(0.);
 
@@ -1113,11 +1192,21 @@ impl Workbench {
                 .overflow_hidden()
                 .child(crate::deck::deck_preview(panel_w, t))
         } else {
-            render_kind_sketch(item.kind, panel_w, t)
+            motion.sketch(id, item.kind.into(), item.title.clone(), panel_w)
         };
 
         col()
             .id(("artifact-card", num_id))
+            .role(if select_mode {
+                gpui::Role::CheckBox
+            } else {
+                gpui::Role::Button
+            })
+            .aria_label(item.title.clone())
+            .when(select_mode, |card| card.aria_toggled(is_selected.into()))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.border_color(t.c("focus")))
             .group("artifact-tile")
             .w(px(card_w))
             .p(px(6.0))
@@ -1357,7 +1446,7 @@ impl Workbench {
             let mut list = surface_card(t).overflow_hidden();
             for (i, item) in trashed.iter().enumerate() {
                 let id = item.id;
-                let (fg, tint, _) = item.kind.colors(t);
+                let (fg, tint) = item.kind.colors(t);
                 list = list.child(
                     row()
                         .justify_between()
@@ -1437,16 +1526,26 @@ fn sketch_shadow(t: Theme) -> Vec<BoxShadow> {
 }
 
 // One normalized texture per glow color. The two CSS ellipses reuse those
-// five textures at every size and phase, including while the window resizes.
+// textures at every size and phase, including while the window resizes.
 fn sketch_glow(
-    kind: ArtifactKind,
+    kind: LiveKind,
     t: Theme,
     renderer: &gpui::SvgRenderer,
 ) -> Option<Arc<gpui::RenderImage>> {
-    static GLOWS: [OnceLock<Option<Arc<gpui::RenderImage>>>; 5] = [const { OnceLock::new() }; 5];
+    static GLOWS: [OnceLock<Option<Arc<gpui::RenderImage>>>; LiveKind::ALL.len()] =
+        [const { OnceLock::new() }; LiveKind::ALL.len()];
     GLOWS[kind.idx()]
         .get_or_init(|| {
-            let rgb = kind.colors(t).2.to_rgb();
+            let rgb = t
+                .c(match kind {
+                    LiveKind::Document => "kind-document-glow",
+                    LiveKind::Slides => "kind-slides-glow",
+                    LiveKind::Sheet => "kind-sheet-glow",
+                    LiveKind::Web => "kind-web-glow",
+                    LiveKind::Canvas => "kind-canvas-glow",
+                    LiveKind::Diagram => "kind-diagram-glow",
+                })
+                .to_rgb();
             let [r, g, b] = [rgb.r, rgb.g, rgb.b].map(|value| (value * 255.).round() as u8);
             let svg = format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192">
@@ -1476,13 +1575,13 @@ enum Glow {
 }
 
 impl Glow {
-    fn color(self, kind: ArtifactKind) -> ArtifactKind {
+    fn color(self, kind: LiveKind) -> LiveKind {
         match self {
             Self::Left => kind,
             Self::Right => match kind {
-                ArtifactKind::Document | ArtifactKind::Sheet => ArtifactKind::Web,
-                ArtifactKind::Slides => ArtifactKind::Canvas,
-                ArtifactKind::Canvas | ArtifactKind::Web => ArtifactKind::Document,
+                LiveKind::Document | LiveKind::Sheet => LiveKind::Web,
+                LiveKind::Slides | LiveKind::Diagram => LiveKind::Canvas,
+                LiveKind::Canvas | LiveKind::Web => LiveKind::Document,
             },
         }
     }
@@ -1533,7 +1632,7 @@ fn css_ease_in_out(progress: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-fn glow_layer(kind: ArtifactKind, t: Theme, hovered: bool) -> Div {
+fn glow_layer(kind: LiveKind, t: Theme, hovered: bool) -> Div {
     // GPUI skips painting invisible children. Only the layer matching the
     // whole card's hover state draws, so leaving also drops its animation clock.
     let layer = div().absolute().inset_0();
@@ -1555,10 +1654,10 @@ pub(crate) fn deck_card_glow(t: Theme, open: bool) -> Div {
         .absolute()
         .inset_0()
         .opacity(if open { 0.5 } else { 0.34 });
-    paint_glow_layer(layer, ArtifactKind::Slides, t, false)
+    paint_glow_layer(layer, LiveKind::Slides, t, false)
 }
 
-fn paint_glow_layer(layer: Div, kind: ArtifactKind, t: Theme, hovered: bool) -> Div {
+fn paint_glow_layer(layer: Div, kind: LiveKind, t: Theme, hovered: bool) -> Div {
     layer.child(
         gpui::canvas(
             |_, _, _| (),
@@ -1613,7 +1712,7 @@ fn paint_glow_layer(layer: Div, kind: ArtifactKind, t: Theme, hovered: bool) -> 
     )
 }
 
-fn sketch_title(kind: ArtifactKind, size: f32, color: Hsla, t: Theme) -> Div {
+fn sketch_title(title: SharedString, size: f32, color: Hsla) -> Div {
     div()
         .min_w_0()
         .truncate()
@@ -1621,10 +1720,10 @@ fn sketch_title(kind: ArtifactKind, size: f32, color: Hsla, t: Theme) -> Div {
         .line_height(px(size * 1.4))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
-        .child(kind.label(t))
+        .child(title)
 }
 
-fn document_sketch(kind: ArtifactKind, t: Theme) -> Div {
+fn document_sketch(title: SharedString, t: Theme) -> Div {
     col()
         .size_full()
         .items_center()
@@ -1649,7 +1748,7 @@ fn document_sketch(kind: ArtifactKind, t: Theme) -> Div {
                         .rounded(px(2.))
                         .bg(t.c("sketch-accent")),
                 )
-                .child(sketch_title(kind, 9., t.c("shell-strong"), t).mb(px(4.)))
+                .child(sketch_title(title, 9., t.c("shell-strong")).mb(px(4.)))
                 .children([0.92, 1., 0.84, 0., 0.96, 0.70].into_iter().map(|width| {
                     if width == 0. {
                         div().h(px(3.))
@@ -1664,7 +1763,7 @@ fn document_sketch(kind: ArtifactKind, t: Theme) -> Div {
         )
 }
 
-fn slide_sketch(page_w: f32, t: Theme) -> Div {
+fn slide_sketch(title: SharedString, page_w: f32, t: Theme) -> Div {
     let slide_w = page_w * 0.82;
     row()
         .size_full()
@@ -1687,12 +1786,7 @@ fn slide_sketch(page_w: f32, t: Theme) -> Div {
                         .rounded(px(2.))
                         .bg(t.c("sketch-on-accent-soft")),
                 )
-                .child(sketch_title(
-                    ArtifactKind::Slides,
-                    10.,
-                    t.c("sketch-on-accent"),
-                    t,
-                ))
+                .child(sketch_title(title, 10., t.c("sketch-on-accent")))
                 .child(
                     row().mt(px(6.)).flex_1().items_end().gap(px(5.)).children(
                         [0.40, 0.65, 0.52, 0.88]
@@ -1714,7 +1808,7 @@ fn slide_sketch(page_w: f32, t: Theme) -> Div {
         )
 }
 
-fn web_sketch(t: Theme) -> Div {
+fn web_sketch(title: SharedString, t: Theme) -> Div {
     let accent = t.c("sketch-accent");
     let chip = t.c("shell-chip");
     col()
@@ -1737,7 +1831,7 @@ fn web_sketch(t: Theme) -> Div {
                 .px(px(10.))
                 .pt(px(10.))
                 .pb(px(8.))
-                .child(sketch_title(ArtifactKind::Web, 11., t.c("shell-strong"), t))
+                .child(sketch_title(title, 11., t.c("shell-strong")))
                 .child(
                     div()
                         .w(gpui::relative(0.70))
@@ -1755,7 +1849,7 @@ fn web_sketch(t: Theme) -> Div {
         )
 }
 
-fn canvas_sketch(t: Theme) -> Div {
+fn canvas_sketch(diagram: bool, t: Theme) -> Div {
     let accent = t.c("sketch-accent");
     let dot = t.c("shell-line-strong");
     let grid = gpui::canvas(
@@ -1791,10 +1885,21 @@ fn canvas_sketch(t: Theme) -> Div {
                     )
             };
             let mut path = PathBuilder::stroke(px(0.8)).dash_array(&[px(2.), px(1.5)]);
-            path.move_to(at(26., 34.));
-            path.cubic_bezier_to(at(40., 46.), at(32., 34.), at(34., 46.));
-            path.move_to(at(56., 46.));
-            path.cubic_bezier_to(at(70., 30.), at(62., 46.), at(64., 30.));
+            if diagram {
+                path.move_to(at(30., 30.));
+                path.line_to(at(40., 30.));
+                path.move_to(at(60., 30.));
+                path.line_to(at(65., 30.));
+                path.move_to(at(70., 17.));
+                path.line_to(at(65., 17.));
+                path.line_to(at(65., 43.));
+                path.line_to(at(70., 43.));
+            } else {
+                path.move_to(at(26., 34.));
+                path.cubic_bezier_to(at(40., 46.), at(32., 34.), at(34., 46.));
+                path.move_to(at(56., 46.));
+                path.cubic_bezier_to(at(70., 30.), at(62., 46.), at(64., 30.));
+            }
             if let Ok(path) = path.build() {
                 window.paint_path(path, accent);
             }
@@ -1803,11 +1908,31 @@ fn canvas_sketch(t: Theme) -> Div {
     .absolute()
     .inset_0()
     .size_full();
-    div()
+    let paper = div()
         .relative()
         .size_full()
         .bg(t.c("shell-frame"))
-        .child(grid)
+        .child(grid);
+    if diagram {
+        return paper
+            .children(
+                [(0.10, 0.38), (0.40, 0.38), (0.70, 0.16), (0.70, 0.60)]
+                    .into_iter()
+                    .map(|(x, y)| {
+                        div()
+                            .absolute()
+                            .left(gpui::relative(x))
+                            .top(gpui::relative(y))
+                            .w(gpui::relative(0.20))
+                            .h(gpui::relative(0.24))
+                            .rounded(px(4.))
+                            .bg(mix(t.c("shell-card"), accent, 0.14))
+                            .shadow(sketch_shadow(t))
+                    }),
+            )
+            .child(wire);
+    }
+    paper
         .children(
             [(0.08, 0.18), (0.38, 0.30), (0.68, 0.14)]
                 .into_iter()
@@ -1846,14 +1971,14 @@ fn canvas_sketch(t: Theme) -> Div {
         .child(wire)
 }
 
-fn render_kind_sketch(kind: ArtifactKind, width: f32, t: Theme) -> Div {
+fn render_kind_sketch(kind: LiveKind, title: SharedString, width: f32, lift: f32, t: Theme) -> Div {
     let (page_w, page_h) = sketch_page_size(width);
     let height = page_h + 2. * PAGE_INSET;
     let sketch = match kind {
-        ArtifactKind::Document | ArtifactKind::Sheet => document_sketch(kind, t),
-        ArtifactKind::Slides => slide_sketch(page_w, t),
-        ArtifactKind::Web => web_sketch(t),
-        ArtifactKind::Canvas => canvas_sketch(t),
+        LiveKind::Document | LiveKind::Sheet => document_sketch(title, t),
+        LiveKind::Slides => slide_sketch(title, page_w, t),
+        LiveKind::Web => web_sketch(title, t),
+        LiveKind::Canvas | LiveKind::Diagram => canvas_sketch(kind == LiveKind::Diagram, t),
     };
     let mut panel = div()
         .relative()
@@ -1878,8 +2003,9 @@ fn render_kind_sketch(kind: ArtifactKind, width: f32, t: Theme) -> Div {
                 .border_1()
                 .border_color(t.c("border-subtle")),
         )
-        .child(
-            div()
+        .child(crate::ui::motion::Translate {
+            offset: point(px(0.), px(-3. * lift)),
+            child: div()
                 .absolute()
                 .left(px(PAGE_INSET))
                 .top(px(PAGE_INSET))
@@ -1890,15 +2016,11 @@ fn render_kind_sketch(kind: ArtifactKind, width: f32, t: Theme) -> Div {
                 .bg(t.c("shell-card"))
                 .shadow(sketch_shadow(t))
                 .group_hover("artifact-tile", move |s| {
-                    s.top(px(if t.reduce_motion {
-                        PAGE_INSET
-                    } else {
-                        PAGE_INSET - 3.
-                    }))
-                    .shadow(artifact_page_lift_shadow(t))
+                    s.shadow(artifact_page_lift_shadow(t))
                 })
-                .child(sketch),
-        )
+                .child(sketch)
+                .into_any_element(),
+        })
 }
 
 #[cfg(test)]
@@ -2024,7 +2146,7 @@ mod tests {
             reduce_transparency: false,
         };
         let renderer = gpui::SvgRenderer::new(Arc::new(()));
-        let kind = ArtifactKind::Document;
+        let kind = LiveKind::Document;
         let sample = |glow: Glow, x: f32, y: f32| {
             let [left, top, width, height] = glow.frame(0.);
             let frame = sketch_glow(glow.color(kind), t, &renderer)

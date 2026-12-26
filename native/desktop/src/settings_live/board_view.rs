@@ -64,6 +64,7 @@ pub(crate) struct SavedBoardView {
     pub(crate) placement: BoardPlacement,
     pub(crate) new_session: NewSessionBoard,
     pub(crate) last_open: bool,
+    width: Option<u16>,
 }
 
 impl SavedBoardView {
@@ -80,6 +81,7 @@ impl SavedBoardView {
             },
             new_session: NewSessionBoard::from_index(new_session_board),
             last_open: board_last_open,
+            width: None,
         }
     }
 
@@ -95,11 +97,15 @@ impl SavedBoardView {
     }
 
     pub(crate) fn to_wire_value(self) -> Value {
-        json!({
+        let mut value = json!({
             "placement": self.placement.as_str(),
             "newSession": self.new_session.as_str(),
             "lastOpen": self.last_open,
-        })
+        });
+        if let Some(width) = self.width {
+            value["width"] = width.into();
+        }
+        value
     }
 }
 
@@ -109,9 +115,15 @@ fn exact_keys(obj: &Map<String, Value>, expected: &[&str]) -> bool {
 
 pub(crate) fn parse_saved_board_view(raw: &Value) -> Option<SavedBoardView> {
     let obj = raw.as_object()?;
-    if !exact_keys(obj, &["placement", "newSession", "lastOpen"]) {
+    if !exact_keys(obj, &["placement", "newSession", "lastOpen"])
+        && !exact_keys(obj, &["placement", "newSession", "lastOpen", "width"])
+    {
         return None;
     }
+    let width = match obj.get("width") {
+        None => None,
+        Some(value) => Some(value.as_u64().filter(|n| (260..=560).contains(n))? as u16),
+    };
     let placement = match obj.get("placement")?.as_str()? {
         "floating" => BoardPlacement::Floating,
         "side" => BoardPlacement::Side,
@@ -128,6 +140,7 @@ pub(crate) fn parse_saved_board_view(raw: &Value) -> Option<SavedBoardView> {
         placement,
         new_session,
         last_open,
+        width,
     })
 }
 
@@ -295,14 +308,17 @@ impl LiveBoardViewState {
 
 impl Workbench {
     fn capture_live_board_view(&self) -> SavedBoardView {
-        SavedBoardView::from_fields(
+        let mut view = SavedBoardView::from_fields(
             self.settings.board_placement_floating,
             self.settings.new_session_board,
             self.layout.board_last_open,
-        )
+        );
+        view.width = self.layout.board_width;
+        view
     }
 
     fn install_live_board_view(&mut self, view: SavedBoardView) {
+        self.layout.board_width = view.width;
         view.apply_to(
             &mut self.settings.board_placement_floating,
             &mut self.settings.new_session_board,
@@ -447,6 +463,31 @@ mod tests {
             placement,
             new_session,
             last_open,
+            width: None,
+        }
+    }
+
+    #[test]
+    fn custom_board_width_is_optional_and_validated_at_both_limits() {
+        let old = SavedBoardView::from_fields(true, 1, false);
+        assert!(old.to_wire_value().get("width").is_none());
+        for width in [260, 384, 560] {
+            let view = SavedBoardView {
+                width: Some(width),
+                ..old
+            };
+            assert_eq!(parse_saved_board_view(&view.to_wire_value()), Some(view));
+        }
+        for width in [
+            json!(259),
+            json!(561),
+            json!(300.5),
+            json!("380"),
+            Value::Null,
+        ] {
+            let mut data = old.to_wire_value();
+            data["width"] = width;
+            assert!(parse_saved_board_view(&data).is_none());
         }
     }
 

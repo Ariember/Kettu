@@ -1413,13 +1413,23 @@ impl Workbench {
         );
 
         // Offline diagnostics must remain accessible when the host cannot start.
+        let mut search_navigation = None;
         let page_content = if self.live.is_some()
             && !self.live_settings.loaded()
             && (searching || current != SectionId::About)
         {
             local::connection(self, cx)
         } else if searching {
-            self.render_search_results_page(&query_str, &results, cx)
+            let nav = results::Navigation::new(
+                self.settings.scroll_epoch,
+                results.hits.len(),
+                &page_scroll,
+                window,
+                cx,
+            );
+            let page = self.render_search_results_page(&query_str, &results, &nav, window, cx);
+            search_navigation = Some(nav);
+            page
         } else if self.settings.trust_in_kettu_look
             && themes::custom()
             && matches!(
@@ -1470,7 +1480,6 @@ impl Workbench {
         let body_in = settings_entrance(("settings-body-in", page_key), 220., t, window, cx);
         let (pt_y, pb_y) = if narrow_page { (36., 40.) } else { (40., 48.) };
         let body_col = col()
-            .top(px(4. * (1. - body_in)))
             .opacity(body_in)
             .w(px(body_width))
             .ml(px(body_left))
@@ -1491,7 +1500,10 @@ impl Workbench {
                     .overflow_y_scroll()
                     .pr(px(SCROLLBAR_WIDTH))
                     .track_scroll(&page_scroll)
-                    .child(body_col.child(page_content)),
+                    .child(crate::ui::motion::Translate {
+                        offset: gpui::point(px(0.), px(4. * (1. - body_in))),
+                        child: body_col.child(page_content).into_any_element(),
+                    }),
             )
             .child(scrollbar("settings-page-scrollbar", &page_scroll, t))
             .child(
@@ -1521,7 +1533,7 @@ impl Workbench {
                     ),
             );
 
-        row()
+        let dialog = row()
             .id("kettu-settings-dialog")
             .track_focus(&dialog_focus)
             .role(gpui::Role::Dialog)
@@ -1529,7 +1541,7 @@ impl Workbench {
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
                     let key = &ev.keystroke;
-                    if key.key != "tab"
+                    if !matches!(key.key.as_str(), "tab" | "up" | "down" | "home" | "end")
                         || key.modifiers.control
                         || key.modifiers.alt
                         || key.modifiers.platform
@@ -1540,6 +1552,25 @@ impl Workbench {
                     {
                         return;
                     }
+                    if key.key != "tab" {
+                        if let Some(nav) = &search_navigation
+                            && !key.modifiers.shift
+                            && this.settings.open_menu.is_none()
+                            && !this.settings.host_picker_open
+                            && nav.navigate(
+                                &key.key,
+                                &search_input.read(cx).focus_handle(cx),
+                                window,
+                                cx,
+                            )
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    select::dismiss_for_tab(this, window, cx);
                     if this.cycle_report_dialog(key.modifiers.shift, window, cx)
                         || this.cycle_installed_notes(key.modifiers.shift, window, cx)
                         || this.settings.cycle_confirmation(window, cx)
@@ -1600,13 +1631,13 @@ impl Workbench {
             )
             .occlude()
             .absolute()
-            .top(px(layout.top - 6. * (1. - dialog_in)))
+            .top(px(layout.top))
             .opacity(dialog_in)
             .left(px(layout.left))
             .w(px(layout.width))
             .h(px(layout.height))
             .items_stretch()
-            .font_family(self.settings.ui_family())
+            .font(self.settings.ui_font())
             .rounded(px(themes::radius("radius-modal", 12.) * 4. / 3.))
             .bg(t.c("bg-app"))
             .shadow(crate::ui::dialog_shadow(t))
@@ -1656,7 +1687,12 @@ impl Workbench {
             .children(themes::secure_dialog(|| {
                 self.report_dialog(layout.width, layout.height, cx)
             }))
-            .into_any_element()
+            .into_any_element();
+        crate::ui::motion::Translate {
+            offset: gpui::point(px(0.), px(-6. * (1. - dialog_in))),
+            child: dialog,
+        }
+        .into_any_element()
     }
 
     fn ensure_settings_inputs(
@@ -1925,6 +1961,7 @@ impl Workbench {
         };
 
         let search_box = row()
+            .flex_none()
             .h(px(32. * t.ui_scale()))
             .pl(px(10.))
             .pr(px(8.))
@@ -1976,14 +2013,19 @@ impl Workbench {
                         .aria_label(t.setting("page.clearSearch"))
                         .focusable()
                         .tab_stop(true)
-                        .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                        .focus_visible(|s| {
+                            s.shadow(vec![
+                                controls::css_shadow(0., 0., t.c("focus-ring-color"))
+                                    .spread_radius(px(1.5)),
+                            ])
+                        })
+                        .flex_none()
                         .cursor_pointer()
-                        .w(px(18.))
-                        .h(px(18.))
+                        .size(px(32.))
+                        .m(px(-7.))
                         .justify_center()
                         .rounded(px(99.))
-                        .bg(t.c("shell-chip"))
-                        .hover(|s| s.bg(t.c("shell-chip-hover")))
+                        .group("settings-clear")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.settings.flashed_row = None;
                             search_for_clear.update(cx, |state, cx| {
@@ -1992,7 +2034,15 @@ impl Workbench {
                             });
                             cx.notify();
                         }))
-                        .child(icon("Cancel01Icon", 11., t.c("shell-muted"))),
+                        .child(
+                            row()
+                                .size(px(18.))
+                                .justify_center()
+                                .rounded(px(99.))
+                                .bg(t.c("shell-chip"))
+                                .group_hover("settings-clear", |s| s.bg(t.c("shell-chip-hover")))
+                                .child(icon("Cancel01Icon", 11., t.c("shell-muted"))),
+                        ),
                 )
             });
 
@@ -2151,7 +2201,7 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .line_height(px(20. * t.ui_scale()))
                             .font_weight(if active {
-                                FontWeight::MEDIUM
+                                crate::ui::text_medium(sec.title(t))
                             } else {
                                 FontWeight::NORMAL
                             })
@@ -2165,7 +2215,7 @@ impl Workbench {
                     div()
                         .flex_shrink_0()
                         .mr(px(4.))
-                        .text_size(px(t.ui - 1.))
+                        .text_size(px(12. * t.ui_scale()))
                         .text_color(t.c("shell-faint"))
                         .child(hit_count.to_string()),
                 )

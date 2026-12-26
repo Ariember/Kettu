@@ -16,10 +16,7 @@ use gpui::{
     KeyDownEvent, ListAlignment, ListState, StyledText, Subscription, Task, Window, div, list,
     prelude::*, px, uniform_list,
 };
-use gpui_component::{
-    input::{Input, InputEvent, InputState},
-    scroll::Scrollbar,
-};
+use gpui_component::input::{Input, InputEvent, InputState};
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -537,6 +534,7 @@ impl Workbench {
                 .id("board-log-view")
                 .w(px(width.max(0.)))
                 .h(px(height.max(0.)))
+                .max_h_full()
                 .min_w_0()
                 .overflow_hidden()
                 .on_key_down(cx.listener(Self::board_log_key))
@@ -1193,13 +1191,7 @@ impl Workbench {
                 .py(px(6.))
                 .bg(t.c("bg-code-block"))
                 .child(lines.size_full())
-                .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::vertical(&state)
-                            .id("board-log-scrollbar")
-                            .viewport_from_layout(),
-                    ),
-                ),
+                .child(crate::ui::scrollbar("board-log-scrollbar", &state, t)),
         )
     }
 }

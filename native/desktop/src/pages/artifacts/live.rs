@@ -1022,6 +1022,7 @@ impl Workbench {
         page_col = page_col.child(self.render_live_toolbar(filtered.len(), &query, compact, cx));
 
         let now = now_ms();
+        let motion = super::motion::Grid::new(window, cx, t);
         if filtered.is_empty() {
             page_col = page_col.child(
                 col()
@@ -1087,15 +1088,15 @@ impl Workbench {
                             &group_items,
                             cols,
                             card_w,
-                            gap_x,
+                            &motion,
                             now,
                             cx,
                         )),
                 );
             }
         } else {
-            page_col =
-                page_col.child(self.render_live_card_grid(&filtered, cols, card_w, gap_x, now, cx));
+            page_col = page_col
+                .child(self.render_live_card_grid(&filtered, cols, card_w, &motion, now, cx));
         }
 
         if !self.live_artifacts.deleted.is_empty() {
@@ -1744,15 +1745,18 @@ impl Workbench {
         items: &[ArtifactSummary],
         cols: usize,
         card_w: f32,
-        gap_x: f32,
+        motion: &super::motion::Grid,
         now: i64,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
-        let mut out = col().w_full().gap(px(14.0));
-        for (row_idx, chunk) in items.chunks(cols.max(1)).enumerate() {
-            let mut r = row().items_stretch().gap(px(gap_x));
-            for (col_idx, item) in chunk.iter().enumerate() {
-                r = r.child(self.render_live_card(item, row_idx * cols + col_idx, card_w, now, cx));
+        let mut out = col().w_full().gap(px(18.0));
+        for chunk in items.chunks(cols.max(1)) {
+            let mut r = row().items_stretch().gap(px(14.));
+            for item in chunk {
+                r = r.child(motion.tile(
+                    self.render_live_card(item, motion, card_w, now, cx),
+                    item.id.clone(),
+                ));
             }
             out = out.child(r);
         }
@@ -1762,7 +1766,7 @@ impl Workbench {
     fn render_live_card(
         &self,
         item: &ArtifactSummary,
-        idx: usize,
+        motion: &super::motion::Grid,
         card_w: f32,
         now: i64,
         cx: &mut gpui::Context<Self>,
@@ -1780,18 +1784,26 @@ impl Workbench {
             .as_deref()
             .unwrap_or_else(|| t.tr("No project", "无项目"));
         let ago = format_relative_time(item.updated_at, now, t);
+        let scale = t.ui_scale();
+        let panel = motion.sketch(
+            &item.id,
+            item.kind,
+            item.title.clone(),
+            (card_w - 14.).max(0.),
+        );
 
         col()
-            .id(("live-art-card", idx))
+            .id((gpui::ElementId::from("live-art-card"), item.id.clone()))
+            .group("artifact-tile")
             .role(gpui::Role::Button)
             .aria_label(item.title.clone())
             .focusable()
             .tab_stop(true)
             .focus_visible(move |s| s.border_color(t.c("focus")))
             .w(px(card_w))
-            .p(px(12.0))
-            .gap(px(10.0))
-            .rounded(px(16.0))
+            .p(px(6.0))
+            .min_w_0()
+            .rounded(px(20.0))
             .border_1()
             .border_color(t.c("border-subtle"))
             .bg(t.c("bg-surface"))
@@ -1805,139 +1817,178 @@ impl Workbench {
                 this.open_live_artifact(open_id.clone(), cx);
             }))
             .child(
-                row()
-                    .justify_between()
-                    .gap(px(6.0))
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(9.))
+                    .pt(px(7.))
+                    .pb(px(9.))
+                    .gap(px(4.))
                     .child(
                         row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(7.0))
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(7.0))
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .justify_center()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(6.0))
+                                            .bg(mark_bg)
+                                            .child(icon(item.kind.icon_name(), 12.5, kind_fg)),
+                                    )
+                                    .when(item.unseen, |el| {
+                                        el.child(status_dot(t.c("attention-dot"), 7.0))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.0 * scale))
+                                            .line_height(px(20.0 * scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("shell-strong"))
+                                            .child(item.title.clone()),
+                                    ),
+                            )
                             .child(
                                 row()
                                     .flex_none()
-                                    .justify_center()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
-                                    .bg(mark_bg)
-                                    .child(icon(item.kind.icon_name(), 12.5, kind_fg)),
-                            )
-                            .when(item.unseen, |el| {
-                                el.child(status_dot(t.c("attention-dot"), 7.0))
+                                    .gap(px(2.0))
+                                    .child(pill_badge(
+                                        format!("v{}", item.version),
+                                        t.c("bg-subtle"),
+                                        t.c("text-tertiary"),
+                                    ))
+                                    .child(
+                                        row()
+                                            .id((
+                                                gpui::ElementId::from("live-art-rename-btn"),
+                                                item.id.clone(),
+                                            ))
+                                            .role(gpui::Role::Button)
+                                            .aria_label(t.tr("Rename", "重命名"))
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| s.bg(t.c("bg-selected")))
+                                            .justify_center()
+                                            .size(px(22.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(t.c("bg-hover")))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.start_live_artifact_rename(
+                                                    rename_id.clone(),
+                                                    rename_title.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon(
+                                                "PencilEdit02Icon",
+                                                12.0,
+                                                t.c("text-tertiary"),
+                                            )),
+                                    )
+                                    .child(
+                                        row()
+                                            .id((
+                                                gpui::ElementId::from("live-art-trash-btn"),
+                                                item.id.clone(),
+                                            ))
+                                            .role(gpui::Role::Button)
+                                            .aria_label(t.tr("Move to trash", "移到回收站"))
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| s.bg(t.c("danger-tint")))
+                                            .justify_center()
+                                            .size(px(22.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(t.c("danger-tint")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.trash_live_artifact(
+                                                    trash_id.clone(),
+                                                    trash_title.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon(
+                                                "Delete02Icon",
+                                                12.0,
+                                                t.c("text-tertiary"),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(pill_badge(item.kind.label(t), mark_bg, kind_fg))
+                            .when(item.editing, |el| {
+                                el.child(pill_badge(
+                                    t.tr("Writing", "正在写入"),
+                                    t.c("success-tint"),
+                                    t.c("success"),
+                                ))
                             })
+                            .when_some(
+                                self.live_artifacts
+                                    .synced_project_file(&item.id)
+                                    .map(str::to_owned),
+                                |el, pf| {
+                                    el.child(pill_badge(
+                                        pf,
+                                        t.c("kind-document-tint"),
+                                        t.c("kind-document"),
+                                    ))
+                                },
+                            )
+                            .when_some(
+                                self.live_artifacts
+                                    .office_file(&item.id)
+                                    .map(|o| o.path.clone()),
+                                |el, of| {
+                                    el.child(pill_badge(
+                                        of,
+                                        t.c("kind-slides-tint"),
+                                        t.c("kind-slides"),
+                                    ))
+                                },
+                            ),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.0))
-                                    .line_height(px(20.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-strong"))
-                                    .child(item.title.clone()),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .flex_none()
-                            .gap(px(2.0))
-                            .child(pill_badge(
-                                format!("v{}", item.version),
-                                t.c("bg-subtle"),
-                                t.c("text-tertiary"),
-                            ))
-                            .child(
-                                row()
-                                    .id(("live-art-rename-btn", idx))
-                                    .justify_center()
-                                    .size(px(22.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(t.c("bg-hover")))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.start_live_artifact_rename(
-                                            rename_id.clone(),
-                                            rename_title.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(icon("PencilEdit02Icon", 12.0, t.c("text-tertiary"))),
+                                    .text_size(px(12. * scale))
+                                    .line_height(px(16. * scale))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(format!("{project} · {ago}")),
                             )
                             .child(
-                                row()
-                                    .id(("live-art-trash-btn", idx))
-                                    .justify_center()
-                                    .size(px(22.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(t.c("danger-tint")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.trash_live_artifact(
-                                            trash_id.clone(),
-                                            trash_title.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(icon("Delete02Icon", 12.0, t.c("text-tertiary"))),
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(format_bytes_short(item.size)),
                             ),
                     ),
             )
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(pill_badge(item.kind.label(t), mark_bg, kind_fg))
-                    .when(item.editing, |el| {
-                        el.child(pill_badge(
-                            t.tr("Writing", "正在写入"),
-                            t.c("success-tint"),
-                            t.c("success"),
-                        ))
-                    })
-                    .when_some(
-                        self.live_artifacts
-                            .synced_project_file(&item.id)
-                            .map(str::to_owned),
-                        |el, pf| {
-                            el.child(pill_badge(
-                                pf,
-                                t.c("kind-document-tint"),
-                                t.c("kind-document"),
-                            ))
-                        },
-                    )
-                    .when_some(
-                        self.live_artifacts
-                            .office_file(&item.id)
-                            .map(|o| o.path.clone()),
-                        |el, of| {
-                            el.child(pill_badge(of, t.c("kind-slides-tint"), t.c("kind-slides")))
-                        },
-                    ),
-            )
-            .child(
-                row()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-tertiary"))
-                            .child(format!("{project} · {ago}")),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .text_color(t.c("text-tertiary"))
-                            .child(format_bytes_short(item.size)),
-                    ),
-            )
+            .child(panel)
     }
 
     fn render_live_trash_section(&self, now: i64, cx: &mut gpui::Context<Self>) -> Div {

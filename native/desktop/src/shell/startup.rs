@@ -1,14 +1,98 @@
 use crate::{
     Page, Workbench,
     layout::HAS_CAPTION_BUTTONS,
-    onboarding::brand_icon,
-    ui::{self, Theme, col, row},
+    shell::glide::bezier,
+    ui::{self, Theme, col},
 };
-use gpui::{Animation, AnimationExt, AnyElement, Context, Role, Window, div, prelude::*, px};
-use std::time::Duration;
+use gpui::{
+    AnyElement, App, Asset, AssetLogger, Context, ImageCacheError, RenderImage, Role, Window,
+    canvas, prelude::*, px,
+};
+use std::{
+    cell::Cell,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 // A stalled host must not keep the window behind the launch screen.
 const MAX_WAIT: Duration = Duration::from_secs(10);
+const FADE: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy)]
+struct Cover {
+    appeared: Instant,
+    exiting: Option<Instant>,
+}
+
+impl Cover {
+    fn mark(self, now: Instant, reduced: bool) -> (f32, f32) {
+        if reduced {
+            return (1., 1.);
+        }
+        let cycle = (now.saturating_duration_since(self.appeared).as_secs_f32() / 2.4).fract();
+        let breath = bezier(1. - (2. * cycle - 1.).abs(), [0.42, 0., 0.58, 1.]);
+        (0.3 + 0.6 * breath, 0.96 + 0.04 * breath)
+    }
+
+    fn opacity(self, now: Instant) -> f32 {
+        let Some(started) = self.exiting else {
+            return 1.;
+        };
+        let elapsed = now.saturating_duration_since(started).as_secs_f32();
+        1. - bezier(elapsed / FADE.as_secs_f32(), [0.165, 0.84, 0.44, 1.])
+    }
+}
+
+struct Fox;
+
+impl Asset for Fox {
+    type Source = ();
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(_: (), cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            renderer
+                .render_single_frame(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/board-fox.svg")),
+                    2.,
+                )
+                .map_err(Into::into)
+        }
+    }
+}
+
+fn cover(t: Theme, (opacity, scale): (f32, f32)) -> gpui::Div {
+    col()
+        .size_full()
+        .bg(t.c("bg-sidebar"))
+        .items_center()
+        .justify_center()
+        .pb(px(40.))
+        .child(
+            col().size(px(56.)).opacity(opacity).child(
+                canvas(
+                    |_, window, cx| window.use_asset::<AssetLogger<Fox>>(&(), cx),
+                    move |bounds, loaded, window, _| {
+                        if let Some(Ok(image)) = loaded {
+                            let picture = bounds.inset(bounds.size.width * ((1. - scale) / 2.));
+                            if let Err(error) = window.paint_image(
+                                bounds,
+                                picture,
+                                Default::default(),
+                                image,
+                                0,
+                                false,
+                            ) {
+                                eprintln!("Cannot paint startup fox: {error}");
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            ),
+        )
+}
 
 impl Workbench {
     pub(crate) fn begin_startup(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -76,51 +160,105 @@ impl Workbench {
             self.focus.focus(window, cx);
         }
         let t = self.theme;
+        let now = Instant::now();
+        let state =
+            window.use_keyed_state("launch-cover", cx, |_, _| Cell::<Option<Cover>>::default());
+        let phase = state
+            .read(cx)
+            .get()
+            .filter(|cover| cover.exiting.is_none())
+            .unwrap_or(Cover {
+                appeared: now,
+                exiting: None,
+            });
+        state.read(cx).set(Some(phase));
+        if !t.reduce_motion {
+            window.request_animation_frame();
+        }
         Some(
-            ui::test_target(col(), "startup")
+            ui::test_target(cover(t, phase.mark(now, t.reduce_motion)), "startup")
                 .id("startup")
                 .track_focus(&self.focus)
                 .role(Role::Status)
                 .aria_label(t.tr("Starting Kettu…", "正在启动 Kettu…"))
                 .relative()
-                .size_full()
-                .bg(t.c("bg-sidebar"))
-                .items_center()
-                .justify_center()
-                .gap(px(20.))
-                .child(brand_icon(76., true, t))
-                .child(loading_dots(t))
                 .when(HAS_CAPTION_BUTTONS, |el| {
                     el.child(self.onboarding_title_bar(window, cx))
                 })
                 .into_any_element(),
         )
     }
+
+    // The normal shell already owns focus while the last cover pixels fade.
+    pub(super) fn startup_exit(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.theme.reduce_motion
+            || self.live.as_ref()?.error.is_some()
+            || self.host.as_ref()?.disconnected()
+            || self.live_settings.failed
+            || self.overlay.is_some()
+            || self.links.showing()
+            || self.toast.is_some()
+        {
+            return None;
+        }
+        let state =
+            window.use_keyed_state("launch-cover", cx, |_, _| Cell::<Option<Cover>>::default());
+        let mut phase = state.read(cx).get()?;
+        let now = Instant::now();
+        phase.exiting.get_or_insert(now);
+        let opacity = phase.opacity(now);
+        if opacity <= 0. {
+            state.read(cx).set(None);
+            return None;
+        }
+        state.read(cx).set(Some(phase));
+        window.request_animation_frame();
+        Some(
+            cover(self.theme, phase.mark(now, false))
+                .absolute()
+                .inset_0()
+                .opacity(opacity)
+                .into_any_element(),
+        )
+    }
 }
 
-fn loading_dots(t: Theme) -> AnyElement {
-    let dots = move |phase: f32| {
-        row().gap(px(7.)).children((0..3).map(move |i| {
-            let wave = (std::f32::consts::TAU * (phase - i as f32 * 0.16)).cos();
-            let opacity = if t.reduce_motion {
-                0.65
-            } else {
-                0.6 + 0.4 * wave
-            };
-            div()
-                .size(px(5.))
-                .rounded_full()
-                .bg(t.c("send").opacity(opacity))
-        }))
-    };
-    if t.reduce_motion {
-        return dots(0.).into_any_element();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_fox_breathes_once_in_2400ms_and_motion_off_is_static() {
+        let now = Instant::now();
+        let cover = Cover {
+            appeared: now,
+            exiting: None,
+        };
+        assert_eq!(cover.mark(now, false), (0.3, 0.96));
+        let (opacity, scale) = cover.mark(now + Duration::from_millis(1200), false);
+        assert!((opacity - 0.9).abs() < 0.001 && (scale - 1.).abs() < 0.001);
+        assert_eq!(
+            cover.mark(now + Duration::from_millis(2400), false),
+            (0.3, 0.96)
+        );
+        assert_eq!(cover.mark(now + Duration::from_millis(900), true), (1., 1.));
     }
-    div()
-        .with_animation(
-            "startup-dots",
-            Animation::new(Duration::from_millis(1100)).repeat(),
-            move |el, phase| el.child(dots(phase)),
-        )
-        .into_any_element()
+
+    #[test]
+    fn cover_fade_starts_when_the_shell_is_ready_even_after_a_long_load() {
+        let mut cover = Cover {
+            appeared: Instant::now(),
+            exiting: None,
+        };
+        let ready = cover.appeared + Duration::from_secs(5);
+        assert_eq!(cover.opacity(ready), 1.);
+        cover.exiting = Some(ready);
+        let midway = cover.opacity(ready + FADE / 2);
+        assert!(midway > 0. && midway < 0.5);
+        assert_eq!(cover.opacity(ready + FADE), 0.);
+    }
 }

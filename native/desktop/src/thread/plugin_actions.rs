@@ -123,15 +123,8 @@ impl Workbench {
         let text = make_text();
 
         let t = self.theme;
-        let is_user = from == "user";
-        let btn_h = if is_user { px(20.0) } else { px(22.0) };
-        let btn_px = if is_user { px(5.0) } else { px(6.0) };
-        let icon_sz = if is_user { 12.5 } else { 13.0 };
-        let hover_bg = if is_user {
-            t.c("bg-hover")
-        } else {
-            t.c("thread-hover")
-        };
+        let button_edge = px(28. * t.ui_scale());
+        let hover_bg = t.c("thread-hover");
         let base_key = ((session_ix as u64) << 32) | ((msg_ix as u64) << 8);
 
         let fits = actions.len() <= MESSAGE_ACTIONS_FIT;
@@ -155,10 +148,10 @@ impl Workbench {
                             .focus_visible(move |s| s.opacity(1.0).bg(hover_bg))
                     })
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .gap(px(4.0))
-                    .h(btn_h)
-                    .px(btn_px)
-                    .rounded(px(5.0))
+                    .justify_center()
+                    .size(button_edge)
+                    .flex_none()
+                    .rounded(px(6.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -174,7 +167,7 @@ impl Workbench {
                             cx,
                         );
                     }))
-                    .child(icon(glyph, icon_sz, t.c("thread-muted")));
+                    .child(icon(glyph, 16., t.c("icon-default")));
                 out.push(btn.into_any_element());
             }
         }
@@ -201,27 +194,27 @@ impl Workbench {
                         .focus_visible(move |s| s.opacity(1.0).bg(hover_bg))
                 })
                 .tooltip(move |window, cx| Tooltip::new(more_label).build(window, cx))
-                .gap(px(4.0))
-                .h(btn_h)
-                .px(btn_px)
-                .rounded(px(5.0))
+                .justify_center()
+                .size(button_edge)
+                .flex_none()
+                .rounded(px(6.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        this.thread.plugin_menu = Some(ThreadPluginMenu {
-                            session_ix,
-                            pos: ev.position,
-                            entries: overflow.clone(),
-                            source: ThreadPluginTextSource::Message(text_menu.clone()),
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(icon("PuzzleIcon", icon_sz, t.c("thread-muted")));
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.thread.plugin_menu = Some(ThreadPluginMenu {
+                        session_ix,
+                        pos: ev.position(),
+                        entries: overflow.clone(),
+                        source: ThreadPluginTextSource::Message(text_menu.clone()),
+                    });
+                    cx.notify();
+                }))
+                .child(icon("PuzzleIcon", 16., t.c("icon-default")));
             out.push(btn.into_any_element());
         }
 

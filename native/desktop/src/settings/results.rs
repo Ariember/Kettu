@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
-use gpui::{Context, Div, FontWeight, HighlightStyle, StyledText, Window, div, prelude::*, px};
+use gpui::{
+    App, Bounds, Context, Div, FocusHandle, HighlightStyle, Pixels, ScrollHandle, StyledText,
+    Window, div, prelude::*, px,
+};
 
 use super::{
     ALL_SECTIONS, SearchResults, SectionId,
@@ -11,6 +14,95 @@ use crate::{
     Workbench,
     ui::{Theme, col, icon, row},
 };
+
+#[derive(Default)]
+struct ResultHover {
+    active: Cell<Option<usize>>,
+    fill: crate::ui::motion::GlideFill,
+}
+
+struct ResultRow {
+    focus: FocusHandle,
+    bounds: Cell<Bounds<Pixels>>,
+}
+
+pub(super) struct Navigation {
+    rows: Vec<ResultRow>,
+    scroll: ScrollHandle,
+}
+
+impl Navigation {
+    pub(super) fn new(
+        epoch: usize,
+        count: usize,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Rc<Self> {
+        let page = gpui::ElementId::from(("settings-search-focus", epoch));
+        let state = window.use_keyed_state((page, count.to_string()), cx, |_, cx| {
+            Rc::new(Self {
+                scroll: scroll.clone(),
+                rows: (0..count)
+                    .map(|_| ResultRow {
+                        focus: cx.focus_handle().tab_stop(true),
+                        bounds: Cell::default(),
+                    })
+                    .collect(),
+            })
+        });
+        state.read(cx).clone()
+    }
+
+    pub(super) fn navigate(
+        &self,
+        key: &str,
+        input: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let from_input = input.is_focused(window);
+        let next = if from_input {
+            match key {
+                "down" => self.rows.first(),
+                "up" => self.rows.last(),
+                _ => return false,
+            }
+        } else {
+            let Some(index) = self
+                .rows
+                .iter()
+                .position(|row| row.focus.is_focused(window))
+            else {
+                return false;
+            };
+            match key {
+                "down" => self.rows.get(index + 1),
+                "up" => index.checked_sub(1).and_then(|i| self.rows.get(i)),
+                "home" => self.rows.first(),
+                "end" => self.rows.last(),
+                _ => return false,
+            }
+        };
+        let Some(row) = next else {
+            if !from_input {
+                input.focus(window, cx);
+            }
+            return !from_input;
+        };
+        row.focus.focus(window, cx);
+        let viewport = self.scroll.bounds();
+        let bounds = row.bounds.get();
+        let above = viewport.top() - bounds.top() + px(6.);
+        let below = viewport.bottom() - bounds.bottom() - px(6.);
+        if above > px(0.) || below < px(0.) {
+            let mut offset = self.scroll.offset();
+            offset.y += if above > px(0.) { above } else { below };
+            self.scroll.set_offset(offset);
+        }
+        true
+    }
+}
 
 fn highlighted(t: Theme, label: &str, words: &[&str]) -> StyledText {
     let style = HighlightStyle {
@@ -357,6 +449,8 @@ impl Workbench {
         &self,
         query_str: &str,
         results: &SearchResults,
+        navigation: &Rc<Navigation>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -389,17 +483,17 @@ impl Workbench {
                         div()
                             .mt(px(16.))
                             .text_size(px(t.ui))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(20. * t.ui_scale()))
+                            .font_weight(crate::ui::ui_medium(t))
                             .text_color(t.c("shell-strong"))
                             .child(t.setting("page.noMatch").replace("{{query}}", query)),
                     )
                     .child(
                         div()
                             .mt(px(4.))
-                            .max_w(px(430.))
+                            .max_w(px(430. * t.ui_scale()))
                             .text_size(px(t.ui))
-                            .line_height(px(20.))
+                            .line_height(px(20. * t.ui_scale()))
                             .text_color(t.c("shell-muted"))
                             .child(t.setting("page.noMatchHint")),
                     ),
@@ -416,6 +510,7 @@ impl Workbench {
         let lower = query.to_lowercase();
         let words: Vec<_> = lower.split_whitespace().collect();
         let mut first = true;
+        let mut ordinal = 0;
         for &section in ALL_SECTIONS {
             let size = results.per_section[section.index()];
             if size == 0 {
@@ -423,7 +518,15 @@ impl Workbench {
             }
             let heading = if first { first_group_head } else { group_head };
             first = false;
-            let mut group = card(t, false);
+            let id = gpui::ElementId::from(("settings-results", self.settings.scroll_epoch));
+            let hover = window.use_keyed_state((id, section.index().to_string()), cx, |_, _| {
+                Rc::new(ResultHover::default())
+            });
+            let hover = hover.read(cx).clone();
+            let mut group = card(t, false)
+                .id(("settings-result-group", section.index()))
+                .relative()
+                .child(hover.fill.layer(crate::ui::motion::Fill::Sidebar, t));
             for (position, (idx, hit)) in results
                 .hits
                 .iter()
@@ -447,27 +550,41 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(t.ui))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(20. * t.ui_scale()))
+                            .font_weight(crate::ui::text_medium(title))
                             .text_color(t.c("shell-strong"))
                             .child(highlighted(t, title, &words)),
                     )
                     .when(!desc.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_size(px(t.ui - 1.))
-                                .line_height(px(16.))
+                                .text_size(px(12. * t.ui_scale()))
+                                .line_height(px(16. * t.ui_scale()))
                                 .line_clamp(2)
                                 .text_color(t.c("shell-muted"))
                                 .child(highlighted(t, &desc, &words)),
                         )
                     });
+                let hover = hover.clone();
+                let over = hover.active.get() == Some(idx);
+                let index = ordinal;
+                ordinal += 1;
+                let nav = navigation.clone();
+                #[cfg(feature = "visual-tests")]
+                let target = format!("setting-result-{}", hit.row_id);
+                let result = row().on_children_prepainted(move |children, _, _| {
+                    if let Some(&rect) = children.first() {
+                        nav.rows[index].bounds.set(rect);
+                        #[cfg(feature = "visual-tests")]
+                        crate::visual_tests::record_target(&target, rect);
+                    }
+                });
                 group = group.child(
-                    crate::ui::test_target(row(), &format!("setting-result-{}", hit.row_id))
+                    result
                         .id(("settings-hit", idx))
                         .role(gpui::Role::Button)
                         .aria_label(title.to_owned())
-                        .focusable()
+                        .track_focus(&navigation.rows[index].focus)
                         .tab_stop(true)
                         .focus_visible(|s| s.bg(t.c("control-on-tint")))
                         .cursor_pointer()
@@ -475,12 +592,11 @@ impl Workbench {
                         .when(position != 0, |s| {
                             s.border_t(px(0.5)).border_color(t.c("border-subtle"))
                         })
-                        .min_h(px(60.))
+                        .min_h(px(60. * t.ui_scale()))
                         .py(px(10.))
                         .pl(px(16.))
                         .pr(px(12.))
                         .gap(px(12.))
-                        .group("settings-result")
                         .child(
                             div()
                                 .absolute()
@@ -488,10 +604,16 @@ impl Workbench {
                                 .right(px(4.))
                                 .top(px(3.))
                                 .bottom(px(3.))
-                                .rounded(px(9.))
-                                .group_hover("settings-result", |s| s.bg(t.c("shell-hover"))),
+                                .when(over, |d| d.child(hover.fill.target())),
                         )
+                        .on_hover(cx.listener(move |_, &over: &bool, _, cx| {
+                            if over || hover.active.get() == Some(idx) {
+                                hover.active.set(over.then_some(idx));
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.jump_to_setting(&hit, window, cx)
                         }))
                         .child(label)

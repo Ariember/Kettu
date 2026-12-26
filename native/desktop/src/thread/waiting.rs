@@ -132,7 +132,14 @@ impl Workbench {
         }
         if target.expanded {
             if reject && let Some(review) = &target.review {
-                self.change_choice(id, index, review, None, window, cx);
+                self.change_choice(
+                    id,
+                    index,
+                    review,
+                    crate::host::review::ChoiceAction::Toggle,
+                    window,
+                    cx,
+                );
             }
             return true;
         }

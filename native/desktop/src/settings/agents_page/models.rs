@@ -1,15 +1,20 @@
 //! Native menu anchors, groups and pinning for lightweight tasks and thought translation.
-use super::{AgentViewItem, LightModelPref, ThinkingModelPref, agent_mark, select_trigger_lead};
+use std::borrow::Cow;
+
+use super::{
+    AgentViewItem, LightModelPref, ThinkingModelPref, agent_mark, preview_models_for,
+    select_trigger_lead,
+};
 use crate::{
     Workbench,
     settings::select,
-    settings_live::{LightAgentModels, LightModelChoice},
+    settings_live::{LightAgentModels, LightModelChoice, LiveSettingsChoice},
     ui::{Theme, col, icon, row},
 };
 use gpui::{Context, Div, KeyDownEvent, Role, Stateful, Window, div, prelude::*, px};
 
 #[derive(Copy, Clone, PartialEq)]
-pub(super) enum Target {
+pub(in crate::settings) enum Target {
     Light,
     Thinking,
 }
@@ -138,6 +143,7 @@ pub(super) fn default_menu(
     let ask = t.setting("general.defaultAgent.askEachTime");
     let last = t.setting("general.defaultAgent.lastUsed");
     let mut selected = usize::from(use_last);
+    let mut enabled = vec![true; 2];
     let mut items = Vec::new();
     for (index, text) in [ask, last].into_iter().enumerate() {
         let active = current.is_none() && index == selected;
@@ -166,6 +172,7 @@ pub(super) fn default_menu(
         } else {
             None
         };
+        enabled.push(reason.is_none());
         let id = agent.id.clone();
         items.push(
             option(t, ("default-agent-item", index + 2), &agent.name, active)
@@ -183,15 +190,16 @@ pub(super) fn default_menu(
                 }),
         );
     }
-    select::menu(t, "agent-default-opt", items, selected, cx)
+    select::choices(t, "agent-default-opt", items, selected, enabled, cx)
 }
 
-pub(super) fn prepare(this: &mut Workbench, live: bool, cx: &mut Context<Workbench>) {
-    let open = this
-        .settings
-        .open_menu
-        .filter(|id| [Target::Light.trigger(), Target::Thinking.trigger()].contains(id));
-    let pinned = Target::Light.pinned(this).is_some() || Target::Thinking.pinned(this).is_some();
+pub(in crate::settings) fn prepare(
+    this: &mut Workbench,
+    target: Target,
+    cx: &mut Context<Workbench>,
+) {
+    let open = this.settings.open_menu.filter(|id| *id == target.trigger());
+    let pinned = target.pinned(this).is_some();
     let state = &mut this.live_settings.agents_extra.light;
     let changed = state.menu != open;
     if changed {
@@ -203,7 +211,7 @@ pub(super) fn prepare(this: &mut Workbench, live: bool, cx: &mut Context<Workben
     let read = changed && open.is_some();
     let initial =
         pinned && state.sources.is_none() && state.pending.is_none() && state.error.is_none();
-    if live && (read || initial) {
+    if this.live.is_some() && (read || initial) {
         this.read_light_models(read, cx);
     }
 }
@@ -217,8 +225,12 @@ fn show_agent(
     cx: &mut Context<Workbench>,
 ) {
     let state = &mut this.live_settings.agents_extra.light;
-    if state.agent.as_deref() != Some(id) || state.items.len() != count {
+    let changed = state.agent.as_deref() != Some(id) || state.items.len() != count;
+    // Keyboard activation can follow a preview opened by mouse hover.
+    if changed || focus.is_some() {
         state.owner = window.focused(cx);
+    }
+    if changed {
         state.agent = Some(id.to_owned());
         state.items = (0..count).map(|_| cx.focus_handle()).collect();
         state.scroll = gpui::ScrollHandle::new();
@@ -242,12 +254,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // In a single column, clicking Back moves focus off the model rows
+        // before the click handler runs. The source list is about to return.
+        let replacing = select::narrow_model_picker(self, window);
         let state = &mut self.live_settings.agents_extra.light;
         if state.agent.take().is_none() {
             return false;
         }
         if let Some(owner) = state.owner.take()
-            && state.items.iter().any(|handle| handle.is_focused(window))
+            && (replacing || state.items.iter().any(|handle| handle.is_focused(window)))
         {
             owner.focus(window, cx);
         }
@@ -266,17 +281,55 @@ fn model_title(model: &LightModelChoice) -> String {
     model.name.clone()
 }
 
-pub(super) fn trigger(
+struct PickerAgent<'a> {
+    id: &'a str,
+    name: &'a str,
+    disabled: bool,
+    can_be_light_task: bool,
+    models: Cow<'a, [LiveSettingsChoice]>,
+}
+
+// Both settings pages need the model choices, not the full agent detail cards.
+fn picker_agents(this: &Workbench) -> Vec<PickerAgent<'_>> {
+    if this.live.is_some() {
+        this.live_settings
+            .agents_overview
+            .iter()
+            .flat_map(|overview| &overview.agents)
+            .map(|agent| PickerAgent {
+                id: &agent.id,
+                name: &agent.name,
+                disabled: agent.disabled,
+                can_be_light_task: agent.can_be_light_task,
+                models: Cow::Borrowed(&agent.models),
+            })
+            .collect()
+    } else {
+        this.settings
+            .preview_agents
+            .iter()
+            .map(|agent| PickerAgent {
+                id: &agent.id,
+                name: &agent.name,
+                disabled: agent.disabled,
+                can_be_light_task: !agent.disabled,
+                models: Cow::Owned(preview_models_for(agent.harness_id)),
+            })
+            .collect()
+    }
+}
+
+pub(in crate::settings) fn trigger(
     this: &Workbench,
     target: Target,
-    agents: &[AgentViewItem],
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
     let mut warning = None;
     let (lead, text) = if let Some((agent_id, model)) = target.pinned(this) {
+        let agents = picker_agents(this);
         let info = agents.iter().find(|a| a.id == agent_id);
-        let name = info.map_or(agent_id, |a| &a.name);
+        let name = info.map_or(agent_id, |a| a.name);
         let state = &this.live_settings.agents_extra.light;
         let source = state
             .sources
@@ -339,34 +392,37 @@ pub(super) fn trigger(
         ))
 }
 
-fn sources(this: &Workbench, agents: &[AgentViewItem]) -> Vec<LightAgentModels> {
+fn sources<'a>(this: &'a Workbench, agents: &[PickerAgent<'_>]) -> Cow<'a, [LightAgentModels]> {
     if this.live.is_some() {
-        return this
-            .live_settings
-            .agents_extra
-            .light
-            .sources
-            .clone()
-            .unwrap_or_default();
+        return Cow::Borrowed(
+            this.live_settings
+                .agents_extra
+                .light
+                .sources
+                .as_deref()
+                .unwrap_or_default(),
+        );
     }
-    agents
-        .iter()
-        .filter(|a| a.can_be_light_task && !a.disabled)
-        .map(|a| LightAgentModels {
-            id: a.id.clone(),
-            failed: false,
-            models: a
-                .models
-                .iter()
-                .map(|model| LightModelChoice {
-                    id: model.id.clone(),
-                    name: model.name.clone(),
-                    group: None,
-                    provider: false,
-                })
-                .collect(),
-        })
-        .collect()
+    Cow::Owned(
+        agents
+            .iter()
+            .filter(|a| a.can_be_light_task && !a.disabled)
+            .map(|a| LightAgentModels {
+                id: a.id.to_owned(),
+                failed: false,
+                models: a
+                    .models
+                    .iter()
+                    .map(|model| LightModelChoice {
+                        id: model.id.clone(),
+                        name: model.name.clone(),
+                        group: None,
+                        provider: false,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    )
 }
 
 fn section(t: Theme, name: &str) -> Div {
@@ -377,17 +433,16 @@ fn section(t: Theme, name: &str) -> Div {
         .truncate()
 }
 
-pub(super) fn menu(
+pub(in crate::settings) fn menu(
     this: &Workbench,
     target: Target,
-    agents: &[AgentViewItem],
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
     let state = &this.live_settings.agents_extra.light;
-    // Match the point where select::menu_with_panel replaces the parent list.
-    let narrow = window.viewport_size().width < px(256. + 308. + 16.);
+    let agents = picker_agents(this);
+    let narrow = select::narrow_model_picker(this, window);
     let current = target.pinned(this);
     let mut selected = target.mode(this);
     let mut items = Vec::new();
@@ -411,7 +466,8 @@ pub(super) fn menu(
                 .child(col().min_w_0().flex_1().child(name).child(hint(t, detail))),
         );
     }
-    let list = sources(this, agents);
+    let mut enabled = vec![true; items.len()];
+    let list = sources(this, &agents);
     let waiting = state.pending.is_some();
     let hidden = if this.live.is_some() && state.sources.is_none() {
         Vec::new()
@@ -419,12 +475,13 @@ pub(super) fn menu(
         agents
             .iter()
             .filter(|a| !a.disabled && !list.iter().any(|s| s.id == a.id))
-            .map(|a| a.name.as_str())
+            .map(|a| a.name)
             .collect::<Vec<_>>()
     };
     let mut panel = None;
     if !list.is_empty() || !hidden.is_empty() || waiting || state.error.is_some() {
         let title = t.setting("general.lightModel.pinned");
+        enabled.push(false);
         items.push(
             col()
                 .id("agent-model-pinned")
@@ -439,6 +496,7 @@ pub(super) fn menu(
                 .error
                 .as_deref()
                 .unwrap_or(t.setting("general.lightModel.reading"));
+            enabled.push(false);
             items.push(div().id("agent-model-wait").px(px(8.)).py(px(4.)).child(
                 hint(t, text).when(state.error.is_some(), |el| el.text_color(t.c("danger"))),
             ));
@@ -448,16 +506,17 @@ pub(super) fn menu(
                     continue;
                 };
                 let active = current.is_some_and(|(id, _)| id == agent.id);
-                let open = state.agent.as_ref() == Some(&agent.id) && !source.models.is_empty();
+                enabled.push(!source.models.is_empty());
+                let open = state.agent.as_deref() == Some(agent.id) && !source.models.is_empty();
                 if open {
-                    panel = Some(model_panel(this, target, source, &agent.name, narrow, cx));
+                    panel = Some(model_panel(this, target, source, agent.name, narrow, cx));
                 }
                 if active {
                     selected = items.len();
                 }
-                let entry = option(t, ("agent-model-source", i), &agent.name, active)
-                    .child(agent_mark(&agent.id, 15., t))
-                    .child(label(&agent.name));
+                let entry = option(t, ("agent-model-source", i), agent.name, active)
+                    .child(agent_mark(agent.id, 15., t))
+                    .child(label(agent.name));
                 if source.models.is_empty() {
                     let text = if source.failed {
                         t.tr("Read failed", "读取失败")
@@ -476,7 +535,7 @@ pub(super) fn menu(
                     );
                     continue;
                 }
-                let id = agent.id.clone();
+                let id = agent.id.to_owned();
                 let hover = id.clone();
                 let key = id.clone();
                 let count = source.models.len();
@@ -510,6 +569,7 @@ pub(super) fn menu(
                 );
             }
             if !hidden.is_empty() {
+                enabled.push(false);
                 let note = t.setting("general.lightModel.hiddenAgentsNote");
                 let names = hidden.join(if t.zh { "、" } else { ", " });
                 let summary = t
@@ -531,7 +591,7 @@ pub(super) fn menu(
     } else {
         "agent-thinking-model-opt"
     };
-    select::menu_with_panel(t, id, items, selected, panel, cx)
+    select::menu_with_panel(t, id, items, selected, enabled, panel, cx)
 }
 
 fn menu_title(model: &LightModelChoice, show_group: bool) -> String {

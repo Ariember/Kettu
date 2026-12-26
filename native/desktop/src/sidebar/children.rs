@@ -5,7 +5,53 @@
 use std::collections::HashMap;
 
 use super::{rows, session_is_running};
-use crate::Session;
+use crate::{Session, Workbench};
+
+#[derive(Default)]
+pub(crate) struct HeaderChildren {
+    pub total: usize,
+    pub running: usize,
+    pub waiting: usize,
+    pub rows: Vec<usize>,
+}
+
+impl Workbench {
+    pub(crate) fn header_children(&self, index: usize, with_rows: bool) -> HeaderChildren {
+        let Some(parent) = self.sessions.get(index).filter(|s| s.session_available()) else {
+            return HeaderChildren::default();
+        };
+        let Some(key) = parent.live.session_key() else {
+            return HeaderChildren::default();
+        };
+        if !self.workspace_includes_local() {
+            return HeaderChildren::default();
+        }
+        direct_children(&self.sessions, key, with_rows)
+    }
+}
+
+// The header follows parent IDs, even for subagents and independently pinned sessions.
+fn direct_children(sessions: &[Session], key: &str, with_rows: bool) -> HeaderChildren {
+    let mut children = HeaderChildren::default();
+    for (i, child) in sessions.iter().enumerate() {
+        if child.live.parent_key() != Some(key)
+            || child.live.session_key().is_none_or(|id| id == key)
+            || !child.session_available()
+        {
+            continue;
+        }
+        children.total += 1;
+        children.running += usize::from(child.running);
+        children.waiting += usize::from(child.waiting);
+        if with_rows {
+            children.rows.push(i);
+        }
+    }
+    children
+        .rows
+        .sort_unstable_by_key(|&i| (sessions[i].started_at, sessions[i].live.session_key()));
+    children
+}
 
 /// Safety cap for nested rendering depth so malformed deep chains stay legible on narrow sidebars.
 pub(super) const MAX_TREE_DEPTH: usize = 6;
@@ -241,6 +287,33 @@ mod tests {
         );
         session.live.bind_test_hierarchy(key, parent, scratch);
         session
+    }
+
+    #[test]
+    fn header_children_only_include_direct_available_sessions_in_creation_order() {
+        let mut sessions = vec![
+            live_row("/a", "parent", Some("parent"), false),
+            live_row("/a", "first", Some("parent"), false),
+            live_row("/a", "grandchild", Some("first"), false),
+            live_row("/a", "archived", Some("parent"), false),
+            live_row("/a", "agent", Some("parent"), false),
+            live_row("/a", "last", Some("parent"), false),
+            live_row("/a", "orphan", Some("unknown"), false),
+        ];
+        sessions[3].archived = true;
+        sessions[4].live.source.origin = Some("subagent".to_owned());
+        for (child, at) in [(1, 10), (4, 20), (5, 20)] {
+            sessions[child].started_at =
+                Some(time::OffsetDateTime::from_unix_timestamp(at).unwrap());
+        }
+        sessions[1].running = true;
+        sessions[5].waiting = true;
+        let counts = direct_children(&sessions, "parent", false);
+        assert_eq!((counts.total, counts.running, counts.waiting), (3, 1, 1));
+        assert!(counts.rows.is_empty());
+        assert_eq!(direct_children(&sessions, "parent", true).rows, [1, 4, 5]);
+        assert_eq!(direct_children(&sessions, "first", true).rows, [2]);
+        assert!(direct_children(&sessions, "last", true).rows.is_empty());
     }
 
     #[test]

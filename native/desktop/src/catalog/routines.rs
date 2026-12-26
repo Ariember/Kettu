@@ -1,10 +1,11 @@
+mod card;
+use card::Action;
+mod controls;
 mod live;
 
 use gpui::prelude::*;
-use gpui::{
-    Animation, AnimationExt, AnyElement, Div, FontWeight, Stateful, WindowControlArea, div, px,
-};
-use std::time::Duration;
+use gpui::{AnyElement, BoxShadow, Div, FontWeight, Stateful, WindowControlArea, div, point, px};
+use std::{cell::Cell, time::Instant};
 
 use crate::Workbench;
 use crate::catalog::data::{
@@ -16,7 +17,11 @@ use crate::catalog::widgets::{
     kettu_textarea, status_pill, text_medium, thumb_shadow, toggle_switch, ui_medium,
 };
 use crate::catalog::{RoutineOwnerFilter, RoutineSubView, WorkflowEntryOrigin};
-use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
+use crate::ui::{
+    SCROLLBAR_WIDTH, Theme, col, icon,
+    motion::{Translate, Tween},
+    row, scrollbar, test_target,
+};
 
 const EXAMPLE_GAP: f32 = 12.;
 const EXAMPLE_INSET: f32 = 16.;
@@ -32,9 +37,8 @@ fn paired_insets(logical: f32, scale: f32) -> (gpui::Pixels, gpui::Pixels) {
     (start, css_px(logical * 2., scale) - start)
 }
 
-fn example_columns(content_width: f32) -> usize {
-    // repeat(auto-fill, minmax(260px, 1fr)) within the capped routines page.
-    ((content_width + EXAMPLE_GAP) / (260. + EXAMPLE_GAP))
+fn example_columns(content_width: f32, ui_scale: f32) -> usize {
+    ((content_width + EXAMPLE_GAP) / (260. * ui_scale + EXAMPLE_GAP))
         .floor()
         .clamp(1., 3.) as usize
 }
@@ -63,14 +67,24 @@ fn description_width(text: &str, width: f32, x_at: impl Fn(usize) -> f32) -> f32
 
 // .ui-as-rise in affect/app-shell.tsx. Each tile has the same duration;
 // the delay affects only its start time, never its layout or tab order.
-fn example_rise(index: usize) -> Animation {
-    const RISE_MS: u64 = 420;
-    let delay = index as u64 * 35;
-    let total = RISE_MS + delay;
-    let ease = gpui::ease_out_quint();
-    Animation::new(Duration::from_millis(total)).with_easing(move |progress| {
-        ease(((progress * total as f32 - delay as f32) / RISE_MS as f32).clamp(0., 1.))
-    })
+fn example_rise(index: usize, elapsed_ms: f32, reduced: bool) -> f32 {
+    if reduced {
+        return 1.;
+    }
+    let progress = (elapsed_ms - index as f32 * 35.) / 420.;
+    crate::shell::glide::bezier(progress, [0.22, 1., 0.36, 1.])
+}
+
+struct ExampleMotion {
+    entered: Instant,
+    focus: gpui::FocusHandle,
+    hover: Cell<bool>,
+    use_alpha: Cell<Tween<1>>,
+    shadow: Cell<Tween<1>>,
+}
+
+fn focus_shadow(t: Theme) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color")).spread_radius(px(2.))]
 }
 
 impl Workbench {
@@ -144,7 +158,7 @@ impl Workbench {
             (32., 46., 56.)
         };
         let empty = self.catalog.routines.is_empty();
-        let ex_cols = example_columns(avail.min(960.) - pad_x * 2.);
+        let ex_cols = example_columns(avail.min(960.) - pad_x * 2., t.ui_scale());
         let page_title = t.tr("Routines", "定时任务");
 
         // Examples are available in both an empty workspace and the demo.
@@ -154,16 +168,16 @@ impl Workbench {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(if small { 20. } else { 24. }))
-                        .line_height(px(if small { 26. } else { 32. }))
+                        .text_size(px((if small { 20. } else { 24. }) * t.ui_scale()))
+                        .line_height(px((if small { 26. } else { 32. }) * t.ui_scale()))
                         .font_weight(text_medium(page_title))
                         .text_color(t.c("shell-strong"))
                         .child(page_title),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
+                        .text_size(px(t.ui))
+                        .line_height(px(20. * t.ui_scale()))
                         .text_color(t.c("shell-text"))
                         .child(t.tr(
                             "Agent tasks that run on a schedule, inside the permissions you give them.",
@@ -172,7 +186,7 @@ impl Workbench {
                 );
 
             let empty_card = self.render_routines_empty_card(t, window, cx);
-            let examples_block = self.render_examples_grid(ex_cols, scale, cx);
+            let examples_block = self.render_examples_grid(ex_cols, window, cx);
 
             return page(
                 col()
@@ -202,6 +216,63 @@ impl Workbench {
             .map(|s| s.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
 
+        let filtered: Vec<usize> = self
+            .catalog
+            .routines
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| match filter {
+                RoutineOwnerFilter::All => true,
+                RoutineOwnerFilter::Standalone => r.bot_owner.is_none(),
+                RoutineOwnerFilter::Bot => r.bot_owner.is_some(),
+            })
+            .filter(|(_, r)| {
+                query.is_empty()
+                    || r.name_en.to_lowercase().contains(&query)
+                    || r.name_zh.to_lowercase().contains(&query)
+                    || r.prompt_en.to_lowercase().contains(&query)
+                    || r.prompt_zh.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        let no_matches = filtered.is_empty();
+        let searching = !query.is_empty();
+        let (enabled, disabled) = filtered
+            .into_iter()
+            .partition(|&index| self.catalog.routines[index].enabled);
+        card::Grid {
+            width,
+            height,
+            pad_x,
+            pad_top: css_px(pad_top, scale),
+            pad_bottom,
+            enabled,
+            disabled,
+            confirming: false,
+        }
+        .render(
+            t,
+            window,
+            cx,
+            move |app, window, cx| app.routine_header(no_matches, searching, ex_cols, window, cx),
+            |app, index, navigation, window, cx| {
+                app.render_routine_row(&app.catalog.routines[index], navigation, window, cx)
+            },
+        )
+    }
+
+    fn routine_header(
+        &self,
+        no_matches: bool,
+        searching: bool,
+        ex_cols: usize,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let page_title = t.tr("Routines", "定时任务");
+        let filter = self.catalog.routine_filter;
         let all_count = self.catalog.routines.len();
         let standalone_count = self
             .catalog
@@ -216,28 +287,6 @@ impl Workbench {
             .iter()
             .filter(|r| r.has_unseen())
             .count();
-
-        let filtered: Vec<RoutineItem> = self
-            .catalog
-            .routines
-            .iter()
-            .filter(|r| match filter {
-                RoutineOwnerFilter::All => true,
-                RoutineOwnerFilter::Standalone => r.bot_owner.is_none(),
-                RoutineOwnerFilter::Bot => r.bot_owner.is_some(),
-            })
-            .filter(|r| {
-                query.is_empty()
-                    || r.name_en.to_lowercase().contains(&query)
-                    || r.name_zh.to_lowercase().contains(&query)
-                    || r.prompt_en.to_lowercase().contains(&query)
-                    || r.prompt_zh.to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
-
-        let on_list: Vec<RoutineItem> = filtered.iter().filter(|r| r.enabled).cloned().collect();
-        let off_list: Vec<RoutineItem> = filtered.iter().filter(|r| !r.enabled).cloned().collect();
 
         let search_box = self
             .catalog
@@ -275,8 +324,8 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
+                            .text_size(px(t.ui))
+                            .line_height(px(20. * t.ui_scale()))
                             .text_color(t.c("shell-text"))
                             .child(t.tr(
                                 "Agent tasks that run on a schedule, inside the permissions you give them.",
@@ -361,180 +410,25 @@ impl Workbench {
             .justify_between()
             .flex_wrap()
             .gap(px(10.))
-            .child(
-                row()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(8.))
-                    .bg(t.c("segment-track"))
-                    .border_1()
-                    .border_color(t.c("segment-track-border"))
-                    .children(
-                        [
-                            (RoutineOwnerFilter::All, t.tr("All", "全部"), all_count),
-                            (
-                                RoutineOwnerFilter::Standalone,
-                                t.tr("Standalone", "独立任务"),
-                                standalone_count,
-                            ),
-                            (
-                                RoutineOwnerFilter::Bot,
-                                t.tr("Bot routines", "Bot 定时任务"),
-                                bot_count,
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(f, label, cnt)| {
-                            let active = filter == f;
-                            row()
-                                .id(("rt-owner-seg", f as usize))
-                                .role(gpui::Role::Tab)
-                                .aria_label(label)
-                                .h(px(26.))
-                                .px(px(11.))
-                                .gap(px(5.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                                .when(active, |el| {
-                                    el.bg(t.c("segment-thumb"))
-                                        .border_1()
-                                        .border_color(t.c("segment-thumb-border"))
-                                        .shadow(thumb_shadow(t))
-                                })
-                                .text_size(px(12.5))
-                                .font_weight(ui_medium(t))
-                                .text_color(if active {
-                                    t.c("segment-text-active")
-                                } else {
-                                    t.c("segment-text")
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.catalog.routine_filter = f;
-                                    cx.notify();
-                                }))
-                                .child(label)
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.c("shell-faint"))
-                                        .child(cnt.to_string()),
-                                )
-                        }),
-                    ),
-            )
+            .child(self.routine_owner_tabs(
+                filter,
+                [all_count, standalone_count, bot_count],
+                window,
+                cx,
+            ))
             .when_some(search_box, |el, sb| el.child(sb));
 
-        let mut content = col()
-            .w_full()
-            .max_w(px(960.))
-            .mx_auto()
-            .px(px(pad_x))
-            .pt(css_px(pad_top, scale))
-            .pb(px(pad_bottom))
-            .gap(px(18.))
-            .child(head)
-            .child(filter_bar);
+        let mut content = col().w_full().gap(px(18.)).child(head).child(filter_bar);
 
         if self.catalog.show_routine_examples {
-            content = content.child(self.render_examples_grid(ex_cols, scale, cx));
+            content = content.child(self.render_examples_grid(ex_cols, window, cx));
         }
 
-        if filtered.is_empty() {
-            content = content.child(
-                card_surface(t)
-                    .items_center()
-                    .py(px(28.))
-                    .px(px(20.))
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("shell-ink"))
-                            .child(t.tr("No matching routines", "没有匹配的定时任务")),
-                    ),
-            );
+        if no_matches {
+            content = content.child(controls::no_matches(filter, searching, t));
         }
 
-        if !on_list.is_empty() {
-            content = content.child(
-                col()
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(t.tr("On", "开启")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(on_list.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        card_surface(t).overflow_hidden().children(
-                            on_list
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, r)| self.render_routine_row(r, idx > 0, cx)),
-                        ),
-                    ),
-            );
-        }
-
-        if !off_list.is_empty() {
-            content = content.child(
-                col()
-                    .mt(px(6.))
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(t.tr("Off", "关闭")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(off_list.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        card_surface(t).overflow_hidden().children(
-                            off_list
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, r)| self.render_routine_row(r, idx > 0, cx)),
-                        ),
-                    ),
-            );
-        }
-
-        content = content.child(
-            div()
-                .text_size(px(12.))
-                .text_color(t.c("text-tertiary"))
-                .child(t.tr(
-                    "Routines run only while Kettu is open. They pause when an agent has less than 10% of a plan limit left.",
-                    "定时任务只在 Kettu 打开时运行。智能体距离套餐限额不到 10% 时，定时任务会暂停。",
-                )),
-        );
-
-        page(content)
+        content
     }
 
     fn render_routines_empty_card(
@@ -548,13 +442,13 @@ impl Workbench {
             "定时任务在 Kettu 打开时按计划把提示词发给智能体，每次运行都在一个单独的会话里。",
         );
         let mut run = window.text_style().to_run(description.len());
-        run.font.family = self.settings.ui_family().into();
+        run.font = self.settings.ui_font();
         let line = window
             .text_system()
-            .shape_line(description.into(), px(13.), &[run], None);
-        let wrap = description_width(description, line.width / px(1.), |i| {
-            line.x_for_index(i) / px(1.)
-        });
+            .shape_line(description.into(), px(t.ui), &[run], None);
+        let wrap = description_width(description, line.width / px(t.ui_scale()), |i| {
+            line.x_for_index(i) / px(t.ui_scale())
+        }) * t.ui_scale();
         let scale = window.scale_factor();
         let (title_gap, button_gap) = paired_insets(18., scale);
         let mut week_dots = div().relative().w(px(106.)).h(css_px(46., scale));
@@ -595,8 +489,8 @@ impl Workbench {
             .child(
                 div()
                     .mt(title_gap)
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(px(t.ui))
+                    .line_height(px(20. * t.ui_scale()))
                     .font_weight(ui_medium(t))
                     .text_color(t.c("shell-strong"))
                     .child(t.tr("No routines yet", "还没有定时任务")),
@@ -608,32 +502,47 @@ impl Workbench {
                     .w_full()
                     .max_w(px(wrap))
                     .text_center()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(px(t.ui))
+                    .line_height(px(20. * t.ui_scale()))
                     .text_color(t.c("shell-muted"))
                     .child(description),
             )
             .child(
                 button_base(
-                    "rt-empty-new-btn",
+                    if self.live.is_some() {
+                        "live-rt-empty-new-btn"
+                    } else {
+                        "rt-empty-new-btn"
+                    },
                     t.tr("New routine", "新建定时任务"),
                     Some("PlusSignIcon"),
                     BtnVariant::Primary,
                     BtnSize::Md,
                     t,
                 )
-                .h(px(28.))
+                .h(px(28. * t.ui_scale()))
                 .px(px(10.))
                 .gap(px(6.))
                 .rounded(px(6.))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.start_new_routine_draft(None, window, cx);
+                    if this.live.is_some() {
+                        this.start_live_new_routine_draft(None, window, cx);
+                    } else {
+                        this.start_new_routine_draft(None, window, cx);
+                    }
                 })),
             )
     }
 
-    fn render_examples_grid(&self, cols: usize, scale: f32, cx: &mut gpui::Context<Self>) -> Div {
+    fn render_examples_grid(
+        &self,
+        cols: usize,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
         let t = self.theme;
+        let scale = window.scale_factor();
+        let now = Instant::now();
         let examples = routine_examples();
         let (top, bottom) = paired_insets(14., scale);
         let mut grid = col().mt(px(EXAMPLE_GAP)).gap(px(EXAMPLE_GAP));
@@ -653,12 +562,52 @@ impl Workbench {
                     ex.perm_level.title(t).to_string()
                 };
 
-                let card = col()
-                    .id(gpui::SharedString::from(format!("rt-ex-{}", ex.id)))
+                let index = row_index * cols + column;
+                let state =
+                    window.use_keyed_state(("routine-example-state", index), cx, |_, cx| {
+                        ExampleMotion {
+                            entered: now,
+                            focus: cx.focus_handle(),
+                            hover: Cell::new(false),
+                            use_alpha: Cell::new(Tween::new([0.], now)),
+                            shadow: Cell::new(Tween::new([0.], now)),
+                        }
+                    });
+                let motion = state.read(cx);
+                let progress = example_rise(
+                    index,
+                    now.saturating_duration_since(motion.entered).as_secs_f32() * 1000.,
+                    t.reduce_motion,
+                );
+                let over = motion.hover.get();
+                let focused = motion.focus.is_focused(window) && window.last_input_was_keyboard();
+                let sample = |state: &Cell<Tween<1>>, show, duration| {
+                    let mut tween = state.get();
+                    let result = tween.sample(
+                        [if show { 1. } else { 0. }],
+                        now,
+                        duration,
+                        [0.25, 0.1, 0.25, 1.],
+                        t.reduce_motion,
+                    );
+                    state.set(tween);
+                    result
+                };
+                let ([alpha], revealing) = sample(&motion.use_alpha, over || focused, 140.);
+                let ([lift], lifting) = sample(&motion.shadow, over, 160.);
+                if progress < 1. || revealing || lifting {
+                    window.request_animation_frame();
+                }
+                let id = if self.live.is_some() {
+                    format!("live-rt-ex-{ex_id}")
+                } else {
+                    format!("rt-ex-{ex_id}")
+                };
+                let card = test_target(col(), &id)
+                    .id(gpui::SharedString::from(id))
                     .role(gpui::Role::Button)
                     .aria_label(action)
                     .aria_description(t.tr(ex.prompt_en, ex.prompt_zh))
-                    .group("routine-example")
                     .relative()
                     .flex_1()
                     .min_w_0()
@@ -668,27 +617,37 @@ impl Workbench {
                     .gap(px(12.)) // 6px flex gap plus the badges' 6px top margin.
                     .rounded(px(12.))
                     .bg(t.c("shell-card"))
-                    .shadow(catalog_card_shadow(t, false))
+                    .shadow(super::widgets::card_hover_shadow(t, lift))
                     .cursor_pointer()
-                    .focusable()
+                    .track_focus(&motion.focus)
                     .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .hover(move |s| s.shadow(catalog_card_shadow(t, true)))
+                    .focus_visible(move |s| s.shadow(focus_shadow(t)))
+                    .on_hover(cx.listener(move |_, &hover: &bool, _, cx| {
+                        state.read(cx).hover.set(hover);
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_new_routine_from_example(ex_id, window, cx);
+                        if this.live.is_some() {
+                            if let Some(example) =
+                                routine_examples().into_iter().find(|e| e.id == ex_id)
+                            {
+                                this.start_live_routine_from_example(&example, window, cx);
+                            }
+                        } else {
+                            this.start_new_routine_from_example(ex_id, window, cx);
+                        }
                     }))
                     .child(
                         row()
                             .absolute()
                             .right(px(14.))
                             .top(px(14.))
-                            .h(px(20.))
+                            .h(px(20. * t.ui_scale()))
                             .gap(px(2.))
-                            .text_size(px(12.))
+                            .text_size(px(12. * t.ui_scale()))
                             .font_weight(ui_medium(t))
                             .text_color(t.c("shell-ink"))
-                            .opacity(0.)
-                            .group_hover("routine-example", |s| s.opacity(1.))
+                            .opacity(alpha)
                             .child(t.tr("Use", "使用"))
                             .child(icon("ArrowRight01Icon", 13., t.c("shell-ink"))),
                     )
@@ -697,10 +656,10 @@ impl Workbench {
                             .gap(css_px(6., scale))
                             .child(
                                 div()
-                                    .mr(px(48.))
+                                    .mr(px(48. * t.ui_scale()))
                                     .truncate()
-                                    .text_size(px(13.))
-                                    .line_height(px(20.))
+                                    .text_size(px(t.ui))
+                                    .line_height(px(20. * t.ui_scale()))
                                     .font_weight(text_medium(ex_title))
                                     .text_color(t.c("shell-strong"))
                                     .child(ex_title),
@@ -710,8 +669,8 @@ impl Workbench {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .line_clamp(2)
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.))
+                                    .text_size(px(12.5 * t.ui_scale()))
+                                    .line_height(px(18. * t.ui_scale()))
                                     .text_color(t.c("shell-muted"))
                                     .child(t.tr(ex.prompt_en, ex.prompt_zh)),
                             ),
@@ -723,14 +682,14 @@ impl Workbench {
                             .child(
                                 row()
                                     .flex_none()
-                                    .h(px(20.))
+                                    .h(px(20. * t.ui_scale()))
                                     .px(px(7.))
                                     .gap(px(4.))
                                     .rounded(px(999.))
                                     .bg(t.c("shell-chip"))
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.5 * t.ui_scale()))
                                     .font_weight(ui_medium(t))
-                                    .line_height(px(18.))
+                                    .line_height(px(18. * t.ui_scale()))
                                     .text_color(t.c("shell-muted"))
                                     .whitespace_nowrap()
                                     .child(icon("Calendar03Icon", 12., t.c("shell-muted")))
@@ -739,28 +698,22 @@ impl Workbench {
                             .child(
                                 row()
                                     .flex_none()
-                                    .h(px(20.))
+                                    .h(px(20. * t.ui_scale()))
                                     .px(px(7.))
                                     .rounded(px(999.))
                                     .bg(t.c("shell-chip"))
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.5 * t.ui_scale()))
                                     .font_weight(ui_medium(t))
-                                    .line_height(px(18.))
+                                    .line_height(px(18. * t.ui_scale()))
                                     .text_color(t.c("shell-muted"))
                                     .whitespace_nowrap()
                                     .child(perm_text),
                             ),
                     );
-                line = if t.reduce_motion {
-                    line.child(card)
-                } else {
-                    let index = row_index * cols + column;
-                    line.child(card.with_animation(
-                        ("routine-example-rise", index),
-                        example_rise(index),
-                        |el, progress| el.top(px((1. - progress) * 8.)).opacity(progress),
-                    ))
-                };
+                line = line.child(Translate {
+                    offset: point(px(0.), px((1. - progress) * 8.)),
+                    child: card.opacity(progress).into_any_element(),
+                });
             }
             for _ in chunk.len()..cols {
                 line = line.child(div().flex_1().min_w_0().px(px(EXAMPLE_INSET)));
@@ -772,8 +725,8 @@ impl Workbench {
             .w_full()
             .child(
                 div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(px(11. * t.ui_scale()))
+                    .line_height(px(16. * t.ui_scale()))
                     .font_weight(ui_medium(t))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr("START FROM AN EXAMPLE", "从示例开始")),
@@ -782,8 +735,8 @@ impl Workbench {
                 div()
                     .mx(px(2.))
                     .mt(px(4.))
-                    .text_size(px(12.5))
-                    .line_height(css_px(18., scale))
+                    .text_size(px(12.5 * t.ui_scale()))
+                    .line_height(css_px(18. * t.ui_scale(), scale))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
                         "Opens New routine with these filled in. Nothing runs until you create it.",
@@ -796,7 +749,8 @@ impl Workbench {
     fn render_routine_row(
         &self,
         r: &RoutineItem,
-        has_top_border: bool,
+        navigation: &card::Navigation,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
@@ -805,18 +759,6 @@ impl Workbench {
         let id_dup = r.id.clone();
         let id_toggle = r.id.clone();
         let title_notice = r.name(t).to_string();
-
-        let row_bg = match r.state {
-            RoutineRowState::WaitingApproval if r.enabled => Some(t.c("tone-amber-fill")),
-            RoutineRowState::UnseenFailed if r.enabled => Some(t.c("tone-red-fill")),
-            _ => None,
-        };
-        let left_accent = match r.state {
-            RoutineRowState::WaitingApproval if r.enabled => Some(t.c("tone-amber-dot")),
-            RoutineRowState::UnseenFailed if r.enabled => Some(t.c("tone-red")),
-            RoutineRowState::UnseenDone if r.enabled => Some(t.c("control-on")),
-            _ => None,
-        };
 
         let badge = match r.state {
             RoutineRowState::WaitingApproval if r.enabled => Some(status_pill(
@@ -844,224 +786,101 @@ impl Workbench {
             None
         };
 
-        col()
-            .id(gpui::SharedString::from(format!("rt-row-{}", r.id)))
-            .role(gpui::Role::Button)
-            .aria_label(title_notice.clone())
-            .w_full()
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(5.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-            .when(has_top_border, |el| {
-                el.border_t_1().border_color(t.c("border-subtle"))
-            })
-            .when_some(row_bg, |el, bg| el.bg(bg))
-            .when_some(left_accent, |el, ac| el.border_l_2().border_color(ac))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_routine_detail(&id_open, window, cx);
-            }))
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(8.))
-                            .when(!r.enabled, |el| el.opacity(0.58))
-                            .when(r.has_unseen() && r.enabled, |el| {
-                                el.child(div().w(px(7.)).h(px(7.)).rounded(px(999.)).bg(
-                                    if r.state == RoutineRowState::UnseenFailed {
-                                        t.c("tone-red")
-                                    } else {
-                                        t.c("control-on")
-                                    },
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(text_medium(&title_notice))
-                                    .text_color(t.c("shell-strong"))
-                                    .child(r.name(t).to_string()),
-                            )
-                            .when_some(badge, |el, b| el.child(b)),
-                    )
-                    .child(
-                        row()
-                            .flex_none()
-                            .gap(px(6.))
-                            .when(r.has_unseen(), |el| {
-                                el.child(
-                                    button_base(
-                                        gpui::SharedString::from(format!("rt-read-{}", r.id)),
-                                        t.tr("Mark read", "标为已读"),
-                                        Some("Tick02Icon"),
-                                        BtnVariant::Secondary,
-                                        BtnSize::Sm,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(target) = this
-                                                .catalog
-                                                .routines
-                                                .iter_mut()
-                                                .find(|x| x.id == id_read)
-                                            {
-                                                target.state = RoutineRowState::Scheduled;
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
-                            .when_some(matched_session_idx, |el, sidx| {
-                                el.child(
-                                    button_base(
-                                        gpui::SharedString::from(format!("rt-ses-{}", r.id)),
-                                        t.tr("Open session", "查看会话"),
-                                        Some("ArrowUpRight01Icon"),
-                                        BtnVariant::Secondary,
-                                        BtnSize::Sm,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_session(sidx, window, cx);
-                                        },
-                                    )),
-                                )
-                            })
-                            .child(
-                                button_base(
-                                    gpui::SharedString::from(format!("rt-run-{}", r.id)),
-                                    t.tr("Run now", "立即运行"),
-                                    Some("PlayIcon"),
-                                    BtnVariant::Secondary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.report_routine_host_unavailable(&title_notice, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                button_base(
-                                    gpui::SharedString::from(format!("rt-dup-{}", r.id)),
-                                    t.tr("Duplicate", "复制"),
-                                    Some("Copy01Icon"),
-                                    BtnVariant::Secondary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.start_new_routine_draft(Some(&id_dup), window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                toggle_switch(
-                                    gpui::SharedString::from(format!("rt-sw-{}", r.id)),
-                                    r.enabled,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(target) = this
-                                            .catalog
-                                            .routines
-                                            .iter_mut()
-                                            .find(|x| x.id == id_toggle)
-                                        {
-                                            target.enabled = !target.enabled;
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
+        let mut actions = Vec::new();
+        if r.has_unseen() {
+            actions.push(Action::new(
+                t.tr("Mark read", "标为已读"),
+                "Tick02Icon",
+                move |this, _, cx| {
+                    if let Some(target) = this.catalog.routines.iter_mut().find(|x| x.id == id_read)
+                    {
+                        target.state = RoutineRowState::Scheduled;
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        if let Some(index) = matched_session_idx {
+            actions.push(Action::new(
+                t.tr("Open session", "查看会话"),
+                "ArrowUpRight01Icon",
+                move |this, window, cx| this.open_session(index, window, cx),
+            ));
+        }
+        actions.push(Action::new(
+            t.tr("Duplicate", "复制"),
+            "Copy01Icon",
+            move |this, window, cx| this.start_new_routine_draft(Some(&id_dup), window, cx),
+        ));
+        let owner = r.bot_owner.map(|(name, _)| name).unwrap_or(r.agent_label);
+        let project = if r.bot_owner.is_some() {
+            r.project.clone()
+        } else {
+            Some(
+                r.project
+                    .clone()
+                    .unwrap_or_else(|| t.tr("No project", "无项目").to_owned()),
             )
-            .child(
-                col()
-                    .gap(px(4.))
-                    .when(!r.enabled, |el| el.opacity(0.58))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(r.prompt(t).to_string()),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(t.c("text-secondary"))
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(icon("Calendar03Icon", 13., t.c("text-tertiary")))
-                                    .child(r.schedule.display(t)),
-                            )
-                            .child("·")
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(icon("FolderMark", 13., t.c("text-tertiary")))
-                                    .child(r.project.clone().unwrap_or_else(|| {
-                                        t.tr("No project", "无项目").to_string()
-                                    })),
-                            )
-                            .child("·")
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(icon(r.agent_mark, 13., t.c("shell-ink")))
-                                    .child(r.agent_label),
-                            )
-                            .when_some(r.bot_owner, |el, (bname, bhandle)| {
-                                el.child("·").child(
-                                    row()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .gap(px(4.))
-                                        .rounded(px(999.))
-                                        .bg(t.c("bg-subtle"))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(bname)
-                                        .child(
-                                            div()
-                                                .text_color(t.c("text-tertiary"))
-                                                .child(format!("@{}", bhandle)),
-                                        ),
-                                )
-                            })
-                            .child("·")
-                            .child(div().text_color(t.c("text-tertiary")).child(if r.enabled {
-                                format!("{}: {}", t.tr("Next", "下次"), t.tr(r.next_en, r.next_zh))
-                            } else {
-                                t.tr("Off", "已关闭").to_string()
-                            })),
-                    ),
+        };
+        let last = r.runs.first().map(|run| {
+            let outcome = match run.outcome {
+                RunOutcomeKind::Succeeded => t.tr("Succeeded", "成功"),
+                RunOutcomeKind::Failed => t.tr("Failed", "失败"),
+                RunOutcomeKind::Waiting => t.tr("Waiting", "等待中"),
+                RunOutcomeKind::Skipped => t.tr("Skipped", "已跳过"),
+            };
+            (
+                format!("{} · {}", outcome, t.tr(run.when_en, run.when_zh)),
+                t.tr(run.summary_en, run.summary_zh).to_string(),
             )
+        });
+        card::Card {
+            id: format!("rt-row-{}", r.id),
+            name: title_notice.clone(),
+            prompt: r.prompt(t).to_owned(),
+            mark: r.agent_mark,
+            owner: div()
+                .min_w_0()
+                .truncate()
+                .font_weight(text_medium(owner))
+                .child(owner)
+                .into_any_element(),
+            project,
+            enabled: r.enabled,
+            schedule: r.schedule.display(t),
+            next: if r.enabled {
+                t.tr(r.next_en, r.next_zh)
+            } else {
+                t.tr("Off", "已关闭")
+            }
+            .to_owned(),
+            last,
+            badge,
+            toggle: toggle_switch(
+                gpui::SharedString::from(format!("rt-sw-{}", r.id)),
+                r.enabled,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(target) = this.catalog.routines.iter_mut().find(|x| x.id == id_toggle) {
+                    target.enabled = !target.enabled;
+                }
+                cx.notify();
+            })),
+            open: Action::new(
+                t.tr("Open", "打开"),
+                "ArrowUpRight01Icon",
+                move |this, window, cx| this.open_routine_detail(&id_open, window, cx),
+            ),
+            main: Action::new(
+                t.tr("Run now", "立即运行"),
+                "PlayIcon",
+                move |this, _, cx| this.report_routine_host_unavailable(&title_notice, cx),
+            ),
+            actions,
+        }
+        .render(t, navigation, window, cx)
     }
 
     fn render_routine_editor(
@@ -2528,8 +2347,19 @@ mod tests {
             (804., 3),
             (896., 3),
         ] {
-            assert_eq!(example_columns(width), expected, "width {width}");
+            assert_eq!(example_columns(width, 1.), expected, "width {width}");
         }
+        assert_eq!(example_columns(896., 1.25), 2);
+        assert_eq!(example_columns(650., 1.5), 1);
+    }
+
+    #[test]
+    fn routine_examples_stagger_by_index_and_skip_motion_when_requested() {
+        assert_eq!(example_rise(0, 0., false), 0.);
+        assert_eq!(example_rise(5, 175., false), 0.);
+        assert_eq!(example_rise(0, 90., false), example_rise(5, 265., false));
+        assert_eq!(example_rise(5, 595., false), 1.);
+        assert_eq!(example_rise(5, 0., true), 1.);
     }
 
     #[test]

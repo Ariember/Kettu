@@ -13,6 +13,28 @@ use forms::{Answer, note_text};
 pub(crate) use forms::{FieldKind, Question, Reply};
 use questions::Steps;
 
+// Number keys and the compact scope switch select an answer for review.
+// Only activating a named option can take its explicit one-click action.
+#[derive(Clone, Copy)]
+pub(crate) enum ChoiceAction {
+    Toggle,
+    Select(usize),
+    Activate(usize),
+}
+
+impl ChoiceAction {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::Toggle => None,
+            Self::Select(i) | Self::Activate(i) => Some(i),
+        }
+    }
+
+    fn submits(self, review: &Review) -> bool {
+        matches!(self, Self::Activate(i) if review.direct_choice_allowed(i))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Outcome {
@@ -577,7 +599,7 @@ impl Workbench {
         id: usize,
         index: usize,
         painted: &Arc<Review>,
-        choice: Option<usize>,
+        action: ChoiceAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -587,6 +609,7 @@ impl Workbench {
         if painted.structured() || painted.is_authorization() {
             return;
         }
+        let choice = action.index();
         if let Some(i) = choice
             && !painted
                 .options
@@ -604,7 +627,7 @@ impl Workbench {
         };
         if let Some(i) = choice {
             let option = &painted.options[i];
-            let direct_submit = painted.direct_choice_allowed(i);
+            let direct_submit = action.submits(painted);
             let allow = option.grants();
             state.selected = Some(i);
             state.expanded = false;
@@ -1419,6 +1442,14 @@ mod tests {
         assert!(regular.direct_choice_allowed(1));
         assert!(regular.direct_choice_allowed(2));
         assert!(!regular.direct_choice_allowed(3));
+        for i in 0..regular.options.len() {
+            assert!(!ChoiceAction::Select(i).submits(&regular));
+            assert_eq!(
+                ChoiceAction::Activate(i).submits(&regular),
+                regular.direct_choice_allowed(i)
+            );
+        }
+        assert!(!ChoiceAction::Toggle.submits(&regular));
 
         // Destructive requests submit AllowOnce/RejectOnce directly (1 click),
         // while never allowing 1-click AllowAlways or note options.
@@ -1434,6 +1465,8 @@ mod tests {
             ]
         }));
         assert!(!destructive.direct_choice_allowed(0));
+        assert!(!ChoiceAction::Select(0).submits(&destructive));
+        assert!(!ChoiceAction::Activate(0).submits(&destructive));
         assert!(destructive.direct_choice_allowed(1));
         assert!(destructive.direct_choice_allowed(2));
         assert!(!destructive.direct_choice_allowed(3));

@@ -13,7 +13,10 @@ pub(super) const CONTACT_EMAIL: &str = "hello@kettu.sh";
 pub(super) const SOURCE_URL: &str = "https://github.com/Ariember/Kettu";
 pub(super) const GITHUB_CLI_URL: &str = "https://cli.github.com";
 pub(super) const RELEASES_URL: &str = "https://github.com/Ariember/Kettu/releases";
-pub(super) const NEW_ISSUE_URL: &str = "https://github.com/Ariember/Kettu/issues/new/choose";
+pub(super) const BUG_ISSUE_URL: &str =
+    "https://github.com/Ariember/Kettu/issues/new?template=bug.yml";
+pub(super) const FEATURE_ISSUE_URL: &str =
+    "https://github.com/Ariember/Kettu/issues/new?template=feature.yml";
 pub(super) const X_URL: &str = "https://x.com/KettuAI";
 pub(super) const WECHAT_URL: &str = "https://www.kettu.sh/community/";
 pub(super) const WECHAT_URL_ZH: &str = "https://www.kettu.sh/zh-CN/community/";
@@ -35,7 +38,8 @@ const ALLOWED_PUBLIC_URLS: &[&str] = &[
     SOURCE_URL,
     GITHUB_CLI_URL,
     RELEASES_URL,
-    NEW_ISSUE_URL,
+    BUG_ISSUE_URL,
+    FEATURE_ISSUE_URL,
     X_URL,
     WECHAT_URL,
     WECHAT_URL_ZH,
@@ -267,7 +271,8 @@ mod tests {
             SOURCE_URL,
             GITHUB_CLI_URL,
             RELEASES_URL,
-            NEW_ISSUE_URL,
+            BUG_ISSUE_URL,
+            FEATURE_ISSUE_URL,
             X_URL,
             WECHAT_URL,
             WECHAT_URL_ZH,

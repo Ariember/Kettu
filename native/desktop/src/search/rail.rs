@@ -1,10 +1,16 @@
 //! The thread margin follows the loaded prompts. Full text search and older
 //! history stay in the outline card so scrolling never has to index message text.
-use std::{ops::Range, time::Duration};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseMoveEvent, Role, Task,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseButton, MouseMoveEvent, Rgba, Role,
+    Task, UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, size,
+    uniform_list,
 };
 
 use super::{
@@ -14,7 +20,7 @@ use super::{
 use crate::{
     Message, Page, Workbench,
     session::Session,
-    ui::{Theme, col, row, test_target},
+    ui::{Theme, col, motion, row, test_target},
 };
 
 // Geometry follows https://github.com/KettuAI/Kettu/blob/e7581846d/src/renderer/src/features/session/outline/rail.ts
@@ -137,24 +143,28 @@ struct Geometry {
     height: f32,
     middle: f32,
     compact: bool,
+    row: f32,
+    header: f32,
 }
 
 impl Geometry {
-    fn new(turns: usize, height: f32, margin: f32) -> Option<Self> {
+    fn new(turns: usize, height: f32, margin: f32, scale: f32, complete: bool) -> Option<Self> {
         if turns < 2 || height < 40. {
             return None;
         }
         let mut dashes = turns.min(((height * 0.5 + OPEN - 2.) / OPEN).floor() as usize);
         let mut middle = height * 0.5;
-        if height >= HEADER + 2. * (EDGE + PAD + ROW) {
+        let row = ROW * scale;
+        let header = if complete { HEADER * scale } else { 0. };
+        if height >= header + 2. * (EDGE + PAD + row) {
             // On short screens the open rail must still leave room for a
             // centered row under the header, even at the opposite anchor.
-            let edge = EDGE + PAD + ROW / 2.;
+            let edge = EDGE + PAD + row / 2.;
             let reach = OPEN - REST / 2.;
             let gap = (OPEN - REST) / 2.;
-            let fit = ((height - HEADER) / 2. - edge + gap) / reach;
+            let fit = ((height - header) / 2. - edge + gap) / reach;
             dashes = dashes.min(fit.floor() as usize);
-            middle = middle.max(HEADER + edge + dashes as f32 * reach - gap);
+            middle = middle.max(header + edge + dashes as f32 * reach - gap);
         }
         // The left width grip begins 15px before the text column.
         Some(Self {
@@ -163,6 +173,8 @@ impl Geometry {
             height,
             middle,
             compact: margin - 15. < 40.,
+            row,
+            header,
         })
     }
 
@@ -209,9 +221,9 @@ impl Geometry {
     // Align the pointed row first, then move the popup when its scroll reaches
     // either end. This also keeps short lists aligned across the horizontal gap.
     fn popup(self, point: Hover, previous: Option<f32>) -> Option<Popup> {
-        let head = HEADER + PAD;
-        let space = self.height - 2. * (EDGE + PAD) - HEADER;
-        if space < 2. * ROW {
+        let head = self.header + PAD;
+        let space = self.height - 2. * (EDGE + PAD) - self.header;
+        if space < 2. * self.row {
             return None;
         }
         // Reserve room for the first and last rows at this anchor. A list
@@ -221,18 +233,20 @@ impl Geometry {
             turn: self.turns - 1,
             ..point
         });
-        let above = last - EDGE - head + ROW / 2.;
-        let below = self.height - EDGE - PAD - first + ROW / 2.;
-        let rows = (space.min(above).min(below) / ROW)
+        let above = last - EDGE - head + self.row / 2.;
+        let below = self.height - EDGE - PAD - first + self.row / 2.;
+        let rows = (space.min(above).min(below) / self.row)
             .floor()
             .clamp(1., 9.)
             .min(self.turns as f32);
-        let height = rows * ROW;
+        let height = rows * self.row;
         let bottom = self.height - EDGE - height - head - PAD;
         let target = self.center(point);
-        let center = (point.turn as f32 + 0.5) * ROW;
-        let min = (center + ROW / 2. - height).max(0.);
-        let max = (center - ROW / 2.).min(self.turns as f32 * ROW - height);
+        let center = (point.turn as f32 + 0.5) * self.row;
+        let min = (center + self.row / 2. - height).max(0.);
+        let max = (center - self.row / 2.)
+            .min(self.turns as f32 * self.row - height)
+            .max(min);
         let wanted = previous.map_or(center - height / 2., |y| {
             y.clamp(EDGE, bottom) + head + center - target
         });
@@ -284,6 +298,79 @@ fn dash_length(compact: bool, distance: Option<usize>, reading: bool, hits: Opti
     }
     let length: f32 = distance.map_or(rest, |d| lengths[d.min(3)]);
     if reading { length.max(current) } else { length }
+}
+
+#[derive(Clone, Copy)]
+struct Dash {
+    center: f32,
+    width: f32,
+    color: Rgba,
+}
+
+struct DashMotion {
+    center: motion::Tween<1>,
+    width: motion::Tween<1>,
+    color: motion::Tween<4>,
+}
+
+impl DashMotion {
+    fn new(dash: Dash, now: Instant) -> Self {
+        let Rgba { r, g, b, a } = dash.color;
+        Self {
+            center: motion::Tween::new([dash.center], now),
+            width: motion::Tween::new([dash.width], now),
+            color: motion::Tween::new([r, g, b, a], now),
+        }
+    }
+
+    fn sample(&mut self, dash: Dash, now: Instant, reduced: bool) -> (Dash, bool) {
+        let ease = [0.22, 1., 0.36, 1.];
+        let ([center], spreading) = self.center.sample([dash.center], now, 260., ease, reduced);
+        let ([width], stretching) = self.width.sample([dash.width], now, 180., ease, reduced);
+        let Rgba { r, g, b, a } = dash.color;
+        let ([r, g, b, a], fading) =
+            self.color
+                .sample([r, g, b, a], now, 150., [0.2, 0.8, 0.2, 1.], reduced);
+        (
+            Dash {
+                center,
+                width,
+                color: Rgba { r, g, b, a },
+            },
+            spreading || stretching || fading,
+        )
+    }
+}
+
+// The hit area follows the pointer immediately. Only the paint coordinates ease into place.
+fn rail_marks(targets: Vec<Dash>, top: f32, inset: f32, reduced: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let state = window.use_keyed_state("outline-dashes", cx, |_, _| {
+                RefCell::new(Vec::<DashMotion>::new())
+            });
+            let mut dashes = state.read(cx).borrow_mut();
+            let now = Instant::now();
+            if dashes.len() != targets.len() {
+                dashes.clear();
+                dashes.extend(targets.iter().map(|&target| DashMotion::new(target, now)));
+            }
+            let mut moving = false;
+            for (dash, target) in dashes.iter_mut().zip(targets) {
+                let (face, active) = dash.sample(target, now, reduced);
+                moving |= active;
+                let origin = bounds.origin + point(px(inset), px(face.center - top - 1.));
+                let rect = Bounds::new(origin, size(px(face.width), px(2.)));
+                window.paint_quad(fill(rect, face.color).corner_radii(px(1.)));
+            }
+            if moving {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 impl Workbench {
@@ -413,7 +500,9 @@ impl Workbench {
         if reset && height == 0. && rail.prompts.len() >= 2 {
             window.request_animation_frame();
         }
-        let Some(shape) = Geometry::new(rail.prompts.len(), height, margin) else {
+        let complete = !self.host.as_ref().is_some_and(|host| host.has_more(index));
+        let Some(shape) = Geometry::new(rail.prompts.len(), height, margin, t.ui_scale(), complete)
+        else {
             rail.fold();
             return None;
         };
@@ -430,7 +519,8 @@ impl Workbench {
         let highlighted = rail.hovered_row.or_else(|| hover.map(|p| p.turn));
         let pitch = if hover.is_some() { OPEN } else { REST };
         let label = t.tr("Jump to message", "跳转到消息");
-        let mut marks = test_target(col(), "outline-rail")
+        let top = shape.top(hover.map(|point| point.anchor));
+        let marks = test_target(col(), "outline-rail")
             .id(("thread-outline", index))
             .role(Role::Button)
             .aria_label(label)
@@ -440,10 +530,9 @@ impl Workbench {
             .cursor_pointer()
             .absolute()
             .left_0()
-            .top(px(shape.top(hover.map(|point| point.anchor))))
+            .top(px(top))
             .w(px(shape.width()))
             .h(px(pitch * shape.dashes as f32))
-            .pl(px(if shape.compact { 5. } else { 14. }))
             .on_hover(cx.listener(move |this, &over, window, cx| {
                 if this.finder.rail.key != Some(key) {
                     return;
@@ -477,6 +566,7 @@ impl Workbench {
                 };
                 this.activate_rail(key, target, window, cx);
             }));
+        let mut dashes = Vec::with_capacity(shape.dashes);
         for i in 0..shape.dashes {
             let distance = highlighted.map(|turn| shape.dash(turn).abs_diff(i));
             let span = rail.message_span(shape.turns_for(i));
@@ -493,6 +583,8 @@ impl Workbench {
                 )
             } else if distance == Some(0) {
                 t.c("thread-ink")
+            } else if hits == Some(0) {
+                t.c("thread-line-strong").opacity(0.6)
             } else if current {
                 t.c("thread-muted")
             } else if distance == Some(1) {
@@ -500,15 +592,14 @@ impl Workbench {
             } else {
                 t.c("thread-line-strong")
             };
-            marks = marks.child(row().flex_none().h(px(pitch)).child(
-                div().h(px(2.)).rounded(px(1.)).bg(color).w(px(dash_length(
-                    shape.compact,
-                    distance,
-                    current,
-                    hits,
-                ))),
-            ));
+            dashes.push(Dash {
+                center: top + (i as f32 + 0.5) * pitch,
+                width: dash_length(shape.compact, distance, current, hits),
+                color: color.to_rgb(),
+            });
         }
+        let inset = if shape.compact { 5. } else { 14. };
+        let marks = marks.child(rail_marks(dashes, top, inset, t.reduce_motion));
         let mut layer = div().absolute().inset_0().child(marks);
         if let Some(popup) = popup {
             layer = layer.child(self.rail_list(key, shape, popup, available, reading, cx));
@@ -528,10 +619,9 @@ impl Workbench {
         let t = self.theme;
         let rail = &self.finder.rail;
         let highlighted = rail.hovered_row.or_else(|| rail.hover.map(|p| p.turn));
-        let complete = !self
-            .host
-            .as_ref()
-            .is_some_and(|host| host.has_more(key.row));
+        let scale = t.ui_scale();
+        let fill = Rc::new(motion::GlideFill::default());
+        let highlight = fill.layer(motion::Fill::Rail, t);
         let list = uniform_list(
             ("outline-rail-turns", key.row),
             shape.turns,
@@ -575,17 +665,18 @@ impl Workbench {
                     items.push(
                         row()
                             .id(("rail-prompt", ix))
-                            .h(px(ROW))
+                            .relative()
+                            .h(px(shape.row))
                             .w_full()
-                            .gap(px(8.))
+                            .gap(px(10.))
                             .role(Role::Button)
                             .aria_label(description)
                             .text_color(ink)
                             .when(selected, |item| item.font_weight(FontWeight::MEDIUM))
                             .px(px(8.))
-                            .rounded(px(5.))
+                            .rounded(px(8.))
                             .cursor_pointer()
-                            .when(highlighted == Some(turn), |r| r.bg(t.c("bg-selected")))
+                            .when(highlighted == Some(turn), |r| r.child(fill.target()))
                             .on_hover(cx.listener(move |this, &over: &bool, _, cx| {
                                 let rail = &mut this.finder.rail;
                                 if rail.key == Some(key) && over != (rail.hovered_row == Some(turn))
@@ -594,23 +685,14 @@ impl Workbench {
                                     cx.notify();
                                 }
                             }))
-                            .hover(|s| s.bg(t.c("bg-hover")))
                             .active(|s| s.bg(t.c("bg-selected")))
-                            .when(complete, |item| {
-                                item.child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(format!("{}", turn + 1)),
-                                )
-                            })
                             .child(div().flex_1().min_w_0().truncate().child(label))
                             .when_some(suffix, |item, status| {
                                 if hits > 0 {
                                     item.child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(11.))
+                                            .text_size(px(11. * scale))
                                             .text_color(ink.opacity(0.7))
                                             .child(status),
                                     )
@@ -635,13 +717,11 @@ impl Workbench {
         .h(px(popup.height))
         .w_full();
         let label = t.tr("Jump to message", "跳转到消息");
-        test_target(col(), "outline-popup")
+        let card = test_target(col(), "outline-popup")
             .id(("outline-rail-popup", key.row))
-            .absolute()
+            .relative()
             .occlude()
-            .top(px(popup.top))
-            .left(px(shape.width() + 2.))
-            .w(px((available + 64. - shape.width() - 14.).min(304.)))
+            .w_full()
             .px(px(4.))
             .py(px(PAD - 1.))
             .rounded(px(9.))
@@ -649,7 +729,8 @@ impl Workbench {
             .border_color(t.c("border-subtle"))
             .bg(t.c("bg-surface"))
             .shadow(outline_shadow(t))
-            .text_size(px(12.))
+            .text_size(px(12.5 * scale))
+            .line_height(px(18. * scale))
             .text_color(t.c("text-primary"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -664,31 +745,44 @@ impl Workbench {
                     this.leave_rail(key, cx);
                 }
             }))
-            .child(
-                row()
-                    .id("open-full-outline")
-                    .h(px(HEADER))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .text_color(t.c("text-secondary"))
-                    .hover(|s| s.text_color(t.c("control-on")))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(complete, |header| {
-                        header.child(
+            .when(shape.header > 0., |card| {
+                card.child(
+                    row()
+                        .id("open-full-outline")
+                        .h(px(shape.header))
+                        .text_size(px(11. * scale))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .text_color(t.c("text-secondary"))
+                        .hover(|s| s.text_color(t.c("control-on")))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(
                             div()
                                 .truncate()
                                 .child(outline_count(shape.turns, None, t.zh)),
                         )
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.activate_rail(key, None, window, cx);
-                    })),
-            )
-            .child(list)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.activate_rail(key, None, window, cx);
+                        })),
+                )
+            })
+            .child(div().relative().child(highlight).child(list));
+        div()
+            .absolute()
+            .top(px(popup.top))
+            .left(px(shape.width() + 4.))
+            .w(px((available + 64. - shape.width() - 14.).min(280. * scale)))
+            .child(motion::enter(
+                card,
+                ("outline-rail-enter", key.row),
+                (-4., 0.),
+                150,
+                t,
+            ))
     }
 }
 
@@ -697,13 +791,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dash_motion_staggers_color_length_and_spread_and_respects_reduced_motion() {
+        let now = Instant::now();
+        let from = Dash {
+            center: 10.,
+            width: 8.,
+            color: gpui::black().to_rgb(),
+        };
+        let to = Dash {
+            center: 22.,
+            width: 20.,
+            color: gpui::white().to_rgb(),
+        };
+        let mut dash = DashMotion::new(from, now);
+        let (start, moving) = dash.sample(to, now, false);
+        assert!(moving);
+        assert_eq!((start.center, start.width), (10., 8.));
+        let (middle, moving) = dash.sample(to, now + Duration::from_millis(180), false);
+        assert!(moving);
+        assert_eq!((middle.color.r, middle.width), (1., 20.));
+        assert!(middle.center > from.center && middle.center < to.center);
+        let (reduced, moving) = dash.sample(from, now + Duration::from_millis(181), true);
+        assert!(!moving);
+        assert_eq!(
+            (reduced.color.r, reduced.center, reduced.width),
+            (0., 10., 8.)
+        );
+    }
+
+    #[test]
     fn packed_and_open_marks_stay_clear_of_text_and_keep_pointer_anchor() {
-        assert!(Geometry::new(1, 512., 60.).is_none());
-        assert!(Geometry::new(3, 0., 32.).is_none());
+        assert!(Geometry::new(1, 512., 60., 1., true).is_none());
+        assert!(Geometry::new(3, 0., 32., 1., true).is_none());
         for height in [40., 121., 500., 1400.] {
             for turns in [2, 3, 20, 26, 77, 5_000] {
                 for margin in [32., 54., 55., 140.] {
-                    let shape = Geometry::new(turns, height, margin).unwrap();
+                    let shape = Geometry::new(turns, height, margin, 1., true).unwrap();
                     assert_eq!(shape.compact, margin < 55.);
                     assert!(shape.width() + 4. <= margin);
                     if !shape.compact {
@@ -735,7 +858,7 @@ mod tests {
             (120, 960.),
             (5_000, 500.),
         ] {
-            let shape = Geometry::new(turns, height, 55.).unwrap();
+            let shape = Geometry::new(turns, height, 55., 1., true).unwrap();
             for anchor in [0, shape.dashes / 2, shape.dashes - 1] {
                 let mut top = None;
                 for turn in 0..turns {
@@ -750,6 +873,29 @@ mod tests {
                     let row_y = popup.top + PAD + HEADER + offset + ROW / 2.;
                     assert!((row_y - center).abs() < 0.02, "turn {turn} of {turns}");
                     top = Some(popup.top);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_hover_rows_remain_under_the_pointer_with_and_without_a_count_header() {
+        for scale in [12. / 13., 1., 16. / 13., 1.5] {
+            for complete in [false, true] {
+                let shape = Geometry::new(72, 640., 60., scale, complete).unwrap();
+                assert_eq!(shape.header, if complete { HEADER * scale } else { 0. });
+                assert_eq!(shape.row, ROW * scale);
+                for anchor in [0, shape.dashes / 2, shape.dashes - 1] {
+                    let mut top = None;
+                    for turn in 0..shape.turns {
+                        let point = Hover { anchor, turn };
+                        let popup = shape.popup(point, top).unwrap();
+                        let offset = turn as f32 * shape.row - popup.scroll;
+                        assert!(offset >= -0.01 && offset + shape.row <= popup.height + 0.01);
+                        let center = popup.top + PAD + shape.header + offset + shape.row / 2.;
+                        assert!((center - shape.center(point)).abs() < 0.01);
+                        top = Some(popup.top);
+                    }
                 }
             }
         }
@@ -789,11 +935,11 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                rail.visible_popup(Geometry::new(2, 400., 32.).unwrap(), 600.)
+                rail.visible_popup(Geometry::new(2, 400., 32., 1., true).unwrap(), 600.)
                     .is_some()
             );
             assert!(
-                rail.visible_popup(Geometry::new(2, height, 32.).unwrap(), width)
+                rail.visible_popup(Geometry::new(2, height, 32., 1., true).unwrap(), width)
                     .is_none()
             );
             assert!(rail.hover.is_none());

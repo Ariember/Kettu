@@ -1195,6 +1195,12 @@ pub(super) async fn exercise(
     frame(path, "split-tools", cx).await?;
 
     let history = send("/large-history", view, cx)?;
+    // Like preview/verify.mjs, wait for the import to attach before starting
+    // the foreground turn. A late attachment would suppress its suggestion.
+    wait_for("large-history attachment", view, cx, |app| {
+        app.older_page_state(history).has_more
+    })
+    .await?;
     let tools = send("/tool-storm --count 40", view, cx)?;
     wait_for("concurrent history and tool updates", view, cx, |app| {
         let s = &app.sessions[tools];

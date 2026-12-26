@@ -43,6 +43,22 @@ impl Moment {
     fn lines(self) -> &'static [(&'static str, &'static str)] {
         include!(concat!(env!("OUT_DIR"), "/greetings.rs"))
     }
+
+    fn line(self, index: usize, zh: bool, name: Option<&str>) -> gpui::SharedString {
+        let pair = self.lines()[index];
+        let text = if zh { pair.1 } else { pair.0 };
+        if index == 0
+            && matches!(
+                self,
+                Self::Morning | Self::Afternoon | Self::Evening | Self::Late | Self::Back
+            )
+            && let Some(name) = name
+        {
+            let separator = if zh { "，" } else { ", " };
+            return format!("{text}{separator}{name}").into();
+        }
+        text.into()
+    }
 }
 
 // The timer belongs to the rendered heading. It disappears with the last
@@ -120,32 +136,36 @@ impl Greetings {
         &mut self,
         index: usize,
         sessions: &[Session],
+        name: Option<&str>,
         theme: Theme,
         window: &mut Window,
         cx: &mut App,
-    ) -> &'static str {
+    ) -> gpui::SharedString {
         let state = window.use_keyed_state(("session-heading", index), cx, |_, cx| Clock::new(cx));
         let clock = state.read(cx);
-        let started = sessions.iter().filter_map(|s| s.started_at).max();
+        let started = sessions
+            .iter()
+            .filter(|s| s.live.source.listed())
+            .filter_map(|s| s.started_at)
+            .max();
         let moment = match (clock.local, started) {
             (_, None) => Moment::First,
             (Some(now), _) => Moment::at(now, started),
-            (None, _) => return theme.tr("What’s next?", "接着做点什么？"),
+            (None, _) => return theme.tr("What’s next?", "接着做点什么？").into(),
         };
-        let (en, zh) = moment.lines()[self.pick(moment, &clock.shown)];
-        theme.tr(en, zh)
+        moment.line(self.pick(moment, &clock.shown), theme.zh, name)
     }
 }
 
 /// The start heading uses -0.025em tracking. Shape the whole line first so
 /// kerning and fallback fonts survive, then offset clusters, not UTF-8 bytes.
 pub(super) fn title(
-    text: &'static str,
+    text: gpui::SharedString,
     mut font: gpui::Font,
     width: f32,
     theme: Theme,
     window: &Window,
-) -> gpui::Stateful<Div> {
+) -> (gpui::Stateful<Div>, f32) {
     let size = px(28. * theme.ui_scale());
     let height = px(34. * theme.ui_scale());
     let spacing = size * -0.025;
@@ -153,26 +173,52 @@ pub(super) fn title(
     let mut style = window.text_style().to_run(text.len());
     font.weight = FontWeight::MEDIUM;
     style.font = font.clone();
+    style.color = color;
+    let mut runs = Vec::<gpui::TextRun>::new();
+    for (i, c) in text.char_indices() {
+        let weight = crate::ui::text_medium(&text[i..i + c.len_utf8()]);
+        if let Some(last) = runs.last_mut()
+            && last.font.weight == weight
+        {
+            last.len += c.len_utf8();
+        } else {
+            let mut run = style.clone();
+            run.font.weight = weight;
+            run.len = c.len_utf8();
+            runs.push(run);
+        }
+    }
     let shaped = window
         .text_system()
-        .shape_line(text.into(), size, &[style], None);
-    let offsets: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
-    let actual = shaped.width + spacing * offsets.len() as f32;
+        .shape_line(text.clone(), size, &runs, None);
+    let mut offsets: Vec<_> = shaped
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+        .collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let actual = shaped.width + spacing * offsets.len().saturating_sub(1) as f32;
     let heading = div()
         .id("new-session-heading")
         .role(gpui::Role::Heading)
         .mb(px(30.))
-        .aria_label(text);
+        .aria_label(text.clone());
     if actual > px(width) {
-        return heading
-            .max_w(px(width))
-            .font(font)
-            .text_size(size)
-            .line_height(height)
-            .text_center()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color)
-            .child(text);
+        return (
+            heading
+                .w(px(width))
+                .h(height * 2.)
+                .flex_shrink_0()
+                .font(font)
+                .text_size(size)
+                .line_height(height)
+                .text_center()
+                .line_clamp(2)
+                .text_color(color)
+                .child(gpui::StyledText::new(text).with_runs(runs)),
+            height.as_f32() * 2.,
+        );
     }
     let layout = LineLayout {
         font_size: size,
@@ -205,7 +251,7 @@ pub(super) fn title(
         strikethrough: None,
         background_color: None,
     };
-    heading.w(actual).h(height).flex_shrink_0().child(
+    let element = heading.w(actual).h(height).flex_shrink_0().child(
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
@@ -223,7 +269,8 @@ pub(super) fn title(
             },
         )
         .size_full(),
-    )
+    );
+    (element, height.as_f32())
 }
 
 #[cfg(test)]
@@ -266,6 +313,36 @@ mod tests {
             let now = at(day, hour);
             assert_eq!(Moment::at(now, Some(now)), expected);
         }
+    }
+
+    #[test]
+    fn only_the_period_greeting_and_welcome_back_name_the_user() {
+        for moment in [
+            Moment::Morning,
+            Moment::Afternoon,
+            Moment::Evening,
+            Moment::Late,
+            Moment::Back,
+        ] {
+            assert!(moment.line(0, true, Some("小林")).ends_with("，小林"));
+            assert!(moment.line(0, false, Some("Sam")).ends_with(", Sam"));
+            assert_eq!(moment.line(0, false, None).as_ref(), moment.lines()[0].0);
+        }
+        for moment in [
+            Moment::First,
+            Moment::Monday,
+            Moment::Friday,
+            Moment::Weekend,
+        ] {
+            assert_eq!(
+                moment.line(0, true, Some("Ada")),
+                moment.line(0, true, None)
+            );
+        }
+        assert_eq!(
+            Moment::Evening.line(1, false, Some("Ada")),
+            Moment::Evening.line(1, false, None)
+        );
     }
 
     #[test]

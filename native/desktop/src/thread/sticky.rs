@@ -22,6 +22,7 @@ impl Header {
         row: Div,
         run: RangeInclusive<usize>,
         index: usize,
+        metrics: cards::ToolMetrics,
         gap: Pixels,
         padding: Pixels,
     ) -> Div {
@@ -50,10 +51,10 @@ impl Header {
                 && let Some(visible) = slot.get()
                 && visible.start == start
             {
-                let remaining =
-                    bounds.bottom() - viewport.top() - padding - px(cards::TOOL_GROUP_CLOSE_HEIGHT);
+                let remaining = bounds.bottom() - viewport.top() - padding - px(metrics.footer());
                 slot.set(
-                    sticky_offset(Some(remaining)).map(|offset| Visible { offset, ..visible }),
+                    sticky_offset(Some(remaining), px(metrics.header))
+                        .map(|offset| Visible { offset, ..visible }),
                 );
             }
         })
@@ -65,6 +66,7 @@ impl Header {
         &self,
         session_ix: usize,
         width: f32,
+        header: Pixels,
         cx: &Context<Workbench>,
     ) -> impl IntoElement + use<> {
         let slot = self.0.clone();
@@ -86,11 +88,7 @@ impl Header {
                 let group = slot.take()?;
                 let mut element = render(group, window, cx);
                 let width = px(width).min(viewport.size.width);
-                element.layout_as_root(
-                    size(width.into(), px(cards::TOOL_GROUP_STICKY_HEIGHT).into()),
-                    window,
-                    cx,
-                );
+                element.layout_as_root(size(width.into(), header.into()), window, cx);
                 let origin = point(
                     viewport.left() + (viewport.size.width - width) * 0.5,
                     viewport.top() + group.offset,

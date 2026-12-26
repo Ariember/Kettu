@@ -6,11 +6,11 @@
 use std::{ops::Range, sync::Arc};
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Entity, Focusable as _, KeyDownEvent, MouseButton,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, BoxShadow, Context, Entity, EntityInputHandler, Focusable as _, KeyDownEvent,
+    MouseButton, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    input::{Input, InputEvent, InputState},
+    input::{Enter, Escape, Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
 
@@ -18,7 +18,7 @@ use crate::{
     Message, Page, Workbench,
     keys::{is_ime_preedit, matches_binding},
     session::Session,
-    ui::{Theme, icon, row},
+    ui::{Theme, col, icon, motion, row, test_target},
 };
 
 use super::selection::FindMarks;
@@ -373,10 +373,15 @@ impl ThreadFind {
     }
 
     pub(super) fn input_value(&self, cx: &gpui::App) -> String {
-        self.input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().to_string())
-            .unwrap_or_default()
+        let Some(input) = self.input.as_ref().map(|input| input.read(cx)) else {
+            return String::new();
+        };
+        // Repainting a streaming response also synchronizes Find. Keep the
+        // previous query until the IME has committed its marked range.
+        if input.is_composing() {
+            return self.query.clone();
+        }
+        input.value().to_string()
     }
 
     pub(super) fn clear_if_not_session(&mut self, session_ix: usize) {
@@ -672,14 +677,17 @@ impl Workbench {
         self.page == Page::Chat && self.thread.find.is_open_for(self.active)
     }
 
+    pub(crate) fn thread_find_input(&self) -> Option<&Entity<InputState>> {
+        self.thread
+            .find
+            .input
+            .as_ref()
+            .filter(|_| self.is_thread_find_open())
+    }
+
     pub(crate) fn thread_find_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
-        self.is_thread_find_open()
-            && self
-                .thread
-                .find
-                .input
-                .as_ref()
-                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+        self.thread_find_input()
+            .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn ensure_thread_find_input(
@@ -689,26 +697,19 @@ impl Workbench {
     ) -> Entity<InputState> {
         if self.thread.find.input.is_none() {
             let entity = cx.new(|cx| InputState::new(window, cx));
-            let sub = cx.subscribe_in(
-                &entity,
-                window,
-                |this, input, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change if this.is_thread_find_open() => {
-                        let raw = input.read(cx).value().to_string();
-                        let active = this.active;
-                        if let Some(session) = this.sessions.get(active) {
-                            this.thread.find.sync(active, session, &raw);
-                        }
-                        cx.notify();
+            let sub = cx.subscribe_in(&entity, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && this.is_thread_find_open()
+                    && !input.read(cx).is_composing()
+                {
+                    let raw = input.read(cx).value().to_string();
+                    let active = this.active;
+                    if let Some(session) = this.sessions.get(active) {
+                        this.thread.find.sync(active, session, &raw);
                     }
-                    InputEvent::PressEnter { shift, .. }
-                        if this.is_thread_find_open() && !input.read(cx).is_composing() =>
-                    {
-                        this.step_thread_find(if *shift { -1 } else { 1 }, window, cx);
-                    }
-                    _ => {}
-                },
-            );
+                    cx.notify();
+                }
+            });
             self.thread.find.input_sub = Some(sub);
             self.thread.find.input = Some(entity);
             self.thread.find.last_zh = None;
@@ -770,7 +771,7 @@ impl Workbench {
             });
         }
 
-        let raw = input.read(cx).value().to_string();
+        let raw = self.thread.find.input_value(cx);
         if let Some(session) = self.sessions.get(active) {
             self.thread.find.sync(active, session, &raw);
         }
@@ -787,7 +788,9 @@ impl Workbench {
         if let Some(input) = self.thread.find.input.clone() {
             input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
-        if let Some(handle) = self.thread.focus_handle.clone() {
+        if !self.composer.editor_focused(window, cx)
+            && let Some(handle) = self.thread.focus_handle.clone()
+        {
             handle.focus(window, cx);
         }
         cx.notify();
@@ -888,6 +891,31 @@ impl Workbench {
         false
     }
 
+    fn thread_find_action(
+        &mut self,
+        direction: Option<isize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.thread_find_input() else {
+            return;
+        };
+        if input.read(cx).is_composing() {
+            // Match the composer and the input's own Escape behavior. Let the
+            // marked text settle without advancing the cursor or closing Find.
+            cx.stop_propagation();
+            input.update(cx, |state, cx| state.unmark_text(window, cx));
+            cx.notify();
+        } else if let Some(step) = direction {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.step_thread_find(step, window, cx);
+        } else {
+            // The window dispatcher owns Escape priority and key repeats.
+            cx.propagate();
+        }
+    }
+
     /// Renders the floating top-right in-page Find bar over the focused thread pane.
     pub(crate) fn render_thread_find_bar(
         &mut self,
@@ -901,11 +929,13 @@ impl Workbench {
         }
         let input = self.ensure_thread_find_input(window, cx);
         let raw_query = input.read(cx).value().to_string();
-        if let Some(session) = self.sessions.get(session_ix) {
+        let composing = input.read(cx).is_composing();
+        if !composing && let Some(session) = self.sessions.get(session_ix) {
             self.thread.find.sync(session_ix, session, &raw_query);
         }
 
         let t = self.theme;
+        let scale = t.ui_scale();
         let ready = self.thread.find.ready;
         let total = self.thread.find.total_occurrences;
         let capped = self.thread.find.capped;
@@ -916,12 +946,8 @@ impl Workbench {
             .map_or(0, |ix| ix + 1);
         let trimmed_non_empty = !raw_query.trim().is_empty();
 
-        let (count_label, is_no_match) = if !ready {
-            if trimmed_non_empty {
-                (t.tr("2+ chars", "至少2字").to_owned(), false)
-            } else {
-                (String::new(), false)
-            }
+        let (count_label, is_no_match) = if !ready || composing {
+            (String::new(), false)
         } else if total > 0 {
             let plus = if capped { "+" } else { "" };
             (format!("{current_num} / {total}{plus}"), false)
@@ -929,33 +955,51 @@ impl Workbench {
             (t.tr("No matches", "无匹配").to_owned(), true)
         };
 
-        let bar_w = (available_width - 28.).clamp(240., 348.);
+        let bar_w = (200. * scale + 56. * scale + 127.).min((available_width - 36.).max(1.));
         let field = Input::new(&input)
             .appearance(false)
             .aria_label(t.tr("Find in conversation", "在会话中查找"));
         let clear_input = input.clone();
-        let can_step = ready && total > 0;
+        let can_step = ready && total > 0 && !composing;
+        // An input action precedes the raw key event. Consume it once so a
+        // single Enter moves by exactly one match, including after wrapping.
+        let editor = div()
+            .flex_1()
+            .min_w_0()
+            .capture_action(cx.listener(move |this, action: &Enter, window, cx| {
+                if !action.secondary && this.thread.find.is_open_for(session_ix) {
+                    this.thread_find_action(Some(if action.shift { -1 } else { 1 }), window, cx);
+                }
+            }))
+            .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
+                if this.thread.find.is_open_for(session_ix) {
+                    this.thread_find_action(None, window, cx);
+                }
+            }))
+            .child(field);
 
         let bar = row()
             .id("thread-inpage-find-bar")
             .w(px(bar_w))
             .h(px(36.))
-            .pl(px(10.))
-            .pr(px(5.))
-            .gap(px(4.))
-            .rounded(px(11.))
-            .bg(t.c("bg-surface"))
+            .pl(px(11.))
+            .pr(px(6.))
+            .gap(px(2.))
+            .rounded(px(12.))
+            .bg(t.c("popover"))
+            .text_color(t.c("popover-foreground"))
+            .text_size(px(t.ui))
             .border_1()
             .border_color(t.c("border-default"))
             .shadow(find_bar_shadow(t))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().mr(px(3.)).flex_shrink_0().child(icon(
+            .child(div().mr(px(6.)).flex_shrink_0().child(icon(
                 "Search01Icon",
                 14.,
                 t.c("text-tertiary"),
             )))
-            .child(div().flex_1().min_w_0().child(field))
+            .child(editor)
             .when(!raw_query.is_empty(), |el| {
                 let clear_tip = t.tr("Clear", "清空");
                 el.child(
@@ -992,14 +1036,14 @@ impl Workbench {
                         .child(icon("CancelCircleIcon", 13., t.c("text-disabled"))),
                 )
             })
-            .when(!count_label.is_empty(), |el| {
+            .when(bar_w >= 320. || !count_label.is_empty(), |el| {
                 el.child(
                     div()
-                        .min_w(px(44.))
-                        .pr(px(3.))
+                        .min_w(px(56. * scale))
+                        .pr(px(4.))
                         .flex_shrink_0()
                         .text_right()
-                        .text_size(px(12.))
+                        .text_size(px(12. * scale))
                         .text_color(if is_no_match {
                             t.c("danger")
                         } else {
@@ -1049,14 +1093,32 @@ impl Workbench {
                 })),
             );
 
-        Some(
-            div()
-                .absolute()
-                .top(px(10.))
-                .right(px(14.))
-                .child(bar)
-                .into_any_element(),
-        )
+        let panel = test_target(col(), "thread-inpage-find-bar")
+            .absolute()
+            .top(px(12.))
+            .right(px(24.))
+            .items_end()
+            .gap(px(6.))
+            .child(bar)
+            .when(trimmed_non_empty && !ready && !composing, |panel| {
+                panel.child(
+                    div()
+                        .px(px(4.))
+                        .max_w(px(bar_w.min(280. * scale)))
+                        .text_size(px(12. * scale))
+                        .line_height(px(16. * scale))
+                        .text_color(t.c("text-tertiary"))
+                        .text_right()
+                        .child(t.tr("Type at least 2 characters", "至少输入 2 个字")),
+                )
+            });
+        Some(motion::enter(
+            panel,
+            ("thread-find-enter", session_ix),
+            (0., -4.),
+            150,
+            t,
+        ))
     }
 }
 

@@ -15,7 +15,6 @@ use gpui::{
 use gpui_component::{
     Sizable as _,
     input::{Enter, Escape, InputEvent, RopeExt as _, Textarea, TextareaState},
-    tooltip::Tooltip,
 };
 use std::collections::HashMap;
 
@@ -84,38 +83,20 @@ pub(super) fn action(
     } else {
         t.tr("Edit from here", "从这里重新编辑")
     };
-    row()
-        .id(("usr-edit", msg_ix))
-        .role(Role::Button)
-        .aria_label(label)
-        .when(card.focused, |el| {
-            el.focusable().tab_stop(true).focus_visible(|s| {
-                s.opacity(1.)
-                    .bg(t.c("bg-hover"))
-                    .border_1()
-                    .border_color(t.c("focus"))
-            })
-        })
-        .h(px(20.))
-        .px(px(5.))
-        .gap(px(3.))
-        .rounded(px(5.))
-        .justify_center()
-        .text_size(px(11.5))
-        .text_color(t.c("thread-muted"))
-        .cursor_pointer()
-        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("thread-ink")))
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
-        })
+    super::action_button(("usr-edit", msg_ix), label, card)
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.begin_message_edit(session_ix, msg_ix, source.clone(), window, cx);
         }))
-        .child(icon("PencilEdit02Icon", 12.5, t.c("thread-muted")))
-        .when(copy_only, |el| el.child(label))
+        .child(icon("PencilEdit02Icon", 16., t.c("icon-default")))
+        .when(copy_only, |el| {
+            el.w_auto()
+                .px(px(6.))
+                .gap(px(4.))
+                .text_size(px(12. * t.ui_scale()))
+                .text_color(t.c("thread-muted"))
+                .child(label)
+        })
 }
 
 impl Workbench {

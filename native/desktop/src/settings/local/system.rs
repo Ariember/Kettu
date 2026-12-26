@@ -20,9 +20,9 @@ use crate::{
 };
 
 use super::controls::{
-    CONTACT_EMAIL, KETTU_APP_VERSION, NEW_ISSUE_URL, SOURCE_URL, ServiceStatus, X_URL,
-    app_hero_card, community_url, copy_diagnostics_btn, count_available_updates, open_public_url,
-    retry_service_btn,
+    BUG_ISSUE_URL, CONTACT_EMAIL, FEATURE_ISSUE_URL, KETTU_APP_VERSION, SOURCE_URL, ServiceStatus,
+    X_URL, app_hero_card, community_url, copy_diagnostics_btn, count_available_updates,
+    open_public_url, retry_service_btn,
 };
 pub(in crate::settings) use advanced::advanced;
 
@@ -486,56 +486,91 @@ pub(in crate::settings) fn about(this: &mut Workbench, cx: &mut Context<Workbenc
             None,
             None,
         ));
-    let mut contact = card(t, false);
-    for (id, key, action, url, icon) in [
+    let mut issue_state = state;
+    issue_state.narrow |= this.settings.body_width < 544. * t.ui_scale();
+    let mut issue_buttons = row().flex_wrap().gap(px(8.)).max_w_full();
+    for (id, label, url) in [
         (
-            "about-issues",
-            "issues",
-            "open",
-            Some(NEW_ISSUE_URL),
-            Some("GithubIcon"),
+            "btn-about-bug",
+            t.setting("about.issues.reportBug"),
+            BUG_ISSUE_URL,
         ),
-        ("about-email", "email", "copy", None, Some("Copy01Icon")),
-        ("about-x", "x", "open", Some(X_URL), Some("NewTwitterIcon")),
         (
-            "about-wechat",
-            "wechat",
-            "open",
-            Some(community_url(t.zh)),
-            Some("WechatIcon"),
+            "btn-about-feature",
+            t.setting("about.issues.suggestFeature"),
+            FEATURE_ISSUE_URL,
         ),
     ] {
-        let label = t.setting(&format!("about.{key}.{action}"));
-        let button = if let Some(url) = url {
-            secondary_btn(
-                t,
-                SharedString::from(format!("btn-{id}")),
-                label,
-                icon,
-                cx,
-                move |this, _, cx| open_public_url(this, url, cx),
-            )
-        } else {
-            ghost_btn(t, "btn-about-email", "", cx, |this, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(CONTACT_EMAIL.to_owned()));
-                this.notice(
-                    this.theme.tr("Email address copied.", "已复制邮箱地址。"),
-                    cx,
-                );
-            })
-            .aria_label(label)
-            .size(px(28.))
-            .justify_center()
-            .px_0()
-            .child(crate::ui::icon("Copy01Icon", 16., t.c("shell-muted")))
-        };
+        let button = secondary_btn(t, id, label, Some("GithubIcon"), cx, move |this, _, cx| {
+            open_public_url(this, url, cx)
+        });
+        #[cfg(feature = "visual-tests")]
+        let button = crate::ui::test_target(div(), id).child(button);
+        issue_buttons = issue_buttons.child(button);
+    }
+    let mut contact = card(t, false).child(setting_row(
+        t,
+        "about-issues",
+        issue_state,
+        true,
+        t.setting("about.issues.name"),
+        Some(t.setting("about.issues.description")),
+        issue_buttons,
+    ));
+    let copy = ghost_btn(t, "btn-about-email", "", cx, |this, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(CONTACT_EMAIL.to_owned()));
+        this.notice(
+            this.theme.tr("Email address copied.", "已复制邮箱地址。"),
+            cx,
+        );
+    })
+    .aria_label(t.setting("about.email.copy"))
+    .size(px(28.))
+    .justify_center()
+    .px_0()
+    .child(crate::ui::icon("Copy01Icon", 16., t.c("shell-muted")));
+    contact = contact.child(setting_row(
+        t,
+        "about-email",
+        state,
+        false,
+        t.setting("about.email.name"),
+        Some(t.setting("about.email.description")),
+        copy,
+    ));
+    for (id, name, description, label, url, icon) in [
+        (
+            "about-x",
+            t.setting("about.x.name"),
+            t.setting("about.x.description"),
+            t.setting("about.x.open"),
+            X_URL,
+            "NewTwitterIcon",
+        ),
+        (
+            "about-wechat",
+            t.setting("about.wechat.name"),
+            t.setting("about.wechat.description"),
+            t.setting("about.wechat.open"),
+            community_url(t.zh),
+            "WechatIcon",
+        ),
+    ] {
+        let button = secondary_btn(
+            t,
+            SharedString::from(format!("btn-{id}")),
+            label,
+            Some(icon),
+            cx,
+            move |this, _, cx| open_public_url(this, url, cx),
+        );
         contact = contact.child(setting_row(
             t,
             id,
             state,
-            key == "issues",
-            t.setting(&format!("about.{key}.name")),
-            Some(t.setting(&format!("about.{key}.description"))),
+            false,
+            name,
+            Some(description),
             button,
         ));
     }

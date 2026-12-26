@@ -373,7 +373,17 @@ pub(super) async fn agents_models(
         |app, _| app.settings.open_menu.is_none() && app.settings.default_agent_id.is_none(),
     )?;
     hit("menu-default-agent", cx).await?;
-    hit("agent-default-opt-2", cx).await?;
+    // Ask each time and Last used precede the agents in display order.
+    let original = cx
+        .update(|_, cx| {
+            view.read(cx)
+                .settings
+                .preview_agents
+                .iter()
+                .position(|agent| Some(&agent.id) == saved.0.as_ref())
+        })?
+        .ok_or_else(|| std::io::Error::other("Missing original default agent"))?;
+    hit(&format!("agent-default-opt-{}", original + 2), cx).await?;
     check(
         view,
         cx,
@@ -385,7 +395,14 @@ pub(super) async fn agents_models(
         ("agents-light-model", "menu-light-model", false),
         ("agents-thinking-model", "menu-thinking-model", true),
     ] {
-        cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting(row, cx)))?;
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                if thinking {
+                    app.settings.open_section(SectionId::Conversation);
+                }
+                app.flash_setting(row, cx);
+            })
+        })?;
         frame(dir, &format!("settings-{row}"), cx).await?;
         hit(button, cx).await?;
         frame(dir, &format!("settings-{row}-menu"), cx).await?;

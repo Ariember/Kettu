@@ -3496,6 +3496,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.3.4",
  "global-hotkey",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

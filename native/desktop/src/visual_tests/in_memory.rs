@@ -1,6 +1,15 @@
 //! Exercise GPUI's event dispatch without a native window or a service process.
 mod composer;
+mod header;
+mod layout;
+mod onboarding;
 mod outline;
+mod pages;
+mod panel_tabs;
+mod routines;
+mod settings;
+mod sidebar;
+mod thread;
 
 use super::controls::bounds;
 use crate::{
@@ -85,6 +94,15 @@ impl Harness {
     fn draw(&mut self) {
         self.window.draw();
         self.app.run_until_parked();
+    }
+
+    fn activate(&mut self) {
+        // GPUI activates a focused button on release if focus stayed put.
+        // TestApp's simulate_keystroke only dispatches the key-down event.
+        self.window.simulate_keystroke("enter");
+        self.window.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
     }
 
     fn read<R>(&self, f: impl FnOnce(&Workbench, &App) -> R) -> R {

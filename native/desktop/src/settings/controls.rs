@@ -1,4 +1,5 @@
 mod buttons;
+pub(crate) mod segments;
 pub(crate) use buttons::{
     danger_btn, disabled_secondary_btn_small, ghost_btn, ghost_btn_small, primary_btn,
     primary_btn_small, secondary_btn, secondary_btn_small,
@@ -193,9 +194,9 @@ pub(crate) fn page_header(t: Theme, title: &str, subtitle: &str) -> Div {
                 .when_some(crate::settings::themes::heading(), |el, family| {
                     el.font_family(family)
                 })
-                .text_size(px(24.))
-                .line_height(px(32.))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(24. * t.ui_scale()))
+                .line_height(px(32. * t.ui_scale()))
+                .font_weight(crate::ui::text_medium(title))
                 .text_color(t.c("shell-strong"))
                 .child(SharedString::from(title.to_owned())),
         )
@@ -204,7 +205,7 @@ pub(crate) fn page_header(t: Theme, title: &str, subtitle: &str) -> Div {
                 div()
                     .mr(hanging_space(subtitle, t.ui))
                     .text_size(px(t.ui))
-                    .line_height(px(20.))
+                    .line_height(px(20. * t.ui_scale()))
                     .text_color(t.c("shell-text"))
                     .child(wrap_note(subtitle)),
             )
@@ -230,8 +231,8 @@ pub(crate) fn subpage_header(
                     .py(px(4.))
                     .ml(px(-8.))
                     .rounded(px(6.))
-                    .text_size(px(t.ui - 0.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.5 * t.ui_scale()))
+                    .font_weight(crate::ui::text_medium(back_label))
                     .text_color(t.c("shell-muted"))
                     .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
                     .on_click(cx.listener(move |this, _, window, cx| on_back(this, window, cx)))
@@ -276,15 +277,17 @@ fn group_head_with_margin(
         .child(
             row()
                 .justify_between()
+                .flex_wrap()
                 .gap(px(12.))
                 .child(
                     row()
+                        .min_w_0()
                         .gap(px(6.))
                         .child(
                             div()
-                                .text_size(px(t.ui + 1.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(14. * t.ui_scale()))
+                                .line_height(px(20. * t.ui_scale()))
+                                .font_weight(crate::ui::text_medium(label))
                                 .text_color(t.c("shell-strong"))
                                 .child(SharedString::from(label.to_owned())),
                         )
@@ -303,7 +306,7 @@ fn group_head_with_margin(
             el.child(
                 div()
                     .text_size(px(t.ui))
-                    .line_height(px(20.))
+                    .line_height(px(20. * t.ui_scale()))
                     .text_color(t.c("shell-muted"))
                     .child(SharedString::from(text.to_owned())),
             )
@@ -376,8 +379,10 @@ pub(crate) fn setting_row(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> Stateful<Div> {
-    let content = setting_content(t, state, title, desc, control);
-    state.apply(content.id(row_id), row_id, t, first, title)
+    // GPUI paints siblings in insertion order. Install the flash before the
+    // label and its control so their foreground colors stay unchanged.
+    let base = state.apply(div().id(row_id), row_id, t, first, title);
+    row_contents(base, t, state, title, desc, control)
 }
 
 pub(super) fn setting_content(
@@ -387,8 +392,20 @@ pub(super) fn setting_content(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> Div {
+    row_contents(div(), t, state, title, desc, control)
+}
+
+fn row_contents<E: gpui::ParentElement + gpui::Styled>(
+    base: E,
+    t: Theme,
+    state: RowState<'_>,
+    title: &str,
+    desc: Option<&str>,
+    control: impl IntoElement,
+) -> E {
     if state.narrow {
-        col()
+        base.flex()
+            .flex_col()
             .py(px(12.))
             .px(px(14.))
             .gap(px(10.))
@@ -396,8 +413,10 @@ pub(super) fn setting_content(
             .child(row().flex_wrap().gap(px(8.)).child(control))
     } else {
         let (top, bottom) = row_insets(state.scale);
-        row()
-            .min_h(px(60.))
+        base.flex()
+            .flex_row()
+            .items_center()
+            .min_h(px(60. * t.ui_scale()))
             .pt(top)
             .pb(bottom)
             .pl(px(16.))
@@ -460,8 +479,9 @@ pub(crate) fn nav_row(
 ) -> Stateful<Div> {
     let (id, first, narrow) = slot;
     let (title, desc) = text;
+    let narrow = narrow && trailing_meta.is_some();
     button(t, id, title)
-        .min_h(px(60.))
+        .min_h(px(60. * t.ui_scale()))
         .when(narrow, |el| {
             el.flex_col()
                 .items_start()
@@ -474,7 +494,7 @@ pub(crate) fn nav_row(
         })
         .justify_between()
         .when(!first, |el| {
-            el.border_t_1().border_color(t.c("border-subtle"))
+            el.border_t(px(0.5)).border_color(t.c("border-subtle"))
         })
         .hover(|s| s.bg(t.c("shell-hover")))
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
@@ -496,8 +516,8 @@ pub(crate) fn nav_row(
                 .when_some(trailing_meta, |el, meta| {
                     el.child(
                         div()
-                            .text_size(px(t.ui - 1.))
-                            .line_height(px(16.))
+                            .text_size(px(12. * t.ui_scale()))
+                            .line_height(px(16. * t.ui_scale()))
                             .text_color(t.c("shell-muted"))
                             .child(SharedString::from(meta.to_owned())),
                     )
@@ -518,8 +538,8 @@ fn row_label_inner(t: Theme, title: &str, desc: Option<&str>, single_line: bool)
             div()
                 .when(single_line, |d| d.truncate())
                 .text_size(px(t.ui))
-                .line_height(px(20.))
-                .font_weight(FontWeight::MEDIUM)
+                .line_height(px(20. * t.ui_scale()))
+                .font_weight(crate::ui::text_medium(title))
                 .text_color(t.c("shell-strong"))
                 .child(SharedString::from(title.to_owned())),
         )
@@ -527,9 +547,11 @@ fn row_label_inner(t: Theme, title: &str, desc: Option<&str>, single_line: bool)
             el.child(
                 div()
                     .when(single_line, |d| d.truncate())
-                    .when(!single_line, |el| el.mr(hanging_space(d, t.ui - 1.)))
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(16.))
+                    .when(!single_line, |el| {
+                        el.mr(hanging_space(d, 12. * t.ui_scale()))
+                    })
+                    .text_size(px(12. * t.ui_scale()))
+                    .line_height(px(16. * t.ui_scale()))
                     .text_color(t.c("shell-muted"))
                     .child(if single_line {
                         SharedString::from(d.to_owned())
@@ -548,6 +570,7 @@ fn switch_inset(scale: f32) -> f32 {
 #[derive(IntoElement)]
 struct SwitchTrack {
     on: bool,
+    reduced: bool,
     width: f32,
     height: f32,
     radius: f32,
@@ -570,6 +593,7 @@ impl SwitchTrack {
         };
         Self {
             on,
+            reduced: t.reduce_motion,
             width: super::themes::length("switch-width", 32.).clamp(24., 48.),
             height: super::themes::length("switch-height", 20.).clamp(14., 28.),
             radius: super::themes::radius("switch-radius", 6.),
@@ -588,22 +612,53 @@ impl SwitchTrack {
 }
 
 impl RenderOnce for SwitchTrack {
-    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        use crate::ui::motion::Tween;
+        use gpui::{Bounds, Rgba, canvas, fill, point, size};
+        use std::{cell::Cell, time::Instant};
+
         let inset = switch_inset(window.scale_factor());
-        let thumb_size = self.height.min(self.width) - 2. * inset;
-        row()
+        let thumb_size = px(self.height.min(self.width) - 2. * inset);
+        let now = Instant::now();
+        let Rgba { r, g, b, a } = self.color.into();
+        let color = [r, g, b, a];
+        let stop = [if self.on { 1. } else { 0. }];
+        let state = window.use_keyed_state("switch-motion", cx, |_, _| {
+            Cell::new((Tween::new(stop, now), Tween::new(color, now)))
+        });
+        let (mut slide, mut tint) = state.read(cx).get();
+        let ([progress], moving) =
+            slide.sample(stop, now, 280., [0.22, 1., 0.36, 1.], self.reduced);
+        let ([r, g, b, a], fading) =
+            tint.sample(color, now, 220., [0.25, 0.1, 0.25, 1.], self.reduced);
+        state.read(cx).set((slide, tint));
+        if moving || fading {
+            window.request_animation_frame();
+        }
+        div()
+            .flex_none()
             .w(px(self.width))
             .h(px(self.height))
             .rounded(px(self.radius))
-            .bg(self.color)
-            .px(px(inset))
-            .when(self.on, |s| s.justify_end())
+            .bg(Rgba { r, g, b, a })
             .child(
-                div()
-                    .size(px(thumb_size))
-                    .rounded(px(self.thumb_radius))
-                    .bg(self.thumb)
-                    .shadow(vec![css_shadow(1., 3., self.shadow)]),
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let travel = bounds.size.width - px(inset * 2.) - thumb_size;
+                        let offset = point(px(inset) + travel * progress, px(inset));
+                        let thumb =
+                            Bounds::new(bounds.origin + offset, size(thumb_size, thumb_size));
+                        let radius = px(self.thumb_radius);
+                        window.paint_drop_shadows(
+                            thumb,
+                            radius.into(),
+                            &[css_shadow(1., 3., self.shadow)],
+                        );
+                        window.paint_quad(fill(thumb, self.thumb).corner_radii(radius));
+                    },
+                )
+                .size_full(),
             )
     }
 }
@@ -616,12 +671,28 @@ pub(crate) fn switch_btn(
     cx: &mut Context<Workbench>,
     on_toggle: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
 ) -> Stateful<Div> {
+    switch_base(t, id, on, disabled).when(!disabled, |button| {
+        button.on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)))
+    })
+}
+
+pub(crate) fn switch_base(
+    t: Theme,
+    id: impl Into<ElementId>,
+    on: bool,
+    disabled: bool,
+) -> Stateful<Div> {
     // The hit target extends 6px past each edge of the track (44 x 32 by default).
     let track = SwitchTrack::new(t, on, disabled);
-    row()
+    let id = id.into();
+    let button = row();
+    #[cfg(feature = "visual-tests")]
+    let button = crate::ui::test_target(button, &format!("switch-{id}"));
+    button
         .id(id)
         .role(gpui::Role::Switch)
         .aria_toggled(on.into())
+        .flex_none()
         .w(px(track.width + 12.))
         .h(px(track.height + 12.))
         .m(px(-6.))
@@ -631,8 +702,13 @@ pub(crate) fn switch_btn(
             s.cursor_pointer()
                 .focusable()
                 .tab_stop(true)
-                .focus_visible(|s| s.border(px(2.)).border_color(t.c("focus-ring-color")))
-                .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)))
+                .focus_visible(|s| {
+                    s.shadow(vec![
+                        css_shadow(0., 0., t.c("focus-ring-color"))
+                            .spread_radius(px(1.5))
+                            .inset(),
+                    ])
+                })
         })
         .child(track)
 }
@@ -692,70 +768,7 @@ pub(super) fn segment_track<const SMALL: bool, V: Copy + Eq + 'static>(
     cx: &mut Context<Workbench>,
     on_select: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
 ) -> Div {
-    let any_enabled = options.iter().any(|&(value, _)| available(value));
-    let mut track = row()
-        .when(!any_enabled, |s| s.opacity(0.45))
-        .h(px(if SMALL { 28. } else { 32. }))
-        .p(px(2.))
-        .rounded(px(super::themes::radius("radius-segments", 8.)))
-        .bg(t.c("segment-track"))
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(0.), t.c("segment-track-border"))
-                .spread_radius(px(0.5))
-                .inset(),
-        ]);
-
-    for (idx, (val, label)) in options.iter().copied().enumerate() {
-        let active = val == current;
-        let enabled = available(val);
-        let seg = if enabled {
-            button(t, (id_prefix, idx), label)
-        } else {
-            row()
-                .id((id_prefix, idx))
-                .role(gpui::Role::Button)
-                .aria_label(SharedString::new(label))
-        };
-        let seg = seg
-            .when(any_enabled && !enabled, |s| s.opacity(0.45))
-            .aria_selected(active)
-            .h(px(if SMALL { 24. } else { 28. }))
-            .px(px(if SMALL { 10. } else { 12. }))
-            .rounded(px(super::themes::radius("radius-segment", 6.)))
-            .justify_center()
-            .text_size(px(t.ui))
-            .line_height(px(20.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if active {
-                t.c("segment-text-active")
-            } else {
-                t.c("segment-text")
-            })
-            .when(active, |s| {
-                s.bg(t.c("segment-thumb")).shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), t.c("segment-thumb-border"))
-                        .spread_radius(px(0.5))
-                        .inset(),
-                    css_shadow(1., 2., t.c("canvas-ink").opacity(0.08)),
-                ])
-            })
-            .when(enabled && !active, |s| {
-                s.hover(|h| h.text_color(t.c("shell-ink")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_select(this, val, window, cx);
-                    }))
-            })
-            .child(SharedString::from(label.to_owned()));
-        track = track.child(seg);
-    }
-
-    #[cfg(feature = "visual-tests")]
-    let track = track.on_children_prepainted(move |rects, _, _| {
-        for (index, bounds) in rects.iter().enumerate() {
-            crate::visual_tests::record_target(&format!("segment-{id_prefix}-{index}"), *bounds);
-        }
-    });
-    track
+    segments::render::<SMALL, _>(t, id_prefix, current, options, available, cx, on_select)
 }
 
 fn flag(t: Theme, source: &Arc<Image>) -> Div {
@@ -817,18 +830,26 @@ pub(super) fn select_button(
     } else {
         css_shadow(1., 1., t.c("canvas-ink").opacity(0.03))
     };
+    let borders = |line| {
+        vec![
+            css_shadow(0., 0., line).spread_radius(px(0.5)).inset(),
+            shadow.clone(),
+        ]
+    };
     button(t, id, label)
         .aria_expanded(open)
-        .h(px(32.))
+        .h(px(32. * t.ui_scale()))
+        .max_w_full()
         .px(px(10.))
         .gap(px(8.))
         .justify_between()
         .rounded(px(8.))
         .bg(t.c("shell-card"))
-        .border(px(0.5))
-        .border_color(t.c("border-subtle"))
-        .shadow(vec![shadow])
-        .hover(|s| s.border_color(t.c("border-strong")).bg(t.c("shell-hover")))
+        .shadow(borders(t.c("shell-line-strong")))
+        .hover(|s| {
+            s.shadow(borders(t.c("border-strong")))
+                .bg(t.c("shell-hover"))
+        })
 }
 
 pub(crate) fn select_trigger_lead(
@@ -841,7 +862,7 @@ pub(crate) fn select_trigger_lead(
 ) -> Stateful<Div> {
     let is_open = open_menu == Some(menu_id);
     super::select::trigger(
-        select_button(t, menu_id, current_label, is_open).w(px(210.)),
+        select_button(t, menu_id, current_label, is_open).w(px(210. * t.ui_scale())),
         menu_id,
         is_open,
         cx,
@@ -945,6 +966,7 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
 ) -> Div {
     let (lead_fn, enabled) = behavior;
     let mut items = Vec::with_capacity(options.len());
+    let mut enabled_items = Vec::with_capacity(options.len());
     let mut selected = 0;
 
     for (idx, (val, label, hint)) in options.iter().copied().enumerate() {
@@ -955,14 +977,23 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
         }
         let leading = lead_fn.as_ref().map(|f| f(t, val));
         let available = enabled(val);
-        let item = button(t, (menu_id, idx), label)
+        enabled_items.push(available);
+        let item = if available {
+            button(t, (menu_id, idx), label)
+        } else {
+            row()
+                .id((menu_id, idx))
+                .role(gpui::Role::Button)
+                .aria_label(label.to_owned())
+        };
+        let item = item
             .aria_selected(active)
-            .when(!available, |s| s.opacity(0.5).cursor_default())
-            .min_h(px(32.))
+            .when(!available, |s| s.opacity(0.45).cursor_default())
+            .min_h(px(if hint.is_some() { 44. } else { 32. } * t.ui_scale()))
             .px(px(10.))
-            .py(px(5.))
-            .gap(px(10.))
-            .rounded(px(6.))
+            .when(hint.is_some(), |s| s.py(px(6.)))
+            .gap(px(9.))
+            .rounded(px(8.))
             .justify_between()
             .when(active, |s| s.bg(t.c("shell-select")))
             .when(available, |s| {
@@ -996,9 +1027,11 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(t.ui - 0.5))
+                                    .truncate()
+                                    .text_size(px(t.ui))
+                                    .line_height(px(20. * t.ui_scale()))
                                     .font_weight(if active {
-                                        FontWeight::MEDIUM
+                                        crate::ui::text_medium(label)
                                     } else {
                                         FontWeight::NORMAL
                                     })
@@ -1008,8 +1041,10 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
                             .when_some(hint, |el, h| {
                                 el.child(
                                     div()
-                                        .text_size(px(t.ui - 1.5))
-                                        .text_color(t.c("shell-muted"))
+                                        .truncate()
+                                        .text_size(px(12. * t.ui_scale()))
+                                        .line_height(px(16. * t.ui_scale()))
+                                        .text_color(t.c("shell-faint"))
                                         .child(SharedString::from(h.to_owned())),
                                 )
                             }),
@@ -1023,7 +1058,7 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
         items.push(item);
     }
 
-    super::select::menu(t, menu_id, items, selected, cx)
+    super::select::choices(t, menu_id, items, selected, enabled_items, cx)
 }
 
 pub(crate) fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
@@ -1034,12 +1069,12 @@ pub(crate) fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
         PillTone::Warning => (t.c("settings-warn-bg"), t.c("settings-warn-ink")),
     };
     row()
-        .h(px(22.))
+        .h(px(22. * t.ui_scale()))
         .px(px(8.))
         .rounded(px(999.))
         .bg(bg)
-        .text_size(px(t.ui - 1.5))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(11.5 * t.ui_scale()))
+        .font_weight(crate::ui::text_medium(label))
         .text_color(fg)
         .child(SharedString::from(label.to_owned()))
 }
@@ -1051,16 +1086,16 @@ pub(crate) fn kbd_cap(t: Theme, label: &str) -> Div {
         shadows.push(css_shadow(1., 2., t.c("canvas-ink").opacity(0.05)));
     }
     row()
-        .min_w(px(22.))
-        .h(px(22.))
+        .min_w(px(22. * t.ui_scale()))
+        .h(px(22. * t.ui_scale()))
         .px(px(6.))
         .justify_center()
         .rounded(px(7.2))
         .bg(t.c("shell-card"))
         .shadow(shadows)
-        .text_size(px(t.ui - 1.))
-        .line_height(px(16.))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(12. * t.ui_scale()))
+        .line_height(px(16. * t.ui_scale()))
+        .font_weight(crate::ui::text_medium(label))
         .text_color(t.c("text-secondary"))
         .child(SharedString::from(label.to_owned()))
 }
@@ -1102,7 +1137,7 @@ pub(crate) fn empty_state_card(
         .child(
             div()
                 .text_size(px(t.ui))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::text_medium(title))
                 .text_color(t.c("shell-ink"))
                 .child(SharedString::from(title.to_owned())),
         )
@@ -1110,8 +1145,8 @@ pub(crate) fn empty_state_card(
             div()
                 .max_w(px(420.))
                 .text_center()
-                .text_size(px(t.ui - 1.))
-                .line_height(px(17.))
+                .text_size(px(12. * t.ui_scale()))
+                .line_height(px(17. * t.ui_scale()))
                 .text_color(t.c("shell-muted"))
                 .child(SharedString::from(detail.to_owned())),
         )

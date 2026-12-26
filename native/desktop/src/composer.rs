@@ -17,11 +17,14 @@ mod lightbox;
 mod live;
 pub(crate) mod mentions;
 mod models;
+mod motion;
 mod panes;
+mod place;
 pub(crate) mod plugin_actions;
 mod resize;
 mod send;
 pub(crate) mod stash;
+mod tray;
 pub(crate) mod usage;
 pub(crate) use usage::token_count as format_live_tokens;
 mod workflow;
@@ -516,33 +519,30 @@ fn project_files(project: &str) -> &'static [&'static str] {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TrayFold {
+struct StartTray {
     show_host_label: bool,
     show_project_label: bool,
-    show_branch_counts: bool,
-    show_context_percent: bool,
     show_mode_labels: bool,
+    compact: bool,
 }
 
-fn compute_tray_fold(width: f32, is_new_session: bool, context_percent: u8) -> TrayFold {
-    TrayFold {
-        show_host_label: is_new_session && width >= 580.,
-        show_project_label: width >= 300.,
-        show_branch_counts: width >= 380.,
-        show_context_percent: width >= 300. || context_percent >= 80,
-        show_mode_labels: width >= 400.,
+fn start_tray(width: f32, remote: bool, has_worktree: bool) -> StartTray {
+    // CSS inline-size excludes the tray's 6px and 8px side padding.
+    let content = width - 14.;
+    StartTray {
+        show_host_label: content >= if remote { 480. } else { 580. },
+        show_project_label: content >= 300.,
+        show_mode_labels: content >= if has_worktree { 500. } else { 400. },
+        compact: content < 350.,
     }
 }
 
-fn show_new_session_mode_labels(fold: TrayFold, width: f32, has_worktree: bool) -> bool {
-    fold.show_mode_labels && (!has_worktree || width >= 500.)
-}
-
-fn permission_label_width(width: f32, stash: bool) -> Option<f32> {
+fn permission_label_width(width: f32, stash: bool, scale: f32) -> Option<f32> {
     // Leave the model trigger 118px even when a draft adds the stash button.
     // The remaining fixed widths are card padding, Add, group gaps and Send.
-    let room = width - (20. + 28. + 4. + 8. + 4. + 30. + 118.) - if stash { 30. } else { 0. };
-    (width > 330.).then_some((width * 0.36).min(room).max(96.))
+    let room =
+        width - (20. + 28. + 4. + 8. + 4. + 2. + 28. * scale + 118.) - if stash { 30. } else { 0. };
+    (width > 330. && room >= 96.).then_some((width * 0.36).min(room))
 }
 
 fn middle_truncate(text: &str, max_chars: usize) -> String {
@@ -857,7 +857,9 @@ fn permission_menu_row(t: Theme, spec: PermissionRow) -> Stateful<Div> {
                 .flex_1()
                 .truncate()
                 .text_size(px(t.ui))
-                .when(spec.selected, |d| d.font_weight(FontWeight::MEDIUM))
+                .when(spec.selected, |d| {
+                    d.font_weight(crate::ui::text_medium(&spec.label))
+                })
                 .text_color(label_color)
                 .child(spec.label),
         )
@@ -898,6 +900,8 @@ pub(crate) struct Composer {
     wf_search: Entity<InputState>,
     project_search: Entity<InputState>,
     project_search_reset: bool,
+    project_highlight: Option<String>,
+    project_scroll: gpui::UniformListScrollHandle,
     artifact_search: Entity<InputState>,
     artifact_search_reset: bool,
     last_project: Option<String>,
@@ -996,6 +1000,10 @@ impl Composer {
             window,
             |this: &mut Workbench, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change if this.composer.open_menu == Some(ComposerMenu::Project) => {
+                    this.composer.project_highlight = None;
+                    this.composer
+                        .project_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. }
@@ -1029,6 +1037,8 @@ impl Composer {
             wf_search,
             project_search,
             project_search_reset: false,
+            project_highlight: None,
+            project_scroll: gpui::UniformListScrollHandle::new(),
             artifact_search,
             artifact_search_reset: false,
             last_project: None,
@@ -1453,6 +1463,8 @@ impl Workbench {
             return;
         }
         self.composer.project_search_reset = false;
+        self.composer.project_highlight = None;
+        self.composer.project_scroll = gpui::UniformListScrollHandle::new();
         let placeholder = self.theme.tr("Search projects…", "搜索项目…");
         self.composer.project_search.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
@@ -1493,14 +1505,56 @@ impl Workbench {
         }
     }
 
+    fn step_project_search(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) -> bool {
+        use gpui::Focusable;
+        if self.composer.open_menu != Some(ComposerMenu::Project)
+            || self.project_search_composing(cx)
+            || !self
+                .composer
+                .project_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return false;
+        }
+        cx.stop_propagation();
+        let query = self.composer.project_search.read(cx).text().to_string();
+        let projects = filter_project_choices(self.project_choices(), &query);
+        if projects.is_empty() {
+            return true;
+        }
+        let current = self
+            .composer
+            .project_highlight
+            .as_deref()
+            .and_then(|key| projects.iter().position(|project| project.key == key))
+            .or_else(|| (!query.trim().is_empty()).then_some(0));
+        let next = match (current, down) {
+            (Some(i), true) => (i + 1) % projects.len(),
+            (Some(i), false) if i > 0 => i - 1,
+            (None, true) => 0,
+            _ => projects.len() - 1,
+        };
+        self.composer.project_highlight = Some(projects[next].key.clone());
+        self.composer
+            .project_scroll
+            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+        true
+    }
+
     fn accept_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.composer.project_search.read(cx).text().to_string();
-        if query.trim().is_empty() {
-            return;
-        }
-        let matches = filter_project_choices(self.project_choices(), &query);
-        if let Some(first) = matches.into_iter().next() {
-            self.apply_project_choice(Some(first.key), window, cx);
+        let projects = filter_project_choices(self.project_choices(), &query);
+        let chosen = match self.composer.project_highlight.as_deref() {
+            // Do not silently pick a different folder when the host list refreshed.
+            Some(key) => projects.into_iter().find(|project| project.key == key),
+            None if !query.trim().is_empty() => projects.into_iter().next(),
+            None => None,
+        };
+        if let Some(project) = chosen {
+            self.apply_project_choice(Some(project.key), window, cx);
         }
     }
 
@@ -3232,7 +3286,7 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(crate::ui::ui_medium(t))
                             .text_color(t.c("text-primary"))
                             .child(t.tr("Agent & model", "智能体和模型")),
                     )
@@ -3314,7 +3368,7 @@ impl Workbench {
                                             .min_w_0()
                                             .text_size(px(t.ui))
                                             .line_height(px(18.))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(crate::ui::text_medium(&item.name))
                                             .text_color(t.c("text-primary"))
                                             .truncate()
                                             .child(item.name),
@@ -3463,81 +3517,6 @@ impl Workbench {
         )
     }
 
-    fn render_host_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let pop_w = (width - 16.).clamp(210., 264.);
-
-        let panel = col()
-            .gap(px(2.))
-            .child(
-                row()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("text-tertiary"))
-                            .child(t.tr("Computer", "电脑")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.c("success"))
-                            .child(t.tr("Local", "本地")),
-                    ),
-            )
-            .child(
-                row()
-                    .id("composer-host-local")
-                    .h(px(32.))
-                    .px(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .justify_between()
-                    .bg(t.c("bg-selected"))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.composer.open_menu = None;
-                        cx.notify();
-                    }))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(icon(host_os_mark(), 14., t.c("text-primary")))
-                            .child(
-                                div()
-                                    .text_size(px(t.ui))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(t.tr("This computer", "本机")),
-                            ),
-                    )
-                    .child(icon("Tick02Icon", 14., t.c("text-primary"))),
-            )
-            .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
-            .child(
-                div()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(t.c("text-tertiary"))
-                    .child(t.tr(
-                        "Isolated mode: remote SSH and paired hosts are not connected.",
-                        "隔离预览模式：未接入远端 SSH 与已配对主机。",
-                    )),
-            );
-
-        self.render_popup_surface(
-            ComposerMenu::Host,
-            "composer-menu-host",
-            Anchor::BottomLeft,
-            pop_w,
-            panel,
-            cx,
-        )
-    }
-
     fn render_project_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let current = self
@@ -3602,7 +3581,9 @@ impl Workbench {
                         .child(
                             div()
                                 .text_size(px(t.ui))
-                                .when(no_project_selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                .when(no_project_selected, |d| {
+                                    d.font_weight(crate::ui::ui_medium(t))
+                                })
                                 .text_color(t.c(if no_project_selected {
                                     "text-primary"
                                 } else {
@@ -3616,20 +3597,12 @@ impl Workbench {
                 }),
         );
 
-        let mut items = col()
-            .id("composer-projects")
-            .px(px(6.))
-            .pb(px(6.))
-            .gap(px(2.))
-            .max_h(px(280.))
-            .overflow_y_scroll();
-
+        let mut items = col().px(px(6.)).pb(px(6.)).min_h_0();
         if projects.is_empty() {
             items = items.child(
                 div()
-                    .px(px(8.))
-                    .py(px(8.))
-                    .text_size(px(12.))
+                    .p(px(8.))
+                    .text_size(px(12. * t.ui_scale()))
                     .text_color(t.c("text-tertiary"))
                     .child(if query.trim().is_empty() {
                         t.tr("No recent projects", "暂无最近项目")
@@ -3638,55 +3611,79 @@ impl Workbench {
                     }),
             );
         } else {
-            for (idx, project) in projects.into_iter().enumerate() {
-                let selected = project.key == current;
-                let chosen = project.key.clone();
-                let tip = project.key.clone();
-                items = items.child(
-                    row()
-                        .id(("composer-proj-item", idx))
-                        .h(px(32.))
-                        .flex_shrink_0()
-                        .px(px(8.))
-                        .gap(px(10.))
-                        .rounded(px(8.))
-                        .justify_between()
-                        .cursor_pointer()
-                        .role(gpui::Role::Button)
-                        .aria_label(SharedString::new(project.label.clone()))
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .when(selected, |d| d.bg(t.c("bg-selected")))
-                        .hover(|s| s.bg(t.c("bg-hover")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_project_choice(Some(chosen.clone()), window, cx);
-                        }))
-                        .child(
-                            row()
+            let row_height = 32. * t.ui_scale() + 2.;
+            let height = (projects.len() as f32 * row_height).min(280.);
+            let highlighted = self
+                .composer
+                .project_highlight
+                .as_ref()
+                .or_else(|| (!query.trim().is_empty()).then(|| &projects[0].key))
+                .and_then(|key| projects.iter().position(|project| &project.key == key));
+            let list = gpui::uniform_list(
+                "composer-projects",
+                projects.len(),
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|idx| {
+                            let project = &projects[idx];
+                            let selected = project.key == current;
+                            let chosen = project.key.clone();
+                            let tip = project.key.clone();
+                            let active = highlighted == Some(idx);
+                            let item = row()
+                                .when(active, |d| test_target(d, "composer-project-highlight"))
+                                .id(("composer-proj-item", idx))
+                                .h(px(row_height - 2.))
+                                .w_full()
+                                .px(px(8.))
                                 .gap(px(10.))
-                                .min_w_0()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .role(Role::Button)
+                                .aria_label(project.label.clone())
+                                .aria_selected(selected)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .when(selected, |d| d.bg(t.c("bg-selected")))
+                                .when(active, |d| d.bg(t.c("bg-hover")))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .active(|s| s.bg(t.c("bg-selected")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_project_choice(Some(chosen.clone()), window, cx);
+                                }))
                                 .child(project_folder_mark(project.git, t))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
                                         .text_size(px(t.ui))
-                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-                                        .text_color(t.c(if selected {
+                                        .when(selected, |d| {
+                                            d.font_weight(crate::ui::text_medium(&project.label))
+                                        })
+                                        .text_color(t.c(if selected || active {
                                             "text-primary"
                                         } else {
                                             "text-secondary"
                                         }))
                                         .truncate()
-                                        .child(project.label),
-                                ),
-                        )
-                        .when(selected, |d| {
-                            d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-                        }),
-                );
-            }
+                                        .child(project.label.clone()),
+                                )
+                                .when(selected, |d| {
+                                    d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                                });
+                            div().w_full().h(px(row_height)).child(item)
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.composer.project_scroll)
+            .h(px(height))
+            .w_full();
+            items = items.child(list);
         }
 
         let open_row = div().p(px(6.)).child(
@@ -3742,7 +3739,7 @@ impl Workbench {
                     .pt(px(8.))
                     .pb(px(4.))
                     .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::ui_medium(t))
                     .text_color(t.c("text-tertiary"))
                     .child(t.tr("Recent", "最近")),
             )
@@ -3783,9 +3780,14 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
         let base = row()
-            .when(id == "composer-plus-btn", |d| crate::ui::test_target(d, id))
+            .when(focused, |d| test_target(d, id))
             .id(id)
-            .h(px(28.));
+            .relative()
+            .h(px(if kind == ComposerMenu::Add {
+                28.
+            } else {
+                28. * t.ui_scale()
+            }));
         if !focused {
             return base;
         }
@@ -3798,15 +3800,32 @@ impl Workbench {
                 .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
         }
         let open = self.composer.open_menu == Some(kind);
+        let radius = if kind == ComposerMenu::Model {
+            6.
+        } else {
+            999.
+        };
+        let duration = if kind == ComposerMenu::Permission {
+            200.
+        } else {
+            160.
+        };
         base.role(gpui::Role::Button)
+            .group(id)
             .aria_expanded(open)
             .focusable()
             .tab_stop(true)
             .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
             .cursor_pointer()
-            .when(open, |s| s.bg(wash))
-            .hover(move |s| s.bg(wash))
-            .active(move |s| s.bg(wash).opacity(0.85))
+            .hover(move |s| s.text_color(t.c("composer-ink")))
+            .active(|s| s.opacity(0.85))
+            .child(motion::button_fill(
+                if open { wash } else { wash.opacity(0.) },
+                wash,
+                radius,
+                duration,
+                t,
+            ))
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                     let stroke = &event.keystroke;
@@ -4188,7 +4207,7 @@ impl Workbench {
                                     div()
                                         .text_size(px(12.))
                                         .line_height(px(15.))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_weight(crate::ui::text_medium(&att.name))
                                         .text_color(t.c("text-primary"))
                                         .truncate()
                                         .child(middle_truncate(&att.name, 24)),
@@ -4229,60 +4248,6 @@ impl Workbench {
                         .into_any_element()
                 })),
         )
-    }
-
-    fn render_host_chip(
-        &self,
-        focused: bool,
-        show_label: bool,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let open = focused && self.composer.open_menu == Some(ComposerMenu::Host);
-        let wash = t.c("composer-hover-fill").opacity(0.65);
-        div()
-            .relative()
-            .flex_shrink_0()
-            .child(
-                row()
-                    .id("composer-tray-host")
-                    .h(px(26.))
-                    .px(px(if show_label { 7. } else { 6. }))
-                    .gap(px(6.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(open, |d| d.bg(wash))
-                    .hover(move |s| s.bg(wash).text_color(t.c("composer-ink")))
-                    .when(focused, |d| {
-                        d.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_composer_menu(ComposerMenu::Host, ev.position, cx);
-                            }),
-                        )
-                    })
-                    .child(icon(host_os_mark(), 14., t.c("composer-muted")))
-                    .when(show_label, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(t.c("composer-muted"))
-                                .child(t.tr("This computer", "本机")),
-                        )
-                    }),
-            )
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .child(self.render_host_popover(width, cx)),
-                )
-            })
     }
 
     fn render_mode_segment(
@@ -4330,8 +4295,8 @@ impl Workbench {
         row()
             .id(id)
             .relative()
-            .h(px(22.))
-            .px(px(if show_label { 10. } else { 7. }))
+            .h(px(26. * t.ui_scale() - 4.))
+            .px(px(if show_label { 10. } else { 8. }))
             .gap(px(5.))
             .rounded_full()
             .role(Role::Button)
@@ -4363,9 +4328,9 @@ impl Workbench {
             .when(show_label, |d| {
                 d.child(
                     div()
-                        .text_size(px(12.))
-                        .line_height(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12. * t.ui_scale()))
+                        .line_height(px(14. * t.ui_scale()))
+                        .font_weight(crate::ui::text_medium(label))
                         .text_color(fg)
                         .child(label),
                 )
@@ -4692,9 +4657,13 @@ impl Workbench {
         {
             self.composer.resize.height = None;
         }
+        let metrics = panes::Metrics {
+            line: line_h,
+            scale: t.ui_scale(),
+        };
         let sizing = panes::ComposerLayout::fit(
             height,
-            line_h,
+            metrics,
             is_new,
             if has_top {
                 (session.queue.collapsed_height() + session.inter_session_queue.collapsed_height())
@@ -4791,7 +4760,9 @@ impl Workbench {
         } else {
             state.permission.look()
         };
-        let permission_width = permission_label_width(width, has_content && !composing);
+        let permission_width =
+            permission_label_width(width, has_content && !composing, t.ui_scale());
+        let permission_face = motion::PermissionFace::new(index, active_look, t, window, cx);
         let (model_mark, _, model_name) = self.session_agent_model(index);
         let effort = state.effort.unwrap_or_else(|| default_effort(is_new));
         let (permission_name, effort_name) = if self.host.is_some() {
@@ -4818,7 +4789,6 @@ impl Workbench {
         };
         let wash = t.c("composer-hover-fill").opacity(0.65);
 
-        let fold = compute_tray_fold(width, is_new, context.map_or(0, |tray| tray.percent()));
         let blocked = self
             .live_reason(index)
             .map(|reason| crate::host::live::label(reason, t))
@@ -4850,7 +4820,7 @@ impl Workbench {
         } else if running && !has_content {
             row()
                 .id("composer-stop-btn")
-                .size(px(28.))
+                .size(px(28. * t.ui_scale()))
                 .ml(px(2.))
                 .rounded_full()
                 .justify_center()
@@ -4886,13 +4856,31 @@ impl Workbench {
             } else {
                 t.tr("Send", "发送").into()
             };
+            let fill = t.c(if can_send {
+                "composer-send-bg"
+            } else {
+                "composer-chip-hover"
+            });
             let button = row()
+                .when(focused, |d| test_target(d, "composer-send-btn"))
                 .id("composer-send-btn")
-                .size(px(28.))
+                .relative()
+                .size(px(28. * t.ui_scale()))
                 .ml(px(2.))
                 .rounded_full()
                 .justify_center()
                 .flex_shrink_0()
+                .child(motion::button_fill(
+                    fill,
+                    if can_send && focused {
+                        t.c("primary-hover-from")
+                    } else {
+                        fill
+                    },
+                    999.,
+                    200.,
+                    t,
+                ))
                 .when(can_send, |d| {
                     let tip = if offer_choices {
                         let (now, shortcut) = send::choices(
@@ -4909,10 +4897,9 @@ impl Workbench {
                     } else {
                         send_label.clone()
                     };
-                    d.bg(t.c("composer-send-bg"))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.c("primary-hover-from")))
-                        .active(|s| s.bg(t.c("primary-hover-from")).opacity(0.85))
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(t.c("composer-send-fg")))
+                        .active(|s| s.opacity(0.85))
                         .when(focused, |d| {
                             d.role(gpui::Role::Button)
                                 .aria_label(send_label)
@@ -4936,8 +4923,7 @@ impl Workbench {
                         .child(icon("ArrowUp02Icon", 16., t.c("composer-send-fg")))
                 })
                 .when(!can_send, |d| {
-                    d.bg(t.c("composer-chip-hover"))
-                        .cursor_default()
+                    d.cursor_default()
                         .when_some(blocked.filter(|_| focused), |d, reason| {
                             d.cursor(CursorStyle::OperationNotAllowed)
                                 .aria_description(reason)
@@ -4986,20 +4972,21 @@ impl Workbench {
             let proj_open = open_menu == Some(ComposerMenu::Project);
             let proj_git = self.project_is_git(project);
             let worktree_chip = self.render_worktree_tray_chip(index, focused, width, cx);
-            let show_mode_labels =
-                show_new_session_mode_labels(fold, width, worktree_chip.is_some());
+            let fold = start_tray(width, self.is_remote_workspace(), worktree_chip.is_some());
+            let show_mode_labels = fold.show_mode_labels;
             let mode_fill = GlideFill::default();
             let launch_mode = has_project.then_some(state.launch_mode);
 
             row()
                 .w_full()
-                .h(px(36.))
-                .px(px(6.))
+                .h(px(metrics.footer()))
+                .pl(px(6.))
+                .pr(px(8.))
                 .justify_between()
                 .gap(px(8.))
                 .child(
                     row()
-                        .gap(px(2.))
+                        .gap(px(if fold.compact { 1. } else { 2. }))
                         .min_w_0()
                         .flex_1()
                         .overflow_hidden()
@@ -5009,42 +4996,49 @@ impl Workbench {
                                 .relative()
                                 .min_w_0()
                                 .child(
-                                    row()
-                                        .id("composer-tray-project-new")
-                                        .h(px(26.))
-                                        .px(px(8.))
-                                        .gap(px(6.))
-                                        .max_w(px(220.))
-                                        .min_w_0()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .when(proj_open, |d| d.bg(wash))
-                                        .hover(move |s| s.bg(wash))
-                                        .when(focused, |d| {
-                                            d.on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_composer_menu(
-                                                        ComposerMenu::Project,
-                                                        ev.position,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
+                                    self.tray_menu_button(
+                                        "composer-tray-project-new",
+                                        ComposerMenu::Project,
+                                        project_text.to_owned(),
+                                        focused,
+                                        cx,
+                                    )
+                                    .h(px(26. * t.ui_scale()))
+                                    .px(px(if !fold.show_project_label {
+                                        5.
+                                    } else if fold.compact {
+                                        4.
+                                    } else {
+                                        8.
+                                    }))
+                                    .gap(px(if fold.compact { 3. } else { 7. }))
+                                    .max_w(px(if fold.compact { 72. } else { 170. } * t.ui_scale()))
+                                    .min_w_0()
+                                    .when(focused && !proj_open, |d| {
+                                        let tip = if has_project { project } else { project_text }
+                                            .to_owned();
+                                        d.tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
                                         })
-                                        .child(if has_project {
-                                            project_folder_mark(proj_git, t).into_any_element()
-                                        } else {
-                                            icon("NoProjectMark", 14.5, t.c("composer-muted"))
-                                                .into_any_element()
-                                        })
-                                        .when(fold.show_project_label, |d| {
+                                    })
+                                    .child(if has_project {
+                                        project_folder_mark(proj_git, t).into_any_element()
+                                    } else {
+                                        icon("NoProjectMark", 14.5, t.c("composer-muted"))
+                                            .into_any_element()
+                                    })
+                                    .when(
+                                        fold.show_project_label,
+                                        |d| {
                                             d.child(
                                                 div()
                                                     .min_w_0()
-                                                    .text_size(px(12.))
-                                                    .line_height(px(16.))
+                                                    .text_size(px(if fold.compact {
+                                                        11.5
+                                                    } else {
+                                                        12.
+                                                    } * t.ui_scale()))
+                                                    .line_height(px(16. * t.ui_scale()))
                                                     .text_color(t.c(if has_project || proj_open {
                                                         "text-primary"
                                                     } else {
@@ -5053,7 +5047,8 @@ impl Workbench {
                                                     .truncate()
                                                     .child(project_text.to_owned()),
                                             )
-                                        }),
+                                        },
+                                    ),
                                 )
                                 .when(proj_open, |d| {
                                     d.child(
@@ -5071,9 +5066,8 @@ impl Workbench {
                     row()
                         .id(("composer-mode-track", index))
                         .relative()
-                        .h(px(26.))
+                        .h(px(26. * t.ui_scale()))
                         .p(px(2.))
-                        .mr(px(2.))
                         .gap(px(2.))
                         .flex_shrink_0()
                         .rounded_full()
@@ -5117,10 +5111,45 @@ impl Workbench {
             } else {
                 project_label.clone()
             };
+            let font = self.settings.ui_font();
+            let mono = self.settings.code_font();
+            let size = 12. * t.ui_scale();
+            let measure = |text: &str| tray::label_width(window, &font, size, text);
+            let live_branch = (has_project && session.worktree.is_none())
+                .then(|| self.composer.worktree.active_branch_label(project))
+                .flatten();
+            let branch_label = session
+                .worktree
+                .as_ref()
+                .map(|wt| wt.branch.as_str())
+                .or(live_branch.as_deref());
+            let counts = (has_project && session.worktree.is_none())
+                .then(|| self.branch_counts(index))
+                .flatten();
+            let plugin_items = self.render_statusbar_plugin_items(focused, width, window, cx);
+            let fold = tray::Profile {
+                host: if self.is_remote_workspace() {
+                    11. + measure(&self.current_computer_label()).min(120.)
+                } else {
+                    0.
+                },
+                project: (39. + measure(&project_label)).min(170. * t.ui_scale()) - 26.,
+                branch: has_project.then(|| {
+                    branch_label.map_or(0., |s| {
+                        tray::label_width(window, &mono, size, s).min(180. * t.ui_scale())
+                    })
+                }),
+                counts: counts.as_ref().map_or(0., |value| 6. + measure(value)),
+                plugins: plugin_items.as_ref().map_or(0., |(_, reserved)| *reserved),
+                meters: context
+                    .map(|meter| meter.widths(&self.composer.usage, t, measure))
+                    .unwrap_or_default(),
+            }
+            .fit(width);
 
             row()
                 .w_full()
-                .h(px(36.))
+                .h(px(metrics.footer()))
                 .pl(px(6.))
                 .pr(px(8.))
                 .justify_between()
@@ -5131,16 +5160,22 @@ impl Workbench {
                         .min_w_0()
                         .flex_1()
                         .overflow_hidden()
-                        .child(self.render_host_chip(focused, false, width, cx))
+                        .child(self.render_host_chip(
+                            false,
+                            fold.host && self.is_remote_workspace(),
+                            width,
+                            cx,
+                        ))
                         .child(
                             row()
                                 .id("composer-tray-project-active")
-                                .h(px(26.))
-                                .pl(px(7.))
-                                .pr(px(9.))
+                                .h(px(26. * t.ui_scale()))
+                                .pl(px(if fold.project { 7. } else { 5. }))
+                                .pr(px(if fold.project { 9. } else { 5. }))
                                 .gap(px(7.))
-                                .max_w(px(170.))
+                                .max_w(px(170. * t.ui_scale()))
                                 .min_w_0()
+                                .flex_shrink_0()
                                 .rounded_full()
                                 .aria_label(project_label.clone())
                                 .tooltip({
@@ -5153,6 +5188,11 @@ impl Workbench {
                                         && (self.host.is_none() || self.live.is_some()),
                                     |d| {
                                         d.role(gpui::Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| {
+                                                s.shadow(inset_ring(t.c("focus-ring-color")))
+                                            })
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(wash))
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -5167,12 +5207,12 @@ impl Workbench {
                                     icon("NoProjectMark", 14., t.c("composer-muted"))
                                         .into_any_element()
                                 })
-                                .when(fold.show_project_label, |d| {
+                                .when(fold.project, |d| {
                                     d.child(
                                         div()
                                             .min_w_0()
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
+                                            .text_size(px(size))
+                                            .line_height(px(16. * t.ui_scale()))
                                             .text_color(t.c("composer-muted"))
                                             .truncate()
                                             .child(project_label),
@@ -5181,67 +5221,83 @@ impl Workbench {
                         )
                         .when(has_project, |d| {
                             if let Some(wt) = &session.worktree {
-                                d.child(self.render_active_worktree_tag(wt))
+                                d.child(self.render_active_worktree_tag(wt, fold.branch))
                             } else {
-                                let live_branch =
-                                    self.composer.worktree.active_branch_label(project);
-                                let mono = self.settings.code_family();
+                                let name: SharedString = live_branch
+                                    .as_deref()
+                                    .unwrap_or(t.tr("Git branch", "Git 分支"))
+                                    .to_owned()
+                                    .into();
+                                let open = open_menu == Some(ComposerMenu::Branch);
                                 d.child(
                                     row()
                                         .id("composer-tray-branch")
-                                        .h(px(26.))
-                                        .px(px(7.))
-                                        .gap(px(5.))
-                                        .max_w(px(190.))
+                                        .h(px(26. * t.ui_scale()))
+                                        .pl(px(7.))
+                                        .pr(px(9.))
+                                        .gap(px(6.))
                                         .min_w_0()
                                         .rounded_full()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(wash))
                                         .when(focused, |d| {
-                                            d.tab_stop(true).on_click(cx.listener(
-                                                |this, event, window, cx| {
+                                            d.role(Role::Button)
+                                                .aria_label(name.clone())
+                                                .aria_expanded(open)
+                                                .cursor_pointer()
+                                                .when(open, |d| d.bg(t.c("bg-selected")))
+                                                .when(!open, |d| {
+                                                    d.hover(move |s| s.bg(wash)).tooltip(
+                                                        move |window, cx| {
+                                                            Tooltip::new(name.clone())
+                                                                .build(window, cx)
+                                                        },
+                                                    )
+                                                })
+                                                .focusable()
+                                                .focus_visible(|s| {
+                                                    s.shadow(inset_ring(t.c("focus-ring-color")))
+                                                })
+                                                .tab_stop(true)
+                                                .on_click(cx.listener(|this, event, window, cx| {
                                                     this.open_branch_tray(event, window, cx);
-                                                },
-                                            ))
+                                                }))
                                         })
                                         .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
-                                        .when_some(live_branch, |b, branch_name| {
-                                            b.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(mono)
-                                                    .text_size(px(12.))
-                                                    .line_height(px(16.))
-                                                    .text_color(t.c("composer-muted"))
-                                                    .child(branch_name),
-                                            )
-                                        })
                                         .when_some(
-                                            fold.show_branch_counts
-                                                .then(|| self.branch_counts(index))
-                                                .flatten(),
-                                            |b, counts| {
+                                            live_branch.filter(|_| fold.branch),
+                                            |b, branch_name| {
                                                 b.child(
                                                     div()
-                                                        .flex_shrink_0()
-                                                        .text_size(px(12.))
-                                                        .line_height(px(16.))
+                                                        .min_w_0()
+                                                        .max_w(px(180. * t.ui_scale()))
+                                                        .truncate()
+                                                        .font(mono)
+                                                        .text_size(px(size))
+                                                        .line_height(px(16. * t.ui_scale()))
                                                         .text_color(t.c("composer-muted"))
-                                                        .child(counts),
+                                                        .child(branch_name),
                                                 )
                                             },
-                                        ),
+                                        )
+                                        .when_some(counts.filter(|_| fold.counts), |b, counts| {
+                                            b.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(size))
+                                                    .line_height(px(16. * t.ui_scale()))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(counts),
+                                            )
+                                        }),
                                 )
                             }
                         }),
                 )
-                .children(self.render_statusbar_plugin_items(focused, width, cx))
+                .children(plugin_items.map(|(element, _)| element))
                 .when_some(context, |bar, meter| {
                     bar.child(self.render_context_meter(
                         meter,
                         focused,
-                        fold.show_context_percent,
+                        fold,
                         width,
                         window.viewport_size().height.as_f32(),
                         cx,
@@ -5465,7 +5521,10 @@ impl Workbench {
                 // GPUI dispatches input actions before raw key events. Capture only
                 // unmodified choices here, before the textarea can move or submit.
                 .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
-                    if this.step_permission(true, cx) || this.step_model(true, cx) {
+                    if this.step_project_search(true, window, cx)
+                        || this.step_permission(true, cx)
+                        || this.step_model(true, cx)
+                    {
                         return;
                     }
                     if this.hash_ref_inline_open(cx) {
@@ -5477,7 +5536,10 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
-                    if this.step_permission(false, cx) || this.step_model(false, cx) {
+                    if this.step_project_search(false, window, cx)
+                        || this.step_permission(false, cx)
+                        || this.step_model(false, cx)
+                    {
                         return;
                     }
                     if this.hash_ref_inline_open(cx) {
@@ -5583,14 +5645,24 @@ impl Workbench {
                 }))
                 .capture_action(cx.listener(
                     move |this, _: &Escape, window, cx| {
-                        if this.composer.is_composing(cx)
-                            || this.model_composing(cx)
+                        // Escape in a marked range belongs to the input. Stop its
+                        // fallback before the raw event reaches a popover or Find.
+                        if this.composer.is_composing(cx) {
+                            this.composer.input.update(cx, |state, cx| {
+                                EntityInputHandler::unmark_text(state, window, cx);
+                            });
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.model_composing(cx)
                             || this.project_search_composing(cx)
                             || this.artifact_search_composing(cx)
                         {
                             return;
                         }
-                        if this.close_more_models(window, cx) {
+                        if this.has_escape_popup() {
+                            cx.propagate();
+                        } else if this.close_more_models(window, cx) {
                             cx.stop_propagation();
                         } else if let Some(closed) = this.composer.open_menu.take() {
                             if closed == ComposerMenu::GithubRef {
@@ -5606,6 +5678,8 @@ impl Workbench {
                             this.composer.focus(window, cx);
                             cx.stop_propagation();
                             cx.notify();
+                        } else if this.is_thread_find_open() {
+                            cx.propagate();
                         } else if this.step_input_history(index, HistoryAction::Leave, window, cx) {
                             cx.stop_propagation();
                         } else if this
@@ -5613,8 +5687,9 @@ impl Workbench {
                             .get(this.active)
                             .is_some_and(|session| session.running && !session.waiting)
                         {
-                            this.stop(window, cx);
-                            cx.stop_propagation();
+                            // Only the raw key event distinguishes a new press
+                            // from holding Escape after dismissing a popover.
+                            cx.propagate();
                         } else if this.composer.editor_focused(window, cx)
                             && let Some(text) = this.active_suggestion(cx).map(str::to_owned)
                         {
@@ -5739,7 +5814,7 @@ impl Workbench {
                         row()
                             .w_full()
                             .min_w_0()
-                            .h(px(28.))
+                            .h(px(metrics.tools()))
                             .mt(px(if compact { 6. } else { 14. }))
                             .justify_between()
                             .gap(px(8.))
@@ -5762,15 +5837,20 @@ impl Workbench {
                                                 .w(px(28.))
                                                 .rounded_full()
                                                 .justify_center()
-                                                .child(icon(
-                                                    "PlusSignIcon",
-                                                    16.,
-                                                    if add_open {
-                                                        t.c("composer-ink")
-                                                    } else {
-                                                        t.c("composer-muted")
-                                                    },
-                                                )),
+                                                .child(
+                                                    icon(
+                                                        "PlusSignIcon",
+                                                        16.,
+                                                        if add_open {
+                                                            t.c("composer-ink")
+                                                        } else {
+                                                            t.c("composer-muted")
+                                                        },
+                                                    )
+                                                    .group_hover("composer-plus-btn", |s| {
+                                                        s.text_color(t.c("composer-ink"))
+                                                    }),
+                                                ),
                                             )
                                             .when(add_open, |d| {
                                                 d.child(
@@ -5830,13 +5910,38 @@ impl Workbench {
                                                     d.w(px(28.)).justify_center()
                                                 })
                                                 .rounded_full()
-                                                .child(icon(active_look.icon_name(), 16., icon_fg))
+                                                .child(
+                                                    permission_face.icon(
+                                                        icon(active_look.icon_name(), 16., icon_fg)
+                                                            .when(!is_alert, |d| {
+                                                                d.group_hover(
+                                                                    "composer-permission-btn",
+                                                                    |s| {
+                                                                        s.text_color(
+                                                                            t.c("composer-ink"),
+                                                                        )
+                                                                    },
+                                                                )
+                                                            }),
+                                                    ),
+                                                )
                                                 .when(permission_width.is_some(), |d| {
                                                     d.child(
                                                         div()
                                                             .text_size(px(t.ui))
-                                                            .line_height(px(20.))
+                                                            .line_height(px(20. * t.ui_scale()))
                                                             .text_color(fg)
+                                                            .opacity(permission_face.opacity)
+                                                            .when(!is_alert, |d| {
+                                                                d.group_hover(
+                                                                    "composer-permission-btn",
+                                                                    |s| {
+                                                                        s.text_color(
+                                                                            t.c("composer-ink"),
+                                                                        )
+                                                                    },
+                                                                )
+                                                            })
                                                             .min_w_0()
                                                             .truncate()
                                                             .child(SharedString::new(
@@ -5911,12 +6016,12 @@ impl Workbench {
                                                 .min_w_0()
                                                 .overflow_hidden()
                                                 .rounded(px(6.))
-                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_weight(crate::ui::text_medium(&model_name))
                                                 .text_size(px(t.ui))
-                                                .line_height(px(20.))
+                                                .line_height(px(20. * t.ui_scale()))
                                                 .child(
                                                     row()
-                                                        .size(px(18.))
+                                                        .size(px(18. * t.ui_scale()))
                                                         .flex_shrink_0()
                                                         .justify_center()
                                                         .child(icon(
@@ -5932,6 +6037,9 @@ impl Workbench {
                                                             t.c("composer-ink")
                                                         } else {
                                                             t.c("text-secondary")
+                                                        })
+                                                        .group_hover("composer-model-btn", |s| {
+                                                            s.text_color(t.c("composer-ink"))
                                                         })
                                                         .truncate()
                                                         .child(model_name),
@@ -6247,47 +6355,52 @@ mod tests {
 
     #[test]
     fn tray_fold_adapts_across_narrow_and_wide_widths() {
-        let wide_new = compute_tray_fold(672., true, 0);
+        let wide_new = start_tray(672., false, true);
         assert!(wide_new.show_host_label);
         assert!(wide_new.show_project_label);
         assert!(wide_new.show_mode_labels);
 
-        let narrow_new = compute_tray_fold(565., true, 0);
+        let narrow_new = start_tray(565., false, true);
         assert!(!narrow_new.show_host_label);
         assert!(narrow_new.show_project_label && narrow_new.show_mode_labels);
-        assert!(!compute_tray_fold(390., true, 0).show_mode_labels);
-        assert!(show_new_session_mode_labels(narrow_new, 565., true));
-        assert!(!show_new_session_mode_labels(
-            compute_tray_fold(460., true, 0),
-            460.,
-            true
-        ));
-        assert!(show_new_session_mode_labels(
-            compute_tray_fold(460., true, 0),
-            460.,
-            false
-        ));
+        assert!(!start_tray(390., false, false).show_mode_labels);
+        assert!(!start_tray(460., false, true).show_mode_labels);
+        assert!(start_tray(460., false, false).show_mode_labels);
+        assert!(start_tray(494., true, false).show_host_label);
+        assert!(!start_tray(493., true, false).show_host_label);
+        assert!(!start_tray(493., false, false).show_host_label);
+        assert!(start_tray(314., false, true).show_project_label);
+        assert!(!start_tray(313., false, true).show_project_label);
+        assert!(start_tray(363., false, true).compact);
+        assert!(!start_tray(364., false, true).compact);
 
-        let mid_active = compute_tray_fold(370., false, 14);
-        assert!(!mid_active.show_host_label);
-        assert!(mid_active.show_project_label);
-        assert!(!mid_active.show_branch_counts);
-        assert!(mid_active.show_context_percent);
-
-        let tight = compute_tray_fold(250., false, 14);
-        assert!(!tight.show_project_label);
-        assert!(!tight.show_context_percent);
-
-        let tight_critical = compute_tray_fold(250., false, 88);
-        assert!(tight_critical.show_context_percent);
+        let mut profile = tray::Profile {
+            project: 105.,
+            counts: 34.,
+            branch: Some(86.),
+            meters: tray::MeterWidths {
+                context: 34.,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mid_active = profile.fit(370.);
+        assert!(
+            mid_active.project && mid_active.branch && !mid_active.counts && mid_active.context
+        );
+        let tight = profile.fit(250.);
+        assert!(!tight.project && !tight.context);
+        profile.meters.context_alert = true;
+        assert!(profile.fit(250.).context);
     }
 
     #[test]
     fn permission_name_yields_to_the_model_and_stash_on_narrow_splits() {
-        assert_eq!(permission_label_width(330., false), None);
-        assert_eq!(permission_label_width(340., true), Some(98.));
-        assert!(permission_label_width(340., false) > permission_label_width(340., true));
-        assert_eq!(permission_label_width(500., true), Some(180.));
+        assert_eq!(permission_label_width(330., false, 1.), None);
+        assert_eq!(permission_label_width(340., true, 1.), Some(98.));
+        assert!(permission_label_width(340., false, 1.) > permission_label_width(340., true, 1.));
+        assert_eq!(permission_label_width(500., true, 1.), Some(180.));
+        assert_eq!(permission_label_width(340., true, 1.5), None);
     }
 
     #[test]

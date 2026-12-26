@@ -146,6 +146,7 @@ impl Glide {
 
 #[derive(Clone, Copy)]
 struct RevealTween {
+    ease: [f32; 4],
     start: Instant,
     open: bool,
     from: f32,
@@ -157,7 +158,7 @@ struct RevealTween {
 impl RevealTween {
     fn sample(self, now: Instant) -> (f32, f32, bool) {
         let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
-        let progress_ease = bezier(ms / self.duration, [0.22, 1., 0.36, 1.]);
+        let progress_ease = bezier(ms / self.duration, self.ease);
         let alpha_ease = bezier(ms / self.fade, [0.25, 0.1, 0.25, 1.]);
         let end = if self.open { 1. } else { 0. };
         (
@@ -229,6 +230,7 @@ impl SidebarGlide {
                 (1., 1., false)
             });
             self.tween = Some(RevealTween {
+                ease: [0.22, 1., 0.36, 1.],
                 start: now,
                 open,
                 from,
@@ -288,6 +290,7 @@ impl DrawerGlide {
                     (1., 1., false)
                 });
             self.tween = Some(RevealTween {
+                ease: [0.22, 1., 0.36, 1.],
                 start: now,
                 open: target,
                 from,
@@ -324,12 +327,33 @@ pub(crate) struct SessionRevealGlide {
 }
 
 impl SessionRevealGlide {
+    pub(super) fn update_board(
+        &mut self,
+        session: Option<usize>,
+        open: bool,
+        reduced: bool,
+        now: Instant,
+    ) -> RevealSurface {
+        self.sample(session, open, reduced, now, true)
+    }
+
     pub(crate) fn update(
         &mut self,
         session: Option<usize>,
         open: bool,
         reduced: bool,
         now: Instant,
+    ) -> RevealSurface {
+        self.sample(session, open, reduced, now, false)
+    }
+
+    fn sample(
+        &mut self,
+        session: Option<usize>,
+        open: bool,
+        reduced: bool,
+        now: Instant,
+        board: bool,
     ) -> RevealSurface {
         if reduced || session.is_none() || self.session != session {
             self.session = session;
@@ -344,12 +368,29 @@ impl SessionRevealGlide {
                 (1., 1., false)
             });
             self.tween = Some(RevealTween {
+                ease: if board && !open {
+                    [0.32, 0., 0.24, 1.]
+                } else {
+                    [0.22, 1., 0.36, 1.]
+                },
                 start: now,
                 open,
                 from,
                 opacity,
-                duration: if open { 220. } else { 180. },
-                fade: if open { 171.6 } else { 153. },
+                duration: if board {
+                    420.
+                } else if open {
+                    220.
+                } else {
+                    180.
+                },
+                fade: if board {
+                    300.
+                } else if open {
+                    171.6
+                } else {
+                    153.
+                },
             });
             self.open = open;
         }
@@ -469,6 +510,40 @@ mod tests {
         assert_eq!(frame(false, 600).opacity, 0.);
         assert!(frame(false, 679).visible);
         assert!(!frame(false, 680).visible);
+    }
+
+    #[test]
+    fn board_close_uses_the_current_pose_and_retains_content_for_420ms() {
+        let mut board = SessionRevealGlide::default();
+        let start = Instant::now();
+        board.update_board(Some(4), false, false, start);
+        assert!(board.update_board(Some(4), true, false, start).moving);
+        let reversing = start + Duration::from_millis(105);
+        let shown = board.update_board(Some(4), true, false, reversing);
+        let close = board.update_board(Some(4), false, false, reversing);
+        assert_eq!(close.progress, shown.progress);
+        assert_eq!(close.opacity, shown.opacity);
+        assert!(close.closing);
+        let near = board.update_board(
+            Some(4),
+            false,
+            false,
+            reversing + Duration::from_millis(310),
+        );
+        assert!(near.visible && near.moving);
+        assert!(
+            !board
+                .update_board(
+                    Some(4),
+                    false,
+                    false,
+                    reversing + Duration::from_millis(421)
+                )
+                .visible
+        );
+        let reduced =
+            board.update_board(Some(4), true, true, reversing + Duration::from_millis(430));
+        assert!(reduced.visible && !reduced.moving && reduced.progress == 1.);
     }
 
     #[test]

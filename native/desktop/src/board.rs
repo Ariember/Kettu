@@ -12,8 +12,8 @@ use crate::{
     Pane, Workbench,
     ui::{Theme, col, icon, row},
 };
-use gpui::{AnyElement, Context, FontWeight, Window, div, list, prelude::*, px};
-use gpui_component::scroll::Scrollbar;
+use gpui::{AnyElement, Context, Window, div, list, prelude::*, px};
+pub(crate) use model::{PlanProgress, PlanStepState};
 pub(crate) use state::BoardState;
 use state::Row;
 
@@ -40,10 +40,17 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
+        floating: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let inset = if floating.is_some() {
+            widgets::CARD_INSET * 2.
+        } else {
+            0.
+        };
+        let card_width = (width - inset).max(0.);
         let active = self.active;
         if self.live.is_some() {
             self.sync_live_board(active, cx);
@@ -82,14 +89,17 @@ impl Workbench {
         self.board.demo = self.board_demo_artifacts();
         let plugin_status = plugin_status::collect_board_plugin_status(self);
         self.board.sync_plugin_status(plugin_status);
+        self.board.set_floating(floating.is_some());
         self.board.prepare_rows(session.progress);
         if self.board.logs.is_some() {
-            return self.render_board_logs(width, height, window, cx);
+            let logs = self.render_board_logs(card_width, (height - inset).max(0.), window, cx);
+            return widgets::surface(logs, floating, t);
         }
 
         let mut board = col()
             .w(px(width.max(0.)))
             .h(px(height.max(0.)))
+            .max_h_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden();
@@ -98,7 +108,32 @@ impl Workbench {
             || !session.messages.is_empty()
             || session.context_percent.is_some()
         {
-            board = board.child(self.board_project_card(width, window, cx));
+            let project = self.board_project_card(card_width, window, cx);
+            if let Some(overlay) = floating
+                && session.is_draft()
+                && (!session.project.is_empty() || session.worktree.is_some())
+            {
+                // In a narrow draft the board only has the space above the editor.
+                // Keep its title controls fixed while the expanded project scrolls.
+                let scroll = window.use_keyed_state(("draft-board", active), cx, |_, _| {
+                    gpui::ScrollHandle::new()
+                });
+                let scroll = scroll.read(cx).clone();
+                let card = widgets::floating_surface(overlay, t)
+                    .flex_initial()
+                    .min_h_0()
+                    .child(crate::ui::test_target(project, "draft-board-project"));
+                return board
+                    .relative()
+                    .child(
+                        card.id(("draft-board-project", active))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll),
+                    )
+                    .child(crate::ui::scrollbar("draft-board-scrollbar", &scroll, t))
+                    .into_any_element();
+            }
+            board = board.child(widgets::surface(project, floating, t));
         }
         if let Some(swarm) = session.host_info.swarm.as_ref()
             && (swarm.is_active() || !swarm.members.is_empty())
@@ -128,13 +163,14 @@ impl Workbench {
             } else {
                 (t.c("bg-hover"), t.c("text-secondary"))
             };
-            board = board.child(
+            board = board.child(widgets::surface(
                 div()
                     .w_full()
                     .px(px(8.))
                     .py(px(6.))
-                    .border_b_1()
-                    .border_color(t.c("border-subtle"))
+                    .when(floating.is_none(), |d| {
+                        d.border_b_1().border_color(t.c("border-subtle"))
+                    })
                     .child(
                         widgets::trigger("board-open-swarm", title.clone(), t)
                             .w_full()
@@ -150,18 +186,21 @@ impl Workbench {
                                 this.show_pane(Some(Pane::Swarm), cx);
                             })),
                     ),
-            );
+                floating,
+                t,
+            ));
         }
         if let Some(err) = bg_error {
-            board = board.child(
+            board = board.child(widgets::surface(
                 row()
                     .w_full()
                     .px(px(12.))
                     .py(px(6.))
                     .gap(px(8.))
                     .bg(t.c("danger-tint"))
-                    .border_b_1()
-                    .border_color(t.c("danger-border"))
+                    .when(floating.is_none(), |d| {
+                        d.border_b_1().border_color(t.c("danger-border"))
+                    })
                     .child(widgets::hint(err, t).flex_1().text_color(t.c("danger")))
                     .child(
                         widgets::action(
@@ -174,20 +213,36 @@ impl Workbench {
                             this.refresh_live_board(active, cx);
                         })),
                     ),
-            );
+                floating,
+                t,
+            ));
         }
         if self.board.revision.is_none() {
             return board
-                .child(widgets::hint(t.tr("Loading session…", "正在加载会话…"), t).p(px(14.)))
+                .child(widgets::surface(
+                    widgets::hint(t.tr("Loading session…", "正在加载会话…"), t).p(px(14.)),
+                    floating,
+                    t,
+                ))
                 .into_any_element();
         }
         if self.board.rows.is_empty() {
-            return board.child(empty_board(t)).into_any_element();
+            return board
+                .child(widgets::surface(
+                    empty_board(t).when(floating.is_some(), |d| d.flex_none().py(px(20.))),
+                    floating,
+                    t,
+                ))
+                .into_any_element();
         }
         let list_state = self.board.list.clone();
+        let cards = floating.map(widgets::CardLayer::new);
+        let rows = cards.clone();
         let items = list(
             list_state.clone(),
-            cx.processor(|this, ix: usize, window, cx| this.board_row(ix, window, cx)),
+            cx.processor(move |this, ix: usize, window, cx| {
+                this.board_row(ix, rows.as_ref(), window, cx)
+            }),
         )
         .size_full();
         board
@@ -197,21 +252,22 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .pt(px(4.))
+                    .when(floating.is_none(), |d| d.pt(px(4.)))
                     .overflow_hidden()
+                    .when_some(cards, |d, layer| layer.attach(d, t))
                     .child(items)
-                    .child(
-                        div().absolute().inset_0().child(
-                            Scrollbar::vertical(&list_state)
-                                .id("board-scrollbar")
-                                .viewport_from_layout(),
-                        ),
-                    ),
+                    .child(crate::ui::scrollbar("board-scrollbar", &list_state, t)),
             )
             .into_any_element()
     }
 
-    fn board_row(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn board_row(
+        &self,
+        ix: usize,
+        layer: Option<&widgets::CardLayer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(&row) = self.board.rows.get(ix) else {
             return div().into_any_element();
         };
@@ -226,7 +282,7 @@ impl Workbench {
             Row::Plan => self.board_plan(cx),
             Row::Step(index) => self.board_step(index),
         };
-        div()
+        let body = div()
             .w_full()
             .min_w_0()
             .when(
@@ -236,13 +292,20 @@ impl Workbench {
                 ),
                 |d| d.px(px(6.)).pb(px(1.)),
             )
-            .when(ix + 1 == self.board.rows.len(), |d| d.pb(px(24.)))
-            .child(inner)
-            .into_any_element()
+            .when(layer.is_none() && ix + 1 == self.board.rows.len(), |d| {
+                d.pb(px(24.))
+            })
+            .child(inner);
+        if let Some(layer) = layer {
+            return layer
+                .row(body, self.board.card_edges(ix))
+                .into_any_element();
+        }
+        body.into_any_element()
     }
 }
 
-fn empty_board(t: Theme) -> impl IntoElement {
+fn empty_board(t: Theme) -> gpui::Div {
     col()
         .flex_1()
         .items_center()
@@ -255,7 +318,7 @@ fn empty_board(t: Theme) -> impl IntoElement {
         .child(
             div()
                 .text_size(px(t.ui))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::ui_medium(t))
                 .text_color(t.c("text-primary"))
                 .child(t.tr("Nothing here yet", "这里还没有内容")),
         )

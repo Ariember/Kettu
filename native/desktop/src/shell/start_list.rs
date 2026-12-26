@@ -5,7 +5,8 @@
 
 use std::{cell::Cell, cmp::Reverse, rc::Rc, time::Instant};
 
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, BoxShadow, Context, Div, SharedString, Window, div, point, prelude::*, px};
+use gpui_component::tooltip::Tooltip;
 use time::OffsetDateTime;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
     sidebar::{agent_mark_color, projects::ArchivedProject},
     ui::{
         Theme, col, icon,
-        motion::{Fill, GlideFill, Tween},
+        motion::{Fill, GlideFill, Translate, Tween},
         row,
     },
 };
@@ -33,41 +34,49 @@ struct Pickup {
     hovered: Cell<Option<(&'static str, usize)>>,
     entered: Instant,
     visibility: Cell<Tween<1>>,
+    opacity: Cell<Tween<1>>,
     height: Cell<f32>,
 }
 
 impl Pickup {
     fn new(shown: bool, now: Instant) -> Self {
+        let initial = Tween::new([if shown { 1. } else { 0. }], now);
         Self {
             fill: Default::default(),
             hovered: Cell::new(None),
             entered: now,
-            visibility: Cell::new(Tween::new([if shown { 1. } else { 0. }], now)),
+            visibility: Cell::new(initial),
+            opacity: Cell::new(initial),
             height: Cell::new(0.),
         }
     }
 
     fn frame(&self, shown: bool, now: Instant, reduced: bool) -> (f32, f32, bool) {
-        let mut tween = self.visibility.get();
-        let ([open], moving) = tween.sample(
-            [if shown { 1. } else { 0. }],
-            now,
-            180.,
-            [0.2, 0.8, 0.2, 1.],
-            reduced,
-        );
-        self.visibility.set(tween);
+        let sample = |state: &Cell<Tween<1>>, ease| {
+            let mut tween = state.get();
+            let frame = tween.sample([if shown { 1. } else { 0. }], now, 180., ease, reduced);
+            state.set(tween);
+            frame
+        };
+        let ([open], moving) = sample(&self.visibility, [0.2, 0.8, 0.2, 1.]);
+        let ([opacity], fading) = sample(&self.opacity, [0.25, 0.1, 0.25, 1.]);
         if !shown {
             self.hovered.set(None);
         }
+        let entrance = self.entrance(now, reduced);
+        (
+            open,
+            opacity * entrance,
+            moving || fading || (entrance < 1. && shown),
+        )
+    }
+
+    fn entrance(&self, now: Instant, reduced: bool) -> f32 {
+        if reduced {
+            return 1.;
+        }
         let elapsed = now.saturating_duration_since(self.entered).as_secs_f32() * 1000.;
-        let entering = !reduced && elapsed < 440.;
-        let entrance = if entering {
-            crate::shell::glide::bezier((elapsed - 120.) / 320., [0.25, 0.1, 0.25, 1.])
-        } else {
-            1.
-        };
-        (open, open * entrance, moving || (entering && shown))
+        crate::shell::glide::bezier((elapsed - 120.) / 320., [0.25, 0.1, 0.25, 1.])
     }
 
     fn button(
@@ -79,10 +88,13 @@ impl Pickup {
         cx: &Context<Workbench>,
     ) -> gpui::Stateful<Div> {
         let state = self.clone();
-        row()
+        let button = row();
+        #[cfg(feature = "visual-tests")]
+        let button = button.when(interactive, |el| {
+            crate::ui::test_target(el, &format!("{}-{}", id.0, id.1))
+        });
+        button
             .id(id)
-            .role(gpui::Role::Button)
-            .aria_label(title)
             .w_full()
             .min_w_0()
             .h(px(LIST_ROW_HEIGHT * t.ui_scale()))
@@ -91,12 +103,16 @@ impl Pickup {
             .gap(px(10.))
             .rounded(px(9.))
             .text_size(px(t.ui))
+            .line_height(px(t.ui * 1.45))
             .text_color(t.c("composer-ink"))
             .when(interactive, |el| {
                 el.cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label(title.clone())
+                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
                     .focusable()
                     .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                    .focus_visible(|s| s.shadow(focus_outline(t)))
                     .active(|s| s.bg(t.c("shell-select")))
                     .when(self.hovered.get() == Some(id), |el| {
                         el.child(self.fill.target())
@@ -111,10 +127,27 @@ impl Pickup {
     }
 }
 
-fn project_column(name: String, t: Theme) -> Div {
+fn focus_outline(t: Theme) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: t.c("focus-ring-color"),
+        offset: Default::default(),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: true,
+    }]
+}
+
+fn project_column_width(column: f32, scale: f32, zh: bool) -> Option<f32> {
+    // All rows in a list share a right edge. Reserve the icon, padding, gaps,
+    // longest status and a readable piece of the title before showing it.
+    let room = column - (20. + 16. + 30.) - scale * if zh { 148. } else { 214. };
+    (room >= 48. * scale).then(|| room.min(96. * scale))
+}
+
+fn project_column(name: String, width: f32, t: Theme) -> Div {
     div()
         .flex_none()
-        .w(px(96. * t.ui_scale()))
+        .w(px(width))
         .text_right()
         .truncate()
         .text_size(px(12. * t.ui_scale()))
@@ -149,7 +182,11 @@ pub(super) enum PickupState {
 }
 
 fn row_limit_for_height(stage_height: f32, top_inset: f32, scale: f32) -> usize {
-    let remaining = stage_height - top_inset - GREETING_AND_COMPOSER_RESERVE - LIST_CHROME_HEIGHT;
+    // The title, toolbar, footer and list heading scale independently of the
+    // viewport. Margins stay at their original pixel sizes.
+    let extra = (34. + 28. + 36. + 18.) * (scale - 1.).max(0.);
+    let remaining =
+        stage_height - top_inset - GREETING_AND_COMPOSER_RESERVE - LIST_CHROME_HEIGHT - extra;
     let pitch = LIST_ROW_HEIGHT * scale + ROW_GAP;
     if remaining < pitch {
         return 0;
@@ -348,25 +385,30 @@ impl Workbench {
             window.request_animation_frame();
         }
         let height = pickup.height.get();
+        let offset = -6. * (1. - pickup.entrance(now, t.reduce_motion));
         Some(
-            col()
-                .w(px(column))
-                .mt(px(28. * open))
-                .flex_shrink_1()
-                .min_h_0()
-                .overflow_hidden()
-                .when(open < 1., |el| el.h(px(height * open)))
-                .opacity(opacity)
-                .child(pickup.fill.layer(Fill::Pickup, t))
-                .child(content.flex_shrink_0())
-                .when(!shown, |el| el.child(div().absolute().inset_0().occlude()))
-                .on_children_prepainted(move |bounds, _, _| {
-                    if let Some(body) = bounds.get(1) {
-                        pickup.height.set(body.size.height.as_f32());
-                    }
-                })
-                .id("new-session-pickup")
-                .into_any_element(),
+            Translate {
+                offset: point(px(0.), px(offset)),
+                child: col()
+                    .w(px(column))
+                    .mt(px(28. * open))
+                    .flex_shrink_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .when(open < 1., |el| el.h(px(height * open)))
+                    .opacity(opacity)
+                    .child(pickup.fill.layer(Fill::Pickup, t))
+                    .child(content.flex_shrink_0())
+                    .when(!shown, |el| el.child(div().absolute().inset_0().occlude()))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(body) = bounds.get(1) {
+                            pickup.height.set(body.size.height.as_f32());
+                        }
+                    })
+                    .id("new-session-pickup")
+                    .into_any_element(),
+            }
+            .into_any_element(),
         )
     }
 
@@ -414,7 +456,7 @@ impl Workbench {
             return None;
         }
         let t = self.theme;
-        let narrow = column < 440. * t.ui_scale();
+        let project_width = project_column_width(column, t.ui_scale(), t.zh);
         let now = now_ms();
         let heading = t.tr("Pick up where you left off", "接着上次继续");
 
@@ -428,7 +470,7 @@ impl Workbench {
                 .child(
                     div()
                         .text_size(px(12. * t.ui_scale()))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(crate::ui::text_medium(heading))
                         .text_color(t.c("composer-faint"))
                         .child(heading),
                 ),
@@ -468,9 +510,11 @@ impl Workbench {
                         t,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_session(session_ix, window, cx);
-                    }))
+                    .when(interactive, |el| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_session(session_ix, window, cx);
+                        }))
+                    })
                     .child(div().flex_none().child(icon(mark, 16., mark_color)))
                     .child(
                         div()
@@ -482,7 +526,9 @@ impl Workbench {
                             .child(title),
                     )
                     .when_some(status_el, |el, badge| el.child(badge))
-                    .when(!narrow, |el| el.child(project_column(project_label, t))),
+                    .when_some(project_width, |el, w| {
+                        el.child(project_column(project_label, w, t))
+                    }),
             );
         }
 
@@ -498,7 +544,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let t = self.theme;
-        let narrow = column < 440. * t.ui_scale();
+        let project_width = project_column_width(column, t.ui_scale(), t.zh);
 
         if self.live.is_some() {
             if self.services_ready() {
@@ -527,7 +573,7 @@ impl Workbench {
                                     .role(gpui::Role::Alert)
                                     .w_full()
                                     .min_w_0()
-                                    .min_h(px(34.))
+                                    .min_h(px(34. * t.ui_scale()))
                                     .px(px(10.))
                                     .gap(px(10.))
                                     .rounded(px(8.))
@@ -545,25 +591,27 @@ impl Workbench {
                                             .id("start-list-artifacts-retry")
                                             .role(gpui::Role::Button)
                                             .aria_label(retry)
-                                            .h(px(24.))
+                                            .h(px(24. * t.ui_scale()))
                                             .px(px(9.))
                                             .rounded(px(6.))
                                             .flex_shrink_0()
                                             .border_1()
                                             .border_color(t.c("border-default"))
                                             .bg(t.c("bg-surface"))
-                                            .cursor_pointer()
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                            .hover(|s| s.bg(t.c("bg-hover")))
-                                            .active(|s| s.bg(t.c("bg-selected")))
-                                            .text_size(px(12. * t.ui_scale()))
-                                            .text_color(t.c("composer-ink"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.request_live_artifacts_list(cx);
-                                                this.composer.focus(window, cx);
-                                            }))
+                                            .when(interactive, |el| {
+                                                el.cursor_pointer()
+                                                    .focusable()
+                                                    .tab_stop(true)
+                                                    .focus_visible(|s| s.shadow(focus_outline(t)))
+                                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                                    .active(|s| s.bg(t.c("bg-selected")))
+                                                    .text_size(px(12. * t.ui_scale()))
+                                                    .text_color(t.c("composer-ink"))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.request_live_artifacts_list(cx);
+                                                        this.composer.focus(window, cx);
+                                                    }))
+                                            })
                                             .child(retry),
                                     ),
                             ),
@@ -589,7 +637,7 @@ impl Workbench {
                                     .role(gpui::Role::Status)
                                     .w_full()
                                     .min_w_0()
-                                    .h(px(34.))
+                                    .h(px(34. * t.ui_scale()))
                                     .px(px(10.))
                                     .gap(px(8.))
                                     .text_size(px(12. * t.ui_scale()))
@@ -607,7 +655,7 @@ impl Workbench {
                 .w_full()
                 .min_w_0()
                 .gap(px(2.))
-                .child(render_artifacts_header(true, t, cx));
+                .child(render_artifacts_header(interactive, t, cx));
 
             for (ix, item) in items.into_iter().enumerate() {
                 let id = item.id.clone();
@@ -634,9 +682,11 @@ impl Workbench {
                             t,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_start_list_live_artifact(id.clone(), window, cx);
-                        }))
+                        .when(interactive, |el| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_start_list_live_artifact(id.clone(), window, cx);
+                            }))
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -655,10 +705,12 @@ impl Workbench {
                             div()
                                 .flex_none()
                                 .text_size(px(12. * t.ui_scale()))
-                                .text_color(t.c("composer-faint"))
+                                .text_color(t.c("composer-muted"))
                                 .child(ago),
                         )
-                        .when(!narrow, |el| el.child(project_column(project_label, t))),
+                        .when_some(project_width, |el, w| {
+                            el.child(project_column(project_label, w, t))
+                        }),
                 );
             }
 
@@ -674,7 +726,7 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .gap(px(2.))
-            .child(render_artifacts_header(true, t, cx));
+            .child(render_artifacts_header(interactive, t, cx));
 
         for (ix, item) in demo_items.into_iter().take(max_rows).enumerate() {
             let title: SharedString = item.title.into();
@@ -687,9 +739,11 @@ impl Workbench {
                         t,
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.navigate(Page::Artifacts, window, cx);
-                    }))
+                    .when(interactive, |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.navigate(Page::Artifacts, window, cx);
+                        }))
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -806,7 +860,7 @@ fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workb
         .child(
             div()
                 .text_size(px(12. * t.ui_scale()))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::text_medium(heading))
                 .text_color(t.c("composer-faint"))
                 .child(heading),
         )
@@ -822,7 +876,7 @@ fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workb
                     .cursor_pointer()
                     .focusable()
                     .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                    .focus_visible(|s| s.shadow(focus_outline(t)))
                     .hover(|s| s.text_color(t.c("composer-ink")))
                     .text_size(px(12. * t.ui_scale()))
                     .text_color(t.c("composer-faint"))
@@ -985,6 +1039,16 @@ mod tests {
         assert_eq!(StartListMode::from_setting(1), StartListMode::Artifacts);
         assert_eq!(StartListMode::from_setting(2), StartListMode::Off);
         assert_eq!(StartListMode::from_setting(99), StartListMode::Off);
+    }
+
+    #[test]
+    fn pickup_at_large_type_keeps_the_footer_clear_and_projects_aligned() {
+        assert_eq!(row_limit_for_height(540., 110., 1.5), 0);
+        assert_eq!(row_limit_for_height(720., 150., 1.5), 3);
+        assert_eq!(project_column_width(640., 1., false), Some(96.));
+        assert_eq!(project_column_width(352., 1., false), Some(72.));
+        assert_eq!(project_column_width(352., 1., true), Some(96.));
+        assert_eq!(project_column_width(352., 1.5, false), None);
     }
 
     #[test]

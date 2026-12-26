@@ -741,7 +741,14 @@ fn page_setting_row_id(page: Option<SidebarPage>) -> &'static str {
     }
 }
 
+fn activity_button_size(t: Theme) -> f32 {
+    // The native collapsed rail has a fixed hit area even at high text zoom.
+    (ACTIVITY_BAR_ICON_WIDTH * t.ui_scale()).clamp(24., ACTIVITY_BAR_COLUMN_WIDTH - 6.)
+}
+
 fn render_corner_badge(badge: &ActivityBarBadge, t: Theme) -> AnyElement {
+    let scale = t.ui_scale();
+    let ring = gpui::BoxShadow::new(px(0.), px(0.), t.c("bg-sidebar")).spread_radius(px(2.));
     match badge {
         ActivityBarBadge::Count { label, blue } => {
             let bg = if *blue {
@@ -751,18 +758,17 @@ fn render_corner_badge(badge: &ActivityBarBadge, t: Theme) -> AnyElement {
             };
             row()
                 .absolute()
-                .top(px(2.))
-                .right(px(1.))
-                .min_w(px(15.))
-                .h(px(15.))
+                .top(px(2. * scale))
+                .right(px(scale))
+                .min_w(px(15. * scale))
+                .h(px(15. * scale))
                 .px(px(4.))
                 .rounded_full()
                 .bg(bg)
-                .border_2()
-                .border_color(t.c("bg-sidebar"))
+                .shadow(vec![ring])
                 .justify_center()
-                .text_size(px(9.5))
-                .line_height(px(11.))
+                .text_size(px(9.5 * scale))
+                .line_height(px(15. * scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.c("on-fill"))
                 .child(label.clone())
@@ -777,24 +783,27 @@ fn render_corner_badge(badge: &ActivityBarBadge, t: Theme) -> AnyElement {
                 ActivityBadgeTone::Quiet => (t.c("shell-muted"), false),
                 ActivityBadgeTone::Ring => (t.c("bg-sidebar"), true),
             };
-            row()
+            let inset = px(activity_button_size(t) * 0.5 - 12.);
+            div()
                 .absolute()
-                .top(px(5.))
-                .right(px(5.))
-                .size(px(11.))
+                .top(inset)
+                .right(inset)
+                .size(px(7.))
                 .rounded_full()
-                .bg(t.c("bg-sidebar"))
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(7.))
-                        .rounded_full()
-                        .bg(bg)
-                        .when(inner_ring, |d| d.border_2().border_color(t.c("success"))),
-                )
+                .bg(bg)
+                .shadow(vec![ring])
+                .when(inner_ring, |d| {
+                    d.border(px(1.6)).border_color(t.c("success"))
+                })
                 .into_any_element()
         }
     }
+}
+
+fn activity_glyph(name: &'static str, active: bool, t: Theme) -> crate::ui::Glyph {
+    let ink = t.c("shell-ink");
+    icon(name, 20., if active { ink } else { t.c("shell-muted") })
+        .group_hover("activity-page", move |s| s.text_color(ink))
 }
 
 fn activity_bar_btn(
@@ -813,10 +822,11 @@ fn activity_bar_btn(
     };
     row()
         .id(id)
+        .group("activity-page")
         .relative()
         .role(Role::Button)
         .aria_label(aria_label)
-        .size(px(ACTIVITY_BAR_ICON_WIDTH))
+        .size(px(activity_button_size(t)))
         .rounded(px(10.))
         .justify_center()
         .flex_shrink_0()
@@ -826,7 +836,10 @@ fn activity_bar_btn(
         .focus_visible(move |s| s.bg(focus_bg))
         .text_color(fg)
         .when(active, |el| el.bg(t.c("shell-select")))
-        .hover(move |s| s.bg(hover_bg).text_color(t.c("shell-ink")))
+        .when(!active, |el| {
+            el.child(super::hover_tint(hover_bg, 10., 140., t))
+        })
+        .hover(move |s| s.text_color(t.c("shell-ink")))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
 }
 
@@ -1152,7 +1165,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
-        let m = Metrics::new(window.scale_factor());
+        let m = Metrics::new(
+            window.scale_factor(),
+            t.ui_scale(),
+            window.viewport_size().width.as_f32(),
+        );
         let remote_workspace = self.is_remote_workspace();
         let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
         let live_tasks = if self.live.is_some() && !remote_workspace {
@@ -1329,15 +1346,7 @@ impl Workbench {
         let new_badge = resolve_new_session_badge(has_new_draft);
         let new_active = params.active_is_empty_chat && !settings_open;
         let new_btn = activity_bar_btn("ab-new-session", new_tip.clone(), new_tip, new_active, t)
-            .child(icon(
-                "PencilEdit02Icon",
-                20.,
-                if new_active {
-                    t.c("shell-ink")
-                } else {
-                    t.c("shell-muted")
-                },
-            ))
+            .child(activity_glyph("PencilEdit02Icon", new_active, t))
             .when_some(new_badge.as_ref(), |el, badge| {
                 el.child(render_corner_badge(badge, t))
             })
@@ -1419,15 +1428,7 @@ impl Workbench {
             sessions_lit,
             t,
         )
-        .child(icon(
-            "MessageMultiple01Icon",
-            20.,
-            if sessions_lit {
-                t.c("shell-ink")
-            } else {
-                t.c("shell-muted")
-            },
-        ))
+        .child(activity_glyph("MessageMultiple01Icon", sessions_lit, t))
         .when_some(sessions_badge.as_ref(), |el, badge| {
             el.child(render_corner_badge(badge, t))
         })
@@ -1527,15 +1528,7 @@ impl Workbench {
 
                     let btn =
                         activity_bar_btn(("ab-page", sp.index()), tip.clone(), tip, is_current, t)
-                            .child(icon(
-                                page_icon(nav_page),
-                                20.,
-                                if is_current {
-                                    t.c("shell-ink")
-                                } else {
-                                    t.c("shell-muted")
-                                },
-                            ))
+                            .child(activity_glyph(page_icon(nav_page), is_current, t))
                             .when_some(ranked.as_ref(), |el, sig| {
                                 el.child(render_corner_badge(&sig.badge, t))
                             })
@@ -1617,14 +1610,10 @@ impl Workbench {
                         is_current,
                         t,
                     )
-                    .child(icon(
+                    .child(activity_glyph(
                         super::plugins::plugin_icon_glyph(entry.icon.as_deref()),
-                        20.,
-                        if is_current {
-                            t.c("shell-ink")
-                        } else {
-                            t.c("shell-muted")
-                        },
+                        is_current,
+                        t,
                     ))
                     .when_some(corner_badge.as_ref(), |el, b| {
                         el.child(render_corner_badge(b, t))
@@ -1705,15 +1694,7 @@ impl Workbench {
             let more_label = SharedString::from(t.tr("More pages", "更多页面"));
             activity_bar_btn("ab-more", more_label.clone(), more_label, more_active, t)
                 .aria_expanded(more_open)
-                .child(icon(
-                    "MoreHorizontalIcon",
-                    20.,
-                    if more_active {
-                        t.c("shell-ink")
-                    } else {
-                        t.c("shell-muted")
-                    },
-                ))
+                .child(activity_glyph("MoreHorizontalIcon", more_active, t))
                 .when_some(more_badge.as_ref(), |el, badge| {
                     el.child(render_corner_badge(badge, t))
                 })
@@ -1778,7 +1759,7 @@ impl Workbench {
         let remote_demo_btn = (self.live.is_none() && !params.remote_workspace).then(|| {
             let label = SharedString::from(t.tr("Remote access", "远程访问"));
             activity_bar_btn("ab-remote-access", label.clone(), label, false, t)
-                .child(icon("ComputerPhoneSyncIcon", 20., t.c("shell-muted")))
+                .child(activity_glyph("ComputerPhoneSyncIcon", false, t))
                 .when(params.signed_in && self.demo, |el| {
                     el.child(render_corner_badge(
                         &ActivityBarBadge::Dot {
@@ -1815,15 +1796,7 @@ impl Workbench {
                 settings_open,
                 t,
             )
-            .child(icon(
-                "Settings01Icon",
-                20.,
-                if settings_open {
-                    t.c("shell-ink")
-                } else {
-                    t.c("shell-muted")
-                },
-            ))
+            .child(activity_glyph("Settings01Icon", settings_open, t))
             .when_some(settings_badge.as_ref(), |el, badge| {
                 el.child(render_corner_badge(badge, t))
             })
@@ -1894,20 +1867,20 @@ impl Workbench {
                 .min_h_0()
                 .w_full()
                 .pr(m.side_pr)
-                .line_height(m.snap(19.2))
+                .line_height(m.line_h)
                 .overflow_y_scroll()
                 .track_scroll(&self.sidebar.scroll_handle)
                 .scrollbar_width(px(0.))
                 .child(
                     row()
                         .w_full()
-                        .h(m.snap(ACTIVITY_VIEW_HEADER_HEIGHT))
+                        .h(m.row_h)
                         .px(px(4.))
                         .justify_between()
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(m.text(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.c("shell-ink"))
                                 .child(t.tr("Archived sessions", "已归档会话")),
@@ -1923,7 +1896,7 @@ impl Workbench {
                                 .focusable()
                                 .tab_stop(true)
                                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                .text_size(px(11.5))
+                                .text_size(m.text(11.5))
                                 .text_color(t.c("shell-muted"))
                                 .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1934,7 +1907,7 @@ impl Workbench {
                         ),
                 );
             scroller = self.append_archives(scroller, m, cx);
-            scroller.into_any_element()
+            self.sidebar_scroller(scroller).into_any_element()
         } else if self.sidebar.activity_view {
             let mut child_ix = 1usize;
             let mut scroller = col()
@@ -1943,7 +1916,7 @@ impl Workbench {
                 .min_h_0()
                 .w_full()
                 .pr(m.side_pr)
-                .line_height(m.snap(19.2))
+                .line_height(m.line_h)
                 .overflow_y_scroll()
                 .track_scroll(&self.sidebar.scroll_handle)
                 .scrollbar_width(px(0.))
@@ -1953,7 +1926,7 @@ impl Workbench {
                         .layer(crate::ui::motion::Fill::Sidebar, t),
                 );
             scroller = self.append_activity_view(scroller, data, m, &mut child_ix, cx);
-            scroller.into_any_element()
+            self.sidebar_scroller(scroller).into_any_element()
         } else {
             self.render_activity_stacked_views(data, remote_workspace, m, window, cx)
                 .into_any_element()
@@ -1965,7 +1938,7 @@ impl Workbench {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .pt(m.snap(4.0))
+            .pt(m.snap(6.0))
             .pb(m.snap(8.0))
             .on_drag_move::<ActivityViewSash>(cx.listener(Self::drag_activity_sash))
             .child(host_switcher)
@@ -1992,6 +1965,7 @@ impl Workbench {
     fn render_host_switcher_compact(&self, m: Metrics, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let remote_workspace = self.is_remote_workspace();
+        let host_name = self.workspace_switcher_label();
         let menu_open = matches!(self.sidebar.popup, Some(SidebarPopup::Host));
         div()
             .w_full()
@@ -2030,15 +2004,15 @@ impl Workbench {
                         }
                         cx.notify();
                     }))
-                    .child(super::host_tile(t, m.snap(22.0)))
+                    .child(super::host_tile(t, m.snap(20.0), remote_workspace))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(m.text(14.))
+                            .font_weight(crate::ui::text_medium(&host_name))
                             .text_color(t.c("shell-ink"))
-                            .child(self.workspace_switcher_label()),
+                            .child(host_name),
                     )
                     .when(remote_workspace, |el| {
                         el.child(self.render_remote_host_status_badge(true))
@@ -2150,7 +2124,7 @@ impl Workbench {
                             .scrollbar_width(px(0.))
                     })
                     .pr(m.side_pr)
-                    .line_height(m.snap(19.2));
+                    .line_height(m.line_h);
                 bots_scroller =
                     self.append_bot_group(bots_scroller, m, &mut bots_child_ix, window, cx);
                 section.child(bots_scroller)
@@ -2161,7 +2135,7 @@ impl Workbench {
                     row()
                         .id("ab-demo-bots-head")
                         .w_full()
-                        .h(m.snap(ACTIVITY_VIEW_HEADER_HEIGHT))
+                        .h(m.row_h)
                         .pr(m.side_pr)
                         .rounded(px(8.))
                         .justify_between()
@@ -2198,7 +2172,7 @@ impl Workbench {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(m.text(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if bots_active || bots_hovered {
                                             t.c("shell-ink")
@@ -2317,7 +2291,7 @@ impl Workbench {
         let projects_head = row()
             .id("ab-view-projects-head")
             .w_full()
-            .h(m.snap(ACTIVITY_VIEW_HEADER_HEIGHT))
+            .h(m.row_h)
             .pr(m.side_pr)
             .gap(px(2.))
             .rounded(px(8.))
@@ -2370,7 +2344,7 @@ impl Workbench {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(m.text(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if projects_hovered {
                                 t.c("shell-ink")
@@ -2384,7 +2358,7 @@ impl Workbench {
                             div()
                                 .ml(px(4.))
                                 .flex_shrink_0()
-                                .text_size(px(12.))
+                                .text_size(m.text(12.))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(t.c("shell-faint"))
                                 .child(project_count.to_string()),
@@ -2599,7 +2573,7 @@ impl Workbench {
                 .min_h_0()
                 .w_full()
                 .pr(m.side_pr)
-                .line_height(m.snap(19.2))
+                .line_height(m.line_h)
                 .overflow_y_scroll()
                 .track_scroll(&self.sidebar.scroll_handle)
                 .scrollbar_width(px(0.))
@@ -2618,7 +2592,7 @@ impl Workbench {
                 window,
                 cx,
             );
-            projects_section = projects_section.child(scroller);
+            projects_section = projects_section.child(self.sidebar_scroller(scroller));
         }
 
         let panel_h = self.sidebar.activity_panel_height.clone();
@@ -2862,7 +2836,8 @@ impl Workbench {
                     .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("shell-select")))
                     .when(active, |el| {
-                        el.bg(t.c("shell-select")).font_weight(FontWeight::MEDIUM)
+                        el.bg(t.c("shell-select"))
+                            .font_weight(crate::ui::ui_medium(t))
                     })
                     .hover(|s| s.bg(t.c("shell-hover")))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2950,7 +2925,8 @@ impl Workbench {
                     .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("shell-select")))
                     .when(active, |el| {
-                        el.bg(t.c("shell-select")).font_weight(FontWeight::MEDIUM)
+                        el.bg(t.c("shell-select"))
+                            .font_weight(crate::ui::text_medium(&title))
                     })
                     .hover(|s| s.bg(t.c("shell-hover")))
                     .on_click(cx.listener(move |this, _, window, cx| {

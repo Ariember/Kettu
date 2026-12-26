@@ -16,7 +16,7 @@ use crate::{
     layout::HEADER,
     session::Message,
     shell::terminal_dock,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, motion, row, test_target},
 };
 
 use super::{
@@ -524,7 +524,10 @@ impl Workbench {
         let cell = self
             .split
             .pane_box(self.active, frame.content, session_height);
-        let card_w = (cell.map_or(w, |r| r.size.width.as_f32()) - 32.).clamp(260., 316.);
+        let scale = t.ui_scale();
+        let card_w = (cell.map_or(w, |r| r.size.width.as_f32()) - 32.)
+            .clamp(240. * scale, 280. * scale)
+            .min((w - 32.).max(0.));
         let raw_left = if self.page == Page::Chat && frame.content > 0. {
             frame.left + cell.map_or(0., |r| r.left().as_f32()) + 24.
         } else {
@@ -550,7 +553,7 @@ impl Workbench {
 
         let header = row()
             .w_full()
-            .h(px(42.))
+            .h(px(42. * scale))
             .flex_shrink_0()
             .pl(px(12.))
             .pr(px(8.))
@@ -558,15 +561,15 @@ impl Workbench {
             .border_b_1()
             .border_color(t.c("border-subtle"))
             .child(icon("Search01Icon", 14., t.c("thread-muted")))
-            .child(div().flex_1().min_w_0().child(field))
+            .child(super::finder_field(field, cx))
             .when(!query_raw.is_empty(), |el| {
                 let clear_tip = t.tr("Clear", "清空");
                 el.child(
-                    row()
+                    test_target(row(), "outline-filter-clear")
                         .id("outline-clear")
                         .role(gpui::Role::Button)
                         .aria_label(clear_tip)
-                        .size(px(22.))
+                        .size(px(22. * scale))
                         .flex_shrink_0()
                         .justify_center()
                         .rounded(px(6.))
@@ -591,32 +594,34 @@ impl Workbench {
                         .id("outline-filter-count")
                         .role(gpui::Role::Status)
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(11.5 * scale))
                         .text_color(t.c("thread-faint"))
                         .child(count_text),
                 )
             })
             .child(
-                row()
+                test_target(row(), "outline-filter-close")
                     .id("outline-close")
                     .role(gpui::Role::Button)
                     .aria_label(close_tip)
-                    .size(px(24.))
+                    .size(px(24. * scale))
                     .flex_shrink_0()
                     .justify_center()
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.c("bg-hover")))
                     .tooltip(move |window, cx| Tooltip::new(close_tip).build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_finder(Mode::Outline, window, cx)
+                    }))
                     .child(icon("Cancel01Icon", 13., t.c("thread-muted"))),
             );
 
         let status_strip =
             self.build_outline_status_strip(active, &locator, live_notice, truncated, cx);
         let bottom = cell.map_or(session_height, |r| r.bottom().as_f32());
-        let chrome_h = if status_strip.is_some() { 122. } else { 88. };
-        let max_body_h = (bottom - top - chrome_h).clamp(32., 400.);
+        let chrome_h = (if status_strip.is_some() { 84. } else { 50. }) * scale;
+        let max_body_h = (bottom - top - chrome_h - 8.).clamp(96. * scale, 400. * scale);
 
         let body: AnyElement = if total_turns == 0 {
             let loading_outline = matches!(live_notice, Some(SessionNotice::Loading));
@@ -628,7 +633,7 @@ impl Workbench {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(12.5 * scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("thread-ink"))
                         .child(if loading_outline {
@@ -640,7 +645,7 @@ impl Workbench {
                 .when(!loading_outline, |el| {
                     el.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(12. * scale))
                             .text_color(t.c("thread-faint"))
                             .text_center()
                             .child(t.tr(
@@ -661,7 +666,7 @@ impl Workbench {
                 .py(px(26.))
                 .px(px(14.))
                 .text_center()
-                .text_size(px(12.5))
+                .text_size(px(12.5 * scale))
                 .text_color(t.c("thread-muted"))
                 .child(msg)
                 .into_any_element()
@@ -670,7 +675,7 @@ impl Workbench {
             let words = self.finder.outline.words.clone();
             let selected = self.finder.outline.selected.min(rows.len() - 1);
             let two_line = self.finder.outline.has_snippets;
-            let row_h = if two_line { 48.0f32 } else { 32.0f32 };
+            let row_h = (if two_line { 49. } else { 32. }) * scale;
             let list_h = (rows.len() as f32 * row_h).min(max_body_h);
             let weak = cx.weak_entity();
             let mark_bg = t.c("match");
@@ -683,6 +688,8 @@ impl Workbench {
                 _ => None,
             };
 
+            let fill = Rc::new(motion::GlideFill::default());
+            let highlight = fill.layer(motion::Fill::Rail, t);
             let list_el = uniform_list("outline-items-list", rows.len(), move |range, _, _| {
                 let mut out = Vec::with_capacity(range.len());
                 for ix in range {
@@ -712,7 +719,7 @@ impl Workbench {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.5 * scale))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(t.c("thread-faint"))
                                     .child(sub_el),
@@ -758,7 +765,7 @@ impl Workbench {
                                     .id(("outline-copy", ix))
                                     .role(gpui::Role::Button)
                                     .aria_label(copy_tip)
-                                    .size(px(20.))
+                                    .size(px(20. * scale))
                                     .justify_center()
                                     .rounded(px(5.))
                                     .cursor_pointer()
@@ -790,7 +797,7 @@ impl Workbench {
                         .when(!show_running && !is_locating, |r| {
                             r.child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(11. * scale))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(if is_selected || is_reading || is_locating {
                                         t.c("thread-muted")
@@ -804,15 +811,17 @@ impl Workbench {
                     out.push(
                         row()
                             .id(("outline-row", ix))
+                            .relative()
                             .role(gpui::Role::Button)
                             .aria_label(item.label.clone())
                             .w_full()
                             .h(px(row_h))
                             .px(px(8.))
-                            .gap(px(8.))
+                            .gap(px(10.))
                             .rounded(px(8.))
                             .cursor_pointer()
-                            .text_size(px(12.5))
+                            .text_size(px(12.5 * scale))
+                            .line_height(px(18. * scale))
                             .font_weight(if is_reading || is_locating {
                                 FontWeight::MEDIUM
                             } else {
@@ -823,10 +832,8 @@ impl Workbench {
                             } else {
                                 t.c("thread-muted")
                             })
-                            .when(is_selected || is_locating, |s| s.bg(t.c("bg-selected")))
-                            .when(!is_selected && !is_locating, |s| {
-                                s.hover(|h| h.bg(t.c("bg-hover")))
-                            })
+                            .when(is_locating, |s| s.bg(t.c("bg-selected")))
+                            .when(is_selected && !is_locating, |s| s.child(fill.target()))
                             .on_mouse_move(move |_, _, cx| {
                                 let _ = weak_hover.update(cx, |this, cx| {
                                     if this.finder.outline.selected != ix {
@@ -870,23 +877,23 @@ impl Workbench {
             div()
                 .w_full()
                 .px(px(6.))
-                .pt(px(4.))
-                .pb(px(6.))
-                .child(list_el)
+                .pt(px(2. * scale))
+                .pb(px(6. * scale))
+                .child(div().relative().child(highlight).child(list_el).child(
+                    crate::ui::scrollbar("outline-scrollbar", &self.finder.outline.scroll, t),
+                ))
                 .into_any_element()
         };
 
-        let mut card = col()
+        let mut card = test_target(col(), "outline-dialog")
             .id("finder-outline-card")
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.cancel_outline_locator(cx);
-                this.overlay = None;
-                cx.notify();
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.dismiss_finder(Mode::Outline, window, cx);
             }))
-            .absolute()
-            .top(px(top))
-            .left(px(left))
-            .w(px(card_w))
+            .relative()
+            .w_full()
+            .text_size(px(t.ui))
+            .line_height(px(20. * scale))
             .rounded(px(12.))
             .bg(t.c("bg-surface"))
             .border_1()
@@ -899,7 +906,19 @@ impl Workbench {
         if let Some(strip) = status_strip {
             card = card.child(strip);
         }
-        card.child(body).into_any_element()
+        div()
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(card_w))
+            .child(motion::enter(
+                card.child(body),
+                "outline-dialog-enter",
+                (-4., 0.),
+                150,
+                t,
+            ))
+            .into_any_element()
     }
 
     fn build_outline_status_strip(
@@ -911,6 +930,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let t = self.theme;
+        let scale = t.ui_scale();
         let strip_base = |is_alert: bool, label: SharedString| {
             row()
                 .id("outline-status-strip")
@@ -927,7 +947,8 @@ impl Workbench {
                 .border_b_1()
                 .border_color(t.c("border-subtle"))
                 .bg(t.c("bg-subtle"))
-                .text_size(px(11.5))
+                .text_size(px(11.5 * scale))
+                .line_height(px(16. * scale))
         };
 
         let action = self.finder.session_outline.action;
@@ -956,13 +977,13 @@ impl Workbench {
                                 .id("outline-locator-cancel")
                                 .role(gpui::Role::Button)
                                 .aria_label(cancel)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(6.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("text-secondary"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_outline_locator(cx);
@@ -1000,14 +1021,14 @@ impl Workbench {
                                 .id("outline-locator-continue")
                                 .role(gpui::Role::Button)
                                 .aria_label(cont)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(7.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
                                 .active(|s| s.bg(t.c("bg-selected")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("control-on"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.locate_session_outline_anchor(
@@ -1025,13 +1046,13 @@ impl Workbench {
                                 .id("outline-locator-cancel")
                                 .role(gpui::Role::Button)
                                 .aria_label(cancel)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(6.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("text-secondary"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_outline_locator(cx);
@@ -1066,7 +1087,7 @@ impl Workbench {
                                 .id("outline-locator-retry")
                                 .role(gpui::Role::Button)
                                 .aria_label(retry)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(7.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
@@ -1074,7 +1095,7 @@ impl Workbench {
                                 .border_color(t.c("border-default"))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("text-primary"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.locate_session_outline_anchor(
@@ -1112,7 +1133,7 @@ impl Workbench {
                                 .id("outline-locator-dismiss")
                                 .role(gpui::Role::Button)
                                 .aria_label(dismiss_tip)
-                                .size(px(20.))
+                                .size(px(20. * scale))
                                 .justify_center()
                                 .rounded(px(5.))
                                 .flex_shrink_0()
@@ -1165,7 +1186,7 @@ impl Workbench {
                         .id("outline-retry")
                         .role(gpui::Role::Button)
                         .aria_label(retry)
-                        .h(px(20.))
+                        .h(px(20. * scale))
                         .px(px(7.))
                         .rounded(px(5.))
                         .flex_shrink_0()
@@ -1173,7 +1194,7 @@ impl Workbench {
                         .border_color(t.c("border-default"))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .text_size(px(11.5))
+                        .text_size(px(11.5 * scale))
                         .text_color(t.c("text-primary"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.retry_session_outline(cx);

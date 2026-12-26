@@ -13,6 +13,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct AnchorState {
+    trigger: Option<&'static str>,
     bounds: Bounds<Pixels>,
     pub(super) item: usize,
     focus: Option<FocusHandle>,
@@ -35,6 +36,7 @@ fn show(
     cx: &mut Context<Workbench>,
 ) {
     this.settings.select_anchor = AnchorState {
+        trigger: Some(id),
         bounds,
         item,
         focus: window.focused(cx),
@@ -59,6 +61,21 @@ fn dismiss(this: &mut Workbench, cx: &mut Context<Workbench>) {
     this.settings.open_menu = None;
     this.settings.host_picker_open = false;
     cx.notify();
+}
+
+// Continue Tab traversal from the trigger, never from the deferred popup.
+pub(super) fn dismiss_for_tab(
+    this: &mut Workbench,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let trigger = this.settings.select_anchor.trigger;
+    if (this.settings.host_picker_open && trigger == Some(HOST_PICKER))
+        || (this.settings.open_menu.is_some() && trigger == this.settings.open_menu)
+    {
+        this.settings.select_anchor.restore_focus(window, cx);
+        dismiss(this, cx);
+    }
 }
 
 pub(super) const HOST_PICKER: &str = "btn-settings-host-picker";
@@ -141,7 +158,8 @@ pub(super) fn menu(
     selected: usize,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    menu_with_panel(t, id, items, selected, None, cx)
+    let enabled = vec![true; items.len()];
+    choices(t, id, items, selected, enabled, cx)
 }
 
 pub(super) fn menu_with_panel(
@@ -149,17 +167,47 @@ pub(super) fn menu_with_panel(
     id: &'static str,
     items: Vec<Stateful<Div>>,
     selected: usize,
+    enabled: Vec<bool>,
     panel: Option<Div>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    debug_assert_eq!(items.len(), enabled.len());
     div().absolute().child(SelectOverlay {
         panel,
         t,
         id,
+        enabled,
         items,
         selected,
         view: cx.weak_entity(),
     })
+}
+
+pub(super) fn choices(
+    t: Theme,
+    id: &'static str,
+    items: Vec<Stateful<Div>>,
+    selected: usize,
+    enabled: Vec<bool>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    menu_with_panel(t, id, items, selected, enabled, None, cx)
+}
+
+const PANEL_WIDTH: f32 = 304.;
+const PANEL_GAP: f32 = 4.;
+const MODEL_MENU_WIDTH: f32 = 256.;
+
+fn replaces_list(viewport: Pixels, anchor: Pixels, minimum: f32) -> bool {
+    viewport - px(16.) < anchor.max(px(minimum)) + px(PANEL_WIDTH + PANEL_GAP)
+}
+
+pub(super) fn narrow_model_picker(this: &Workbench, window: &Window) -> bool {
+    replaces_list(
+        window.viewport_size().width,
+        this.settings.select_anchor.bounds.size.width,
+        MODEL_MENU_WIDTH * this.theme.ui_scale(),
+    )
 }
 
 #[derive(IntoElement)]
@@ -168,8 +216,26 @@ struct SelectOverlay {
     id: &'static str,
     items: Vec<Stateful<Div>>,
     selected: usize,
+    enabled: Vec<bool>,
     panel: Option<Div>,
     view: WeakEntity<Workbench>,
+}
+
+fn step_enabled(key: &str, current: usize, enabled: &[bool]) -> Option<usize> {
+    let mut index = current;
+    for _ in 0..enabled.len() {
+        index = step(key, index, enabled.len())?;
+        if enabled[index] {
+            return Some(index);
+        }
+        if key == "home" {
+            return enabled.iter().position(|&item| item);
+        }
+        if key == "end" {
+            return enabled.iter().rposition(|&item| item);
+        }
+    }
+    None
 }
 
 fn step(key: &str, current: usize, count: usize) -> Option<usize> {
@@ -192,6 +258,7 @@ impl RenderOnce for SelectOverlay {
             id,
             items,
             selected,
+            enabled,
             panel,
             view,
         } = self;
@@ -201,12 +268,20 @@ impl RenderOnce for SelectOverlay {
         let bounds = owner.read(cx).settings.select_anchor.bounds;
         let count = items.len();
         let selected = selected.min(count.saturating_sub(1));
+        let initial = enabled
+            .get(selected)
+            .copied()
+            .filter(|v| *v)
+            .map(|_| selected)
+            .or_else(|| enabled.iter().position(|&v| v));
         let height = window.viewport_size().height;
         let available = (height - bounds.bottom()).max(bounds.top()) - px(16.);
         let state = window.use_keyed_state((id, count), cx, |window, cx| {
             let handles: Vec<_> = (0..count).map(|_| cx.focus_handle()).collect();
             let scroll = ScrollHandle::new();
-            if let Some(handle) = handles.get(selected) {
+            if let Some(selected) = initial
+                && let Some(handle) = handles.get(selected)
+            {
                 // Focus before this frame builds its key dispatch tree. A deferred
                 // focus would steal the first arrow press on a freshly opened menu.
                 handle.focus(window, cx);
@@ -223,21 +298,26 @@ impl RenderOnce for SelectOverlay {
         let view = owner.downgrade();
         let key_scroll = scroll.clone();
         let min_width = match id {
-            HOST_PICKER => 224.,
+            "settings-host-options" => 224.,
             "wf-default-opt" => 272.,
-            "agent-light-model-opt" | "agent-thinking-model-opt" => 256.,
-            _ => 180.,
-        };
+            "agent-light-model-opt" | "agent-thinking-model-opt" => MODEL_MENU_WIDTH,
+            _ => 168.,
+        } * t.ui_scale();
         let width = window.viewport_size().width - px(16.);
-        let replace = panel.is_some() && width < px(min_width + 308.);
-        let items = items.into_iter();
+        let replace = panel.is_some()
+            && replaces_list(window.viewport_size().width, bounds.size.width, min_width);
+        let items = items.into_iter().zip(&handles);
         #[cfg(feature = "visual-tests")]
-        let items = items.enumerate().map(|(index, el)| {
-            el.relative().child(
+        let items = items.enumerate().map(|(index, (el, handle))| {
+            let observed = handle.clone();
+            let el = el.relative().child(
                 canvas(
-                    move |rect, _, _| {
+                    move |rect, window, _| {
                         if index == selected {
                             crate::visual_tests::record_target(id, rect);
+                        }
+                        if observed.is_focused(window) {
+                            crate::visual_tests::record_target(&format!("{id}-focus"), rect);
                         }
                         crate::visual_tests::record_target(&format!("{id}-{index}"), rect);
                     },
@@ -245,8 +325,10 @@ impl RenderOnce for SelectOverlay {
                 )
                 .absolute()
                 .inset_0(),
-            )
+            );
+            (el, handle)
         });
+        let keyboard = enabled.clone();
         let list = col()
             .id(id)
             .role(gpui::Role::Menu)
@@ -254,10 +336,10 @@ impl RenderOnce for SelectOverlay {
             .overflow_y_scroll()
             .track_scroll(&scroll)
             .w(bounds.size.width.max(px(min_width)).min(width))
-            .max_h(available.clamp(px(80.), px(360.)))
+            .max_h(available.clamp(px(80.), px(360. * t.ui_scale())))
             .p(px(4.))
-            .gap(px(2.))
-            .rounded(px(10.))
+            .gap(px(1.))
+            .rounded(px(12.))
             .bg(t.c("popover"))
             .shadow(crate::ui::elevated_card_shadow(t, t.c("shell-line-strong")))
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -265,7 +347,7 @@ impl RenderOnce for SelectOverlay {
                     .iter()
                     .position(|h| h.is_focused(window))
                     .unwrap_or(selected);
-                if let Some(next) = step(&event.keystroke.key, current, count) {
+                if let Some(next) = step_enabled(&event.keystroke.key, current, &keyboard) {
                     key_scroll.scroll_to_item(next);
                     focus[next].focus(window, cx);
                     window.prevent_default();
@@ -273,17 +355,18 @@ impl RenderOnce for SelectOverlay {
                     window.refresh();
                 }
             })
-            .children(items.zip(handles).map(|(el, handle)| {
-                el.flex_shrink_0()
-                    .track_focus(&handle)
-                    .tab_stop(false)
-                    .focus_visible(|s| s.bg(t.c("shell-hover")))
+            .children(items.zip(enabled).map(|((el, handle), enabled)| {
+                el.flex_shrink_0().when(enabled, |el| {
+                    el.track_focus(handle)
+                        .tab_stop(false)
+                        .focus_visible(|s| s.bg(t.c("shell-hover")))
+                })
             }));
         // Keep an attached submenu inside the same dismissal boundary. At
         // small widths its Back action leads to the original list.
         let list = crate::ui::row()
             .items_start()
-            .gap(px(4.))
+            .gap(px(PANEL_GAP))
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(move |event: &MouseDownEvent, _, cx| {
                 if !bounds.contains(&event.position)
@@ -292,26 +375,41 @@ impl RenderOnce for SelectOverlay {
                     view.update(cx, dismiss);
                 }
             })
-            .when_some(panel, |el, side| el.child(side.w(px(304.).min(width))))
+            .when_some(panel, |el, side| {
+                el.child(side.w(px(PANEL_WIDTH).min(width)))
+            })
             .when(!replace, |el| el.child(list));
+        let host = id == "settings-host-options";
+        let estimate = px(count as f32 * (32. * t.ui_scale() + 1.) + 8.).min(available);
+        let rise = if height - bounds.bottom() < estimate + px(14.) {
+            4.
+        } else {
+            -4.
+        };
         deferred(
             anchored()
                 .attach(
                     bounds,
-                    if id == HOST_PICKER {
+                    if host {
                         Anchor::BottomLeft
                     } else {
                         Anchor::BottomRight
                     },
                 )
-                .anchor(if id == HOST_PICKER {
+                .anchor(if host {
                     Anchor::TopLeft
                 } else {
                     Anchor::TopRight
                 })
-                .offset(point(px(0.), px(5.)))
+                .offset(point(px(0.), px(6.)))
                 .snap_to_window_with_margin(px(8.))
-                .child(list),
+                .child(crate::ui::motion::enter(
+                    list,
+                    (gpui::ElementId::from(id), "enter"),
+                    (0., rise),
+                    220,
+                    t,
+                )),
         )
         .with_priority(110)
         .into_any_element()
@@ -320,7 +418,18 @@ impl RenderOnce for SelectOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::step;
+    use super::{step, step_enabled};
+
+    #[test]
+    fn keyboard_navigation_ignores_disabled_choices() {
+        let enabled = [false, true, false, true, false];
+        assert_eq!(step_enabled("home", 3, &enabled), Some(1));
+        assert_eq!(step_enabled("end", 1, &enabled), Some(3));
+        assert_eq!(step_enabled("down", 3, &enabled), Some(1));
+        assert_eq!(step_enabled("up", 3, &enabled), Some(1));
+        assert_eq!(step_enabled("down", 0, &[false, false]), None);
+        assert_eq!(step_enabled("down", 0, &[]), None);
+    }
     #[test]
     fn arrow_keys_wrap_inside_the_open_menu() {
         assert_eq!(step("up", 0, 3), Some(2));

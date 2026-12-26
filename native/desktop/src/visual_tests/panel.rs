@@ -11,6 +11,30 @@ use crate::{Pane, Workbench};
 use gpui::{AsyncWindowContext, Entity, MouseButton, Result};
 use std::path::Path;
 
+// A fractional-DPI edge may blend the tab and title bar colors, but a
+// perimeter shadow introduces a third, darker band between the two.
+pub(super) fn check_tab_edge(image: &image::RgbaImage, scale: f32) -> Result<()> {
+    let tab = bounds("selected-tab-face")?;
+    let x = (tab.center().x.as_f32() * scale).round() as u32;
+    for edge in [tab.top(), tab.bottom()] {
+        let center = edge.as_f32() * scale;
+        let start = (center - 3. * scale).floor().max(0.) as u32;
+        let end = ((center + 3. * scale).ceil() as u32).min(image.height());
+        if x >= image.width() || start >= end {
+            return Err(std::io::Error::other("Selected tab is outside the window").into());
+        }
+        let light = |y| {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            (u16::from(r) + u16::from(g) + u16::from(b)) / 3
+        };
+        let floor = light(start).min(light(end - 1));
+        if (start..end).any(|y| light(y) + 2 < floor) {
+            return Err(std::io::Error::other(format!("Dark rim at tab edge {edge:?}")).into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn fresh(
     path: &Path,
     view: &Entity<Workbench>,
@@ -240,5 +264,63 @@ pub(super) async fn many(
     )?;
     key("backspace", cx).await?;
     key("backspace", cx).await?;
+    wait_for("side chat closed", view, cx, |app| {
+        app.glide.held().is_none()
+    })
+    .await?;
+    session_details(path, view, cx).await
+}
+
+async fn session_details(
+    path: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let (owner, previous_board) = cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            assert!(app.demo && app.live.is_none() && app.host.is_none());
+            let owner = app.active;
+            let s = &mut app.sessions[owner];
+            let body = app.theme.tr(
+                "[x] Check the report\n[>] Compare monthly totals\n[ ] Export the slides",
+                "[x] 检查报告\n[>] 对比每月统计数据\n[ ] 导出幻灯片",
+            );
+            s.append([crate::Message::Tool {
+                title: "Plan".into(),
+                body: body.into(),
+                info: None,
+                expanded: false,
+            }]);
+            cx.notify();
+            (owner, app.layout.board_last_open)
+        })
+    })?;
+    super::wait_for_frame("session-plan", cx).await?;
+    hit("header-plan", cx).await?;
+    frame(path, "session-plan", cx).await?;
+    let popup = bounds("header-popup")?;
+    assert!(popup.top() > bounds("header-plan")?.bottom());
+    key("escape", cx).await?;
+    assert!(bounds("header-popup").is_err());
+    hit("session-board", cx).await?;
+    wait_for("floating board glide", view, cx, |app| {
+        app.board_is_open(owner) && bounds("board-grip").is_ok()
+    })
+    .await?;
+    frame(path, "floating-board", cx).await?;
+    hit("floating-board-close", cx).await?;
+    check(view, cx, "close the board in place", |app, _| {
+        app.active == owner && !app.board_is_open(owner)
+    })?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            let s = &mut app.sessions[owner];
+            s.invalidate_message_history();
+            s.messages.pop();
+            s.list.splice(s.messages.len()..s.messages.len() + 1, 0);
+            app.layout.board_last_open = previous_board;
+            cx.notify();
+        })
+    })?;
     Ok(())
 }

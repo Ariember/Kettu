@@ -321,7 +321,7 @@ impl Workbench {
             Pane::Surfaces => self.render_surfaces(width, height, window, cx),
             Pane::Artifacts => artifacts::content(self, width, height, window, cx),
             Pane::Requests => self.render_requests(width, height, cx),
-            Pane::Board => self.render_board(width, height, window, cx),
+            Pane::Board => self.render_board(width, height, None, window, cx),
             Pane::Files => {
                 files::render_files_pane(self, proj_idx, has_messages, safe_w, safe_h, window, cx)
             }
@@ -340,7 +340,7 @@ impl Workbench {
                 proj_idx,
                 &session_ctx,
                 safe_w,
-                safe_h,
+                height.max(1.),
                 window,
                 cx,
             ),

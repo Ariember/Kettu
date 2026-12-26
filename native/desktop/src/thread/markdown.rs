@@ -1548,6 +1548,7 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub theme: Theme,
     pub settings: &'a crate::settings::Settings,
     pub is_streaming_tail: bool,
+    pub writing: bool,
     pub started_live: bool,
     pub tail_layout: Option<(gpui::Pixels, gpui::Pixels)>,
     pub unclosed_fence: bool,
@@ -1555,6 +1556,14 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub code_wrap: &'a std::collections::HashSet<(usize, usize, usize)>,
     pub code_fold_overrides: &'a std::collections::HashMap<(usize, usize, usize), bool>,
     pub copied: Option<CopiedTarget>,
+}
+
+impl MarkdownRenderCtx<'_> {
+    // Body text and em-based spacing follow the active prose face. Fenced
+    // code and tables use the underlying text preset, even in a serif theme.
+    fn prose_size(&self) -> f32 {
+        self.theme.prose * self.settings.prose_scale()
+    }
 }
 
 pub(super) fn code_block_is_folded(
@@ -1575,6 +1584,7 @@ pub(super) fn code_block_is_folded(
 
 #[derive(Clone, Copy)]
 struct MarkdownExtras<'a> {
+    prose: f32,
     reply_commands: Option<&'a command::ReplyCommandContext>,
     fence_slots: Option<&'a CodeFenceSlots>,
     list_depth: usize,
@@ -1654,7 +1664,9 @@ pub(super) fn render_markdown_doc_with_slots(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = rctx.theme;
+    let prose = rctx.prose_size();
     let extras = MarkdownExtras {
+        prose,
         reply_commands,
         fence_slots,
         list_depth: 0,
@@ -1670,11 +1682,11 @@ pub(super) fn render_markdown_doc_with_slots(
         .w_full()
         .min_w_0()
         .font(rctx.settings.prose_font())
-        .text_size(px(t.prose))
-        .line_height(px(t.prose * 1.65))
+        .text_size(px(prose))
+        .line_height(px(prose * 1.65))
         .text_color(t.c("message-agent-fg"));
 
-    if doc.blocks.is_empty() && rctx.is_streaming_tail {
+    if doc.blocks.is_empty() && rctx.writing {
         return container.child(streaming_caret(rctx.msg_ix, t));
     }
 
@@ -1693,7 +1705,7 @@ pub(super) fn render_markdown_doc_with_slots(
             cx,
         );
         let prev = b_idx.checked_sub(1).map(|ix| &doc.blocks[ix].kind);
-        container = container.child(el.mt(px(block_gap(prev, &block.kind, t.prose))));
+        container = container.child(el.mt(px(block_gap(prev, &block.kind, prose))));
         tail.rendered(seg_ix, code_ix);
     }
 
@@ -1710,6 +1722,7 @@ fn render_block_kind(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = rctx.theme;
+    let prose = extras.prose;
     match kind {
         MdBlockKind::Paragraph(rich) => {
             let node = SelectableId {
@@ -1729,12 +1742,12 @@ fn render_block_kind(
                 seg_ix: *seg_ix,
             };
             *seg_ix += 1;
-            let style = heading_style(*level, t.prose);
+            let style = heading_style(*level, prose);
             let text = text.render("md-h", node, rctx, Some(style.weight));
             div()
                 .w_full()
                 .min_w_0()
-                .when(*level == 1, |d| d.font(rctx.settings.ui_font()))
+                .when(*level == 1, |d| d.font(rctx.settings.display_font()))
                 .text_size(px(style.size))
                 .line_height(px(style.line_height))
                 .font_weight(style.weight)
@@ -1770,7 +1783,7 @@ fn render_block_kind(
                         is_last_block && idx + 1 == blocks.len(),
                         cx,
                     )
-                    .mt(px(block_gap(prev, sub, t.prose))),
+                    .mt(px(block_gap(prev, sub, prose))),
                 );
             }
 
@@ -1790,7 +1803,7 @@ fn render_block_kind(
                     }
                 };
                 let accent = t.c(role);
-                let size = t.prose * 0.9333;
+                let size = prose * 0.9333;
                 quote
                     .border_color(accent)
                     .gap(px(size * 0.4))
@@ -1820,13 +1833,13 @@ fn render_block_kind(
                 parent_unordered: unordered,
                 ..extras
             };
-            let indent = t.prose * if unordered { 1.7333 } else { 1.8667 };
+            let indent = prose * if unordered { 1.7333 } else { 1.8667 };
             let mut list_col = col()
                 .min_w_0()
-                .gap(px(t.prose * 0.4))
-                .line_height(px(t.prose * 1.6))
+                .gap(px(prose * 0.4))
+                .line_height(px(prose * 1.6))
                 .when(unordered && extras.parent_unordered, |d| {
-                    d.ml(px(-0.2667 * t.prose))
+                    d.ml(px(-0.2667 * prose))
                 });
             for (i_idx, item) in items.iter().enumerate() {
                 let last_item = is_last_block && i_idx + 1 == items.len();
@@ -1840,9 +1853,9 @@ fn render_block_kind(
                     let gap = if s_idx == 0 || matches!(sub, MdBlockKind::Paragraph(_)) {
                         0.
                     } else if matches!(sub, MdBlockKind::List { .. }) {
-                        t.prose * 0.4
+                        prose * 0.4
                     } else {
-                        t.prose * 0.8
+                        prose * 0.8
                     };
                     item_body = item_body.child(
                         render_block_kind(
@@ -1860,7 +1873,7 @@ fn render_block_kind(
 
                 let marker = if let Some(done) = item.checked {
                     div()
-                        .mt(px(t.prose * 0.2667))
+                        .mt(px(prose * 0.2667))
                         .size(px(16.))
                         .rounded(px(4.2))
                         .flex()
@@ -1883,8 +1896,8 @@ fn render_block_kind(
                     div()
                         .size(px(5.))
                         .rounded_full()
-                        .mt(px(0.6667 * t.prose))
-                        .ml(px(0.5333 * t.prose - 2.5))
+                        .mt(px(0.6667 * prose))
+                        .ml(px(0.5333 * prose - 2.5))
                         .map(|d| {
                             if extras.list_depth == 0 {
                                 d.bg(t.c("text-disabled"))
@@ -1912,7 +1925,7 @@ fn render_block_kind(
                                 .flex()
                                 .w(px(indent))
                                 .when(!unordered && item.checked.is_none(), |d| {
-                                    d.justify_end().pr(px(0.6667 * t.prose))
+                                    d.justify_end().pr(px(0.6667 * prose))
                                 })
                                 .child(marker),
                         )
@@ -2536,7 +2549,7 @@ fn caret_opacity(progress: f32) -> f32 {
 }
 
 fn reply_text(text: SelectableText, ctx: &MarkdownRenderCtx<'_>, last: bool) -> AnyElement {
-    if !ctx.is_streaming_tail || !last {
+    if !ctx.writing || !last {
         return text.into_any_element();
     }
     let color = ctx.theme.c("thread-fox");

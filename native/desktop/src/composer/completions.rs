@@ -192,6 +192,11 @@ fn preview_mention_rows(
     files: Vec<(String, String)>,
 ) -> Vec<Choice> {
     let needle = query.replace('\\', "/").to_lowercase();
+    // The first screen of a bare @ is the ordered file list. Inferred
+    // directories belong to a typed search or explicit folder browsing.
+    if browse_folder.is_none() && needle.is_empty() {
+        return file_rows("", files);
+    }
     if let Some(folder) = browse_folder {
         let prefix = format!("{folder}/");
         if needle.is_empty() {
@@ -1685,6 +1690,22 @@ mod tests {
         assert_eq!(slash_query_for_mode("/review now", false), None);
         assert_eq!(slash_query_for_mode("保留这段 /clear", false), None);
         assert_eq!(slash_query_for_mode("keep this /clear", false), None);
+    }
+
+    #[test]
+    fn bare_mention_wraps_to_the_last_file_and_search_still_offers_folders() {
+        let files = super::super::project_files("habit-tracker")
+            .iter()
+            .map(|path| (path.to_string(), "habit-tracker".to_owned()))
+            .collect::<Vec<_>>();
+        let rows = preview_mention_rows("", None, files.clone());
+        let mut highlight = Highlight::default();
+        assert!(highlight.step(rows.len(), false));
+        assert_eq!(rows[highlight.index].click_token(), "README.md");
+        assert!(highlight.step(rows.len(), true));
+        assert_eq!(rows[highlight.index].click_token(), "src/report.ts");
+        let typed = preview_mention_rows("src", None, files);
+        assert!(typed.iter().any(|row| row.click_token() == "src/"));
     }
 
     #[test]

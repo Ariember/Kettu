@@ -1,7 +1,7 @@
 use super::CardContext;
 use crate::{
     Workbench,
-    host::review::{Card, FieldKind, FormAction, FormTarget, Outcome, Question},
+    host::review::{Card, ChoiceAction, FieldKind, FormAction, FormTarget, Outcome, Question},
     keys::matches_binding,
     ui::{Theme, col, icon, row},
 };
@@ -97,7 +97,7 @@ pub(super) fn options(
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if focused {
-                    this.change_choice(session, index, &target, None, window, cx);
+                    this.change_choice(session, index, &target, ChoiceAction::Toggle, window, cx);
                 }
             }))
             .child(crate::ui::chevron(
@@ -182,7 +182,14 @@ pub(super) fn options(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     if focused && available {
-                        this.change_choice(session, index, &target, Some(n), window, cx);
+                        this.change_choice(
+                            session,
+                            index,
+                            &target,
+                            ChoiceAction::Activate(n),
+                            window,
+                            cx,
+                        );
                     }
                 }))
                 .child(
@@ -1013,7 +1020,7 @@ pub(super) fn authorization(
                 .bg(t.c("bg-surface"))
                 .text_size(px(t.ui))
                 .line_height(px(18.))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::text_medium(label))
                 .text_color(t.c("danger"))
                 .when(focused, |s| {
                     s.focusable()
@@ -1054,7 +1061,7 @@ pub(super) fn authorization(
                 .bg(t.c("primary-from"))
                 .text_size(px(t.ui))
                 .line_height(px(18.))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::text_medium(label))
                 .text_color(t.c("primary-foreground"))
                 .when(focused, |s| {
                     s.focusable()

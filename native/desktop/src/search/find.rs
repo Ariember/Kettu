@@ -13,7 +13,7 @@ use crate::{
     Page, Workbench,
     actions::Overlay,
     layout::HEADER,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, motion, row, test_target},
 };
 
 use super::{
@@ -315,7 +315,7 @@ fn find_icon_btn(
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(tip)
-        .size(px(26.))
+        .size(px(26. * t.ui_scale()))
         .flex_shrink_0()
         .justify_center()
         .rounded(px(7.))
@@ -491,7 +491,10 @@ impl Workbench {
         let cell = self
             .split
             .pane_box(self.active, frame.content, frame.height);
-        let card_w = (cell.map_or(w, |r| r.size.width.as_f32()) - 32.).clamp(300., 384.);
+        let scale = t.ui_scale();
+        let card_w = (cell.map_or(w, |r| r.size.width.as_f32()) - 32.)
+            .clamp(300. * scale, 384. * scale)
+            .min((w - 32.).max(0.));
         let right_anchor = if self.page == Page::Chat && frame.content > 0. {
             frame.left + cell.map_or(frame.content, |r| r.right().as_f32()) - 20.
         } else {
@@ -550,7 +553,7 @@ impl Workbench {
         let clear_input = input.clone();
         let bar = row()
             .w_full()
-            .h(px(38.))
+            .h(px(38. * scale))
             .pl(px(11.))
             .pr(px(6.))
             .gap(px(4.))
@@ -564,7 +567,7 @@ impl Workbench {
                 14.,
                 t.c("text-tertiary"),
             )))
-            .child(div().flex_1().min_w_0().child(field))
+            .child(super::finder_field(field, cx))
             .when(!query_raw.is_empty(), |el| {
                 let clear_tip = t.tr("Clear", "清空");
                 el.child(
@@ -572,7 +575,7 @@ impl Workbench {
                         .id("find-clear")
                         .role(gpui::Role::Button)
                         .aria_label(clear_tip)
-                        .size(px(22.))
+                        .size(px(22. * scale))
                         .flex_shrink_0()
                         .justify_center()
                         .rounded(px(6.))
@@ -599,7 +602,7 @@ impl Workbench {
                         .pr(px(4.))
                         .flex_shrink_0()
                         .text_right()
-                        .text_size(px(12.))
+                        .text_size(px(12. * scale))
                         .text_color(if is_none_state {
                             t.c("danger")
                         } else {
@@ -645,7 +648,7 @@ impl Workbench {
                     t,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.dismiss(window, cx);
+                    this.dismiss_finder(Mode::Find, window, cx);
                 })),
             );
 
@@ -668,16 +671,15 @@ impl Workbench {
         );
         let show_scope_banner = status_strip.is_some();
 
-        let mut container = col()
+        let mut container = test_target(col(), "session-find-dialog")
             .id("finder-find-panel")
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.overlay = None;
-                cx.notify();
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.dismiss_finder(Mode::Find, window, cx);
             }))
-            .absolute()
-            .top(px(top))
-            .left(px(left))
-            .w(px(card_w))
+            .relative()
+            .w_full()
+            .text_size(px(t.ui))
+            .line_height(px(18. * scale))
             .gap(px(6.))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -698,26 +700,26 @@ impl Workbench {
                         .border_1()
                         .border_color(t.c("border-subtle"))
                         .shadow(floating_shadow(t))
-                        .text_size(px(12.))
+                        .text_size(px(12. * scale))
                         .text_color(t.c("text-tertiary"))
                         .child(note_text),
                 ),
             );
         } else {
-            let list_offset = if show_scope_banner { 126. } else { 88. };
-            let avail_h = (h - top - list_offset).clamp(132., 340.);
+            let list_offset = (if show_scope_banner { 126. } else { 88. }) * scale;
+            let avail_h = (h - top - list_offset).clamp(132. * scale, 340. * scale);
             let has_earlier = ready && !unloaded_hits.is_empty();
             let local_budget = if has_earlier {
-                (avail_h * 0.56).clamp(96., 210.)
+                (avail_h * 0.56).clamp(96. * scale, 210. * scale)
             } else {
-                avail_h.min(286.)
+                avail_h.min(286. * scale)
             };
 
             if ready && total > 0 {
                 let rows = self.finder.find.rows.clone();
                 let words = Rc::new(self.finder.find.words.clone());
                 let active_global = self.finder.find.resolved_global_index();
-                let row_h = 44.0f32;
+                let row_h = 44. * scale;
                 let list_h = (rows.len() as f32 * row_h).min(local_budget);
                 let weak = cx.weak_entity();
                 let passive_mark = t.c("match");
@@ -787,7 +789,7 @@ impl Workbench {
                                                 ))
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.))
+                                                        .text_size(px(11. * scale))
                                                         .font_weight(if is_active {
                                                             FontWeight::MEDIUM
                                                         } else {
@@ -803,7 +805,7 @@ impl Workbench {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(px(11. * scale))
                                                 .text_color(t.c("text-disabled"))
                                                 .child(SharedString::from(occ_tag)),
                                         ),
@@ -812,7 +814,7 @@ impl Workbench {
                                     div()
                                         .w_full()
                                         .truncate()
-                                        .text_size(px(12.))
+                                        .text_size(px(12. * scale))
                                         .text_color(if is_active {
                                             t.c("shell-ink")
                                         } else {
@@ -837,18 +839,22 @@ impl Workbench {
                         .border_color(t.c("border-default"))
                         .shadow(floating_shadow(t))
                         .overflow_hidden()
-                        .child(list_el),
+                        .child(div().relative().child(list_el).child(crate::ui::scrollbar(
+                            "find-matches-scrollbar",
+                            &self.finder.find.scroll,
+                            t,
+                        ))),
                 );
             }
 
             if has_earlier {
                 let earlier_budget = if total > 0 {
-                    (avail_h - local_budget - 34.).clamp(68., 150.)
+                    (avail_h - local_budget - 34. * scale).clamp(68. * scale, 150. * scale)
                 } else {
-                    avail_h.min(240.)
+                    avail_h.min(240. * scale)
                 };
                 let hits = Rc::new(unloaded_hits);
-                let row_h = 34.0f32;
+                let row_h = 34. * scale;
                 let list_h = (hits.len() as f32 * row_h).min(earlier_budget);
                 let locating_anchor = match &locator {
                     LocatorStatus::Loading { anchor } => Some(anchor.clone()),
@@ -917,7 +923,7 @@ impl Workbench {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.5 * scale))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if is_locating {
                                                 t.c("shell-ink")
@@ -931,7 +937,7 @@ impl Workbench {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.5 * scale))
                                             .text_color(t.c("text-tertiary"))
                                             .child(status_text),
                                     )
@@ -939,7 +945,7 @@ impl Workbench {
                                         el.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(11.))
+                                                .text_size(px(11. * scale))
                                                 .text_color(t.c("text-disabled"))
                                                 .child(SharedString::from(badge)),
                                         )
@@ -975,18 +981,34 @@ impl Workbench {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(px(11. * scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.c("text-tertiary"))
                                         .child(SharedString::from(header_label)),
                                 ),
                         )
-                        .child(list_el),
+                        .child(div().relative().child(list_el).child(crate::ui::scrollbar(
+                            "find-history-scrollbar",
+                            &self.finder.session_find.scroll,
+                            t,
+                        ))),
                 );
             }
         }
 
-        container.into_any_element()
+        div()
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(card_w))
+            .child(motion::enter(
+                container,
+                "session-find-enter",
+                (0., -4.),
+                150,
+                t,
+            ))
+            .into_any_element()
     }
 
     fn build_find_status_strip(
@@ -1008,6 +1030,7 @@ impl Workbench {
             input,
         } = args;
         let t = self.theme;
+        let scale = t.ui_scale();
         let strip_base = |id: &'static str, is_alert: bool, label: SharedString| {
             row()
                 .id(id)
@@ -1026,7 +1049,7 @@ impl Workbench {
                 .border_1()
                 .border_color(t.c("border-subtle"))
                 .shadow(floating_shadow(t))
-                .text_size(px(11.5))
+                .text_size(px(11.5 * scale))
         };
 
         match locator {
@@ -1049,13 +1072,13 @@ impl Workbench {
                                 .id("find-locator-cancel")
                                 .role(gpui::Role::Button)
                                 .aria_label(cancel)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(6.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("text-secondary"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_find_locator(cx);
@@ -1093,14 +1116,14 @@ impl Workbench {
                                 .id("find-locator-continue")
                                 .role(gpui::Role::Button)
                                 .aria_label(cont)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(7.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
                                 .active(|s| s.bg(t.c("bg-selected")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("control-on"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.locate_session_find_anchor(
@@ -1118,13 +1141,13 @@ impl Workbench {
                                 .id("find-locator-cancel")
                                 .role(gpui::Role::Button)
                                 .aria_label(cancel)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(6.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("text-secondary"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_find_locator(cx);
@@ -1159,7 +1182,7 @@ impl Workbench {
                                 .id("find-locator-retry")
                                 .role(gpui::Role::Button)
                                 .aria_label(retry)
-                                .h(px(20.))
+                                .h(px(20. * scale))
                                 .px(px(7.))
                                 .rounded(px(5.))
                                 .flex_shrink_0()
@@ -1167,7 +1190,7 @@ impl Workbench {
                                 .border_color(t.c("border-default"))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .text_size(px(11.5))
+                                .text_size(px(11.5 * scale))
                                 .text_color(t.c("text-primary"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.locate_session_find_anchor(
@@ -1205,7 +1228,7 @@ impl Workbench {
                                 .id("find-locator-dismiss")
                                 .role(gpui::Role::Button)
                                 .aria_label(dismiss_tip)
-                                .size(px(20.))
+                                .size(px(20. * scale))
                                 .justify_center()
                                 .rounded(px(5.))
                                 .flex_shrink_0()
@@ -1253,7 +1276,7 @@ impl Workbench {
                             .id("find-load-older")
                             .role(gpui::Role::Button)
                             .aria_label(retry)
-                            .h(px(20.))
+                            .h(px(20. * scale))
                             .px(px(7.))
                             .rounded(px(5.))
                             .flex_shrink_0()
@@ -1262,7 +1285,7 @@ impl Workbench {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .active(|s| s.bg(t.c("bg-selected")))
-                            .text_size(px(11.5))
+                            .text_size(px(11.5 * scale))
                             .text_color(t.c("text-primary"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.load_older_page(active, cx);
@@ -1311,7 +1334,7 @@ impl Workbench {
                         .id("find-history-retry")
                         .role(gpui::Role::Button)
                         .aria_label(retry)
-                        .h(px(20.))
+                        .h(px(20. * scale))
                         .px(px(7.))
                         .rounded(px(5.))
                         .flex_shrink_0()
@@ -1319,7 +1342,7 @@ impl Workbench {
                         .border_color(t.c("border-default"))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .text_size(px(11.5))
+                        .text_size(px(11.5 * scale))
                         .text_color(t.c("text-primary"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.retry_session_find(cx);
@@ -1338,13 +1361,13 @@ impl Workbench {
                         .id("find-load-older")
                         .role(gpui::Role::Button)
                         .aria_label(action)
-                        .h(px(20.))
+                        .h(px(20. * scale))
                         .px(px(7.))
                         .rounded(px(5.))
                         .flex_shrink_0()
                         .cursor_pointer()
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .text_size(px(11.5))
+                        .text_size(px(11.5 * scale))
                         .text_color(t.c("control-on"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.load_older_page(active, cx);
@@ -1379,13 +1402,13 @@ impl Workbench {
                             .id("find-history-refresh")
                             .role(gpui::Role::Button)
                             .aria_label(refresh)
-                            .h(px(20.))
+                            .h(px(20. * scale))
                             .px(px(7.))
                             .rounded(px(5.))
                             .flex_shrink_0()
                             .cursor_pointer()
                             .hover(|s| s.bg(t.c("bg-hover")))
-                            .text_size(px(11.5))
+                            .text_size(px(11.5 * scale))
                             .text_color(t.c("control-on"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.retry_session_find(cx);
@@ -1440,14 +1463,14 @@ impl Workbench {
                             .id("find-load-older")
                             .role(gpui::Role::Button)
                             .aria_label(action)
-                            .h(px(20.))
+                            .h(px(20. * scale))
                             .px(px(7.))
                             .rounded(px(5.))
                             .flex_shrink_0()
                             .cursor_pointer()
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .active(|s| s.bg(t.c("bg-selected")))
-                            .text_size(px(11.5))
+                            .text_size(px(11.5 * scale))
                             .text_color(t.c("control-on"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.load_older_page(active, cx);

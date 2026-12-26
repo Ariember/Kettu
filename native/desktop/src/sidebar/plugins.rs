@@ -504,7 +504,8 @@ impl Workbench {
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .text_color(fg)
             .when(active, |el| {
-                el.bg(t.c("shell-select")).font_weight(FontWeight::MEDIUM)
+                el.bg(t.c("shell-select"))
+                    .font_weight(crate::ui::text_medium(&title))
             })
             .hover(|s| s.text_color(t.c("shell-ink")))
             .when_some(tip, |el, text| {

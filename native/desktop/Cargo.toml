@@ -17,6 +17,7 @@ fastrand = "2.5"
 getrandom = "0.3.4"
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
+gpui-base = "=0.13.0"
 gpui-component = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }

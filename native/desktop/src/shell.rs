@@ -8,7 +8,7 @@ use crate::{
     ui::{self, Theme, col, icon, row},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, MouseMoveEvent, Render, Stateful, Window,
+    AnyElement, Context, Div, MouseButton, MouseMoveEvent, Render, Stateful, Window,
     WindowControlArea, div, prelude::*, px,
 };
 use gpui_component::{Icon, IconName, Sizable, tooltip::Tooltip};
@@ -17,6 +17,7 @@ mod dialogs;
 pub(crate) mod floating_board;
 pub(crate) mod glide;
 pub(crate) mod greeting;
+pub(crate) mod header;
 pub(crate) mod narrow;
 mod start_list;
 mod startup;
@@ -150,17 +151,25 @@ impl Render for Workbench {
                 this.layout.bottom_terminal_used = false;
             }))
             .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    this.finish_column_resize(cx);
+                    this.finish_board_resize(cx);
+                }
                 this.finish_bottom_terminal_mouse_up(cx);
                 this.handle_mouse_nav(event, window, cx);
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button.is_none() {
+                    this.finish_column_resize(cx);
+                    this.finish_board_resize(cx);
+                }
                 if this.sidebar.peek.suppresses_toggle()
                     && (event.position.x > px(160.) || event.position.y > px(60.))
                 {
                     this.sidebar.peek.clear_toggle_suppression();
                 }
             }))
-            .capture_key_down(cx.listener(|this, event, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.recover_theme_shortcut(event, window, cx)
                     || this.handle_tray_panel_key(event, window, cx)
                     || this.theme_package_key(event, window, cx)
@@ -171,6 +180,7 @@ impl Render for Workbench {
                 this.handle_key(event, window, cx);
             }))
             .on_drag_move::<ColumnEdge>(cx.listener(Self::drag_column))
+            .on_drag_move::<floating_board::BoardEdge>(cx.listener(Self::drag_board))
             .on_drag_move::<Divider>(cx.listener(Self::drag_divider))
             .on_drag_move::<terminal_dock::BottomTerminalEdge>(
                 cx.listener(Self::drag_bottom_terminal),
@@ -181,12 +191,13 @@ impl Render for Workbench {
             || self.onboarding.is_some()
             || self.layout.drawer
             || self.plugin_confirmation_visible();
-        if self.onboarding.is_some() {
-            root = root.child(self.render_onboarding(w, h, window, cx));
-            if HAS_CAPTION_BUTTONS {
-                root = root.child(self.onboarding_title_bar(window, cx));
-            }
-        } else {
+        // During the exit fade the destination must already be painted,
+        // while the outgoing dialog still owns focus and hit testing.
+        if self
+            .onboarding
+            .as_ref()
+            .is_none_or(|page| page.is_leaving())
+        {
             let narrow = w < NARROW;
             self.layout.activity_sidebar = self.settings.activity_sidebar;
             self.sync_sidebar_style_width();
@@ -207,7 +218,7 @@ impl Render for Workbench {
                 None
             };
             let f = self.layout.frame(w, h, pane);
-            self.sync_drawer_focus(window, cx);
+            let sidebar_focus = self.sync_sidebar_focus(window, cx);
             let held = if pane.is_none() && self.glide.held().is_some() {
                 self.layout.frame(w, h, self.glide.held())
             } else {
@@ -276,6 +287,9 @@ impl Render for Workbench {
                         .bottom_0()
                         .left_0()
                         .w(px(visible_left))
+                        .when(!sidebar_surface.closing, |d| {
+                            d.track_focus(&sidebar_focus).tab_stop(false)
+                        })
                         .when(sidebar_surface.moving, |d| {
                             d.overflow_hidden().opacity(sidebar_surface.opacity)
                         })
@@ -446,11 +460,6 @@ impl Render for Workbench {
                     self.layout.sidebar,
                 );
                 let top = narrow::drawer_top(BAND);
-                let drawer_focus = self
-                    .layout
-                    .drawer_focus
-                    .get_or_insert_with(|| cx.focus_handle())
-                    .clone();
                 let drawer_x = -(drawer_w + 24.) * (1. - drawer_surface.progress);
                 root = root
                     .child(
@@ -483,7 +492,7 @@ impl Render for Workbench {
                             .bottom_0()
                             .w(px(drawer_w))
                             .occlude()
-                            .when(!drawer_surface.closing, |d| d.track_focus(&drawer_focus))
+                            .when(!drawer_surface.closing, |d| d.track_focus(&sidebar_focus))
                             .bg(t.c("bg-sidebar"))
                             .rounded_r(px(18.))
                             .when(top > 0., |el| {
@@ -584,6 +593,18 @@ impl Render for Workbench {
                 root = root.child(prompt);
             }
         }
+        if self.onboarding.is_some() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .child(self.render_onboarding(w, h, window, cx)),
+            );
+            if HAS_CAPTION_BUTTONS {
+                root = root.child(self.onboarding_title_bar(window, cx));
+            }
+        }
         if let Some(dialog) = self.render_ssh_sign_in_modal(cx) {
             block_surfaces = true;
             root = root.child(dialog);
@@ -632,6 +653,8 @@ impl Render for Workbench {
         if let Some(sample) = crate::visual_tests::paint_sample(self, cx) {
             root = root.child(sample);
         }
+        root = root.children(self.startup_exit(window, cx));
+        block_surfaces |= self.header_popup.finish_frame(block_surfaces);
         #[cfg(not(windows))]
         let _ = block_surfaces;
         #[cfg(windows)]
@@ -651,29 +674,36 @@ impl Render for Workbench {
 }
 
 impl Workbench {
-    fn sync_drawer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_sidebar_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::FocusHandle {
+        let hidden = self.sync_sidebar_visibility(cx);
         let was_open = self.layout.drawer_was_open;
         let is_open = self.layout.drawer;
         self.layout.drawer_was_open = is_open;
-        let drawer_focus = self
+        let sidebar_focus = self
             .layout
-            .drawer_focus
+            .sidebar_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-        let focus_in_drawer = drawer_focus.contains_focused(window, cx);
+        // The previous frame still knows which control owns focus, including a
+        // project button about to disappear when the window becomes narrow.
+        let focus_in_sidebar = sidebar_focus.contains_focused(window, cx);
         let window_unfocused = window.focused(cx).is_none();
         let blocked = self.overlay.is_some()
             || self.onboarding.is_some()
             || self.links.showing()
             || self.turn_undo_blocking_chat();
         match narrow::drawer_focus_transition(
-            was_open,
+            was_open || (hidden && focus_in_sidebar),
             is_open,
-            focus_in_drawer,
+            focus_in_sidebar,
             window_unfocused,
             blocked,
         ) {
-            narrow::DrawerFocusAction::FocusDrawer => drawer_focus.focus(window, cx),
+            narrow::DrawerFocusAction::FocusDrawer => sidebar_focus.focus(window, cx),
             narrow::DrawerFocusAction::RestorePage => {
                 if self.page == Page::Chat && self.panel_covers_chat(window) {
                     self.focus_panel(window, cx);
@@ -685,6 +715,7 @@ impl Workbench {
             }
             narrow::DrawerFocusAction::None => {}
         }
+        sidebar_focus
     }
 
     fn onboarding_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -826,7 +857,7 @@ impl Workbench {
                     .min_w_0()
                     .gap(px(8.))
                     .text_size(px(t.ui))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(ui::text_medium(&title))
                     .text_color(t.c("text-primary"))
                     .child(icon(glyph, 16., t.c("text-primary")))
                     .child(div().min_w_0().truncate().child(title)),
@@ -1071,9 +1102,54 @@ impl Workbench {
         } else if self.host.as_ref().is_some_and(|h| !h.ready) {
             head = head.child(t.tr("Waiting for the test host…", "正在等待测试主机…"));
         }
+        let room = width - left_pad - right_pad;
+        let mut context = None;
         if !session.is_draft()
             && (self.live.is_some() || self.host.as_ref().is_none_or(|h| h.ready))
         {
+            let source = self.session_source_link(index, width, cx);
+            let parent = self.parent_session(index).filter(|_| source.is_none());
+            context = self.header_context(
+                index,
+                room,
+                source.is_some() || parent.is_some(),
+                window,
+                cx,
+            );
+            if let Some(parent) = parent {
+                let title = self.sessions[parent].title.clone();
+                let tip = format!("{} · {title}", t.tr("Parent session", "父会话"));
+                head = head.child(
+                    ui::test_target(row(), "header-parent")
+                        .id(("header-parent", index))
+                        .role(gpui::Role::Button)
+                        .aria_label(tip.clone())
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .gap(px(5.))
+                        .px(px(5.))
+                        .min_w_0()
+                        .max_w(px(136. * t.ui_scale()))
+                        .h(px(26. * t.ui_scale()))
+                        .rounded(px(7.))
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("text-secondary"))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(icon("ArrowLeft01Icon", 14., t.c("shell-muted")))
+                        .when(room > 480., |d| {
+                            d.child(div().min_w_0().truncate().child(title))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.parent_session(index) == Some(parent) {
+                                this.focus_split(index, window, cx);
+                                this.open_session(parent, window, cx);
+                            }
+                        })),
+                );
+            }
             let fill = ui::motion::GlideFill::default();
             let more_open = matches!(self.overlay, Some(crate::actions::Overlay::SessionMore(id, _)) if id == index);
             let editable = session.live.source.origin.as_deref() != Some("bot_work")
@@ -1082,7 +1158,7 @@ impl Workbench {
                 let measure = |text: gpui::SharedString| {
                     let mut run = window.text_style().to_run(text.len());
                     run.font = self.settings.ui_font();
-                    run.font.weight = FontWeight::MEDIUM;
+                    run.font.weight = ui::text_medium(&text);
                     window
                         .text_system()
                         .shape_line(text, px(t.ui), &[run], None)
@@ -1116,7 +1192,7 @@ impl Workbench {
                     } else {
                         "shell-text"
                     }))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(ui::text_medium(&label))
                     .hover(|s| s.text_color(t.c("shell-ink")))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .when(editable, |d| {
@@ -1146,7 +1222,7 @@ impl Workbench {
                     .into_any_element()
             };
             head = head
-                .children(self.session_source_link(index, width, cx))
+                .children(source)
                 .child(
                     row()
                         .id("session-title")
@@ -1202,7 +1278,7 @@ impl Workbench {
         }
         head = head.child(
             div()
-                .min_w(px(12.))
+                .min_w(px(if room >= 260. { 48. } else { 12. }))
                 .flex_1()
                 .h_full()
                 .when(focused, |bar| {
@@ -1215,11 +1291,15 @@ impl Workbench {
                     )
                 }),
         );
-        head = head.child(self.session_header_tools(index, width - left_pad - right_pad, cx));
+        #[cfg(feature = "visual-tests")]
+        let after_more = 2 + usize::from(context.is_some());
+        head = head
+            .children(context)
+            .child(self.session_header_tools(index, room, cx));
         #[cfg(feature = "visual-tests")]
         let head = if focused && !session.messages.is_empty() {
             head.on_children_prepainted(move |bounds, _, _| {
-                if let Some(rect) = bounds.get(1) {
+                if let Some(rect) = bounds.iter().rev().nth(after_more) {
                     crate::visual_tests::split::record_more(*rect);
                 }
             })
@@ -1247,7 +1327,7 @@ impl Workbench {
         let session = &self.sessions[index];
         let pane = (index == self.active).then_some(self.pane).flatten();
         let split = self.split.is_split();
-        let slots = shortcut_slots(room, usize::from(split) + usize::from(pane.is_none()));
+        let (slots, _) = self.header_tool_slots(index, room);
         let fill = ui::motion::GlideFill::default();
         let tool = |id: &'static str,
                     glyph: &'static str,
@@ -1361,14 +1441,13 @@ impl Workbench {
         let t = self.theme;
         let focused = self.active == index;
         let empty = self.sessions[index].is_draft();
-        let show_floating_board = focused
-            && !empty
-            && self.board_uses_floating(index)
+        let can_float = focused && self.board_uses_floating(index);
+        let show_floating_board = can_float
             && self.sessions[index].panel.floating_board_open
             && self.pane != Some(Pane::Board);
         let float_surface = if focused {
-            let s = self.floating_board_glide.update(
-                (!empty).then_some(index),
+            let s = self.floating_board_glide.update_board(
+                can_float.then_some(index),
                 show_floating_board,
                 t.reduce_motion,
                 std::time::Instant::now(),
@@ -1382,15 +1461,11 @@ impl Workbench {
         };
         let float_layout = float_surface
             .visible
-            .then(|| floating_board::compute_layout(width))
+            .then(|| floating_board::compute_layout(width, self.floating_board_width()))
             .flatten();
-        let stage_width = float_layout.map_or(width, |fl| {
-            if fl.overlay {
-                width
-            } else {
-                width - ((width - fl.thread_width) * float_surface.progress).round()
-            }
-        });
+        let stage_width = float_layout
+            .filter(|_| !float_surface.closing)
+            .map_or(width, |fl| fl.thread_width);
         // The start screen has 24px side insets. Active turns reserve 32px for width grips.
         let insets = if empty { 48. } else { 64. };
         let available = (stage_width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
@@ -1411,17 +1486,38 @@ impl Workbench {
             let top = (window.viewport_size().height.as_f32() * 0.22 - 8.)
                 .max(56.)
                 .min((height - 238.).max(0.));
-            available_height -= top + 34. * t.ui_scale() + 30.;
-            if focused {
-                start_list_el = self.render_start_list(column, height, top, window, cx);
-            }
-            stage = stage.pt(px(top)).child(greeting::title(
-                self.greetings.heading(index, &self.sessions, t, window, cx),
-                self.settings.ui_font(),
-                column,
+            let text = self.greetings.heading(
+                index,
+                &self.sessions,
+                self.live_account.greeting_name(),
                 t,
                 window,
-            ));
+                cx,
+            );
+            let (heading, title_height) =
+                greeting::title(text, self.settings.ui_font(), column, t, window);
+            available_height -= top + title_height + 30.;
+            if focused {
+                let extra = title_height - 34. * t.ui_scale();
+                start_list_el = self.render_start_list(column, height - extra, top, window, cx);
+            }
+            if let Some(fl) = float_layout.filter(|fl| fl.overlay) {
+                let headroom = top + title_height + 30.;
+                let overlay = self.board_overlay(fl, float_surface, headroom, window, cx);
+                stage = stage.child(
+                    col()
+                        .relative()
+                        .w_full()
+                        .h(px(headroom))
+                        .flex_shrink_0()
+                        .pt(px(top))
+                        .items_center()
+                        .child(heading)
+                        .child(overlay),
+                );
+            } else {
+                stage = stage.pt(px(top)).child(heading);
+            }
         } else {
             available_height -= 24.;
             stage = stage.pb(px(24.));
@@ -1538,7 +1634,9 @@ impl Workbench {
             if focused {
                 let rail = self.render_outline_rail(index, available, column, window, cx);
                 if available > 480. {
-                    if !rail.as_ref().is_some_and(|(_, compact)| *compact) {
+                    if !rail.as_ref().is_some_and(|(_, compact)| *compact)
+                        || self.layout.holding_left_grip(window)
+                    {
                         thread = thread.child(self.column_edge(false, column, available, cx));
                     }
                     thread = thread.child(self.column_edge(true, column, available, cx));
@@ -1547,42 +1645,34 @@ impl Workbench {
                     thread = thread.child(rail);
                 }
             }
-            if let Some(fl) = float_layout.filter(|fl| fl.overlay) {
-                let card_h = floating_board::overlay_card_height(height);
-                let slide_x = 18. * (1. - float_surface.progress);
-                thread = thread.child(
-                    div()
-                        .absolute()
-                        .top(px(8.))
-                        .right(px(12. - slide_x))
-                        .opacity(float_surface.opacity)
-                        .child(self.render_floating_board_card(
-                            fl.rail_width,
-                            card_h,
-                            true,
-                            window,
-                            cx,
-                        ))
-                        .when(float_surface.closing, |d| {
-                            d.child(div().absolute().inset_0().occlude())
-                        }),
-                );
-            }
-            if focused
-                && let Some(find_bar) = self.render_thread_find_bar(index, available, window, cx)
-            {
-                thread = thread.child(find_bar);
-            }
+            let overlay = float_layout
+                .filter(|fl| fl.overlay)
+                .map(|fl| self.board_overlay(fl, float_surface, height, window, cx));
             if focused && let Some(panel) = self.render_thread_insights(index, column, cx) {
                 stage = stage.child(
                     div()
-                        .w(px(column))
+                        .relative()
+                        .w_full()
                         .min_h_0()
                         .flex_1()
-                        .overflow_hidden()
-                        .child(panel),
+                        .child(
+                            ui::test_target(div(), "thread-insights-region")
+                                .mx_auto()
+                                .w(px(column))
+                                .h_full()
+                                .overflow_hidden()
+                                .child(panel),
+                        )
+                        .children(overlay),
                 );
             } else {
+                thread = thread.children(overlay);
+                if focused
+                    && let Some(find_bar) =
+                        self.render_thread_find_bar(index, available, window, cx)
+                {
+                    thread = thread.child(find_bar);
+                }
                 stage = stage.child(thread);
             }
             if focused
@@ -1645,38 +1735,63 @@ impl Workbench {
             });
         if let Some(fl) = float_layout.filter(|fl| !fl.overlay) {
             let card_h = (height - 24.).max(120.);
-            let rail_outer_w = ((fl.rail_width + 12.) * float_surface.progress).round();
-            let slide_x = 16. * (1. - float_surface.progress);
-            return row()
+            let closed_room = (width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
+            let closed_column = if empty {
+                closed_room.min(672.)
+            } else {
+                self.layout
+                    .column(closed_room, t.prose, self.settings.conversation_width == 2)
+            };
+            let open_room = (fl.thread_width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
+            let open_column = if empty {
+                open_room.min(672.)
+            } else {
+                self.layout
+                    .column(open_room, t.prose, self.settings.conversation_width == 2)
+            };
+            // Shape the thread once at its destination width. Only its clip and
+            // the distance between the two column origins change during a glide.
+            let travel = width - fl.thread_width;
+            let delta = ((closed_room - closed_column) - (open_room - open_column)) * 0.5;
+            let start = if float_surface.closing { 0. } else { 1. };
+            let shift = (delta * (start - float_surface.progress)).round();
+            let slide = (travel * (1. - float_surface.progress)).round();
+            let rail = self.render_floating_board_card(fl.rail_width, card_h, false, window, cx);
+            return div()
+                .relative()
                 .size_full()
                 .min_h_0()
                 .overflow_hidden()
-                .child(div().flex_1().min_w_0().h_full().min_h_0().child(stage))
                 .child(
                     div()
-                        .relative()
-                        .flex_shrink_0()
-                        .w(px(rail_outer_w))
+                        .w(px(fl.thread_width + slide))
                         .h_full()
                         .overflow_hidden()
-                        .opacity(float_surface.opacity)
-                        .child(
-                            div()
-                                .ml(px(slide_x))
-                                .w(px(fl.rail_width + 12.))
+                        .child(ui::motion::Translate {
+                            offset: gpui::point(px(shift), px(0.)),
+                            child: div()
+                                .w(px(stage_width))
                                 .h_full()
-                                .py(px(12.))
-                                .pr(px(12.))
-                                .child(self.render_floating_board_card(
-                                    fl.rail_width,
-                                    card_h,
-                                    false,
-                                    window,
-                                    cx,
-                                )),
-                        )
-                        .when(float_surface.closing, |d| {
-                            d.child(div().absolute().inset_0().occlude())
+                                .child(stage)
+                                .into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(12.))
+                        .top(px(12.))
+                        .child(ui::motion::Translate {
+                            offset: gpui::point(px(slide), px(0.)),
+                            child: div()
+                                .relative()
+                                .opacity(float_surface.opacity)
+                                .child(rail)
+                                .when(!float_surface.moving, |d| d.child(self.board_grip(fl, cx)))
+                                .when(float_surface.closing, |d| {
+                                    d.child(div().absolute().inset_0().occlude())
+                                })
+                                .into_any_element(),
                         }),
                 )
                 .into_any_element();

@@ -1,3 +1,4 @@
+mod grip;
 mod terminal_dock;
 
 pub(crate) use terminal_dock::bottom_terminal_intercepts_close;
@@ -69,14 +70,18 @@ pub struct Layout {
     pub collapsed: bool,
     pub drawer: bool,
     pub(crate) drawer_was_open: bool,
-    pub(crate) drawer_focus: Option<FocusHandle>,
+    pub(crate) sidebar_focus: Option<FocusHandle>,
     pub narrow: bool,
     pub panel_width: Option<f32>,
     pub thread_width: Option<f32>,
-    grab: Option<(f32, f32)>,
+    grips: [grip::Grip; 2],
+    board_grip: grip::Grip,
+    grab: Option<(bool, f32, f32)>,
     pub maximized: bool,
     pub tabs_menu: bool,
     pub(crate) board_last_open: bool,
+    pub(crate) board_width: Option<u16>,
+    pub(crate) board_drag: Option<crate::shell::floating_board::Resize>,
     pub(crate) terminal_placement: TerminalPlacement,
     pub(crate) bottom_terminal_height: f32,
     pub(crate) bottom_terminal_used: bool,
@@ -93,14 +98,18 @@ impl Default for Layout {
             collapsed: false,
             drawer: false,
             drawer_was_open: false,
-            drawer_focus: None,
+            sidebar_focus: None,
             narrow: false,
             panel_width: None,
             thread_width: None,
+            grips: Default::default(),
+            board_grip: Default::default(),
             grab: None,
             maximized: false,
             tabs_menu: false,
             board_last_open: false,
+            board_width: None,
+            board_drag: None,
             terminal_placement: TerminalPlacement::Side,
             bottom_terminal_height: DEFAULT_BOTTOM_TERMINAL_HEIGHT,
             bottom_terminal_used: false,
@@ -366,15 +375,21 @@ impl Panel {
         }
     }
 
-    /// Docks an open floating board back into the side panel when no other side pane is showing.
+    /// Dock an open board and return whether it should take the foreground.
     pub(crate) fn migrate_board_to_side(&mut self) -> bool {
         let was_floating = self.floating_board_open;
         self.floating_board_open = false;
         self.floating_board_auto_hidden = false;
-        if was_floating && self.current.is_none() {
+        if !was_floating {
+            return false;
+        }
+        if matches!(self.current, None | Some(Pane::Surfaces)) {
             self.select(Some(Pane::Board));
             true
         } else {
+            if !self.tabs.contains(&Pane::Board) {
+                self.tabs.push(Pane::Board);
+            }
             false
         }
     }
@@ -553,79 +568,6 @@ impl Layout {
 }
 
 impl Workbench {
-    pub(crate) fn column_edge(
-        &self,
-        right: bool,
-        width: f32,
-        available: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = self.theme;
-        let edge = ColumnEdge { right, available };
-        let id = if right { "column-right" } else { "column-left" };
-        // The full scrolling viewport includes the 32px insets on both sides.
-        let inset = px((available - width) * 0.5 + 32. - 15.);
-        let ink = t.c("border-strong");
-        div()
-            .id(id)
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(px(12.))
-            .when(right, |d| d.right(inset))
-            .when(!right, |d| d.left(inset))
-            .cursor(CursorStyle::ResizeColumn)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .group(id)
-            .flex()
-            .justify_center()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
-                    this.layout.grab = Some((event.position.x.as_f32(), width));
-                }),
-            )
-            .on_drag(edge, |_, _, _, cx| cx.new(|_| Empty))
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                if event.click_count() == 2 {
-                    this.layout.thread_width = None;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                this.layout.thread_width = match event.keystroke.key.as_str() {
-                    "home" => None,
-                    key @ ("left" | "right") => {
-                        Some(edge.step(width, key == "right", event.keystroke.modifiers.shift))
-                    }
-                    _ => return,
-                };
-                window.prevent_default();
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(div().w(px(1.)).h_full().group_hover(id, move |s| s.bg(ink)))
-    }
-
-    pub(crate) fn drag_column(
-        &mut self,
-        event: &DragMoveEvent<ColumnEdge>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((x, start)) = self.layout.grab {
-            let width = event
-                .drag(cx)
-                .drag(start, event.event.position.x.as_f32() - x);
-            if self.layout.thread_width != Some(width) {
-                self.layout.thread_width = Some(width);
-                cx.notify();
-            }
-        }
-    }
-
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.toggle_sidebar_with_pointer(false, cx);
     }
@@ -635,6 +577,7 @@ impl Workbench {
         from_pointer: bool,
         cx: &mut Context<Self>,
     ) {
+        self.close_sidebar_popups(cx);
         if self.layout.narrow {
             self.sidebar.peek.clear();
             self.layout.drawer = !self.layout.drawer;
@@ -659,7 +602,7 @@ impl Workbench {
             && self
                 .sessions
                 .get(index)
-                .is_some_and(|s| !s.is_draft() && !s.archived)
+                .is_some_and(|s| !s.archived && (!s.is_draft() || s.workspace_folder().is_some()))
     }
 
     pub(crate) fn board_is_open(&self, index: usize) -> bool {
@@ -710,9 +653,12 @@ impl Workbench {
             return;
         }
         let id = self.active;
+        let next_open = explicit.unwrap_or_else(|| !self.board_is_open(id));
+        if self.sessions[id].is_draft() {
+            self.sessions[id].panel.board_draft_choice = Some(next_open);
+        }
         if self.board_uses_floating(id) {
             if self.pane == Some(Pane::Board) {
-                let next_open = explicit.unwrap_or(false);
                 self.collapse_side_pane_for_floating_board(cx);
                 let panel = &mut self.sessions[id].panel;
                 panel.migrate_board_to_floating();
@@ -739,10 +685,6 @@ impl Workbench {
             return;
         }
         let currently_open = self.pane == Some(Pane::Board);
-        let next_open = explicit.unwrap_or(!currently_open);
-        if self.sessions[id].is_draft() {
-            self.sessions[id].panel.board_draft_choice = Some(next_open);
-        }
         self.layout.board_last_open = next_open;
         if next_open {
             self.activate_tab(Pane::Board, window, cx);
@@ -762,7 +704,8 @@ impl Workbench {
         if floating {
             for (idx, session) in self.sessions.iter_mut().enumerate() {
                 session.panel.floating_board_auto_hidden = false;
-                if session.is_draft() || session.archived {
+                if session.archived || (session.is_draft() && session.workspace_folder().is_none())
+                {
                     continue;
                 }
                 if idx == active && self.pane == Some(Pane::Board) {
@@ -781,8 +724,10 @@ impl Workbench {
                     session.panel.current = self.pane;
                 }
                 if session.panel.migrate_board_to_side() && idx == active {
+                    if self.pane.is_none() {
+                        self.layout.maximized = false;
+                    }
                     self.pane = Some(Pane::Board);
-                    self.layout.maximized = false;
                 }
             }
         }
@@ -1388,6 +1333,17 @@ mod tests {
         assert_eq!(panel.current, Some(Pane::Files));
         assert_eq!(panel.tabs, vec![Pane::Files]);
         assert!(!panel.floating_board_open);
+
+        panel.floating_board_open = true;
+        assert!(!panel.migrate_board_to_side());
+        assert_eq!(panel.current, Some(Pane::Files));
+        assert_eq!(panel.last, Pane::Files);
+        assert_eq!(panel.tabs, vec![Pane::Files, Pane::Board]);
+        panel.select(Some(Pane::Surfaces));
+        panel.floating_board_open = true;
+        assert!(panel.migrate_board_to_side());
+        assert_eq!(panel.current, Some(Pane::Board));
+        assert_eq!(panel.tabs, vec![Pane::Files, Pane::Board]);
     }
 
     #[test]

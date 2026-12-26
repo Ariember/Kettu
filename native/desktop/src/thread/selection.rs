@@ -68,6 +68,7 @@ pub(super) struct PaintedSegment {
     pub bounds: Bounds<Pixels>,
     pub layout: Layout,
     pub raw_text: SharedString,
+    pub visible_end: usize,
     pub pad_bytes: Arc<[usize]>,
     pub links: Arc<[LinkSpan]>,
 }
@@ -307,7 +308,7 @@ impl SelectionState {
     pub fn hit_point(&self, pos: Point<Pixels>, snap_nearest: bool) -> Option<TextPoint> {
         for seg in self.painted.iter().rev() {
             if seg.bounds.contains(&pos) {
-                let ix = byte_at_layout(&seg.layout, &seg.raw_text, pos);
+                let ix = byte_at_layout(&seg.layout, &seg.raw_text[..seg.visible_end], pos);
                 return Some(TextPoint {
                     node: seg.node,
                     byte_ix: ix,
@@ -344,9 +345,9 @@ impl SelectionState {
         let ix = if pos.y < seg.bounds.top() {
             0
         } else if pos.y > seg.bounds.bottom() {
-            seg.raw_text.len()
+            seg.visible_end
         } else {
-            byte_at_layout(&seg.layout, &seg.raw_text, pos)
+            byte_at_layout(&seg.layout, &seg.raw_text[..seg.visible_end], pos)
         };
         Some(TextPoint {
             node: seg.node,
@@ -360,7 +361,7 @@ impl SelectionState {
             self.head = Some(pt);
             return;
         };
-        let (from, to) = word_bounds(&seg.raw_text, pt.byte_ix, &seg.pad_bytes);
+        let (from, to) = word_bounds(&seg.raw_text[..seg.visible_end], pt.byte_ix, &seg.pad_bytes);
         self.anchor = Some(TextPoint {
             node: pt.node,
             byte_ix: from,
@@ -376,7 +377,7 @@ impl SelectionState {
             .painted
             .iter()
             .find(|s| s.node == pt.node)
-            .map_or(pt.byte_ix, |s| s.raw_text.len());
+            .map_or(pt.byte_ix, |s| s.visible_end);
         self.anchor = Some(TextPoint {
             node: pt.node,
             byte_ix: 0,
@@ -698,6 +699,7 @@ pub(super) struct SelectableText {
     link_icon_color: Hsla,
     link_local_icon_color: Hsla,
     caret: Option<Hsla>,
+    clip_height: Option<Pixels>,
     selection_color: Hsla,
     selection: Rc<RefCell<SelectionState>>,
 }
@@ -733,6 +735,7 @@ impl SelectableText {
             link_icon_color: gpui::transparent_black(),
             link_local_icon_color: gpui::transparent_black(),
             caret: None,
+            clip_height: None,
             selection_color,
             selection,
         }
@@ -740,6 +743,11 @@ impl SelectableText {
 
     pub fn with_caret(mut self, color: Hsla) -> Self {
         self.caret = Some(color);
+        self
+    }
+
+    pub fn with_clip_height(mut self, height: Pixels) -> Self {
+        self.clip_height = Some(height);
         self
     }
 
@@ -806,12 +814,30 @@ impl Element for SelectableText {
             }
             TextBody::Inline(text) => text.layout(bounds, window),
         };
+        // A folded quote lays out its entire text. Hidden lines must not
+        // intercept selection or links on subsequent segments of the bubble.
+        let mut bounds = bounds;
+        let visible_end = if let Some(height) = self.clip_height
+            && bounds.size.height > height
+        {
+            bounds.size.height = height;
+            // Probe the right edge of the last visible row. Both hard breaks
+            // and soft wraps use the shaped layout's UTF-8 byte offsets.
+            let last_row = point(
+                bounds.right() + px(1.),
+                bounds.bottom() - layout.line_height() * 0.5,
+            );
+            byte_at_layout(&layout, &self.raw_text, last_row)
+        } else {
+            self.raw_text.len()
+        };
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.selection.borrow_mut().painted.push(PaintedSegment {
             node: self.node,
             bounds,
             layout: layout.clone(),
             raw_text: self.raw_text.clone(),
+            visible_end,
             pad_bytes: self.pad_bytes.clone(),
             links: self.links.clone(),
         });
@@ -879,8 +905,9 @@ impl Element for SelectableText {
                     }
                     let total_in_msg = prior + ranges.len() + later;
                     let clamped_occ = marks.active_occurrence.min(total_in_msg.saturating_sub(1));
-                    (clamped_occ >= prior && clamped_occ < prior + ranges.len())
-                        .then_some(clamped_occ - prior)
+                    clamped_occ
+                        .checked_sub(prior)
+                        .filter(|&ix| ix < ranges.len())
                 } else {
                     None
                 };

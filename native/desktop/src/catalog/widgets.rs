@@ -1,7 +1,5 @@
 use gpui::prelude::*;
-use gpui::{
-    BoxShadow, Div, ElementId, Entity, FontWeight, Hsla, MouseButton, Stateful, div, point, px, svg,
-};
+use gpui::{BoxShadow, Div, ElementId, Entity, Hsla, MouseButton, Stateful, div, point, px, svg};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 
 use crate::catalog::data::TileBrand;
@@ -60,23 +58,7 @@ pub(crate) enum BtnSize {
     Md,
 }
 
-// On Windows, CSS weight 450..549 maps
-// Chinese glyphs to Microsoft YaHei Regular rather than DirectWrite's heavier medium/bold stroke.
-pub(crate) fn text_medium(text: &str) -> FontWeight {
-    if cfg!(target_os = "windows") && !text.is_ascii() {
-        FontWeight::NORMAL
-    } else {
-        FontWeight::MEDIUM
-    }
-}
-
-pub(crate) fn ui_medium(t: Theme) -> FontWeight {
-    if cfg!(target_os = "windows") && t.zh {
-        FontWeight::NORMAL
-    } else {
-        FontWeight::MEDIUM
-    }
-}
+pub(crate) use crate::ui::{text_medium, ui_medium};
 
 // --shell-card-shadow and --shell-card-shadow-hover. GPUI's blur radius
 // is the Gaussian sigma, half the CSS blur distance.
@@ -100,6 +82,22 @@ pub(super) fn catalog_card_shadow(t: Theme, hover: bool) -> Vec<BoxShadow> {
                 .blur_radius(px(3.)),
         );
         layers.push(BoxShadow::new(px(0.), px(1.), ink.opacity(0.05)).blur_radius(px(1.)));
+    }
+    layers
+}
+
+pub(super) fn card_hover_shadow(t: Theme, lift: f32) -> Vec<BoxShadow> {
+    if lift <= 0. || lift >= 1. {
+        return catalog_card_shadow(t, lift >= 1.);
+    }
+    // The resting stack paints the hairline last. Pair it with the first
+    // layer of the hover stack before interpolating its blur and offset.
+    let mut layers = catalog_card_shadow(t, false);
+    layers.rotate_right(1);
+    for (layer, raised) in layers.iter_mut().zip(catalog_card_shadow(t, true)) {
+        layer.offset.y += (raised.offset.y - layer.offset.y) * lift;
+        layer.color.a += (raised.color.a - layer.color.a) * lift;
+        layer.blur_radius += (raised.blur_radius - layer.blur_radius) * lift;
     }
     layers
 }
@@ -174,13 +172,13 @@ pub(crate) fn status_pill(t: Theme, label: impl Into<gpui::SharedString>, tone: 
     };
     row()
         .flex_none()
-        .h(px(21.))
+        .h(px(21. * t.ui_scale()))
         .px(px(8.))
         .gap(px(5.))
         .rounded(px(999.))
         .bg(bg)
         .when_some(border, |el, bc| el.border_1().border_color(bc))
-        .text_size(px(11.5))
+        .text_size(px(11.5 * t.ui_scale()))
         .font_weight(weight)
         .text_color(fg)
         .whitespace_nowrap()
@@ -261,61 +259,34 @@ pub(crate) fn button_base(
         .when(has_text, |el| el.aria_label(text.clone()))
         .flex_none()
         .justify_center()
-        .h(px(h))
+        .h(px(h * t.ui_scale()))
         .px(px(if has_text { px_pad } else { 7. }))
         .gap(px(5.))
         .rounded(px(radius))
         .bg(bg)
         .when_some(border, |el, bc| el.border_1().border_color(bc))
-        .text_size(px(font_sz))
+        .text_size(px(font_sz * t.ui_scale()))
         .font_weight(weight)
         .text_color(fg)
         .whitespace_nowrap()
         .cursor_pointer()
         .focusable()
         .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+        .focus_visible(move |s| {
+            s.shadow(vec![
+                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color")).spread_radius(px(2.)),
+            ])
+        })
         .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.opacity(0.82))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(icon_left, |el, ic| el.child(icon(ic, icon_sz, fg)))
         .when(has_text, |el| el.child(text))
 }
 
 pub(crate) fn toggle_switch(id: impl Into<ElementId>, on: bool, t: Theme) -> Stateful<Div> {
-    let track_bg = if on {
-        t.c("switch-on")
-    } else {
-        t.c("shell-toggle-off")
-    };
-    row()
-        .id(id.into())
-        .role(gpui::Role::Switch)
-        .flex_none()
-        .w(px(34.))
-        .h(px(20.))
-        .px(px(2.))
-        .rounded(px(999.))
-        .bg(track_bg)
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+    crate::settings::controls::switch_base(t, id, on, false)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .map(|el| {
-            if on {
-                el.justify_end()
-            } else {
-                el.justify_start()
-            }
-        })
-        .child(
-            div()
-                .w(px(16.))
-                .h(px(16.))
-                .rounded(px(999.))
-                .bg(t.c("switch-thumb"))
-                .shadow(thumb_shadow(t)),
-        )
 }
 
 pub(crate) fn kettu_input(

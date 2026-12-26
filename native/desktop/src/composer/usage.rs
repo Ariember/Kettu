@@ -8,7 +8,10 @@ use std::{
     time::Instant,
 };
 
-use super::{ComposerMenu, agent_mark_color, inset_ring};
+use super::{
+    ComposerMenu, agent_mark_color, inset_ring,
+    tray::{Fold, MeterWidths},
+};
 use crate::{
     Page, Workbench,
     pages::kit::stroke_arc_path,
@@ -147,8 +150,45 @@ impl<'a> Tray<'a> {
         })
     }
 
-    pub(super) fn percent(self) -> u8 {
-        self.context.map_or(0, |meter| meter.percent)
+    fn stale(self) -> bool {
+        self.session
+            .host_info
+            .context
+            .as_ref()
+            .is_some_and(|r| r.error)
+    }
+
+    fn percent_label(self, meter: ContextMeter) -> String {
+        format!("{}{}%", if self.stale() { "≈" } else { "" }, meter.percent)
+    }
+
+    pub(super) fn widths(
+        self,
+        state: &State,
+        t: Theme,
+        measure: impl Fn(&str) -> f32,
+    ) -> MeterWidths {
+        let mut widths = MeterWidths::default();
+        if let Some(meter) = self.context {
+            widths.context = 4. + measure(&self.percent_label(meter));
+            widths.context_alert = meter.percent >= 80;
+        }
+        if let Some(limit) = self.quota
+            && let Some(shown) = shown_percent(limit, state.remaining)
+        {
+            widths.quota = measure(&format!("{shown}%"));
+            widths.quota_alert = limit.state == "reached"
+                || limit.used_percent.is_some_and(|pct| pct.round() >= 80.);
+            widths.quota_details = 20. + 8. + measure(&window_name(limit, true, t)).min(78.);
+            if limit.state == "reached"
+                && let Some(reset) = limit
+                    .resets_at
+                    .and_then(|at| reset_label(at, self.now, t.zh))
+            {
+                widths.quota_details += 4. + measure(&reset);
+            }
+        }
+        widths
     }
 }
 
@@ -663,20 +703,22 @@ fn quota_indicator(limit: &PlanLimit, shown: u64, wide: bool, now: i64, t: Theme
     row()
         .gap(px(4.))
         .text_color(t.c("composer-muted"))
-        .child(
-            div()
-                .w(px(20.))
-                .h(px(4.))
-                .rounded_full()
-                .bg(t.c("shell-ink").opacity(0.15))
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(color)
-                        .w(relative(shown.min(100) as f32 / 100.)),
-                ),
-        )
+        .when(wide, |d| {
+            d.child(
+                div()
+                    .w(px(20.))
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(t.c("shell-ink").opacity(0.15))
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(color)
+                            .w(relative(shown.min(100) as f32 / 100.)),
+                    ),
+            )
+        })
         .when(wide, |d| {
             d.child(
                 div()
@@ -690,7 +732,10 @@ fn quota_indicator(limit: &PlanLimit, shown: u64, wide: bool, now: i64, t: Theme
                 .text_color(if used >= 80. || limit.state == "reached" {
                     color
                 } else {
-                    t.c("composer-text")
+                    t.c("text-secondary")
+                })
+                .when(used >= 80. || limit.state == "reached", |d| {
+                    d.font_weight(FontWeight::MEDIUM)
                 })
                 .child(format!("{shown}%")),
         )
@@ -734,7 +779,7 @@ impl Workbench {
         &self,
         tray: Tray<'_>,
         focused: bool,
-        show_percent: bool,
+        fold: Fold,
         width: f32,
         viewport_height: f32,
         cx: &mut Context<Self>,
@@ -743,12 +788,7 @@ impl Workbench {
         let open = focused && self.composer.open_menu == Some(ComposerMenu::Context);
         let wash = t.c("composer-hover-fill").opacity(0.65);
         let remaining = self.composer.usage.remaining;
-        let stale = tray
-            .session
-            .host_info
-            .context
-            .as_ref()
-            .is_some_and(|r| r.error);
+        let stale = tray.stale();
         let quota = tray
             .quota
             .and_then(|limit| Some((limit, shown_percent(limit, remaining)?)));
@@ -775,11 +815,11 @@ impl Workbench {
                 row()
                     .when(focused, |row| test_target(row, "composer-context"))
                     .id("composer-tray-context")
-                    .h(px(26.))
+                    .h(px(26. * t.ui_scale()))
                     .px(px(6.))
                     .gap(px(12.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
+                    .text_size(px(12. * t.ui_scale()))
+                    .line_height(px(16. * t.ui_scale()))
                     .rounded_full()
                     .when(open, |d| d.bg(wash))
                     .when(focused, |d| {
@@ -822,29 +862,28 @@ impl Workbench {
                                 }
                             }))
                     })
-                    .when_some(
-                        quota.filter(|_| tray.context.is_none() || width >= 350.),
-                        |d, (limit, shown)| {
-                            d.child(quota_indicator(limit, shown, width >= 418., tray.now, t))
-                        },
-                    )
+                    .when_some(quota.filter(|_| fold.quota), |d, (limit, shown)| {
+                        d.child(quota_indicator(
+                            limit,
+                            shown,
+                            fold.quota_details,
+                            tray.now,
+                            t,
+                        ))
+                    })
                     .when_some(tray.context, |d, meter| {
                         d.child(
                             row()
                                 .gap(px(4.))
                                 .child(meter.ring(t))
-                                .when(show_percent, |d| {
+                                .when(fold.context, |d| {
                                     d.child(
                                         div()
                                             .text_color(t.c(meter.tone()))
                                             .when(meter.percent >= 80, |d| {
                                                 d.font_weight(FontWeight::MEDIUM)
                                             })
-                                            .child(format!(
-                                                "{}{}%",
-                                                if stale { "≈" } else { "" },
-                                                meter.percent
-                                            )),
+                                            .child(tray.percent_label(meter)),
                                     )
                                 }),
                         )

@@ -215,6 +215,13 @@ impl Workbench {
             || self.composer.has_quote_preview_open()
     }
 
+    pub(crate) fn has_escape_popup(&self) -> bool {
+        self.overlay.is_none()
+            && ((self.page == Page::Chat && self.header_popup.is_open())
+                || self.sidebar.has_popup()
+                || self.sidebar.has_session_preview())
+    }
+
     fn handle_finder_custom_shortcut(
         &mut self,
         mode: Mode,
@@ -254,7 +261,7 @@ impl Workbench {
                 true
             }
             FinderShortcutDecision::Dismiss => {
-                self.dismiss(window, cx);
+                self.dismiss_finder(mode, window, cx);
                 cx.stop_propagation();
                 window.prevent_default();
                 true
@@ -453,7 +460,11 @@ impl Workbench {
         if self.tab_menu_key(event, window, cx) || self.surface_key(event, window, cx) {
             return;
         }
+        // Hover leaves focus in Find or the composer. Reserve Escape for the
+        // visible popover before a focused input can stop a turn or reject a review.
+        let popup_escape = matches_binding(&event.keystroke, "Esc") && self.has_escape_popup();
         if self.overlay.is_none()
+            && !popup_escape
             && !self.layout.drawer
             && !self.layout.tabs_menu
             && !self.sidebar.has_popup()
@@ -469,9 +480,15 @@ impl Workbench {
             {
                 return;
             }
+            // An empty composer can reject a review with Escape. A visible
+            // Find bar must still get the first press after focus moves back.
+            let composer_escape = self.page == Page::Chat
+                && matches_binding(&event.keystroke, "Esc")
+                && self.composer.editor_focused(window, cx)
+                && !self.composer.is_composing(cx);
             if self.page == Page::Chat
                 && !self.has_blocking_non_overlay_popup()
-                && self.thread_find_input_focused(window, cx)
+                && (self.thread_find_input_focused(window, cx) || composer_escape)
                 && self.handle_thread_find_key(event, window, cx)
             {
                 return;
@@ -497,6 +514,20 @@ impl Workbench {
                 && !self.has_blocking_non_overlay_popup()
                 && self.handle_thread_find_key(event, window, cx)
             {
+                return;
+            }
+            if composer_escape
+                && !self.has_blocking_non_overlay_popup()
+                && self
+                    .sessions
+                    .get(self.active)
+                    .is_some_and(|s| s.running && !s.waiting)
+            {
+                if !event.is_held {
+                    self.stop(window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
                 return;
             }
             if self.page == Page::Overview
@@ -553,6 +584,11 @@ impl Workbench {
             if self.query.read(cx).is_composing()
                 || self.composer.is_composing(cx)
                 || self.composer.worktree.is_composing(cx)
+                || (popup_escape
+                    && (is_ime_preedit(stroke)
+                        || self
+                            .thread_find_input()
+                            .is_some_and(|input| input.read(cx).is_composing())))
                 || (self.overlay == Some(Overlay::Settings)
                     && self.settings.is_composing(window, cx))
             {
@@ -571,9 +607,24 @@ impl Workbench {
             }
             if self.overlay.is_none()
                 && (self.dismiss_session_controls_dialog(cx)
-                    || self.close_session_browser_panel(cx)
-                    || self.clear_session_selection(cx))
+                    || self.close_session_browser_panel(cx))
             {
+                cx.stop_propagation();
+                return;
+            }
+            if popup_escape
+                || (event.is_held
+                    && self.overlay.is_none()
+                    && (self.layout.drawer || self.sidebar.peek.visible()))
+            {
+                if !event.is_held && !self.close_header_popup(cx) && self.close_sidebar_popups(cx) {
+                    cx.notify();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if self.overlay.is_none() && self.clear_session_selection(cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -621,10 +672,11 @@ impl Workbench {
                 cx.notify();
             } else if self.overlay.is_some() || self.layout.drawer || self.layout.tabs_menu {
                 self.dismiss(window, cx);
-            } else if self.sidebar.close_popups() {
-                cx.notify();
             } else if self.sidebar.peek.visible() {
+                self.close_sidebar_popups(cx);
                 self.sidebar.peek.clear();
+                cx.notify();
+            } else if self.page == Page::Artifacts && self.artifacts_escape(window, cx) {
                 cx.notify();
             } else if self.overlay.is_none()
                 && focus.in_code_editor
@@ -666,6 +718,13 @@ impl Workbench {
             if !self.focus_computer_files_filter(window, cx) {
                 self.focus_settings_search(window, cx);
             }
+        } else if self.overlay.is_none()
+            && self.page == Page::Artifacts
+            && matches("Mod+F")
+            && !self.composer.is_composing(cx)
+            && self.focus_artifacts_search(window, cx)
+        {
+            cx.notify();
         } else if self.overlay.is_none()
             && self.page == crate::Page::Marketplace
             && matches("Mod+F")

@@ -3,9 +3,7 @@ mod menu;
 mod shortcuts;
 
 use crate::{Session, Workbench, actions::Overlay, search::Mode, ui::row};
-use gpui::{
-    AnyElement, Context, Empty, FontWeight, KeyDownEvent, MouseButton, Window, div, prelude::*, px,
-};
+use gpui::{AnyElement, Context, Empty, KeyDownEvent, MouseButton, Window, div, prelude::*, px};
 use gpui_component::input::Input;
 
 impl Workbench {
@@ -66,6 +64,11 @@ impl Workbench {
                     }),
                 )
             });
+        let shade = if matches!(overlay, Overlay::Find(Mode::Global)) {
+            crate::ui::motion::enter(shade, "global-search-scrim", (0., 0.), 200, t)
+        } else {
+            shade.into_any_element()
+        };
         row()
             .absolute()
             .inset_0()
@@ -75,7 +78,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    pub(super) fn rename_session(
+    pub(crate) fn rename_session(
         &mut self,
         id: usize,
         in_header: bool,
@@ -104,9 +107,13 @@ impl Workbench {
         row()
             .id("rename-session")
             .min_w_0()
-            .when(in_header, |r| r.w_full().font_weight(FontWeight::MEDIUM))
+            .when(in_header, |r| {
+                r.w_full().font_weight(crate::ui::text_medium(&value))
+            })
             .when(!in_header, |r| r.flex_1())
-            .h(px(if in_header { 26. * t.ui_scale() } else { 26. }))
+            .h(px(26. * t.ui_scale()))
+            .text_size(px(t.ui))
+            .line_height(px(20. * t.ui_scale()))
             .px(px(3.))
             .rounded(px(7.))
             .border(px(1.5))
@@ -134,7 +141,7 @@ impl Workbench {
                     .id("session-title-input")
                     .aria_label(t.tr("Rename session", "重命名会话"))
                     .appearance(false)
-                    .h(px(21.)),
+                    .h(px(21. * t.ui_scale())),
             )
             .into_any_element()
     }

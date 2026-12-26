@@ -1,4 +1,5 @@
 mod live;
+mod panorama;
 pub(super) mod plugin_cards;
 mod review;
 use std::sync::Arc;
@@ -20,6 +21,25 @@ use crate::{
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
 };
+
+fn refresh_mark(refreshing: bool, t: Theme) -> AnyElement {
+    use gpui::{Animation, AnimationExt as _, Transformation, percentage};
+    let glyph = icon(
+        "ArrowReloadHorizontalIcon",
+        14.5 * t.ui_scale(),
+        t.c(if refreshing { "info" } else { "text-secondary" }),
+    );
+    if !refreshing || t.reduce_motion {
+        return glyph.into_any_element();
+    }
+    glyph
+        .with_animation(
+            "overview-refresh",
+            Animation::new(std::time::Duration::from_secs(1)).repeat_synced(),
+            |glyph, p| glyph.with_transformation(Transformation::rotate(percentage(p))),
+        )
+        .into_any_element()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverviewTab {
@@ -86,6 +106,7 @@ pub(crate) struct OverviewState {
     // Keyboard actions and checkboxes must address the same requests as the rendered rows.
     visible: Vec<ReviewKey>,
     scroll: gpui::ScrollHandle,
+    panorama: panorama::Panorama,
     batch_selected: Vec<ReviewKey>,
     drawer_open: bool,
     drawer_tab: DrawerTab,
@@ -399,6 +420,59 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn render_overview_tabs(
+        &self,
+        active: OverviewTab,
+        pending: usize,
+        resolved: usize,
+        compact: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let count = |n: usize, blocking: bool| {
+            (n != 0 && (blocking || !compact)).then(|| {
+                div()
+                    .flex_none()
+                    .text_size(px(11. * t.ui_scale()))
+                    .line_height(px(11. * t.ui_scale()))
+                    .text_color(t.c("text-tertiary"))
+                    .when(blocking, |d| {
+                        d.px(px(5.))
+                            .py(px(2.))
+                            .rounded(px(8.))
+                            .bg(t.c("attention-dot").opacity(0.12))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("attention"))
+                    })
+                    .child(n.to_string())
+            })
+        };
+        crate::settings::controls::segments::with_suffixes::<true, _>(
+            t,
+            "ov-tabs",
+            active,
+            vec![
+                (
+                    OverviewTab::Review,
+                    t.tr("Needs review", "待评审"),
+                    count(pending, true),
+                ),
+                (OverviewTab::Panorama, t.tr("Panorama", "全景"), None),
+                (
+                    OverviewTab::Done,
+                    t.tr("Resolved", "已处理"),
+                    count(resolved, false),
+                ),
+            ],
+            |_| true,
+            cx,
+            |this, tab, _, cx| {
+                this.pages.overview.tab = Some(tab);
+                cx.notify();
+            },
+        )
+    }
+
     fn render_overview_topbar(
         &self,
         active_tab: OverviewTab,
@@ -408,75 +482,41 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let tight = width < 560.0;
+        let tight = width / t.ui_scale() < 560.0;
 
-        let tabs = seg_track(t)
-            .child(
-                seg_btn(
-                    "ov-tab-review",
-                    t.tr("Needs review", "待评审"),
-                    (pending_count > 0).then_some(pending_count),
-                    active_tab == OverviewTab::Review,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.overview.tab = Some(OverviewTab::Review);
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "ov-tab-panorama",
-                    t.tr("Panorama", "全景"),
-                    None,
-                    active_tab == OverviewTab::Panorama,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.overview.tab = Some(OverviewTab::Panorama);
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "ov-tab-done",
-                    t.tr("Resolved", "已处理"),
-                    (resolved_count > 0).then_some(resolved_count),
-                    active_tab == OverviewTab::Done,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.overview.tab = Some(OverviewTab::Done);
-                    cx.notify();
-                })),
-            );
+        let tabs = self.render_overview_tabs(active_tab, pending_count, resolved_count, tight, cx);
 
         row()
             .flex_none()
             .justify_between()
             .w_full()
-            .h(px(44.0))
+            .h(px(44.0_f32.max(28. * t.ui_scale() + 12.)))
             .px(px(if tight { 12.0 } else { 16.0 }))
             .gap(px(8.0))
             .border_b_1()
             .border_color(t.c("border-subtle"))
             .bg(t.c("bg-app"))
-            .child(
+            .when(!tight, |bar| bar.child(
                 row().flex_1().min_w_0().child(
                     div()
                         .truncate()
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14. * t.ui_scale()))
+                        .line_height(px(20. * t.ui_scale()))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("fill-ink"))
                         .child(t.tr("Overview", "总览")),
                 ),
-            )
+            ))
             .child(tabs)
             .child(
-                row().flex_1().min_w_0().justify_end().child(
+                row().when(!tight, |d| d.flex_1()).min_w(px(28.)).justify_end().child(
                     row()
                         .id("ov-refresh-btn")
+                        .role(gpui::Role::Button)
+                        .aria_label(t.tr("Refresh", "刷新"))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(t.c("bg-selected")))
                         .justify_center()
                         .w(px(28.0))
                         .h(px(28.0))
@@ -492,11 +532,7 @@ impl Workbench {
                                 cx,
                             );
                         }))
-                        .child(icon(
-                            "ArrowReloadHorizontalIcon",
-                            14.5,
-                            t.c("text-secondary"),
-                        )),
+                        .child(refresh_mark(false, t)),
                 ),
             )
     }
@@ -1425,6 +1461,7 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let narrow = width < 720.0;
+        let card_w = pulse_width(width, narrow, t);
         let live_indices = self.live_session_indices();
         let has_live = !live_indices.is_empty();
         let running_indices: Vec<usize> = live_indices
@@ -1442,6 +1479,7 @@ impl Workbench {
                 pulse_card(
                     PulseSpec {
                         id: "ov-pulse-review",
+                        interactive: true,
                         label: t.tr("Needs review", "待评审"),
                         figure: review_items.len().to_string(),
                         unit: Some(t.tr("items waiting", "项待拍板")),
@@ -1456,7 +1494,7 @@ impl Workbench {
                             t.c("attention-dot")
                         }),
                     },
-                    narrow,
+                    card_w,
                     t,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1464,25 +1502,32 @@ impl Workbench {
                     cx.notify();
                 })),
             )
-            .child(pulse_card(
-                PulseSpec {
-                    id: "ov-pulse-running",
-                    label: t.tr("Running now", "正在并行"),
-                    figure: running_indices.len().to_string(),
-                    unit: Some(t.tr("active jobs", "个作业")),
-                    hint: if running_indices.is_empty() {
-                        t.tr("All agents are currently idle", "所有智能体当前空闲")
-                    } else {
-                        t.tr("Streaming turns in progress", "后台对话轮次正在运行")
+            .child(
+                pulse_card(
+                    PulseSpec {
+                        id: "ov-pulse-running",
+                        interactive: true,
+                        label: t.tr("Running now", "正在并行"),
+                        figure: running_indices.len().to_string(),
+                        unit: Some(t.tr("active jobs", "个作业")),
+                        hint: if running_indices.is_empty() {
+                            t.tr("All agents are currently idle", "所有智能体当前空闲")
+                        } else {
+                            t.tr("Streaming turns in progress", "后台对话轮次正在运行")
+                        },
+                        dot: (running_indices.len() > 0).then_some(t.c("info")),
                     },
-                    dot: None,
-                },
-                narrow,
-                t,
-            ))
+                    card_w,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pages.overview.panorama.reveal(window, cx, this.theme);
+                })),
+            )
             .child(pulse_card(
                 PulseSpec {
                     id: "ov-pulse-load",
+                    interactive: false,
                     label: t.tr("Host load", "本机负载"),
                     figure: "—".to_string(),
                     unit: None,
@@ -1496,13 +1541,14 @@ impl Workbench {
                     },
                     dot: Some(t.c("thread-done")),
                 },
-                narrow,
+                card_w,
                 t,
             ))
             .child(
                 pulse_card(
                     PulseSpec {
                         id: "ov-pulse-quota",
+                        interactive: true,
                         label: t.tr("Quota level", "额度水位"),
                         figure: if has_live {
                             "42%".to_string()
@@ -1520,7 +1566,7 @@ impl Workbench {
                         },
                         dot: None,
                     },
-                    narrow,
+                    card_w,
                     t,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1731,16 +1777,10 @@ impl Workbench {
             cx,
         );
 
-        div()
-            .id("ov-pano-scroll")
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .px(if narrow { px(16.0) } else { px(32.0) })
-            .pt(if narrow { px(16.0) } else { px(22.0) })
-            .pb(px(48.0))
-            .child(
+        self.pages
+            .overview
+            .panorama
+            .body(
                 col()
                     .w_full()
                     .max_w(px(1040.0))
@@ -1750,6 +1790,8 @@ impl Workbench {
                     .child(running_section)
                     .child(deliveries_section)
                     .when_some(plugin_cards, |el, cards| el.child(cards)),
+                narrow,
+                t,
             )
             .into_any_element()
     }
@@ -1784,6 +1826,11 @@ impl Workbench {
         };
         row()
             .id(("ov-pano-sess", s_idx))
+            .role(gpui::Role::Button)
+            .aria_label(s.title.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|st| st.bg(t.c("bg-selected")))
             .justify_between()
             .px(px(16.0))
             .py(px(11.0))
@@ -1952,7 +1999,18 @@ impl Workbench {
     }
 }
 
+fn pulse_width(width: f32, narrow: bool, t: Theme) -> f32 {
+    let inner = (width - if narrow { 32. } else { 64. }).clamp(0., 1040.);
+    let cols = if width / t.ui_scale().max(1.) <= 1080. {
+        2.
+    } else {
+        4.
+    };
+    ((inner + 10.) / cols - 10.).floor().max(0.)
+}
+
 struct PulseSpec {
+    interactive: bool,
     id: &'static str,
     label: &'static str,
     figure: String,
@@ -1961,11 +2019,12 @@ struct PulseSpec {
     dot: Option<Hsla>,
 }
 
-fn pulse_card(spec: PulseSpec, narrow: bool, t: Theme) -> gpui::Stateful<Div> {
-    col()
+fn pulse_card(spec: PulseSpec, card_w: f32, t: Theme) -> gpui::Stateful<Div> {
+    crate::ui::test_target(col(), spec.id)
         .id(spec.id)
-        .flex_1()
-        .min_w(px(if narrow { 140.0 } else { 196.0 }))
+        .min_w_0()
+        .flex_grow(1.)
+        .flex_basis(px(card_w))
         .px(px(14.0))
         .py(px(12.0))
         .gap(px(6.0))
@@ -1973,19 +2032,34 @@ fn pulse_card(spec: PulseSpec, narrow: bool, t: Theme) -> gpui::Stateful<Div> {
         .border_1()
         .border_color(t.c("border-subtle"))
         .bg(t.c("bg-surface"))
-        .cursor_pointer()
-        .hover(|s| s.border_color(t.c("border-default")))
+        .when(spec.interactive, |card| {
+            card.role(gpui::Role::Button)
+                .aria_label(format!("{} {}", spec.label, spec.figure))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.border_color(t.c("focus")))
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.c("border-default")))
+        })
         .child(
             row()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0 * t.ui_scale()))
+                        .line_height(px(16.0 * t.ui_scale()))
                         .text_color(t.c("text-tertiary"))
                         .child(spec.label),
                 )
-                .when_some(spec.dot, |el, c| el.child(status_dot(c, 6.0))),
+                .when_some(spec.dot, |el, c| {
+                    el.child(if spec.id == "ov-pulse-running" {
+                        super::kit::running_dot(c, 6., t)
+                    } else {
+                        status_dot(c, 6.)
+                    })
+                }),
         )
         .child(
             row()
@@ -1993,8 +2067,8 @@ fn pulse_card(spec: PulseSpec, narrow: bool, t: Theme) -> gpui::Stateful<Div> {
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(19.0))
-                        .line_height(px(23.0))
+                        .text_size(px(19.0 * t.ui_scale()))
+                        .line_height(px(23.0 * t.ui_scale()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.c("fill-ink"))
                         .child(spec.figure),
@@ -2002,8 +2076,10 @@ fn pulse_card(spec: PulseSpec, narrow: bool, t: Theme) -> gpui::Stateful<Div> {
                 .when_some(spec.unit, |el, u| {
                     el.child(
                         div()
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0 * t.ui_scale()))
+                            .line_height(px(16.0 * t.ui_scale()))
                             .text_color(t.c("text-tertiary"))
                             .child(u),
                     )
@@ -2012,8 +2088,8 @@ fn pulse_card(spec: PulseSpec, narrow: bool, t: Theme) -> gpui::Stateful<Div> {
         .child(
             div()
                 .truncate()
-                .text_size(px(11.5))
-                .line_height(px(16.0))
+                .text_size(px(11.5 * t.ui_scale()))
+                .line_height(px(16.0 * t.ui_scale()))
                 .text_color(t.c("text-secondary"))
                 .child(spec.hint),
         )

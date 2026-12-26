@@ -26,6 +26,20 @@ pub(crate) const PLUGIN_SLOT_TEXT_LIMIT: usize = 150_000;
 const COMPOSER_ACTIONS_FIT: usize = 2;
 const STATUSBAR_LINES_FIT: usize = 2;
 
+fn statusbar_fit(width: f32, count: usize, items: &[f32], overflow: f32) -> (usize, f32) {
+    // Leave at least half of the tray for the workspace and usage warnings.
+    for n in (0..=items.len()).rev() {
+        let more = n < count;
+        let gaps = (n + usize::from(more)).saturating_sub(1);
+        let used =
+            items[..n].iter().sum::<f32>() + gaps as f32 * 4. + if more { overflow } else { 0. };
+        if used <= width * 0.5 {
+            return (n, used);
+        }
+    }
+    (0, overflow)
+}
+
 /// Facts checked against an entry's `when` conditions (`slotShows` in `plugin-slots.ts`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SlotFacts<'a> {
@@ -590,8 +604,9 @@ impl Workbench {
         &self,
         focused: bool,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<(AnyElement, f32)> {
         let lines = self.statusbar_plugin_lines();
         if lines.is_empty() {
             return None;
@@ -599,13 +614,24 @@ impl Workbench {
         let t = self.theme;
         let wash = t.c("composer-hover-fill");
         let open = focused && self.composer.open_menu == Some(ComposerMenu::PluginStatus);
-        let inline_count = if width >= 460. {
-            STATUSBAR_LINES_FIT
-        } else if width >= 340. {
-            1
-        } else {
-            0
-        };
+        let scale = t.ui_scale();
+        let font = self.settings.ui_font();
+        let measure =
+            |size, text: &str| super::tray::label_width(window, &font, size * scale, text);
+        let widths: Vec<_> = lines
+            .iter()
+            .take(STATUSBAR_LINES_FIT)
+            .map(|line| {
+                let value = line
+                    .value
+                    .as_deref()
+                    .map_or(0., |value| 4. + measure(11., value).min(56.));
+                let bar = if line.progress.is_some() { 28. } else { 0. };
+                (12. + 13. + 4. + measure(11.5, &line.text) + value + bar).min(150.)
+            })
+            .collect();
+        let overflow = 12. + 13. + 3. + measure(11.5, &lines.len().to_string());
+        let (inline_count, reserved) = statusbar_fit(width, lines.len(), &widths, overflow);
         let show_overflow = lines.len() > inline_count;
 
         let mut strip = row().gap(px(4.)).flex_shrink_0().items_center();
@@ -624,7 +650,7 @@ impl Workbench {
             strip = strip.child(
                 row()
                     .id(("composer-status-plug", ix as u64))
-                    .h(px(24.))
+                    .h(px(24. * scale))
                     .px(px(6.))
                     .gap(px(4.))
                     .max_w(px(150.))
@@ -653,8 +679,8 @@ impl Workbench {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.5))
-                            .line_height(px(16.))
+                            .text_size(px(11.5 * scale))
+                            .line_height(px(16. * scale))
                             .text_color(fg)
                             .child(text),
                     )
@@ -662,7 +688,9 @@ impl Workbench {
                         el.child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .max_w(px(56.))
+                                .truncate()
+                                .text_size(px(11. * scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(fg)
                                 .child(val),
@@ -728,7 +756,7 @@ impl Workbench {
                     .child(
                         row()
                             .id("composer-status-plug-all")
-                            .h(px(24.))
+                            .h(px(24. * scale))
                             .px(px(6.))
                             .gap(px(3.))
                             .rounded_full()
@@ -758,7 +786,7 @@ impl Workbench {
                             .child(icon("PuzzleIcon", 13., t.c("composer-muted")))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.5 * scale))
                                     .text_color(t.c("composer-muted"))
                                     .child(count.to_string()),
                             ),
@@ -778,12 +806,20 @@ impl Workbench {
             );
         }
 
-        Some(strip.into_any_element())
+        Some((strip.into_any_element(), reserved))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_items_reserve_their_actual_width_and_overflow_trigger() {
+        assert_eq!(super::statusbar_fit(350., 2, &[52., 75.], 36.), (2, 131.));
+        assert_eq!(super::statusbar_fit(350., 2, &[100., 135.], 36.), (1, 140.));
+        assert_eq!(super::statusbar_fit(350., 3, &[150., 150.], 36.), (0, 36.));
+        assert_eq!(super::statusbar_fit(800., 3, &[150., 150.], 36.), (2, 344.));
+    }
+
     use std::collections::BTreeMap;
 
     use serde_json::json;

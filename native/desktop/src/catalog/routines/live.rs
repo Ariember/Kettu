@@ -3,10 +3,10 @@ use gpui::{AnyElement, Div, FontWeight, Stateful, WindowControlArea, div, px};
 
 use crate::Workbench;
 use crate::catalog::RoutineOwnerFilter;
-use crate::catalog::data::{PermLevel, ScheduleKind, routine_examples, weekday_short};
+use crate::catalog::data::{PermLevel, ScheduleKind, weekday_short};
 use crate::catalog::widgets::{
-    BtnSize, BtnVariant, PillTone, button_base, card_surface, catalog_card_shadow, kettu_input,
-    kettu_textarea, status_pill, text_medium, thumb_shadow, toggle_switch, ui_medium,
+    BtnSize, BtnVariant, PillTone, button_base, card_surface, kettu_input, kettu_textarea,
+    status_pill, text_medium, thumb_shadow, toggle_switch, ui_medium,
 };
 use crate::host::live::{Availability, mark};
 use crate::routines_live::{
@@ -16,10 +16,8 @@ use crate::routines_live::{
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
-use super::{
-    EXAMPLE_GAP, EXAMPLE_INSET, css_px, description_width, example_columns, paired_insets,
-    section_block, setting_row,
-};
+use super::card::{self, Action};
+use super::{css_px, example_columns, section_block, setting_row};
 
 impl Workbench {
     pub(super) fn render_live_routines_root(
@@ -112,16 +110,16 @@ impl Workbench {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(if small { 20. } else { 24. }))
-                        .line_height(px(if small { 26. } else { 32. }))
+                        .text_size(px((if small { 20. } else { 24. }) * t.ui_scale()))
+                        .line_height(px((if small { 26. } else { 32. }) * t.ui_scale()))
                         .font_weight(text_medium(page_title))
                         .text_color(t.c("shell-strong"))
                         .child(page_title),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
+                        .text_size(px(t.ui))
+                        .line_height(px(20. * t.ui_scale()))
                         .text_color(t.c("shell-text"))
                         .child(t.tr(
                             "Agent tasks that run on a schedule, inside the permissions you give them.",
@@ -151,7 +149,7 @@ impl Workbench {
         let loaded = self.live_routines.loaded;
         let loading = self.live_routines.is_list_loading();
         let load_err = self.live_routines.load_error.clone();
-        let ex_cols = example_columns(avail.min(960.) - pad_x * 2.);
+        let ex_cols = example_columns(avail.min(960.) - pad_x * 2., t.ui_scale());
 
         if !loaded {
             let head = col()
@@ -159,16 +157,16 @@ impl Workbench {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(if small { 20. } else { 24. }))
-                        .line_height(px(if small { 26. } else { 32. }))
+                        .text_size(px((if small { 20. } else { 24. }) * t.ui_scale()))
+                        .line_height(px((if small { 26. } else { 32. }) * t.ui_scale()))
                         .font_weight(text_medium(page_title))
                         .text_color(t.c("shell-strong"))
                         .child(page_title),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
+                        .text_size(px(t.ui))
+                        .line_height(px(20. * t.ui_scale()))
                         .text_color(t.c("shell-text"))
                         .child(t.tr(
                             "Agent tasks that run on a schedule, inside the permissions you give them.",
@@ -218,16 +216,16 @@ impl Workbench {
                         .gap(px(4.))
                         .child(
                             div()
-                                .text_size(px(if small { 20. } else { 24. }))
-                                .line_height(px(if small { 26. } else { 32. }))
+                                .text_size(px((if small { 20. } else { 24. }) * t.ui_scale()))
+                                .line_height(px((if small { 26. } else { 32. }) * t.ui_scale()))
                                 .font_weight(text_medium(page_title))
                                 .text_color(t.c("shell-strong"))
                                 .child(page_title),
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .line_height(px(20.))
+                                .text_size(px(t.ui))
+                                .line_height(px(20. * t.ui_scale()))
                                 .text_color(t.c("shell-text"))
                                 .child(t.tr(
                                     "Agent tasks that run on a schedule, inside the permissions you give them.",
@@ -260,12 +258,12 @@ impl Workbench {
                 content = content.child(div().mt(px(16.)).w_full().child(banner));
             }
             content = content
-                .child(self.render_live_empty_card(t, window, cx))
+                .child(self.render_routines_empty_card(t, window, cx))
                 .child(
                     div()
                         .mt(px(if small { 32. } else { 36. }))
                         .w_full()
-                        .child(self.render_live_examples_grid(ex_cols, scale, cx)),
+                        .child(self.render_examples_grid(ex_cols, window, cx)),
                 );
             return page(
                 col()
@@ -288,30 +286,22 @@ impl Workbench {
             .map(|i| i.search.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
 
-        let all_count = self.live_routines.routines.len();
-        let bot_count = self
+        let mut filtered: Vec<usize> = self
             .live_routines
             .routines
             .iter()
-            .filter(|r| r.bot_id.is_some())
-            .count();
-        let standalone_count = all_count.saturating_sub(bot_count);
-
-        let mut filtered: Vec<WireRoutine> = self
-            .live_routines
-            .routines
-            .iter()
-            .filter(|r| match filter {
+            .enumerate()
+            .filter(|(_, r)| match filter {
                 RoutineOwnerFilter::All => true,
                 RoutineOwnerFilter::Standalone => r.bot_id.is_none(),
                 RoutineOwnerFilter::Bot => r.bot_id.is_some(),
             })
-            .filter(|r| {
+            .filter(|(_, r)| {
                 bot_filter
                     .as_deref()
                     .is_none_or(|bid| r.bot_id.as_deref() == Some(bid))
             })
-            .filter(|r| {
+            .filter(|(_, r)| {
                 query.is_empty()
                     || r.name.to_lowercase().contains(&query)
                     || r.prompt.to_lowercase().contains(&query)
@@ -319,10 +309,11 @@ impl Workbench {
                         .as_deref()
                         .is_some_and(|p| p.to_lowercase().contains(&query))
             })
-            .cloned()
+            .map(|(index, _)| index)
             .collect();
 
-        filtered.sort_by_key(|r| {
+        filtered.sort_by_cached_key(|&index| {
+            let r = &self.live_routines.routines[index];
             let active_rank = if r.active_run.as_ref().is_some_and(|a| a.status == "waiting") {
                 0u8
             } else if r.active_run.is_some() {
@@ -337,8 +328,62 @@ impl Workbench {
             (active_rank, r.name.to_lowercase())
         });
 
-        let on_list: Vec<WireRoutine> = filtered.iter().filter(|r| r.enabled).cloned().collect();
-        let off_list: Vec<WireRoutine> = filtered.iter().filter(|r| !r.enabled).cloned().collect();
+        let no_matches = filtered.is_empty();
+        let searching = !query.is_empty();
+        let (enabled, disabled) = filtered
+            .into_iter()
+            .partition(|&index| self.live_routines.routines[index].enabled);
+        card::Grid {
+            width,
+            height,
+            pad_x,
+            pad_top: css_px(pad_top, scale),
+            pad_bottom,
+            enabled,
+            disabled,
+            confirming: self.live_routines.confirm.is_some(),
+        }
+        .render(
+            t,
+            window,
+            cx,
+            move |app, window, cx| {
+                app.live_routine_header(no_matches, searching, ex_cols, window, cx)
+            },
+            |app, index, navigation, window, cx| {
+                app.render_live_routine_row(
+                    &app.live_routines.routines[index],
+                    navigation,
+                    window,
+                    cx,
+                )
+            },
+        )
+    }
+
+    fn live_routine_header(
+        &self,
+        no_matches: bool,
+        searching: bool,
+        ex_cols: usize,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let page_title = t.tr("Routines", "定时任务");
+        let small = window.viewport_size().width <= px(600.);
+        let loading = self.live_routines.is_list_loading();
+        let filter = self.live_routines.owner_filter();
+        let bot_filter = self.live_routines.bot_filter.clone();
+        let all_count = self.live_routines.routines.len();
+        let bot_count = self
+            .live_routines
+            .routines
+            .iter()
+            .filter(|r| r.bot_id.is_some())
+            .count();
+        let standalone_count = all_count.saturating_sub(bot_count);
+
         let has_any_unread = self
             .live_routines
             .routines
@@ -364,16 +409,16 @@ impl Workbench {
                     .child(
                         div()
                             .font_family("Manrope")
-                            .text_size(px(if small { 20. } else { 24. }))
-                            .line_height(px(if small { 26. } else { 32. }))
+                            .text_size(px((if small { 20. } else { 24. }) * t.ui_scale()))
+                            .line_height(px((if small { 26. } else { 32. }) * t.ui_scale()))
                             .font_weight(text_medium(page_title))
                             .text_color(t.c("shell-strong"))
                             .child(page_title),
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
+                            .text_size(px(t.ui))
+                            .line_height(px(20. * t.ui_scale()))
                             .text_color(t.c("shell-text"))
                             .child(t.tr(
                                 "Agent tasks that run on a schedule, inside the permissions you give them.",
@@ -463,73 +508,12 @@ impl Workbench {
             .justify_between()
             .flex_wrap()
             .gap(px(10.))
-            .child(
-                row()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(8.))
-                    .bg(t.c("segment-track"))
-                    .border_1()
-                    .border_color(t.c("segment-track-border"))
-                    .children(
-                        [
-                            (RoutineOwnerFilter::All, t.tr("All", "全部"), all_count),
-                            (
-                                RoutineOwnerFilter::Standalone,
-                                t.tr("Standalone", "独立任务"),
-                                standalone_count,
-                            ),
-                            (
-                                RoutineOwnerFilter::Bot,
-                                t.tr("Bot routines", "Bot 定时任务"),
-                                bot_count,
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(f, label, cnt)| {
-                            let active = filter == f;
-                            row()
-                                .id(("live-rt-owner-seg", f as usize))
-                                .role(gpui::Role::Tab)
-                                .aria_label(label)
-                                .h(px(26.))
-                                .px(px(11.))
-                                .gap(px(5.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                                .when(active, |el| {
-                                    el.bg(t.c("segment-thumb"))
-                                        .border_1()
-                                        .border_color(t.c("segment-thumb-border"))
-                                        .shadow(thumb_shadow(t))
-                                })
-                                .text_size(px(12.5))
-                                .font_weight(ui_medium(t))
-                                .text_color(if active {
-                                    t.c("segment-text-active")
-                                } else {
-                                    t.c("segment-text")
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.live_routines.filter = Some(f);
-                                    if f != RoutineOwnerFilter::Bot {
-                                        this.live_routines.bot_filter = None;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(label)
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.c("shell-faint"))
-                                        .child(cnt.to_string()),
-                                )
-                        }),
-                    ),
-            )
+            .child(self.routine_owner_tabs(
+                filter,
+                [all_count, standalone_count, bot_count],
+                window,
+                cx,
+            ))
             .when_some(bot_filter.as_ref(), |el, bid| {
                 let bot_label = self.live_bot_display_name(bid);
                 el.child(
@@ -560,15 +544,7 @@ impl Workbench {
             })
             .when_some(search_box, |el, sb| el.child(sb));
 
-        let mut content = col()
-            .w_full()
-            .max_w(px(960.))
-            .mx_auto()
-            .px(px(pad_x))
-            .pt(css_px(pad_top, scale))
-            .pb(px(pad_bottom))
-            .gap(px(18.))
-            .child(head);
+        let mut content = col().w_full().gap(px(18.)).child(head);
 
         if let Some(banners) = self.render_live_banners(cx) {
             content = content.child(banners);
@@ -580,102 +556,18 @@ impl Workbench {
             content = content.child(filter_bar);
         }
         if self.live_routines.show_examples {
-            content = content.child(self.render_live_examples_grid(ex_cols, scale, cx));
+            content = content.child(self.render_examples_grid(ex_cols, window, cx));
         }
 
-        if filtered.is_empty() && !self.live_routines.routines.is_empty() {
-            content = content.child(
-                card_surface(t)
-                    .items_center()
-                    .py(px(28.))
-                    .px(px(20.))
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("shell-ink"))
-                            .child(t.tr("No matching routines", "没有匹配的定时任务")),
-                    ),
-            );
+        if no_matches && !self.live_routines.routines.is_empty() {
+            content = content.child(super::controls::no_matches(
+                filter,
+                searching || bot_filter.is_some(),
+                t,
+            ));
         }
 
-        if !on_list.is_empty() {
-            content = content.child(
-                col()
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(t.tr("On", "开启")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(on_list.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        card_surface(t).overflow_hidden().children(
-                            on_list
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, r)| self.render_live_routine_row(r, idx > 0, cx)),
-                        ),
-                    ),
-            );
-        }
-
-        if !off_list.is_empty() {
-            content = content.child(
-                col()
-                    .mt(px(6.))
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(t.tr("Off", "关闭")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(off_list.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        card_surface(t).overflow_hidden().children(
-                            off_list
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, r)| self.render_live_routine_row(r, idx > 0, cx)),
-                        ),
-                    ),
-            );
-        }
-
-        content = content.child(
-            div()
-                .text_size(px(12.))
-                .text_color(t.c("text-tertiary"))
-                .child(t.tr(
-                    "Routines run only while Kettu is open. They pause when an agent has less than 10% of a plan limit left.",
-                    "定时任务只在 Kettu 打开时运行。智能体距离套餐限额不到 10% 时，定时任务会暂停。",
-                )),
-        );
-
-        page(content)
+        content
     }
 
     fn render_live_banners(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
@@ -998,263 +890,17 @@ impl Workbench {
         Some(card)
     }
 
-    fn render_live_empty_card(
-        &self,
-        t: Theme,
-        window: &gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let description = t.tr(
-            "A routine sends a prompt to an agent on a schedule, each run in a session of its own, while Kettu is open.",
-            "定时任务在 Kettu 打开时按计划把提示词发给智能体，每次运行都在一个单独的会话里。",
-        );
-        let mut run = window.text_style().to_run(description.len());
-        run.font.family = self.settings.ui_family().into();
-        let line = window
-            .text_system()
-            .shape_line(description.into(), px(13.), &[run], None);
-        let wrap = description_width(description, line.width / px(1.), |i| {
-            line.x_for_index(i) / px(1.)
-        });
-        let scale = window.scale_factor();
-        let (title_gap, button_gap) = paired_insets(18., scale);
-        let mut week_dots = div().relative().w(px(106.)).h(css_px(46., scale));
-        for hour in 0usize..3 {
-            for day in 0usize..7 {
-                let lit = (hour == 0 && day < 5) || (hour == 2 && day == 4);
-                let d = if lit { 6.8 } else { 4.8 };
-                let cx_dot = 8. + (day as f32) * 15.;
-                let cy_dot = 8. + (hour as f32) * 15.;
-                week_dots = week_dots.child(
-                    div()
-                        .absolute()
-                        .left(px(cx_dot - d * 0.5))
-                        .top(px(cy_dot - d * 0.5))
-                        .w(px(d))
-                        .h(px(d))
-                        .rounded(px(999.))
-                        .bg(if lit {
-                            t.c("shell-ink")
-                        } else {
-                            t.c("shell-line-strong")
-                        }),
-                );
-            }
-        }
-
-        col()
-            .w_full()
-            .mt(px(28.))
-            .pt(px(36.))
-            .pb(px(32.))
-            .px(px(24.))
-            .items_center()
-            .rounded(px(12.))
-            .bg(t.c("shell-card"))
-            .shadow(catalog_card_shadow(t, false))
-            .child(week_dots)
-            .child(
-                div()
-                    .mt(title_gap)
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .font_weight(ui_medium(t))
-                    .text_color(t.c("shell-strong"))
-                    .child(t.tr("No routines yet", "还没有定时任务")),
-            )
-            .child(
-                div()
-                    .mt(px(4.))
-                    .mb(button_gap)
-                    .w_full()
-                    .max_w(px(wrap))
-                    .text_center()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(t.c("shell-muted"))
-                    .child(description),
-            )
-            .child(
-                button_base(
-                    "live-rt-empty-new-btn",
-                    t.tr("New routine", "新建定时任务"),
-                    Some("PlusSignIcon"),
-                    BtnVariant::Primary,
-                    BtnSize::Md,
-                    t,
-                )
-                .h(px(28.))
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded(px(6.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.start_live_new_routine_draft(None, window, cx);
-                })),
-            )
-    }
-
-    fn render_live_examples_grid(
-        &self,
-        cols: usize,
-        scale: f32,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let examples = routine_examples();
-        let (top, bottom) = paired_insets(14., scale);
-        let mut grid = col().mt(px(EXAMPLE_GAP)).gap(px(EXAMPLE_GAP));
-        for chunk in examples.chunks(cols) {
-            let mut line = row().items_stretch().gap(px(EXAMPLE_GAP));
-            for ex in chunk {
-                let ex_id = ex.id;
-                let ex_title = t.tr(ex.name_en, ex.name_zh);
-                let perm_text = if ex.web_access {
-                    format!("{} · {}", ex.perm_level.title(t), t.tr("web", "联网"))
-                } else {
-                    ex.perm_level.title(t).to_owned()
-                };
-                let card = col()
-                    .id(gpui::SharedString::from(format!("live-rt-ex-{ex_id}")))
-                    .role(gpui::Role::Button)
-                    .aria_label(ex_title)
-                    .group("live-routine-example")
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(EXAMPLE_INSET))
-                    .pt(top)
-                    .pb(bottom)
-                    .gap(px(12.))
-                    .rounded(px(12.))
-                    .bg(t.c("shell-card"))
-                    .shadow(catalog_card_shadow(t, false))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .hover(move |s| s.shadow(catalog_card_shadow(t, true)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(found) = routine_examples().into_iter().find(|e| e.id == ex_id)
-                        {
-                            this.start_live_routine_from_example(&found, window, cx);
-                        }
-                    }))
-                    .child(
-                        row()
-                            .absolute()
-                            .right(px(14.))
-                            .top(px(14.))
-                            .h(px(20.))
-                            .gap(px(2.))
-                            .text_size(px(12.))
-                            .font_weight(ui_medium(t))
-                            .text_color(t.c("shell-ink"))
-                            .opacity(0.)
-                            .group_hover("live-routine-example", |s| s.opacity(1.))
-                            .child(t.tr("Use", "使用"))
-                            .child(icon("ArrowRight01Icon", 13., t.c("shell-ink"))),
-                    )
-                    .child(
-                        col()
-                            .gap(css_px(6., scale))
-                            .child(
-                                div()
-                                    .mr(px(48.))
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .line_height(px(20.))
-                                    .font_weight(text_medium(ex_title))
-                                    .text_color(t.c("shell-strong"))
-                                    .child(ex_title),
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .line_clamp(2)
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(t.tr(ex.prompt_en, ex.prompt_zh)),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(
-                                row()
-                                    .flex_none()
-                                    .h(px(20.))
-                                    .px(px(7.))
-                                    .gap(px(4.))
-                                    .rounded(px(999.))
-                                    .bg(t.c("shell-chip"))
-                                    .text_size(px(11.5))
-                                    .font_weight(ui_medium(t))
-                                    .text_color(t.c("shell-muted"))
-                                    .whitespace_nowrap()
-                                    .child(icon("Calendar03Icon", 12., t.c("shell-muted")))
-                                    .child(ex.schedule.display(t)),
-                            )
-                            .child(
-                                row()
-                                    .flex_none()
-                                    .h(px(20.))
-                                    .px(px(7.))
-                                    .rounded(px(999.))
-                                    .bg(t.c("shell-chip"))
-                                    .text_size(px(11.5))
-                                    .font_weight(ui_medium(t))
-                                    .text_color(t.c("shell-muted"))
-                                    .whitespace_nowrap()
-                                    .child(perm_text),
-                            ),
-                    );
-                line = line.child(card);
-            }
-            for _ in chunk.len()..cols {
-                line = line.child(div().flex_1().min_w_0().px(px(EXAMPLE_INSET)));
-            }
-            grid = grid.child(line);
-        }
-
-        col()
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .font_weight(ui_medium(t))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr("START FROM AN EXAMPLE", "从示例开始")),
-            )
-            .child(
-                div()
-                    .mx(px(2.))
-                    .mt(px(4.))
-                    .text_size(px(12.5))
-                    .line_height(css_px(18., scale))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr(
-                        "Opens New routine with these filled in. Nothing runs until you create it.",
-                        "打开填好这些的新建定时任务，创建之前什么都不运行。",
-                    )),
-            )
-            .child(grid)
-    }
-
     fn render_live_routine_row(
         &self,
         r: &WireRoutine,
-        has_top_border: bool,
+        navigation: &card::Navigation,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
         let busy = self.live_routines.is_mutating();
         let id_open = r.id.clone();
         let id_seen = r.id.clone();
-        let id_last = r.id.clone();
         let id_run = r.id.clone();
         let id_dup = r.id.clone();
         let id_toggle = r.id.clone();
@@ -1266,28 +912,7 @@ impl Workbench {
             r.name.clone()
         };
 
-        let waiting = r
-            .active_run
-            .as_ref()
-            .is_some_and(|run| run.status == "waiting");
         let has_unseen = r.unseen.total() > 0;
-        let row_bg = if waiting && r.enabled {
-            Some(t.c("tone-amber-fill"))
-        } else if r.unseen.failed > 0 && r.enabled {
-            Some(t.c("tone-red-fill"))
-        } else {
-            None
-        };
-        let left_accent = if waiting && r.enabled {
-            Some(t.c("tone-amber-dot"))
-        } else if r.unseen.failed > 0 && r.enabled {
-            Some(t.c("tone-red"))
-        } else if r.unseen.ended > 0 && r.enabled {
-            Some(t.c("control-on"))
-        } else {
-            None
-        };
-
         let badge = if let Some(active) = &r.active_run {
             let (label, tone) = match active.status.as_str() {
                 "waiting" => (t.tr("Waiting for approval", "等待审批"), PillTone::Warn),
@@ -1379,310 +1004,166 @@ impl Workbench {
         let agent_label = self.live_routines.agent_name(&r.agent_id).to_owned();
         let agent_icon = mark(&r.agent_id);
 
-        col()
-            .id(gpui::SharedString::from(format!("live-rt-row-{}", r.id)))
-            .role(gpui::Role::Button)
-            .aria_label(display_name.clone())
-            .w_full()
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(5.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-            .when(has_top_border, |el| {
-                el.border_t_1().border_color(t.c("border-subtle"))
-            })
-            .when_some(row_bg, |el, bg| el.bg(bg))
-            .when_some(left_accent, |el, ac| el.border_l_2().border_color(ac))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_live_routine_detail(&id_open, window, cx);
-            }))
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(8.))
-                            .when(!r.enabled, |el| el.opacity(0.58))
-                            .when(has_unseen && r.enabled, |el| {
-                                el.child(div().w(px(7.)).h(px(7.)).rounded(px(999.)).bg(
-                                    if r.unseen.failed > 0 {
-                                        t.c("tone-red")
-                                    } else {
-                                        t.c("control-on")
-                                    },
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(text_medium(&display_name))
-                                    .text_color(t.c("shell-strong"))
-                                    .child(display_name),
-                            )
-                            .when_some(badge, |el, b| el.child(b)),
-                    )
-                    .child(
-                        row()
-                            .flex_none()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .when(has_unseen, |el| {
-                                el.child(
-                                    button_base(
-                                        gpui::SharedString::from(format!("live-rt-read-{}", r.id)),
-                                        t.tr("Mark read", "标为已读"),
-                                        Some("Tick02Icon"),
-                                        BtnVariant::Secondary,
-                                        BtnSize::Sm,
-                                        t,
-                                    )
-                                    .when(!busy, |b| {
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.mark_live_routine_seen(&id_seen, cx);
-                                        }))
-                                    }),
-                                )
-                            })
-                            .when_some(active_session_link, |el, (rid, run_id, sid, archived)| {
-                                el.child(
-                                    button_base(
-                                        gpui::SharedString::from(format!("live-rt-ses-{}", r.id)),
-                                        t.tr("Open session", "查看会话"),
-                                        Some("ArrowUpRight01Icon"),
-                                        BtnVariant::Secondary,
-                                        BtnSize::Sm,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_live_routine_linked_session(
-                                                RoutineRunLink {
-                                                    routine_id: &rid,
-                                                    run_id: &run_id,
-                                                    session_id: &sid,
-                                                    archived,
-                                                    mark_seen: false,
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when_some(last_session_link, |el, (_rid, run_id, sid, archived)| {
-                                let rid_last = id_last.clone();
-                                el.child(
-                                    button_base(
-                                        gpui::SharedString::from(format!("live-rt-last-{}", r.id)),
-                                        if archived {
-                                            t.tr("Last run history", "查看上次历史")
-                                        } else {
-                                            t.tr("Last run", "查看上次")
-                                        },
-                                        Some("ArrowUpRight01Icon"),
-                                        BtnVariant::Secondary,
-                                        BtnSize::Sm,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_live_routine_linked_session(
-                                                RoutineRunLink {
-                                                    routine_id: &rid_last,
-                                                    run_id: &run_id,
-                                                    session_id: &sid,
-                                                    archived,
-                                                    mark_seen: true,
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .map(|el| {
-                                if let Some((rid, run_id)) = active_cancel {
-                                    el.child(
-                                        button_base(
-                                            gpui::SharedString::from(format!(
-                                                "live-rt-stop-{}",
-                                                r.id
-                                            )),
-                                            t.tr("Stop", "停止"),
-                                            Some("StopCircleIcon"),
-                                            BtnVariant::Danger,
-                                            BtnSize::Sm,
-                                            t,
-                                        )
-                                        .when(!busy, |b| {
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.cancel_live_routine_run(&rid, &run_id, cx);
-                                            }))
-                                        }),
-                                    )
-                                } else {
-                                    el.child(
-                                        button_base(
-                                            gpui::SharedString::from(format!(
-                                                "live-rt-run-{}",
-                                                r.id
-                                            )),
-                                            t.tr("Run now", "立即运行"),
-                                            Some("PlayIcon"),
-                                            BtnVariant::Secondary,
-                                            BtnSize::Sm,
-                                            t,
-                                        )
-                                        .when(!busy, |b| {
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.run_live_routine_now(&id_run, cx);
-                                            }))
-                                        }),
-                                    )
-                                }
-                            })
-                            .child(
-                                button_base(
-                                    gpui::SharedString::from(format!("live-rt-dup-{}", r.id)),
-                                    t.tr("Duplicate", "复制"),
-                                    Some("Copy01Icon"),
-                                    BtnVariant::Secondary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.start_live_new_routine_draft(
-                                            Some(&id_dup),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                toggle_switch(
-                                    gpui::SharedString::from(format!("live-rt-sw-{}", r.id)),
-                                    r.enabled,
-                                    t,
-                                )
-                                .when(!busy, |sw| {
-                                    sw.on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_live_routine(&id_toggle, next_enabled, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                button_base(
-                                    gpui::SharedString::from(format!("live-rt-del-{}", r.id)),
-                                    t.tr("Delete…", "删除…"),
-                                    Some("Delete02Icon"),
-                                    BtnVariant::Ghost,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .when(!busy, |b| {
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.prompt_live_delete_routine(&id_del, cx);
-                                    }))
-                                }),
-                            ),
-                    ),
+        let mut actions = Vec::new();
+        if has_unseen {
+            actions.push(
+                Action::new(
+                    t.tr("Mark read", "标为已读"),
+                    "Tick02Icon",
+                    move |this, _, cx| this.mark_live_routine_seen(&id_seen, cx),
+                )
+                .disabled(busy),
+            );
+        }
+        let session =
+            active_session_link
+                .or(last_session_link)
+                .map(|(rid, run_id, sid, archived)| {
+                    let mark_seen = r.active_run.is_none();
+                    let label = if !mark_seen {
+                        t.tr("Open session", "查看会话")
+                    } else if archived {
+                        t.tr("Last run history", "查看上次历史")
+                    } else {
+                        t.tr("Last run", "查看上次")
+                    };
+                    Action::new(label, "ArrowUpRight01Icon", move |this, window, cx| {
+                        this.open_live_routine_linked_session(
+                            RoutineRunLink {
+                                routine_id: &rid,
+                                run_id: &run_id,
+                                session_id: &sid,
+                                archived,
+                                mark_seen,
+                            },
+                            window,
+                            cx,
+                        );
+                    })
+                });
+        let main = if let Some((rid, run_id)) = active_cancel {
+            let stop = Action::new(
+                t.tr("Stop", "停止"),
+                "StopCircleIcon",
+                move |this, _, cx| this.cancel_live_routine_run(&rid, &run_id, cx),
             )
-            .child(
-                col()
-                    .gap(px(4.))
-                    .when(!r.enabled, |el| el.opacity(0.58))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(r.prompt.clone()),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(t.c("text-secondary"))
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(icon("Calendar03Icon", 13., t.c("text-tertiary")))
-                                    .child(r.schedule.display(t)),
-                            )
-                            .child("·")
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(icon("FolderMark", 13., t.c("text-tertiary")))
-                                    .child(r.project_name.clone().unwrap_or_else(|| {
-                                        t.tr("No project", "无项目").to_owned()
-                                    })),
-                            )
-                            .child("·")
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(icon(agent_icon, 13., t.c("shell-ink")))
-                                    .child(agent_label),
-                            )
-                            .when_some(r.bot_id.as_ref(), |el, bot_id| {
-                                let bot_label = self.live_bot_display_name(bot_id);
-                                let filter_bid = bot_id.clone();
-                                el.child("·").child(
-                                    row()
-                                        .id(gpui::SharedString::from(format!(
-                                            "live-rt-row-bot-{}",
-                                            r.id
-                                        )))
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(t.c("bg-subtle"))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.c("bg-hover")))
-                                        .text_color(t.c("shell-ink"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_live_routines_for_bot(
-                                                filter_bid.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(format!("Bot · {bot_label}")),
-                                )
-                            })
-                            .when_some(last_run_summary, |el, last| {
-                                el.child("·")
-                                    .child(div().text_color(t.c("text-tertiary")).child(last))
-                            })
-                            .child("·")
-                            .child(div().text_color(t.c("text-tertiary")).child(status_summary)),
-                    ),
+            .disabled(busy);
+            if let Some(view) = session {
+                actions.push(stop);
+                view
+            } else {
+                stop
+            }
+        } else {
+            actions.extend(session);
+            Action::new(
+                t.tr("Run now", "立即运行"),
+                "PlayIcon",
+                move |this, _, cx| this.run_live_routine_now(&id_run, cx),
             )
+            .disabled(busy)
+        };
+        actions.push(Action::new(
+            t.tr("Duplicate", "复制"),
+            "Copy01Icon",
+            move |this, window, cx| this.start_live_new_routine_draft(Some(&id_dup), window, cx),
+        ));
+        actions.push(
+            Action::new(
+                t.tr("Delete…", "删除…"),
+                "Delete02Icon",
+                move |this, _, cx| this.prompt_live_delete_routine(&id_del, cx),
+            )
+            .disabled(busy),
+        );
+        let owner = if let Some(bot_id) = r.bot_id.clone() {
+            let label = self.live_bot_display_name(&bot_id);
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "live-rt-row-bot-{}",
+                    r.id
+                )))
+                .role(gpui::Role::Button)
+                .min_w_0()
+                .truncate()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .font_weight(text_medium(&label))
+                .hover(|s| s.text_color(t.c("control-on")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_live_routines_for_bot(bot_id.clone(), window, cx);
+                }))
+                .child(label)
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(text_medium(&agent_label))
+                .child(agent_label)
+                .into_any_element()
+        };
+        let project = if r.bot_id.is_some() {
+            r.project_name.clone()
+        } else {
+            Some(
+                r.project_name
+                    .clone()
+                    .unwrap_or_else(|| t.tr("No project", "无项目").to_owned()),
+            )
+        };
+        let last = r.active_run.as_ref().or(r.last_run.as_ref()).map(|run| {
+            let when = run
+                .ended_at
+                .or(run.started_at)
+                .map(|stamp| format_timestamp_short(stamp, t));
+            let title =
+                last_run_summary.unwrap_or_else(|| t.tr("Current run", "本次运行").to_owned());
+            let title = when
+                .map(|stamp| format!("{title} · {stamp}"))
+                .unwrap_or(title);
+            let summary = run
+                .summary
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| r.prompt.clone());
+            (title, summary)
+        });
+        card::Card {
+            id: format!("live-rt-row-{}", r.id),
+            name: display_name,
+            prompt: r.prompt.clone(),
+            mark: agent_icon,
+            owner,
+            project,
+            enabled: r.enabled,
+            schedule: r.schedule.display(t),
+            next: status_summary,
+            last,
+            badge,
+            toggle: crate::settings::controls::switch_base(
+                t,
+                gpui::SharedString::from(format!("live-rt-sw-{}", r.id)),
+                r.enabled,
+                busy,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !busy {
+                    this.toggle_live_routine(&id_toggle, next_enabled, cx);
+                }
+            })),
+            open: Action::new(
+                t.tr("Open", "打开"),
+                "ArrowUpRight01Icon",
+                move |this, window, cx| this.open_live_routine_detail(&id_open, window, cx),
+            ),
+            main,
+            actions,
+        }
+        .render(t, navigation, window, cx)
     }
 
     fn render_live_routine_editor(

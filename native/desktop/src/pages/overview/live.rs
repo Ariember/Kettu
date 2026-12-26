@@ -31,7 +31,7 @@ use crate::{
     keys::matches_binding,
     pages::kit::{
         action_btn, agent_display_name, chip_btn, empty_card, is_live_session, kbd_cap,
-        kettu_checkbox, mix, pill_badge, seg_btn, seg_track, status_dot, surface_card,
+        kettu_checkbox, mix, pill_badge, status_dot, surface_card,
     },
     reminders_live::{
         LastReplyState, ReminderHow, SessionReminder, available_presets, format_relative_ago,
@@ -744,8 +744,12 @@ impl Workbench {
         } else {
             0
         };
-        let topbar_layout =
-            resolve_topbar_layout(width, t.zh, active_tab == OverviewTab::Review, bulk_count);
+        let topbar_layout = resolve_topbar_layout(
+            width / t.ui_scale().max(1.),
+            t.zh,
+            active_tab == OverviewTab::Review,
+            bulk_count,
+        );
         let body_height = (height - topbar_layout.height()).max(0.0);
 
         let topbar = self.render_live_overview_topbar(
@@ -819,56 +823,19 @@ impl Workbench {
         let reports_count = self.live_inbox.archivable_reports_count();
         let busy = self.live_inbox.bulk_busy();
 
-        let tabs = seg_track(t)
-            .flex_none()
-            .child(
-                seg_btn(
-                    "ov-tab-review",
-                    t.tr("Needs review", "待评审"),
-                    (pending_count > 0).then_some(pending_count),
-                    active_tab == OverviewTab::Review,
-                    t,
-                )
-                .flex_none()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.overview.tab = Some(OverviewTab::Review);
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "ov-tab-panorama",
-                    t.tr("Panorama", "全景"),
-                    None,
-                    active_tab == OverviewTab::Panorama,
-                    t,
-                )
-                .flex_none()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.overview.tab = Some(OverviewTab::Panorama);
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "ov-tab-done",
-                    t.tr("Resolved", "已处理"),
-                    (resolved_count > 0).then_some(resolved_count),
-                    active_tab == OverviewTab::Done,
-                    t,
-                )
-                .flex_none()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.overview.tab = Some(OverviewTab::Done);
-                    cx.notify();
-                })),
-            );
+        let tabs = self.render_overview_tabs(
+            active_tab,
+            pending_count,
+            resolved_count,
+            layout.mode == TopbarMode::Stacked,
+            cx,
+        );
 
         let title = div()
             .truncate()
-            .text_size(px(14.0))
-            .line_height(px(20.0))
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(14. * t.ui_scale()))
+            .line_height(px(20. * t.ui_scale()))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(t.c("fill-ink"))
             .child(t.tr("Overview", "总览"));
 
@@ -938,6 +905,11 @@ impl Workbench {
         right = right.child(
             row()
                 .id("ov-refresh-btn")
+                .role(gpui::Role::Button)
+                .aria_label(t.tr("Refresh", "刷新"))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(t.c("bg-selected")))
                 .flex_none()
                 .justify_center()
                 .w(px(28.0))
@@ -948,15 +920,7 @@ impl Workbench {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.refresh_live_overview_sources(cx);
                 }))
-                .child(icon(
-                    "ArrowReloadHorizontalIcon",
-                    14.5,
-                    if refreshing {
-                        t.c("info")
-                    } else {
-                        t.c("text-secondary")
-                    },
-                )),
+                .child(super::refresh_mark(refreshing, t)),
         );
 
         match layout.mode {
@@ -3440,6 +3404,7 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let narrow = width < 720.0;
+        let card_w = super::pulse_width(width, narrow, t);
         let banner = self.render_live_status_banner(cx);
         let live_indices = self.live_session_indices();
         let waiting_sessions: HashSet<&str> = live_indices
@@ -3515,26 +3480,28 @@ impl Workbench {
             pulse_card(
                 PulseSpec {
                     id: "ov-pulse-inbox",
+                    interactive: false,
                     label: t.tr("Agent inbox", "收件箱"),
                     figure: "—".to_owned(),
                     unit: None,
                     hint: t.tr("Host disconnected", "主机已断开"),
                     dot: Some(t.c("danger")),
                 },
-                narrow,
+                card_w,
                 t,
             )
         } else if !self.live_inbox.loaded() && self.live_inbox.error().is_some() {
             pulse_card(
                 PulseSpec {
                     id: "ov-pulse-inbox",
+                    interactive: true,
                     label: t.tr("Agent inbox", "收件箱"),
                     figure: "!".to_owned(),
                     unit: None,
                     hint: t.tr("Load failed · Click to retry", "加载失败 · 点击重试"),
                     dot: Some(t.c("danger")),
                 },
-                narrow,
+                card_w,
                 t,
             )
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3544,19 +3511,21 @@ impl Workbench {
             pulse_card(
                 PulseSpec {
                     id: "ov-pulse-inbox",
+                    interactive: false,
                     label: t.tr("Agent inbox", "收件箱"),
                     figure: "…".to_owned(),
                     unit: None,
                     hint: t.tr("Syncing local host…", "正在同步本机主机…"),
                     dot: Some(t.c("info")),
                 },
-                narrow,
+                card_w,
                 t,
             )
         } else {
             pulse_card(
                 PulseSpec {
                     id: "ov-pulse-inbox",
+                    interactive: true,
                     label: t.tr("Agent inbox", "收件箱"),
                     figure: open_inbox.len().to_string(),
                     unit: Some(t.tr("open items", "条待处理")),
@@ -3573,7 +3542,7 @@ impl Workbench {
                         t.c("thread-done")
                     }),
                 },
-                narrow,
+                card_w,
                 t,
             )
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3590,6 +3559,7 @@ impl Workbench {
                 pulse_card(
                     PulseSpec {
                         id: "ov-pulse-review",
+                        interactive: true,
                         label: t.tr("Needs review", "待评审"),
                         figure: pending_count.to_string(),
                         unit: Some(t.tr("items waiting", "项待拍板")),
@@ -3604,7 +3574,7 @@ impl Workbench {
                             t.c("attention-dot")
                         }),
                     },
-                    narrow,
+                    card_w,
                     t,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3612,54 +3582,61 @@ impl Workbench {
                     cx.notify();
                 })),
             )
-            .child(pulse_card(
-                PulseSpec {
-                    id: "ov-pulse-running",
-                    label: t.tr("Running now", "正在并行"),
-                    figure: if running_total == 0 && tasks_loading_init {
-                        "…".to_owned()
-                    } else {
-                        running_total.to_string()
+            .child(
+                pulse_card(
+                    PulseSpec {
+                        id: "ov-pulse-running",
+                        interactive: true,
+                        label: t.tr("Running now", "正在并行"),
+                        figure: if running_total == 0 && tasks_loading_init {
+                            "…".to_owned()
+                        } else {
+                            running_total.to_string()
+                        },
+                        unit: Some(t.tr("active jobs", "个作业")),
+                        hint: if running_total == 0 && tasks_loading_init {
+                            t.tr("Syncing running tasks…", "正在同步运行中的任务…")
+                        } else if running_total == 0 && tasks_init_err.is_some() {
+                            t.tr(
+                                "Tasks unavailable · Retry above",
+                                "任务加载失败 · 请在上方重试",
+                            )
+                        } else if running_total == 0 {
+                            t.tr(
+                                "All agents, Bots, and tasks are idle",
+                                "智能体、Bot 与任务当前均空闲",
+                            )
+                        } else if !running_bot_jobs.is_empty() && !running_routines.is_empty() {
+                            t.tr("Bots and routines running", "Bot 与定时任务正在并行")
+                        } else if !running_bot_jobs.is_empty() {
+                            t.tr("Bot work jobs in progress", "Bot 工作任务正在执行")
+                        } else if !running_routines.is_empty() {
+                            t.tr("Scheduled routines in progress", "定时任务正在运行")
+                        } else if !running_tasks.is_empty() && !running_indices.is_empty() {
+                            t.tr(
+                                "Sessions and workflow tasks active",
+                                "会话与工作流任务正在并行",
+                            )
+                        } else if !running_tasks.is_empty() {
+                            t.tr("Workflow tasks in progress", "工作流任务正在运行")
+                        } else {
+                            t.tr("Streaming turns in progress", "后台对话轮次正在运行")
+                        },
+                        dot: (running_total > 0).then_some(t.c("info")),
                     },
-                    unit: Some(t.tr("active jobs", "个作业")),
-                    hint: if running_total == 0 && tasks_loading_init {
-                        t.tr("Syncing running tasks…", "正在同步运行中的任务…")
-                    } else if running_total == 0 && tasks_init_err.is_some() {
-                        t.tr(
-                            "Tasks unavailable · Retry above",
-                            "任务加载失败 · 请在上方重试",
-                        )
-                    } else if running_total == 0 {
-                        t.tr(
-                            "All agents, Bots, and tasks are idle",
-                            "智能体、Bot 与任务当前均空闲",
-                        )
-                    } else if !running_bot_jobs.is_empty() && !running_routines.is_empty() {
-                        t.tr("Bots and routines running", "Bot 与定时任务正在并行")
-                    } else if !running_bot_jobs.is_empty() {
-                        t.tr("Bot work jobs in progress", "Bot 工作任务正在执行")
-                    } else if !running_routines.is_empty() {
-                        t.tr("Scheduled routines in progress", "定时任务正在运行")
-                    } else if !running_tasks.is_empty() && !running_indices.is_empty() {
-                        t.tr(
-                            "Sessions and workflow tasks active",
-                            "会话与工作流任务正在并行",
-                        )
-                    } else if !running_tasks.is_empty() {
-                        t.tr("Workflow tasks in progress", "工作流任务正在运行")
-                    } else {
-                        t.tr("Streaming turns in progress", "后台对话轮次正在运行")
-                    },
-                    dot: None,
-                },
-                narrow,
-                t,
-            ))
+                    card_w,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pages.overview.panorama.reveal(window, cx, this.theme);
+                })),
+            )
             .child(inbox_card)
             .child(
                 pulse_card(
                     PulseSpec {
                         id: "ov-pulse-quota",
+                        interactive: true,
                         label: t.tr("Quota level", "额度水位"),
                         figure: max_quota.map_or_else(
                             || "—".to_owned(),
@@ -3679,7 +3656,7 @@ impl Workbench {
                         },
                         dot: None,
                     },
-                    narrow,
+                    card_w,
                     t,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -4509,29 +4486,22 @@ impl Workbench {
             .min_h_0()
             .when_some(banner, |el, b| el.child(b))
             .child(
-                div()
-                    .id("ov-pano-scroll")
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px(if narrow { px(16.0) } else { px(32.0) })
-                    .pt(if narrow { px(16.0) } else { px(22.0) })
-                    .pb(px(48.0))
-                    .child(
-                        col()
-                            .w_full()
-                            .max_w(px(1040.0))
-                            .mx_auto()
-                            .gap(px(24.0))
-                            .child(pulse_row)
-                            .child(running_section)
-                            .when_some(upcoming_reminders_section, |el, sec| el.child(sec))
-                            .when_some(bots_section, |el, sec| el.child(sec))
-                            .when_some(swarm_section, |el, sec| el.child(sec))
-                            .child(recent_section)
-                            .when_some(plugin_cards, |el, cards| el.child(cards)),
-                    ),
+                self.pages.overview.panorama.body(
+                    col()
+                        .w_full()
+                        .max_w(px(1040.0))
+                        .mx_auto()
+                        .gap(px(24.0))
+                        .child(pulse_row)
+                        .child(running_section)
+                        .when_some(upcoming_reminders_section, |el, sec| el.child(sec))
+                        .when_some(bots_section, |el, sec| el.child(sec))
+                        .when_some(swarm_section, |el, sec| el.child(sec))
+                        .child(recent_section)
+                        .when_some(plugin_cards, |el, cards| el.child(cards)),
+                    narrow,
+                    t,
+                ),
             )
             .into_any_element()
     }

@@ -8,7 +8,7 @@ mod google;
 mod harness_settings;
 mod keys;
 pub(crate) use keys::KeyDialog;
-mod models;
+pub(super) mod models;
 mod providers_panel;
 mod proxy;
 mod signin;
@@ -105,7 +105,6 @@ struct AgentViewItem {
     task_state: Option<String>,
     task_method: Option<String>,
     task_has_error: bool,
-    can_be_light_task: bool,
     preview_model_idx: Option<usize>,
     preview_compact_pct: Option<u8>,
 }
@@ -168,7 +167,6 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
             task_state: a.task_state.clone(),
             task_method: a.task_method.clone(),
             task_has_error: a.task_has_error,
-            can_be_light_task: a.can_be_light_task,
             preview_model_idx: None,
             preview_compact_pct: None,
         }
@@ -337,7 +335,6 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
         task_state: None,
         task_method: None,
         task_has_error: false,
-        can_be_light_task: !p.disabled,
         preview_model_idx: Some(p.model_idx),
         preview_compact_pct: Some(p.autocompact_pct),
     }
@@ -940,7 +937,7 @@ fn render_agents_common(
         return render_agent_detail_page(this, live, &agent_id, agents, window, cx);
     }
 
-    models::prepare(this, live, cx);
+    models::prepare(this, models::Target::Light, cx);
     let t = this.theme;
     let flashed = this.settings.row_state();
     let open_menu = this.settings.open_menu;
@@ -1381,16 +1378,10 @@ fn render_agents_common(
             false,
             t.setting("general.lightModel.name"),
             Some(t.setting("general.lightModel.description")),
-            models::trigger(this, models::Target::Light, agents, cx),
+            models::trigger(this, models::Target::Light, cx),
         ))
         .when(open_menu == Some("menu-light-model"), |el| {
-            el.child(models::menu(
-                this,
-                models::Target::Light,
-                agents,
-                window,
-                cx,
-            ))
+            el.child(models::menu(this, models::Target::Light, window, cx))
         });
 
     let idle_card = render_idle_card(this, idle_release, cx);

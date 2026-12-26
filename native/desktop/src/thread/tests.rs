@@ -182,6 +182,39 @@ fn inline_code_pad_bytes_are_stripped_and_cjk_word_bounds_stay_utf8_safe() {
 }
 
 #[test]
+fn folded_quote_drag_and_multi_click_stop_at_the_visible_utf8_boundary() {
+    let node = SelectableId {
+        msg_ix: 2,
+        seg_ix: 0,
+    };
+    let visible = "first\nsecond\nthird\n中文";
+    let full = format!("{visible}隐藏\nlast");
+    let mut sel = SelectionState {
+        painted: vec![PaintedSegment {
+            node,
+            bounds: Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            layout: super::selection::Layout::Plain(StyledText::new(full.clone()).layout().clone()),
+            raw_text: full.clone().into(),
+            visible_end: visible.len(),
+            pad_bytes: Arc::from([]),
+            links: Arc::from([]),
+        }],
+        ..Default::default()
+    };
+    let below = point(px(34.), px(102.));
+    assert!(sel.hit_point(below, false).is_none());
+    let end = sel.hit_point(below, true).unwrap();
+    assert_eq!(end.byte_ix, visible.len());
+    sel.select_word_at(end);
+    assert_eq!(sel.extract_selected_text(&[]), "中文");
+    sel.select_segment_at(end);
+    assert_eq!(sel.extract_selected_text(&[]), visible);
+    sel.painted[0].visible_end = full.len();
+    sel.select_segment_at(end);
+    assert_eq!(sel.extract_selected_text(&[]), full);
+}
+
+#[test]
 fn selection_pill_anchor_clamps_to_viewport_and_hides_when_scrolled_out() {
     let node = |msg_ix| SelectableId { msg_ix, seg_ix: 0 };
     let layout = StyledText::new("visible middle").layout().clone();
@@ -200,6 +233,7 @@ fn selection_pill_anchor_clamps_to_viewport_and_hides_when_scrolled_out() {
             bounds: Bounds::new(point(px(40.0), px(180.0)), size(px(300.0), px(40.0))),
             layout: super::selection::Layout::Plain(layout),
             raw_text: "visible middle".into(),
+            visible_end: "visible middle".len(),
             pad_bytes: Arc::from([]),
             links: Arc::from([]),
         }],
@@ -286,25 +320,30 @@ fn thinking_mode_auto_expand_tools_and_empty_tool_honesty() {
 
 #[test]
 fn tool_jump_reserves_the_header_at_fractional_scale() {
-    let height = super::cards::TOOL_GROUP_STICKY_HEIGHT;
-    assert_eq!(
-        super::reveal_adjustment(px(-0.000015259)),
-        Some(px(-height))
-    );
-    assert_eq!(super::reveal_adjustment(px(0.)), Some(px(-height)));
-    assert_eq!(super::reveal_adjustment(px(7.)), Some(px(7. - height)));
-    assert_eq!(super::reveal_adjustment(px(height)), None);
-    assert_eq!(super::reveal_adjustment(px(-1.)), None);
+    for (scale, height) in [(1., 32.), (1.25, 40.), (1.5, 48.)] {
+        let header = px(super::cards::ToolMetrics::new(scale).header);
+        assert_eq!(header, px(height));
+        let adjust = |offset| super::reveal_adjustment(px(offset), header);
+        assert_eq!(adjust(-0.000015259), Some(px(-height)));
+        assert_eq!(adjust(0.), Some(px(-height)));
+        assert_eq!(adjust(7.), Some(px(7. - height)));
+        assert_eq!(adjust(height), None);
+        assert_eq!(adjust(-1.), None);
+    }
 }
 
 #[test]
 fn sticky_header_moves_out_with_its_group() {
-    let height = super::cards::TOOL_GROUP_STICKY_HEIGHT;
-    assert_eq!(super::sticky_offset(None), Some(px(0.)));
-    assert_eq!(super::sticky_offset(Some(px(160.))), Some(px(0.)));
-    assert_eq!(super::sticky_offset(Some(px(height - 7.))), Some(px(-7.)));
-    assert_eq!(super::sticky_offset(Some(px(0.))), None);
-    assert_eq!(super::sticky_offset(Some(px(-20.))), None);
+    for (scale, height, footer) in [(1., 32., 37.), (1.5, 48., 51.)] {
+        let metrics = super::cards::ToolMetrics::new(scale);
+        assert_eq!(metrics.footer(), footer);
+        let offset = |remaining| super::sticky_offset(remaining, px(metrics.header));
+        assert_eq!(offset(None), Some(px(0.)));
+        assert_eq!(offset(Some(px(160.))), Some(px(0.)));
+        assert_eq!(offset(Some(px(height - 7.))), Some(px(-7.)));
+        assert_eq!(offset(Some(px(0.))), None);
+        assert_eq!(offset(Some(px(-20.))), None);
+    }
 }
 
 #[test]
@@ -709,6 +748,7 @@ fn selection_overlay_origin_centers_flips_and_clamps_in_narrow_viewports() {
                 bounds: Bounds::new(point(px(0.0), px(120.0)), size(px(100.0), px(20.0))),
                 layout: super::selection::Layout::Plain(layout.clone()),
                 raw_text: "第一条".into(),
+                visible_end: "第一条".len(),
                 pad_bytes: Arc::from([]),
                 links: Arc::from([]),
             },
@@ -720,6 +760,7 @@ fn selection_overlay_origin_centers_flips_and_clamps_in_narrow_viewports() {
                 bounds: Bounds::new(point(px(0.0), px(160.0)), size(px(100.0), px(20.0))),
                 layout: super::selection::Layout::Plain(layout),
                 raw_text: "第二条".into(),
+                visible_end: "第二条".len(),
                 pad_bytes: Arc::from([]),
                 links: Arc::from([]),
             },

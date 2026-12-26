@@ -1,16 +1,20 @@
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, BoxShadow, ElementId, FocusHandle, Font,
     FontFallbacks, FontWeight, Hsla, KeyDownEvent, MouseButton, ObjectFit, PathBuilder, Pixels,
-    Point, SharedString, Transformation, Window, canvas, div, ease_out_quint, img,
-    linear_color_stop, linear_gradient, point, prelude::*, px, radians, relative,
+    Point, SharedString, Transformation, Window, canvas, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, radians, relative,
 };
 
 use crate::{
     Workbench,
     settings::LanguagePref,
-    ui::{Theme, col, icon, row},
+    shell::glide::bezier,
+    ui::{Theme, col, icon, motion::Translate, row, test_target},
 };
 
 mod live;
@@ -54,6 +58,28 @@ const FOOT_Y: f32 = 702.0;
 const NARROW_W: f32 = 820.0;
 const TITLE_BAR_H: f32 = 40.0;
 const CHOICE_RADIUS: f32 = 18.0;
+const EXIT: Duration = Duration::from_millis(440);
+const OUT_QUART: [f32; 4] = [0.165, 0.84, 0.44, 1.];
+
+#[derive(Clone, Copy)]
+struct ExitFrame {
+    left_offset: f32,
+    left_opacity: f32,
+    stage_opacity: f32,
+    opacity: f32,
+}
+
+impl ExitFrame {
+    fn at(elapsed_ms: f32) -> Self {
+        let ease = |p| bezier(p, [0.25, 0.1, 0.25, 1.]);
+        Self {
+            left_offset: -24. * bezier(elapsed_ms / 260., [0.22, 1., 0.36, 1.]),
+            left_opacity: 1. - ease(elapsed_ms / 200.),
+            stage_opacity: 1. - ease((elapsed_ms - 60.) / 320.),
+            opacity: 1. - bezier((elapsed_ms - 140.) / 300., OUT_QUART),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Step {
@@ -214,13 +240,14 @@ pub(crate) struct Onboarding {
     choice_seq: u64,
     step_seq: u64,
     lang_mode: LanguagePref,
-    lang_open: bool,
+    lang_cursor: Option<LanguagePref>,
     system_zh: Option<bool>,
     sign_in_notice: bool,
     guide_notice: Option<(&'static str, &'static str)>,
-    leaving: bool,
+    leaving: Option<Instant>,
     leave_task: Option<gpui::Task<()>>,
     focus_handle: Option<FocusHandle>,
+    welcome_action: Option<FocusHandle>,
     needs_focus: bool,
     agents: Vec<AgentKind>,
     scanning: bool,
@@ -228,6 +255,10 @@ pub(crate) struct Onboarding {
 }
 
 impl Onboarding {
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
     pub(crate) fn is_live_first_run(&self) -> bool {
         self.live_first_run
     }
@@ -256,13 +287,14 @@ impl Default for Onboarding {
             choice_seq: 0,
             step_seq: 0,
             lang_mode: LanguagePref::System,
-            lang_open: false,
+            lang_cursor: None,
             system_zh: None,
             sign_in_notice: false,
             guide_notice: None,
-            leaving: false,
+            leaving: None,
             leave_task: None,
             focus_handle: None,
+            welcome_action: None,
             needs_focus: true,
             agents: Vec::new(),
             scanning: false,
@@ -296,15 +328,26 @@ impl Workbench {
             .focus_handle
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
+        let welcome = ob
+            .welcome_action
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         if ob.needs_focus {
             ob.needs_focus = false;
-            window.focus(&focus, cx);
+            window.focus(
+                if ob.step == Step::Welcome {
+                    &welcome
+                } else {
+                    &focus
+                },
+                cx,
+            );
         }
 
         let step = ob.step;
         let step_seq = ob.step_seq;
         let leaving = ob.leaving;
-        let lang_open = ob.lang_open;
+        let lang_open = ob.lang_cursor.is_some();
         let live_first_run = ob.live_first_run;
         let reduce_motion = t.reduce_motion || cx.reduce_motion();
 
@@ -322,30 +365,42 @@ impl Workbench {
             }
         };
 
-        let animated_step: AnyElement = if reduce_motion {
+        let animated_step: AnyElement = if reduce_motion || step_seq == 0 {
             div()
                 .absolute()
                 .inset_0()
                 .child(step_view)
                 .into_any_element()
         } else {
-            div()
-                .absolute()
-                .inset_0()
-                .child(step_view)
-                .with_animation(
-                    ElementId::NamedInteger("kob-step-rise".into(), step_seq),
-                    Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
-                    |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
-                )
-                .into_any_element()
+            Translate {
+                offset: Default::default(),
+                child: step_view,
+            }
+            .with_animation(
+                ElementId::NamedInteger("kob-step-rise".into(), step_seq),
+                Animation::new(Duration::from_millis(320)),
+                |mut el, p| {
+                    let progress = bezier(p, [0.22, 1., 0.36, 1.]);
+                    el.offset.y = px(4. * (1. - progress));
+                    el.child = div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(progress)
+                        .child(el.child)
+                        .into_any_element();
+                    el
+                },
+            )
+            .into_any_element()
         };
 
         let root = div()
             .id("kob-root")
+            .role(gpui::Role::Dialog)
+            .aria_label(t.tr("Set up Kettu", "设置 Kettu"))
             .track_focus(&focus)
             .key_context("Onboarding")
-            .on_key_down(cx.listener(Self::on_onboarding_key_down))
+            .capture_key_down(cx.listener(Self::on_onboarding_key_down))
             .relative()
             .w(px(width))
             .h(px(height))
@@ -359,13 +414,16 @@ impl Workbench {
                 el.child(self.render_language_overlay(width, cx))
             });
 
-        if leaving && !reduce_motion {
-            root.with_animation(
-                "kob-leaving",
-                Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity((1.0 - delta).clamp(0.0, 1.0)),
-            )
-            .into_any_element()
+        if let Some(start) = leaving
+            && !reduce_motion
+        {
+            let frame = ExitFrame::at(start.elapsed().as_secs_f32() * 1000.);
+            if frame.opacity > 0. {
+                window.request_animation_frame();
+            }
+            root.opacity(frame.opacity)
+                .child(div().absolute().inset_0().occlude())
+                .into_any_element()
         } else {
             root.into_any_element()
         }
@@ -375,12 +433,12 @@ impl Workbench {
         let Some(ob) = self.onboarding.as_mut() else {
             return;
         };
-        if ob.leaving {
+        if ob.leaving.is_some() || ob.step == next {
             return;
         }
         ob.step = next;
         ob.step_seq = ob.step_seq.wrapping_add(1);
-        ob.lang_open = false;
+        ob.lang_cursor = None;
         if next != Step::SignIn {
             ob.sign_in_notice = false;
         }
@@ -393,7 +451,7 @@ impl Workbench {
         let Some(ob) = self.onboarding.as_mut() else {
             return;
         };
-        if ob.leaving || ob.choice == Some(next) {
+        if ob.leaving.is_some() || ob.choice == Some(next) {
             return;
         }
         let was_self = ob.choice == Some(Choice::SelfHosted);
@@ -418,7 +476,6 @@ impl Workbench {
     fn select_onboarding_language(
         &mut self,
         mode: LanguagePref,
-        keep_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -426,15 +483,13 @@ impl Workbench {
             let Some(ob) = self.onboarding.as_mut() else {
                 return;
             };
-            if ob.leaving {
+            if ob.leaving.is_some() {
                 return;
             }
             let sys_zh = ob.system_zh.unwrap_or(self.theme.zh);
             ob.lang_mode = mode;
-            ob.lang_open = keep_open;
-            if !keep_open {
-                ob.needs_focus = true;
-            }
+            ob.lang_cursor = None;
+            ob.needs_focus = true;
             mode.is_zh(sys_zh)
         };
         if self.theme.zh != target_zh {
@@ -458,7 +513,7 @@ impl Workbench {
 
     fn trigger_browser_sign_in_notice(&mut self, cx: &mut Context<Self>) {
         if let Some(ob) = self.onboarding.as_mut() {
-            if ob.leaving {
+            if ob.leaving.is_some() {
                 return;
             }
             ob.sign_in_notice = true;
@@ -478,7 +533,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(ob) = self.onboarding.as_mut() {
-            if ob.leaving {
+            if ob.leaving.is_some() {
                 return;
             }
             ob.guide_notice = Some((en, zh));
@@ -492,19 +547,17 @@ impl Workbench {
         let Some(ob) = self.onboarding.as_mut() else {
             return;
         };
-        if ob.leaving {
+        if ob.leaving.is_some() {
             return;
         }
-        ob.lang_open = false;
+        ob.lang_cursor = None;
         if reduce_motion {
             self.finish_onboarding(window, cx);
             return;
         }
-        ob.leaving = true;
+        ob.leaving = Some(Instant::now());
         let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(240))
-                .await;
+            cx.background_executor().timer(EXIT).await;
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.finish_onboarding(window, cx);
@@ -529,43 +582,73 @@ impl Workbench {
         let Some(ob) = self.onboarding.as_ref() else {
             return;
         };
-        if ob.leaving {
+        if ob.leaving.is_some() {
             return;
         }
         let key = event.keystroke.key.as_str();
         let step = ob.step;
-        let lang_open = ob.lang_open;
-        let lang_mode = ob.lang_mode;
         let choice = ob.choice;
         let sign_in_notice = ob.sign_in_notice;
         let live_first_run = ob.live_first_run;
+        let focused = ob.focus_handle.clone();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
 
-        if lang_open && step == Step::Welcome {
-            match key {
-                "escape" | "enter" | "space" => {
-                    if let Some(ob) = self.onboarding.as_mut() {
-                        ob.lang_open = false;
-                        cx.notify();
-                    }
+        if let Some(cursor) = ob.lang_cursor
+            && step == Step::Welcome
+        {
+            let select = match key {
+                "enter" | "space" => {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    self.select_onboarding_language(cursor, window, cx);
+                    return;
                 }
-                "up" | "arrowup" => {
-                    let prev = match lang_mode {
-                        LanguagePref::System => LanguagePref::Chinese,
-                        LanguagePref::English => LanguagePref::System,
-                        LanguagePref::Chinese => LanguagePref::English,
-                    };
-                    self.select_onboarding_language(prev, true, window, cx);
-                }
-                "down" | "arrowdown" => {
-                    let next = match lang_mode {
-                        LanguagePref::System => LanguagePref::English,
-                        LanguagePref::English => LanguagePref::Chinese,
-                        LanguagePref::Chinese => LanguagePref::System,
-                    };
-                    self.select_onboarding_language(next, true, window, cx);
-                }
-                _ => {}
+                "escape" | "tab" => None,
+                "up" | "arrowup" => Some(match cursor {
+                    LanguagePref::System => LanguagePref::Chinese,
+                    LanguagePref::English => LanguagePref::System,
+                    LanguagePref::Chinese => LanguagePref::English,
+                }),
+                "down" | "arrowdown" => Some(match cursor {
+                    LanguagePref::System => LanguagePref::English,
+                    LanguagePref::English => LanguagePref::Chinese,
+                    LanguagePref::Chinese => LanguagePref::System,
+                }),
+                "home" => Some(LanguagePref::System),
+                "end" => Some(LanguagePref::Chinese),
+                _ => return,
+            };
+            if let Some(ob) = self.onboarding.as_mut() {
+                ob.lang_cursor = select;
+                cx.notify();
             }
+            if key != "tab" {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key == "tab" {
+            window.prevent_default();
+            cx.stop_propagation();
+            if modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            if let Some(focus) = focused
+                && !focus.contains_focused(window, cx)
+            {
+                focus.focus(window, cx);
+                window.focus_next(cx);
+            }
+            return;
+        }
+        // A focused child will receive its own GPUI keyboard click on key-up.
+        if matches!(key, "enter" | "space") && focused.is_some_and(|h| !h.is_focused(window)) {
             return;
         }
 
@@ -574,12 +657,6 @@ impl Workbench {
                 Step::Welcome => match key {
                     "enter" => self.advance_live_onboarding_to_agents(cx),
                     "escape" => self.complete_live_onboarding(cx),
-                    "tab" => {
-                        if let Some(ob) = self.onboarding.as_mut() {
-                            ob.lang_open = !ob.lang_open;
-                            cx.notify();
-                        }
-                    }
                     _ => {}
                 },
                 Step::Agents => match key {
@@ -697,7 +774,7 @@ impl Workbench {
         let local = self.live.is_some();
         let ob = self.onboarding.as_ref();
         let lang_mode = ob.map_or(LanguagePref::System, |o| o.lang_mode);
-        let lang_open = ob.is_some_and(|o| o.lang_open);
+        let lang_open = ob.is_some_and(|o| o.lang_cursor.is_some());
         let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
 
         let body = col()
@@ -709,9 +786,9 @@ impl Workbench {
             ))
             .child(
                 div()
-                    .max_w(px(390.))
+                    .max_w(px(390. * t.ui_scale()))
                     .mt(px(11.))
-                    .text_size(px(t.prose))
+                    .text_size(px(14. * t.ui_scale()))
                     .line_height(relative(1.55))
                     .text_color(t.c("shell-row"))
                     .child(if local {
@@ -733,7 +810,7 @@ impl Workbench {
                         if local { t.tr("Connect to this computer", "连接本机工作台") } else { t.tr("Get started", "开始") },
                         Some("ArrowRight01Icon"),
                         true,
-                        true,
+                        ob.and_then(|o| o.welcome_action.as_ref()),
                         t,
                         cx.listener(|this, _, window, cx| {
                             this.start_from_welcome(window, cx);
@@ -753,7 +830,8 @@ impl Workbench {
             ));
 
         let foot = div()
-            .w(px(220.))
+            .w(px(220. * t.ui_scale()))
+            .max_w_full()
             .child(language_select_trigger(lang_mode, sys_zh, lang_open, t, cx));
 
         render_split(
@@ -763,7 +841,7 @@ impl Workbench {
             body.into_any_element(),
             foot.into_any_element(),
             |geom| render_fox_stage(geom, t),
-            t,
+            self,
         )
     }
 
@@ -771,6 +849,7 @@ impl Workbench {
         let t = self.theme;
         let ob = self.onboarding.as_ref();
         let lang_mode = ob.map_or(LanguagePref::System, |o| o.lang_mode);
+        let cursor = ob.and_then(|o| o.lang_cursor);
         let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
         let narrow = width <= NARROW_W;
         let menu_left = if narrow {
@@ -787,19 +866,22 @@ impl Workbench {
 
         let item = |id: &'static str, mode: LanguagePref, lead: AnyElement, label: SharedString| {
             let active = lang_mode == mode;
-            row()
+            test_target(row(), id)
                 .id(id)
+                .role(gpui::Role::ListBoxOption)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .w_full()
-                .h(px(30.))
+                .h(px(30. * t.ui_scale()))
                 .px(px(9.))
                 .gap(px(8.))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .when(active, |el| el.bg(t.c("bg-hover")))
+                .when(cursor == Some(mode), |el| el.bg(t.c("bg-selected")))
                 .hover(|s| s.bg(t.c("bg-hover")))
                 .active(|s| s.bg(t.c("bg-selected")))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_onboarding_language(mode, false, window, cx);
+                    this.select_onboarding_language(mode, window, cx);
                 }))
                 .child(lead)
                 .child(
@@ -809,7 +891,7 @@ impl Workbench {
                         .truncate()
                         .text_size(px(t.ui))
                         .font_weight(if active {
-                            FontWeight::MEDIUM
+                            crate::ui::text_medium(&label)
                         } else {
                             FontWeight::NORMAL
                         })
@@ -829,23 +911,31 @@ impl Workbench {
                     .id("kob-lang-backdrop")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(ob) = this.onboarding.as_mut() {
-                                ob.lang_open = false;
+                                ob.lang_cursor = None;
+                                ob.needs_focus = true;
                                 cx.notify();
                             }
                         }),
                     ),
             )
-            .child(
+            .child(crate::ui::motion::enter(
                 col()
                     .id("kob-lang-menu")
+                    .role(gpui::Role::ListBox)
+                    .aria_label(t.tr("Language", "语言"))
+                    .occlude()
                     .absolute()
                     .left(px(menu_left))
-                    .bottom(px(64.))
-                    .w(px(210.))
+                    .bottom(px(32. + 34. * t.ui_scale()))
+                    .w(px((220. * t.ui_scale())
+                        .min(width - menu_left - 48.)
+                        .max(1.)))
                     .p(px(4.))
                     .gap(px(2.))
                     .rounded(px(10.))
@@ -877,7 +967,11 @@ impl Workbench {
                         flag_badge(true, t),
                         "简体中文".into(),
                     )),
-            )
+                "kob-lang-enter",
+                (0., 5.),
+                180,
+                t,
+            ))
             .into_any_element()
     }
 
@@ -917,9 +1011,8 @@ impl Workbench {
                     picture
                         .with_animation(
                             ElementId::NamedInteger("kob-scene-fade".into(), choice_seq),
-                            Animation::new(Duration::from_millis(380))
-                                .with_easing(ease_out_quint()),
-                            |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
+                            Animation::new(Duration::from_millis(450)),
+                            |el, delta| el.opacity(bezier(delta, OUT_QUART)),
                         )
                         .into_any_element()
                 } else {
@@ -1051,7 +1144,7 @@ impl Workbench {
                     .child(
                         div()
                             .mt(px(7.))
-                            .text_size(px(13.5))
+                            .text_size(px(13.5 * t.ui_scale()))
                             .line_height(relative(1.55))
                             .text_color(t.c("shell-row"))
                             .child(t.tr(
@@ -1080,7 +1173,7 @@ impl Workbench {
                         t.tr("Continue", "继续"),
                         None,
                         choice.is_some(),
-                        choice.is_some(),
+                        None,
                         t,
                         cx.listener(|this, _, _, cx| {
                             this.continue_from_choose(cx);
@@ -1115,9 +1208,9 @@ impl Workbench {
             ))
             .child(
                 div()
-                    .max_w(px(390.))
+                    .max_w(px(390. * t.ui_scale()))
                     .mt(px(11.))
-                    .text_size(px(t.prose))
+                    .text_size(px(14. * t.ui_scale()))
                     .line_height(relative(1.55))
                     .text_color(t.c("shell-row"))
                     .child(t.tr(
@@ -1159,7 +1252,7 @@ impl Workbench {
                             t.tr("Continue in browser", "在浏览器中继续"),
                             Some("ArrowUpRight01Icon"),
                             true,
-                            true,
+                            None,
                             t,
                             cx.listener(|this, _, _, cx| {
                                 this.trigger_browser_sign_in_notice(cx);
@@ -1172,7 +1265,7 @@ impl Workbench {
                             t.tr("Sign in later", "稍后登录"),
                             Some("ArrowRight01Icon"),
                             true,
-                            true,
+                            None,
                             t,
                             cx.listener(|this, _, _, cx| {
                                 this.set_onboarding_step(Step::Agents, cx);
@@ -1215,7 +1308,7 @@ impl Workbench {
             body.into_any_element(),
             foot,
             |geom| render_browser_stage(geom, t),
-            t,
+            self,
         )
     }
 
@@ -1245,9 +1338,9 @@ impl Workbench {
                 ))
                 .child(
                     div()
-                        .max_w(px(390.))
+                        .max_w(px(390. * t.ui_scale()))
                         .mt(px(11.))
-                        .text_size(px(t.prose))
+                        .text_size(px(14. * t.ui_scale()))
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(t.tr(
@@ -1272,9 +1365,9 @@ impl Workbench {
                 ))
                 .child(
                     div()
-                        .max_w(px(390.))
+                        .max_w(px(390. * t.ui_scale()))
                         .mt(px(11.))
-                        .text_size(px(t.prose))
+                        .text_size(px(14. * t.ui_scale()))
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(t.tr(
@@ -1337,7 +1430,7 @@ impl Workbench {
                 t.tr("Start using Kettu", "开始使用 Kettu"),
                 Some("ArrowRight01Icon"),
                 !none,
-                !none,
+                None,
                 t,
                 cx.listener(|this, _, window, cx| {
                     this.begin_finish_onboarding(window, cx);
@@ -1358,7 +1451,7 @@ impl Workbench {
                     render_agents_stage(geom, &stage_kinds, t)
                 }
             },
-            t,
+            self,
         )
     }
 
@@ -1395,14 +1488,14 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(t.ui))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(crate::ui::ui_medium(t))
                             .text_color(t.c("shell-ink"))
                             .truncate()
                             .child(t.tr("Kettu is free and open source", "Kettu 免费开源")),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(12. * t.ui_scale()))
                             .text_color(t.c("shell-muted"))
                             .truncate()
                             .child(t.tr(
@@ -1412,10 +1505,9 @@ impl Workbench {
                     ),
             )
             .child(
-                row()
-                    .id("kob-star-btn")
+                setup_action("kob-star-btn", "Star", t)
                     .flex_none()
-                    .h(px(28.))
+                    .h(px(28. * t.ui_scale()))
                     .px(px(10.))
                     .gap(px(6.))
                     .rounded(px(8.))
@@ -1435,7 +1527,7 @@ impl Workbench {
                     .child(icon("StarIcon", 13.5, t.c("text-primary")))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.5 * t.ui_scale()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("text-primary"))
                             .child("Star"),
@@ -1511,16 +1603,15 @@ impl Workbench {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(12. * t.ui_scale()))
                                             .text_color(t.c("shell-muted"))
                                             .truncate()
                                             .child(t.tr(en, zh)),
                                     ),
                             )
                             .child(
-                                row()
-                                    .id(ElementId::NamedInteger("kob-guide-install".into(), idx as u64))
-                                    .h(px(24.))
+                                setup_action(ElementId::NamedInteger("kob-guide-install".into(), idx as u64), t.tr("Install", "安装"), t)
+                                    .h(px(24. * t.ui_scale()))
                                     .px(px(8.))
                                     .rounded(px(6.))
                                     .bg(t.c("bg-surface"))
@@ -1537,8 +1628,8 @@ impl Workbench {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(12. * t.ui_scale()))
+                                            .font_weight(crate::ui::ui_medium(t))
                                             .text_color(t.c("text-primary"))
                                             .child(t.tr("Install", "安装")),
                                     ),
@@ -1553,9 +1644,8 @@ impl Workbench {
                     .border_t(px(0.5))
                     .border_color(t.c("border-subtle"))
                     .child(
-                        row()
-                            .id("kob-guide-redetect")
-                            .h(px(28.))
+                        setup_action("kob-guide-redetect", t.tr("Re-detect", "重新检测"), t)
+                            .h(px(28. * t.ui_scale()))
                             .px(px(9.))
                             .gap(px(6.))
                             .rounded(px(7.))
@@ -1567,16 +1657,15 @@ impl Workbench {
                             .child(icon("RefreshIcon", 13.5, t.c("text-secondary")))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(12.5 * t.ui_scale()))
+                                    .font_weight(crate::ui::ui_medium(t))
                                     .text_color(t.c("text-secondary"))
                                     .child(t.tr("Re-detect", "重新检测")),
                             ),
                     )
                     .child(
-                        row()
-                            .id("kob-guide-add")
-                            .h(px(28.))
+                        setup_action("kob-guide-add", t.tr("Add agent", "添加智能体"), t)
+                            .h(px(28. * t.ui_scale()))
                             .px(px(9.))
                             .gap(px(6.))
                             .rounded(px(7.))
@@ -1592,8 +1681,8 @@ impl Workbench {
                             .child(icon("PlusSignIcon", 13.5, t.c("text-secondary")))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(12.5 * t.ui_scale()))
+                                    .font_weight(crate::ui::ui_medium(t))
                                     .text_color(t.c("text-secondary"))
                                     .child(t.tr("Add agent", "添加智能体")),
                             ),
@@ -1612,11 +1701,23 @@ fn render_split(
     body: AnyElement,
     foot: AnyElement,
     stage: impl FnOnce(BoardGeom) -> AnyElement,
-    t: Theme,
+    app: &Workbench,
 ) -> AnyElement {
+    let t = app.theme;
+    let exit = app
+        .onboarding
+        .as_ref()
+        .and_then(|o| o.leaving)
+        .map_or(ExitFrame::at(0.), |start| {
+            ExitFrame::at(start.elapsed().as_secs_f32() * 1000.)
+        });
     let narrow = width <= NARROW_W;
     let has_band = !cfg!(target_os = "macos");
-    let left_w = if narrow { width } else { 500.0 };
+    let left_w = if narrow {
+        width
+    } else {
+        500.0_f32.max(380. * t.ui_scale())
+    };
 
     let wrap_slot = |el: gpui::Div| {
         if narrow {
@@ -1627,6 +1728,7 @@ fn render_split(
     };
 
     let left_col = col()
+        .opacity(exit.left_opacity)
         .w(px(left_w))
         .h(px(height))
         .min_h_0()
@@ -1637,7 +1739,7 @@ fn render_split(
             wrap_slot(
                 div()
                     .flex_none()
-                    .min_h(px(18.))
+                    .min_h(px(18. * t.ui_scale()))
                     .mb(px(12.))
                     .pl(px(58.))
                     .pr(px(48.)),
@@ -1669,7 +1771,7 @@ fn render_split(
                 row()
                     .flex_none()
                     .gap(px(8.))
-                    .min_h(px(50.))
+                    .min_h(px(14. + 36. * t.ui_scale()))
                     .pt(px(14.))
                     .pl(px(58.))
                     .pr(px(48.)),
@@ -1677,6 +1779,10 @@ fn render_split(
             .child(foot),
         );
 
+    let left_col = Translate {
+        offset: point(px(exit.left_offset), px(0.)),
+        child: left_col.into_any_element(),
+    };
     if narrow {
         return left_col.into_any_element();
     }
@@ -1697,6 +1803,7 @@ fn render_split(
             stage_top,
             stage(geom),
             t,
+            exit.stage_opacity,
         ))
         .into_any_element()
 }
@@ -1707,6 +1814,7 @@ fn render_stage_shell(
     stage_top: f32,
     content: AnyElement,
     t: Theme,
+    opacity: f32,
 ) -> AnyElement {
     let stars: [(f32, f32, f32); 6] = [
         (0.12, 0.18, 2.4),
@@ -1719,6 +1827,7 @@ fn render_stage_shell(
 
     div()
         .relative()
+        .opacity(opacity)
         .w(px(stage_w))
         .h(px(stage_h))
         .mt(px(stage_top))
@@ -1847,16 +1956,19 @@ fn init_greeting_font(cx: &App) {
             .cloned()
             .unwrap_or_else(|| "Source Serif 4".to_owned());
 
-        // Pick a single verified CJK serif fallback so DirectWrite AddMapping never sees overlapping ranges.
+        // Prefer the renderer's greeting faces. DirectWrite needs a single
+        // verified family here to avoid overlapping AddMapping ranges.
         let cjk_candidates = [
-            "SimSun",
-            "宋体",
-            "Songti SC",
             "Noto Serif CJK SC",
             "Source Han Serif SC",
+            "Songti SC",
             "STSong",
             "华文宋体",
             "Noto Serif SC",
+            "Microsoft YaHei",
+            "微软雅黑",
+            "SimSun",
+            "宋体",
             "NSimSun",
             "新宋体",
         ];
@@ -1884,8 +1996,8 @@ fn greeting_font() -> Font {
 fn title_h1(size_px: f32, text: &'static str, t: Theme) -> gpui::Div {
     div()
         .font(greeting_font())
-        .text_size(px(size_px))
-        .line_height(relative(1.14))
+        .text_size(px(size_px * t.ui_scale()))
+        .line_height(relative(1.12))
         .text_color(t.c("shell-ink"))
         .child(text)
 }
@@ -1898,7 +2010,7 @@ fn steps_bar(at: usize, count: usize, t: Theme) -> AnyElement {
     };
 
     row()
-        .h(px(18.))
+        .h(px(18. * t.ui_scale()))
         .gap(px(6.))
         .children((0..count).map(|idx| {
             let n = idx + 1;
@@ -1914,8 +2026,8 @@ fn steps_bar(at: usize, count: usize, t: Theme) -> AnyElement {
         .child(
             div()
                 .ml(px(8.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(12. * t.ui_scale()))
+                .font_weight(crate::ui::text_medium(&label))
                 .text_color(t.c("shell-faint"))
                 .child(label),
         )
@@ -1926,7 +2038,7 @@ fn fine_line(icon_name: &'static str, text: &'static str, t: Theme) -> gpui::Div
     row()
         .gap(px(7.))
         .mt(px(14.))
-        .text_size(px(12.))
+        .text_size(px(12. * t.ui_scale()))
         .text_color(t.c("shell-muted"))
         .child(icon(icon_name, 13.0, t.c("shell-muted")))
         .child(div().min_w_0().child(text))
@@ -1955,7 +2067,7 @@ fn warning_notice_card(title: &'static str, body: &'static str, t: Theme) -> gpu
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(13.5 * t.ui_scale()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.c("shell-ink"))
                         .child(title),
@@ -1963,7 +2075,7 @@ fn warning_notice_card(title: &'static str, body: &'static str, t: Theme) -> gpu
                 .child(
                     div()
                         .mt(px(3.))
-                        .text_size(px(12.5))
+                        .text_size(px(12.5 * t.ui_scale()))
                         .line_height(relative(1.5))
                         .text_color(t.c("shell-row"))
                         .child(body),
@@ -1971,55 +2083,63 @@ fn warning_notice_card(title: &'static str, body: &'static str, t: Theme) -> gpu
         )
 }
 
+fn focus_ring(t: Theme) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color")).spread_radius(px(2.))]
+}
+
+fn setup_action(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    row()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(focus_ring(t)))
+}
+
 fn primary_lg_button(
     id: &'static str,
     label: &'static str,
     trailing_icon: Option<&'static str>,
     enabled: bool,
-    focused_ring: bool,
+    focus: Option<&FocusHandle>,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let fg = t.c("primary-foreground");
     let pad_r = if trailing_icon.is_some() { 8.5 } else { 11.0 };
-    let btn = row()
+    let btn = test_target(row(), id)
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .h(px(36.))
+        .h(px(36. * t.ui_scale()))
         .pl(px(11.))
         .pr(px(pad_r))
         .gap(px(6.))
         .rounded(px(9.6))
         .bg(t.c("primary-from"))
         .text_size(px(t.ui))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(crate::ui::text_medium(label))
         .text_color(fg)
         .child(label)
         .when_some(trailing_icon, |el, ic| el.child(icon(ic, 14.0, fg)));
 
-    let interactive = if enabled {
+    if enabled {
         btn.cursor_pointer()
+            .focusable()
+            .when_some(focus, |btn, handle| btn.track_focus(handle))
+            .tab_stop(true)
+            .focus_visible(|s| s.shadow(focus_ring(t)))
             .hover(|s| s.bg(t.c("primary-hover-from")))
             .active(|s| s.bg(t.c("primary-hover-from")).opacity(0.88))
             .on_click(on_click)
             .into_any_element()
     } else {
         btn.opacity(0.4).cursor_default().into_any_element()
-    };
-
-    if focused_ring && enabled {
-        div()
-            .ml(px(-3.5))
-            .my(px(-3.5))
-            .p(px(2.))
-            .rounded(px(13.))
-            .border(px(1.5))
-            .border_color(t.c("focus-ring-color"))
-            .child(interactive)
-            .into_any_element()
-    } else {
-        interactive
     }
 }
 
@@ -2031,9 +2151,14 @@ fn outline_lg_button(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let fg = t.c("text-primary");
-    row()
+    test_target(row(), id)
         .id(id)
-        .h(px(36.))
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(focus_ring(t)))
+        .h(px(36. * t.ui_scale()))
         .px(px(13.))
         .gap(px(6.))
         .rounded(px(9.6))
@@ -2041,7 +2166,7 @@ fn outline_lg_button(
         .border(px(0.5))
         .border_color(t.c("border-default"))
         .text_size(px(t.ui))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(crate::ui::text_medium(label))
         .text_color(fg)
         .cursor_pointer()
         .hover(|s| s.bg(t.c("bg-subtle")).border_color(t.c("border-strong")))
@@ -2058,14 +2183,19 @@ fn ghost_lg_button(
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    row()
+    test_target(row(), id)
         .id(id)
-        .h(px(36.))
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(focus_ring(t)))
+        .h(px(36. * t.ui_scale()))
         .px(px(12.))
         .gap(px(6.))
         .rounded(px(9.6))
         .text_size(px(t.ui))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(crate::ui::text_medium(label))
         .text_color(t.c("text-secondary"))
         .cursor_pointer()
         .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
@@ -2080,15 +2210,20 @@ fn back_button(
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    row()
+    test_target(row(), id)
         .id(id)
-        .h(px(32.))
+        .role(gpui::Role::Button)
+        .aria_label(t.tr("Back", "返回"))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(focus_ring(t)))
+        .h(px(32. * t.ui_scale()))
         .pl(px(10.))
         .pr(px(12.))
         .gap(px(6.))
         .rounded(px(9.6))
         .text_size(px(t.ui))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(crate::ui::ui_medium(t))
         .text_color(t.c("text-secondary"))
         .cursor_pointer()
         .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
@@ -2137,10 +2272,13 @@ fn language_select_trigger(
         LanguagePref::Chinese => (flag_badge(true, t), "简体中文".into()),
     };
 
-    row()
+    test_target(row(), "kob-lang-trigger")
         .id("kob-lang-trigger")
-        .w(px(210.))
-        .h(px(32.))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .aria_expanded(open)
+        .w_full()
+        .h(px(32. * t.ui_scale()))
         .px(px(10.))
         .gap(px(8.))
         .rounded(px(8.))
@@ -2156,10 +2294,26 @@ fn language_select_trigger(
             el.border(px(0.5)).border_color(t.c("shell-line-strong"))
         })
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(focus_ring(t)))
         .hover(|s| s.bg(t.c("bg-hover")))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if !open
+                && matches!(event.keystroke.key.as_str(), "down" | "up" | "f4")
+                && !crate::keys::is_ime_preedit(&event.keystroke)
+            {
+                if let Some(ob) = this.onboarding.as_mut() {
+                    ob.lang_cursor = Some(ob.lang_mode);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }))
         .on_click(cx.listener(|this, _, _, cx| {
             if let Some(ob) = this.onboarding.as_mut() {
-                ob.lang_open = !ob.lang_open;
+                ob.lang_cursor = ob.lang_cursor.is_none().then_some(ob.lang_mode);
                 cx.notify();
             }
         }))
@@ -2374,8 +2528,14 @@ fn render_choice_option(
             .border_color(t.c("border-strong"))
     };
 
-    col()
+    test_target(col(), id)
         .id(id)
+        .role(gpui::Role::RadioButton)
+        .aria_label(spec.name.to_owned())
+        .aria_toggled(selected.into())
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(focus_ring(t)))
         .relative()
         .flex_1()
         .min_w_0()
@@ -2387,18 +2547,15 @@ fn render_choice_option(
         .cursor_pointer()
         .map(|el| {
             if selected {
-                el.border(px(1.5))
-                    .border_color(t.c("control-on"))
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(6.), t.c("control-on").opacity(0.24))
-                            .blur_radius(px(18.))
-                            .spread_radius(px(-8.)),
-                    ])
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), t.c("control-on")).spread_radius(px(1.5)),
+                    BoxShadow::new(px(0.), px(6.), t.c("control-on").opacity(0.24))
+                        .blur_radius(px(18.))
+                        .spread_radius(px(-8.)),
+                ])
             } else {
-                el.border(px(0.5))
-                    .border_color(t.c("border-subtle"))
-                    .shadow(card_shadow(t))
-                    .hover(|s| s.border_color(t.c("border-default")))
+                el.shadow(card_shadow(t))
+                    .hover(|s| s.shadow(float_shadow(t)))
             }
         })
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2430,7 +2587,7 @@ fn render_choice_option(
                                 .gap(px(7.))
                                 .child(
                                     div()
-                                        .text_size(px(t.prose))
+                                        .text_size(px(14. * t.ui_scale()))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.c("shell-ink"))
                                         .child(spec.name.to_owned()),
@@ -2446,7 +2603,7 @@ fn render_choice_option(
                                             } else {
                                                 0.07
                                             }))
-                                            .text_size(px(11.))
+                                            .text_size(px(11. * t.ui_scale()))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.c("control-on"))
                                             .child(b.to_owned()),
@@ -2456,7 +2613,7 @@ fn render_choice_option(
                         .child(
                             div()
                                 .mt(px(1.))
-                                .text_size(px(12.5))
+                                .text_size(px(12.5 * t.ui_scale()))
                                 .text_color(t.c("shell-muted"))
                                 .child(spec.desc.to_owned()),
                         ),
@@ -2500,7 +2657,7 @@ fn render_choice_option(
                 .pt(px(10.))
                 .border_t(px(0.5))
                 .border_color(t.c("border-default"))
-                .text_size(px(12.))
+                .text_size(px(12. * t.ui_scale()))
                 .text_color(t.c("shell-muted"))
                 .child(icon(spec.note.0, 13.0, t.c("shell-muted")))
                 .child(div().min_w_0().truncate().child(spec.note.1.to_owned())),
@@ -2541,7 +2698,7 @@ fn render_agent_row(agent: AgentKind, t: Theme) -> gpui::Div {
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(12. * t.ui_scale()))
                         .text_color(t.c("shell-muted"))
                         .truncate()
                         .child(subtitle),
@@ -2551,8 +2708,8 @@ fn render_agent_row(agent: AgentKind, t: Theme) -> gpui::Div {
             row()
                 .flex_none()
                 .gap(px(6.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(12. * t.ui_scale()))
+                .font_weight(crate::ui::ui_medium(t))
                 .text_color(t.c("thread-done"))
                 .child(icon("CheckmarkCircle02Icon", 14.0, t.c("thread-done")))
                 .child(t.tr("Detected", "已检测到")),
@@ -2659,7 +2816,7 @@ fn render_fox_stage(g: BoardGeom, t: Theme) -> AnyElement {
                 .shadow(float_shadow(t))
                 .whitespace_nowrap()
                 .text_size(g.s(14.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::ui_medium(t))
                 .text_color(t.c("shell-ink"))
                 .child(t.tr("Hi, I'm Kettu", "你好，我是 Kettu")),
         )
@@ -3188,6 +3345,31 @@ fn dialog_shadow(t: Theme) -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_exit_separates_content_stage_and_cover_timings() {
+        let first = ExitFrame::at(0.);
+        assert_eq!(
+            (
+                first.left_offset,
+                first.left_opacity,
+                first.stage_opacity,
+                first.opacity
+            ),
+            (0., 1., 1., 1.)
+        );
+        let early = ExitFrame::at(50.);
+        assert!(early.left_offset < 0. && early.left_opacity < 1.);
+        assert_eq!((early.stage_opacity, early.opacity), (1., 1.));
+        let mid = ExitFrame::at(200.);
+        assert_eq!(mid.left_opacity, 0.);
+        assert!(mid.stage_opacity > 0. && mid.opacity < 1.);
+        let end = ExitFrame::at(EXIT.as_millis() as f32);
+        assert_eq!(
+            (end.left_offset, end.stage_opacity, end.opacity),
+            (-24., 0., 0.)
+        );
+    }
     use gpui::{DevicePixels, size};
 
     #[test]

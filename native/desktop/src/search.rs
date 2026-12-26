@@ -10,7 +10,10 @@ mod resources;
 
 use gpui::Focusable as _;
 use gpui::{AnyElement, Context, Entity, KeyDownEvent, Subscription, Window, prelude::*};
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp,
+    MoveUp, OutdentInline,
+};
 
 use crate::{Workbench, actions::Overlay};
 
@@ -76,6 +79,41 @@ fn should_clear_workspace_search_for_query(query: &str) -> bool {
     query.trim().is_empty()
 }
 
+// GPUI dispatches input actions before raw keystrokes. In particular, Tab
+// would reach the root focus traversal before the finder sees the key.
+fn finder_field(field: Input, cx: &mut Context<Workbench>) -> gpui::Div {
+    gpui::div()
+        .flex_1()
+        .min_w_0()
+        .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+            this.finder_action("tab", false, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+            this.finder_action("tab", true, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+            this.finder_action("up", false, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+            this.finder_action("down", false, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &MovePageUp, window, cx| {
+            this.finder_action("pageup", false, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &MovePageDown, window, cx| {
+            this.finder_action("pagedown", false, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+            this.finder_action("escape", false, window, cx);
+        }))
+        .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+            if !action.secondary {
+                this.finder_action("enter", action.shift, window, cx);
+            }
+        }))
+        .child(field)
+}
+
 impl Workbench {
     fn ensure_finder_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.finder.global_input.is_none() {
@@ -85,7 +123,7 @@ impl Workbench {
                 window,
                 |this, input, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.finder.global.selected = 0;
+                        this.finder.global.reset_selection();
                         this.finder.global.clear_expanded();
                         this.finder.global.invalidate();
                         this.finder.history = Default::default();
@@ -308,9 +346,59 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn dismiss_finder(
+        &mut self,
+        mode: Mode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay != Some(Overlay::Find(mode)) {
+            return;
+        }
+        match mode {
+            Mode::Find => self.cancel_find_locator(cx),
+            Mode::Outline => self.cancel_outline_locator(cx),
+            Mode::Global => {}
+        }
+        self.dismiss(window, cx);
+    }
+
     pub(crate) fn finder_key(
         &mut self,
         event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.dispatch_finder_key(
+            &event.keystroke.key,
+            event.keystroke.modifiers,
+            event.is_held,
+            window,
+            cx,
+        )
+    }
+
+    fn finder_action(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = gpui::Modifiers {
+            shift,
+            ..Default::default()
+        };
+        if self.dispatch_finder_key(key, modifiers, false, window, cx) {
+            window.prevent_default();
+        }
+    }
+
+    fn dispatch_finder_key(
+        &mut self,
+        key: &str,
+        m: gpui::Modifiers,
+        is_held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -324,8 +412,6 @@ impl Workbench {
             return false;
         }
 
-        let key = event.keystroke.key.as_str();
-        let m = event.keystroke.modifiers;
         let input_focused = input.read(cx).focus_handle(cx).is_focused(window);
 
         // Allow mode-switching shortcuts while a finder overlay is already open.
@@ -353,7 +439,7 @@ impl Workbench {
                 }
                 ("j", true) => {
                     if mode == Mode::Outline {
-                        self.dismiss(window, cx);
+                        self.dismiss_finder(mode, window, cx);
                     } else {
                         self.begin_search(Mode::Outline, window, cx);
                     }
@@ -366,7 +452,7 @@ impl Workbench {
                     return true;
                 }
                 ("c", true) if mode == Mode::Outline => {
-                    if !event.is_held {
+                    if !is_held {
                         self.activate_outline(history_hits::OutlineAction::Copy, window, cx);
                     }
                     cx.stop_propagation();
@@ -432,7 +518,7 @@ impl Workbench {
                         s.set_value(String::new(), window, cx);
                         s.focus(window, cx);
                     });
-                    self.finder.global.selected = 0;
+                    self.finder.global.reset_selection();
                     self.finder.global.clear_expanded();
                     self.finder.global.invalidate();
                     self.finder.history = Default::default();
@@ -440,7 +526,7 @@ impl Workbench {
                     self.clear_workspace_search();
                     cx.notify();
                 } else {
-                    self.dismiss(window, cx);
+                    self.dismiss_finder(mode, window, cx);
                 }
                 cx.stop_propagation();
                 true

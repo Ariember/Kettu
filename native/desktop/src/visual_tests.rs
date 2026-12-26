@@ -137,6 +137,9 @@ fn save_current_frame(
     let target = dir.join(format!("{name}.png"));
     let executor = cx.update(|_, cx| cx.background_executor().clone())?;
     let image = cx.update(|window, _| window.render_to_image())??;
+    if name == "working-diff" || (name == "initial" && controls::bounds("tab-Deck").is_ok()) {
+        panel::check_tab_edge(&image, cx.update(|window, _| window.scale_factor())?)?;
+    }
     // A hit target alone survives a blank SVG. Only inspect icons with
     // their own slot, separate from titles, labels and close buttons.
     let icons: &[&str] = match name {

@@ -4006,6 +4006,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         { placement: 'floating', newSession: 'always', lastOpen: true },
         { placement: 'floating', newSession: 'off', lastOpen: 'yes' },
         { placement: 'floating', newSession: 'off', lastOpen: false, extra: 1 },
+        ...[259, 561, 300.5, '320', null].map((width) => ({ ...firstView, width })),
       ]) {
         assert.equal(
           (await invokeBoard({ action: 'rememberBoardView', boardView: badView })).error,
@@ -4028,7 +4029,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       )
 
       // Rapid sequential writes + interleaved preference patch preserve final boardView state.
-      const finalView = { placement: 'floating', newSession: 'off', lastOpen: false }
+      const finalView = { placement: 'floating', newSession: 'off', lastOpen: false, width: 384 }
       const [r1, r2, r3] = await Promise.all([
         boardSettings.rememberBoardView({ placement: 'side', newSession: 'wide', lastOpen: true }),
         boardSettings.handle(0, 99, {

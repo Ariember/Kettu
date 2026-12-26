@@ -49,19 +49,20 @@ fn base(
     leading: bool,
     icon_only: bool,
 ) -> Stateful<Div> {
-    shape(t, button(t, id, label), size, leading, icon_only)
+    shape(t, button(t, id, label), label, size, leading, icon_only)
 }
 
 fn shape(
     t: Theme,
     control: Stateful<Div>,
+    label: &str,
     size: Size,
     leading: bool,
     icon_only: bool,
 ) -> Stateful<Div> {
     let (start, end) = size.padding(leading, icon_only);
     control
-        .h(px(size.height))
+        .h(px(size.height * t.ui_scale()))
         .pl(px(start))
         .pr(px(end))
         .gap(px(size.gap))
@@ -69,10 +70,10 @@ fn shape(
         .min_w_0()
         .max_w_full()
         .rounded(px(super::super::themes::radius("button-radius", 6.)))
-        .text_size(px(t.ui + size.font - 13.))
-        .line_height(px(size.line))
+        .text_size(px(size.font * t.ui_scale()))
+        .line_height(px(size.line * t.ui_scale()))
         .whitespace_nowrap()
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(crate::ui::text_medium(label))
 }
 
 fn primary_shadow(t: Theme, hover: bool) -> Vec<BoxShadow> {
@@ -139,7 +140,7 @@ pub(crate) fn disabled_secondary_btn_small(
     for layer in &mut shadows {
         layer.color = layer.color.opacity(0.4);
     }
-    shape(t, control, SMALL, false, false)
+    shape(t, control, label, SMALL, false, false)
         .bg(t.c("bg-app").blend(bg.opacity(0.4)))
         .text_color(fg.opacity(0.4))
         .shadow(shadows)
@@ -249,7 +250,7 @@ pub(crate) fn primary_btn_small(
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(SharedString::new(label));
-    shape(t, control, SMALL, false, false)
+    shape(t, control, label, SMALL, false, false)
         .bg(t.c("primary-from").opacity(0.4))
         .text_color(t.c("primary-foreground").opacity(0.4))
         .child(SharedString::new(label))

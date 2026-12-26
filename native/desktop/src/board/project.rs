@@ -229,8 +229,16 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .text_size(px(t.ui + 0.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("text-primary"))
+                    .font_weight(if self.board.floating {
+                        crate::ui::text_medium(name)
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .text_color(t.c(if self.board.floating {
+                        "shell-strong"
+                    } else {
+                        "text-primary"
+                    }))
                     .child(name.to_owned()),
             );
         let wrapped = if layout.wrap_tags {
@@ -294,9 +302,13 @@ impl Workbench {
         col()
             .w_full()
             .flex_none()
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
-            .bg(mix(t.c("bg-app"), t.c("bg-surface"), 0.38))
+            .when(!self.board.floating, |d| {
+                d.border_b_1().border_color(t.c("border-subtle")).bg(mix(
+                    t.c("bg-app"),
+                    t.c("bg-surface"),
+                    0.38,
+                ))
+            })
             .child(trigger)
             .children(crate::ui::disclosure_opt(
                 "board-project-body",
@@ -307,8 +319,13 @@ impl Workbench {
                 |_, cx| {
                     let mut facts = col()
                         .w_full()
-                        .border_t_1()
-                        .border_color(t.c("border-subtle"))
+                        .map(|d| {
+                            if self.board.floating {
+                                d.bg(t.c("bg-surface"))
+                            } else {
+                                d.border_t_1().border_color(t.c("border-subtle"))
+                            }
+                        })
                         .px(px(14.))
                         .pt(px(8.))
                         .pb(px(11.))
@@ -336,7 +353,7 @@ impl Workbench {
                             t,
                         ));
                     }
-                    let actions = detail_actions()
+                    let actions = crate::ui::test_target(detail_actions(), "board-project-actions")
                         .mt(px(4.))
                         .when(branch.is_some(), |d| {
                             d.child(
@@ -483,8 +500,16 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .text_size(px(t.ui + 0.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("text-primary"))
+                    .font_weight(if self.board.floating {
+                        crate::ui::text_medium(name)
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .text_color(t.c(if self.board.floating {
+                        "shell-strong"
+                    } else {
+                        "text-primary"
+                    }))
                     .child(name.to_owned()),
             );
         let wrapped = if layout.wrap_tags {
@@ -562,9 +587,13 @@ impl Workbench {
         col()
             .w_full()
             .flex_none()
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
-            .bg(mix(t.c("bg-app"), t.c("bg-surface"), 0.38))
+            .when(!self.board.floating, |d| {
+                d.border_b_1().border_color(t.c("border-subtle")).bg(mix(
+                    t.c("bg-app"),
+                    t.c("bg-surface"),
+                    0.38,
+                ))
+            })
             .child(trigger)
             .children(crate::ui::disclosure_opt(
                 "board-live-project-body",
@@ -575,8 +604,13 @@ impl Workbench {
                 |_, cx| {
                     let mut facts = col()
                         .w_full()
-                        .border_t_1()
-                        .border_color(t.c("border-subtle"))
+                        .map(|d| {
+                            if self.board.floating {
+                                d.bg(t.c("bg-surface"))
+                            } else {
+                                d.border_t_1().border_color(t.c("border-subtle"))
+                            }
+                        })
                         .px(px(14.))
                         .pt(px(8.))
                         .pb(px(11.))

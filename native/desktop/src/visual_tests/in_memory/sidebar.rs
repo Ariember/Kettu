@@ -1,0 +1,517 @@
+use super::{CASES, Harness, bounds};
+use crate::{Message, Session, actions::Overlay};
+use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+use std::time::Duration;
+
+fn sidebar(zh: bool, dark: bool, width: f32, height: f32) -> Harness {
+    let mut h = Harness::new(
+        zh,
+        dark,
+        width,
+        height,
+        vec![Message::User("Review".into())],
+    );
+    h.update(|app, window, cx| {
+        app.sessions[0].project = "example".into();
+        app.composer
+            .set_value_with_selection("draft".into(), 5..5, window, cx);
+        if app.layout.narrow {
+            app.toggle_sidebar(cx);
+        }
+        cx.notify();
+    });
+    h.draw();
+    h
+}
+
+fn click_row(h: &mut Harness, count: usize, modifiers: Modifiers) {
+    let rect = bounds("sidebar-session-0").unwrap();
+    let position = point(rect.left() + px(8.), rect.center().y);
+    h.window.simulate_mouse_move(position);
+    h.draw();
+    h.window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: count,
+        first_mouse: false,
+    });
+    h.window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: count,
+    });
+    h.draw();
+}
+
+#[test]
+fn sidebar_preview_waits_for_intent_and_stays_open_across_the_gap() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        let row = bounds("sidebar-session-0").unwrap();
+        h.window
+            .simulate_mouse_move(point(row.left() + px(8.), row.center().y));
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(550));
+        h.draw();
+        assert!(bounds("sidebar-session-card").is_err());
+        h.app.advance_clock(Duration::from_millis(75));
+        h.draw();
+        let card = bounds("sidebar-session-card").unwrap();
+        assert!(card.left() > row.right());
+        assert!(card.right() <= px(width));
+        let gap = point(card.left() - px(5.), card.center().y);
+        h.window.simulate_mouse_move(gap);
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(75));
+        h.window.simulate_mouse_move(card.center());
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(200));
+        h.draw();
+        assert!(bounds("sidebar-session-card").is_ok());
+        h.window
+            .simulate_mouse_move(point(px(width - 5.), px(height - 5.)));
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(175));
+        h.draw();
+        assert!(bounds("sidebar-session-card").is_err());
+    }
+}
+
+#[test]
+fn compact_sidebar_actions_do_not_queue_an_animation_frame_per_row() {
+    let mut h = sidebar(true, false, 680., 640.);
+    h.update(|app, _, cx| {
+        app.settings.set_system_motion(false);
+        app.settings.always_reduce_motion = false;
+        app.settings.background_motion = true;
+        cx.set_reduce_motion(false);
+        cx.notify();
+    });
+    h.draw();
+    h.read(|app, cx| assert!(!app.theme.reduce_motion && !cx.reduce_motion()));
+    let mut grow = |count| {
+        h.window
+            .update(|_, window, cx| window.simulate_next_frame(cx));
+        let list = h.update(|app, _, cx| {
+            for index in app.sessions.len()..count {
+                app.sessions.push(Session::new(
+                    format!("project-{index:02}"),
+                    "Review",
+                    "CodexMark",
+                    vec![Message::User("Review".into())],
+                ));
+            }
+            cx.notify();
+            app.sidebar.scroll_handle.clone()
+        });
+        h.draw();
+        assert!(list.max_offset().y > list.bounds().size.height);
+        let frames = h
+            .window
+            .update(|_, window, cx| window.simulate_next_frame(cx));
+        (list.max_offset().y, frames)
+    };
+    // Both lists overflow. Mounting more off-screen folders and sessions should
+    // not add work to the next frame when their actions are always visible.
+    let (short, baseline) = grow(16);
+    let (long, callbacks) = grow(80);
+    assert!(long > short);
+    assert!(
+        callbacks <= baseline,
+        "{callbacks} callbacks, previously {baseline}"
+    );
+    let list = h.read(|app, _| app.sidebar.scroll_handle.clone());
+    list.set_offset(point(px(0.), -long));
+    h.draw();
+    let more = bounds("sidebar-more-79").unwrap().center();
+    assert!(list.bounds().contains(&more));
+    h.window.simulate_mouse_move(more);
+    h.draw();
+    h.window.simulate_click(more, MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert!(matches!(app.overlay, Some(Overlay::Session(79, _)))));
+}
+
+#[test]
+fn sidebar_moving_to_row_tools_cancels_the_delayed_preview() {
+    let mut h = sidebar(false, true, 1280., 820.);
+    let row = bounds("sidebar-session-0").unwrap();
+    h.window
+        .simulate_mouse_move(point(row.left() + px(8.), row.center().y));
+    h.draw();
+    h.app.advance_clock(Duration::from_millis(450));
+    let button = bounds("sidebar-more-0").unwrap().center();
+    h.window.simulate_mouse_move(button);
+    h.draw();
+    h.app.advance_clock(Duration::from_millis(300));
+    h.draw();
+    assert!(bounds("sidebar-session-card").is_err());
+    h.window.simulate_click(button, MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert!(matches!(app.overlay, Some(Overlay::Session(0, _)))));
+}
+
+fn show_preview(h: &mut Harness) {
+    let row = bounds("sidebar-session-0").unwrap();
+    h.window
+        .simulate_mouse_move(point(row.left() + px(8.), row.center().y));
+    h.draw();
+    h.app.advance_clock(Duration::from_millis(625));
+    h.draw();
+    assert!(bounds("sidebar-session-card").is_ok());
+}
+
+fn repeat_escape(h: &mut Harness) {
+    h.window.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    h.draw();
+}
+
+#[test]
+fn sidebar_escape_closes_the_preview_without_stopping_the_turn() {
+    for composer in [true, false] {
+        let mut h = sidebar(true, true, 1280., 820.);
+        h.update(|app, window, cx| {
+            app.sessions[0].running = true;
+            if composer {
+                app.composer.focus(window, cx);
+            } else {
+                app.focus.focus(window, cx);
+            }
+            cx.notify();
+        });
+        h.draw();
+        show_preview(&mut h);
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        assert!(bounds("sidebar-session-card").is_err());
+        repeat_escape(&mut h);
+        h.update(|app, window, cx| {
+            assert!(app.sessions[0].running);
+            assert_eq!(app.composer.value(cx), "draft");
+            assert_eq!(app.composer.editor_focused(window, cx), composer);
+        });
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        h.read(|app, _| assert!(!app.sessions[0].running));
+    }
+}
+
+#[test]
+fn sidebar_preview_leaves_preedit_and_find_to_the_focused_input() {
+    let mut h = sidebar(true, false, 1280., 820.);
+    h.update(|app, window, cx| {
+        app.composer.focus(window, cx);
+        app.composer.simulate_preedit("候选", window, cx);
+    });
+    h.draw();
+    show_preview(&mut h);
+    h.read(|app, cx| assert!(app.composer.is_composing(cx)));
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    assert!(bounds("sidebar-session-card").is_ok());
+    h.read(|app, cx| {
+        assert!(!app.composer.is_composing(cx));
+        assert_eq!(app.composer.value(cx), "draft候选");
+    });
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    assert!(bounds("sidebar-session-card").is_err());
+    h.window.simulate_keystroke("ctrl-f");
+    h.draw();
+    h.window.simulate_input("review");
+    h.draw();
+    show_preview(&mut h);
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    assert!(bounds("sidebar-session-card").is_err());
+    repeat_escape(&mut h);
+    h.update(|app, window, cx| {
+        assert!(app.thread_find_input_focused(window, cx));
+        assert_eq!(
+            app.thread_find_input().unwrap().read(cx).value().as_ref(),
+            "review"
+        );
+    });
+}
+
+#[test]
+fn sidebar_preview_dismisses_before_an_empty_composer_can_reject_a_review() {
+    let mut h = Harness::new(
+        false,
+        true,
+        1280.,
+        820.,
+        vec![
+            Message::User("Review".into()),
+            Message::Permission {
+                title: "Edit".into(),
+                detail: "example.rs".into(),
+                approved: None,
+            },
+        ],
+    );
+    h.update(|app, window, cx| app.composer.focus(window, cx));
+    h.draw();
+    show_preview(&mut h);
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    assert!(bounds("sidebar-session-card").is_err());
+    repeat_escape(&mut h);
+    h.update(|app, window, cx| {
+        assert!(app.composer.editor_focused(window, cx));
+        assert!(app.composer.value(cx).is_empty());
+        assert!(app.sessions[0].waiting && app.sessions[0].messages[1].pending());
+    });
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    h.read(|app, _| {
+        assert!(matches!(
+            app.sessions[0].messages[1],
+            Message::Permission {
+                approved: Some(false),
+                ..
+            }
+        ))
+    });
+}
+
+fn open_project_menu(h: &mut Harness) {
+    let folder = bounds("folder-btn:example").unwrap().center();
+    h.window.simulate_mouse_move(folder);
+    h.window.simulate_click(folder, MouseButton::Right);
+    h.draw();
+    h.read(|app, _| assert!(app.sidebar.has_popup()));
+}
+
+#[test]
+fn drawer_escape_closes_the_confirmation_then_project_menu_then_drawer() {
+    let mut h = sidebar(false, false, 680., 640.);
+    open_project_menu(&mut h);
+    h.update(|app, _, cx| {
+        app.session_controls.idle_archive_prompt =
+            Some(crate::session_controls::IdleArchivePrompt { days: 30, count: 2 });
+        cx.notify();
+    });
+    h.draw();
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    repeat_escape(&mut h);
+    h.read(|app, _| {
+        assert!(app.session_controls.idle_archive_prompt.is_none());
+        assert!(app.sidebar.has_popup() && app.layout.drawer);
+    });
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    repeat_escape(&mut h);
+    h.read(|app, _| assert!(!app.sidebar.has_popup() && app.layout.drawer));
+    assert!(bounds("folder-btn:example").is_ok());
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    h.read(|app, _| assert!(!app.layout.drawer));
+    assert!(bounds("folder-btn:example").is_err());
+}
+
+#[test]
+fn collapsing_the_wide_sidebar_leaves_keyboard_focus_in_the_main_page() {
+    let mut h = sidebar(false, false, 1280., 640.);
+    h.update(|app, window, cx| app.focus.focus(window, cx));
+    h.draw();
+    h.window.simulate_keystroke("ctrl-b");
+    h.draw();
+    h.update(|app, window, _| {
+        assert!(app.layout.collapsed && !app.layout.narrow);
+        assert!(app.focus.is_focused(window));
+    });
+}
+
+#[test]
+fn hiding_the_sidebar_by_shortcut_or_resize_does_not_revive_a_project_menu() {
+    for resize in [false, true] {
+        let mut h = sidebar(true, true, if resize { 1280. } else { 680. }, 640.);
+        open_project_menu(&mut h);
+        if resize {
+            // TestAppWindow::simulate_resize holds the app borrow needed by its resize callback.
+            h.window.update(|_, window, cx| {
+                let size = gpui::size(px(680.), px(640.));
+                window.resize(size);
+                window.bounds_changed(cx);
+                assert_eq!(window.viewport_size(), size);
+            });
+        } else {
+            h.window.simulate_keystroke("ctrl-b");
+            h.read(|app, _| assert!(!app.sidebar.has_popup()));
+        }
+        h.draw();
+        h.update(|app, window, cx| {
+            assert!(app.layout.narrow && !app.layout.drawer, "resize={resize}");
+            assert!(!app.sidebar.has_popup());
+            assert!(app.composer.editor_focused(window, cx), "resize={resize}");
+        });
+        h.window.simulate_keystroke("ctrl-b");
+        h.draw();
+        h.read(|app, _| assert!(app.layout.drawer && !app.sidebar.has_popup()));
+        assert!(bounds("folder-btn:example").is_ok());
+    }
+}
+
+#[test]
+fn sidebar_menu_highlight_tracks_keyboard_selection_inside_the_viewport() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        let row = bounds("sidebar-session-0").unwrap();
+        h.window.simulate_mouse_move(row.center());
+        h.window.simulate_click(row.center(), MouseButton::Right);
+        h.draw();
+        h.read(|app, _| assert!(matches!(app.overlay, Some(Overlay::Session(0, _)))));
+        h.window.simulate_keystroke("home");
+        h.draw();
+        let first = bounds("menu-fill").unwrap();
+        assert!(first.left() >= px(0.) && first.right() <= px(width));
+        h.window.simulate_keystroke("down");
+        h.draw();
+        let next = bounds("menu-fill").unwrap();
+        assert!(next.top() > first.top());
+        h.window.simulate_keystroke("end");
+        h.draw();
+        let last = bounds("menu-fill").unwrap();
+        assert!(last.top() >= next.top() && last.bottom() <= px(height));
+        if width < 720. {
+            repeat_escape(&mut h);
+            h.read(|app, _| assert!(matches!(app.overlay, Some(Overlay::Session(0, _)))));
+        }
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        assert!(bounds("menu-fill").is_err());
+        h.read(|app, _| assert!(app.overlay.is_none()));
+        if width < 720. {
+            repeat_escape(&mut h);
+            h.update(|app, window, _| {
+                assert!(app.layout.drawer);
+                assert!(
+                    app.layout
+                        .sidebar_focus
+                        .as_ref()
+                        .unwrap()
+                        .is_focused(window)
+                );
+            });
+            h.window.simulate_keystroke("escape");
+            h.draw();
+            h.read(|app, _| assert!(!app.layout.drawer));
+        }
+        h.update(|app, window, cx| assert!(app.composer.editor_focused(window, cx)));
+    }
+}
+
+#[test]
+fn sidebar_click_opens_and_double_click_renames_without_losing_the_draft() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        if width < 720. {
+            // The drawer closes on a click. Its menu stays accessible without hover.
+            let more = bounds("sidebar-more-0").unwrap().center();
+            assert!(bounds("sidebar-archive-0").is_err());
+            h.window.simulate_mouse_move(more);
+            h.window.simulate_click(more, MouseButton::Left);
+            h.draw();
+            h.read(|app, _| assert!(matches!(app.overlay, Some(Overlay::Session(0, _)))));
+            continue;
+        }
+        assert!(bounds("sidebar-more-0").is_err());
+        click_row(&mut h, 1, Modifiers::default());
+        h.read(|app, _| {
+            assert_eq!(app.active, 0);
+            assert!(app.overlay.is_none());
+        });
+        click_row(&mut h, 2, Modifiers::default());
+        h.read(|app, _| assert_eq!(app.overlay, Some(Overlay::Rename(0, false))));
+        let title = if zh { "新的名称" } else { "New title" };
+        h.window.simulate_input(title);
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        h.read(|app, cx| {
+            assert_eq!(app.sessions[0].title, title);
+            assert_eq!(app.composer.value(cx), "draft");
+            assert!(app.overlay.is_none());
+        });
+    }
+}
+
+#[test]
+fn sidebar_selection_does_not_start_rename_and_f2_only_edits_the_focused_row() {
+    let mut h = sidebar(true, false, 1280., 820.);
+    let modifiers = Modifiers {
+        control: !cfg!(target_os = "macos"),
+        platform: cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    click_row(&mut h, 2, modifiers);
+    h.read(|app, _| {
+        assert!(app.is_session_selected(0));
+        assert!(app.overlay.is_none());
+    });
+    h.window.simulate_keystroke("f2");
+    h.draw();
+    h.read(|app, _| assert_eq!(app.overlay, Some(Overlay::Rename(0, false))));
+    h.window.simulate_input("Cancelled");
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    h.read(|app, cx| {
+        assert!(app.overlay.is_none());
+        assert_eq!(app.sessions[0].title, "Test");
+        assert_eq!(app.composer.value(cx), "draft");
+    });
+}
+
+#[test]
+fn sidebar_hover_archive_is_undoable_and_unavailable_during_work() {
+    let mut h = sidebar(false, true, 1280., 820.);
+    h.update(|app, _, cx| {
+        app.sessions.push(Session::new(
+            "example".into(),
+            "Another",
+            "CodexMark",
+            vec![Message::User("One more".into())],
+        ));
+        app.sessions[1].running = true;
+        cx.notify();
+    });
+    h.draw();
+    for (id, running) in [(1, true), (0, false)] {
+        let rect = bounds(&format!("sidebar-session-{id}")).unwrap();
+        h.window
+            .simulate_mouse_move(point(rect.left() + px(8.), rect.center().y));
+        h.draw();
+        let more = bounds(&format!("sidebar-more-{id}")).unwrap();
+        let title = bounds(&format!("sidebar-session-{id}")).unwrap();
+        assert!(title.right() <= more.left());
+        let archive = bounds(&format!("sidebar-archive-{id}"));
+        assert_eq!(archive.is_err(), running);
+        if let Ok(archive) = archive {
+            let button = archive.center();
+            h.window.simulate_mouse_move(button);
+            h.window.simulate_click(button, MouseButton::Left);
+            h.draw();
+        }
+    }
+    h.read(|app, _| {
+        assert!(app.sessions[0].archived);
+        assert!(!app.sessions[1].archived);
+        assert_eq!(
+            app.sidebar.selection.archive_undo.active().unwrap().items[0].id,
+            0
+        );
+    });
+    h.update(|app, _, cx| app.undo_archived_sessions(cx));
+    h.draw();
+    h.read(|app, _| {
+        assert!(!app.sessions[0].archived);
+        assert!(app.sidebar.selection.archive_undo.active().is_none());
+    });
+}

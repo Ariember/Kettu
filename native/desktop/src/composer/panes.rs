@@ -53,31 +53,55 @@ pub(super) struct ComposerLayout {
     pub(super) attachments_limit: f32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Metrics {
+    pub(super) line: f32,
+    pub(super) scale: f32,
+}
+
+impl Metrics {
+    pub(super) fn tools(self) -> f32 {
+        // Add is a fixed 28px target. Send and the menu buttons follow the UI size.
+        28. * self.scale.max(1.)
+    }
+
+    pub(super) fn footer(self) -> f32 {
+        36. * self.scale
+    }
+}
+
 impl ComposerLayout {
     /// Reserve a visible line in the editor and the action row before
     /// expanding the scrollable trays. Keep part of the thread in view.
     pub(super) fn fit(
         height: f32,
-        line: f32,
+        metrics: Metrics,
         new_session: bool,
         top: f32,
         has_attachments: bool,
         requested_height: Option<f32>,
         viewport_height: f32,
     ) -> Self {
-        const FOOTER: f32 = 36.;
-        const NORMAL: f32 = 14. + 14. + 28. + 10.;
-        const COMPACT: f32 = 6. + 6. + 28. + 6.;
+        let line = metrics.line;
+        let footer = metrics.footer();
+        let normal_height = 14. + 14. + metrics.tools() + 10.;
+        let compact_height = 6. + 6. + metrics.tools() + 6.;
         let attachments = if has_attachments { 48. } else { 0. };
         let trays = top + attachments;
         let available = if new_session {
             height
         } else {
-            (height - line * 2.).max(COMPACT + line + trays).min(height)
+            (height - line * 2.)
+                .max(compact_height + line + trays)
+                .min(height)
         };
-        let compact = available < NORMAL + FOOTER + line * 2. + trays;
-        let show_footer = available >= COMPACT + FOOTER + line + trays;
-        let fixed = if compact { COMPACT } else { NORMAL } + if show_footer { FOOTER } else { 0. };
+        let compact = available < normal_height + footer + line * 2. + trays;
+        let show_footer = available >= compact_height + footer + line + trays;
+        let fixed = if compact {
+            compact_height
+        } else {
+            normal_height
+        } + if show_footer { footer } else { 0. };
         let room = available - fixed - trays;
         let editor_limit = room.min((viewport_height * 0.5).floor()).max(line);
         let editor_height = requested_height
@@ -107,6 +131,10 @@ impl ComposerLayout {
 mod tests {
     use super::*;
     use crate::composer::{Attachment, AttachmentKind, EffortLevel, LaunchMode, PermissionMode};
+
+    fn metrics(line: f32) -> Metrics {
+        Metrics { line, scale: 1. }
+    }
 
     fn file(id: u64) -> Attachment {
         Attachment {
@@ -190,7 +218,15 @@ mod tests {
                         (0., true),
                         (0., false),
                     ] {
-                        let size = ComposerLayout::fit(height, line, new, top, files, None, height);
+                        let size = ComposerLayout::fit(
+                            height,
+                            metrics(line),
+                            new,
+                            top,
+                            files,
+                            None,
+                            height,
+                        );
                         let used = if size.compact { 46. } else { 66. }
                             + if size.show_footer { 36. } else { 0. }
                             + size.rows as f32 * line
@@ -202,26 +238,39 @@ mod tests {
                 }
             }
         }
-        let regular = ComposerLayout::fit(760., 21.7, false, 58., true, None, 760.);
+        let regular = ComposerLayout::fit(760., metrics(21.7), false, 58., true, None, 760.);
         assert!(!regular.compact && regular.show_footer);
         assert_eq!(regular.rows, 8);
         assert!(regular.attachments_limit >= 48. && regular.top_limit >= 58.);
-        let tiny = ComposerLayout::fit(100., 21.7, false, 0., true, None, 100.);
+        let tiny = ComposerLayout::fit(100., metrics(21.7), false, 0., true, None, 100.);
         assert!(tiny.compact && !tiny.show_footer);
         assert_eq!(tiny.rows, 1);
         assert!(tiny.attachments_limit > 0.);
     }
 
     #[test]
+    fn scaling_controls_reserves_room_for_the_send_button_and_visible_footer() {
+        for scale in [0.8, 1.25, 1.5, 2.] {
+            let metrics = Metrics { line: 24., scale };
+            let minimum = metrics.tools() + 18. + metrics.footer() + metrics.line;
+            let layout = ComposerLayout::fit(minimum, metrics, true, 0., false, None, 720.);
+            assert!(layout.compact && layout.show_footer);
+            assert_eq!(layout.rows, 1);
+            let tiny = ComposerLayout::fit(minimum - 1., metrics, true, 0., false, None, 720.);
+            assert!(tiny.compact && !tiny.show_footer);
+        }
+    }
+
+    #[test]
     fn manual_height_preserves_trays_and_caps_at_half_the_window() {
-        let large = ComposerLayout::fit(760., 22., false, 58., true, Some(510.), 801.);
+        let large = ComposerLayout::fit(760., metrics(22.), false, 58., true, Some(510.), 801.);
         assert_eq!(large.editor_height, Some(400.));
         assert_eq!(large.rows, 18);
-        let split = ComposerLayout::fit(350., 22., false, 58., true, Some(400.), 801.);
+        let split = ComposerLayout::fit(350., metrics(22.), false, 58., true, Some(400.), 801.);
         assert_eq!(split.editor_height, Some(98.));
         assert_eq!(split.top_limit, 58.);
         assert_eq!(split.attachments_limit, 48.);
-        let tiny = ComposerLayout::fit(100., 22., false, 0., true, Some(400.), 801.);
+        let tiny = ComposerLayout::fit(100., metrics(22.), false, 0., true, Some(400.), 801.);
         assert_eq!(tiny.editor_height, None);
         assert_eq!(tiny.rows, 1);
     }

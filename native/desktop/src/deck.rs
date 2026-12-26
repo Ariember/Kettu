@@ -497,14 +497,69 @@ impl Cover {
 }
 
 pub(crate) fn deck_preview(width: f32, t: Theme) -> Div {
-    render_cover(Cover::tile(width), false, t)
+    render_cover(Cover::tile(width), false, None, t)
 }
 
-pub(crate) fn deck_message_preview(width: f32, open: bool, t: Theme) -> Div {
-    render_cover(Cover::message(width), open, t)
+pub(crate) fn deck_message_preview(width: f32, open: bool, hovered: bool, t: Theme) -> Div {
+    render_cover(Cover::message(width), open, Some(hovered), t)
 }
 
-fn render_cover(cover: Cover, open: bool, t: Theme) -> Div {
+#[derive(IntoElement)]
+struct MessagePage {
+    page: Div,
+    shadows: Vec<BoxShadow>,
+    hovered: bool,
+    theme: Theme,
+}
+
+fn message_page_motion(
+    tween: &mut crate::ui::motion::Tween<1>,
+    now: std::time::Instant,
+    hovered: bool,
+    reduced: bool,
+) -> (f32, f32, bool) {
+    let target = [if hovered { 1. } else { 0. }];
+    let ([lift], moving) = tween.sample(target, now, 420., [0.22, 1., 0.36, 1.], reduced);
+    let offset = if reduced { 0. } else { -3. * lift };
+    (offset, lift, moving)
+}
+
+impl gpui::RenderOnce for MessagePage {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        let state = window.use_keyed_state("deck-page-lift", cx, |_, _| {
+            std::cell::Cell::new(crate::ui::motion::Tween::new([0.], now))
+        });
+        let mut tween = state.read(cx).get();
+        let (offset, lift, moving) =
+            message_page_motion(&mut tween, now, self.hovered, self.theme.reduce_motion);
+        state.read(cx).set(tween);
+        if moving {
+            window.request_animation_frame();
+        }
+        let mut shadows = self.shadows;
+        if lift > 0. {
+            let mut raised = crate::pages::kit::artifact_page_lift_shadow(self.theme);
+            if lift < 1. {
+                for shadow in &mut shadows {
+                    shadow.color.a *= 1. - lift;
+                }
+                for shadow in &mut raised {
+                    shadow.color.a *= lift;
+                }
+                shadows.extend(raised);
+            } else {
+                shadows = raised;
+            }
+        }
+        crate::ui::motion::Translate {
+            offset: point(px(0.), px(offset)),
+            child: self.page.shadow(shadows).into_any_element(),
+        }
+    }
+}
+
+fn render_cover(cover: Cover, open: bool, message_hovered: Option<bool>, t: Theme) -> Div {
     let bg = t.c("shell-subtle");
     let edge = if t.dark {
         gpui::white().opacity(0.10)
@@ -530,17 +585,25 @@ fn render_cover(cover: Cover, open: bool, t: Theme) -> Div {
         })
         .when(!t.dark, |d| d.child(crate::pages::deck_card_glow(t, open)))
         .when(cover.width > 0., |d| {
-            d.child(
-                render_slide_face(
-                    &SLIDES[0],
-                    cover.width,
-                    cover.height,
-                    SlideSurface::Snapshot,
-                    6.,
-                )
-                .flex_none()
-                .shadow(crate::ui::elevated_card_shadow(t, edge)),
+            let page = render_slide_face(
+                &SLIDES[0],
+                cover.width,
+                cover.height,
+                SlideSurface::Snapshot,
+                6.,
             )
+            .flex_none();
+            let shadows = crate::ui::elevated_card_shadow(t, edge);
+            if let Some(hovered) = message_hovered {
+                d.child(MessagePage {
+                    page,
+                    shadows,
+                    hovered,
+                    theme: t,
+                })
+            } else {
+                d.child(page.shadow(shadows))
+            }
         })
 }
 
@@ -2769,6 +2832,30 @@ mod tests {
         assert_eq!(night.bg_from, hex(SLIDE_DARK_FROM));
         assert_ne!(night.title, snapshot.title);
         assert_ne!(night.pill_bg, snapshot.pill_bg);
+    }
+
+    #[test]
+    fn message_page_lift_reverses_without_jumping_and_respects_reduced_motion() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut tween = crate::ui::motion::Tween::new([0.], start);
+        let mut motion = |ms, hover, reduced| {
+            message_page_motion(
+                &mut tween,
+                start + Duration::from_millis(ms),
+                hover,
+                reduced,
+            )
+        };
+        assert_eq!(motion(0, true, false), (0., 0., true));
+        let (offset, _, _) = motion(120, true, false);
+        assert!(offset < 0. && offset > -3.);
+        assert_eq!(motion(120, false, false).0, offset);
+        assert_eq!(motion(540, false, false), (0., 0., false));
+        motion(600, true, false);
+        assert_eq!(motion(1020, true, false), (-3., 1., false));
+        assert_eq!(motion(1020, true, true), (0., 1., false));
     }
 
     #[test]

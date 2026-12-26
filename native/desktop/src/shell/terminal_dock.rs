@@ -8,11 +8,11 @@ use crate::{
     ui::{self, Theme, col, icon, row},
 };
 use gpui::{
-    AnyElement, Context, CursorStyle, DragMoveEvent, Empty, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Window, div, prelude::*, px,
+    AnyElement, Context, CursorStyle, DragMoveEvent, Empty, HitboxBehavior, KeyDownEvent,
+    MouseButton, MouseDownEvent, Rgba, Window, canvas, div, fill, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
-use std::cell::Cell;
+use std::{cell::Cell, time::Instant};
 
 pub(crate) const DEFAULT_BOTTOM_HEIGHT: f32 = 260.;
 pub(crate) const MIN_BOTTOM_HEIGHT: f32 = 140.;
@@ -21,7 +21,6 @@ pub(crate) const MAX_BOTTOM_HEIGHT_SHARE: f32 = 0.70;
 pub(crate) const BOTTOM_HEIGHT_KEY_STEP: f32 = 32.;
 pub(crate) const DOCK_GAP: f32 = GAP;
 const MIN_USABLE_DEGRADED_DOCK: f32 = 80.;
-const DOCK_HEADER_HEIGHT: f32 = 34.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BottomTerminalEdge {
@@ -145,22 +144,95 @@ fn dock_button(
     label: &'static str,
     t: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    row()
+    ui::test_target(row(), id)
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .size(px(24.))
+        .size(px((28. * t.ui_scale()).round()))
         .flex_shrink_0()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(8.))
         .cursor_pointer()
         .focusable()
         .tab_stop(true)
         .focus_visible(|s| s.bg(t.c("control-on-tint")))
-        .hover(|s| s.bg(t.c("shell-hover")))
+        .hover(|s| s.bg(t.c("pane-tab-tool-hover")))
         .active(|s| s.bg(t.c("shell-select")))
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        .child(icon(glyph, 14., t.c("shell-muted")))
+        .child(icon(glyph, 16., t.c("pane-tab-icon")))
+}
+
+pub(crate) fn dock_actions(t: Theme, cx: &mut Context<Workbench>) -> gpui::Div {
+    row()
+        .gap(px(2.))
+        .flex_none()
+        .child(
+            dock_button(
+                "move-terminal-to-side",
+                "SidebarRightIcon",
+                t.tr("Move to side panel", "移回右侧面板"),
+                t,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                DRAG_GRAB.set(None);
+                this.move_terminal_placement(TerminalPlacement::Side, window, cx);
+            })),
+        )
+        .child(
+            dock_button(
+                "hide-bottom-terminal",
+                "Cancel01Icon",
+                t.tr("Hide terminal", "隐藏终端"),
+                t,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                DRAG_GRAB.set(None);
+                this.hide_bottom_terminal(window, cx);
+            })),
+        )
+}
+
+fn dock_grip(t: Theme, keyboard: bool) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hit, window, cx| {
+            let dragging = DRAG_GRAB.get().is_some_and(|drag| drag.moved);
+            let color = if dragging {
+                t.c("primary")
+            } else {
+                t.c("text-tertiary")
+                    .opacity(if keyboard || hit.is_hovered(window) {
+                        0.7
+                    } else {
+                        0.
+                    })
+            }
+            .to_rgb();
+            let now = Instant::now();
+            let target = [color.r, color.g, color.b, color.a];
+            let state = window.use_keyed_state("dock-grip-motion", cx, |_, _| {
+                Cell::new(ui::motion::Tween::new(target, now))
+            });
+            let mut fade = state.read(cx).get();
+            let ([r, g, b, a], moving) =
+                fade.sample(target, now, 150., [0.25, 0.1, 0.25, 1.], t.reduce_motion);
+            state.read(cx).set(fade);
+            if moving {
+                window.request_animation_frame();
+            }
+            if a > 0. {
+                let grip = gpui::Bounds::centered_at(
+                    bounds.center(),
+                    gpui::size(px(48. * t.ui_scale()), px(4.)),
+                );
+                #[cfg(feature = "visual-tests")]
+                crate::visual_tests::record_target("bottom-terminal-grip", grip);
+                window.paint_quad(fill(grip, Rgba { r, g, b, a }).corner_radii(px(2.)));
+            }
+        },
+    )
+    .w_full()
+    .h_full()
 }
 
 impl Workbench {
@@ -184,7 +256,7 @@ impl Workbench {
         let dock = self.render_bottom_terminal_sheet(width, split.dock_height, window, cx);
 
         if !dock_surface.moving {
-            let divider = self.bottom_terminal_divider(split, cx);
+            let divider = self.bottom_terminal_divider(split, window, cx);
             return col()
                 .id("main-bottom-terminal-split")
                 .w(px(width))
@@ -249,10 +321,15 @@ impl Workbench {
     fn bottom_terminal_divider(
         &self,
         split: BottomDockSplit,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let t = self.theme;
-        let ink = t.c("border-strong");
+        let focus = window.use_keyed_state("bottom-terminal-resize-focus", cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        });
+        let focus = focus.read(cx).clone();
+        let keyboard = focus.is_focused(window) && window.last_input_was_keyboard();
         let label = t.tr(
             "Resize terminal height (Up/Down arrows, double-click or Home to reset)",
             "调整底部终端高度（上下方向键，双击或 Home 重置）",
@@ -262,22 +339,30 @@ impl Workbench {
         };
         let start_height = split.dock_height;
         let available = split.available;
-        row()
+        let (min, max) = bottom_height_bounds(available);
+        ui::test_target(row(), "resize-bottom-terminal")
             .id("resize-bottom-terminal")
+            .role(gpui::Role::Splitter)
+            .aria_orientation(gpui::Orientation::Horizontal)
+            .aria_numeric_value(start_height.into())
+            .aria_min_numeric_value(min.into())
+            .aria_max_numeric_value(max.into())
+            .aria_numeric_value_step(BOTTOM_HEIGHT_KEY_STEP.into())
             .w_full()
             .h(px(DOCK_GAP))
             .flex_shrink_0()
             .items_center()
             .justify_center()
             .cursor(CursorStyle::ResizeRow)
-            .focusable()
+            .track_focus(&focus)
             .tab_stop(true)
             .aria_label(label)
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .group("resize-bottom-terminal")
+            .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    focus.focus(window, cx);
                     DRAG_GRAB.set(Some(DragGrab {
                         session_ix: this.active,
                         start_y: event.position.y.as_f32(),
@@ -299,7 +384,12 @@ impl Workbench {
                 }
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if crate::keys::is_ime_preedit(&event.keystroke) {
+                let modifiers = event.keystroke.modifiers;
+                if modifiers.alt
+                    || modifiers.control
+                    || modifiers.platform
+                    || crate::keys::is_ime_preedit(&event.keystroke)
+                {
                     return;
                 }
                 let Some(next) = step_height(
@@ -319,16 +409,7 @@ impl Workbench {
                 window.prevent_default();
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .w(px(36.))
-                    .h(px(2.))
-                    .rounded_full()
-                    .bg(t.c("border-subtle"))
-                    .group_hover("resize-bottom-terminal", move |s| {
-                        s.w_full().h(px(1.)).bg(ink)
-                    }),
-            )
+            .child(dock_grip(t, keyboard))
     }
 
     fn render_bottom_terminal_sheet(
@@ -340,57 +421,13 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let inner_w = (width - 2.).max(1.);
-        let inner_h = (height - DOCK_HEADER_HEIGHT - 2.).max(1.);
+        let inner_h = (height - 2.).max(1.);
         let content = self.render_pane_content(Pane::Terminal, inner_w, inner_h, window, cx);
         let focus = self
             .layout
             .bottom_terminal_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-
-        let header = row()
-            .h(px(DOCK_HEADER_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(10.))
-            .gap(px(6.))
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
-            .child(icon(Pane::Terminal.icon(), 14., t.c("shell-muted")))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(t.ui - 1.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("text-primary"))
-                    .child(Pane::Terminal.label(t)),
-            )
-            .child(
-                dock_button(
-                    "move-terminal-to-side",
-                    "SidebarRightIcon",
-                    t.tr("Move to side panel", "移回右侧面板"),
-                    t,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    DRAG_GRAB.set(None);
-                    this.move_terminal_placement(TerminalPlacement::Side, window, cx);
-                })),
-            )
-            .child(
-                dock_button(
-                    "hide-bottom-terminal",
-                    "Cancel01Icon",
-                    t.tr("Hide terminal", "隐藏终端"),
-                    t,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    DRAG_GRAB.set(None);
-                    this.hide_bottom_terminal(window, cx);
-                })),
-            );
 
         div()
             .id("bottom-terminal-dock")
@@ -406,7 +443,6 @@ impl Workbench {
                         this.layout.bottom_terminal_used = true;
                         this.tab_strip.used = false;
                     }))
-                    .child(header)
                     .child(
                         div()
                             .relative()
@@ -462,8 +498,13 @@ impl Workbench {
     }
 
     pub(super) fn finish_bottom_terminal_mouse_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(grab) = DRAG_GRAB.take()
-            && grab.moved
+        let Some(grab) = DRAG_GRAB.take() else {
+            return;
+        };
+        if grab.moved {
+            cx.notify();
+        }
+        if grab.moved
             && grab.session_ix == self.active
             && self.page == Page::Chat
             && !self.layout.narrow

@@ -173,13 +173,13 @@ impl Workbench {
             .rounded(px(6.))
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(t.ui))
-            .line_height(px(20.));
+            .line_height(px(20. * t.ui_scale()));
 
         if let Some(mark_name) = trig.mark {
             button = button.child(
                 row()
                     .relative()
-                    .size(px(18.))
+                    .size(px(18. * t.ui_scale()))
                     .flex_shrink_0()
                     .justify_center()
                     .child(icon(mark_name, 14., agent_mark_color(mark_name, t)))
@@ -216,7 +216,7 @@ impl Workbench {
             };
             button = button.child(
                 row()
-                    .size(px(18.))
+                    .size(px(18. * t.ui_scale()))
                     .flex_shrink_0()
                     .justify_center()
                     .child(spinner),
@@ -236,12 +236,13 @@ impl Workbench {
                 div()
                     .min_w_0()
                     .text_color(if model_open {
-                        t.c("control-on")
+                        t.c("composer-ink")
                     } else if trig.muted_label {
                         t.c("composer-muted")
                     } else {
                         t.c("text-secondary")
                     })
+                    .group_hover("composer-model-btn", |s| s.text_color(t.c("composer-ink")))
                     .truncate()
                     .child(trig.label),
             )

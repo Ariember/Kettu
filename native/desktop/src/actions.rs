@@ -270,7 +270,7 @@ impl Workbench {
         }
         self.clear_workspace_search_if_leaving(None);
         self.session_browser.close_panel();
-        self.sidebar.close_popups();
+        self.close_sidebar_popups(cx);
         self.sidebar.peek.clear();
         self.thread.clear_selection();
         self.overlay = None;
@@ -527,6 +527,9 @@ impl Workbench {
         self.overlay = None;
         self.close_image_lightbox();
         self.dismiss_unapplied_turn_undo(cx);
+        if self.layout.drawer || self.sidebar.peek.visible() {
+            self.close_sidebar_popups(cx);
+        }
         self.sidebar.peek.clear();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;

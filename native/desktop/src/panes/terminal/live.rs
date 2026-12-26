@@ -1,6 +1,9 @@
 mod control;
 
-use super::{MONO_FONT, TermSide, icon_tool_btn, is_double_click, pane_btn, selection};
+use super::{
+    MONO_FONT, TermSide, dock_actions, icon_tool_btn, in_bottom_sheet, is_double_click, pane_btn,
+    selection, strip_height, tab_strip, terminal_close, terminal_tab,
+};
 use crate::{
     Workbench,
     keys::matches_binding,
@@ -21,7 +24,6 @@ use gpui_component::{
 };
 use serde_json::json;
 
-const STRIP: f32 = 34.;
 const PADDING: f32 = 8.;
 const SPLIT_MIN: f32 = 360.;
 
@@ -83,9 +85,10 @@ impl Metrics {
         }
     }
 
-    fn size(self, width: f32, height: f32) -> (u16, u16) {
+    fn size(self, width: f32, height: f32, t: Theme, docked: bool) -> (u16, u16) {
+        let body_height = height - strip_height(t, docked);
         let cols = ((width - PADDING * 2.) / self.cell).floor().clamp(2., 400.);
-        let rows = ((height - STRIP - PADDING * 2.) / self.line)
+        let rows = ((body_height - PADDING * 2.) / self.line)
             .floor()
             .clamp(1., 160.);
         (cols as u16, rows as u16)
@@ -899,9 +902,20 @@ fn empty(t: Theme, label: &'static str) -> Div {
         .child(label)
 }
 
-fn tabbar(owner: usize, panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> Div {
+fn tabbar(
+    owner: usize,
+    panel: &Panel,
+    t: Theme,
+    width: f32,
+    docked: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let allow_split = width >= SPLIT_MIN;
-    let mut strip = row().h_full().gap(px(3.));
+    let mut strip = row()
+        .id("terminal-live-tabs")
+        .role(Role::TabList)
+        .h_full()
+        .gap(px(3.));
     for tab in &panel.tabs {
         let id = tab.id;
         let name = tab.info.name.clone();
@@ -942,30 +956,7 @@ fn tabbar(owner: usize, panel: &Panel, t: Theme, width: f32, cx: &mut Context<Wo
         let ghost = name.clone();
         let close = format!("{} {name}", t.tr("Close", "关闭"));
         strip = strip.child(
-            row()
-                .id(("live-terminal-tab", id))
-                .flex_none()
-                .h(px(26.))
-                .max_w(px(168.))
-                .gap(px(5.))
-                .pl(px(8.))
-                .pr(px(5.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_color(fg)
-                .text_size(px(12.))
-                .when(focused, |d| {
-                    d.bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(visible && !focused, |d| {
-                    d.bg(t.c("bg-subtle"))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                })
-                .when(!visible, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+            terminal_tab(("live-terminal-tab", id), &name, visible, focused, t)
                 .on_drag(
                     TermTabDrag {
                         row: owner,
@@ -1004,20 +995,12 @@ fn tabbar(owner: usize, panel: &Panel, t: Theme, width: f32, cx: &mut Context<Wo
                     |d, badge| d.child(badge),
                 )
                 .child(
-                    row()
-                        .id(("live-terminal-close", id))
-                        .role(Role::Button)
-                        .aria_label(close)
-                        .flex_none()
-                        .size(px(16.))
-                        .justify_center()
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(t.c("pane-tab-x-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    terminal_close(("live-terminal-close", id), close, visible, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.close_live_terminal(Some(id), false, cx);
-                        }))
-                        .child(icon("Cancel01Icon", 10.5, t.c("text-tertiary"))),
+                        }),
+                    ),
                 ),
         );
     }
@@ -1027,15 +1010,7 @@ fn tabbar(owner: usize, panel: &Panel, t: Theme, width: f32, cx: &mut Context<Wo
     let focused_tab = panel.focused();
     let show_launch_menu = has_launch_menu(panel);
     let menu_open = panel.menu;
-    row()
-        .flex_none()
-        .w_full()
-        .h(px(STRIP))
-        .px(px(6.))
-        .gap(px(4.))
-        .bg(t.c("bg-app"))
-        .border_b_1()
-        .border_color(t.c("border-subtle"))
+    tab_strip(t, docked)
         .child(
             div()
                 .flex_1()
@@ -1165,6 +1140,7 @@ fn tabbar(owner: usize, panel: &Panel, t: Theme, width: f32, cx: &mut Context<Wo
                 )
             })
         })
+        .when(docked, |strip| strip.child(dock_actions(t, cx)))
 }
 
 fn ansi(code: i32, t: Theme) -> Option<Hsla> {
@@ -2279,12 +2255,13 @@ fn tab_menu_overlay(
     panel: &Panel,
     menu: TabMenu,
     t: Theme,
+    docked: bool,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let mut box_el = col()
         .id("term-live-menu-popover")
         .absolute()
-        .top(px(STRIP + 4.))
+        .top(px(strip_height(t, docked) + 4.))
         .right(px(8.))
         .min_w(px(216.))
         .max_w(px(296.))
@@ -2767,6 +2744,22 @@ pub(super) fn render(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = this.theme;
+    let docked = in_bottom_sheet(this);
+    let fallback = |pane: Div, cx: &mut Context<Workbench>| {
+        pane.when(docked, |pane| {
+            pane.child(
+                tab_strip(t, true)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(t.tr("Terminal", "终端")),
+                    )
+                    .child(dock_actions(t, cx)),
+            )
+        })
+    };
     let mut pane = col()
         .relative()
         .w(px(width))
@@ -2789,7 +2782,7 @@ pub(super) fn render(
                 })),
             )
         });
-        return pane.child(body).into_any_element();
+        return fallback(pane, cx).child(body).into_any_element();
     }
     this.load_terminals(cx);
     this.sync_terminal_selection(window, cx);
@@ -2800,7 +2793,7 @@ pub(super) fn render(
         window,
     );
     let Some(panel) = this.live_terminal.panels.get_mut(&id) else {
-        return pane.into_any_element();
+        return fallback(pane, cx).into_any_element();
     };
     if panel.restricted {
         let refresh = t.tr("Refresh", "刷新");
@@ -2826,13 +2819,11 @@ pub(super) fn render(
                 this.retry_restricted_terminal(cx);
             })),
         );
-        return pane.child(body).into_any_element();
-    }
-    if let Some(error) = panel.error {
-        pane = pane.child(error_strip(error, t, cx));
+        return fallback(pane, cx).child(body).into_any_element();
     }
     if !panel.loaded {
-        return pane
+        return fallback(pane, cx)
+            .when_some(panel.error, |p, error| p.child(error_strip(error, t, cx)))
             .when(panel.error.is_none(), |p| {
                 p.child(empty(t, t.tr("Loading terminals…", "正在载入终端…")))
             })
@@ -2847,7 +2838,7 @@ pub(super) fn render(
     } else {
         width
     };
-    let (cols, rows) = metrics.size(side_width, height);
+    let (cols, rows) = metrics.size(side_width, height, t, docked);
     panel.size = Some((cols, rows));
     if let Some((agent_id, key)) = panel.sign_in.take() {
         let is_home = panel.home_sign_in;
@@ -2862,7 +2853,7 @@ pub(super) fn render(
     let panel = &this.live_terminal.panels[&id];
     let preserved_drafts = panel.preserved_drafts;
     let active_menu = panel.menu;
-    let menu_overlay = active_menu.map(|menu| tab_menu_overlay(panel, menu, t, cx));
+    let menu_overlay = active_menu.map(|menu| tab_menu_overlay(panel, menu, t, docked, cx));
     let confirm_all = panel.confirm_close_all.clone();
     pane = pane
         .on_mouse_down(
@@ -2875,7 +2866,8 @@ pub(super) fn render(
                 }
             }),
         )
-        .child(tabbar(id, panel, t, width, cx));
+        .child(tabbar(id, panel, t, width, docked, cx))
+        .when_some(panel.error, |p, error| p.child(error_strip(error, t, cx)));
     if preserved_drafts > 0 {
         pane = pane.child(preserved_drafts_strip(preserved_drafts, t, cx));
     }
@@ -2984,4 +2976,35 @@ pub(super) fn render(
             d.child(confirm_close_all_overlay(confirm, t, cx))
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pty_grid_accounts_for_the_visible_strip_once_and_follows_ui_scale() {
+        let metrics = Metrics {
+            font: 14.,
+            cell: 8.,
+            line: 18.,
+        };
+        let t = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: true,
+            reduce_transparency: false,
+        };
+        assert_eq!(metrics.size(816., 230., t, false), (100, 10));
+        assert_eq!(metrics.size(816., 230., t, true), (100, 9));
+        assert_eq!(metrics.size(816., 234., t, true), (100, 10));
+        assert_eq!(
+            metrics.size(816., 234., Theme { ui: 16., ..t }, true),
+            (100, 9)
+        );
+        assert_eq!(metrics.size(816., 138., t, true), (100, 4));
+        assert_eq!(metrics.size(16., 1., t, true), (2, 1));
+    }
 }

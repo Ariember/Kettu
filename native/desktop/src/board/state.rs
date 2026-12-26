@@ -104,6 +104,17 @@ pub(super) enum Row {
     Drawer(Section),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CardEdges {
+    pub slot: usize,
+    pub first: bool,
+    pub last: bool,
+}
+
+impl CardEdges {
+    pub(super) const COUNT: usize = Section::DEFAULT_ORDER.len() + 1;
+}
+
 #[derive(Default)]
 struct Preferences {
     project_open: bool,
@@ -118,6 +129,8 @@ pub(crate) struct BoardState {
     peek: BTreeMap<Section, Task<()>>,
     session: usize,
     pub(super) rows: Vec<Row>,
+    pub(super) floating: bool,
+    card_starts: Vec<(usize, usize)>,
     pub(super) list: ListState,
     pub(super) visible: Vec<Section>,
     pub(super) groups: [Group; 5],
@@ -156,6 +169,8 @@ impl Default for BoardState {
             peek: Default::default(),
             session: usize::MAX,
             rows: Vec::new(),
+            floating: false,
+            card_starts: Vec::with_capacity(CardEdges::COUNT),
             list: ListState::new(0, ListAlignment::Top, px(140.)),
             visible: Vec::new(),
             groups: Default::default(),
@@ -630,6 +645,27 @@ impl BoardState {
             move_visible_section(&mut self.order, &self.visible, a, b);
         }
     }
+    pub(super) fn set_floating(&mut self, floating: bool) {
+        if self.floating != floating {
+            self.floating = floating;
+            self.list.remeasure();
+        }
+    }
+
+    pub(super) fn card_edges(&self, ix: usize) -> CardEdges {
+        let next = self.card_starts.partition_point(|&(start, _)| start <= ix);
+        let (start, slot) = self.card_starts[next - 1];
+        let end = self
+            .card_starts
+            .get(next)
+            .map_or(self.rows.len(), |&(index, _)| index);
+        CardEdges {
+            slot,
+            first: start == ix,
+            last: ix + 1 == end,
+        }
+    }
+
     pub(super) fn prepare_rows(&mut self, progress: Option<(usize, usize)>) {
         if self.plan.as_ref().is_none_or(|plan| plan.msg_ix.is_none()) {
             self.plan = progress
@@ -642,7 +678,9 @@ impl BoardState {
                 });
         }
         let mut rows = Vec::new();
+        self.card_starts.clear();
         if let Some(plan) = &self.plan {
+            self.card_starts.push((0, 0));
             rows.push(Row::Plan);
             if self.plan_open() {
                 rows.extend((0..plan.steps.len()).map(Row::Step));
@@ -659,6 +697,7 @@ impl BoardState {
                 continue;
             }
             self.visible.push(id);
+            self.card_starts.push((rows.len(), id.index() + 1));
             rows.push(Row::Header(id));
             if !self.open(id) {
                 continue;
@@ -734,6 +773,11 @@ impl BoardState {
                 prefix..self.rows.len() - suffix,
                 rows.len() - prefix - suffix,
             );
+            // A folded section changes the padding of the preceding row,
+            // even when that row is in the unchanged prefix of the splice.
+            if self.floating && prefix > 0 {
+                self.list.remeasure_items(prefix - 1..prefix);
+            }
             self.rows = rows;
         }
     }
@@ -878,6 +922,53 @@ mod tests {
         board.prepare_rows(None);
         assert_eq!(board.visible, [Section::Artifacts, Section::Status]);
         assert_eq!(board.order.len(), Section::DEFAULT_ORDER.len());
+    }
+
+    #[test]
+    fn floating_cards_follow_the_visible_edges_after_collapsing_and_removing_the_plan() {
+        let mut board = snapshot(&[]);
+        board.set_floating(true);
+        board.project.path = Some("E:/local/habit-tracker".into());
+        board.project.branch = Some("main".into());
+        board.prepare_rows(Some((1, 3)));
+        let git = Section::Git.index() + 1;
+        assert_eq!(board.rows, [Row::Plan, Row::Header(Section::Git), Row::Git]);
+        assert_eq!(
+            board.card_edges(0),
+            CardEdges {
+                slot: 0,
+                first: true,
+                last: true
+            }
+        );
+        assert_eq!(
+            board.card_edges(1),
+            CardEdges {
+                slot: git,
+                first: true,
+                last: false
+            }
+        );
+        assert_eq!(
+            board.card_edges(2),
+            CardEdges {
+                slot: git,
+                first: false,
+                last: true
+            }
+        );
+
+        board.toggle(Section::Git, false);
+        board.prepare_rows(None);
+        assert_eq!(board.rows, [Row::Header(Section::Git)]);
+        assert_eq!(
+            board.card_edges(0),
+            CardEdges {
+                slot: git,
+                first: true,
+                last: true
+            }
+        );
     }
 
     #[test]
