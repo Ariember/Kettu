@@ -1461,11 +1461,12 @@ impl Workbench {
         } else {
             None
         };
-        let computer_banner = if focused && index == self.active {
-            self.render_computer_session_banner(column, cx)
-        } else {
-            None
-        };
+        let computer_banner =
+            if focused && index == self.active && self.pane != Some(Pane::Computer) {
+                self.render_computer_session_banner(column, cx)
+            } else {
+                None
+            };
         let stage = stage
             .when_some(computer_banner, |el, banner| {
                 el.child(div().w(px(column)).flex_shrink_0().pb(px(6.)).child(banner))
@@ -1577,6 +1578,7 @@ impl Pane {
         match self {
             Self::Board => t.tr("Board", "看板"),
             Self::Browser => t.tr("Browser", "浏览器"),
+            Self::Computer => t.tr("Computer", "电脑"),
             Self::Files => t.tr("Files", "文件"),
             Self::Git => "Git",
             Self::Diff => t.tr("Working changes", "工作区改动"),
@@ -1595,6 +1597,7 @@ impl Pane {
         match self {
             Self::Board => "DashboardSquare02Icon",
             Self::Browser => "BrowserIcon",
+            Self::Computer => "ComputerIcon",
             Self::Files => "Folder01Icon",
             Self::Git => "GitBranchIcon",
             Self::Diff => "GitCompareIcon",

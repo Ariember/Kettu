@@ -372,9 +372,10 @@ export class ExternalBrowserHost implements ExternalBrowserCallHandler {
     }
   }
 
-  /** Transfers a draft row's external browser binding onto a newly created persisted session. */
+  /** Transfers the row's private pages and external binding on the first message. */
   transferSession(fromSessionId: string, toSessionId: string): boolean {
     if (this.closed || fromSessionId === toSessionId) return false
+    this.tools.builtin?.transferDraft(fromSessionId, toSessionId)
     const moved = this.tools.external.transferSession(fromSessionId, toSessionId)
     if (moved) {
       this.origins.transfer(fromSessionId, toSessionId)
@@ -668,8 +669,15 @@ export class LiveSessionBrowserService {
     private readonly host: ExternalBrowserHost,
     private readonly ctx: SessionBrowserServiceContext,
   ) {
-    if (ctx.rowForSession)
-      host.tools.attachBuiltin({ rowForSession: ctx.rowForSession, emit: ctx.emit })
+    if (ctx.rowForSession) {
+      host.tools.attachBuiltin({
+        rowForSession: (key, allowDraft) => {
+          if (allowDraft && key.startsWith('draft:')) return this.rowBySession.get(key)
+          return ctx.rowForSession?.(key)
+        },
+        emit: ctx.emit,
+      })
+    }
     this.unsubState = host.subscribeSessionState((state) => {
       if (this.closed) return
       const rowId = this.rowBySession.get(state.sessionId)
@@ -748,10 +756,21 @@ export class LiveSessionBrowserService {
     }
 
     if (rec.command === 'builtin') {
-      const session = this.ctx.rowKey(rowId)
+      const persisted = this.ctx.rowKey(rowId)
       const browser = this.host.tools.builtin
-      if (!session || !browser || this.ctx.rowForSession?.(session) !== rowId)
+      if (!browser || !Number.isSafeInteger(rowId) || rowId < 0)
         throw new PreviewError('operation_restricted')
+      if (persisted) {
+        if (this.ctx.rowForSession?.(persisted) !== rowId)
+          throw new PreviewError('operation_restricted')
+      } else if (
+        rec.draft !== true ||
+        typeof rec.op !== 'string' ||
+        !['new', 'navigate', 'back', 'forward', 'reload', 'close'].includes(rec.op)
+      ) {
+        throw new PreviewError('operation_restricted')
+      }
+      const session = this.resolveSessionId(rowId)
       if (rec.op === 'share') this.host.tools.setSessionEngine(session, 'builtin')
       await browser.user(session, rec)
       return { ok: true }

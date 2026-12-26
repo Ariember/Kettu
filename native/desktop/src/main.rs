@@ -107,6 +107,7 @@ enum Page {
 enum Pane {
     Board,
     Browser,
+    Computer,
     Deck,
     Devices,
     Files,

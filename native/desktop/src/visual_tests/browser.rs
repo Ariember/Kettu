@@ -1,5 +1,10 @@
 //! Isolated desktop controls with a real blank WebView2 and no network or agent.
-use super::{controls::hit, frame, input::key, wait_for_frame};
+use super::{
+    controls::{bounds, hit},
+    frame,
+    input::{check, key},
+    wait_for_frame,
+};
 use crate::{
     Message, Pane, Workbench,
     host::{Host, Request},
@@ -21,10 +26,28 @@ pub(super) async fn exercise(
             app.live = Some(Default::default());
             app.host = Some(host);
             let id = app.active;
-            app.sessions[id].append([Message::User("Check the local form".into())]);
-            app.show_pane(Some(Pane::Browser), cx);
+            app.sessions[id].project = "local-project".into();
+            cx.notify();
             id
         })
+    })?;
+    wait_for_frame("local draft", cx).await?;
+    hit("toggle-panel", cx).await?;
+    frame(path, "surfaces-draft", cx).await?;
+    bounds("surface-browser")?;
+    bounds("surface-computer")?;
+    assert!(bounds("surface-board").is_err());
+    key("down", cx).await?;
+    check(view, cx, "page follows terminal", |app, _| {
+        app.surface_selected() == Some(Pane::Browser)
+    })?;
+    key("down", cx).await?;
+    check(view, cx, "skip mobile device on draft", |app, _| {
+        app.surface_selected() == Some(Pane::Files)
+    })?;
+    key("p", cx).await?;
+    check(view, cx, "open a page before sending", |app, _| {
+        app.pane == Some(Pane::Browser) && app.sessions[id].is_draft()
     })?;
     frame(path, "browser-empty", cx).await?;
     hit("builtin-address", cx).await?;
@@ -51,7 +74,9 @@ pub(super) async fn exercise(
         assert_eq!(data["op"], op);
         data
     };
-    assert_eq!(expect_action("navigate")["url"], "a");
+    let navigation = expect_action("navigate");
+    assert_eq!(navigation["url"], "a");
+    assert_eq!(navigation["draft"], true);
     let push = |generation: u64, op: &str, control: &str, cx: &mut AsyncWindowContext| {
         cx.update(|window,cx|view.update(cx,|app,cx|{
             let frame=json!({"event":"builtinBrowser","generation":generation,"title":format!("Page {generation}"),"op":op,"control":control,"seq":1});
@@ -59,6 +84,17 @@ pub(super) async fn exercise(
         }))
     };
     push(1, "create", "", cx)?;
+    push(1, "state", "private", cx)?;
+    wait_for_frame("private draft page", cx).await?;
+    assert!(bounds("builtin-share").is_err());
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.sessions[id].append([Message::User("Check the local form".into())]);
+            cx.notify();
+        })
+    })?;
+    wait_for_frame("started session", cx).await?;
+    bounds("builtin-share")?;
     push(1, "state", "agent", cx)?;
     frame(path, "browser-agent", cx).await?;
     hit("builtin-takeOver", cx).await?;

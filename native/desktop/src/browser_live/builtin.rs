@@ -83,6 +83,26 @@ impl Browser {
 }
 
 impl Workbench {
+    pub(crate) fn builtin_browser_available(&self, id: usize) -> bool {
+        self.local_external_browser_available()
+            && self
+                .sessions
+                .get(id)
+                .is_some_and(|s| !s.archived && s.live.source.origin.as_deref() != Some("bot_work"))
+    }
+
+    pub(crate) fn open_builtin_page(&mut self, cx: &mut Context<Self>) {
+        let id = self.active;
+        // The empty browser already has a private address field. A second
+        // selection from the picker should never replace the current page.
+        if let Some(tabs) = self.session_browser.builtin.rows.get_mut(&id)
+            && !tabs.pages.is_empty()
+        {
+            let generation = tabs.current().generation;
+            self.builtin_action(id, generation, "new", cx);
+        }
+    }
+
     fn select_builtin_tab(&mut self, id: usize, generation: u64, cx: &mut Context<Self>) {
         if let Some(tabs) = self.session_browser.builtin.rows.get_mut(&id)
             && let Some(index) = tabs.pages.iter().position(|p| p.generation == generation)
@@ -99,7 +119,7 @@ impl Workbench {
         op: &'static str,
         cx: &mut Context<Self>,
     ) {
-        if self.active != id || !self.local_external_browser_available() {
+        if self.active != id || !self.builtin_browser_available(id) {
             return;
         }
         let Some(tabs) = self.session_browser.builtin.rows.get_mut(&id) else {
@@ -111,6 +131,12 @@ impl Workbench {
         }
         let mut data =
             json!({"action":"sessionBrowser","command":"builtin","op":op,"generation":generation});
+        if self.sessions[id].is_draft() {
+            if op == "share" {
+                return;
+            }
+            data["draft"] = json!(true);
+        }
         if op == "navigate" {
             let Some((input, _)) = &page.address else {
                 return;
@@ -158,12 +184,7 @@ impl Workbench {
         if msg["event"] != "builtinBrowser" {
             return false;
         }
-        if !self.local_external_browser_available()
-            || self
-                .sessions
-                .get(id)
-                .is_none_or(|s| s.is_draft() || s.live.source.origin.as_deref() == Some("bot_work"))
-        {
+        if !self.builtin_browser_available(id) {
             return true;
         }
         let Some(generation) = msg["generation"].as_u64().filter(|n| *n > 0) else {
@@ -257,10 +278,7 @@ impl Workbench {
             .bg(t.c("bg-surface"))
             .text_size(px(t.ui))
             .text_color(t.c("text-secondary"));
-        if !self.local_external_browser_available()
-            || self.sessions[id].is_draft()
-            || self.sessions[id].live.source.origin.as_deref() == Some("bot_work")
-        {
+        if !self.builtin_browser_available(id) {
             return pane
                 .p(px(16.))
                 .child(t.tr(
@@ -269,6 +287,7 @@ impl Workbench {
                 ))
                 .into_any_element();
         }
+        let draft = self.sessions[id].is_draft();
         let tabs = self.session_browser.builtin.rows.entry(id).or_default();
         let mut strip = row()
             .id("builtin-browser-tabs")
@@ -498,13 +517,15 @@ impl Workbench {
                     .flex_none()
                     .gap(px(4.))
                     .child(div().flex_1().min_w_0().truncate().child(status))
-                    .child(button(
-                        action,
-                        button_label,
-                        None,
-                        !page.loading || agent,
-                        cx,
-                    ))
+                    .when(!draft, |r| {
+                        r.child(button(
+                            action,
+                            button_label,
+                            None,
+                            !page.loading || agent,
+                            cx,
+                        ))
+                    })
                     .child(button(
                         "close",
                         t.tr("Close page", "关闭网页"),

@@ -429,12 +429,36 @@ async function run() {
 
     // The real host dispatcher drives a row-scoped fake of the private WebView2 pipe.
     const browserFrames = []
+    const draftFrames = []
     let formReady = true
+    let draftSaved = false
     const local = new LiveSessionBrowserService(extHost, {
-      rowKey: (id) => (id === 7 ? 'builtin-test' : undefined),
-      rowForSession: (key) => (key === 'builtin-test' ? 7 : undefined),
+      rowKey(id) {
+        if (id === 8 && draftSaved) return 'saved-draft'
+        return id === 7 ? 'builtin-test' : undefined
+      },
+      rowForSession(key) {
+        if (key === 'saved-draft' && draftSaved) return 8
+        return key === 'builtin-test' ? 7 : undefined
+      },
       emit(id, frame) {
         if (frame.event !== 'builtinBrowser') return
+        if (id === 8) {
+          assert.notEqual(frame.op, 'cdp')
+          if (frame.op === 'create') assert.equal(frame.private, true)
+          if (frame.op === 'state') assert.equal(frame.control, 'private')
+          if (frame.seq) {
+            queueMicrotask(() =>
+              local.receiveBuiltin(id, {
+                generation: frame.generation,
+                seq: frame.seq,
+                url: frame.url,
+              }),
+            )
+          }
+          draftFrames.push(frame)
+          return
+        }
         assert.equal(id, 7)
         browserFrames.push(frame)
         if (!frame.seq) return
@@ -481,6 +505,30 @@ async function run() {
       },
     })
     try {
+      const draft = (op, params = {}) =>
+        local.handle(8, {
+          action: 'sessionBrowser',
+          command: 'builtin',
+          draft: !draftSaved,
+          generation: 0,
+          op,
+          ...params,
+        })
+      await assert.rejects(draft('new', { draft: false }), { code: 'operation_restricted' })
+      await assert.rejects(draft(['new']), { code: 'operation_restricted' })
+      await draft('navigate', { url: 'localhost:5173/private' })
+      const privatePage = draftFrames.find((frame) => frame.op === 'create').generation
+      assert.equal(extHost.tools.builtin.available('draft:8'), false)
+      await assert.rejects(draft('share', { generation: privatePage }), {
+        code: 'operation_restricted',
+      })
+      draftSaved = true
+      local.receive({ type: 'session.summary', summary: { id: 'saved-draft', archivedAt: null } })
+      await draft('navigate', { generation: privatePage, url: 'localhost:5173/after' })
+      assert.equal(draftFrames.filter((frame) => frame.op === 'create').length, 1)
+      await draft('close', { generation: privatePage })
+      assert.equal(draftFrames.at(-1).op, 'close')
+
       let next = 20
       const invoke = (tool, args = {}, extra = {}) =>
         callBrowser({ callId: next++, sessionId: 'builtin-test', tool, args, ...extra })

@@ -293,6 +293,29 @@ impl Workbench {
 
         match pane {
             Pane::Browser => self.render_builtin_browser(width, height, window, cx),
+            Pane::Computer => {
+                let t = self.theme;
+                let banner = self.render_computer_session_banner((width - 32.).max(1.), cx);
+                crate::ui::col()
+                    .id("computer-pane")
+                    .size_full()
+                    .p(px(16.))
+                    .overflow_y_scroll()
+                    .when(banner.is_none(), |pane| {
+                        pane.items_center()
+                            .justify_center()
+                            .gap(px(12.))
+                            .text_color(t.c("text-tertiary"))
+                            .text_size(px(t.ui))
+                            .child(crate::ui::icon("ComputerIcon", 20., t.c("text-disabled")))
+                            .child(t.tr(
+                                "No agent is using the computer.",
+                                "当前没有智能体在使用电脑。",
+                            ))
+                    })
+                    .children(banner)
+                    .into_any_element()
+            }
             Pane::Diff => unreachable!("working file previews have no demo project"),
             Pane::Devices => unreachable!("mobile devices require a started local live session"),
             Pane::Surfaces => self.render_surfaces(width, height, window, cx),

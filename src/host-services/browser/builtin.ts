@@ -8,7 +8,7 @@ import { originOf, type BrowserOrigins } from './origins'
 import type { CdpMessageListener, CdpTarget } from './transport'
 
 export interface BrowserBridge {
-  rowForSession(sessionId: string): number | undefined
+  rowForSession(sessionId: string, allowDraft?: boolean): number | undefined
   emit(row: number, data: unknown): void
 }
 
@@ -44,7 +44,7 @@ class Page implements CdpTarget {
     readonly bridge: BrowserBridge,
     readonly row: number,
     readonly generation: number,
-    readonly session: string,
+    public session: string,
     public shared: boolean,
   ) {
     this.openedByAgent = shared
@@ -77,7 +77,7 @@ class Page implements CdpTarget {
   }
 
   request(op: string, data: Data = {}): Promise<unknown> {
-    if (this.closed || this.bridge.rowForSession(this.session) !== this.row)
+    if (this.closed || this.bridge.rowForSession(this.session, !this.shared) !== this.row)
       return Promise.reject(unavailable())
     const seq = ++this.sequence
     return new Promise((resolve, reject) => {
@@ -183,6 +183,24 @@ export class BuiltinBrowser {
 
   available(session: string): boolean {
     return this.bridge.rowForSession(session) !== undefined
+  }
+
+  /** The first message binds the same row. Its private pages stay outside the agent's tabs. */
+  transferDraft(draft: string, session: string): void {
+    const tabs = this.tabs.get(draft)
+    if (!tabs || draft === session) return
+    const row = this.bridge.rowForSession(session)
+    const existing = this.tabs.get(session) ?? []
+    if (
+      tabs.some((tab) => tab.shared || tab.row !== row) ||
+      existing.length + tabs.length > MAX_SESSION_TABS
+    ) {
+      this.close(draft)
+      return
+    }
+    this.tabs.delete(draft)
+    for (const tab of tabs) tab.session = session
+    this.tabs.set(session, [...tabs, ...existing])
   }
 
   private page(session: string): Page {
@@ -303,7 +321,7 @@ export class BuiltinBrowser {
   }
 
   private async create(session: string, shared: boolean): Promise<Page> {
-    const row = this.bridge.rowForSession(session)
+    const row = this.bridge.rowForSession(session, !shared)
     if (row === undefined) throw unavailable()
     const page = new Page(this.bridge, row, ++this.generation, session, shared)
     const tabs = this.tabs.get(session) ?? []
@@ -353,7 +371,8 @@ export class BuiltinBrowser {
 
   receive(row: number, data: Data): void {
     const page = this.byId.get('webview-' + String(data.generation))
-    if (!page || page.row !== row || this.bridge.rowForSession(page.session) !== row) return
+    if (!page || page.row !== row || this.bridge.rowForSession(page.session, !page.shared) !== row)
+      return
     if (data.seq === 0 && data.error === 'unavailable') {
       this.remove(page, true)
       return
@@ -373,7 +392,7 @@ export class BuiltinBrowser {
   }
 
   async user(session: string, data: Data): Promise<void> {
-    if (!this.available(session)) throw unavailable()
+    if (this.bridge.rowForSession(session, true) === undefined) throw unavailable()
     const op = data.op
     if (op === 'new') {
       await this.create(session, false)
