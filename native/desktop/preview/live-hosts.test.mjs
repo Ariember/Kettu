@@ -664,7 +664,9 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     await assert.rejects(() => send({ ...read, method: 'settings.get' }), {
       code: 'unexpected_field',
     })
-    await assert.rejects(() => send({ ...read, section: 'general' }), { code: 'invalid_request' })
+    for (const section of ['general', 'bots', 'usage']) {
+      await assert.rejects(() => send({ ...read, section }), { code: 'invalid_request' })
+    }
     const shown = assertNoSecrets(await send(read))
     assert.equal(shown.generation, 5)
     assert.equal(shown.fields.find((field) => field.key === 'agents.workflow-enabled').value, true)
@@ -704,11 +706,9 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       'roles',
       'memory',
       'workflows',
-      'bots',
       'devtools',
       'permissions',
       'artifacts',
-      'usage',
       'storage',
       'advanced',
     ]) {
@@ -720,6 +720,27 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
             ['remote.direct-web', 'remote.direct-port', 'remote.direct-listen'].includes(f.key),
           ),
           false,
+        )
+      }
+      if (section === 'workflows') {
+        assert.deepEqual(
+          snapshot.fields.find((f) => f.key === 'agents.bots-manage'),
+          {
+            key: 'agents.bots-manage',
+            label: 'Helper',
+            value: 'demo',
+          },
+        )
+      }
+      if (section === 'storage') {
+        assert.equal(snapshot.fields.find((f) => f.key === 'storage.archived')?.value, 7)
+        assert.deepEqual(
+          snapshot.fields.find((f) => f.key === 'usage.logs'),
+          {
+            key: 'usage.logs',
+            label: 'claude',
+            value: 6,
+          },
         )
       }
       if (section === 'devtools') {
@@ -812,8 +833,8 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     for (const [section, method, payload] of [
       ['memory', 'memory.overview', { enabled: { raw: SECRET_ACCOUNT } }],
       ['storage', 'sessions.archivedStats', { topLevel: { raw: SECRET_KEY_FILE } }],
-      ['usage', 'usage.status', { logs: [{ agentId: 'codex', rows: { raw: SECRET_KEY_FILE } }] }],
-      ['usage', 'usage.status', { logs: [{ agentId: 'codex', rows: -1 }] }],
+      ['storage', 'usage.status', { logs: [{ agentId: 'codex', rows: { raw: SECRET_KEY_FILE } }] }],
+      ['storage', 'usage.status', { logs: [{ agentId: 'codex', rows: -1 }] }],
       ['roles', 'roles.list', { roles: [{ title: { raw: SECRET_ACCOUNT } }] }],
       ['agents', 'agents.list', [{ name: 'Codex', disabled: 'no' }]],
     ]) {
@@ -824,16 +845,15 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       })
       invalidReply.clear()
     }
-    const bots = { ...read, section: 'bots' }
     const cap = { generation, key: 'agents.bots-max-concurrent', before: null, value: 5 }
-    await assert.rejects(() => send({ ...bots, edit: { ...cap, value: 51 } }), {
+    await assert.rejects(() => send({ ...read, edit: { ...cap, value: 51 } }), {
       code: 'invalid_request',
     })
-    const updated = assertNoSecrets(await send({ ...bots, edit: cap }))
+    const updated = assertNoSecrets(await send({ ...read, edit: cap }))
     assert.equal(updated.fields.find((field) => field.key === cap.key).value, 5)
-    await send({ ...bots, edit: { ...cap, before: 5, value: null } })
+    await send({ ...read, edit: { ...cap, before: 5, value: null } })
     await send({
-      ...bots,
+      ...read,
       edit: { generation, key: 'agents.bots-allow-handoff', before: true, value: false },
     })
     assert.deepEqual(writes.slice(1), [
@@ -842,12 +862,12 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       { bots: { allowAgentHandoff: false } },
     ])
     delete part.bots
-    const older = await send(bots)
+    const older = await send(read)
     assert.equal(
       older.fields.some((field) => field.key === cap.key && field.editable),
       false,
     )
-    await assert.rejects(() => send({ ...bots, edit: cap }), refused)
+    await assert.rejects(() => send({ ...read, edit: cap }), refused)
     const update = (section, key, before, value, extra = {}) =>
       send({ ...read, section, edit: { generation, key, before, value, ...extra } })
     const agents = assertNoSecrets(await send({ ...read, section: 'agents' }))

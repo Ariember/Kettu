@@ -672,6 +672,8 @@ export async function readHostSettings(
           editable: true,
         })
       }
+      const { bots } = await port.request('bots.list', undefined)
+      for (const bot of bots) add('agents.bots-manage', bot.name, text(bot.agentId, 80))
       break
     }
     case 'harnesses': {
@@ -718,20 +720,14 @@ export async function readHostSettings(
       if (backend) items.push({ key: 'memory.defaultBackend', value: backend })
       break
     }
-    case 'bots': {
-      const { bots } = await port.request('bots.list', undefined)
-      for (const bot of bots) add('agents.bots-manage', bot.name, text(bot.agentId, 80))
-      break
-    }
-    case 'usage': {
-      const usage = await port.request('usage.status', undefined)
-      if (usage.unavailable) throw new PreviewError('request_failed')
-      for (const log of usage.logs) add('usage.logs', log.agentId, count(log.rows))
-      break
-    }
     case 'storage': {
-      const archived = await port.request('sessions.archivedStats', undefined)
+      const [archived, usage] = await Promise.all([
+        port.request('sessions.archivedStats', undefined),
+        port.request('usage.status', undefined),
+      ])
+      if (usage.unavailable) throw new PreviewError('request_failed')
       items.push({ key: 'storage.archived', value: count(archived.topLevel) })
+      for (const log of usage.logs) add('usage.logs', log.agentId, count(log.rows))
       break
     }
     case 'permissions': {
