@@ -1,7 +1,10 @@
 // Compile just the referenced Hugeicons and the built-in color roles into the native binary.
 // No JavaScript or file reads are needed in the rendering path.
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import console from 'node:console'
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { join, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { badgeLabel, renderBadge } from './badge-image.mjs'
 import process from 'node:process'
@@ -12,7 +15,6 @@ import {
   synthesizeNotificationSoundWav,
 } from '../../src/shared/notification-sounds.ts'
 import { compileSettings } from './settings-assets.mjs'
-import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 
 const output = process.argv[2]
 const refs = JSON.parse(readFileSync(process.argv[3], 'utf8'))
@@ -124,14 +126,29 @@ function addGlyph(name, paths) {
   add(name, '0 0 24 24', '<g fill="none" color="black">' + body + '</g>')
 }
 
-for (const name of refs.icons) {
-  const { default: paths } = await import('@hugeicons/core-free-icons/' + name)
-  addGlyph(name, paths)
+// Resolve ESM exports, but watch through pnpm's link so a replacement package
+// is visible even when the previous store directory still exists.
+const iconPackage = '@hugeicons/core-free-icons'
+const installed = createRequire(import.meta.url)
+  .resolve.paths(iconPackage)
+  .map((dir) => join(dir, iconPackage))
+  .find((dir) => existsSync(join(dir, 'package.json')))
+if (!installed) throw new Error('Missing package manifest for ' + iconPackage)
+const store = realpathSync(installed) + sep
+console.log('cargo:rerun-if-changed=' + join(installed, 'package.json'))
+const glyphs = new Map()
+for (const name of new Set([...refs.icons, 'Folder01Icon'])) {
+  const url = import.meta.resolve(iconPackage + '/' + name)
+  const file = fileURLToPath(url)
+  const source = file.startsWith(store) ? join(installed, file.slice(store.length)) : file
+  console.log('cargo:rerun-if-changed=' + source)
+  glyphs.set(name, (await import(url)).default)
 }
+for (const name of refs.icons) addGlyph(name, glyphs.get(name))
 // The dashed outline distinguishes No project from a regular folder.
 addGlyph(
   'NoProjectMark',
-  Folder01Icon.map(([tag, attrs]) => [
+  glyphs.get('Folder01Icon').map(([tag, attrs]) => [
     tag,
     {
       ...attrs,
