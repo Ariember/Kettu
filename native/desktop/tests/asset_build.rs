@@ -119,6 +119,7 @@ fn icon_cache_follows_esm_exports_and_relinked_packages() -> io::Result<()> {
     for path in [
         "native/desktop/assets.mjs",
         "native/desktop/badge-image.mjs",
+        "native/desktop/preview/frame-theme.ts",
         "src/shared/shortcuts.ts",
         "src/shared/notification-sounds.ts",
         "src/shared/contrast-pairs.json",
