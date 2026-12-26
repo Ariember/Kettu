@@ -1363,7 +1363,7 @@ fn render_file_tabbar(
 ) -> gpui::Div {
     let ui = &this.panes.files.per_project[proj_idx];
     let project = &this.panes.projects[proj_idx];
-    let project_key = project.key.clone();
+    let project_key = SharedString::new(&project.key);
     let is_local = ui.is_local();
     let rail_open = ui.rail_open;
     let rail_wide = ui.rail_wide;
@@ -1535,8 +1535,8 @@ fn render_file_tabbar(
                         crate::files_live::TreeMoveDrag {
                             index: proj_idx,
                             workspace: project_key.clone(),
-                            paths: vec![path.clone()],
-                            folders: vec![false],
+                            paths: [path.clone()].into(),
+                            folders: [false].into(),
                             tab_from_idx: Some(idx),
                         },
                         move |_, _, _, cx| {

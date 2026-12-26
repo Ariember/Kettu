@@ -210,9 +210,9 @@ pub(crate) struct FileClipboard {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TreeMoveDrag {
     pub(crate) index: usize,
-    pub(crate) workspace: String,
-    pub(crate) paths: Vec<String>,
-    pub(crate) folders: Vec<bool>,
+    pub(crate) workspace: SharedString,
+    pub(crate) paths: Rc<[String]>,
+    pub(crate) folders: Rc<[bool]>,
     pub(crate) tab_from_idx: Option<usize>,
 }
 

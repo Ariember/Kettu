@@ -10,6 +10,7 @@ use gpui::{
     uniform_list,
 };
 use gpui_component::tooltip::Tooltip;
+use std::cell::OnceCell;
 
 impl Failure {
     pub(super) fn message(self, t: Theme) -> &'static str {
@@ -2580,6 +2581,42 @@ struct TreeDragGhost {
     label: SharedString,
 }
 
+// GPUI needs one owned drag value per row. Share the snapshot for this list
+// only, and skip building it until a selected row is actually rendered.
+fn selected_tree_drag(
+    snapshot: &OnceCell<TreeMoveDrag>,
+    workspace: Option<&Workspace>,
+    index: usize,
+    project: &SharedString,
+    path: &str,
+) -> Option<TreeMoveDrag> {
+    let ws = workspace?;
+    let selection = &ws.operations.selection;
+    if !selection.contains(path) {
+        return None;
+    }
+    let tree = ws.tree.as_ref()?;
+    let drag = snapshot.get_or_init(|| TreeMoveDrag {
+        index,
+        workspace: project.clone(),
+        paths: selection.iter().cloned().collect(),
+        folders: selection
+            .iter()
+            .map(|p| tree.kind(p) == Some(Kind::Folder))
+            .collect(),
+        tab_from_idx: None,
+    });
+    Some(drag.clone())
+}
+
+fn tree_drag_label(drag: &TreeMoveDrag, zh: bool) -> SharedString {
+    match &*drag.paths {
+        [path] => SharedString::new(file_name(path)),
+        paths if zh => format!("{} 个项目", paths.len()).into(),
+        paths => format!("{} items", paths.len()).into(),
+    }
+}
+
 impl gpui::Render for TreeDragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
         let t = self.theme;
@@ -2839,7 +2876,7 @@ pub(crate) fn rail(
                 actions::move_paths_to_folder(
                     this,
                     index,
-                    drag.paths.clone(),
+                    drag.paths.to_vec(),
                     String::new(),
                     None,
                     cx,
@@ -3904,16 +3941,10 @@ pub(crate) fn rail(
         .panes
         .projects
         .get(index)
-        .map(|p| p.key.clone())
+        .map(|p| SharedString::new(&p.key))
         .unwrap_or_default();
-    let multi_selected_folders: Vec<bool> = ws
-        .operations
-        .selection
-        .iter()
-        .map(|p| tree.kind(p) == Some(Kind::Folder))
-        .collect();
+    let selection_drag = OnceCell::new();
     let selected = ui.selected_path.clone();
-    let multi_selected = ws.operations.selection.clone();
     let filtered = !query.is_empty();
     let filter_cursor = ws.filter_cursor;
     let list_id = ("live-file-list", index);
@@ -3929,33 +3960,17 @@ pub(crate) fn rail(
                 } else {
                     SharedString::from(file_name(&path).to_owned())
                 };
+                let multi_drag =
+                    selected_tree_drag(&selection_drag, workspace, index, &drag_workspace, &path);
                 let active = if filtered {
                     i == filter_cursor
                 } else {
-                    selected.as_deref() == Some(&*path) || multi_selected.contains(path.as_ref())
+                    selected.as_deref() == Some(&*path) || multi_drag.is_some()
                 };
                 let change_status = tree_change_status(workspace, entry, true);
                 let node = entry.kind;
                 let weak = workbench.downgrade();
                 let retry = item.note == Some(Note::Retry);
-                let (drag_paths, drag_folders): (Vec<String>, Vec<bool>) =
-                    if multi_selected.contains(path.as_ref()) {
-                        (
-                            multi_selected.iter().cloned().collect(),
-                            multi_selected_folders.clone(),
-                        )
-                    } else {
-                        (vec![path.to_string()], vec![node == Kind::Folder])
-                    };
-                let ghost_label: SharedString = if drag_paths.len() > 1 {
-                    if t.zh {
-                        format!("{} 个项目", drag_paths.len()).into()
-                    } else {
-                        format!("{} items", drag_paths.len()).into()
-                    }
-                } else {
-                    SharedString::from(file_name(&path).to_owned())
-                };
                 div()
                     .id(("live-file", i))
                     .role(Role::Button)
@@ -4017,17 +4032,17 @@ pub(crate) fn rail(
                             });
                         })
                         .on_drag(
-                            TreeMoveDrag {
+                            multi_drag.unwrap_or_else(|| TreeMoveDrag {
                                 index,
                                 workspace: drag_workspace.clone(),
-                                paths: drag_paths,
-                                folders: drag_folders,
+                                paths: [path.to_string()].into(),
+                                folders: [node == Kind::Folder].into(),
                                 tab_from_idx: None,
-                            },
-                            move |_, _, _, cx| {
+                            }),
+                            move |drag, _, _, cx| {
                                 cx.new(|_| TreeDragGhost {
                                     theme: t,
-                                    label: ghost_label.clone(),
+                                    label: tree_drag_label(drag, t.zh),
                                 })
                             },
                         )
@@ -4059,7 +4074,7 @@ pub(crate) fn rail(
                                     actions::move_paths_to_folder(
                                         this,
                                         index,
-                                        drag.paths.clone(),
+                                        drag.paths.to_vec(),
                                         move_dir.clone(),
                                         None,
                                         cx,
@@ -4286,7 +4301,7 @@ fn render_multi_root_tree(
     }
     let rows_rc: Rc<[MultiRootRow]> = items.into();
     let workbench = cx.entity();
-    let primary_owned = primary_root.to_owned();
+    let primary_owned = SharedString::new(primary_root);
     let selected = ui.selected_path.clone();
     let filtered = !query.is_empty();
     let list = uniform_list(
@@ -4480,8 +4495,6 @@ fn render_multi_root_tree(
                             .when(node != Kind::External, |d| {
                                 let drag_rel = rel.to_string();
                                 let drag_ws = primary_owned.clone();
-                                let drag_ghost_label: SharedString =
-                                    file_name(&rel).to_owned().into();
                                 d.on_hover(move |&over, _, cx| {
                                     _ = w_hover.update(cx, |this, cx| {
                                         if over {
@@ -4506,14 +4519,14 @@ fn render_multi_root_tree(
                                         TreeMoveDrag {
                                             index,
                                             workspace: drag_ws,
-                                            paths: vec![drag_rel],
-                                            folders: vec![node == Kind::Folder],
+                                            paths: [drag_rel].into(),
+                                            folders: [node == Kind::Folder].into(),
                                             tab_from_idx: None,
                                         },
-                                        move |_, _, _, cx| {
+                                        move |drag, _, _, cx| {
                                             cx.new(|_| TreeDragGhost {
                                                 theme: t,
-                                                label: drag_ghost_label.clone(),
+                                                label: tree_drag_label(drag, t.zh),
                                             })
                                         },
                                     )
@@ -4633,6 +4646,56 @@ fn render_multi_root_tree(
     .w_full()
     .h_full();
     div().flex_1().min_h_0().w_full().px(px(4.)).child(list)
+}
+
+#[cfg(test)]
+mod tree_drag_tests {
+    use super::{OnceCell, Rc, SharedString, Tree, Workspace, selected_tree_drag, tree_drag_label};
+    use serde_json::json;
+
+    #[test]
+    fn selected_rows_share_ordered_paths_and_folder_flags() {
+        let mut ws = Workspace::default();
+        ws.tree = Some(
+            Tree::parse(
+                json!({
+                    "paths": ["src/app.rs", "README.md", "other.txt"],
+                    "folders": ["src"],
+                    "externalSymlinks": ["external"]
+                }),
+                None,
+            )
+            .unwrap(),
+        );
+        ws.operations
+            .selection
+            .extend(["src/app.rs".into(), "src".into(), "README.md".into()]);
+        let project = SharedString::new("workspace");
+        let snapshot = OnceCell::new();
+        let drag = |path| selected_tree_drag(&snapshot, Some(&ws), 4, &project, path);
+        assert!(drag("other.txt").is_none());
+        assert!(drag("external").is_none());
+        assert!(snapshot.get().is_none());
+
+        let file = drag("src/app.rs").unwrap();
+        let folder = drag("src").unwrap();
+        assert!(Rc::ptr_eq(&file.paths, &folder.paths));
+        assert!(Rc::ptr_eq(&file.folders, &folder.folders));
+        assert_eq!(file.paths.as_ref(), ["README.md", "src", "src/app.rs"]);
+        assert_eq!(file.folders.as_ref(), [false, true, false]);
+        assert_eq!(file.workspace, project);
+        assert_eq!(file.index, 4);
+        assert_eq!(file.tab_from_idx, None);
+        assert_eq!(tree_drag_label(&file, false).as_str(), "3 items");
+        assert_eq!(tree_drag_label(&file, true).as_str(), "3 个项目");
+
+        ws.operations.selection.retain(|path| path == "src/app.rs");
+        let next =
+            selected_tree_drag(&OnceCell::new(), Some(&ws), 4, &project, "src/app.rs").unwrap();
+        assert_eq!(tree_drag_label(&next, false).as_str(), "app.rs");
+        assert_eq!(next.folders.as_ref(), [false]);
+        assert_eq!(file.paths.len(), 3);
+    }
 }
 
 #[cfg(test)]
