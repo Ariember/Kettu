@@ -2241,7 +2241,19 @@ export class MarketService {
         if (isCurrentPage()) this.communityData = { ...this.communityData, featuredError: true }
       })
       .then(() => {
-        if (pageSettled && isCurrentPage()) emit()
+        if (!isCurrentPage()) return
+        if (pageSettled) {
+          emit()
+        } else if (this.communityData.featured.length > 0 && !this.communityData.featuredError) {
+          // Keep the directory in flight so a cached discover still deduplicates.
+          this.ctx.emit(0, {
+            event: 'discover',
+            source,
+            state: 'loading',
+            remote: this.remoteStates(),
+            community: this.communityData,
+          })
+        }
       })
     return true
   }

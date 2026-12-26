@@ -33,6 +33,7 @@ pub(crate) struct Glide {
     held: Option<Pane>,
     shown: bool,
     tween: Option<Tween>,
+    content_delta: f32,
 }
 
 // CSS cubic-bezier maps time on x to progress on y.
@@ -80,6 +81,13 @@ impl Glide {
         self.held
     }
 
+    // The sheet lays out at the destination width. Follow its visible center
+    // without moving a full-width editor beyond the sheet's clipping edge.
+    pub(super) fn column_shift(&self, available: f32, column: f32) -> f32 {
+        let margin = (available - column).max(0.);
+        (self.content_delta.clamp(-margin, margin) * 0.5).round()
+    }
+
     pub(super) fn update(
         &mut self,
         session: Option<usize>,
@@ -89,6 +97,7 @@ impl Glide {
         reduced: bool,
         now: Instant,
     ) -> Surface {
+        self.content_delta = 0.;
         let open = pane.is_some();
         if reduced
             || self.session != session
@@ -119,6 +128,9 @@ impl Glide {
             let (hidden, opacity, done) = anim.sample(now);
             if !done {
                 let offset = hidden * if anim.overlay { 16. } else { width + GAP };
+                if !anim.overlay {
+                    self.content_delta = if open { offset } else { offset - width - GAP };
+                }
                 return Surface {
                     pane: self.held,
                     offset,
@@ -422,11 +434,15 @@ mod tests {
         assert!(!g.update(Some(1), None, 0., false, false, now).moving);
         let open = g.update(Some(1), Some(Pane::Board), 480., false, false, now);
         assert_eq!(open.wing, 488.);
+        assert_eq!(g.column_shift(1320., 720.), 244.);
+        assert_eq!(g.column_shift(720., 720.), 0.);
         now += Duration::from_millis(60);
         let mid = g.update(Some(1), Some(Pane::Board), 480., false, false, now);
         assert!(mid.opacity > 0. && mid.opacity < 1.);
         assert!(mid.offset > 0. && mid.offset < open.offset);
+        let center = 660. + g.column_shift(1320., 720.);
         let close = g.update(Some(1), None, 480., false, false, now);
+        assert_eq!(center, 904. + g.column_shift(1808., 720.));
         assert_eq!(close.offset, mid.offset);
         assert_eq!(close.opacity, mid.opacity);
         assert!(close.closing);
@@ -439,6 +455,7 @@ mod tests {
                 .is_none()
         );
         assert!(g.held().is_none());
+        assert_eq!(g.column_shift(1808., 720.), 0.);
     }
 
     #[test]

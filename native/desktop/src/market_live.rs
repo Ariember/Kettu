@@ -2600,8 +2600,6 @@ impl Workbench {
     }
 
     /// Idempotent initial loader called from the live Marketplace render path.
-    /// Fetches ONLY the fast local snapshot first; remote discovery kicks off
-    /// asynchronously once local data lands.
     pub(crate) fn ensure_live_market_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
@@ -2609,6 +2607,14 @@ impl Workbench {
         let active = self.active;
         if self.live_market.bound_row != Some(active) {
             self.rebind_live_market_row(active, cx);
+        }
+        // The market queue is serialized. Kick off detached discovery first so
+        // completed sources ride along with the local snapshot, and slower ones push.
+        if self.page == Page::Marketplace
+            && !self.live_market.discover_requested
+            && self.live_market.overview_error.is_none()
+        {
+            self.request_live_market_discover(RemoteSource::All, false, cx);
         }
         if self.live_market.needs_initial_overview(active) {
             self.request_live_market_overview(cx);
@@ -2624,13 +2630,14 @@ impl Workbench {
         if self.live_market.overview_pending.is_some() {
             return;
         }
-        if !self.is_remote_workspace() && !self.live_market.nativeext.overview_loading {
-            self.request_nativeext_overview(false, cx);
-        }
         if let Some(token) = self.send_service("market", id, json!({ "action": "overview" }), cx) {
             self.live_market.overview_pending = Some(PendingSlot { id, token });
             self.live_market.overview_error = None;
             self.live_market.local_dirty = false;
+            // Native extension metadata can wait on local CLI discovery.
+            if !self.is_remote_workspace() && !self.live_market.nativeext.overview_loading {
+                self.request_nativeext_overview(false, cx);
+            }
         } else {
             self.live_market.overview_error = Some("request_failed".to_owned());
         }

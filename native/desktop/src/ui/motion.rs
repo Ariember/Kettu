@@ -84,6 +84,77 @@ impl<const N: usize> Tween<N> {
     }
 }
 
+pub(crate) fn hover_tint(color: Hsla, radius: f32, duration: f32, t: Theme) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| {
+            bounds
+                .intersects(&window.content_mask().bounds)
+                .then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal))
+        },
+        move |bounds, hit, window, cx| {
+            let Some(hit) = hit else { return };
+            let over = hit.is_hovered(window);
+            let now = cx.background_executor().now();
+            let alpha = window.with_global_id("hover-tint".into(), |id, window| {
+                window.with_element_state(id, |fade: Option<Tween<1>>, window| {
+                    let mut fade = fade.unwrap_or_else(|| Tween::new([0.], now));
+                    let ([alpha], moving) = fade.sample(
+                        [if over { 1. } else { 0. }],
+                        now,
+                        duration,
+                        [0.25, 0.1, 0.25, 1.],
+                        t.reduce_motion,
+                    );
+                    if moving {
+                        window.request_animation_frame();
+                    }
+                    (alpha, fade)
+                })
+            });
+            if alpha > 0. {
+                window
+                    .paint_quad(gpui::fill(bounds, color.opacity(alpha)).corner_radii(px(radius)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+// Integrate a critically damped spring in closed form. Crossing another row
+// changes the destination without restarting the velocity or depending on FPS.
+impl Tween<4> {
+    fn follow(
+        &mut self,
+        target: [f32; 4],
+        velocity: &mut [f32; 4],
+        now: Instant,
+        duration_ms: f32,
+    ) -> ([f32; 4], bool) {
+        let dt = now.saturating_duration_since(self.start).as_secs_f32();
+        self.start = now;
+        let rate = 8_000. / duration_ms;
+        let decay = (-rate * dt).exp();
+        for (i, v) in velocity.iter_mut().enumerate() {
+            let offset = self.from[i] - self.to[i];
+            let change = (*v + rate * offset) * dt;
+            self.from[i] = self.to[i] + (offset + change) * decay;
+            *v = (*v - rate * change) * decay;
+            let remaining = target[i] - self.from[i];
+            if remaining.abs() < 0.1 {
+                self.from[i] = target[i];
+                *v = 0.;
+            } else if remaining * *v < 0. {
+                *v = 0.;
+            } else if v.abs() > rate * remaining.abs() {
+                *v = rate * remaining;
+            }
+        }
+        self.to = target;
+        (self.from, self.from != self.to)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Fill {
     Sidebar,
@@ -93,6 +164,7 @@ pub(crate) enum Fill {
     Title,
     Model,
     Rail,
+    Market,
     SelectedAgent,
     Thumb(Hsla),
     Segment(Hsla),
@@ -106,6 +178,7 @@ type Target = (Bounds<Pixels>, ContentMask<Pixels>);
 #[derive(Clone, Copy)]
 struct Position {
     rect: Tween<4>,
+    velocity: [f32; 4],
     alpha: Tween<1>,
     mask: ContentMask<Pixels>,
     width: Pixels,
@@ -139,6 +212,7 @@ impl GlideFill {
             Fill::Pickup => ("pickup-fill", 180., t.c("composer-hover-fill"), 9.),
             Fill::Title => ("title-fill", 190., t.c("bg-hover"), 7.),
             Fill::Rail => ("rail-fill", 190., t.c("bg-hover"), 8.),
+            Fill::Market => ("market-fill", 180., t.c("shell-hover"), 8.),
             Fill::SelectedAgent => ("agent-fill", 280., t.c("bg-selected"), 8.),
             Fill::Thumb(_) => ("effort-thumb", 230., t.c("composer-thumb"), 5.),
             Fill::Segment(_) => ("mode-thumb", 230., t.c("segment-thumb"), 11.),
@@ -152,7 +226,7 @@ impl GlideFill {
                 let state =
                     window.use_keyed_state(id, cx, |_, _| Cell::<Option<Position>>::default());
                 let target = slot.take();
-                let now = Instant::now();
+                let now = cx.background_executor().now();
                 let rect = target.map(|(r, _)| {
                     [
                         (r.left() - bounds.left()).as_f32(),
@@ -167,6 +241,7 @@ impl GlideFill {
                     (Some(pos), _, _) => pos,
                     (None, Some(rect), Some((_, mask))) => Position {
                         rect: Tween::new(rect, now),
+                        velocity: [0.; 4],
                         alpha: Tween::new([if persistent { 1. } else { 0. }], now),
                         mask,
                         width: bounds.size.width,
@@ -176,19 +251,16 @@ impl GlideFill {
                 if let Some((_, mask)) = target {
                     pos.mask = mask;
                 }
-                let ease = if matches!(kind, Fill::Sidebar | Fill::Pickup) {
-                    [0.16, 1., 0.3, 1.]
-                } else {
-                    GLIDE
-                };
                 let next = rect.unwrap_or(pos.rect.to);
-                // During the dial disclosure, the thumb follows the resizing
-                // segments directly. Only a change of stop should slide it.
-                let resizing = thumb && bounds.size.width != pos.width;
+                // A layout change should not send the highlight across the new panel.
+                let snap = t.reduce_motion || bounds.size.width != pos.width;
                 pos.width = bounds.size.width;
-                let ([x, y, w, h], moving) =
-                    pos.rect
-                        .sample(next, now, duration, ease, t.reduce_motion || resizing);
+                let ([x, y, w, h], moving) = if snap || persistent || matches!(kind, Fill::Search) {
+                    pos.velocity = [0.; 4];
+                    pos.rect.sample(next, now, duration, GLIDE, snap)
+                } else {
+                    pos.rect.follow(next, &mut pos.velocity, now, duration)
+                };
                 let ([alpha], fading) = pos.alpha.sample(
                     [if target.is_some() { 1. } else { 0. }],
                     now,
@@ -349,6 +421,37 @@ mod tests {
         assert!(hover.update(Trigger, true));
         assert!(!hover.update(Trigger, false));
         assert!(hover.update(Popup, true));
+    }
+
+    #[test]
+    fn hover_follows_rapid_retargets_at_any_frame_rate() {
+        let start = Instant::now();
+        let run = |step| {
+            let mut rect = Tween::new([0.; 4], start);
+            let mut velocity = [0.; 4];
+            let mut sample = |ms, y| {
+                rect.follow(
+                    [y; 4],
+                    &mut velocity,
+                    start + Duration::from_millis(ms),
+                    180.,
+                )
+            };
+            sample(0, 40.);
+            for ms in (step..48).step_by(step as usize) {
+                sample(ms, 40.);
+            }
+            let midway = sample(48, 40.).0;
+            assert!(midway[0] > 0. && midway[0] < 40.);
+            assert_eq!(sample(48, 80.).0, midway);
+            let next = sample(64, 80.).0;
+            assert!(next[0] > midway[0] && next[0] < 80.);
+            assert_eq!(sample(64, 0.).0, next);
+            assert!(sample(80, 0.).0[0] < next[0]);
+            assert_eq!(sample(400, 0.), ([0.; 4], false));
+            midway[0]
+        };
+        assert!((run(16) - run(8)).abs() < 0.01);
     }
 
     #[test]

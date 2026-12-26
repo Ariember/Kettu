@@ -41,6 +41,7 @@ export async function verifyLiveMarket(MarketService) {
   let pluginEnabled = true
   let catalogGate = null
   let skillsGate = null
+  let communityGate = null
 
   const pluginId = 'p0123456789ab'
   const installedFromCommunityId = 'paabbccddeeff'
@@ -868,6 +869,7 @@ export async function verifyLiveMarket(MarketService) {
           case 'market.translateListing':
             return { translation: '翻译结果' }
           case 'market.community':
+            if (communityGate) await communityGate.promise
             if (params?.cursor)
               return {
                 signedIn: true,
@@ -1192,6 +1194,7 @@ export async function verifyLiveMarket(MarketService) {
   emitted.length = 0
   catalogGate = deferred()
   skillsGate = deferred()
+  communityGate = deferred()
   const ack = await service.handle(0, 3, { action: 'discover', source: 'all', mode: 'cached' })
   assert.equal(ack.action, 'discover')
   assert.equal(ack.started, true)
@@ -1201,6 +1204,17 @@ export async function verifyLiveMarket(MarketService) {
   const skillsCall = calls.find(([m]) => m === 'market.skills')
   assert.deepEqual(catalogCall[1], { cached: true })
   assert.deepEqual(skillsCall[1], { cached: true })
+
+  await flushMicrotasks()
+  const featuredPush = emitted.find(
+    (e) => e.data.event === 'discover' && e.data.source === 'community',
+  )?.data
+  assert.equal(featuredPush?.remote.community, 'loading')
+  assert.equal(featuredPush.community.featured[0].id, 'zzzzzzzzzz')
+  assert.deepEqual(featuredPush.community.items, [])
+  assertNoCanaries(featuredPush, 'featured before directory')
+  communityGate.resolve()
+  communityGate = null
 
   // While catalog & skills are still pending, local management and search stay immediately responsive!
   const toggledOff = await service.handle(0, 4, {

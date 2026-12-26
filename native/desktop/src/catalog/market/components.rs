@@ -620,6 +620,8 @@ pub(crate) fn render_featured_card(
         )
 }
 
+pub(super) const ENTRY_HEIGHT: f32 = 80.;
+
 /// Borderless uniform-height (80px) Discover / Kind row (`mx-drow`), matching Screenshots 1 & 2.
 pub(crate) fn render_discover_row(
     entry: &MarketEntryView,
@@ -639,13 +641,13 @@ pub(crate) fn render_discover_row(
     )
     .on_click(cx.listener(move |this, _, window, cx| on_action(this, window, cx)));
 
-    row()
+    crate::ui::test_target(row(), &entry.id)
         .id(entry.id.clone())
         .role(gpui::Role::Button)
         .aria_label(entry.title.clone())
         .relative()
         .w_full()
-        .h(px(80.))
+        .h(px(ENTRY_HEIGHT))
         .px(px(10.))
         .gap(px(14.))
         .rounded(px(11.))
@@ -653,8 +655,9 @@ pub(crate) fn render_discover_row(
         .focusable()
         .tab_stop(true)
         .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .hover(|s| s.bg(t.c("bg-hover")))
+        .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
         .on_click(cx.listener(move |this, _, window, cx| on_open(this, window, cx)))
+        .child(crate::ui::motion::hover_tint(t.c("bg-hover"), 11., 120., t))
         .when(show_top_divider, |el| {
             el.child(
                 div()

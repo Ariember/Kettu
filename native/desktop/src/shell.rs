@@ -1817,6 +1817,16 @@ impl Workbench {
                 )
                 .into_any_element();
         }
+        if !self.split.is_split() && float_layout.is_none() {
+            let shift = self.glide.column_shift(available, column);
+            if shift != 0. {
+                return ui::motion::Translate {
+                    offset: gpui::point(px(shift), px(0.)),
+                    child: stage.into_any_element(),
+                }
+                .into_any_element();
+            }
+        }
         stage.into_any_element()
     }
 

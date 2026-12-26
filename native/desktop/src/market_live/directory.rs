@@ -238,12 +238,10 @@ impl Workbench {
         }));
     }
 
-    pub(crate) fn sync_market_directory(
-        &mut self,
-        overview: &mut MarketOverview,
-        query: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn sync_market_directory(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(overview) = self.live_market.overview.as_ref() else {
+            return;
+        };
         if !overview.cloud_enabled {
             self.live_market.directory.clear_page();
             return;
@@ -307,23 +305,44 @@ impl Workbench {
         {
             state.page = Some(overview.community.clone());
         }
+        if !scope.uses_overview() && changed {
+            self.request_directory_page(cx);
+        }
+    }
+
+    pub(crate) fn directory_items<'a>(
+        &'a self,
+        overview: &'a MarketOverview,
+    ) -> &'a [LiveCommunityItem] {
+        let state = &self.live_market.directory;
         if let Some(page) = &state.page {
-            overview.community.items = page.items.clone();
-            overview.community.total = page.total;
-            overview.community.next = page.next.clone();
-            overview.community.has_error = page.has_error;
-        } else if !scope.uses_overview() {
-            overview.community.items.clear();
-            overview.community.total = None;
-            overview.community.next = None;
-            overview.remote.community = if state.error.is_some() {
+            &page.items
+        } else if state
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.uses_overview())
+        {
+            &[]
+        } else {
+            &overview.community.items
+        }
+    }
+
+    pub(crate) fn directory_status(&self, overview: &MarketOverview) -> RemoteSourceState {
+        let state = &self.live_market.directory;
+        if state.page.is_none()
+            && state
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.uses_overview())
+        {
+            if state.error.is_some() {
                 RemoteSourceState::Error
             } else {
                 RemoteSourceState::Loading
-            };
-        }
-        if !scope.uses_overview() && changed {
-            self.request_directory_page(cx);
+            }
+        } else {
+            overview.remote.community
         }
     }
 

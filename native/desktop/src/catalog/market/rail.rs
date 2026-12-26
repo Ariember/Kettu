@@ -482,7 +482,7 @@ pub(crate) struct MarketRailRenderArgs<'a> {
 
 pub(crate) fn render_market_rail(
     args: MarketRailRenderArgs<'_>,
-    window: &Window,
+    window: &mut Window,
     t: Theme,
     on_select: impl Fn(
         &mut crate::Workbench,
@@ -499,7 +499,11 @@ pub(crate) fn render_market_rail(
         RailMode::Wide
     }
     .rail_width(t.ui);
+    let fill = crate::ui::motion::GlideFill::default();
+    let hovered = window.use_keyed_state("market-rail-hover", cx, |_, _| None::<RailNavTarget>);
+    let active = *hovered.read(cx);
     let render_row = |target: RailNavTarget| -> Stateful<Div> {
+        let hovered = hovered.clone();
         let selected = target.is_selected(args.space, args.discover_kind, args.searching);
         let label = target.label(t);
         let click = on_select.clone();
@@ -520,6 +524,9 @@ pub(crate) fn render_market_rail(
             .when(target == RailNavTarget::Installed, |el| {
                 crate::ui::test_target(el, "market-installed")
             })
+            .when(target == RailNavTarget::Skills, |el| {
+                crate::ui::test_target(el, "market-skills")
+            })
             .id(target.element_id(args.id_prefix))
             .role(gpui::Role::Button)
             .aria_label(label)
@@ -531,7 +538,21 @@ pub(crate) fn render_market_rail(
             .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
             .rounded(px(8.))
             .when(selected, |el| el.bg(t.c("shell-select")))
-            .when(!selected, |el| el.hover(|s| s.bg(t.c("shell-hover"))))
+            .when(!selected && active == Some(target), |el| {
+                el.child(fill.target())
+            })
+            .on_hover(move |&over, _, cx| {
+                hovered.update(cx, |current, cx| {
+                    if over {
+                        *current = Some(target);
+                    } else if *current == Some(target) {
+                        *current = None;
+                    } else {
+                        return;
+                    }
+                    cx.notify();
+                });
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 click(this, target, window, cx);
             }));
@@ -624,6 +645,8 @@ pub(crate) fn render_market_rail(
 
     let groups = col()
         .w_full()
+        .relative()
+        .child(fill.layer(crate::ui::motion::Fill::Market, t))
         .when(args.compact, |el| el.items_center())
         .child(
             col()

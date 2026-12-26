@@ -589,7 +589,7 @@ impl Workbench {
         query: &str,
         counts: RailCounts,
         pane: AnyElement,
-        window: &gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;

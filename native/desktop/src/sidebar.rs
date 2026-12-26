@@ -34,7 +34,7 @@ use gpui_component::tooltip::Tooltip;
 use crate::{
     Page, Pane, Session, Workbench,
     actions::Overlay,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, motion::hover_tint, row},
 };
 
 const IS_MAC: bool = cfg!(target_os = "macos");
@@ -856,42 +856,6 @@ fn project_display_name(project: &str, t: Theme) -> &str {
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed)
-}
-
-fn hover_tint(color: Hsla, radius: f32, duration: f32, t: Theme) -> impl IntoElement {
-    canvas(
-        |bounds, window, _| {
-            bounds
-                .intersects(&window.content_mask().bounds)
-                .then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal))
-        },
-        move |bounds, hit, window, cx| {
-            let Some(hit) = hit else { return };
-            let now = Instant::now();
-            let target = if hit.is_hovered(window) { 1. } else { 0. };
-            let state = window.use_keyed_state("sidebar-hover-tint", cx, |_, _| {
-                Cell::new(crate::ui::motion::Tween::new([0.], now))
-            });
-            let mut fade = state.read(cx).get();
-            let ([alpha], moving) = fade.sample(
-                [target],
-                now,
-                duration,
-                [0.25, 0.1, 0.25, 1.],
-                t.reduce_motion,
-            );
-            state.read(cx).set(fade);
-            if moving {
-                window.request_animation_frame();
-            }
-            if alpha > 0. {
-                window
-                    .paint_quad(gpui::fill(bounds, color.opacity(alpha)).corner_radii(px(radius)));
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1811,9 +1775,14 @@ impl Workbench {
 
     fn set_hovered(&mut self, item: HoveredItem, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
+            if self.sidebar.hovered.as_ref() == Some(&item) {
+                return;
+            }
             self.sidebar.hovered = Some(item);
         } else if self.sidebar.hovered == Some(item) {
             self.sidebar.hovered = None;
+        } else {
+            return;
         }
         cx.notify();
     }

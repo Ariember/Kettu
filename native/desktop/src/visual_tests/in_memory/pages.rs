@@ -2,6 +2,125 @@ use super::{CASES, Harness, Message, MouseButton, bounds};
 use crate::Page;
 use gpui::Focusable as _;
 
+#[test]
+fn market_rail_glides_between_rows_and_snaps_with_reduced_motion() {
+    use std::time::Duration;
+
+    let mut h = page(true, false, 1380., 860., Page::Marketplace);
+    h.update(|app, _, cx| {
+        app.settings.set_system_motion(false);
+        app.settings.always_reduce_motion = false;
+        app.settings.background_motion = true;
+        cx.set_reduce_motion(false);
+        cx.notify();
+    });
+    h.draw();
+    let skills = bounds("market-skills").unwrap().center();
+    let installed = bounds("market-installed").unwrap().center();
+    h.window.simulate_mouse_move(skills);
+    h.draw();
+    assert!(bounds("market-fill").unwrap().contains(&skills));
+    h.window.simulate_mouse_move(installed);
+    h.draw();
+    h.app.advance_clock(Duration::from_millis(40));
+    h.draw();
+    let mid = bounds("market-fill").unwrap().center().y;
+    assert!(mid > skills.y && mid < installed.y);
+    h.update(|app, _, cx| {
+        app.settings.always_reduce_motion = true;
+        cx.notify();
+    });
+    h.draw();
+    assert!(bounds("market-fill").unwrap().contains(&installed));
+    h.window.simulate_mouse_move(skills);
+    h.draw();
+    assert!(bounds("market-fill").unwrap().contains(&skills));
+}
+
+#[test]
+fn market_starts_discovery_and_local_data_before_native_agent_detection() {
+    use crate::host::{Host, Request};
+    let mut h = Harness::new(false, false, 1380., 860., vec![]);
+    let (mut fixture, requests) = Host::fixture();
+    fixture.ready = true;
+    let actions: Vec<_> = h.update(|app, _, cx| {
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.page = Page::Marketplace;
+        app.ensure_live_market_loaded(cx);
+        app.ensure_live_market_loaded(cx);
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .filter_map(|command| match command.request {
+                Request::Service {
+                    service: "market",
+                    data,
+                    ..
+                } => Some(data["action"].as_str().unwrap().to_owned()),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(actions, ["discover", "overview", "nativeext.overview"]);
+}
+
+#[test]
+fn market_grid_scrolls_to_the_last_skill_and_opens_the_visible_row() {
+    use crate::{catalog::MarketKindFilter, market_live::LiveDetailTarget};
+    use gpui::{point, px};
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![Message::User("Review".into())],
+        );
+        let items: Vec<_> = (0..101)
+            .map(|i| {
+                serde_json::json!({
+                    "id":i.to_string(),"name":"review","title":format!("Review {i}"),
+                    "description":"Review pull requests","publisher":"Kettu"
+                })
+            })
+            .collect();
+        h.update(|app, window, cx| {
+            app.live = Some(Default::default());
+            app.navigate(Page::Marketplace, window, cx);
+            app.live_market.overview = Some(
+                serde_json::from_value(serde_json::json!({
+                    "skills":{"catalog":items},"remote":{"skills":"ready"}
+                }))
+                .unwrap(),
+            );
+            app.live_market.discover_kind = Some(MarketKindFilter::Skills);
+            cx.notify();
+        });
+        h.draw();
+        let first = bounds("live-kind-skill-0").unwrap();
+        let next = bounds("live-kind-skill-1").unwrap();
+        assert_eq!(first.top() == next.top(), width > 1000.);
+        assert!(bounds("live-kind-skill-100").is_err());
+        h.window.simulate_mouse_move(first.center());
+        h.draw();
+        assert_eq!(bounds("live-kind-skill-0").unwrap(), first);
+        h.window
+            .simulate_scroll(first.center(), point(px(0.), px(-10000.)));
+        h.draw();
+        assert!(bounds("live-kind-skill-0").is_err());
+        let last = bounds("live-kind-skill-100").unwrap();
+        assert!(last.bottom() <= px(height));
+        h.window.simulate_mouse_move(last.center());
+        h.draw();
+        h.window.simulate_click(last.center(), MouseButton::Left);
+        h.read(|app, _| {
+            assert_eq!(
+                app.live_market.active_detail,
+                Some(LiveDetailTarget::CatalogSkill("100".into()))
+            )
+        });
+    }
+}
+
 fn page(zh: bool, dark: bool, width: f32, height: f32, page: Page) -> Harness {
     let mut h = Harness::new(
         zh,

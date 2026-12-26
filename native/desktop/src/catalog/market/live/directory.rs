@@ -189,7 +189,7 @@ impl Workbench {
             ));
         }
         let base = col().gap(px(16.)).child(head).child(kinds);
-        let (_, _, _, entries) = self.collect_live_entries(overview);
+        let entries = self.community_entries(overview, kind);
         if entries.is_empty() {
             return if self.live_market.directory.loading() {
                 base.child(render_live_loading_cards(if two_cols { 2 } else { 1 }, t))
@@ -204,19 +204,11 @@ impl Workbench {
                 )
             };
         }
-        let rows = entries
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                self.render_live_entry_row(
-                    item,
-                    "publisher-card",
-                    false,
-                    index >= if two_cols { 2 } else { 1 },
-                    cx,
-                )
-            })
-            .collect();
-        base.child(render_discover_row_columns(rows, two_cols))
+        base.child(Self::live_entry_grid(
+            entries,
+            "publisher-card",
+            two_cols,
+            cx,
+        ))
     }
 }
