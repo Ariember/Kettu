@@ -8,7 +8,7 @@ import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { createECDH, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout } from 'node:timers'
@@ -213,7 +213,7 @@ export async function verifyLiveHosting(deps) {
     DIRECT_PAIRING_VERSION,
   } = deps
 
-  const root = await mkdtemp(path.join(tmpdir(), 'kettu-live-hosting-test-'))
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-live-hosting-test-')))
   const cleanups = []
   let token = 0
 
