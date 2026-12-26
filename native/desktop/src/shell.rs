@@ -1568,6 +1568,7 @@ impl Pane {
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
             Self::Board => t.tr("Board", "看板"),
+            Self::Browser => t.tr("Browser", "浏览器"),
             Self::Files => t.tr("Files", "文件"),
             Self::Git => "Git",
             Self::Diff => t.tr("Working changes", "工作区改动"),
@@ -1585,6 +1586,7 @@ impl Pane {
     pub(crate) fn icon(self) -> &'static str {
         match self {
             Self::Board => "DashboardSquare02Icon",
+            Self::Browser => "BrowserIcon",
             Self::Files => "Folder01Icon",
             Self::Git => "GitBranchIcon",
             Self::Diff => "GitCompareIcon",

@@ -367,6 +367,27 @@ pub(crate) struct Host {
     notifications: notifications::Tracker,
 }
 
+impl Host {
+    pub(crate) fn browser_replies(&self) -> async_channel::WeakSender<CommandLine> {
+        self.connection.commands.downgrade()
+    }
+}
+
+impl CommandLine {
+    pub(crate) fn browser_reply(id: usize, data: serde_json::Value) -> Self {
+        Self {
+            v: VERSION,
+            id,
+            // One-way callbacks are consumed before the settings request queue.
+            request: Request::Service {
+                service: "settings",
+                token: 1,
+                data,
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct RemoteSession {
     anchors: Vec<Option<Box<str>>>,

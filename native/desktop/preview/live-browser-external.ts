@@ -386,7 +386,10 @@ export class ExternalBrowserHost implements ExternalBrowserCallHandler {
   endSessions(sessionIds: readonly string[]): void {
     if (this.closed || sessionIds.length === 0) return
     this.tools.external.endSessions(sessionIds)
-    for (const id of sessionIds) this.origins.close(id)
+    for (const id of sessionIds) {
+      this.tools.builtin?.close(id)
+      this.origins.close(id)
+    }
   }
 
   /** Projects a raw ExternalBrowserSessionState into the wire-safe GPUI snapshot shape. */
@@ -643,6 +646,7 @@ export class ExternalBrowserHost implements ExternalBrowserCallHandler {
 }
 
 export interface SessionBrowserServiceContext {
+  rowForSession?(sessionId: string): number | undefined
   rowKey(rowId: number): string | undefined
   emit(id: number, data: unknown): void
 }
@@ -664,6 +668,8 @@ export class LiveSessionBrowserService {
     private readonly host: ExternalBrowserHost,
     private readonly ctx: SessionBrowserServiceContext,
   ) {
+    if (ctx.rowForSession)
+      host.tools.attachBuiltin({ rowForSession: ctx.rowForSession, emit: ctx.emit })
     this.unsubState = host.subscribeSessionState((state) => {
       if (this.closed) return
       const rowId = this.rowBySession.get(state.sessionId)
@@ -692,6 +698,10 @@ export class LiveSessionBrowserService {
         },
       })
     })
+  }
+
+  receiveBuiltin(rowId: number, data: Record<string, unknown>): void {
+    if (!this.closed) this.host.tools.builtin?.receive(rowId, data)
   }
 
   private resolveSessionId(rowId: number): string {
@@ -735,6 +745,16 @@ export class LiveSessionBrowserService {
     const rec = data as Record<string, unknown>
     if (rec.action !== 'sessionBrowser' || typeof rec.command !== 'string') {
       throw new PreviewError('invalid_request')
+    }
+
+    if (rec.command === 'builtin') {
+      const session = this.ctx.rowKey(rowId)
+      const browser = this.host.tools.builtin
+      if (!session || !browser || this.ctx.rowForSession?.(session) !== rowId)
+        throw new PreviewError('operation_restricted')
+      if (rec.op === 'share') this.host.tools.setSessionEngine(session, 'builtin')
+      await browser.user(session, rec)
+      return { ok: true }
     }
 
     if (rec.command === 'overview') {
@@ -831,6 +851,7 @@ export class LiveSessionBrowserService {
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.host.tools.builtin?.shutdown()
     this.unsubState()
     this.unsubConnections()
     this.unsubNotice()

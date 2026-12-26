@@ -292,6 +292,7 @@ impl Workbench {
         let safe_h = height.max(180.0);
 
         match pane {
+            Pane::Browser => self.render_builtin_browser(width, height, window, cx),
             Pane::Diff => unreachable!("working file previews have no demo project"),
             Pane::Devices => unreachable!("mobile devices require a started local live session"),
             Pane::Surfaces => self.render_surfaces(width, height, window, cx),

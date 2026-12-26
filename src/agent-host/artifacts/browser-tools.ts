@@ -546,7 +546,7 @@ export const BROWSER_TOOLS: Tool[] = [
     title: 'Upload file',
     description:
       'Attaches one or more local files on this computer to a file input (<input type="file">) ' +
-      'in Kettu’s built-in browser or Chrome direct (autoconnect) via CDP DOM.setFileInputFiles. ' +
+      'in Chrome direct (autoconnect) via CDP DOM.setFileInputFiles. The native built-in browser blocks uploads. ' +
       'Locate the input by snapshot ref or CSS selector (use selector for hidden inputs not in ' +
       'the snapshot). Every upload requires explicit user approval in a confirmation card showing ' +
       'the target site and local file list. Desktop extension mode and cross-host browsers do not ' +
@@ -745,7 +745,7 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_tabs',
     title: 'Tabs',
     description:
-      'Lists the browser’s tabs, opens a blank one, switches to one or closes one. Your other ' +
+      'The native built-in browser supports listing its single tab and closing an agent-opened tab. Other browsers can also open or select tabs. Your other ' +
       'browser tools act on your current tab; a tab you open or switch to becomes it, and a tab ' +
       'the user selects does not. Prefer reusing your active tab with browser_navigate instead ' +
       'of opening extra tabs with action "new". Keep tabs the user should view or interact with ' +
@@ -774,10 +774,9 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_resize',
     title: 'Resize page',
     description:
-      'Sets the size your page lays out at: desktop (at least 1280 px wide, automatically filling ' +
+      'On supported external targets, sets the size your page lays out at: desktop (at least 1280 px wide, automatically filling ' +
       `the panel’s height — the default, so no call is needed for normal desktop browsing), tablet ${sizeText('tablet')} or phone ${sizeText('phone')}, ` +
-      'or a custom width and height for breakpoint checks (the built-in browser honors width and ' +
-      'adapts height to fill the panel without bottom empty space). Tablet and phone lay it out as ' +
+      'or a custom width and height for breakpoint checks. The native built-in browser follows the panel size and does not support emulation. Tablet and phone lay it out as ' +
       'a fixed-aspect touch device with a mobile user agent. The size stays with the tab, and ' +
       'desktop keeps its logical width stable during your turn while height adapts to panel ' +
       'resizes. Returns the page with a snapshot.',

@@ -288,6 +288,7 @@ export class LiveServices {
     if (externalBrowser) {
       this.sessionBrowser = new LiveSessionBrowserService(externalBrowser, {
         rowKey: (rowId) => this.bindings.sessionDirectory.rowKey(rowId),
+        rowForSession: (key) => this.bindings.sessionDirectory.browserRow(key),
         emit: (rowId, data) => {
           if (!this.closing) {
             this.emit({ v: 1, op: 'service', service: 'settings', id: rowId, token: 0, data })
@@ -848,6 +849,11 @@ export class LiveServices {
       Object.prototype.hasOwnProperty.call(data, 'action')
         ? (data as { action?: unknown }).action
         : undefined
+    // A navigation can be waiting for this reply in the sessionBrowser queue.
+    if (service === 'settings' && ownAction === 'builtinReply' && !this.remote) {
+      this.sessionBrowser?.receiveBuiltin(id, data as Record<string, unknown>)
+      return
+    }
     const decisionAnswer = service === 'review' && ownAction === 'decisionRenderAnswer'
     const pluginEvent = service === 'market' && ownAction === 'pluginDesktopEvent'
     const sessionBrowserCall = service === 'settings' && ownAction === 'sessionBrowser'

@@ -1,5 +1,4 @@
-// External-only desktop browser tool dispatcher for GPUI (Chrome/Edge extension Native Messaging
-// and Chrome 144+ DevToolsActivePort AutoConnect). No embedded Electron side browser is created.
+// Session browser routing for GPUI. Only the local desktop attaches a WebView2 bridge.
 
 import { randomUUID } from 'node:crypto'
 import {
@@ -28,6 +27,7 @@ import {
 } from '@shared/control'
 import type { SettingsFile } from '@shared/settings'
 import type { AutoConnectEnv, DiscoveredActivePort } from './autoconnect-port'
+import { BuiltinBrowser, type BrowserBridge } from './builtin'
 import { BrowserCdp, ToolFailure, waitFailure } from './cdp'
 import type { ExtensionConnection, ExtensionServer } from './extension-server'
 import { ExternalBrowserManager } from './external'
@@ -132,6 +132,18 @@ export class ExternalBrowserTools {
   readonly controls: SurfaceControls
   readonly cdp: BrowserCdp
   readonly external: ExternalBrowserManager
+  builtin?: BuiltinBrowser
+
+  attachBuiltin(bridge: BrowserBridge): void {
+    this.builtin?.shutdown()
+    this.builtin = new BuiltinBrowser(
+      bridge,
+      this.controls,
+      this.deps.origins,
+      (session) => this.external.engineOf(session) === 'builtin',
+      this.deps.log,
+    )
+  }
 
   private readonly closingByAgent = new Set<string>()
   private readonly closeGeneration = new Map<string, number>()
@@ -143,6 +155,7 @@ export class ExternalBrowserTools {
   constructor(private readonly deps: ExternalBrowserToolsDeps) {
     this.controls = new SurfaceControls({
       changed: (sessionId, state) => {
+        this.builtin?.controlChanged(sessionId, state)
         deps.controlChanged?.(sessionId, state)
         this.external.controlChanged(sessionId, state)
       },
@@ -283,11 +296,12 @@ export class ExternalBrowserTools {
   }
 
   turnEnded(sessionId: string): void {
+    this.builtin?.turnEnded(sessionId)
     this.controls.turnEnded(sessionId)
   }
 
   endTurns(sessionIds: readonly string[] = this.controls.keys()): void {
-    for (const sessionId of sessionIds) this.controls.turnEnded(sessionId)
+    for (const sessionId of sessionIds) this.turnEnded(sessionId)
   }
 
   agentTabClosed(sessionId: string): void {
@@ -297,6 +311,7 @@ export class ExternalBrowserTools {
   }
 
   forget(sessionId: string): void {
+    this.builtin?.close(sessionId)
     this.bumpClosed(sessionId)
     this.controls.forget(sessionId)
     if (!this.closingByAgent.has(sessionId)) this.cdp.pageClosed(sessionId)
@@ -367,6 +382,7 @@ export class ExternalBrowserTools {
   }
 
   async shutdown(): Promise<void> {
+    this.builtin?.shutdown()
     this.endTurns()
     for (const sessionId of [...this.lastReportedTabs.keys()]) {
       this.deps.origins.close(sessionId)
@@ -391,12 +407,13 @@ export class ExternalBrowserTools {
       return toolError('invalid', `Unknown browser tool ${tool}.`)
     }
     const isolated = options.isolated === true
+    const builtinOnline = !isolated && this.builtin?.available(sessionId) === true
 
     if (tool === 'browser_targets') {
       return {
         result: await this.external.inspectTargets(sessionId, {
           isolated,
-          builtinOnline: false,
+          builtinOnline,
         }),
       }
     }
@@ -404,12 +421,12 @@ export class ExternalBrowserTools {
     if (tool === 'browser_select_target') {
       const target = typeof args.target === 'string' ? args.target : ''
       if (target.trim() === '') return toolError('invalid', 'target must not be empty.')
-      if (target.trim().toLowerCase() === 'builtin') {
+      if (!builtinOnline && target.trim().toLowerCase() === 'builtin') {
         return toolError('unavailable', BUILTIN_BROWSER_UNAVAILABLE)
       }
       const answer = await this.external.selectTarget(sessionId, target, {
         isolated,
-        builtinOnline: false,
+        builtinOnline,
         allowTarget: options.allowTarget,
       })
       if ('result' in answer) this.emitBoundSessionsIfChanged()
@@ -430,7 +447,22 @@ export class ExternalBrowserTools {
 
     const engine = this.external.engineOf(sessionId)
     if (engine === 'builtin') {
-      return toolError('unavailable', BUILTIN_BROWSER_UNAVAILABLE)
+      if (!builtinOnline || !this.builtin)
+        return toolError('unavailable', BUILTIN_BROWSER_UNAVAILABLE)
+      try {
+        await this.deps.origins.reloadStoreIfChanged()
+        this.deps.origins.setProject(sessionId, projectPath)
+        this.deps.origins.setStrictOrigins(
+          sessionId,
+          options.strictOrigins ?? this.deps.settings().general.strictPermissions,
+        )
+        const waiting = options.waiting ?? ((on: boolean) => this.deps.waiting?.(callId, on))
+        return { result: await this.builtin.call(sessionId, tool, args, waiting) }
+      } catch (error) {
+        if (error instanceof ToolFailure) return toolError(error.code, error.message)
+        this.deps.log('warn', 'Built-in browser request failed')
+        return toolError('unavailable', 'The built-in browser request failed.')
+      }
     }
 
     if (tool === 'browser_upload_file' && engine === 'extension') {
@@ -588,6 +620,7 @@ export class ExternalBrowserTools {
   }
 
   private handleSessionState(state: ExternalBrowserSessionState): void {
+    if (state.engine !== 'builtin') this.builtin?.close(state.sessionId)
     this.deps.onSessionState?.(state)
     const nextTabs = projectSessionTabs(state)
     const prevTabs = this.lastReportedTabs.get(state.sessionId)

@@ -130,6 +130,9 @@ impl Availability {
         let mut items = Vec::with_capacity(12);
         let mut push = |id, tab, key, off| items.push(Item { id, tab, key, off });
         push("surface-terminal", Some(Pane::Terminal), Some("T"), project);
+        if self.live && !self.remote {
+            push("surface-browser", Some(Pane::Browser), None, first);
+        }
         let devices_off = if self.live && !self.remote {
             first
         } else {
@@ -844,7 +847,7 @@ mod tests {
             ..EMPTY
         }
         .items();
-        for tab in [Pane::Devices, Pane::SideChat, Pane::Requests] {
+        for tab in [Pane::Browser, Pane::Devices, Pane::SideChat, Pane::Requests] {
             let item = items.iter().find(|i| i.tab == Some(tab)).unwrap();
             assert_eq!(item.off, None);
             assert_eq!(selection(&items, Some(tab), "enter"), Some(tab));
@@ -882,7 +885,7 @@ mod tests {
             ..EMPTY
         }
         .items();
-        for tab in [Pane::Devices, Pane::SideChat, Pane::Requests] {
+        for tab in [Pane::Browser, Pane::Devices, Pane::SideChat, Pane::Requests] {
             assert_eq!(selection(&draft, Some(tab), "enter"), None);
         }
         assert_eq!(selection(&draft, None, "d"), None);

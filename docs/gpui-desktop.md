@@ -2,7 +2,7 @@
 
 Development and releases on `main` · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md) · [Remaining desktop work](../ROADMAP.md#native-desktop-interface-on-main)
 
-The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Beyond local chat, `--live` connects the main workbench pages (Overview, Tasks, Artifacts, Routines, Marketplace, Workflows, Bots, Remote Desktop, Usage and Settings), project and worktree tools (Files, Git & PRs, Diff, Terminal) and the Board, Artifacts, Deck, Devices and Swarm side panels. The native desktop excludes the side browser and does not provide full web browsing or control.
+The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Beyond local chat, `--live` connects the main workbench pages (Overview, Tasks, Artifacts, Routines, Marketplace, Workflows, Bots, Remote Desktop, Usage and Settings), project and worktree tools (Files, Git & PRs, Diff, Terminal) and the Board, Artifacts, Deck, Devices and Swarm side panels. Local Windows chats also support a single WebView2 page that the agent can operate.
 
 ## Run the desktop
 
@@ -74,7 +74,7 @@ The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI disp
   - **Remote access** under **Settings › Remote control** starts off on each launch. Confirming it starts the selected routes. Direct TCP works on a LAN or VPN without an account. [Relay hosting](../native/desktop/preview/live-hosting-relay.ts) uses signed region lists and a dedicated relay credential for the sponsored and premium pools. It also supports private relays with separately stored access keys. Reordering routes updates online devices. Cloud disable and sign-out retire the Kettu connections immediately. The master switch and relay credentials are never restored automatically.
   - **Add device** displays a single-use QR code and offers a copyable link. Requesting a short code registers that link with Kettu's account service while cloud services are enabled. Verify the six digits shown on both devices. Same-account discovery also requires both parties to approve. The host lists and revokes paired devices, removes devices after 90 days of inactivity and keeps inbound terminal, admin RPC, reverse control and side browser access disabled.
   - **Per-session desktop sharing** under **Settings › Remote control** requires separate approval and a direct connection, a verified premium region or a private relay. Main and sponsored relays cannot carry desktop video. Sharing requires OS screen and input permissions and an officially signed Remote Desktop component. It shows a global indicator and stops on request, loss of the last eligible route or app exit.
-- In `--live`, the side browser and general web control are not provided, and ordinary web links open in your system browser. System notifications fire only in `--live` for background session events subject to OS permissions and stay off in preview runs.
+- In `--live`, ordinary web links open in your system browser. System notifications fire only in `--live` for background session events subject to OS permissions and stay off in preview runs.
 - Automated desktop and visual checks, Windows local loopback dual-profile direct-connection checks (real pairing, project listing and device revocation) and local real-paired desktop sharing acceptance checks (both simulated helper-bridge paths with synthetic frames and input) have passed on Windows. Cross-machine connections, actual OS input injection, real iOS/mobile device control, real third-party login, live cloud sign-in and sync, and paid provider calls have not been verified on real machines.
 
 ### First working session
@@ -119,9 +119,13 @@ Use the [light](../assets/workbench-light.webp) and [dark](../assets/workbench-d
 - Use a variable-height list for the conversation. Keep the visible message anchored when loading older pages or resizing. Update the active Markdown block as text arrives, and invalidate earlier blocks when a later definition changes their meaning. Preserve text selection, copying, keyboard navigation and follow-at-bottom behavior.
 - Move focus between native fields during Chinese input. Check composition, candidate placement, submission and cancellation.
 
-### Deferred side browser
+### Local browser panel
 
-The native desktop does not embed a side browser or provide full web browsing. Leave the side browser outside the desktop build and acceptance checks.
+After the first message in a local chat, open **Browser** in the side panel and enter an HTTP or HTTPS URL. Select **Share with agent** to let the agent work on a page you opened. With the built-in target selected, `browser_navigate` can also create a shared page. Use **Take over** and **Hand back** to switch control. F6 returns focus to the workbench. Closing the page ends its private profile. Hiding the panel keeps the page open.
+
+The panel uses a dedicated WebView2 environment with separate InPrivate profiles. Top-level navigation stays on the current origin until a new address is explicitly requested. Popups, file pickers, downloads, viewport emulation, remote workspaces and isolated Bot work sessions are unsupported. The browser is separate from offline HTML cards and plugin views.
+
+From `native/desktop`, run `cargo test --locked --bin kettu-desktop -- browser_live:: --include-ignored --test-threads=1` for the hidden WebView2 loopback fixture. With the `visual-tests` feature, use `--empty --capture-browser DIR` for the isolated toolbar and takeover checks.
 
 ## Performance and release checks
 

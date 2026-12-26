@@ -7,6 +7,7 @@ use std::{
 
 use crate::{Page, Pane, Workbench};
 
+mod browser;
 mod completions;
 mod controls;
 pub(crate) use controls::{clear_targets, record_target};
@@ -58,6 +59,7 @@ pub(crate) enum Suite {
     Settings,
     Accessibility,
     Services,
+    Browser,
     Remote,
     CheckServices,
 }
@@ -193,6 +195,7 @@ async fn run(
             return views::settings(path, &view, cx).await;
         }
         Suite::Accessibility => return host::accessible_search(path, &view, cx).await,
+        Suite::Browser => return browser::exercise(path, &view, cx).await,
         Suite::Services => return services::exercise(path, &view, cx).await,
         Suite::Remote => return remote::exercise(path, &view, cx).await,
         Suite::CheckServices => return workspace::exercise(&view, cx).await,

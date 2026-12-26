@@ -420,6 +420,18 @@ export class SessionDirectory {
     return this.entries.get(key)?.hostProjectPath
   }
 
+  browserRow(key: string): number | undefined {
+    const entry = this.entries.get(key)
+    if (
+      !entry ||
+      entry.archiving ||
+      entry.summary.archivedAt != null ||
+      entry.rawSummary.origin === 'bot_work'
+    )
+      return undefined
+    return entry.row
+  }
+
   rowKey(id: number): string | undefined {
     return this.rows.get(id)?.summary.id
   }

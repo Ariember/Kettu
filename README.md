@@ -64,7 +64,7 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 
 ### Key Differences from Upstream
 
-- **No embedded side browser**: The native GPUI desktop intentionally omits the embedded browser; ordinary web links open in your system browser.
+- **Built-in browser** — Open **Browser** in a local Windows chat’s side panel to preview an HTTP or HTTPS page. Share it with the agent, take over or hand it back. Ordinary web links still open in your system browser.
 - **Isolated profile**: Uses its own profile directory (`Kettu GPUI Dev`, overridable via `KETTU_GPUI_DATA_DIR`) so it does not alter or migrate upstream Kettu data.
 - **Independent standalone packaging**: Packaged builds default to `--local` (waiting on the welcome screen until you confirm connecting to this computer) and ship without code signing.
 
