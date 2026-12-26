@@ -25,27 +25,22 @@ fn collect_descendant_indices<'a>(
     parent_key: &str,
     candidates: impl IntoIterator<Item = (usize, Option<&'a str>, Option<&'a str>, bool)>,
 ) -> Vec<usize> {
-    let entries: Vec<(usize, Option<&str>, Option<&str>, bool)> = candidates.into_iter().collect();
-    let mut parent_of: HashMap<&str, &str> = HashMap::new();
-    for &(_, key, parent, _) in &entries {
-        if let (Some(k), Some(p)) = (key, parent) {
-            parent_of.insert(k, p);
+    // Most rows are roots. Only parent links can contribute to a chain.
+    let mut parent_of = HashMap::new();
+    let mut entries = Vec::new();
+    for (row_id, key, parent, archived) in candidates {
+        if let (Some(key), Some(parent)) = (key, parent) {
+            parent_of.insert(key, parent);
+            if !archived && key != parent_key {
+                entries.push((row_id, key, parent));
+            }
         }
     }
     let mut out = Vec::new();
-    for (row_id, key, parent, archived) in entries {
-        if archived {
-            continue;
-        }
-        let Some(child_key) = key else {
-            continue;
-        };
-        if child_key == parent_key {
-            continue;
-        }
-        let mut cursor = parent;
-        let mut visited = BTreeSet::from([child_key]);
-        for _ in 0..MAX_SUBAGENT_DEPTH {
+    for (row_id, child_key, parent) in entries {
+        let mut cursor = Some(parent);
+        let mut visited = [child_key; MAX_SUBAGENT_DEPTH];
+        for depth in 0..MAX_SUBAGENT_DEPTH {
             let Some(p) = cursor else {
                 break;
             };
@@ -53,9 +48,10 @@ fn collect_descendant_indices<'a>(
                 out.push(row_id);
                 break;
             }
-            if !visited.insert(p) {
+            if visited[..=depth].contains(&p) {
                 break;
             }
+            visited[depth] = p;
             cursor = parent_of.get(p).copied();
         }
     }
@@ -1565,8 +1561,10 @@ mod tests {
                 (4, Some("foreign"), Some("other-root"), false),
                 (5, Some("cycle-a"), Some("cycle-b"), false),
                 (6, Some("cycle-b"), Some("cycle-a"), false),
+                (7, Some("grand-2"), Some("archived-child"), false),
+                (8, Some("unrelated"), None, false),
             ],
         );
-        assert_eq!(found, vec![1, 2]);
+        assert_eq!(found, vec![1, 2, 7]);
     }
 }

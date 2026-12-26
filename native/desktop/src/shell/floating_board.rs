@@ -59,6 +59,30 @@ pub(crate) fn compute_layout(stage: f32, custom: Option<u16>) -> Option<Floating
     })
 }
 
+impl FloatingBoardLayout {
+    // Translate the clip and counter-translate its contents. Both layout widths
+    // stay fixed for the whole transition, including when it reverses.
+    pub(super) fn offsets(
+        self,
+        width: f32,
+        delta: f32,
+        surface: super::glide::RevealSurface,
+    ) -> (f32, f32, f32) {
+        let travel = width - self.thread_width;
+        let covered = travel * surface.progress;
+        let start = if surface.closing { 0. } else { 1. };
+        let shift = delta * (start - surface.progress);
+        (-covered, covered + shift, travel - covered)
+    }
+
+    // The project leads the list. Derive both from one position so reversing
+    // or snapping to reduced motion never leaves a delayed animation behind.
+    pub(super) fn list_offset(self, progress: f32) -> f32 {
+        let travel = if self.overlay { 18. } else { self.rail_width };
+        travel * 0.8 * progress * (1. - progress)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct BoardEdge {
     max: f32,
@@ -237,7 +261,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let card = self.render_floating_board_card(fl.rail_width, height, true, window, cx);
+        let card = self.render_floating_board_card(fl, height, surface.progress, window, cx);
         div()
             .absolute()
             .top(px(8.))
@@ -261,15 +285,23 @@ impl Workbench {
 
     pub(super) fn render_floating_board_card(
         &mut self,
-        width: f32,
+        fl: FloatingBoardLayout,
         height: f32,
-        overlay: bool,
+        progress: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let width = fl.rail_width;
+        let overlay = fl.overlay;
         let inner_h = (height - CARD_HEADER_HEIGHT).max(84.);
-        let body = self.render_board(width, inner_h, Some(overlay), window, cx);
+        let body = self.render_board(
+            width,
+            inner_h,
+            Some((overlay, fl.list_offset(progress))),
+            window,
+            cx,
+        );
         let label = t.tr("Board", "看板");
 
         let header = row()
@@ -353,6 +385,38 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_and_thread_share_one_continuous_position_in_both_directions() {
+        let fl = compute_layout(1200., None).unwrap();
+        let travel = 1200. - fl.thread_width;
+        let mut last = f32::MAX;
+        for frame in 0..=60 {
+            let progress = frame as f32 / 60.;
+            let pose = crate::shell::glide::RevealSurface {
+                progress,
+                ..Default::default()
+            };
+            let (clip, child, rail) = fl.offsets(1200., travel * 0.5, pose);
+            let (back, content, closing) = fl.offsets(
+                1200.,
+                travel * 0.5,
+                crate::shell::glide::RevealSurface {
+                    closing: true,
+                    ..pose
+                },
+            );
+            assert_eq!((clip, rail), (back, closing));
+            assert!((clip + child - (back + content + travel * 0.5)).abs() < 0.001);
+            assert!((1200. + clip - (fl.thread_width + rail)).abs() < 0.001);
+            let list = rail + fl.list_offset(progress);
+            assert!(list < last && list >= rail);
+            last = list;
+        }
+        assert_eq!(fl.list_offset(0.), 0.);
+        assert!(fl.list_offset(0.5) > 0.);
+        assert_eq!(last, 0.);
+    }
 
     #[test]
     fn floating_board_geometry_switches_between_beside_and_overlay() {

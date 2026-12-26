@@ -40,11 +40,13 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
-        floating: Option<bool>,
+        floating: Option<(bool, f32)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let list_offset = floating.map_or(0., |(_, offset)| offset);
+        let floating = floating.map(|(overlay, _)| overlay);
         let inset = if floating.is_some() {
             widgets::CARD_INSET * 2.
         } else {
@@ -245,19 +247,21 @@ impl Workbench {
             }),
         )
         .size_full();
+        let viewport = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(floating.is_none(), |d| d.pt(px(4.)))
+            .overflow_hidden()
+            .when_some(cards, |d, layer| layer.attach(d, t))
+            .child(items)
+            .child(crate::ui::scrollbar("board-scrollbar", &list_state, t));
         board
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(floating.is_none(), |d| d.pt(px(4.)))
-                    .overflow_hidden()
-                    .when_some(cards, |d, layer| layer.attach(d, t))
-                    .child(items)
-                    .child(crate::ui::scrollbar("board-scrollbar", &list_state, t)),
-            )
+            .child(crate::ui::motion::Translate {
+                offset: gpui::point(px(list_offset), px(0.)),
+                child: viewport.into_any_element(),
+            })
             .into_any_element()
     }
 

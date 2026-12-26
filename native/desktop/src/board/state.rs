@@ -122,7 +122,17 @@ struct Preferences {
     history: BTreeMap<Section, bool>,
 }
 
+// These inputs come from outside BoardState. Changes to indexed entries and
+// disclosure state invalidate the prepared rows at their mutation sites.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowInputs {
+    git: bool,
+    demos: usize,
+    progress: Option<(usize, usize)>,
+}
+
 pub(crate) struct BoardState {
+    prepared: Option<RowInputs>,
     order: Vec<Section>,
     closed: BTreeSet<Section>,
     preferences: BTreeMap<usize, Preferences>,
@@ -163,6 +173,7 @@ pub(crate) struct BoardState {
 impl Default for BoardState {
     fn default() -> Self {
         Self {
+            prepared: None,
             order: Section::DEFAULT_ORDER.to_vec(),
             closed: Default::default(),
             preferences: Default::default(),
@@ -223,6 +234,7 @@ impl BoardState {
         if self.subagents == next {
             return;
         }
+        self.prepared = None;
         self.subagents = next;
         self.sub_shown.clear();
         self.sub_history.clear();
@@ -257,6 +269,7 @@ impl BoardState {
     fn select_session(&mut self, id: usize) {
         if self.session != id {
             self.session = id;
+            self.prepared = None;
             self.peek.clear();
             self.revision = None;
             self.processing = None;
@@ -300,10 +313,14 @@ impl BoardState {
             }
             let fallback_output = msg_ix
                 .and_then(|ix| {
-                    self.items.iter().find_map(|entry| match &entry.item {
-                        Entry::Command(cmd) if entry.msg_ix == ix => Some(cmd.output.clone()),
-                        _ => None,
-                    })
+                    let start = self.items.partition_point(|entry| entry.msg_ix < ix);
+                    self.items[start..]
+                        .iter()
+                        .take_while(|entry| entry.msg_ix == ix)
+                        .find_map(|entry| match &entry.item {
+                            Entry::Command(cmd) => Some(cmd.output.clone()),
+                            _ => None,
+                        })
                 })
                 .unwrap_or_else(|| Arc::from(""));
             next_bg.push(LiveBgTask {
@@ -347,6 +364,7 @@ impl BoardState {
         if self.plugin_status == next {
             return;
         }
+        self.prepared = None;
         self.plugin_status = next;
         self.plugin_status_shown.clear();
         self.plugin_status_history.clear();
@@ -544,6 +562,7 @@ impl BoardState {
                         cx.background_executor().timer(Duration::from_secs(5)).await;
                         weak.update(cx, |this, cx| {
                             this.board.peek.remove(&section);
+                            this.board.prepared = None;
                             cx.notify();
                         })
                         .ok();
@@ -555,6 +574,7 @@ impl BoardState {
     }
 
     fn rebuild_groups(&mut self) {
+        self.prepared = None;
         self.groups = Default::default();
         let mut refs = BTreeSet::new();
         let mut artifacts = BTreeSet::new();
@@ -611,6 +631,7 @@ impl BoardState {
     pub(super) fn toggle_plan(&mut self) {
         let p = self.preferences.entry(self.session).or_default();
         p.hide_plan = !p.hide_plan;
+        self.prepared = None;
     }
     pub(super) fn drawer_open(&self, id: Section) -> bool {
         self.preferences
@@ -638,11 +659,13 @@ impl BoardState {
             self.closed.insert(id);
         }
         self.peek.remove(&id);
+        self.prepared = None;
     }
     pub(super) fn reorder(&mut self, from: Section, to: Section) {
         let find = |id| self.visible.iter().position(|&v| v == id);
         if let (Some(a), Some(b)) = (find(from), find(to)) {
             move_visible_section(&mut self.order, &self.visible, a, b);
+            self.prepared = None;
         }
     }
     pub(super) fn set_floating(&mut self, floating: bool) {
@@ -667,6 +690,15 @@ impl BoardState {
     }
 
     pub(super) fn prepare_rows(&mut self, progress: Option<(usize, usize)>) {
+        let inputs = RowInputs {
+            git: self.has_git_section(),
+            demos: self.demo.len(),
+            progress,
+        };
+        if self.prepared == Some(inputs) {
+            return;
+        }
+        self.prepared = Some(inputs);
         if self.plan.as_ref().is_none_or(|plan| plan.msg_ix.is_none()) {
             self.plan = progress
                 .filter(|&(_, total)| total > 0)
@@ -689,8 +721,8 @@ impl BoardState {
         self.visible.clear();
         for &id in &self.order {
             let group = &self.groups[id.index()];
-            let git = id == Section::Git && self.has_git_section();
-            let demo = id == Section::Artifacts && !self.demo.is_empty();
+            let git = id == Section::Git && inputs.git;
+            let demo = id == Section::Artifacts && inputs.demos > 0;
             let shown_len = self.section_shown_len(id);
             let history_len = self.section_history_len(id);
             if !git && !demo && shown_len == 0 && history_len == 0 {
@@ -969,6 +1001,27 @@ mod tests {
                 last: true
             }
         );
+    }
+
+    #[test]
+    fn animation_frames_reuse_rows_until_the_board_changes() {
+        let mut board = snapshot(&[tool("Plan", "[>] Inspect\n[ ] Verify")]);
+        board.prepare_rows(None);
+        let prepared = board.prepared;
+        assert!(prepared.is_some());
+        assert_eq!(board.rows, [Row::Plan, Row::Step(0), Row::Step(1)]);
+        board.prepare_rows(None);
+        assert!(board.prepared == prepared);
+        board.toggle_plan();
+        assert!(board.prepared.is_none());
+        board.prepare_rows(None);
+        assert_eq!(board.rows, [Row::Plan]);
+        board.project.branch = Some("main".into());
+        board.prepare_rows(None);
+        assert_eq!(board.rows, [Row::Plan, Row::Header(Section::Git), Row::Git]);
+        board.toggle(Section::Git, false);
+        board.prepare_rows(None);
+        assert_eq!(board.rows, [Row::Plan, Row::Header(Section::Git)]);
     }
 
     #[test]

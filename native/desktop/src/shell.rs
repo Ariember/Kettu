@@ -1772,20 +1772,19 @@ impl Workbench {
             };
             // Shape the thread once at its destination width. Only its clip and
             // the distance between the two column origins change during a glide.
-            let travel = width - fl.thread_width;
             let delta = ((closed_room - closed_column) - (open_room - open_column)) * 0.5;
-            let start = if float_surface.closing { 0. } else { 1. };
-            let shift = (delta * (start - float_surface.progress)).round();
-            let slide = (travel * (1. - float_surface.progress)).round();
-            let rail = self.render_floating_board_card(fl.rail_width, card_h, false, window, cx);
+            let (clip, shift, slide) = fl.offsets(width, delta, float_surface);
+            let rail =
+                self.render_floating_board_card(fl, card_h, float_surface.progress, window, cx);
             return div()
                 .relative()
                 .size_full()
                 .min_h_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .w(px(fl.thread_width + slide))
+                .child(ui::motion::Translate {
+                    offset: gpui::point(px(clip), px(0.)),
+                    child: div()
+                        .w(px(width))
                         .h_full()
                         .overflow_hidden()
                         .child(ui::motion::Translate {
@@ -1795,8 +1794,9 @@ impl Workbench {
                                 .h_full()
                                 .child(stage)
                                 .into_any_element(),
-                        }),
-                )
+                        })
+                        .into_any_element(),
+                })
                 .child(
                     div()
                         .absolute()
