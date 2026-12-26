@@ -45,6 +45,7 @@ import { modelImageType } from '../../../src/agent-host/attachments'
 import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { isInside, samePath } from '../../../src/agent-host/paths'
 import type { ServiceContext } from './live-services'
+import { editorDocument } from './live-protocol'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { workingPath } from './working'
 import { openLocalPath, revealLocalPath, validateLocalActionPath } from './live-file-actions'
@@ -270,13 +271,25 @@ function listing(list: FileList) {
 export const sensitiveFile =
   /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh\/.*|\.aws\/credentials|id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|[^/]+\.(?:pem|key|p12|pfx))$/i
 
-export function checkedText(value: unknown, limit = FILE_READ_LIMIT): string {
+function editorRequest(body: Record<string, unknown>, required: string[]): boolean {
+  optionalFields(body, required, ['root', 'editor'])
+  if (body.editor !== undefined && typeof body.editor !== 'boolean')
+    throw new PreviewError('invalid_request')
+  return body.editor === true
+}
+
+function documentText(value: unknown, limit: number): string {
   if (typeof value !== 'string' || /[\0\p{Cs}]/u.test(value))
     throw new PreviewError('invalid_request')
   if (Buffer.byteLength(value) > limit) throw new PreviewError('text_too_long')
-  if (value.includes(REDACTED) || redactLogText(value) !== value)
-    throw new PreviewError('operation_restricted')
   return value
+}
+
+export function checkedText(value: unknown, limit = FILE_READ_LIMIT): string {
+  const text = documentText(value, limit)
+  if (text.includes(REDACTED) || redactLogText(text) !== text)
+    throw new PreviewError('operation_restricted')
+  return text
 }
 
 function decodeBoundedBase64(raw: unknown, maxBytes: number): Buffer {
@@ -1694,7 +1707,7 @@ export class FilesService {
   private projectNonMedia(
     file: Exclude<FileContent, { kind: 'media' }>,
     path: string,
-    includeNonTextVersion = false,
+    { editor = false, includeNonTextVersion = false } = {},
   ) {
     const size = validSize(file.size)
     const encoding = projectShownEncoding((file as { encoding?: unknown }).encoding)
@@ -1730,10 +1743,10 @@ export class FilesService {
         ...(rawVersion !== undefined ? { version: rawVersion } : {}),
       }
     }
-    const text = redactLogText(file.text)
-    const redacted = text !== file.text || text.includes(REDACTED)
+    const text = editor ? file.text : redactLogText(file.text)
+    const redacted = !editor && (text !== file.text || text.includes(REDACTED))
     const editable = file.editable && !redacted
-    return {
+    const document = {
       kind: 'text' as const,
       size,
       text,
@@ -1741,19 +1754,24 @@ export class FilesService {
       version: editable ? file.version : null,
       ...encodingPart,
     }
+    return editor ? editorDocument(document) : document
   }
 
-  private async read(projectPath: string, path: string, includeNonTextVersion = false) {
-    if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+  private async read(
+    projectPath: string,
+    path: string,
+    options: { editor: boolean; includeNonTextVersion?: boolean },
+  ) {
+    if (!options.editor && sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
     const file = await this.ctx.port.request('files.read', { projectPath, path, asText: true })
     if (file.path !== path) throw new PreviewError('invalid_path')
     if (file.kind === 'media') throw new PreviewError('operation_restricted')
-    return this.projectNonMedia(file, path, includeNonTextVersion)
+    return this.projectNonMedia(file, path, options)
   }
 
-  private async probe(projectPath: string, path: string) {
+  private async probe(projectPath: string, path: string, editor: boolean) {
     try {
-      const current = await this.read(projectPath, path, true)
+      const current = await this.read(projectPath, path, { editor, includeNonTextVersion: true })
       if (current.kind === 'text') {
         return {
           kind: 'text' as const,
@@ -1964,11 +1982,11 @@ export class FilesService {
     return await this.readRemoteMediaHeadTail(projectPath, path, chunkBytes, expected, sessionId)
   }
 
-  private async preview(projectPath: string, path: string) {
+  private async preview(projectPath: string, path: string, editor: boolean) {
     if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
     const file = await this.ctx.port.request('files.read', { projectPath, path, asText: false })
     if (file.path !== path) throw new PreviewError('invalid_path')
-    if (file.kind !== 'media') return this.projectNonMedia(file, path)
+    if (file.kind !== 'media') return this.projectNonMedia(file, path, { editor })
     const { grant } = file
     if (
       !grant ||
@@ -2391,14 +2409,14 @@ export class FilesService {
           return null
         }
         case 'read': {
-          optionalFields(body, ['path'], ['root'])
+          const editor = editorRequest(body, ['path'])
           const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
-          return await this.read(targetRoot, relative(body.path))
+          return await this.read(targetRoot, relative(body.path), { editor })
         }
         case 'probe': {
-          optionalFields(body, ['path'], ['root'])
+          const editor = editorRequest(body, ['path'])
           const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
-          const result = await this.probe(targetRoot, relative(body.path))
+          const result = await this.probe(targetRoot, relative(body.path), editor)
           if (this.closed) throw new PreviewError('session_closed')
           if (!this.rowMatchesWorkspace(id, projectPath)) {
             throw new PreviewError('operation_restricted')
@@ -2408,9 +2426,9 @@ export class FilesService {
         case 'viewerPart':
           return await this.viewerPart(id, projectPath, body)
         case 'preview': {
-          optionalFields(body, ['path'], ['root'])
+          const editor = editorRequest(body, ['path'])
           const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
-          return await this.preview(targetRoot, relative(body.path))
+          return await this.preview(targetRoot, relative(body.path), editor)
         }
         case 'search': {
           optionalFields(body, ['query'], ['root'])
@@ -2421,16 +2439,15 @@ export class FilesService {
           )
         }
         case 'write': {
-          optionalFields(body, ['path', 'version', 'text'], ['root'])
+          const editor = editorRequest(body, ['path', 'version', 'text'])
           const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const path = relative(body.path)
           const { version } = body
           if (typeof version !== 'string' || !SHA256_HEX_RE.test(version))
             throw new PreviewError('invalid_request')
-          const text = checkedText(body.text, fileReadLimit(path))
-          // A caller cannot turn a read-only or masked preview into a writable
-          // one by guessing its version. The host checks it again under lock.
-          const current = await this.read(targetRoot, path, true)
+          const text = (editor ? documentText : checkedText)(body.text, fileReadLimit(path))
+          // Recheck editability and the disk version. The host checks again under lock.
+          const current = await this.read(targetRoot, path, { editor, includeNonTextVersion: true })
           if (current.kind === 'text') {
             if (!current.version) throw new PreviewError('operation_restricted')
             if (current.version !== version) throw new PreviewError('conflict')
@@ -2452,11 +2469,11 @@ export class FilesService {
           return { size: saved.size, version: saved.version }
         }
         case 'saveCopy': {
-          optionalFields(body, ['path', 'text'], ['root'])
+          const editor = editorRequest(body, ['path', 'text'])
           const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const path = relative(body.path)
-          if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
-          const text = checkedText(body.text, fileReadLimit(path))
+          if (!editor && sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+          const text = (editor ? documentText : checkedText)(body.text, fileReadLimit(path))
           const slash = path.lastIndexOf('/')
           const folder = slash < 0 ? '' : path.slice(0, slash)
           const baseName = slash < 0 ? path : path.slice(slash + 1)
@@ -2466,7 +2483,7 @@ export class FilesService {
             const copyName = copyFileName(baseName, n, false, targetPlatform)
             if (copyName === null) throw new PreviewError('invalid_path')
             const candidate = folder === '' ? copyName : `${folder}/${copyName}`
-            if (!safePath(candidate) || sensitiveFile.test(candidate)) {
+            if (!safePath(candidate) || (!editor && sensitiveFile.test(candidate))) {
               throw new PreviewError('operation_restricted')
             }
             if (this.closed) throw new PreviewError('session_closed')

@@ -316,6 +316,46 @@ export async function verifyLiveFiles(FilesService) {
     'files.write',
     { projectPath: project, path: filePath, text: 'saved', version },
   ])
+
+  // Only an open file tab gets verbatim text. Hover reads keep their existing policy.
+  const tab = { path: 'src/live-settings.ts', editor: true }
+  const source = [
+    'function handle(token: number) { return token }',
+    'const apiKey = "editor-canary"',
+    'const placeholder = "<redacted>"',
+  ].join('\n')
+  read = { kind: 'text', version, size: source.length, text: source, editable: true }
+  for (const action of ['read', 'preview']) {
+    assert.deepEqual(await send(action, tab), {
+      kind: 'text',
+      text: source,
+      version,
+      size: source.length,
+      redacted: false,
+    })
+  }
+  assert.deepEqual(await send('probe', tab), {
+    kind: 'text',
+    version,
+    size: source.length,
+    redacted: false,
+  })
+  assert.equal((await send('read', { path: tab.path })).redacted, true)
+  assert.equal((await send('read', { ...tab, path: '.env.local' })).text, source)
+  await assert.rejects(send('read', { ...tab, editor: 'true' }), invalid)
+  await assert.rejects(send('read', { ...tab, path: '../outside' }), { code: 'invalid_path' })
+  const edited = source + '\n// edit'
+  await assert.rejects(send('write', { ...tab, version, text: 'bad\0text' }), invalid)
+  await assert.rejects(send('write', { ...tab, version: next, text: edited }), { code: 'conflict' })
+  await send('write', { ...tab, version, text: edited })
+  assert.equal(writes().at(-1)[1].text, edited)
+  await send('saveCopy', { ...tab, text: edited })
+  assert.equal(writes().at(-1)[1].text, edited)
+  read.editable = false
+  const readonly = await send('read', tab)
+  assert.equal(readonly.text, source)
+  assert.equal(readonly.version, null)
+  await assert.rejects(send('write', { ...tab, version, text: edited }), blocked)
   read = { kind: 'binary', size: 100 }
   assert.deepEqual(await send('read', { path: filePath }), { kind: 'binary', size: 100 })
   read = { kind: 'too-large', size: 9999999 }
@@ -3429,6 +3469,50 @@ if (import.meta.main) {
   try {
     const module = await server.ssrLoadModule(path.join(import.meta.dirname, 'live-files.ts'))
     await verifyLiveFiles(module.FilesService)
+    const { encodeLiveJsonFrame } = await server.ssrLoadModule(
+      path.join(import.meta.dirname, 'live-protocol.ts'),
+    )
+    const { createRedactor } = await server.ssrLoadModule('@shared/log/redact')
+    const text = 'const token = "editor-canary"'
+    const project = 'E:\\project'
+    const service = new module.FilesService({
+      workspace: () => project,
+      port: {
+        request: async (_, { path }) => ({
+          path,
+          kind: 'text',
+          text,
+          editable: true,
+          version: 'a'.repeat(64),
+          size: text.length,
+        }),
+      },
+    })
+    const file = await service.handle(1, 1, { project, action: 'read', path: 'a.ts', editor: true })
+    const wire = (data, overrides = {}) =>
+      JSON.parse(
+        encodeLiveJsonFrame(
+          { v: 1, op: 'service', service: 'files', id: 1, token: 1, data, ...overrides },
+          createRedactor(),
+        ).toString(),
+      ).data
+    assert.equal(wire(file).text, text)
+    const remote = (service) =>
+      wire(
+        { event: 'frame', frame: { v: 1, op: 'service', service, id: 1, token: 1, data: file } },
+        { service: 'remote', id: 0, token: 0 },
+      )
+    assert.equal(remote('files').frame.data.text, text)
+    for (const other of [
+      remote('git'),
+      wire({ ...file }),
+      wire(file, { service: 'git' }),
+      wire(file, { token: 0 }),
+      wire({ nested: file }),
+    ]) {
+      assert(!JSON.stringify(other).includes('editor-canary'))
+    }
+    await service.close()
     console.log('Live files checks passed.')
   } finally {
     await server.close()

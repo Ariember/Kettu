@@ -1389,7 +1389,7 @@ fn install_text_document(
     cx: &mut Context<Workbench>,
 ) -> Option<(Entity<EditorState>, u32)> {
     let saving = ws.saving(&path);
-    let redacted = source.redacted || source.text.contains("<redacted>");
+    let redacted = source.redacted;
     let incoming_version = source.version.filter(|_| !redacted);
     if let Some(Document::Text(existing)) = ws.documents.get_mut(&path) {
         if saving {
@@ -1517,7 +1517,7 @@ fn make_editor(
         }
         cx.notify();
     });
-    let redacted = source.redacted || baseline.contains("<redacted>");
+    let redacted = source.redacted;
     Document::Text(Text {
         editor,
         _subscription: subscription,
@@ -1840,11 +1840,11 @@ pub(super) fn prepare(
             if !parsed.is_external && crate::links::local::parse_outside_target(&path).is_some() {
                 actions::request_media_open(this, index, path, cx);
             } else if is_media_preview_path(parsed.path) {
-                let mut payload = json!({"action":"preview"});
+                let mut payload = json!({"action":"preview","editor":true});
                 actions::attach_root_path(&workspace, &path, &mut payload);
                 this.files_request(index, Action::Preview(path), payload, cx);
             } else {
-                let mut payload = json!({"action":"read"});
+                let mut payload = json!({"action":"read","editor":true});
                 actions::attach_root_path(&workspace, &path, &mut payload);
                 this.files_request(index, Action::Read(path), payload, cx);
             }
@@ -1859,7 +1859,7 @@ pub(super) fn prepare(
                 text.disk_status = Some(DiskStatus::Probing);
             }
         }
-        let mut payload = json!({"action":"probe"});
+        let mut payload = json!({"action":"probe","editor":true});
         actions::attach_root_path(&workspace, &path, &mut payload);
         this.files_request(index, Action::Probe(path), payload, cx);
     }
@@ -2173,7 +2173,7 @@ fn save(this: &mut Workbench, index: usize, path: &str, cx: &mut Context<Workben
         .get(index)
         .map(|p| p.key.clone())
         .unwrap_or_default();
-    let mut data = json!({"action":"write","version":version,"text":&*sent});
+    let mut data = json!({"action":"write","editor":true,"version":version,"text":&*sent});
     actions::attach_root_path(&primary, path, &mut data);
     ws.confirm = None;
     this.files_request(

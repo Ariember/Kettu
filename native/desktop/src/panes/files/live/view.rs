@@ -1831,16 +1831,6 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             } else if let Some(error) = text.error {
                 stage = stage.child(hint(error.message(t), t, true));
             }
-            if text.redacted {
-                stage = stage.child(hint(
-                    t.tr(
-                        "Sensitive values hidden. Read-only.",
-                        "已隐藏敏感内容，仅供阅读。",
-                    ),
-                    t,
-                    false,
-                ));
-            }
             let body = if preview {
                 let content = if text.dirty {
                     text.editor.read(cx).value()
@@ -1930,7 +1920,9 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 .and_then(|e| e.used)
                 .map(|enc| enc.display_name())
                 .unwrap_or("UTF-8");
-            let status = if text.version.is_none() {
+            let status = if text.redacted {
+                t.tr("Masked · Read-only", "已脱敏 · 只读")
+            } else if text.version.is_none() {
                 t.tr("Read-only", "只读")
             } else if saving {
                 t.tr("Saving…", "正在保存…")

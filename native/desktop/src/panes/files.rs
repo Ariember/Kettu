@@ -4902,32 +4902,55 @@ fn is_markdown_path(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }
 
+fn tsx_language() -> &'static str {
+    use gpui_component::highlighter::LanguageRegistry;
+
+    // The bundled TSX query covers only TypeScript additions. Use the full
+    // TypeScript query with the TSX parser so imports, strings and comments work too.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let registry = LanguageRegistry::singleton();
+        let mut tsx = registry.language("tsx").expect("bundled TSX grammar");
+        let ts = registry
+            .language("typescript")
+            .expect("bundled TypeScript grammar");
+        tsx.highlights = format!(
+            "{}\n(jsx_opening_element name: (identifier) @tag)\n\
+             (jsx_closing_element name: (identifier) @tag)\n\
+             (jsx_self_closing_element name: (identifier) @tag)\n\
+             (jsx_attribute (property_identifier) @attribute)",
+            ts.highlights
+        )
+        .into();
+        registry.register("tsx", &tsx);
+    });
+    "tsx"
+}
+
 fn infer_language(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".rs") {
-        "rust"
-    } else if lower.ends_with(".tsx") {
-        "tsx"
-    } else if lower.ends_with(".ts") {
-        "typescript"
-    } else if lower.ends_with(".jsx") || lower.ends_with(".js") || lower.ends_with(".mjs") {
-        "javascript"
-    } else if lower.ends_with(".json") || lower.ends_with(".jsonc") {
-        "json"
-    } else if lower.ends_with(".toml") {
-        "toml"
-    } else if is_markdown_path(&lower) {
-        "markdown"
-    } else if lower.ends_with(".css") {
-        "css"
-    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-        "html"
-    } else if lower.ends_with(".py") {
-        "python"
-    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
-        "yaml"
-    } else {
-        "plaintext"
+    let Some((_, extension)) = path.rsplit_once('.') else {
+        return "plaintext";
+    };
+    match extension.to_ascii_lowercase().as_str() {
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => tsx_language(),
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "go" => "go",
+        "java" => "java",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "sh" | "bash" => "bash",
+        "json" | "jsonc" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" | "mdx" => "markdown",
+        "css" => "css",
+        "html" | "htm" => "html",
+        "diff" | "patch" => "diff",
+        _ => "plaintext",
     }
 }
 
@@ -4937,6 +4960,80 @@ mod tests {
         super::local_fs::{ExternalLinkEntry, LocalFileItem, LocalFolderItem},
         *,
     };
+
+    #[test]
+    fn file_editor_languages_have_grammars() {
+        use gpui_component::highlighter::LanguageRegistry;
+
+        for path in [
+            "live-settings.ts",
+            "index.TSX",
+            "module.cjs",
+            "lib.rs",
+            "main.go",
+            "app.py",
+            "Main.java",
+            "lib.c",
+            "lib.hpp",
+            "App.cs",
+            "build.sh",
+            "settings.jsonc",
+            "Cargo.toml",
+            "config.yml",
+            "README.md",
+            "style.css",
+            "index.html",
+            "fix.patch",
+        ] {
+            assert!(
+                LanguageRegistry::singleton()
+                    .language(infer_language(path))
+                    .is_some_and(|config| config.language.is_some()),
+                "{path}"
+            );
+        }
+        assert_eq!(infer_language("src/a.mts"), "typescript");
+        assert_eq!(infer_language("src/a.cts"), "typescript");
+        assert_eq!(infer_language("notes.txt"), "plaintext");
+    }
+
+    #[test]
+    fn file_editor_colors_typescript_tokens_in_both_themes() {
+        use gpui_component::{
+            highlighter::{HighlightTheme, SyntaxHighlighter},
+            input::Rope,
+        };
+
+        for path in ["src/live-settings.ts", "src/index.tsx"] {
+            let mut syntax = SyntaxHighlighter::new(infer_language(path));
+            let code = "// settings\nimport { join } from 'node:path'\nconst count: number = 42";
+            assert!(syntax.update(None, &Rope::from(code), None));
+            for theme in [
+                HighlightTheme::default_light(),
+                HighlightTheme::default_dark(),
+            ] {
+                let styles = syntax.styles(&(0..code.len()), theme.as_ref());
+                for (token, role) in [
+                    ("//", "comment"),
+                    ("import", "keyword"),
+                    ("node:path", "string"),
+                    ("42", "number"),
+                ] {
+                    let start = code.find(token).unwrap();
+                    let color = styles
+                        .iter()
+                        .find(|(range, _)| range.contains(&start))
+                        .and_then(|(_, style)| style.color);
+                    assert!(color.is_some(), "{path}: {token}");
+                    assert_eq!(
+                        color,
+                        theme.style.syntax.style(role).unwrap().color,
+                        "{token}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn builds_local_tree_rows_with_expand_ignored_filter_and_external_links() {

@@ -2061,6 +2061,7 @@ pub(super) fn keep_mine_and_save(
         .unwrap_or_default();
     let mut data = json!({
         "action": "write",
+        "editor": true,
         "version": disk_version,
         "text": &*sent,
     });
@@ -2110,6 +2111,7 @@ pub(super) fn save_edits_as_copy(
         .unwrap_or_default();
     let mut payload = json!({
         "action": "saveCopy",
+        "editor": true,
         "text": text_value,
     });
     attach_root_path(&primary, path, &mut payload);

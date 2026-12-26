@@ -7,6 +7,86 @@ use crate::{
 use gpui::{MouseButton, px};
 
 #[test]
+fn file_editor_keeps_verbatim_source_through_edit_and_save() {
+    use crate::{
+        files_live::Document,
+        host::{Host, Request},
+    };
+    use gpui::Focusable as _;
+    use serde_json::json;
+
+    const ROOT: &str = "E:/project";
+    const PATH: &str = "src/live-settings.ts";
+    const SOURCE: &str = "const token: string = 'example'\nconst label = '<redacted>'";
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let (mut host, requests) = Host::fixture();
+        host.ready = true;
+        h.update(|app, _, cx| {
+            app.host = Some(host);
+            app.settings.usage_local_scan = false;
+            app.sessions[0].project = ROOT.into();
+            app.live.get_or_insert_default().projects.push(
+                serde_json::from_value(json!({"path": ROOT, "name": "project", "missing": false}))
+                    .unwrap(),
+            );
+            assert!(app.open_live_file(PATH, true, cx));
+        });
+        h.draw();
+        let file_request = |action: &str| {
+            while let Ok(line) = requests.try_recv() {
+                if let Request::Service {
+                    service: "files",
+                    token,
+                    data,
+                } = line.request
+                    && data["action"] == action
+                {
+                    assert_eq!(data["path"], PATH);
+                    assert_eq!(data["editor"], true);
+                    return (token, data);
+                }
+            }
+            panic!("missing files request: {action}");
+        };
+        let (token, _) = file_request("read");
+        h.update(|app, window, cx| {
+            app.receive_files(
+                0,
+                token,
+                Ok(json!({
+                    "kind":"text", "text":SOURCE, "size":SOURCE.len(),
+                    "version":"a".repeat(64), "redacted":false
+                })),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        h.update(|app, window, cx| {
+            let workspace = &app.live_files.projects[&app.file_project_index().unwrap()];
+            let Document::Text(doc) = &workspace.documents[PATH] else {
+                panic!("expected a text editor");
+            };
+            assert!(!doc.redacted && doc.version.is_some());
+            let editor = doc.editor.read(cx);
+            assert_eq!(editor.language_name().as_ref(), "typescript");
+            assert_eq!(editor.value().as_ref(), SOURCE);
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        h.draw();
+        h.window.simulate_keystroke("ctrl-end");
+        h.window.simulate_input(" // edit");
+        h.draw();
+        h.window.simulate_keystroke("ctrl-s");
+        h.draw();
+        let (_, saved) = file_request("write");
+        assert_eq!(saved["version"], "a".repeat(64));
+        assert_eq!(saved["text"], format!("{SOURCE} // edit"));
+    }
+}
+
+#[test]
 fn tab_context_menu_returns_focus_for_keyboard_navigation() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);

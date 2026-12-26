@@ -350,14 +350,42 @@ export type LiveResponse =
   | (Extract<AdapterResponse, { op: 'queued' }> & { entry?: string })
   | Extract<AdapterResponse, { op: 'error' | 'removed' }>
 
+// Only the exact document returned for a workspace editor tab may cross the
+// private GPUI pipe verbatim. A shape or flag from the host cannot opt in.
+const editorText = new WeakMap<object, string>()
+
+export function editorDocument<T extends { kind: 'text'; text: string }>(document: T): T {
+  editorText.set(document, document.text)
+  return document
+}
+
+function fileReply(frame: LiveResponse): unknown {
+  if (frame.op !== 'service' || !('data' in frame)) return null
+  if (frame.service === 'files' && frame.token > 0) return frame.data
+  // Remote workspace windows wrap the same reply in a local service event.
+  if (frame.service !== 'remote' || frame.token !== 0) return null
+  const event = frame.data as { event?: unknown; frame?: Partial<ServiceRequest> } | null
+  const inner = event?.frame
+  return event?.event === 'frame' &&
+    inner?.op === 'service' &&
+    inner.service === 'files' &&
+    typeof inner.token === 'number' &&
+    inner.token > 0
+    ? inner.data
+    : null
+}
+
 export function encodeLiveJsonFrame(
   frame: Exclude<LiveResponse, LiveBinaryFrame>,
   redact: (value: string) => string = (value) => value,
 ): Buffer {
+  const file = fileReply(frame)
   const line =
-    JSON.stringify(frame, (_key, value: unknown) =>
-      typeof value === 'string' ? redact(value) : value,
-    ) + '\n'
+    JSON.stringify(frame, function (key, value: unknown) {
+      if (typeof value !== 'string') return value
+      if (this === file && key === 'text' && editorText.get(this) === value) return value
+      return redact(value)
+    }) + '\n'
   return Buffer.from(line, 'utf8')
 }
 
