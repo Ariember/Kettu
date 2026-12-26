@@ -86,10 +86,13 @@ impl<const N: usize> Tween<N> {
 #[derive(Clone, Copy)]
 pub(crate) enum Fill {
     Sidebar,
+    Pickup,
+    Title,
     Model,
     Rail,
     SelectedAgent,
     Thumb(Hsla),
+    Segment(Hsla),
 }
 
 #[derive(Default)]
@@ -128,9 +131,12 @@ impl GlideFill {
                 crate::settings::themes::radius("sidebar-item-radius", 8.),
             ),
             Fill::Model => ("model-fill", 190., t.c("bg-selected"), 6.),
+            Fill::Pickup => ("pickup-fill", 180., t.c("composer-hover-fill"), 9.),
+            Fill::Title => ("title-fill", 190., t.c("bg-hover"), 7.),
             Fill::Rail => ("rail-fill", 190., t.c("bg-hover"), 8.),
             Fill::SelectedAgent => ("agent-fill", 280., t.c("bg-selected"), 8.),
             Fill::Thumb(_) => ("effort-thumb", 230., t.c("composer-thumb"), 5.),
+            Fill::Segment(_) => ("mode-thumb", 230., t.c("segment-thumb"), 11.),
         };
         canvas(
             {
@@ -150,7 +156,8 @@ impl GlideFill {
                         r.size.height.as_f32(),
                     ]
                 });
-                let persistent = matches!(kind, Fill::Thumb(_) | Fill::SelectedAgent);
+                let thumb = matches!(kind, Fill::Thumb(_) | Fill::Segment(_));
+                let persistent = thumb || matches!(kind, Fill::SelectedAgent);
                 let mut pos = match (state.read(cx).get(), rect, target) {
                     (Some(pos), _, _) => pos,
                     (None, Some(rect), Some((_, mask))) => Position {
@@ -164,7 +171,7 @@ impl GlideFill {
                 if let Some((_, mask)) = target {
                     pos.mask = mask;
                 }
-                let ease = if matches!(kind, Fill::Sidebar) {
+                let ease = if matches!(kind, Fill::Sidebar | Fill::Pickup) {
                     [0.16, 1., 0.3, 1.]
                 } else {
                     GLIDE
@@ -172,7 +179,7 @@ impl GlideFill {
                 let next = rect.unwrap_or(pos.rect.to);
                 // During the dial disclosure, the thumb follows the resizing
                 // segments directly. Only a change of stop should slide it.
-                let resizing = matches!(kind, Fill::Thumb(_)) && bounds.size.width != pos.width;
+                let resizing = thumb && bounds.size.width != pos.width;
                 pos.width = bounds.size.width;
                 let ([x, y, w, h], moving) =
                     pos.rect
@@ -196,7 +203,7 @@ impl GlideFill {
                 #[cfg(feature = "visual-tests")]
                 crate::visual_tests::record_target(id, rect);
                 let (line, border) = match kind {
-                    Fill::Thumb(border) => (0.5, border),
+                    Fill::Thumb(border) | Fill::Segment(border) => (0.5, border),
                     _ => (0., gpui::transparent_black()),
                 };
                 window.with_content_mask(Some(pos.mask), |window| {
@@ -216,6 +223,11 @@ impl GlideFill {
     }
 }
 
+fn enter_opacity(progress: f32, ms: u64) -> f32 {
+    // Long slides finish their fade early. Short menus still reach full opacity.
+    bezier(progress * ms.max(200) as f32 / 200., [0.25, 0.1, 0.25, 1.])
+}
+
 pub(crate) fn enter<E: IntoElement + Styled + 'static>(
     element: E,
     id: impl Into<gpui::ElementId>,
@@ -223,7 +235,7 @@ pub(crate) fn enter<E: IntoElement + Styled + 'static>(
     ms: u64,
     t: Theme,
 ) -> gpui::AnyElement {
-    if t.reduce_motion {
+    if t.reduce_motion || ms == 0 {
         return element.into_any_element();
     }
     element
@@ -234,7 +246,7 @@ pub(crate) fn enter<E: IntoElement + Styled + 'static>(
                 let shift = 1. - bezier(p, PICKER_EASE);
                 el.when(offset.0 != 0., |el| el.left(px(shift * offset.0)))
                     .when(offset.1 != 0., |el| el.top(px(shift * offset.1)))
-                    .opacity(bezier(p * ms as f32 / 200., [0.25, 0.1, 0.25, 1.]))
+                    .opacity(enter_opacity(p, ms))
             },
         )
         .into_any_element()
@@ -243,6 +255,14 @@ pub(crate) fn enter<E: IntoElement + Styled + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_menus_finish_opaque_and_long_slides_fade_in_by_200ms() {
+        assert_eq!(enter_opacity(0., 100), 0.);
+        assert_eq!(enter_opacity(1., 100), 1.);
+        assert_eq!(enter_opacity(0.5, 400), 1.);
+        assert_eq!(enter_opacity(0.5, 100), enter_opacity(0.25, 400));
+    }
 
     #[test]
     fn moving_between_trigger_and_popup_cancels_close_in_either_event_order() {

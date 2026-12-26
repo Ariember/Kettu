@@ -10,9 +10,9 @@ use crate::{
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
-    Anchor, AnyElement, BoxShadow, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, Role, ScrollHandle, SharedString, Window,
-    WindowControlArea, anchored, deferred, div, prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, Role, ScrollHandle,
+    SharedString, Window, WindowControlArea, anchored, deferred, div, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -48,6 +48,31 @@ impl TabStrip {
 }
 
 const TAB_GAP: f32 = 3.;
+
+fn selected_shadow(t: Theme) -> Vec<BoxShadow> {
+    let edge = if t.dark {
+        t.c("canvas").opacity(0.09)
+    } else {
+        t.c("border-default")
+    };
+    let ink = t.c("canvas-ink");
+    vec![
+        BoxShadow::new(px(0.), px(0.), edge).spread_radius(px(1.)),
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            ink.opacity(if t.dark { 0.45 } else { 0.04 }),
+        )
+        .blur_radius(px(1.)),
+        BoxShadow::new(
+            px(0.),
+            px(2.),
+            ink.opacity(if t.dark { 0.40 } else { 0.06 }),
+        )
+        .blur_radius(px(if t.dark { 3. } else { 2. }))
+        .spread_radius(px(-2.)),
+    ]
+}
 
 // Match computeTabRowFit. Preserve the selected title, let the shorter
 // neighbours occupy their natural widths and cap only the longer titles.
@@ -446,7 +471,13 @@ impl Workbench {
                 .position(menu.at)
                 .anchor(Anchor::TopLeft)
                 .snap_to_window_with_margin(px(8.))
-                .child(panel),
+                .child(crate::ui::motion::enter(
+                    panel,
+                    "tabs-menu-in",
+                    (0., -3.),
+                    140,
+                    t,
+                )),
         )
         .with_priority(100)
         .into_any_element()
@@ -486,13 +517,14 @@ impl Workbench {
             left_pad + right_pad + buttons as f32 * (TOOL_SIZE + TOOL_GAP) + 2. * TOOL_GAP;
         let available = (width - tools_w).max(0.);
         let selected = open.iter().position(|&p| p == active).unwrap_or(0);
+        let tab_height = (28. * t.ui_scale()).round().clamp(22., HEADER);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
         let widths: Vec<_> = labels
             .iter()
             .enumerate()
             .map(|(i, label)| {
                 let mut run = window.text_style().to_run(label.len());
-                run.font.family = self.settings.ui_family().into();
+                run.font = self.settings.ui_font();
                 if i == selected {
                     run.font.weight = FontWeight::MEDIUM;
                 }
@@ -506,7 +538,7 @@ impl Workbench {
                 // Keep the close slot on inactive tabs. The label must stay
                 // still when the hover button appears or the selection moves.
                 let side = 9. + 16. + 6. + 24. + if preview { 2. } else { 0. };
-                (line.width.as_f32() + side).ceil().min(180.)
+                (line.width.as_f32() + side).ceil().min(180. * t.ui_scale())
             })
             .collect();
         let limit = fit(&widths, selected, available);
@@ -555,7 +587,7 @@ impl Workbench {
                 .aria_label(label.clone())
                 .focusable()
                 .tab_stop(true)
-                .h(px(28.))
+                .h(px(tab_height))
                 .min_w_0()
                 .flex_none()
                 .w(px(if tight {
@@ -563,7 +595,7 @@ impl Workbench {
                 } else {
                     widths[i].min(cap).max(28.)
                 }))
-                .rounded(px(8.))
+                .rounded(px(crate::settings::themes::radius("tab-radius", 8.)))
                 .gap(px(6.))
                 .cursor_pointer()
                 .when(tight, |d| d.justify_center())
@@ -571,18 +603,16 @@ impl Workbench {
                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .when(on, |d| {
-                    let outline = if t.dark {
-                        gpui::white().opacity(0.09)
-                    } else {
-                        t.c("border-default")
-                    };
                     d.bg(t.c("pane-tab-card"))
                         .font_weight(FontWeight::MEDIUM)
-                        .shadow(vec![
-                            BoxShadow::new(px(0.), px(0.), outline).spread_radius(px(1.)),
-                        ])
+                        .shadow(selected_shadow(t))
                 })
-                .when(!on, |d| d.hover(|s| s.bg(t.c("pane-tab-hover"))))
+                .when(!on, |d| {
+                    d.hover(|s| {
+                        s.bg(t.c("pane-tab-hover"))
+                            .text_color(t.c("pane-tab-ink-active"))
+                    })
+                })
                 .text_color(t.c(if on {
                     "pane-tab-ink-active"
                 } else {
@@ -672,7 +702,7 @@ impl Workbench {
                         .justify_center()
                         .absolute()
                         .right(px(4.))
-                        .top(px(5.))
+                        .top(px((tab_height - 18.) * 0.5))
                         .size(px(18.))
                         .flex_none()
                         .opacity(if on { 0.54 } else { 0. })
@@ -687,7 +717,15 @@ impl Workbench {
                         .child(icon("Cancel01Icon", 11., t.c("text-tertiary"))),
                 );
             }
-            tabs = tabs.child(item);
+            tabs = if t.reduce_motion {
+                tabs.child(item)
+            } else {
+                tabs.child(item.with_animation(
+                    ("panel-tab-enter", tab as usize),
+                    Animation::new(std::time::Duration::from_millis(160)),
+                    |el, p| el.opacity(super::glide::bezier(p, [0.22, 1., 0.36, 1.])),
+                ))
+            };
         }
         if !open.is_empty() {
             header = header.child(tabs);

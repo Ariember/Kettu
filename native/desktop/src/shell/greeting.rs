@@ -141,18 +141,18 @@ impl Greetings {
 /// kerning and fallback fonts survive, then offset clusters, not UTF-8 bytes.
 pub(super) fn title(
     text: &'static str,
-    family: &'static str,
+    mut font: gpui::Font,
     width: f32,
     theme: Theme,
     window: &Window,
 ) -> gpui::Stateful<Div> {
-    let size = px(28.);
-    let height = px(34.);
+    let size = px(28. * theme.ui_scale());
+    let height = px(34. * theme.ui_scale());
     let spacing = size * -0.025;
     let color = theme.c("shell-ink");
     let mut style = window.text_style().to_run(text.len());
-    style.font.family = family.into();
-    style.font.weight = FontWeight::MEDIUM;
+    font.weight = FontWeight::MEDIUM;
+    style.font = font.clone();
     let shaped = window
         .text_system()
         .shape_line(text.into(), size, &[style], None);
@@ -161,11 +161,12 @@ pub(super) fn title(
     let heading = div()
         .id("new-session-heading")
         .role(gpui::Role::Heading)
+        .mb(px(30.))
         .aria_label(text);
     if actual > px(width) {
         return heading
             .max_w(px(width))
-            .font_family(family)
+            .font(font)
             .text_size(size)
             .line_height(height)
             .text_center()

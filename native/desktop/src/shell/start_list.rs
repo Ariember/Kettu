@@ -3,7 +3,7 @@
 //! hides while the user has pending draft input/attachments or when vertical space
 //! is too tight for the composer, and keeps live data isolated from demo fallbacks.
 
-use std::cmp::Reverse;
+use std::{cell::Cell, cmp::Reverse, rc::Rc, time::Instant};
 
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 use time::OffsetDateTime;
@@ -13,7 +13,11 @@ use crate::{
     artifacts_live::{ArtifactSummary, artifact_error_label, format_relative_time},
     host::live::Status,
     sidebar::{agent_mark_color, projects::ArchivedProject},
-    ui::{Theme, col, icon, row},
+    ui::{
+        Theme, col, icon,
+        motion::{Fill, GlideFill, Tween},
+        row,
+    },
 };
 
 const MAX_START_ROWS: usize = 3;
@@ -22,6 +26,101 @@ const MAX_START_ROWS: usize = 3;
 const GREETING_AND_COMPOSER_RESERVE: f32 = 285.;
 const LIST_CHROME_HEIGHT: f32 = 42.;
 const LIST_ROW_HEIGHT: f32 = 36.;
+const ROW_GAP: f32 = 2.;
+
+struct Pickup {
+    fill: GlideFill,
+    hovered: Cell<Option<(&'static str, usize)>>,
+    entered: Instant,
+    visibility: Cell<Tween<1>>,
+    height: Cell<f32>,
+}
+
+impl Pickup {
+    fn new(shown: bool, now: Instant) -> Self {
+        Self {
+            fill: Default::default(),
+            hovered: Cell::new(None),
+            entered: now,
+            visibility: Cell::new(Tween::new([if shown { 1. } else { 0. }], now)),
+            height: Cell::new(0.),
+        }
+    }
+
+    fn frame(&self, shown: bool, now: Instant, reduced: bool) -> (f32, f32, bool) {
+        let mut tween = self.visibility.get();
+        let ([open], moving) = tween.sample(
+            [if shown { 1. } else { 0. }],
+            now,
+            180.,
+            [0.2, 0.8, 0.2, 1.],
+            reduced,
+        );
+        self.visibility.set(tween);
+        if !shown {
+            self.hovered.set(None);
+        }
+        let elapsed = now.saturating_duration_since(self.entered).as_secs_f32() * 1000.;
+        let entering = !reduced && elapsed < 440.;
+        let entrance = if entering {
+            crate::shell::glide::bezier((elapsed - 120.) / 320., [0.25, 0.1, 0.25, 1.])
+        } else {
+            1.
+        };
+        (open, open * entrance, moving || (entering && shown))
+    }
+
+    fn button(
+        self: &Rc<Self>,
+        id: (&'static str, usize),
+        title: SharedString,
+        interactive: bool,
+        t: Theme,
+        cx: &Context<Workbench>,
+    ) -> gpui::Stateful<Div> {
+        let state = self.clone();
+        row()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(title)
+            .w_full()
+            .min_w_0()
+            .h(px(LIST_ROW_HEIGHT * t.ui_scale()))
+            .flex_none()
+            .px(px(10.))
+            .gap(px(10.))
+            .rounded(px(9.))
+            .text_size(px(t.ui))
+            .text_color(t.c("composer-ink"))
+            .when(interactive, |el| {
+                el.cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                    .active(|s| s.bg(t.c("shell-select")))
+                    .when(self.hovered.get() == Some(id), |el| {
+                        el.child(self.fill.target())
+                    })
+                    .on_hover(cx.listener(move |_, &over, _, cx| {
+                        if over || state.hovered.get() == Some(id) {
+                            state.hovered.set(over.then_some(id));
+                            cx.notify();
+                        }
+                    }))
+            })
+    }
+}
+
+fn project_column(name: String, t: Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(96. * t.ui_scale()))
+        .text_right()
+        .truncate()
+        .text_size(px(12. * t.ui_scale()))
+        .text_color(t.c("composer-faint"))
+        .child(name)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StartListMode {
@@ -49,12 +148,13 @@ pub(super) enum PickupState {
     Finished,
 }
 
-pub(super) fn row_limit_for_height(stage_height: f32, top_inset: f32) -> usize {
+fn row_limit_for_height(stage_height: f32, top_inset: f32, scale: f32) -> usize {
     let remaining = stage_height - top_inset - GREETING_AND_COMPOSER_RESERVE - LIST_CHROME_HEIGHT;
-    if remaining < LIST_ROW_HEIGHT {
+    let pitch = LIST_ROW_HEIGHT * scale + ROW_GAP;
+    if remaining < pitch {
         return 0;
     }
-    ((remaining / LIST_ROW_HEIGHT).floor() as usize).min(MAX_START_ROWS)
+    ((remaining / pitch).floor() as usize).min(MAX_START_ROWS)
 }
 
 fn now_ms() -> i64 {
@@ -212,31 +312,60 @@ impl Workbench {
         column: f32,
         stage_height: f32,
         top_inset: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let mode = StartListMode::from_setting(self.settings.new_session_list);
         if mode == StartListMode::Off {
             return None;
         }
-        if self.composer.has_pending_input(cx) {
-            return None;
-        }
-        let max_rows = row_limit_for_height(stage_height, top_inset);
+        let t = self.theme;
+        let column = column.min(640. * t.ui_scale());
+        let max_rows = row_limit_for_height(stage_height, top_inset, t.ui_scale());
         if max_rows == 0 {
             return None;
         }
+        let shown = !self.composer.has_pending_input(cx);
+        let now = Instant::now();
+        let state = window.use_keyed_state(("pickup", self.active), cx, |_, _| {
+            Rc::new(Pickup::new(shown, now))
+        });
+        let pickup = state.read(cx).clone();
+        let (open, opacity, moving) = pickup.frame(shown, now, t.reduce_motion);
+        if !shown && !moving {
+            return None;
+        }
         let content = match mode {
-            StartListMode::Sessions => self.render_pickup_sessions(column, max_rows, cx)?,
-            StartListMode::Artifacts => self.render_recent_artifacts(column, max_rows, cx)?,
+            StartListMode::Sessions => {
+                self.render_pickup_sessions(column, max_rows, &pickup, shown, cx)?
+            }
+            StartListMode::Artifacts => {
+                self.render_recent_artifacts(column, max_rows, &pickup, shown, cx)?
+            }
             StartListMode::Off => return None,
         };
+        if moving {
+            window.request_animation_frame();
+        }
+        let height = pickup.height.get();
         Some(
             col()
                 .w(px(column))
+                .mt(px(28. * open))
                 .flex_shrink_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(content)
+                .when(open < 1., |el| el.h(px(height * open)))
+                .opacity(opacity)
+                .child(pickup.fill.layer(Fill::Pickup, t))
+                .child(content.flex_shrink_0())
+                .when(!shown, |el| el.child(div().absolute().inset_0().occlude()))
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(body) = bounds.get(1) {
+                        pickup.height.set(body.size.height.as_f32());
+                    }
+                })
+                .id("new-session-pickup")
                 .into_any_element(),
         )
     }
@@ -275,6 +404,8 @@ impl Workbench {
         &self,
         column: f32,
         max_rows: usize,
+        pickup: &Rc<Pickup>,
+        interactive: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let archived_projects = &self.sidebar.projects.meta.archived_projects;
@@ -283,7 +414,7 @@ impl Workbench {
             return None;
         }
         let t = self.theme;
-        let narrow = column < 440.;
+        let narrow = column < 440. * t.ui_scale();
         let now = now_ms();
         let heading = t.tr("Pick up where you left off", "接着上次继续");
 
@@ -291,14 +422,14 @@ impl Workbench {
             row()
                 .w_full()
                 .min_w_0()
-                .h(px(24.))
+                .h(px(18. * t.ui_scale() + 6.))
                 .px(px(10.))
-                .mb(px(2.))
+                .pb(px(6.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(12. * t.ui_scale()))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-tertiary"))
+                        .text_color(t.c("composer-faint"))
                         .child(heading),
                 ),
         );
@@ -312,6 +443,7 @@ impl Workbench {
             };
             let state = pickup_state(session);
             let status_el = render_pickup_status(
+                session_ix,
                 state,
                 session_updated_ms(session),
                 now,
@@ -328,47 +460,29 @@ impl Workbench {
             let mark_color = agent_mark_color(mark, t);
 
             list_col = list_col.child(
-                row()
-                    .id(("start-list-session", session_ix))
-                    .role(gpui::Role::Button)
-                    .aria_label(title.clone())
-                    .w_full()
-                    .min_w_0()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .active(|s| s.bg(t.c("shell-select")))
+                pickup
+                    .button(
+                        ("start-list-session", session_ix),
+                        title.clone(),
+                        interactive,
+                        t,
+                        cx,
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_session(session_ix, window, cx);
                     }))
-                    .child(div().flex_none().child(icon(mark, 15., mark_color)))
+                    .child(div().flex_none().child(icon(mark, 16., mark_color)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
-                            .text_color(t.c("text-primary"))
+                            .text_size(px(t.ui))
+                            .text_color(t.c("composer-ink"))
                             .child(title),
                     )
                     .when_some(status_el, |el, badge| el.child(badge))
-                    .when(!narrow, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .max_w(px(140.))
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(t.c("text-tertiary"))
-                                .child(project_label),
-                        )
-                    }),
+                    .when(!narrow, |el| el.child(project_column(project_label, t))),
             );
         }
 
@@ -379,10 +493,12 @@ impl Workbench {
         &mut self,
         column: f32,
         max_rows: usize,
+        pickup: &Rc<Pickup>,
+        interactive: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let t = self.theme;
-        let narrow = column < 440.;
+        let narrow = column < 440. * t.ui_scale();
 
         if self.live.is_some() {
             if self.services_ready() {
@@ -420,7 +536,7 @@ impl Workbench {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(12.))
+                                            .text_size(px(12. * t.ui_scale()))
                                             .text_color(t.c("danger"))
                                             .child(message),
                                     )
@@ -442,8 +558,8 @@ impl Workbench {
                                             .focus_visible(|s| s.bg(t.c("control-on-tint")))
                                             .hover(|s| s.bg(t.c("bg-hover")))
                                             .active(|s| s.bg(t.c("bg-selected")))
-                                            .text_size(px(12.))
-                                            .text_color(t.c("text-primary"))
+                                            .text_size(px(12. * t.ui_scale()))
+                                            .text_color(t.c("composer-ink"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.request_live_artifacts_list(cx);
                                                 this.composer.focus(window, cx);
@@ -476,9 +592,9 @@ impl Workbench {
                                     .h(px(34.))
                                     .px(px(10.))
                                     .gap(px(8.))
-                                    .text_size(px(12.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(icon("Clock01Icon", 13., t.c("text-tertiary")))
+                                    .text_size(px(12. * t.ui_scale()))
+                                    .text_color(t.c("composer-faint"))
+                                    .child(icon("Clock01Icon", 13., t.c("composer-faint")))
                                     .child(label),
                             ),
                     );
@@ -510,57 +626,39 @@ impl Workbench {
                 );
 
                 list_col = list_col.child(
-                    row()
-                        .id(("start-list-artifact", ix))
-                        .role(gpui::Role::Button)
-                        .aria_label(title.clone())
-                        .w_full()
-                        .min_w_0()
-                        .h(px(34.))
-                        .px(px(10.))
-                        .gap(px(10.))
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .active(|s| s.bg(t.c("shell-select")))
+                    pickup
+                        .button(
+                            ("start-list-artifact", ix),
+                            title.clone(),
+                            interactive,
+                            t,
+                            cx,
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_start_list_live_artifact(id.clone(), window, cx);
                         }))
                         .child(
                             div()
                                 .flex_none()
-                                .child(icon(item.kind.icon_name(), 15., fg)),
+                                .child(icon(item.kind.icon_name(), 16., fg)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.))
-                                .text_color(t.c("text-primary"))
+                                .text_size(px(t.ui))
+                                .text_color(t.c("composer-ink"))
                                 .child(title),
                         )
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(12.))
-                                .text_color(t.c("text-tertiary"))
+                                .text_size(px(12. * t.ui_scale()))
+                                .text_color(t.c("composer-faint"))
                                 .child(ago),
                         )
-                        .when(!narrow, |el| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(140.))
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(project_label),
-                            )
-                        }),
+                        .when(!narrow, |el| el.child(project_column(project_label, t))),
                 );
             }
 
@@ -581,44 +679,36 @@ impl Workbench {
         for (ix, item) in demo_items.into_iter().take(max_rows).enumerate() {
             let title: SharedString = item.title.into();
             list_col = list_col.child(
-                row()
-                    .id(("start-list-demo-artifact", ix))
-                    .role(gpui::Role::Button)
-                    .aria_label(title.clone())
-                    .w_full()
-                    .min_w_0()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .active(|s| s.bg(t.c("shell-select")))
+                pickup
+                    .button(
+                        ("start-list-demo-artifact", ix),
+                        title.clone(),
+                        interactive,
+                        t,
+                        cx,
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.navigate(Page::Artifacts, window, cx);
                     }))
                     .child(
                         div()
                             .flex_none()
-                            .child(icon(item.icon, 15., t.c("text-secondary"))),
+                            .child(icon(item.icon, 16., t.c("composer-ink"))),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
-                            .text_color(t.c("text-primary"))
+                            .text_size(px(t.ui))
+                            .text_color(t.c("composer-ink"))
                             .child(title),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(12.))
-                            .text_color(t.c("text-tertiary"))
+                            .text_size(px(12. * t.ui_scale()))
+                            .text_color(t.c("composer-faint"))
                             .child(item.version),
                     ),
             );
@@ -704,20 +794,20 @@ impl Workbench {
 }
 
 fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
-    let heading = t.tr("Recent artifacts", "最近的产物");
+    let heading = t.tr("Latest artifacts", "最近的产物");
     let view_all = t.tr("View all", "查看全部");
     row()
         .w_full()
         .min_w_0()
-        .h(px(24.))
-        .px(px(10.))
-        .mb(px(2.))
+        .h(px(18. * t.ui_scale() + 6.))
+        .pl(px(10.))
+        .pb(px(6.))
         .justify_between()
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(12. * t.ui_scale()))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("text-tertiary"))
+                .text_color(t.c("composer-faint"))
                 .child(heading),
         )
         .when(show_view_all, |el| {
@@ -726,16 +816,16 @@ fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workb
                     .id("start-list-artifacts-all")
                     .role(gpui::Role::Button)
                     .aria_label(view_all)
-                    .h(px(22.))
-                    .px(px(6.))
+                    .h(px(18. * t.ui_scale()))
+                    .px(px(10.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .focusable()
                     .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                    .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("text-primary")))
-                    .text_size(px(12.))
-                    .text_color(t.c("text-tertiary"))
+                    .hover(|s| s.text_color(t.c("composer-ink")))
+                    .text_size(px(12. * t.ui_scale()))
+                    .text_color(t.c("composer-faint"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_all_artifacts_from_start_list(window, cx);
                     }))
@@ -745,6 +835,7 @@ fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workb
 }
 
 fn render_pickup_status(
+    session_ix: usize,
     state: PickupState,
     updated_ms: Option<i64>,
     now_ms: i64,
@@ -755,46 +846,67 @@ fn render_pickup_status(
         PickupState::Waiting => Some(
             row()
                 .flex_none()
-                .gap(px(5.))
-                .text_size(px(12.))
-                .text_color(t.c("warning"))
-                .child(div().size(px(6.)).rounded_full().bg(t.c("warning")))
-                .child(t.tr("Waiting for approval", "等待授权")),
+                .gap(px(6.))
+                .text_size(px(12. * t.ui_scale()))
+                .text_color(t.c("composer-waiting"))
+                .child(
+                    row()
+                        .size(px(13.))
+                        .rounded_full()
+                        .justify_center()
+                        .bg(t.c("composer-waiting-halo"))
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(t.c("composer-waiting-dot")),
+                        ),
+                )
+                .child(t.tr("Waiting for your approval", "等待你批准")),
         ),
         PickupState::Working => Some(
             row()
                 .flex_none()
-                .gap(px(5.))
-                .text_size(px(12.))
-                .text_color(t.c("control-on"))
-                .child(div().size(px(6.)).rounded_full().bg(t.c("control-on")))
-                .child(t.tr("Working", "处理中")),
+                .gap(px(6.))
+                .text_size(px(12. * t.ui_scale()))
+                .text_color(t.c("composer-muted"))
+                .child(crate::thread::render_working_dots(
+                    ("pickup-dots", session_ix),
+                    t,
+                    11.,
+                    t.c("thread-fox"),
+                ))
+                .child(t.tr("Working", "进行中")),
         ),
         PickupState::Failed => Some(
             div()
                 .flex_none()
-                .text_size(px(12.))
+                .text_size(px(12. * t.ui_scale()))
                 .text_color(t.c("danger"))
-                .child(t.tr("Failed", "失败")),
+                .child(t.tr("Stopped with an error", "出错停止")),
         ),
         PickupState::SignIn => Some(
             div()
                 .flex_none()
-                .text_size(px(12.))
-                .text_color(t.c("warning"))
-                .child(t.tr("Sign in required", "需要登录")),
+                .text_size(px(12. * t.ui_scale()))
+                .text_color(t.c("composer-waiting"))
+                .child(t.tr("Waiting for sign-in", "等待登录")),
         ),
         PickupState::Finished => {
             if hide_demo_time {
                 return None;
             }
-            let at = updated_ms?;
+            let ago = format_relative_time(updated_ms?, now_ms, t);
             Some(
                 div()
                     .flex_none()
-                    .text_size(px(12.))
-                    .text_color(t.c("text-tertiary"))
-                    .child(format_relative_time(at, now_ms, t)),
+                    .text_size(px(12. * t.ui_scale()))
+                    .text_color(t.c("composer-muted"))
+                    .child(if t.zh {
+                        format!("{ago}完成")
+                    } else {
+                        format!("Finished {ago}")
+                    }),
             )
         }
     }
@@ -851,6 +963,23 @@ mod tests {
     }
 
     #[test]
+    fn pickup_respects_delayed_entrance_interrupted_hide_and_reduced_motion() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let view = Pickup::new(true, now);
+        let frame =
+            |ms, shown, reduced| view.frame(shown, now + Duration::from_millis(ms), reduced);
+        assert_eq!(frame(80, true, false), (1., 0., true));
+        assert_eq!(frame(450, true, false), (1., 1., false));
+        assert!(frame(460, false, false).2);
+        let mid = frame(520, false, false);
+        assert!(mid.0 > 0. && mid.0 < 1.);
+        assert_eq!(frame(520, true, false), mid);
+        assert_eq!(frame(521, false, true), (0., 0., false));
+        assert_eq!(frame(522, true, true), (1., 1., false));
+    }
+
+    #[test]
     fn start_list_mode_maps_all_three_settings_values() {
         assert_eq!(StartListMode::from_setting(0), StartListMode::Sessions);
         assert_eq!(StartListMode::from_setting(1), StartListMode::Artifacts);
@@ -860,12 +989,12 @@ mod tests {
 
     #[test]
     fn row_limit_hides_on_short_windows_and_caps_at_three() {
-        assert_eq!(row_limit_for_height(380., 76.), 0);
-        assert_eq!(row_limit_for_height(420., 84.), 0);
-        assert_eq!(row_limit_for_height(480., 96.), 1);
-        assert_eq!(row_limit_for_height(540., 110.), 2);
-        assert_eq!(row_limit_for_height(720., 150.), 3);
-        assert_eq!(row_limit_for_height(1200., 256.), 3);
+        assert_eq!(row_limit_for_height(380., 76., 1.), 0);
+        assert_eq!(row_limit_for_height(420., 84., 1.), 0);
+        assert_eq!(row_limit_for_height(480., 96., 1.), 1);
+        assert_eq!(row_limit_for_height(540., 110., 1.), 2);
+        assert_eq!(row_limit_for_height(720., 150., 1.), 3);
+        assert_eq!(row_limit_for_height(1200., 256., 1.), 3);
     }
 
     #[test]

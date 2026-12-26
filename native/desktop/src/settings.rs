@@ -28,6 +28,7 @@ use gpui::{
     Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use crate::{
     Workbench,
@@ -1176,6 +1177,7 @@ const HOST_PICKER_INDEX: usize = CLIENT_SECTIONS.len();
 
 #[derive(Debug)]
 struct SettingsLayout {
+    ui_scale: f32,
     left: f32,
     top: f32,
     width: f32,
@@ -1186,9 +1188,9 @@ struct SettingsLayout {
 }
 
 impl SettingsLayout {
-    fn new(width: f32, height: f32, title_bar: f32) -> Self {
+    fn new(width: f32, height: f32, title_bar: f32, ui_scale: f32) -> Self {
         let compact = width < 760.;
-        let dialog_width = (width - if compact { 24. } else { 64. }).clamp(0., 1060.);
+        let dialog_width = (width - if compact { 24. } else { 64. }).clamp(0., 1060. * ui_scale);
         let (top, bottom) = if !compact {
             (56., 56.)
         } else if title_bar > 0. {
@@ -1196,8 +1198,11 @@ impl SettingsLayout {
         } else {
             (24., 24.)
         };
-        let nav_width = if compact { 184. } else { 236. };
+        // At high zoom leave the controls at least three fifths of the dialog.
+        let nav_width =
+            ((if compact { 184. } else { 236. }) * ui_scale).min((dialog_width * 0.4).floor());
         Self {
+            ui_scale,
             left: (width - dialog_width) / 2.,
             top,
             width: dialog_width,
@@ -1211,8 +1216,8 @@ impl SettingsLayout {
     // The wider installed-program and archive lists share the other pages'
     // starting position. Only the space after that margin is available.
     fn body_bounds(&self, max_width: f32) -> (f32, f32, f32) {
-        let left = ((self.content_width - 640.) / 2.).max(0.);
-        let width = (self.content_width - left).min(max_width);
+        let left = ((self.content_width - 640. * self.ui_scale) / 2.).max(0.);
+        let width = (self.content_width - left).min(max_width * self.ui_scale);
         let padding = if self.content_width <= 600. { 16. } else { 32. };
         (left, width, padding)
     }
@@ -1224,19 +1229,46 @@ fn nav_index(section: SectionId) -> usize {
 }
 
 // Snap cumulative edges so rounding 30px rows and 1px gaps cannot compound down the list.
-fn nav_row_metrics(index: usize, scale: f32) -> (f32, f32) {
-    let top = index as f32 * 31.;
+fn nav_row_metrics(index: usize, scale: f32, ui_scale: f32) -> (f32, f32) {
+    let row_h = (30. * ui_scale).round();
+    let top = index as f32 * (row_h + 1.);
     let snap = |y: f32| (y * scale).round();
     let gap = if index == 0 {
         0.
     } else {
         (snap(top) - snap(top - 1.)) / scale
     };
-    let height = (snap(top + 30.) - snap(top)) / scale;
+    let height = (snap(top + row_h) - snap(top)) / scale;
     (gap, height)
 }
 
+#[derive(Default)]
+struct NavHover {
+    row: Cell<Option<SectionId>>,
+    fill: crate::ui::motion::GlideFill,
+}
+
+fn settings_entrance(
+    key: (&'static str, usize),
+    duration_ms: f32,
+    t: Theme,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> f32 {
+    let start = window.use_keyed_state(key, cx, |_, _| Instant::now());
+    if t.reduce_motion {
+        return 1.;
+    }
+    let elapsed = start.read(cx).elapsed().as_secs_f32() * 1000.;
+    if elapsed >= duration_ms {
+        return 1.;
+    }
+    window.request_animation_frame();
+    crate::shell::glide::bezier(elapsed / duration_ms, [0.22, 1., 0.36, 1.])
+}
+
 struct SidebarSearch<'a> {
+    hover: Rc<NavHover>,
     scale: f32,
     focus: &'a [FocusHandle],
     input: &'a Entity<InputState>,
@@ -1291,7 +1323,7 @@ impl Workbench {
         }
 
         let t = self.theme;
-        let layout = SettingsLayout::new(width, height, crate::layout::TITLE_ROW);
+        let layout = SettingsLayout::new(width, height, crate::layout::TITLE_ROW, t.ui_scale());
         let right_w = layout.content_width;
         let narrow_page = right_w <= 600.;
         self.settings.narrow_page = narrow_page;
@@ -1358,10 +1390,17 @@ impl Workbench {
             self.settings.nav_scroll.scroll_to_item(nav_index(current));
         });
 
+        let hover =
+            window.use_keyed_state(
+                "settings-nav-hover",
+                cx,
+                |_, _| Rc::new(NavHover::default()),
+            );
         let left_nav = self.render_settings_sidebar(
             layout.nav_width,
             layout.compact,
             SidebarSearch {
+                hover: hover.read(cx).clone(),
                 scale: window.scale_factor(),
                 focus: &nav_focus,
                 input: &search_input,
@@ -1421,8 +1460,18 @@ impl Workbench {
         }
         self.settings.reveal_scroll.take();
 
+        let dialog_in = settings_entrance(("settings-dialog-in", 0), 260., t, window, cx);
+        // Search resets the scroll handle on each edit. Only animate entry into results.
+        let page_key = if searching {
+            usize::MAX
+        } else {
+            self.settings.scroll_epoch
+        };
+        let body_in = settings_entrance(("settings-body-in", page_key), 220., t, window, cx);
         let (pt_y, pb_y) = if narrow_page { (36., 40.) } else { (40., 48.) };
         let body_col = col()
+            .top(px(4. * (1. - body_in)))
+            .opacity(body_in)
             .w(px(body_width))
             .ml(px(body_left))
             .pt(px(pt_y))
@@ -1551,7 +1600,8 @@ impl Workbench {
             )
             .occlude()
             .absolute()
-            .top(px(layout.top))
+            .top(px(layout.top - 6. * (1. - dialog_in)))
+            .opacity(dialog_in)
             .left(px(layout.left))
             .w(px(layout.width))
             .h(px(layout.height))
@@ -1875,7 +1925,7 @@ impl Workbench {
         };
 
         let search_box = row()
-            .h(px(32.))
+            .h(px(32. * t.ui_scale()))
             .pl(px(10.))
             .pr(px(8.))
             .gap(px(8.))
@@ -1913,7 +1963,7 @@ impl Workbench {
                 el.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(t.ui - 2.))
+                        .text_size(px(11. * t.ui_scale()))
                         .text_color(t.c("shell-faint"))
                         .child(find_hint),
                 )
@@ -1984,8 +2034,8 @@ impl Workbench {
                     .pr(px(nav_pr + 6.))
                     .pt(px(2.))
                     .pb(px(12.))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
+                    .text_size(px(14. * t.ui_scale()))
+                    .line_height(px(20. * t.ui_scale()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.c("shell-ink"))
                     .child(t.setting("page.title")),
@@ -1999,11 +2049,13 @@ impl Workbench {
             )
             .child(
                 div()
+                    .id("settings-nav-layer")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .ml(px(nav_pl - NAV_LIST_PADDING))
                     .mr(px(nav_pr - NAV_LIST_PADDING))
+                    .child(search.hover.fill.layer(crate::ui::motion::Fill::Sidebar, t))
                     .child(nav_list)
                     .child(scrollbar(
                         "settings-nav-scrollbar",
@@ -2029,7 +2081,14 @@ impl Workbench {
         let hit_count = search.results.per_section[sec.index()];
         let active = !searching && self.settings.section == sec;
         let dimmed = searching && hit_count == 0;
-        let (gap, height) = nav_row_metrics(sec.index(), search.scale);
+        let (gap, height) = nav_row_metrics(sec.index(), search.scale, t.ui_scale());
+        let hover = search.hover.clone();
+        let hovered = hover.row.get() == Some(sec);
+        let fg = t.c(if active || hovered {
+            "shell-ink"
+        } else {
+            "shell-row"
+        });
 
         row()
             .id(("settings-nav-sec", sec.index()))
@@ -2062,9 +2121,15 @@ impl Workbench {
             .px(px(6.))
             .gap(px(8.))
             .justify_between()
-            .rounded(px(8.))
+            .rounded(px(themes::radius("sidebar-item-radius", 8.)))
             .when(active, |s| s.bg(t.c("shell-select")))
-            .when(!active, |s| s.hover(|h| h.bg(t.c("shell-hover"))))
+            .when(!active && hovered, |s| s.child(hover.fill.target()))
+            .on_hover(cx.listener(move |_, &over, _, cx| {
+                if over || hover.row.get() == Some(sec) {
+                    hover.row.set(over.then_some(sec));
+                    cx.notify();
+                }
+            }))
             .when(dimmed, |s| s.opacity(0.42))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.live_ssh.close_page();
@@ -2080,29 +2145,17 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .gap(px(8.))
-                    .child(icon(
-                        sec.icon(),
-                        15.,
-                        if active {
-                            t.c("shell-ink")
-                        } else {
-                            t.c("shell-row")
-                        },
-                    ))
+                    .child(icon(sec.icon(), 15., fg))
                     .child(
                         div()
                             .text_size(px(t.ui))
-                            .line_height(px(20.))
+                            .line_height(px(20. * t.ui_scale()))
                             .font_weight(if active {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if active {
-                                t.c("shell-ink")
-                            } else {
-                                t.c("shell-row")
-                            })
+                            .text_color(fg)
                             .truncate()
                             .child(sec.title(t)),
                     ),
@@ -2172,16 +2225,16 @@ mod tests {
 
     #[test]
     fn settings_dialog_reserves_native_title_and_scrollbar_space() {
-        let compact = SettingsLayout::new(640., 600., 40.);
+        let compact = SettingsLayout::new(640., 600., 40., 1.);
         assert!(compact.compact);
         assert_eq!((compact.left, compact.width), (12., 616.));
         assert_eq!((compact.top, compact.height), (52., 536.));
         assert_eq!((compact.nav_width, compact.content_width), (184., 422.));
 
-        let mac = SettingsLayout::new(640., 600., 0.);
+        let mac = SettingsLayout::new(640., 600., 0., 1.);
         assert_eq!((mac.top, mac.height), (24., 552.));
 
-        let wide = SettingsLayout::new(1280., 820., 40.);
+        let wide = SettingsLayout::new(1280., 820., 40., 1.);
         assert!(!wide.compact);
         assert_eq!((wide.left, wide.width), (110., 1060.));
         assert_eq!((wide.top, wide.height), (56., 708.));
@@ -2189,6 +2242,18 @@ mod tests {
         assert_eq!(wide.body_bounds(640.), (87., 640., 32.));
         assert_eq!(wide.body_bounds(800.), (87., 727., 32.));
         assert_eq!(compact.body_bounds(800.), (0., 422., 16.));
+        let larger = SettingsLayout::new(1600., 920., 40., 1.25);
+        assert_eq!((larger.width, larger.nav_width), (1325., 295.));
+        assert_eq!(larger.body_bounds(640.), (110., 800., 32.));
+        assert_eq!(larger.body_bounds(800.), (110., 910., 32.));
+        for width in [640., 760., 1024.] {
+            let zoomed = SettingsLayout::new(width, 600., 40., 32. / 13.);
+            assert!(zoomed.content_width >= 360.);
+            assert_eq!(
+                zoomed.content_width + zoomed.nav_width + SCROLLBAR_WIDTH,
+                zoomed.width
+            );
+        }
     }
 
     #[test]
@@ -2237,11 +2302,12 @@ mod tests {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             let mut accumulated = 0.;
             for index in 0..ALL_SECTIONS.len() {
-                let (gap, height) = nav_row_metrics(index, scale);
+                let (gap, height) = nav_row_metrics(index, scale, 1.);
                 accumulated += (gap * scale).round() + (height * scale).round();
                 assert_eq!(accumulated, ((index as f32 * 31. + 30.) * scale).round());
             }
         }
+        assert_eq!(nav_row_metrics(2, 1., 1.25), (1., 38.));
     }
 
     #[test]

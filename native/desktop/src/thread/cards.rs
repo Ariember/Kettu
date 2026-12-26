@@ -6,7 +6,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, WhiteSpace, div,
     prelude::FluentBuilder as _, px,
 };
-use gpui_component::{shimmer::ShimmerText, tooltip::Tooltip};
+use gpui_component::tooltip::Tooltip;
 use unicode_script::{Script, UnicodeScript as _};
 
 use crate::{
@@ -21,6 +21,7 @@ use super::{
         LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment,
         link_icon_for_url, push_link_icon_pad,
     },
+    turn::Phase,
 };
 
 mod edit;
@@ -36,6 +37,7 @@ const TOOL_PREVIEW_LINES: usize = 28;
 const THOUGHT_PREVIEW_LINES: usize = 12;
 #[derive(Clone, Copy)]
 pub(super) struct CardContext<'a> {
+    pub actions_opacity: f32,
     pub review: Option<crate::host::review::Card<'a>>,
     pub session_ix: usize,
     pub focused: bool,
@@ -607,6 +609,7 @@ pub(super) fn render_user_message(
 
                 let code_size = thread_code_size(t, settings);
                 let mut code_card = col()
+                    .group("user-code")
                     .w_full()
                     .min_w_0()
                     .rounded(px(8.0))
@@ -634,6 +637,20 @@ pub(super) fn render_user_message(
                             .child(
                                 row()
                                     .id(("usr-code-cp", ((msg_ix as u64) << 16) | (seg_ix as u64)))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(t.tr("Copy code", "复制代码"))
+                                    .when(width >= 720. && !code_copied, |d| {
+                                        d.opacity(0.).group_hover("user-code", |s| s.opacity(1.))
+                                    })
+                                    .when(card.focused, |d| {
+                                        d.focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| s.opacity(1.).bg(t.c("bg-hover")))
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t.tr("Copy code", "复制代码"))
+                                            .build(window, cx)
+                                    })
                                     .gap(px(4.0))
                                     .h(px(22.0))
                                     .px(px(6.0))
@@ -704,7 +721,6 @@ pub(super) fn render_user_message(
         .min_w_0()
         .relative()
         .items_end()
-        .group("user-row")
         .child(
             div()
                 .max_w(px(bubble_max))
@@ -734,22 +750,22 @@ pub(super) fn render_user_message(
                 // Keep the action strip in the layout even before hover.
                 .h(px(28.0))
                 .gap(px(4.0))
+                .mr(px(-6.))
                 .child(
-                    edit::action(card, edit_mode, full_copy.clone(), cx)
-                        .opacity(if msg_copied || has_rewind_panel {
-                            1.0
+                    edit::action(card, edit_mode, full_copy.clone(), cx).opacity(
+                        if has_rewind_panel {
+                            1.
                         } else {
-                            0.0
-                        })
-                        .group_hover("user-row", |s| s.opacity(1.0)),
+                            card.actions_opacity
+                        },
+                    ),
                 )
                 .child(
                     row()
                         .id(("usr-copy", msg_ix as u64))
                         .role(gpui::Role::Button)
                         .aria_label(copy_label)
-                        .opacity(if msg_copied { 1.0 } else { 0.0 })
-                        .group_hover("user-row", |s| s.opacity(1.0))
+                        .opacity(card.actions_opacity)
                         .when(card.focused, |d| {
                             d.focusable()
                                 .tab_stop(true)
@@ -803,7 +819,7 @@ pub(super) fn render_assistant_footer(
     fork_anchor: Option<String>,
     card: CardContext<'_>,
     plugin_actions: Vec<AnyElement>,
-    turn_meta_tail: Option<(bool, AnyElement)>,
+    turn_meta_tail: Option<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let CardContext {
@@ -815,11 +831,6 @@ pub(super) fn render_assistant_footer(
         ..
     } = card;
     let is_copied = copied == Some(CopiedTarget::Message(session_ix, msg_ix));
-    let (turn_usage_open, tail_el) = match turn_meta_tail {
-        Some((open, el)) => (open, Some(el)),
-        None => (false, None),
-    };
-    let shown = is_copied || turn_usage_open;
     let copy_str = reply_markdown.clone();
     let quote_str = reply_markdown;
     let copy_label = if is_copied {
@@ -841,8 +852,7 @@ pub(super) fn render_assistant_footer(
                 .id(("ast-copy", key))
                 .role(gpui::Role::Button)
                 .aria_label(copy_label)
-                .opacity(if shown { 1.0 } else { 0.0 })
-                .group_hover("assistant-row", |s| s.opacity(1.0))
+                .opacity(card.actions_opacity)
                 .when(focused, |d| {
                     d.focusable()
                         .tab_stop(true)
@@ -893,8 +903,7 @@ pub(super) fn render_assistant_footer(
                     .id(("ast-quote", key))
                     .role(gpui::Role::Button)
                     .aria_label(quote_label)
-                    .opacity(if shown { 1.0 } else { 0.0 })
-                    .group_hover("assistant-row", |s| s.opacity(1.0))
+                    .opacity(card.actions_opacity)
                     .when(focused, |b| {
                         b.focusable()
                             .tab_stop(true)
@@ -928,8 +937,7 @@ pub(super) fn render_assistant_footer(
                     .id(("ast-fork", key))
                     .role(gpui::Role::Button)
                     .aria_label(fork_label)
-                    .opacity(if shown { 1.0 } else { 0.0 })
-                    .group_hover("assistant-row", |s| s.opacity(1.0))
+                    .opacity(card.actions_opacity)
                     .when(focused, |b| {
                         b.focusable()
                             .tab_stop(true)
@@ -958,7 +966,7 @@ pub(super) fn render_assistant_footer(
             )
         })
         .children(plugin_actions)
-        .children(tail_el)
+        .children(turn_meta_tail)
 }
 
 // ---------- Tool Call Card ----------
@@ -1778,11 +1786,11 @@ fn render_tool_status_badge(status: ToolStatus, t: Theme) -> Option<Div> {
     }
 }
 
-fn tool_tile(glyph: &'static str, stacked: bool, t: Theme) -> Div {
+fn tool_tile(glyph: &'static str, large: bool, t: Theme) -> Div {
     row()
         .flex_none()
-        .size(px(if stacked { 22. } else { 18. }))
-        .rounded(px(if stacked { 6. } else { 5. }))
+        .size(px(if large { 22. } else { 18. }))
+        .rounded(px(if large { 6. } else { 5. }))
         .bg(t.c("shell-card"))
         .shadow(crate::ui::elevated_card_shadow(t, t.c("border-subtle")))
         .justify_center()
@@ -2148,7 +2156,8 @@ pub(super) fn render_tool_message(
     let tool_kind = opts.info.map(|info| info.kind.as_str());
     let matched_slot = tool_slots.and_then(|slots| slots.match_tool(title, body, tool_kind));
     let slot_show_raw = tool_slots.is_some_and(|slots| slots.is_raw_mode((session_ix, msg_ix)));
-    let active_running = meta.status == ToolStatus::Running;
+    let active_running = meta.status == ToolStatus::Running
+        || (meta.kind == ToolKind::Thought && opts.is_running_step);
     let diff_badge = meta
         .diff_counts
         .and_then(|(a, d)| render_diff_counts(a, d, settings.code_family(), t));
@@ -2182,6 +2191,9 @@ pub(super) fn render_tool_message(
                         .bg(t.c("thread-rail")),
                 )
             })
+            .when(active_running && !t.reduce_motion, |d| {
+                d.child(super::motion::rail_pulse(msg_ix, dot))
+            })
             .child(
                 div()
                     .absolute()
@@ -2203,12 +2215,17 @@ pub(super) fn render_tool_message(
             row()
                 .id(("tool-row", msg_ix as u64))
                 .group("tool-step")
-                .when(!opts.on_rail, |d| d.ml(px(-10.)))
                 .min_w_0()
-                .min_h(px(30.))
-                .px(px(10.))
+                .min_h(px(if opts.on_rail { 30. } else { 32. }))
+                .pl(px(if opts.on_rail { 10. } else { 6. }))
+                .pr(px(10.))
                 .gap(px(8.))
-                .rounded(px(10.))
+                .rounded(px(if opts.on_rail { 10. } else { 8. }))
+                .when(!opts.on_rail, |d| {
+                    d.ml(px(-6.))
+                        .text_color(t.c("thread-quiet"))
+                        .font_weight(FontWeight::MEDIUM)
+                })
                 .when(can_open, |d| {
                     d.role(gpui::Role::Button)
                         .aria_expanded(false)
@@ -2216,15 +2233,15 @@ pub(super) fn render_tool_message(
                         .when(card.focused, |d| d.focusable().tab_stop(true))
                         .focus_visible(|s| s.bg(t.c("thread-hover")))
                         .cursor_pointer()
-                        .hover(|s| s.bg(t.c("thread-hover")))
+                        .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("text-primary")))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.toggle_tool_expanded(msg_ix, window, cx);
                         }))
                 })
-                .when(!opts.on_rail, |d| {
-                    d.child(div().flex_none().mr(px(2.)).child(crate::ui::chevron(
+                .when(!opts.on_rail && can_open, |d| {
+                    d.child(div().flex_none().child(crate::ui::chevron(
                         ("tool-row-chev", msg_ix as u64),
                         false,
                         16.,
@@ -2232,32 +2249,51 @@ pub(super) fn render_tool_message(
                         t,
                     )))
                 })
-                .child(tool_tile(meta.glyph, false, t))
+                .when(!opts.on_rail && !can_open, |d| {
+                    d.child(
+                        row()
+                            .size(px(16.))
+                            .flex_none()
+                            .justify_center()
+                            .child(div().size(px(6.)).rounded_full().bg(t.c("thread-rail"))),
+                    )
+                })
+                .child(tool_tile(meta.glyph, !opts.on_rail, t))
                 .child(
                     row()
                         .min_w_0()
-                        .gap(px(8.))
+                        .gap(px(if opts.on_rail { 8. } else { 0.3 * t.ui }))
                         .text_size(px(t.ui))
                         .line_height(px(20.))
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(t.c("text-primary"))
-                                .child(meta.verb),
+                                .when(opts.on_rail, |d| d.text_color(t.c("text-primary")))
+                                .child(super::turn::tool_label(
+                                    meta.verb,
+                                    active_running,
+                                    msg_ix,
+                                    t,
+                                )),
                         )
                         .when_some(meta.target, |d, target| {
                             d.child(
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .when(opts.info.is_some() && !meta.is_hook_failure, |d| {
-                                        d.font(settings.code_font()).text_size(px(t.ui - 1.))
-                                    })
-                                    .text_color(if active_running {
-                                        t.c("text-primary")
-                                    } else {
-                                        t.c("thread-muted")
+                                    .when(
+                                        opts.on_rail
+                                            && opts.info.is_some()
+                                            && !meta.is_hook_failure,
+                                        |d| d.font(settings.code_font()).text_size(px(t.ui - 1.)),
+                                    )
+                                    .when(opts.on_rail, |d| {
+                                        d.text_color(if active_running {
+                                            t.c("text-primary")
+                                        } else {
+                                            t.c("thread-muted")
+                                        })
                                     })
                                     .child(target),
                             )
@@ -2286,9 +2322,6 @@ pub(super) fn render_tool_message(
                 })
                 .when(opts.on_rail, |d| d.child(div().flex_1()))
                 .when_some(status_badge, |d, badge| d.child(badge))
-                .when(active_running && !opts.on_rail, |d| {
-                    d.child(render_turn_dots(("tool-dots", msg_ix as u64), t, false))
-                })
                 .when(opts.on_rail && can_open, |d| {
                     d.child(
                         div()
@@ -2325,20 +2358,30 @@ pub(super) fn render_tool_message(
         let thought_view = col()
             .w_full()
             .min_w_0()
-            .gap(px(4.0))
+            .mb(px(6.))
+            .rounded(px(10.))
+            .bg(t.c("shell-card"))
+            .shadow(crate::ui::elevated_card_shadow(t, t.c("border-subtle")))
+            .overflow_hidden()
             .child(
                 row()
                     .w_full()
                     .min_w_0()
-                    .min_h(px(30.0))
-                    .gap(px(6.0))
+                    .pr(px(8.))
+                    .gap(px(8.))
                     .child(
                         row()
                             .id(("thought-head", msg_ix as u64))
-                            .ml(px(-8.0))
-                            .px(px(8.0))
-                            .min_h(px(30.0))
-                            .gap(px(7.0))
+                            .role(gpui::Role::Button)
+                            .aria_label(meta.verb.clone())
+                            .aria_expanded(true)
+                            .when(card.focused, |d| d.focusable().tab_stop(true))
+                            .focus_visible(|s| s.bg(t.c("thread-hover")))
+                            .flex_1()
+                            .min_w_0()
+                            .pl(px(10.))
+                            .min_h(px(if opts.on_rail { 30. } else { 32. }))
+                            .gap(px(8.))
                             .rounded(px(10.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(t.c("thread-hover")))
@@ -2347,14 +2390,16 @@ pub(super) fn render_tool_message(
                                 cx.stop_propagation();
                                 this.toggle_tool_expanded(msg_ix, window, cx);
                             }))
-                            .child(crate::ui::chevron(
-                                ("thought-head-chev", msg_ix as u64),
-                                true,
-                                13.0,
-                                t.c("thread-muted"),
-                                t,
-                            ))
-                            .child(tool_tile(meta.glyph, false, t))
+                            .when(!opts.on_rail, |d| {
+                                d.child(crate::ui::chevron(
+                                    ("tool-row-chev", msg_ix as u64),
+                                    true,
+                                    16.,
+                                    t.c("thread-muted"),
+                                    t,
+                                ))
+                            })
+                            .child(tool_tile(meta.glyph, !opts.on_rail, t))
                             .child(
                                 div()
                                     .flex_none()
@@ -2362,16 +2407,41 @@ pub(super) fn render_tool_message(
                                     .line_height(px(20.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.c("thread-ink"))
-                                    .child(meta.verb),
+                                    .child(super::turn::tool_label(
+                                        meta.verb,
+                                        active_running,
+                                        msg_ix,
+                                        t,
+                                    )),
                             )
-                            .when(opts.is_running_step, |d| {
-                                d.child(render_turn_dots(("thought-dots", msg_ix as u64), t, false))
+                            .when_some(meta.target, |d, target| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(t.ui))
+                                        .text_color(t.c("thread-muted"))
+                                        .child(target),
+                                )
+                            })
+                            .when(opts.on_rail, |d| {
+                                d.child(div().flex_1()).child(icon(
+                                    "ArrowUp01Icon",
+                                    12.,
+                                    t.c("thread-faint"),
+                                ))
                             }),
                     )
-                    .child(div().flex_1())
                     .child(
                         row()
                             .id(("tool-copy", msg_ix as u64))
+                            .role(gpui::Role::Button)
+                            .aria_label(t.tr("Copy thought", "复制思考内容"))
+                            .when(card.focused, |d| d.focusable().tab_stop(true))
+                            .focus_visible(|s| s.bg(t.c("bg-hover")))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t.tr("Copy thought", "复制思考内容")).build(window, cx)
+                            })
                             .flex_none()
                             .gap(px(4.0))
                             .h(px(24.0))
@@ -2414,12 +2484,13 @@ pub(super) fn render_tool_message(
                 col()
                     .w_full()
                     .min_w_0()
-                    .ml(px(9.0))
-                    .pl(px(14.0))
-                    .py(px(2.0))
+                    .pl(px(10.))
+                    .pr(px(14.))
+                    .pt(px(10.))
+                    .pb(px(14.))
                     .gap(px(6.0))
-                    .border_l_2()
-                    .border_color(t.c("border-default"))
+                    .border_t(px(0.5))
+                    .border_color(t.c("border-subtle"))
                     .child(
                         div()
                             .w_full()
@@ -2449,6 +2520,11 @@ pub(super) fn render_tool_message(
                         d.child(
                             row()
                                 .id(("thought-cap", msg_ix as u64))
+                                .role(gpui::Role::Button)
+                                .aria_expanded(!is_capped)
+                                .aria_label(toggle_text.clone())
+                                .when(card.focused, |d| d.focusable().tab_stop(true))
+                                .focus_visible(|s| s.bg(t.c("thread-hover")))
                                 .gap(px(4.0))
                                 .h(px(22.0))
                                 .cursor_pointer()
@@ -2585,7 +2661,7 @@ pub(super) fn render_tool_message(
                         .focus_visible(|s| s.bg(t.c("thread-hover")))
                         .flex_1()
                         .min_w_0()
-                        .min_h(px(30.))
+                        .min_h(px(if opts.on_rail { 30. } else { 32. }))
                         .gap(px(8.))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2602,7 +2678,7 @@ pub(super) fn render_tool_message(
                                 t,
                             )))
                         })
-                        .child(tool_tile(meta.glyph, false, t))
+                        .child(tool_tile(meta.glyph, !opts.on_rail, t))
                         .child(
                             row()
                                 .flex_1()
@@ -2615,7 +2691,12 @@ pub(super) fn render_tool_message(
                                         .min_w_0()
                                         .truncate()
                                         .text_color(t.c("text-primary"))
-                                        .child(meta.verb),
+                                        .child(super::turn::tool_label(
+                                            meta.verb,
+                                            active_running,
+                                            msg_ix,
+                                            t,
+                                        )),
                                 )
                                 .when_some(meta.target, |d, target| {
                                     d.child(
@@ -2629,13 +2710,6 @@ pub(super) fn render_tool_message(
                         )
                         .when_some(diff_badge, |d, badge| d.child(badge))
                         .when_some(status_badge, |d, badge| d.child(badge))
-                        .when(active_running && !opts.on_rail, |d| {
-                            d.child(render_turn_dots(
-                                ("tool-head-dots", msg_ix as u64),
-                                t,
-                                false,
-                            ))
-                        })
                         .when(opts.on_rail, |d| {
                             d.child(icon("ArrowUp01Icon", 12., t.c("thread-faint")))
                         }),
@@ -2644,6 +2718,13 @@ pub(super) fn render_tool_message(
                     d.child(
                         row()
                             .id(("tool-copy", msg_ix as u64))
+                            .role(gpui::Role::Button)
+                            .aria_label(t.tr("Copy output", "复制输出"))
+                            .when(card.focused, |d| d.focusable().tab_stop(true))
+                            .focus_visible(|s| s.bg(t.c("bg-hover")))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t.tr("Copy output", "复制输出")).build(window, cx)
+                            })
                             .flex_none()
                             .gap(px(4.0))
                             .h(px(24.0))
@@ -3971,98 +4052,6 @@ pub(super) fn render_deck_message(
 
 // ---------- Turn Dots, Status Bar & Jump Button ----------
 
-const RING_ORDER: [usize; 8] = [0, 1, 2, 5, 8, 7, 6, 3];
-
-pub(super) fn render_turn_dots(
-    id: impl Into<gpui::ElementId>,
-    t: Theme,
-    waiting_beat: bool,
-) -> AnyElement {
-    let fox = t.c("send");
-    let build_grid = move |step: usize, beat_scale: bool| {
-        let mut grid = col().w(px(12.0)).h(px(12.0)).justify_between();
-        for r in 0..3 {
-            let mut line = row().w_full().justify_between();
-            for c in 0..3 {
-                let cell = r * 3 + c;
-                let alpha = if waiting_beat {
-                    if cell == 4 {
-                        if beat_scale { 1.0 } else { 0.72 }
-                    } else {
-                        0.22
-                    }
-                } else if cell == 4 {
-                    0.34
-                } else {
-                    let ring_pos = RING_ORDER.iter().position(|&idx| idx == cell).unwrap_or(0);
-                    let dist = (step + 8 - ring_pos) % 8;
-                    match dist {
-                        0 => 1.0,
-                        1 => 0.72,
-                        2 => 0.44,
-                        _ => 0.20,
-                    }
-                };
-                let dot_sz = if waiting_beat && cell == 4 && beat_scale {
-                    3.2
-                } else {
-                    2.4
-                };
-                line = line.child(
-                    div()
-                        .w(px(3.4))
-                        .h(px(3.4))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(px(dot_sz))
-                                .h(px(dot_sz))
-                                .rounded(px(99.0))
-                                .bg(fox.opacity(alpha)),
-                        ),
-                );
-            }
-            grid = grid.child(line);
-        }
-        grid
-    };
-
-    if t.reduce_motion {
-        return build_grid(0, true).into_any_element();
-    }
-
-    if waiting_beat {
-        div()
-            .w(px(12.0))
-            .h(px(12.0))
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(1400))
-                    .repeat_synced()
-                    .with_steps(4),
-                move |el, delta| el.child(build_grid(0, (0.25..0.75).contains(&delta))),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .w(px(12.0))
-            .h(px(12.0))
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(960))
-                    .repeat_synced()
-                    .with_steps(8),
-                move |el, delta| {
-                    let step = ((delta * 8.0).floor() as usize).min(7);
-                    el.child(build_grid(step, false))
-                },
-            )
-            .into_any_element()
-    }
-}
-
 fn elapsed_turn_ms(start: i64) -> u64 {
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     now.saturating_sub(start).max(0) as u64
@@ -4094,7 +4083,7 @@ struct TurnClock {
     _timer: gpui::Task<()>,
 }
 
-fn waiting_clock(start: i64, t: Theme) -> Div {
+fn turn_clock(start: i64, t: Theme) -> Div {
     // Keying the timer to a painted, visible clock drops it when the request
     // resolves or scrolls away. Resuming reads host time, never a tick counter.
     div()
@@ -4109,7 +4098,7 @@ fn waiting_clock(start: i64, t: Theme) -> Div {
                         return;
                     }
                     window.use_keyed_state(
-                        ("approval-clock", start as u64),
+                        ("turn-clock", start as u64),
                         cx,
                         |_, cx: &mut Context<TurnClock>| {
                             let timer = cx.spawn(async move |clock, cx| {
@@ -4134,93 +4123,99 @@ fn waiting_clock(start: i64, t: Theme) -> Div {
 }
 
 pub(super) fn render_turn_progress(
-    last_msg: Option<&Message>,
-    running: bool,
+    messages: &[Message],
     waiting: Option<&'static str>,
     t: Theme,
     info: &crate::session::HostInfo,
-) -> Div {
-    if let Some(phase) = waiting {
-        return row()
-            .w_full()
-            .min_w_0()
-            .h(px(20.))
-            .mt(px(16.))
-            .gap(px(8.))
-            .text_size(px(12.5))
-            .line_height(px(20.))
-            .text_color(t.c("thread-muted"))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(8.))
-                    .m(px(2.))
-                    .rounded_full()
-                    .bg(t.c("thread-fox"))
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(0.), t.c("thread-fox-halo"))
-                            .spread_radius(px(3.)),
-                    ]),
-            )
-            .when_some(info.turn_started_at, |d, start| {
-                d.child(waiting_clock(start, t))
-                    .child(div().flex_none().text_color(t.c("thread-faint")).child("·"))
-            })
-            .child(div().min_w_0().truncate().child(phase));
-    }
-
-    let phase_label = match last_msg {
-        Some(Message::Assistant(_)) => t.tr("Writing…", "正在撰写…"),
-        Some(Message::Tool { .. }) => t.tr("Running tool…", "正在执行工具…"),
-        Some(Message::Deck) => t.tr("Updating deck…", "正在更新演示文稿…"),
-        _ if running => t.tr("Thinking…", "正在思考…"),
-        _ => return div(),
-    };
-
-    let label_el: AnyElement = if t.reduce_motion {
-        div().child(phase_label).into_any_element()
+) -> AnyElement {
+    let phase = if waiting.is_some() {
+        Phase::Waiting
     } else {
-        ShimmerText::new(phase_label)
-            .id("thread-status-shimmer")
-            .duration(Duration::from_millis(1650))
-            .highlight_color(t.c("shell-strong"))
-            .into_any_element()
+        Phase::running(messages, info.thinking_tokens.is_some())
     };
-
-    row()
+    let label = waiting
+        .map(SharedString::from)
+        .unwrap_or_else(|| phase.label(t));
+    let marker = if waiting.is_some() {
+        div()
+            .flex_none()
+            .size(px(8.))
+            .m(px(2.))
+            .rounded_full()
+            .bg(t.c("thread-fox"))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), t.c("thread-fox-halo")).spread_radius(px(3.)),
+            ])
+            .into_any_element()
+    } else {
+        phase.dots("status-turn-dots", t, 12., t.c("thread-fox"))
+    };
+    let label_el = if t.reduce_motion || waiting.is_some() {
+        div()
+            .min_w_0()
+            .truncate()
+            .child(label.clone())
+            .into_any_element()
+    } else {
+        super::turn::glint(label.clone(), t)
+    };
+    let after_sent = matches!(messages.last(), Some(Message::User(_)));
+    let status = row()
+        .id("turn-status")
+        .role(gpui::Role::Status)
+        .aria_label(label)
         .w_full()
-        .h(px(20.0))
-        .mt(px(14.0))
-        .gap(px(8.0))
-        .text_size(px(12.5))
+        .min_w_0()
+        .h(px(20. * t.ui_scale()))
+        .mt(px(if after_sent { 22. } else { 16. }))
+        .gap(px(8.))
+        .text_size(px(12.5 * t.ui_scale()))
+        .line_height(px(20. * t.ui_scale()))
         .text_color(t.c("thread-muted"))
-        .child(render_turn_dots("status-turn-dots", t, false))
-        .child(label_el)
-        .when_some(info.generation_details(t.zh), |d, details| {
-            d.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(t.c("thread-faint"))
-                    .child(details),
-            )
+        .child(marker)
+        .when_some(info.turn_started_at, |d, start| {
+            d.child(turn_clock(start, t))
+                .child(div().flex_none().text_color(t.c("thread-faint")).child("·"))
         })
+        .child(label_el)
+        .when(waiting.is_none(), |d| {
+            d.when_some(info.generation_details(t.zh), |d, details| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.c("thread-faint"))
+                        .child(format!("·  {details}")),
+                )
+            })
+        });
+    if t.reduce_motion {
+        return status.into_any_element();
+    }
+    status
+        .with_animation(
+            "turn-status-enter",
+            Animation::new(Duration::from_millis(180)),
+            |el, p| el.opacity(crate::shell::glide::bezier(p, [0.25, 0.1, 0.25, 1.])),
+        )
+        .into_any_element()
 }
 
 pub(super) fn render_jump_to_latest(
-    running: bool,
-    waiting: bool,
+    phase: Option<Phase>,
     unseen_ended: bool,
     failed: bool,
     hovered: bool,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let show_dots = !hovered && (running || waiting);
-    let arrow_color = if !running && !waiting && failed && unseen_ended {
+    let waiting = phase == Some(Phase::Waiting);
+    let running = phase.is_some();
+    let ended = !running && unseen_ended;
+    let arrow_color = if ended && failed {
         t.c("danger")
-    } else if unseen_ended && !running && !waiting {
-        t.c("send")
+    } else if ended {
+        t.c("thread-fox")
     } else {
         t.c("thread-ink")
     };
@@ -4243,12 +4238,15 @@ pub(super) fn render_jump_to_latest(
             .aria_label(label)
             .focusable()
             .tab_stop(true)
-            .w(px(34.0))
-            .h(px(34.0))
+            .size(px(34. * t.ui_scale()))
             .rounded(px(999.0))
-            .bg(t.c("bg-surface"))
-            .border_1()
-            .border_color(t.c("border-default"))
+            .bg(t.c("thread-card"))
+            .border(px(0.5))
+            .border_color(t.c(if t.dark {
+                "shell-line-strong"
+            } else {
+                "border-default"
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -4271,8 +4269,18 @@ pub(super) fn render_jump_to_latest(
                 cx.stop_propagation();
                 this.jump_thread_to_bottom(cx);
             }))
-            .child(if show_dots {
-                render_turn_dots("jump-turn-dots", t, waiting)
+            .child(if let Some(phase) = phase.filter(|_| !hovered) {
+                phase.dots("jump-turn-dots", t, 16., t.c("thread-fox"))
+            } else if ended && failed && !hovered {
+                Phase::Waiting.dots(
+                    "jump-failed",
+                    Theme {
+                        reduce_motion: true,
+                        ..t
+                    },
+                    16.,
+                    t.c("danger"),
+                )
             } else {
                 icon("ArrowDown01Icon", 18.0, arrow_color).into_any_element()
             }),
@@ -4286,7 +4294,7 @@ pub(super) fn render_jump_to_latest(
         .bottom(px(12.0))
         .flex()
         .justify_center()
-        .child(pill)
+        .child(super::motion::jump(pill, t.reduce_motion, ended, failed))
 }
 
 pub(super) fn selection_pill_origin(

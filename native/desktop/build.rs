@@ -7,15 +7,23 @@ use std::{
     process::{Command, Stdio},
 };
 
-const FONTS: [&str; 4] = ["inter", "manrope", "jetbrains-mono", "source-serif-4"];
+// (family, variable axes and style, output stem)
+const FONTS: [(&str, &str, &str); 6] = [
+    ("inter", "opsz-normal", "inter"),
+    ("inter", "opsz-italic", "inter-italic"),
+    ("manrope", "wght-normal", "manrope"),
+    ("jetbrains-mono", "wght-normal", "jetbrains-mono"),
+    ("source-serif-4", "opsz-normal", "source-serif-4"),
+    ("source-serif-4", "opsz-italic", "source-serif-4-italic"),
+];
 
-fn font_path(name: &str) -> String {
-    format!("../../node_modules/@fontsource-variable/{name}/files/{name}-latin-wght-normal.woff2")
+fn font_path(name: &str, variant: &str) -> String {
+    format!("../../node_modules/@fontsource-variable/{name}/files/{name}-latin-{variant}.woff2")
 }
 
 fn compile_assets(out: &Path, refs: &Path) -> io::Result<BTreeSet<PathBuf>> {
-    for name in FONTS {
-        let path = font_path(name);
+    for (name, variant, stem) in FONTS {
+        let path = font_path(name, variant);
         let bytes = fs::read(&path).unwrap_or_else(|err| {
             panic!(
                 "Cannot read {path}: {err}. Run pnpm install --frozen-lockfile at the repo root."
@@ -23,7 +31,7 @@ fn compile_assets(out: &Path, refs: &Path) -> io::Result<BTreeSet<PathBuf>> {
         });
         let ttf = woff2_patched::convert_woff2_to_ttf(&mut bytes.as_slice())
             .unwrap_or_else(|err| panic!("Invalid {name} font: {err}"));
-        fs::write(out.join(format!("{name}.ttf")), ttf)?;
+        fs::write(out.join(format!("{stem}.ttf")), ttf)?;
     }
     let result = Command::new("node")
         // The visual theme fixture builds the host kernel via Cargo. It must
@@ -107,7 +115,7 @@ fn main() -> io::Result<()> {
         ]);
     }
     let mut inputs: Vec<_> = inputs.into_iter().map(PathBuf::from).collect();
-    inputs.extend(FONTS.map(|name| PathBuf::from(font_path(name))));
+    inputs.extend(FONTS.map(|(name, variant, _)| PathBuf::from(font_path(name, variant))));
     println!("cargo:rerun-if-changed=src");
     let refs = asset_build::references(Path::new("src"), &env::var("TARGET").unwrap(), visual)?;
     // Replay Vite imports on a hit. Track generated files too, so a missing include

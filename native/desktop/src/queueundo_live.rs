@@ -21,6 +21,10 @@ use crate::{
 
 const NARROW_BAR_WIDTH: f32 = 420.;
 
+fn needs_queue_actions(session: &Session, has_draft: bool) -> bool {
+    session.running && !session.waiting && (has_draft || !session.queue.items.is_empty())
+}
+
 fn is_valid_hex48(value: &str) -> bool {
     value.len() == 48
         && value
@@ -1097,7 +1101,7 @@ impl Workbench {
         let Some(session) = self.sessions.get(session_ix) else {
             return;
         };
-        if session.queue.items.is_empty() || !session.running || session.waiting {
+        if !needs_queue_actions(session, self.composer.has_draft_content(cx)) {
             return;
         }
         let Some(session_key) = live_session_key(session) else {
@@ -1739,9 +1743,7 @@ impl Workbench {
         }
 
         if let CapState::Failed { agent_id, code } = &row_state.caps
-            && !session.queue.items.is_empty()
-            && session.running
-            && !session.waiting
+            && needs_queue_actions(session, focused && self.composer.has_draft_content(cx))
             && *agent_id == session.live.agent_id
         {
             let can_retry = focused && ready;
@@ -2193,6 +2195,24 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_needs_steering_capabilities_before_the_first_message_is_queued() {
+        let mut session = Session::new(String::new(), "Test", "CodexMark", vec![]);
+        assert!(!needs_queue_actions(&session, true));
+        session.running = true;
+        assert!(needs_queue_actions(&session, true));
+        assert!(!needs_queue_actions(&session, false));
+        session.queue.items.push(crate::queue::Item {
+            entry: "entry".into(),
+            text: "test".into(),
+            editable: true,
+        });
+        assert!(needs_queue_actions(&session, false));
+        session.waiting = true;
+        assert!(!needs_queue_actions(&session, true));
+        assert!(!needs_queue_actions(&session, false));
+    }
 
     fn handle_a() -> String {
         "a".repeat(48)

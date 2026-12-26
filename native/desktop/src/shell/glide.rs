@@ -150,30 +150,20 @@ struct RevealTween {
     open: bool,
     from: f32,
     opacity: f32,
-    open_ms: f32,
-    close_ms: f32,
+    duration: f32,
+    fade: f32,
 }
 
 impl RevealTween {
     fn sample(self, now: Instant) -> (f32, f32, bool) {
         let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
-        let duration = if self.open {
-            self.open_ms
-        } else {
-            self.close_ms
-        };
-        let fade = if self.open {
-            (duration * 0.78).max(120.)
-        } else {
-            (duration * 0.85).max(110.)
-        };
-        let progress_ease = bezier(ms / duration, [0.22, 1., 0.36, 1.]);
-        let alpha_ease = bezier(ms / fade, [0.25, 0.1, 0.25, 1.]);
+        let progress_ease = bezier(ms / self.duration, [0.22, 1., 0.36, 1.]);
+        let alpha_ease = bezier(ms / self.fade, [0.25, 0.1, 0.25, 1.]);
         let end = if self.open { 1. } else { 0. };
         (
             self.from + (end - self.from) * progress_ease,
             self.opacity + (end - self.opacity) * alpha_ease,
-            ms >= duration,
+            ms >= self.duration,
         )
     }
 }
@@ -210,6 +200,7 @@ pub(crate) struct SidebarGlide {
     open: bool,
     narrow: bool,
     tween: Option<RevealTween>,
+    pub(super) title_shift: f32,
 }
 
 impl SidebarGlide {
@@ -242,8 +233,8 @@ impl SidebarGlide {
                 open,
                 from,
                 opacity,
-                open_ms: 240.,
-                close_ms: 200.,
+                duration: 420.,
+                fade: if open { 260. } else { 200. },
             });
             self.open = open;
         }
@@ -301,8 +292,8 @@ impl DrawerGlide {
                 open: target,
                 from,
                 opacity,
-                open_ms: 220.,
-                close_ms: 180.,
+                duration: if target { 420. } else { 380. },
+                fade: 300.,
             });
             self.open = target;
         }
@@ -357,8 +348,8 @@ impl SessionRevealGlide {
                 open,
                 from,
                 opacity,
-                open_ms: 220.,
-                close_ms: 180.,
+                duration: if open { 220. } else { 180. },
+                fade: if open { 171.6 } else { 153. },
             });
             self.open = open;
         }
@@ -449,8 +440,35 @@ mod tests {
         assert!((reopen.progress - mid.progress).abs() < 1e-4);
 
         now += Duration::from_millis(260);
+        let faded = g.update(true, false, false, now);
+        assert!(faded.moving && faded.opacity == 1. && faded.progress < 1.);
+        now += Duration::from_millis(160);
         let done = g.update(true, false, false, now);
         assert!(done.visible && !done.moving && done.progress == 1.);
+        g.update(false, false, false, now);
+        let hidden = g.update(false, false, false, now + Duration::from_millis(200));
+        assert!(hidden.moving && hidden.opacity == 0. && hidden.progress > 0.);
+        assert!(!g.update(false, false, true, now).visible);
+    }
+
+    #[test]
+    fn drawer_scrim_finishes_before_the_drawer_and_reverses_with_it() {
+        let mut drawer = DrawerGlide::default();
+        let now = Instant::now();
+        let mut frame =
+            |open, ms| drawer.update(open, true, false, now + Duration::from_millis(ms));
+        frame(false, 0);
+        frame(true, 0);
+        let mid = frame(true, 300);
+        assert!(mid.opacity == 1. && mid.moving && mid.progress < 1.);
+        let reversed = frame(false, 300);
+        assert_eq!(
+            (mid.progress, mid.opacity),
+            (reversed.progress, reversed.opacity)
+        );
+        assert_eq!(frame(false, 600).opacity, 0.);
+        assert!(frame(false, 679).visible);
+        assert!(!frame(false, 680).visible);
     }
 
     #[test]

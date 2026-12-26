@@ -1122,7 +1122,14 @@ impl Workbench {
                     cx,
                 )
             } else {
-                self.session_header(index, header_w, cornered, captioned, cx)
+                self.session_header(
+                    index,
+                    header_w,
+                    top_row && leaf.x <= 1.,
+                    captioned,
+                    window,
+                    cx,
+                )
             };
             let chat = self.chat(index, width, content_h, window, cx);
             let body = div()

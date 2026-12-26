@@ -13,9 +13,29 @@ use gpui::{
 };
 use std::{borrow::BorrowMut, cell::Cell, time::Instant};
 
-const CHEVRON_MS: f32 = 160.;
-const OPEN_MS: f32 = 200.;
-const CLOSE_MS: f32 = 170.;
+#[derive(Clone, Copy)]
+enum Motion {
+    Chevron,
+    Disclosure,
+    SidebarFold,
+}
+
+impl Motion {
+    fn progress(self, open: bool, ms: f32) -> (f32, f32, bool) {
+        let quint = [0.22, 1., 0.36, 1.];
+        let (duration, fade, curve) = match self {
+            Self::SidebarFold => (320., 180., [0.32, 0.72, 0., 1.]),
+            Self::Chevron => (200., 200., quint),
+            Self::Disclosure if open => (200., 156., quint),
+            Self::Disclosure => (170., 144.5, quint),
+        };
+        (
+            bezier(ms / duration, curve),
+            bezier(ms / fade, [0.25, 0.1, 0.25, 1.]),
+            ms < duration,
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RevealState {
@@ -36,25 +56,18 @@ impl RevealState {
         }
     }
 
-    fn sample(&self, now: Instant, open_ms: f32, close_ms: f32) -> (f32, f32, bool) {
+    fn sample(&self, now: Instant, motion: Motion) -> (f32, f32, bool) {
         let Some(start) = self.start else {
             let v = if self.open { 1. } else { 0. };
             return (v, v, false);
         };
         let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.;
-        let duration = if self.open { open_ms } else { close_ms };
-        let fade = if self.open {
-            (duration * 0.78).max(110.)
-        } else {
-            (duration * 0.85).max(100.)
-        };
-        let pos = bezier(ms / duration, [0.22, 1., 0.36, 1.]);
-        let alpha = bezier(ms / fade, [0.25, 0.1, 0.25, 1.]);
+        let (pos, alpha, moving) = motion.progress(self.open, ms);
         let end = if self.open { 1. } else { 0. };
         (
             (self.from + (end - self.from) * pos).clamp(0., 1.),
             (self.opacity + (end - self.opacity) * alpha).clamp(0., 1.),
-            ms < duration,
+            moving,
         )
     }
 
@@ -63,8 +76,7 @@ impl RevealState {
         open: bool,
         reduced: bool,
         now: Instant,
-        open_ms: f32,
-        close_ms: f32,
+        motion: Motion,
     ) -> (f32, f32, bool) {
         if reduced {
             *self = Self::new(open);
@@ -72,13 +84,13 @@ impl RevealState {
             return (v, v, false);
         }
         if open != self.open {
-            let (cur_p, cur_a, _) = self.sample(now, open_ms, close_ms);
+            let (cur_p, cur_a, _) = self.sample(now, motion);
             self.open = open;
             self.from = cur_p;
             self.opacity = cur_a;
             self.start = Some(now);
         }
-        let (p, a, moving) = self.sample(now, open_ms, close_ms);
+        let (p, a, moving) = self.sample(now, motion);
         if !moving {
             self.from = if open { 1. } else { 0. };
             self.opacity = self.from;
@@ -108,8 +120,7 @@ impl RenderOnce for AnimatedChevron {
             self.open,
             self.t.reduce_motion,
             Instant::now(),
-            CHEVRON_MS,
-            CHEVRON_MS,
+            Motion::Chevron,
         );
         state.read(cx).set(s);
         if moving {
@@ -170,6 +181,7 @@ struct DisclosureState {
 
 fn disclosure_body<C: BorrowMut<App>>(
     id: ElementId,
+    kind: Motion,
     open: bool,
     t: Theme,
     window: &mut Window,
@@ -182,8 +194,7 @@ fn disclosure_body<C: BorrowMut<App>>(
     });
     let body = state.read(cx.borrow_mut());
     let mut motion = body.motion.get();
-    let (progress, opacity, moving) =
-        motion.advance(open, t.reduce_motion, Instant::now(), OPEN_MS, CLOSE_MS);
+    let (progress, opacity, moving) = motion.advance(open, t.reduce_motion, Instant::now(), kind);
     body.motion.set(motion);
     if !moving {
         body.height.set(None);
@@ -209,7 +220,9 @@ fn disclosure_body<C: BorrowMut<App>>(
             .child(
                 div()
                     .w_full()
-                    .top(px(-4. * (1. - progress)))
+                    .when(matches!(kind, Motion::Disclosure), |d| {
+                        d.top(px(-4. * (1. - progress)))
+                    })
                     .opacity(opacity)
                     .child(content),
             )
@@ -235,6 +248,27 @@ pub(crate) fn disclosure_opt<C: BorrowMut<App>>(
 ) -> Option<AnyElement> {
     disclosure_body(
         (id.into(), "disclosure-body").into(),
+        Motion::Disclosure,
+        open,
+        t,
+        window,
+        cx,
+        |window, cx| Some(build(window, cx)),
+    )
+}
+
+/// Sidebar lists keep their first row stationary while their frame folds.
+pub(crate) fn sidebar_fold<C: BorrowMut<App>>(
+    id: impl Into<ElementId>,
+    open: bool,
+    t: Theme,
+    window: &mut Window,
+    cx: &mut C,
+    build: impl FnOnce(&mut Window, &mut C) -> AnyElement,
+) -> Option<AnyElement> {
+    disclosure_body(
+        (id.into(), "sidebar-fold").into(),
+        Motion::SidebarFold,
         open,
         t,
         window,
@@ -257,6 +291,7 @@ impl RenderOnce for DisclosureBox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         disclosure_body(
             (self.id, "disclosure-box").into(),
+            Motion::Disclosure,
             self.open,
             self.t,
             window,
@@ -293,22 +328,22 @@ mod tests {
     fn reveal_state_snaps_on_mount_animates_both_ways_and_reverses_cleanly() {
         let mut now = Instant::now();
         let mut st = RevealState::new(false);
-        let (p, a, moving) = st.advance(false, false, now, OPEN_MS, CLOSE_MS);
+        let (p, a, moving) = st.advance(false, false, now, Motion::Disclosure);
         assert_eq!((p, a, moving), (0., 0., false));
 
         // Open starts smoothly from 0.
-        let (p0, _, moving0) = st.advance(true, false, now, OPEN_MS, CLOSE_MS);
+        let (p0, _, moving0) = st.advance(true, false, now, Motion::Disclosure);
         assert!(moving0 && p0 == 0.);
         now += Duration::from_millis(60);
-        let (p_mid, a_mid, moving_mid) = st.advance(true, false, now, OPEN_MS, CLOSE_MS);
+        let (p_mid, a_mid, moving_mid) = st.advance(true, false, now, Motion::Disclosure);
         assert!(moving_mid && p_mid > 0. && p_mid < 1. && a_mid > 0. && a_mid <= 1.);
 
         // Mid-flight close reverses from current progress without jumping.
-        let (p_rev, _, moving_rev) = st.advance(false, false, now, OPEN_MS, CLOSE_MS);
+        let (p_rev, _, moving_rev) = st.advance(false, false, now, Motion::Disclosure);
         assert!(moving_rev && (p_rev - p_mid).abs() < 1e-4);
 
         now += Duration::from_millis(200);
-        let (p_end, a_end, moving_end) = st.advance(false, false, now, OPEN_MS, CLOSE_MS);
+        let (p_end, a_end, moving_end) = st.advance(false, false, now, Motion::Disclosure);
         assert_eq!((p_end, a_end, moving_end), (0., 0., false));
     }
 
@@ -317,12 +352,32 @@ mod tests {
         let now = Instant::now();
         let mut st = RevealState::new(false);
         assert_eq!(
-            st.advance(true, true, now, OPEN_MS, CLOSE_MS),
+            st.advance(true, true, now, Motion::Disclosure),
             (1., 1., false)
         );
         assert_eq!(
-            st.advance(false, true, now, OPEN_MS, CLOSE_MS),
+            st.advance(false, true, now, Motion::Disclosure),
             (0., 0., false)
         );
+    }
+
+    #[test]
+    fn sidebar_fold_finishes_fading_before_height_and_reverses_from_current_bounds() {
+        let mut state = RevealState::new(false);
+        let start = Instant::now();
+        let mut frame = |open, ms| {
+            state.advance(
+                open,
+                false,
+                start + Duration::from_millis(ms),
+                Motion::SidebarFold,
+            )
+        };
+        assert_eq!(frame(true, 0), (0., 0., true));
+        let mid = frame(true, 180);
+        assert!(mid.0 > 0. && mid.0 < 1. && mid.1 == 1. && mid.2);
+        assert_eq!(frame(false, 180), mid);
+        assert_eq!(frame(false, 360).1, 0.);
+        assert_eq!(frame(false, 500), (0., 0., false));
     }
 }

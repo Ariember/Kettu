@@ -45,6 +45,8 @@ impl Drafts {
 
 pub(super) struct ComposerLayout {
     pub(super) rows: usize,
+    pub(super) editor_height: Option<f32>,
+    pub(super) editor_limit: f32,
     pub(super) compact: bool,
     pub(super) show_footer: bool,
     pub(super) top_limit: f32,
@@ -60,6 +62,8 @@ impl ComposerLayout {
         new_session: bool,
         top: f32,
         has_attachments: bool,
+        requested_height: Option<f32>,
+        viewport_height: f32,
     ) -> Self {
         const FOOTER: f32 = 36.;
         const NORMAL: f32 = 14. + 14. + 28. + 10.;
@@ -74,11 +78,23 @@ impl ComposerLayout {
         let compact = available < NORMAL + FOOTER + line * 2. + trays;
         let show_footer = available >= COMPACT + FOOTER + line + trays;
         let fixed = if compact { COMPACT } else { NORMAL } + if show_footer { FOOTER } else { 0. };
-        let rows = ((available - fixed - trays) / line).floor().clamp(1., 8.) as usize;
-        let spare = (available - fixed - rows as f32 * line).max(0.);
+        let room = available - fixed - trays;
+        let editor_limit = room.min((viewport_height * 0.5).floor()).max(line);
+        let editor_height = requested_height
+            .map(|height| height.min(editor_limit))
+            .filter(|height| *height > 2. * line);
+        // The inner textarea always requests at least its row count. Round
+        // down so that a partial last row stays inside the fixed viewport.
+        let rows = match editor_height {
+            Some(height) => (height / line).floor() as usize,
+            None => (room / line).floor().clamp(1., 8.) as usize,
+        };
+        let spare = (available - fixed - editor_height.unwrap_or(rows as f32 * line)).max(0.);
         let ratio = if trays > 0. { spare / trays } else { 0. };
         Self {
             rows,
+            editor_height,
+            editor_limit,
             compact,
             show_footer,
             top_limit: top * ratio,
@@ -174,7 +190,7 @@ mod tests {
                         (0., true),
                         (0., false),
                     ] {
-                        let size = ComposerLayout::fit(height, line, new, top, files);
+                        let size = ComposerLayout::fit(height, line, new, top, files, None, height);
                         let used = if size.compact { 46. } else { 66. }
                             + if size.show_footer { 36. } else { 0. }
                             + size.rows as f32 * line
@@ -186,13 +202,27 @@ mod tests {
                 }
             }
         }
-        let regular = ComposerLayout::fit(760., 21.7, false, 58., true);
+        let regular = ComposerLayout::fit(760., 21.7, false, 58., true, None, 760.);
         assert!(!regular.compact && regular.show_footer);
         assert_eq!(regular.rows, 8);
         assert!(regular.attachments_limit >= 48. && regular.top_limit >= 58.);
-        let tiny = ComposerLayout::fit(100., 21.7, false, 0., true);
+        let tiny = ComposerLayout::fit(100., 21.7, false, 0., true, None, 100.);
         assert!(tiny.compact && !tiny.show_footer);
         assert_eq!(tiny.rows, 1);
         assert!(tiny.attachments_limit > 0.);
+    }
+
+    #[test]
+    fn manual_height_preserves_trays_and_caps_at_half_the_window() {
+        let large = ComposerLayout::fit(760., 22., false, 58., true, Some(510.), 801.);
+        assert_eq!(large.editor_height, Some(400.));
+        assert_eq!(large.rows, 18);
+        let split = ComposerLayout::fit(350., 22., false, 58., true, Some(400.), 801.);
+        assert_eq!(split.editor_height, Some(98.));
+        assert_eq!(split.top_limit, 58.);
+        assert_eq!(split.attachments_limit, 48.);
+        let tiny = ComposerLayout::fit(100., 22., false, 0., true, Some(400.), 801.);
+        assert_eq!(tiny.editor_height, None);
+        assert_eq!(tiny.rows, 1);
     }
 }

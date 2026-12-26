@@ -19,6 +19,8 @@ pub(crate) mod mentions;
 mod models;
 mod panes;
 pub(crate) mod plugin_actions;
+mod resize;
+mod send;
 pub(crate) mod stash;
 pub(crate) mod usage;
 pub(crate) use usage::token_count as format_live_tokens;
@@ -44,7 +46,11 @@ use gpui_component::{
 
 use crate::{
     Message, Page, Pane, Workbench,
-    ui::{Theme, col, icon, row, test_target},
+    ui::{
+        Theme, col, icon,
+        motion::{Fill, GlideFill},
+        row, test_target,
+    },
 };
 
 pub(crate) const ATTACHMENT_LIMIT: usize = 20;
@@ -447,6 +453,7 @@ pub(crate) enum ComposerMenu {
     PluginActions,
     PluginStatus,
     Branch,
+    Send,
 }
 
 struct SlashSpec {
@@ -529,6 +536,13 @@ fn compute_tray_fold(width: f32, is_new_session: bool, context_percent: u8) -> T
 
 fn show_new_session_mode_labels(fold: TrayFold, width: f32, has_worktree: bool) -> bool {
     fold.show_mode_labels && (!has_worktree || width >= 500.)
+}
+
+fn permission_label_width(width: f32, stash: bool) -> Option<f32> {
+    // Leave the model trigger 118px even when a draft adds the stash button.
+    // The remaining fixed widths are card padding, Add, group gaps and Send.
+    let room = width - (20. + 28. + 4. + 8. + 4. + 30. + 118.) - if stash { 30. } else { 0. };
+    (width > 330.).then_some((width * 0.36).min(room).max(96.))
 }
 
 fn middle_truncate(text: &str, max_chars: usize) -> String {
@@ -709,13 +723,23 @@ fn menu_item(
 ) -> Stateful<Div> {
     row()
         .id(id)
+        .role(Role::MenuItem)
+        .aria_label(label)
         .h(px(32.))
         .px(px(8.))
         .gap(px(8.))
-        .rounded(px(8.))
+        .rounded(px(6.))
         .justify_between()
         .when(enabled, |d| {
-            d.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
+            d.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| {
+                    s.bg(t.c("bg-selected"))
+                        .shadow(inset_ring(t.c("focus-ring-color")))
+                })
+                .hover(|s| s.bg(t.c("bg-selected")))
+                .active(|s| s.bg(t.c("composer-chip-hover")))
         })
         .when(!enabled, |d| d.opacity(0.45))
         .child(
@@ -869,6 +893,8 @@ pub(crate) struct Composer {
     // Keep a cheap rope snapshot so switching panes also restores replaced selections.
     committed: Rope,
     editor_rows: usize,
+    resize: resize::State,
+    send_press: send::SendPress,
     wf_search: Entity<InputState>,
     project_search: Entity<InputState>,
     project_search_reset: bool,
@@ -998,6 +1024,8 @@ impl Composer {
             input,
             committed: Rope::default(),
             editor_rows: 8,
+            resize: resize::State::default(),
+            send_press: send::SendPress::default(),
             wf_search,
             project_search,
             project_search_reset: false,
@@ -1084,11 +1112,15 @@ impl Composer {
     /// Review shortcuts must leave drafts, preedit and open menus alone.
     pub(crate) fn has_pending_input(&self, cx: &App) -> bool {
         self.is_composing(cx)
-            || self.input.read(cx).text().len() > 0
-            || !self.drafts.current.attachments.is_empty()
-            || !self.drafts.current.quotes.is_empty()
+            || self.has_draft_content(cx)
             || self.drafts.current.selecting.is_some()
             || self.open_menu.is_some()
+    }
+
+    pub(crate) fn has_draft_content(&self, cx: &App) -> bool {
+        self.input.read(cx).text().len() > 0
+            || !self.drafts.current.attachments.is_empty()
+            || !self.drafts.current.quotes.is_empty()
     }
 
     pub(crate) fn collapse_quote_preview(&mut self) -> bool {
@@ -1232,6 +1264,7 @@ impl Composer {
 
     pub(crate) fn switch_session(&mut self, from: usize, to: usize) {
         self.open_menu = None;
+        self.send_press = send::SendPress::default();
         self.input_history.clear();
         self.mention_target = None;
         self.clear_mention_browse();
@@ -2875,14 +2908,25 @@ impl Workbench {
                 ),
                 |d| d.p(px(4.)),
             )
-            .rounded(px(12.))
+            .rounded(px(
+                if matches!(kind, ComposerMenu::Add | ComposerMenu::Permission) {
+                    10.
+                } else {
+                    12.
+                },
+            ))
             .border_1()
             .border_color(t.c("composer-line-strong"))
-            .bg(t.c(if kind == ComposerMenu::Context {
-                "composer-bg"
-            } else {
-                "bg-surface"
-            }))
+            .bg(t.c(
+                if matches!(
+                    kind,
+                    ComposerMenu::Context | ComposerMenu::Add | ComposerMenu::Permission
+                ) {
+                    "composer-bg"
+                } else {
+                    "bg-surface"
+                },
+            ))
             .text_color(t.c("text-primary"))
             .shadow(popover_shadow(t))
             .occlude()
@@ -2906,20 +2950,16 @@ impl Workbench {
 
         let y_offset: f32 = match anchor {
             Anchor::TopLeft | Anchor::TopRight => 6.,
-            _ if kind == ComposerMenu::Context => -8.,
+            _ if matches!(kind, ComposerMenu::Context | ComposerMenu::Send) => -8.,
             _ => -6.,
         };
-        let surface = if matches!(kind, ComposerMenu::Context | ComposerMenu::Model) {
-            crate::ui::motion::enter(
-                surface,
-                "composer-pop-in",
-                (0., -y_offset.signum() * 4.),
-                320,
-                t,
-            )
-        } else {
-            surface.into_any_element()
+        let ms = match kind {
+            ComposerMenu::Send => 100,
+            ComposerMenu::Add | ComposerMenu::Permission => 380,
+            ComposerMenu::Context | ComposerMenu::Model => 320,
+            _ => 220,
         };
+        let surface = crate::ui::motion::enter(surface, id, (0., -y_offset.signum() * 4.), ms, t);
         deferred(
             anchored()
                 .anchor(anchor)
@@ -2952,7 +2992,7 @@ impl Workbench {
         } else {
             t.tr("Browse artifacts…", "浏览产物…")
         };
-        let pop_w = (width - 16.).clamp(210., 268.);
+        let pop_w = (width - 16.).clamp(210., 260.);
 
         let panel = col()
             .gap(px(1.))
@@ -3766,6 +3806,22 @@ impl Workbench {
             .cursor_pointer()
             .when(open, |s| s.bg(wash))
             .hover(move |s| s.bg(wash))
+            .active(move |s| s.bg(wash).opacity(0.85))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    let stroke = &event.keystroke;
+                    if stroke.modifiers == gpui::Modifiers::default()
+                        && matches!(stroke.key.as_str(), "up" | "down")
+                        && !event.is_held
+                        && !this.composer.is_composing(cx)
+                        && this.composer.open_menu != Some(kind)
+                    {
+                        this.toggle_composer_menu(kind, window.mouse_position(), cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -4232,10 +4288,10 @@ impl Workbench {
     fn render_mode_segment(
         &self,
         focused: bool,
-        launch_mode: LaunchMode,
+        launch_mode: Option<LaunchMode>,
         mode: LaunchMode,
         show_label: bool,
-        has_project: bool,
+        fill: &GlideFill,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
@@ -4247,16 +4303,8 @@ impl Workbench {
                 t.tr("Workflow", "工作流"),
             ),
         };
-        let effective_mode = if has_project {
-            launch_mode
-        } else {
-            LaunchMode::Chat
-        };
-        let active = effective_mode == mode;
-        let requires_project = mode == LaunchMode::Workflow && !has_project;
-        let thumb_border = t
-            .c("composer-border")
-            .opacity(if t.dark { 0.85 } else { 0.65 });
+        let active = launch_mode.unwrap_or(LaunchMode::Chat) == mode;
+        let requires_project = mode == LaunchMode::Workflow && launch_mode.is_none();
         let fg = if active {
             t.c("segment-text-active")
         } else {
@@ -4281,30 +4329,35 @@ impl Workbench {
 
         row()
             .id(id)
+            .relative()
             .h(px(22.))
             .px(px(if show_label { 10. } else { 7. }))
             .gap(px(5.))
             .rounded_full()
+            .role(Role::Button)
+            .aria_selected(active)
             .aria_label(label)
             .when_some(tooltip_text, |d, tip| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .when(!requires_project, |d| d.cursor_pointer())
             .when(requires_project, |d| d.opacity(0.45))
-            .when(active, |d| {
-                d.bg(t.c("segment-thumb"))
-                    .border_1()
-                    .border_color(thumb_border)
-            })
+            .when(active, |d| d.child(fill.target()))
             .when(focused, |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| match mode {
-                    LaunchMode::Workflow => this.activate_workflow_mode(window, cx),
-                    LaunchMode::Chat => {
-                        this.composer.open_menu = None;
-                        this.composer.drafts.current.launch_mode = LaunchMode::Chat;
-                        cx.notify();
-                    }
-                }))
+                d.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                    .when(!active && !requires_project, |d| {
+                        d.hover(|s| s.bg(t.c("composer-hover-fill")))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| match mode {
+                        LaunchMode::Workflow => this.activate_workflow_mode(window, cx),
+                        LaunchMode::Chat => {
+                            this.composer.open_menu = None;
+                            this.composer.drafts.current.launch_mode = LaunchMode::Chat;
+                            cx.notify();
+                        }
+                    }))
             })
             .child(icon(icon_name, 13.5, ic))
             .when(show_label, |d| {
@@ -4630,6 +4683,15 @@ impl Workbench {
         ];
         let has_top = trays.iter().any(Option::is_some);
         let line_h = t.prose * 1.55;
+        if focused
+            && self
+                .composer
+                .resize
+                .height
+                .is_some_and(|h| h <= 2. * line_h)
+        {
+            self.composer.resize.height = None;
+        }
         let sizing = panes::ComposerLayout::fit(
             height,
             line_h,
@@ -4641,11 +4703,13 @@ impl Workbench {
                 0.
             },
             !state.attachments.is_empty() || !state.quotes.is_empty(),
+            self.composer.resize.height,
+            window.viewport_size().height.as_f32(),
         );
         let compact = sizing.compact;
         let lines = sizing.rows;
-        let editor_min_h = line_h * lines.min(2) as f32;
-        let editor_max_h = line_h * lines as f32;
+        let editor_min_h = sizing.editor_height.unwrap_or(line_h * lines.min(2) as f32);
+        let editor_max_h = sizing.editor_height.unwrap_or(line_h * lines as f32);
         let weak_for_paste = cx.weak_entity();
 
         let preview = (!focused && !input_empty).then(|| {
@@ -4669,6 +4733,7 @@ impl Workbench {
                 .appearance(false)
                 .bordered(false)
                 .w_full()
+                .when_some(sizing.editor_height, |field, h| field.h(px(h)))
                 .min_h(px(editor_min_h))
                 .max_h(px(editor_max_h))
                 .text_size(px(t.prose))
@@ -4726,7 +4791,7 @@ impl Workbench {
         } else {
             state.permission.look()
         };
-        let show_perm_label = width > 400.;
+        let permission_width = permission_label_width(width, has_content && !composing);
         let (model_mark, _, model_name) = self.session_agent_model(index);
         let effort = state.effort.unwrap_or_else(|| default_effort(is_new));
         let (permission_name, effort_name) = if self.host.is_some() {
@@ -4754,6 +4819,23 @@ impl Workbench {
         let wash = t.c("composer-hover-fill").opacity(0.65);
 
         let fold = compute_tray_fold(width, is_new, context.map_or(0, |tray| tray.percent()));
+        let blocked = self
+            .live_reason(index)
+            .map(|reason| crate::host::live::label(reason, t))
+            .or_else(|| self.attachment_notice(state, index));
+        let can_send = has_content
+            && (!waiting || running || bot_handoff_label.is_some())
+            && !composing
+            && !bot_handoff_pending
+            && blocked.is_none();
+        let offer_choices =
+            can_send && bot_handoff_label.is_none() && self.can_offer_send_choices(index, cx);
+        if focused && !offer_choices {
+            self.composer.send_press.timer = None;
+            if open_menu == Some(ComposerMenu::Send) {
+                self.composer.open_menu = None;
+            }
+        }
 
         let send_slot = if in_workflow {
             self.render_workflow_send_slot(
@@ -4776,6 +4858,7 @@ impl Workbench {
                 .bg(t.c("composer-ink"))
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.88))
+                .active(|s| s.opacity(0.75))
                 .when(focused, |d| {
                     d.role(gpui::Role::Button)
                         .aria_label(t.tr("Stop", "停止"))
@@ -4783,7 +4866,7 @@ impl Workbench {
                         .tab_stop(true)
                         .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                         .tooltip(move |window, cx| {
-                            Tooltip::new(t.tr("Stop", "停止")).build(window, cx)
+                            Tooltip::new(t.tr("Stop  Esc", "停止  Esc")).build(window, cx)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.active == index {
@@ -4794,15 +4877,6 @@ impl Workbench {
                 .child(div().size(px(8.)).rounded(px(1.6)).bg(t.c("composer-bg")))
                 .into_any_element()
         } else {
-            let blocked = self
-                .live_reason(index)
-                .map(|reason| crate::host::live::label(reason, t))
-                .or_else(|| self.attachment_notice(state, index));
-            let can_send = has_content
-                && (!waiting || running || bot_handoff_label.is_some())
-                && !composing
-                && !bot_handoff_pending
-                && blocked.is_none();
             let send_label: SharedString = if let Some(label) = bot_handoff_label.clone() {
                 label
             } else if running
@@ -4812,7 +4886,7 @@ impl Workbench {
             } else {
                 t.tr("Send", "发送").into()
             };
-            row()
+            let button = row()
                 .id("composer-send-btn")
                 .size(px(28.))
                 .ml(px(2.))
@@ -4820,10 +4894,25 @@ impl Workbench {
                 .justify_center()
                 .flex_shrink_0()
                 .when(can_send, |d| {
-                    let tip = send_label.clone();
-                    d.bg(t.c("primary-from"))
+                    let tip = if offer_choices {
+                        let (now, shortcut) = send::choices(
+                            self.settings.queue_while_running,
+                            self.settings.send_with_enter,
+                        )[0];
+                        let text = match (now, t.zh) {
+                            (true, true) => format!("立即发送 {shortcut} · 按住可加入队列"),
+                            (false, true) => format!("排队 {shortcut} · 按住可立即发送"),
+                            (true, false) => format!("Send now {shortcut} · hold to queue"),
+                            (false, false) => format!("Queue {shortcut} · hold to send now"),
+                        };
+                        SharedString::new(text)
+                    } else {
+                        send_label.clone()
+                    };
+                    d.bg(t.c("composer-send-bg"))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.c("primary-hover-from")))
+                        .active(|s| s.bg(t.c("primary-hover-from")).opacity(0.85))
                         .when(focused, |d| {
                             d.role(gpui::Role::Button)
                                 .aria_label(send_label)
@@ -4833,13 +4922,18 @@ impl Workbench {
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.active == index {
+                                .on_click(cx.listener(move |this, event, window, cx| {
+                                    if this.active == index
+                                        && this.composer.send_press.accepts_click(matches!(
+                                            event,
+                                            gpui::ClickEvent::Mouse(_)
+                                        ))
+                                    {
                                         this.composer_submit(false, window, cx);
                                     }
                                 }))
                         })
-                        .child(icon("ArrowUp02Icon", 16., t.c("primary-foreground")))
+                        .child(icon("ArrowUp02Icon", 16., t.c("composer-send-fg")))
                 })
                 .when(!can_send, |d| {
                     d.bg(t.c("composer-chip-hover"))
@@ -4854,13 +4948,31 @@ impl Workbench {
                                     }
                                 }))
                         })
-                        .child(icon(
-                            "ArrowUp02Icon",
-                            16.,
-                            t.c("composer-faint").opacity(0.7),
-                        ))
-                })
-                .into_any_element()
+                        .child(if bot_handoff_pending {
+                            crate::thread::render_working_dots(
+                                ("handoff-sending", index),
+                                t,
+                                12.,
+                                t.c("composer-muted"),
+                            )
+                        } else {
+                            icon("ArrowUp02Icon", 16., t.c("composer-faint")).into_any_element()
+                        })
+                });
+            if offer_choices {
+                self.send_with_choices(button, index, width, cx)
+            } else {
+                button
+                    .when(focused && can_send, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.composer.send_press = send::SendPress::default();
+                            }),
+                        )
+                    })
+                    .into_any_element()
+            }
         };
 
         let bottom_tray = if is_new {
@@ -4876,6 +4988,8 @@ impl Workbench {
             let worktree_chip = self.render_worktree_tray_chip(index, focused, width, cx);
             let show_mode_labels =
                 show_new_session_mode_labels(fold, width, worktree_chip.is_some());
+            let mode_fill = GlideFill::default();
+            let launch_mode = has_project.then_some(state.launch_mode);
 
             row()
                 .w_full()
@@ -4955,6 +5069,8 @@ impl Workbench {
                 )
                 .child(
                     row()
+                        .id(("composer-mode-track", index))
+                        .relative()
                         .h(px(26.))
                         .p(px(2.))
                         .mr(px(2.))
@@ -4967,21 +5083,22 @@ impl Workbench {
                         } else {
                             0.65
                         })))
+                        .child(mode_fill.layer(Fill::Segment(t.c("segment-thumb-border")), t))
                         .child(self.render_mode_segment(
                             focused,
-                            state.launch_mode,
+                            launch_mode,
                             LaunchMode::Chat,
                             show_mode_labels,
-                            has_project,
+                            &mode_fill,
                             cx,
                         ))
                         .when(self.settings.workflow.enabled, |el| {
                             el.child(self.render_mode_segment(
                                 focused,
-                                state.launch_mode,
+                                launch_mode,
                                 LaunchMode::Workflow,
                                 show_mode_labels,
-                                has_project,
+                                &mode_fill,
                                 cx,
                             ))
                         }),
@@ -5141,12 +5258,13 @@ impl Workbench {
             .then(|| session.workspace_folder().map(str::to_owned))
             .flatten();
 
+        let radius = crate::settings::themes::radius("composer-radius", 16.);
         let composer_card = col()
             .id("composer-root")
             .w_full()
             .max_w(px(width))
             .min_w_0()
-            .rounded(px(16.))
+            .rounded(px(radius))
             .bg(t.c("composer-tray-bg"))
             .shadow(outer_composer_shadow(t))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
@@ -5520,18 +5638,15 @@ impl Workbench {
             .child(
                 col()
                     .id("composer-write-card")
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .pt(px(if compact { 6. } else { 14. }))
                     .px(px(10.))
                     .pb(px(if compact { 6. } else { 10. }))
-                    .rounded(px(crate::settings::themes::radius("composer-radius", 16.)))
+                    .rounded(px(radius))
                     .bg(t.c("composer-bg"))
-                    .children(self.settings.theme_background(
-                        "composer",
-                        t,
-                        crate::settings::themes::radius("composer-radius", 16.),
-                    ))
+                    .children(self.settings.theme_background("composer", t, radius))
                     .shadow(write_card_shadow(t))
                     .cursor(CursorStyle::IBeam)
                     .when(focused, |d| {
@@ -5705,18 +5820,18 @@ impl Workbench {
                                                     perm_wash,
                                                     cx,
                                                 )
-                                                .when(show_perm_label, |d| {
+                                                .when_some(permission_width, |d, width| {
                                                     d.pl(px(8.))
                                                         .pr(px(10.))
                                                         .gap(px(6.))
-                                                        .max_w(px(width * 0.36))
+                                                        .max_w(px(width))
                                                 })
-                                                .when(!show_perm_label, |d| {
+                                                .when(permission_width.is_none(), |d| {
                                                     d.w(px(28.)).justify_center()
                                                 })
                                                 .rounded_full()
                                                 .child(icon(active_look.icon_name(), 16., icon_fg))
-                                                .when(show_perm_label, |d| {
+                                                .when(permission_width.is_some(), |d| {
                                                     d.child(
                                                         div()
                                                             .text_size(px(t.ui))
@@ -5880,6 +5995,10 @@ impl Workbench {
                                     })
                                     .child(send_slot),
                             ),
+                    )
+                    .when(
+                        focused && !compact && sizing.editor_limit > 2. * line_h,
+                        |d| d.child(self.editor_grip(2. * line_h, sizing.editor_limit, cx)),
                     ),
             )
             .when(sizing.show_footer, |d| d.child(bottom_tray));
@@ -6161,6 +6280,14 @@ mod tests {
 
         let tight_critical = compute_tray_fold(250., false, 88);
         assert!(tight_critical.show_context_percent);
+    }
+
+    #[test]
+    fn permission_name_yields_to_the_model_and_stash_on_narrow_splits() {
+        assert_eq!(permission_label_width(330., false), None);
+        assert_eq!(permission_label_width(340., true), Some(98.));
+        assert!(permission_label_width(340., false) > permission_label_width(340., true));
+        assert_eq!(permission_label_width(500., true), Some(180.));
     }
 
     #[test]

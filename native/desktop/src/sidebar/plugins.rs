@@ -462,7 +462,11 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
         let active = self.is_plugin_sidebar_page_active(&entry.key);
-        let fg = if active {
+        let hovered =
+            matches!(&self.sidebar.hovered, Some(HoveredItem::PluginPage(k)) if k == &entry.key);
+        let menu_open = matches!(&self.sidebar.popup,
+            Some(SidebarPopup::PluginPageMenu { key, .. }) if key == &entry.key);
+        let fg = if active || hovered || menu_open {
             t.c("shell-ink")
         } else {
             t.c("shell-row")
@@ -471,8 +475,6 @@ impl Workbench {
         let key_click = entry.key.clone();
         let key_ctx = entry.key.clone();
         let entry_for_click = entry.clone();
-        let hovered =
-            matches!(&self.sidebar.hovered, Some(HoveredItem::PluginPage(k)) if k == &entry.key);
         let badge = self.sidebar.plugins.badge_for(&entry.plugin_id, &entry.id);
         let badge_el = badge.map(|b| render_classic_plugin_badge(b, t));
         let title = SharedString::from(entry.title.clone());
@@ -508,8 +510,9 @@ impl Workbench {
             .when_some(tip, |el, text| {
                 el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
             })
-            .when(!active && hovered, |el| {
-                el.child(self.sidebar.hover_fill.target())
+            .when(!active && menu_open, |el| el.bg(t.c("shell-hover")))
+            .when(!active && !menu_open && hovered, |el| {
+                el.child(self.sidebar.nav_fill.target())
             })
             .on_hover(cx.listener(move |this, &over, _, cx| {
                 this.set_hovered(HoveredItem::PluginPage(key_hover.clone()), over, cx);

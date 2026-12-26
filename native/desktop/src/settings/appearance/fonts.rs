@@ -11,6 +11,15 @@ use std::sync::{Arc, LazyLock, OnceLock};
 static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
 static MONO: OnceLock<Vec<String>> = OnceLock::new();
 
+static INTER_FEATURES: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("cv11".into(), 1)])));
+
+// DirectWrite appends its system fallback after these preferred families.
+#[cfg(windows)]
+static PLATFORM_CHINESE: LazyLock<FontFallbacks> = LazyLock::new(|| {
+    FontFallbacks::from_fonts(vec!["Microsoft YaHei".into(), "Noto Sans CJK SC".into()])
+});
+
 static CODE_LIGATURES_ON: LazyLock<FontFeatures> = LazyLock::new(|| {
     FontFeatures(Arc::new(vec![
         ("calt".into(), 1),
@@ -92,16 +101,35 @@ impl Settings {
             )
     }
 
-    fn face(&self, family: &'static str, cjk_key: &str) -> Font {
+    fn face(&self, family: &'static str, role: &str, cjk_key: &str) -> Font {
         let mut face = font(family);
+        if family == "Inter"
+            && self.themed_font_family(role) == Some("Inter")
+            && !self.fonts.contains_key(role)
+        {
+            face.features = INTER_FEATURES.clone();
+        }
+        #[cfg(windows)]
+        {
+            face.fallbacks = Some(PLATFORM_CHINESE.clone());
+        }
         if let Some(cjk) = self.fonts.get(cjk_key) {
-            face.fallbacks = Some(FontFallbacks::from_fonts(vec![cjk.clone()]));
+            let mut families = vec![cjk.clone()];
+            #[cfg(windows)]
+            families.extend(
+                PLATFORM_CHINESE
+                    .fallback_list()
+                    .iter()
+                    .filter(|name| !name.eq_ignore_ascii_case(cjk))
+                    .cloned(),
+            );
+            face.fallbacks = Some(FontFallbacks::from_fonts(families));
         }
         face
     }
 
     pub(crate) fn ui_font(&self) -> Font {
-        self.face(self.ui_family(), "uiCjk")
+        self.face(self.ui_family(), "ui", "uiCjk")
     }
 
     pub(crate) fn code_font_features(&self) -> FontFeatures {
@@ -113,13 +141,13 @@ impl Settings {
     }
 
     pub(crate) fn code_font(&self) -> Font {
-        let mut face = self.face(self.code_family(), "codeCjk");
+        let mut face = self.face(self.code_family(), "code", "codeCjk");
         face.features = self.code_font_features();
         face
     }
 
     pub(crate) fn prose_font(&self) -> Font {
-        self.face(self.prose_family(), "proseCjk")
+        self.face(self.prose_family(), "prose", "proseCjk")
     }
 }
 
@@ -1034,6 +1062,46 @@ mod tests {
         }
         assert!(!valid_family(&"a".repeat(101)));
         assert!(valid_family("Maple Mono NF CN"));
+    }
+
+    #[test]
+    fn inter_theme_alternate_is_scoped_to_the_theme_face() {
+        let mut settings = Settings::default();
+        settings.set_test_theme_prose_font("inter");
+        assert!(
+            settings
+                .prose_font()
+                .features
+                .tag_value_list()
+                .iter()
+                .any(|(tag, value)| tag == "cv11" && *value == 1)
+        );
+        assert!(settings.ui_font().features.tag_value_list().is_empty());
+        settings.fonts.insert("prose".into(), "Inter".into());
+        assert!(settings.prose_font().features.tag_value_list().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_chinese_faces_follow_role_overrides_before_platform_fallback() {
+        let mut settings = Settings::default();
+        settings.fonts.insert("uiCjk".into(), "Custom SC".into());
+        settings
+            .fonts
+            .insert("codeCjk".into(), "Microsoft YaHei".into());
+        let families = |face: Font| face.fallbacks.unwrap().fallback_list().to_vec();
+        assert_eq!(
+            families(settings.ui_font()),
+            ["Custom SC", "Microsoft YaHei", "Noto Sans CJK SC"]
+        );
+        assert_eq!(
+            families(settings.prose_font()),
+            ["Microsoft YaHei", "Noto Sans CJK SC"]
+        );
+        assert_eq!(
+            families(settings.code_font()),
+            families(settings.prose_font())
+        );
     }
 
     #[test]

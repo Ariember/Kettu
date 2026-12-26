@@ -1,4 +1,5 @@
 //! Exercise GPUI's event dispatch without a native window or a service process.
+mod composer;
 mod outline;
 
 use super::controls::bounds;
@@ -109,6 +110,98 @@ const CASES: [(bool, bool, f32, f32); 8] = [
     (true, false, 680., 640.),
     (true, true, 680., 640.),
 ];
+
+#[test]
+fn sidebar_navigation_stays_put_while_folders_scroll_and_locate_reveals_the_session() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![Message::User("Review".into())],
+        );
+        let list = h.update(|app, _, cx| {
+            app.sessions[0].project = "active".into();
+            for i in 1..36 {
+                app.sessions.push(Session::new(
+                    format!("project-{i:02}"),
+                    "Example",
+                    "CodexMark",
+                    vec![Message::User("Review".into())],
+                ));
+            }
+            if app.layout.narrow {
+                app.toggle_sidebar(cx);
+            }
+            cx.notify();
+            app.sidebar.scroll_handle.clone()
+        });
+        h.draw();
+        let nav = bounds("nav-new").unwrap();
+        let folder = bounds("folder-btn:active").unwrap();
+        assert!(folder.top() > nav.bottom());
+        h.window.simulate_mouse_move(folder.center());
+        h.window.simulate_click(folder.center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert!(app.sidebar.collapsed_projects.contains("active")));
+        let bottom = list.max_offset().y;
+        assert!(bottom > list.bounds().size.height);
+        list.set_offset(gpui::point(px(0.), -bottom));
+        h.draw();
+        assert_eq!(bounds("nav-new").unwrap(), nav);
+        h.update(|app, _, cx| app.locate_active_session(cx));
+        h.draw();
+        h.draw();
+        h.read(|app, _| assert!(!app.sidebar.collapsed_projects.contains("active")));
+        assert!(list.offset().y > -bottom);
+        assert_eq!(bounds("nav-new").unwrap(), nav);
+    }
+}
+
+#[test]
+fn clicking_a_session_title_renames_in_place_without_changing_the_prompt() {
+    use crate::actions::Overlay;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![Message::User("Review".into())],
+        );
+        let title = if zh { "审阅记录" } else { "Review notes" };
+        h.update(|this, window, cx| {
+            this.composer
+                .set_value_with_selection("draft".into(), 5..5, window, cx);
+            cx.notify();
+        });
+        h.draw();
+        let name = bounds("session-title-name").unwrap();
+        let more = bounds("session-more").unwrap();
+        assert!(name.right() <= more.left());
+        h.window.simulate_mouse_move(name.center());
+        h.draw();
+        assert!(bounds("title-fill").unwrap().contains(&name.center()));
+        h.window.simulate_click(name.center(), MouseButton::Left);
+        h.draw();
+        h.read(|this, _| assert_eq!(this.overlay, Some(Overlay::Rename(0, true))));
+        h.window.simulate_input(title);
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        h.read(|this, cx| {
+            assert!(this.overlay.is_none());
+            assert_eq!(this.sessions[0].title, title);
+            assert_eq!(this.composer.value(cx), "draft");
+        });
+        let more = bounds("session-more").unwrap().center();
+        h.window.simulate_mouse_move(more);
+        h.window.simulate_click(more, MouseButton::Left);
+        h.draw();
+        h.read(|this, _| assert!(matches!(this.overlay, Some(Overlay::SessionMore(0, _)))));
+    }
+}
 
 #[test]
 fn side_suggestion_appends_at_the_caret_and_protects_whitespace() {

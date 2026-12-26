@@ -19,8 +19,8 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    Anchor, AnyElement, Context, Div, FontWeight, Pixels, SharedString, Size, Stateful, Window,
-    div, prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Pixels, SharedString,
+    Size, Stateful, Transformation, Window, div, percentage, prelude::*, px,
 };
 
 fn heading(t: Theme, text: &'static str) -> Div {
@@ -198,12 +198,28 @@ impl Workbench {
                     }),
             );
         } else if trig.loading_icon {
+            let spinner = icon("Loading03Icon", 13., t.c("composer-muted"));
+            let spinner = if t.reduce_motion {
+                spinner.into_any_element()
+            } else {
+                spinner
+                    .with_animation(
+                        ("model-status", index),
+                        Animation::new(std::time::Duration::from_millis(900))
+                            .repeat_synced()
+                            .with_steps(24),
+                        |svg, phase| {
+                            svg.with_transformation(Transformation::rotate(percentage(phase)))
+                        },
+                    )
+                    .into_any_element()
+            };
             button = button.child(
                 row()
                     .size(px(18.))
                     .flex_shrink_0()
                     .justify_center()
-                    .child(icon("Loading03Icon", 13., t.c("composer-muted"))),
+                    .child(spinner),
             );
         } else if let Some(tone) = trig.dot {
             button = button.child(

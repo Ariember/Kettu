@@ -136,7 +136,7 @@ impl Render for Workbench {
             .overflow_hidden()
             .font(self.settings.ui_font())
             .text_size(px(t.ui))
-            .line_height(px(20.))
+            .line_height(px(20. * t.ui_scale()))
             .bg(t.c("bg-sidebar"))
             .children(self.settings.theme_background("window", t, 0.))
             .text_color(t.c("shell-row"))
@@ -260,8 +260,15 @@ impl Render for Workbench {
                 collapsed_left
             };
             let sidebar_settled_open = sidebar_surface.visible && !sidebar_surface.moving;
+            self.sidebar_glide.title_shift = if sidebar_surface.moving {
+                let closed = self.header_left_padding(true, 20.);
+                let travel = sidebar_w + 20. - collapsed_left - closed;
+                let end = if sidebar_surface.closing { 0. } else { 1. };
+                ((sidebar_surface.progress - end) * travel).round()
+            } else {
+                0.
+            };
             if sidebar_surface.visible {
-                let slide_x = -16. * (1. - sidebar_surface.progress);
                 root = root.child(
                     div()
                         .absolute()
@@ -272,18 +279,14 @@ impl Render for Workbench {
                         .when(sidebar_surface.moving, |d| {
                             d.overflow_hidden().opacity(sidebar_surface.opacity)
                         })
-                        .child(
-                            div()
-                                .when(sidebar_surface.moving, |d| d.ml(px(slide_x)))
-                                .w(px(sidebar_w))
-                                .h_full()
-                                .child(self.render_sidebar_with_chrome(
-                                    false,
-                                    sidebar_surface.moving,
-                                    window,
-                                    cx,
-                                )),
-                        )
+                        .child(div().w(px(sidebar_w)).h_full().child(
+                            self.render_sidebar_with_chrome(
+                                false,
+                                sidebar_surface.moving,
+                                window,
+                                cx,
+                            ),
+                        ))
                         .when(sidebar_surface.closing, |d| {
                             d.child(div().absolute().inset_0().occlude())
                         }),
@@ -301,10 +304,10 @@ impl Render for Workbench {
             }
             if f.content > 0. {
                 let sidebar_delta = visible_left - f.left;
-                let extra_right_wing = (-sidebar_delta).max(0.);
-                let right_wing = surface.wing + extra_right_wing;
+                let radius = crate::settings::themes::radius("radius-card", 12.);
+                let right_wing = surface.wing;
                 if right_wing > 0. {
-                    let wing_left = visible_left + f.content - 18.;
+                    let wing_left = f.left + f.content - 18.;
                     root = root.child(
                         div()
                             .absolute()
@@ -315,11 +318,13 @@ impl Render for Workbench {
                             .bg(t.c("bg-app"))
                             .border_1()
                             .border_color(t.c("border-subtle"))
-                            .rounded(px(12.)),
+                            .rounded(px(radius)),
                     );
                 }
                 let main = self.main_sheet(f.content, f.height, dock_surface, window, cx);
-                let main_clip_w = (f.content - sidebar_delta.max(0.) - surface.clip).max(0.);
+                let main_clip_w = (f.content - sidebar_delta - surface.clip).max(0.);
+                // Anchor the sheets at their final right edge. Only the mask and
+                // the narrow strip beyond their left corners follow the sidebar.
                 root = root.child(
                     div()
                         .absolute()
@@ -328,7 +333,56 @@ impl Render for Workbench {
                         .w(px(main_clip_w))
                         .h(px(f.height))
                         .overflow_hidden()
-                        .child(div().w(px(f.content)).h_full().child(main)),
+                        .when(sidebar_delta < 0., |clip| {
+                            clip.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(HEADER))
+                                    .bottom_0()
+                                    .w(px(radius - sidebar_delta))
+                                    .rounded_l(px(radius))
+                                    .border_l_1()
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .bg(t.c("bg-app")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(-sidebar_delta))
+                                .w(px(f.content))
+                                .h_full()
+                                .child(main),
+                        )
+                        .when(sidebar_delta < 0., |clip| {
+                            clip.child(
+                                div()
+                                    .absolute()
+                                    .left(px(-sidebar_delta))
+                                    .top(px(HEADER))
+                                    .bottom_0()
+                                    .w(px(radius))
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .bg(t.c("bg-app")),
+                            )
+                        })
+                        .when(sidebar_delta > 0., |clip| {
+                            clip.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(HEADER))
+                                    .bottom_0()
+                                    .w(px(1.))
+                                    .bg(t.c("border-subtle")),
+                            )
+                        }),
                 );
             }
             if let Some(pane) = surface.pane {
@@ -397,7 +451,7 @@ impl Render for Workbench {
                     .drawer_focus
                     .get_or_insert_with(|| cx.focus_handle())
                     .clone();
-                let drawer_x = -28. * (1. - drawer_surface.progress);
+                let drawer_x = -(drawer_w + 24.) * (1. - drawer_surface.progress);
                 root = root
                     .child(
                         div()
@@ -429,9 +483,9 @@ impl Render for Workbench {
                             .bottom_0()
                             .w(px(drawer_w))
                             .occlude()
-                            .opacity(drawer_surface.opacity)
                             .when(!drawer_surface.closing, |d| d.track_focus(&drawer_focus))
                             .bg(t.c("bg-sidebar"))
+                            .rounded_r(px(18.))
                             .when(top > 0., |el| {
                                 el.border_t_1()
                                     .border_r_1()
@@ -762,9 +816,10 @@ impl Workbench {
             .id("page-head")
             .h(px(HEADER))
             .flex_shrink_0()
-            .w_full()
+            .min_w_0()
             .gap(px(8.))
             .pl(px(self.header_left_padding(cornered, 20.)))
+            .ml(px(self.sidebar_glide.title_shift))
             .pr(px(12.))
             .child(
                 row()
@@ -934,20 +989,23 @@ impl Workbench {
         &self,
         index: usize,
         width: f32,
-        cornered: bool,
+        leftmost: bool,
         captioned: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
         let focused = index == self.active;
         let renaming = self.overlay == Some(crate::actions::Overlay::Rename(index, true));
         let session = &self.sessions[index];
+        let cornered = leftmost && (self.layout.collapsed || self.layout.narrow);
         let left_pad = self.header_left_padding(cornered, if width < 480. { 14. } else { 20. });
         let right_pad = header_right_padding(captioned);
         let mut head = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .gap(px(6.))
+            .when(leftmost, |d| d.ml(px(self.sidebar_glide.title_shift)))
             .pl(px(left_pad))
             .pr(px(right_pad));
         if let Some(live) = &self.live {
@@ -1016,13 +1074,86 @@ impl Workbench {
         if !session.is_draft()
             && (self.live.is_some() || self.host.as_ref().is_none_or(|h| h.ready))
         {
+            let fill = ui::motion::GlideFill::default();
+            let more_open = matches!(self.overlay, Some(crate::actions::Overlay::SessionMore(id, _)) if id == index);
+            let editable = session.live.source.origin.as_deref() != Some("bot_work")
+                && self.session_change_blocker(index).is_none();
+            let name = if renaming {
+                let measure = |text: gpui::SharedString| {
+                    let mut run = window.text_style().to_run(text.len());
+                    run.font = self.settings.ui_font();
+                    run.font.weight = FontWeight::MEDIUM;
+                    window
+                        .text_system()
+                        .shape_line(text, px(t.ui), &[run], None)
+                        .width
+                };
+                let original = measure(session.title.clone().into());
+                let editing = measure(self.query.read(cx).value());
+                div()
+                    .min_w_0()
+                    .mx(px(-4.))
+                    .w((original.max(editing) + px(10.)).max(px(36.)))
+                    .child(self.session_title_field(true, cx))
+                    .into_any_element()
+            } else {
+                let label = if session.live.regenerating() {
+                    t.tr("Regenerating title…", "正在重新生成标题…").to_owned()
+                } else {
+                    session.title.clone()
+                };
+                let tip = label.clone();
+                ui::test_target(row(), "session-title-name")
+                    .id("session-title-name")
+                    .min_w_0()
+                    .relative()
+                    .h(px(26. * t.ui_scale()))
+                    .mx(px(-4.))
+                    .px(px(4.))
+                    .rounded(px(7.))
+                    .text_color(t.c(if focused {
+                        "text-primary"
+                    } else {
+                        "shell-text"
+                    }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|s| s.text_color(t.c("shell-ink")))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(editable, |d| {
+                        d.role(gpui::Role::Button)
+                            .aria_label(t.tr("Rename session", "重命名会话"))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                            .on_hover(cx.listener(move |this, &over, _, cx| {
+                                this.hover_header(index, "session-title-name", over, cx);
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.focus_split(index, window, cx);
+                                if this.active == index
+                                    && this.session_change_blocker(index).is_none()
+                                {
+                                    this.rename_session(index, true, window, cx);
+                                }
+                            }))
+                    })
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(
+                        editable && self.header_hover == Some((index, "session-title-name")),
+                        |d| d.child(fill.target()),
+                    )
+                    .into_any_element()
+            };
             head = head
                 .children(self.session_source_link(index, width, cx))
                 .child(
                     row()
                         .id("session-title")
+                        .relative()
                         .min_w_0()
                         .gap(px(6.))
+                        .child(fill.layer(ui::motion::Fill::Title, t))
                         .cursor_pointer()
                         .when(!renaming, |d| {
                             d.on_drag(crate::split::SessionDrag(index), self.session_drag(index))
@@ -1035,30 +1166,38 @@ impl Workbench {
                             16.,
                             sidebar::agent_mark_color(session.agent, t),
                         ))
-                        .child(if renaming {
-                            self.session_title_field(true, cx)
-                        } else {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(t.c("thread-ink"))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(session.title.clone())
-                                .into_any_element()
-                        }),
+                        .child(name),
                 )
                 .child(
-                    icon_button(
-                        "session-more",
-                        "ArrowDown01Icon",
-                        t.tr("More", "更多"),
-                        t,
-                        12.,
-                    )
-                    .size(px(22.))
-                    .on_click(cx.listener(move |this, event, window, cx| {
-                        this.session_more(index, event, window, cx)
-                    })),
+                    tool_button("session-more", t.tr("More", "更多"), t)
+                        .group("session-more")
+                        .relative()
+                        .aria_expanded(more_open)
+                        .rounded(px(6.))
+                        .size(px(22. * t.ui_scale()))
+                        .when(more_open, |d| d.bg(t.c("bg-hover")))
+                        .child(
+                            icon(
+                                "ArrowDown01Icon",
+                                12.,
+                                t.c(if more_open {
+                                    "shell-ink"
+                                } else {
+                                    "shell-faint"
+                                }),
+                            )
+                            .group_hover("session-more", |s| s.text_color(t.c("shell-ink"))),
+                        )
+                        .on_hover(cx.listener(move |this, &over, _, cx| {
+                            this.hover_header(index, "session-more", over, cx);
+                        }))
+                        .when(
+                            !more_open && self.header_hover == Some((index, "session-more")),
+                            |d| d.child(fill.target()),
+                        )
+                        .on_click(cx.listener(move |this, event, window, cx| {
+                            this.session_more(index, event, window, cx)
+                        })),
                 );
         }
         head = head.child(
@@ -1088,6 +1227,14 @@ impl Workbench {
             head
         };
         head.into_any_element()
+    }
+
+    fn hover_header(&mut self, index: usize, id: &'static str, over: bool, cx: &mut Context<Self>) {
+        let key = (index, id);
+        if over || self.header_hover == Some(key) {
+            self.header_hover = over.then_some(key);
+            cx.notify();
+        }
     }
 
     pub(crate) fn session_header_tools(
@@ -1121,10 +1268,7 @@ impl Workbench {
                 .when(selected, |d| d.bg(t.c("bg-selected")))
                 .active(|s| s.bg(t.c("bg-selected")))
                 .on_hover(cx.listener(move |this, &over, _, cx| {
-                    if over || this.header_hover == Some(key) {
-                        this.header_hover = over.then_some(key);
-                        cx.notify();
-                    }
+                    this.hover_header(index, id, over, cx);
                 }))
                 .child(
                     icon(glyph, 16., t.c(ink))
@@ -1267,13 +1411,13 @@ impl Workbench {
             let top = (window.viewport_size().height.as_f32() * 0.22 - 8.)
                 .max(56.)
                 .min((height - 238.).max(0.));
-            available_height -= top + 64.;
+            available_height -= top + 34. * t.ui_scale() + 30.;
             if focused {
-                start_list_el = self.render_start_list(column, height, top, cx);
+                start_list_el = self.render_start_list(column, height, top, window, cx);
             }
-            stage = stage.pt(px(top)).gap(px(30.)).child(greeting::title(
+            stage = stage.pt(px(top)).child(greeting::title(
                 self.greetings.heading(index, &self.sessions, t, window, cx),
-                self.settings.ui_family(),
+                self.settings.ui_font(),
                 column,
                 t,
                 window,

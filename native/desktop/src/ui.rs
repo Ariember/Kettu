@@ -2,7 +2,9 @@ pub(crate) mod agents;
 mod disclosure;
 pub(crate) mod motion;
 
-pub(crate) use disclosure::{chevron, chevron_down_up, disclosure_enter, disclosure_opt};
+pub(crate) use disclosure::{
+    chevron, chevron_down_up, disclosure_enter, disclosure_opt, sidebar_fold,
+};
 
 use gpui::{
     App, AssetSource, Div, Hsla, SharedString, Svg, WindowAppearance, div, prelude::*, px, rgba,
@@ -109,6 +111,10 @@ impl AssetSource for Assets {
 pub(crate) fn register_fonts(cx: &App) -> gpui::Result<()> {
     cx.text_system().add_fonts(vec![
         Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/inter.ttf"))),
+        Cow::Borrowed(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/inter-italic.ttf"
+        ))),
         Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/manrope.ttf"))),
         Cow::Borrowed(include_bytes!(concat!(
             env!("OUT_DIR"),
@@ -118,7 +124,45 @@ pub(crate) fn register_fonts(cx: &App) -> gpui::Result<()> {
             env!("OUT_DIR"),
             "/source-serif-4.ttf"
         ))),
+        Cow::Borrowed(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/source-serif-4-italic.ttf"
+        ))),
     ])
+}
+
+#[cfg(test)]
+#[test]
+fn bundled_reading_faces_have_optical_sizes_weights_and_true_italics() {
+    use ttf_parser::{Face, Tag};
+    for (bytes, italic) in [
+        (
+            &include_bytes!(concat!(env!("OUT_DIR"), "/inter.ttf"))[..],
+            false,
+        ),
+        (
+            &include_bytes!(concat!(env!("OUT_DIR"), "/inter-italic.ttf"))[..],
+            true,
+        ),
+        (
+            &include_bytes!(concat!(env!("OUT_DIR"), "/source-serif-4.ttf"))[..],
+            false,
+        ),
+        (
+            &include_bytes!(concat!(env!("OUT_DIR"), "/source-serif-4-italic.ttf"))[..],
+            true,
+        ),
+    ] {
+        let face = Face::parse(bytes, 0).expect("bundled variable font");
+        assert_eq!(face.is_italic(), italic);
+        for tag in [b"opsz", b"wght"] {
+            assert!(
+                face.variation_axes()
+                    .into_iter()
+                    .any(|axis| axis.tag == Tag::from_bytes(tag))
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +176,10 @@ pub(crate) struct Theme {
 }
 
 impl Theme {
+    pub(crate) fn ui_scale(self) -> f32 {
+        self.ui / f32::from(crate::settings::DEFAULT_UI_SIZE)
+    }
+
     pub(crate) fn system(cx: &App) -> Self {
         Self {
             dark: matches!(
@@ -287,7 +335,7 @@ pub(crate) fn sheet(t: Theme) -> Div {
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .rounded(px(12.))
+        .rounded(px(crate::settings::themes::radius("radius-card", 12.)))
         .border_1()
         .border_color(t.c("border-subtle"))
         .bg(t.c("bg-app"))

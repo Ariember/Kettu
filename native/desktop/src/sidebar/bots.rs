@@ -298,7 +298,7 @@ impl Workbench {
             *child_ix += 1;
         }
         if let Some(body) =
-            crate::ui::disclosure_opt("live-bot-group-body", open, t, window, cx, |window, cx| {
+            crate::ui::sidebar_fold("live-bot-group-body", open, t, window, cx, |window, cx| {
                 let mut list = col().w_full();
                 if bots.is_empty() && self.live_bots.error.is_some() {
                     list = list.child(
@@ -813,7 +813,7 @@ impl Workbench {
 
         let start_ix = *bot_row_ix;
         *bot_row_ix += group_bots.len();
-        if let Some(group_body) = crate::ui::disclosure_opt(
+        if let Some(group_body) = crate::ui::sidebar_fold(
             SharedString::from(format!("live-bot-group-items:{}", group.id)),
             group_open,
             t,

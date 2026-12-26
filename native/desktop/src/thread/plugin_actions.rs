@@ -102,8 +102,7 @@ impl Workbench {
         session_ix: usize,
         msg_ix: usize,
         focused: bool,
-        hover_group: &'static str,
-        always_visible: bool,
+        actions_opacity: f32,
         make_text: impl FnOnce() -> SharedString,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -149,8 +148,7 @@ impl Workbench {
                     .id(("msg-plug-act", base_key | (ix as u64)))
                     .role(gpui::Role::Button)
                     .aria_label(aria)
-                    .opacity(if always_visible { 1.0 } else { 0.0 })
-                    .group_hover(hover_group, |s| s.opacity(1.0))
+                    .opacity(actions_opacity)
                     .when(focused, |b| {
                         b.focusable()
                             .tab_stop(true)
@@ -196,8 +194,7 @@ impl Workbench {
                 .id(("msg-plug-more", base_key | 0xfe))
                 .role(gpui::Role::Button)
                 .aria_label(more_label)
-                .opacity(if always_visible { 1.0 } else { 0.0 })
-                .group_hover(hover_group, |s| s.opacity(1.0))
+                .opacity(actions_opacity)
                 .when(focused, |b| {
                     b.focusable()
                         .tab_stop(true)

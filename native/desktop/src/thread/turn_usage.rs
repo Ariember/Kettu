@@ -481,7 +481,7 @@ pub(super) fn render_footer_tail(
     session_ix: usize,
     msg_ix: usize,
     focused: bool,
-    always_visible: bool,
+    actions_opacity: f32,
     popover_open: bool,
     subscription: bool,
     unit: TokenUnit,
@@ -528,17 +528,13 @@ pub(super) fn render_footer_tail(
         .gap(px(0.0))
         .pl(px(4.0))
         .text_size(px(11.5))
-        .text_color(t.c("thread-faint"))
-        .opacity(if always_visible || popover_open {
-            1.0
-        } else {
-            0.0
-        })
-        .group_hover("assistant-row", |s| s.opacity(1.0));
+        .text_color(t.c("thread-faint"));
 
     if let Some(text) = meta_text {
         let mut span = div()
             .id(("ast-meta", key))
+            .opacity(actions_opacity)
+            .hover(|s| s.text_color(t.c("thread-muted")))
             .min_w_0()
             .truncate()
             .child(SharedString::from(text));
@@ -547,7 +543,13 @@ pub(super) fn render_footer_tail(
         }
         tail = tail.child(span);
         if cost.is_some() {
-            tail = tail.child(div().flex_shrink_0().px(px(4.0)).child("·"));
+            tail = tail.child(
+                div()
+                    .flex_shrink_0()
+                    .opacity(actions_opacity)
+                    .px(px(4.0))
+                    .child("·"),
+            );
         }
     }
 
@@ -562,6 +564,7 @@ pub(super) fn render_footer_tail(
         tail = tail.child(
             row()
                 .id(("ast-turn-usage", key))
+                .opacity(actions_opacity)
                 .role(gpui::Role::Button)
                 .aria_label(SharedString::from(aria_label))
                 .aria_expanded(popover_open)

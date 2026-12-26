@@ -197,6 +197,7 @@ pub(crate) fn render_appearance_page(
         viewport.width.as_f32(),
         viewport.height.as_f32(),
         crate::layout::TITLE_ROW,
+        t.ui_scale(),
     )
     .content_width;
     let theme = theme_card(this, cx);

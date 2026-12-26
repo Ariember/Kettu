@@ -1444,7 +1444,7 @@ impl Workbench {
         }
 
         let target_ix = *child_ix;
-        if let Some(body) = crate::ui::disclosure_opt(
+        if let Some(body) = crate::ui::sidebar_fold(
             SharedString::from(format!("group-body:{}", group.id)),
             open,
             t,

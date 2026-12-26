@@ -75,7 +75,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn rename_session(
+    pub(super) fn rename_session(
         &mut self,
         id: usize,
         in_header: bool,
@@ -104,9 +104,9 @@ impl Workbench {
         row()
             .id("rename-session")
             .min_w_0()
-            .when(in_header, |r| r.w(px(280.)).font_weight(FontWeight::MEDIUM))
+            .when(in_header, |r| r.w_full().font_weight(FontWeight::MEDIUM))
             .when(!in_header, |r| r.flex_1())
-            .h(px(26.))
+            .h(px(if in_header { 26. * t.ui_scale() } else { 26. }))
             .px(px(3.))
             .rounded(px(7.))
             .border(px(1.5))

@@ -3,6 +3,7 @@ mod changes;
 pub(crate) use changes::working::WorkingDiff;
 pub(crate) mod find;
 mod markdown;
+mod motion;
 pub(crate) use markdown::command as reply_command;
 mod plugin_actions;
 pub(crate) mod quote;
@@ -10,6 +11,8 @@ mod selection;
 mod sticky;
 #[cfg(test)]
 mod tests;
+mod turn;
+pub(crate) use turn::{render_thinking_dots, render_working_dots};
 mod turn_usage;
 pub(crate) use turn_usage::format_full_time;
 mod waiting;
@@ -225,6 +228,7 @@ pub(crate) struct ThreadState {
     selection: Rc<RefCell<SelectionState>>,
     focus_handle: Option<FocusHandle>,
     last_active: Option<usize>,
+    entrance: Option<motion::Entrance>,
     pub(crate) code_wrap: HashSet<(usize, usize, usize)>,
     pub(super) code_fold_overrides: HashMap<(usize, usize, usize), bool>,
     pub(super) live_streamed_msgs: HashSet<(usize, usize)>,
@@ -1176,6 +1180,7 @@ impl Workbench {
         }
         if focused && self.thread.last_active != Some(session_ix) {
             self.thread.last_active = Some(session_ix);
+            self.thread.entrance = Some(motion::Entrance::Session(None));
             self.thread.clear_selection();
             self.thread.selection.borrow_mut().quoted_mark = None;
             self.thread.quote_mark_seq = self.thread.quote_mark_seq.wrapping_add(1);
@@ -1233,8 +1238,7 @@ impl Workbench {
                     d.flex().flex_col().justify_end().pb(px(28.0)).child(
                         div().w(px(content_width)).max_w_full().mx_auto().child(
                             render_turn_progress(
-                                None,
-                                running,
+                                &session.messages,
                                 waiting.then(|| self.waiting_label(session_ix)),
                                 t,
                                 &session.host_info,
@@ -1589,10 +1593,27 @@ impl Workbench {
             .then(|| list_state.viewport_bounds().size.height)
             .filter(|height| *height > px(0.));
         let tool_rows = ToolRows::default();
+        let entrance = if focused {
+            motion::Entrance::frame(&mut self.thread.entrance, t.reduce_motion, window)
+        } else {
+            None
+        };
         let list_el = list(
             list_state.clone(),
-            cx.processor(move |this, ix: usize, _window, cx| -> AnyElement {
-                this.render_thread_row(session_ix, ix, content_width, tail_viewport, &tool_rows, cx)
+            cx.processor(move |this, ix: usize, window, cx| -> AnyElement {
+                let row = this.render_thread_row(
+                    session_ix,
+                    ix,
+                    content_width,
+                    tail_viewport,
+                    &tool_rows,
+                    window,
+                    cx,
+                );
+                if let Some(frame) = &entrance {
+                    return frame.row(ix, row);
+                }
+                row
             }),
         )
         .size_full()
@@ -1660,8 +1681,16 @@ impl Workbench {
             .children(self.render_turn_usage_popover(session_ix, cx))
             .when(scrolled_up, |d| {
                 d.child(render_jump_to_latest(
-                    running,
-                    waiting,
+                    if waiting {
+                        Some(turn::Phase::Waiting)
+                    } else {
+                        running.then(|| {
+                            turn::Phase::running(
+                                &session.messages,
+                                session.host_info.thinking_tokens.is_some(),
+                            )
+                        })
+                    },
                     unseen_ended,
                     failed,
                     jump_hovered,
@@ -1696,6 +1725,7 @@ impl Workbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_thread_row(
         &mut self,
         session_ix: usize,
@@ -1703,6 +1733,7 @@ impl Workbench {
         width: f32,
         tail_viewport: Option<Pixels>,
         tool_rows: &ToolRows,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let assistant_links_md = if self.live.is_some() {
@@ -1768,8 +1799,7 @@ impl Workbench {
             let mut tail_spacer = col().w(px(width)).max_w_full().min_w_0().mx_auto();
             if running || waiting {
                 tail_spacer = tail_spacer.child(render_turn_progress(
-                    Some(msg),
-                    running,
+                    &session.messages,
                     waiting_label,
                     t,
                     &session.host_info,
@@ -1882,14 +1912,24 @@ impl Workbench {
                     self.live_settings.agents_overview.as_ref(),
                 )
             });
+        let actions = (matches!(msg, Message::User(_)) || reply_text.is_some()).then(|| {
+            motion::Actions::new(
+                session_ix,
+                msg_ix,
+                copied_msg || turn_usage_open,
+                t.reduce_motion,
+                window,
+                cx,
+            )
+        });
+        let actions_opacity = actions.as_ref().map_or(0., |a| a.opacity);
         let user_plugin_actions = match msg {
             Message::User(text) => self.render_message_plugin_actions(
                 "user",
                 session_ix,
                 msg_ix,
                 focused,
-                "user-row",
-                copied_msg,
+                actions_opacity,
                 || gpui::SharedString::from(text.clone()),
                 cx,
             ),
@@ -1901,8 +1941,7 @@ impl Workbench {
                 session_ix,
                 msg_ix,
                 focused,
-                "assistant-row",
-                copied_msg || turn_usage_open,
+                actions_opacity,
                 || reply_markdown.clone(),
                 cx,
             ),
@@ -1947,6 +1986,7 @@ impl Workbench {
         let docs = &mut track.docs;
 
         let card = cards::CardContext {
+            actions_opacity,
             review: self
                 .host
                 .as_ref()
@@ -2036,11 +2076,7 @@ impl Workbench {
                     fence_slots.as_ref(),
                     cx,
                 );
-                let mut wrapper = col()
-                    .w_full()
-                    .min_w_0()
-                    .group("assistant-row")
-                    .child(md_view);
+                let mut wrapper = col().w_full().min_w_0().child(md_view);
                 if let Some(cards) = plugin_link_cards {
                     wrapper = wrapper.child(cards);
                 }
@@ -2068,23 +2104,20 @@ impl Workbench {
                     {
                         footer = footer.child(end_tag);
                     }
-                    let turn_meta_tail = turn_meta
-                        .as_ref()
-                        .and_then(|m| {
-                            turn_usage::render_footer_tail(
-                                m,
-                                session_ix,
-                                msg_ix,
-                                focused,
-                                copied_msg,
-                                turn_usage_open,
-                                turn_subscription,
-                                self.settings.usage_token_unit,
-                                t,
-                                cx,
-                            )
-                        })
-                        .map(|el| (turn_usage_open, el));
+                    let turn_meta_tail = turn_meta.as_ref().and_then(|m| {
+                        turn_usage::render_footer_tail(
+                            m,
+                            session_ix,
+                            msg_ix,
+                            focused,
+                            actions_opacity,
+                            turn_usage_open,
+                            turn_subscription,
+                            self.settings.usage_token_unit,
+                            t,
+                            cx,
+                        )
+                    });
                     wrapper = wrapper.child(footer.child(render_assistant_footer(
                         reply_markdown,
                         archived,
@@ -2225,6 +2258,10 @@ impl Workbench {
             }
         };
 
+        let body = match actions {
+            Some(actions) => actions.area(body),
+            None => body,
+        };
         let mut row_box = col()
             .w(px(width))
             .max_w_full()
@@ -2237,8 +2274,7 @@ impl Workbench {
         if is_last {
             if running || waiting {
                 row_box = row_box.child(render_turn_progress(
-                    Some(msg),
-                    running,
+                    &session.messages,
                     waiting_label,
                     t,
                     &session.host_info,
@@ -2725,6 +2761,7 @@ impl Workbench {
                 return;
             }
             *expanded = next;
+            self.thread.entrance = next.then(|| motion::Entrance::tools(msg_ix, msg_ix));
             self.thread.manual_tools.insert((session_ix, msg_ix), next);
             if msg_ix < session.list.item_count() {
                 session.list.remeasure_items(msg_ix..(msg_ix + 1));
@@ -2768,6 +2805,7 @@ impl Workbench {
         // The button being activated disappears when its group changes.
         // Keep keyboard events routed to the thread after either transition.
         window.focus(self.thread.focus_handle.as_ref().unwrap_or(&self.focus), cx);
+        self.thread.entrance = (!collapsing).then(|| motion::Entrance::tools(run_start, run_end));
         if collapsing {
             self.anchor_range_before_collapse(run_start, run_end);
             let auto_open = !self.settings.collapse_after_turn

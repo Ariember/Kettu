@@ -16,6 +16,8 @@ pub(super) struct DescendantStats {
     pub waiting: usize,
     pub running: usize,
     pub unread: usize,
+    pub failed: bool,
+    pub interrupted: bool,
     pub has_draft: bool,
 }
 
@@ -165,6 +167,8 @@ impl SessionHierarchy {
             stats.waiting += usize::from(child.waiting);
             stats.running += usize::from(child_running);
             stats.unread += usize::from(child.unread);
+            stats.failed |= child.host_info.status == Some(crate::host::live::Status::Failed);
+            stats.interrupted |= child.host_info.interruption.is_some();
             stats.has_draft |= !child.draft.trim().is_empty();
 
             let sub = self.compute_rollup(child_id, sessions);
@@ -172,6 +176,8 @@ impl SessionHierarchy {
             stats.waiting += sub.waiting;
             stats.running += sub.running;
             stats.unread += sub.unread;
+            stats.failed |= sub.failed;
+            stats.interrupted |= sub.interrupted;
             stats.has_draft |= sub.has_draft;
         }
         self.rollup.insert(id, stats);
@@ -274,6 +280,42 @@ mod tests {
         assert_eq!(stats.unread, 1);
         assert!(stats.has_draft);
         assert!(stats.has_active());
+    }
+
+    #[test]
+    fn collapsed_row_signal_shows_only_the_highest_priority_status() {
+        use super::super::RowSignal;
+        use crate::host::live::Status;
+        let mut sessions = [
+            live_row("/a", "parent", None, false),
+            live_row("/a", "child", Some("parent"), false),
+            live_row("/a", "grandchild", Some("child"), false),
+        ];
+        sessions[0].unread = true;
+        sessions[0].host_info.status = Some(Status::Starting);
+        sessions[1].running = true;
+        sessions[2].host_info.status = Some(Status::Failed);
+        sessions[2].host_info.interruption = Some(Default::default());
+        sessions[2].waiting = true;
+        let signal = |sessions: &[Session]| {
+            let tree = SessionHierarchy::build(sessions, &[0, 1, 2]);
+            RowSignal::for_session(&sessions[0], tree.stats_of(0), Some((42, true)))
+        };
+        assert_eq!(signal(&sessions), Some(RowSignal::Waiting));
+        sessions[2].waiting = false;
+        assert_eq!(signal(&sessions), Some(RowSignal::Failed));
+        sessions[2].host_info.status = None;
+        assert_eq!(signal(&sessions), Some(RowSignal::Running));
+        sessions[1].running = false;
+        assert_eq!(signal(&sessions), Some(RowSignal::Interrupted));
+        sessions[2].host_info.interruption = None;
+        assert_eq!(signal(&sessions), Some(RowSignal::Starting));
+        sessions[0].host_info.status = None;
+        assert_eq!(signal(&sessions), Some(RowSignal::Cache(42, true)));
+        assert_eq!(
+            RowSignal::for_session(&sessions[0], Default::default(), None),
+            Some(RowSignal::Unread)
+        );
     }
 
     #[test]

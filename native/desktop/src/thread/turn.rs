@@ -1,0 +1,329 @@
+//! The status line and jump button share a phase, including overlapping tools.
+use crate::{Message, shell::glide::bezier, ui::Theme};
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, Bounds, Hsla, IntoElement, ParentElement as _,
+    SharedString, Styled as _, canvas, div, fill, point, px, size,
+};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Phase {
+    Working,
+    Thinking,
+    Writing,
+    Execute(usize),
+    Read(usize),
+    Edit(usize),
+    Fetch(usize),
+    Search,
+    Deck,
+    Waiting,
+}
+
+impl Phase {
+    pub(super) fn running(messages: &[Message], estimating_thought: bool) -> Self {
+        let mut phase = None;
+        let mut count = 0;
+        for msg in messages.iter().rev().take(64) {
+            let Message::Tool {
+                info: Some(info), ..
+            } = msg
+            else {
+                break;
+            };
+            if !matches!(info.status.as_str(), "pending" | "in_progress") {
+                continue;
+            }
+            let kind = match info.kind.as_str() {
+                "delete" | "move" => "edit",
+                kind => kind,
+            };
+            if *phase.get_or_insert(kind) == kind {
+                count += 1;
+            }
+        }
+        match phase {
+            Some("read") => Self::Read(count),
+            Some("edit") => Self::Edit(count),
+            Some("execute") => Self::Execute(count),
+            Some("search") => Self::Search,
+            Some("fetch") => Self::Fetch(count),
+            Some(_) => Self::Working,
+            None if estimating_thought => Self::Thinking,
+            None => match messages.last() {
+                Some(Message::Assistant(_)) => Self::Writing,
+                Some(Message::Tool {
+                    title, info: None, ..
+                }) if super::cards::is_thought_title(title) => Self::Thinking,
+                Some(Message::Deck) => Self::Deck,
+                _ => Self::Working,
+            },
+        }
+    }
+
+    pub(super) fn label(self, t: Theme) -> SharedString {
+        match self {
+            Self::Execute(n) if t.zh => format!("正在运行 {n} 条命令").into(),
+            Self::Read(n) if t.zh => format!("正在读取 {n} 个文件").into(),
+            Self::Edit(n) if t.zh => format!("正在编辑 {n} 个文件").into(),
+            Self::Fetch(n) if t.zh => format!("正在获取 {n} 个网页").into(),
+            Self::Execute(1) => "Running a command".into(),
+            Self::Read(1) => "Reading a file".into(),
+            Self::Edit(1) => "Editing a file".into(),
+            Self::Fetch(1) => "Fetching a page".into(),
+            Self::Execute(n) => format!("Running {n} commands").into(),
+            Self::Read(n) => format!("Reading {n} files").into(),
+            Self::Edit(n) => format!("Editing {n} files").into(),
+            Self::Fetch(n) => format!("Fetching {n} pages").into(),
+            Self::Search => t.tr("Searching", "正在搜索").into(),
+            Self::Thinking => t.tr("Thinking", "正在思考").into(),
+            Self::Writing => t.tr("Writing", "正在回复").into(),
+            Self::Deck => t.tr("Updating deck", "正在更新演示文稿").into(),
+            Self::Working => t.tr("Working", "处理中").into(),
+            Self::Waiting => t.tr("Waiting for input", "等待回复").into(),
+        }
+    }
+
+    fn period_ms(self) -> u64 {
+        match self {
+            Self::Thinking => 2000,
+            Self::Writing => 1800,
+            Self::Read(_) => 1500,
+            Self::Edit(_) | Self::Waiting => 1400,
+            Self::Fetch(_) => 1200,
+            Self::Search => 1600,
+            _ => 960,
+        }
+    }
+
+    // Match the upstream turn-dot-patterns.ts timing on the shared 60 ms beat.
+    fn opacity(self, cell: usize, phase: f32) -> f32 {
+        const RING: [usize; 9] = [0, 1, 2, 7, 0, 3, 6, 5, 4];
+        const TWINKLE: [f32; 9] = [0., 0.53, 0.21, 0.78, 0.37, 0.91, 0.12, 0.66, 0.45];
+        let x = (cell % 3) as f32;
+        let y = (cell / 3) as f32;
+        let ease = |p: f32| bezier(p.clamp(0., 1.), [0.42, 0., 0.58, 1.]);
+        let trail = |start: f32| 1. - ((phase - start).rem_euclid(1.) / 0.4).min(1.);
+        let level = match self {
+            Self::Thinking => ease(1. - ((phase + TWINKLE[cell]).fract() - 0.15).abs() / 0.15),
+            Self::Writing => {
+                let p = (phase - cell as f32 * 0.05).rem_euclid(1.);
+                ((0.62 - p) / 0.07).clamp(0., 1.)
+            }
+            Self::Read(_) => trail((y * 1.2 + x * 0.3) / 3.6),
+            Self::Fetch(_) => trail((x - 1.).hypot(y - 1.) / 2.6),
+            Self::Edit(_) => ease(1. - (2. * (phase + (cell % 2) as f32 * 0.5).fract() - 1.).abs()),
+            Self::Search => {
+                let stops = if x == 1. {
+                    [0.22, 0.36, 1., 0.36, 0.22, 0.36, 1., 0.36, 0.22]
+                } else {
+                    [1., 0.74, 0.22, 0.22, 0.22, 0.22, 0.22, 0.74, 1.]
+                };
+                let step = (phase - if x == 2. { 0.5 } else { 0. }).rem_euclid(1.) * 8.;
+                let i = (step as usize).min(7);
+                return stops[i] + (stops[i + 1] - stops[i]) * (step - i as f32);
+            }
+            Self::Waiting if cell == 4 => 1.,
+            Self::Waiting => 0.,
+            _ if cell == 4 => 0.,
+            _ => trail(RING[cell] as f32 / 8.),
+        };
+        (22. + 78. * level).round() / 100.
+    }
+
+    pub(super) fn dots(
+        self,
+        id: impl Into<gpui::ElementId>,
+        t: Theme,
+        edge: f32,
+        color: Hsla,
+    ) -> AnyElement {
+        let grid = move |phase: f32| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let jump = edge == 16.;
+                    let step = if jump { 5. } else { edge / 3. };
+                    for i in 0..9 {
+                        let pulse = i == 4 && self == Self::Waiting;
+                        let alpha = if t.reduce_motion && !pulse {
+                            0.22
+                        } else {
+                            self.opacity(i, phase)
+                        };
+                        let beat = if pulse {
+                            1. - (2. * phase - 1.).abs()
+                        } else {
+                            0.
+                        };
+                        let diameter = px(if jump {
+                            3.2 * (1. + 0.45 * beat)
+                        } else {
+                            step * 0.7
+                        });
+                        let offset =
+                            |v: usize| px(edge / 2. + step * (v as f32 - 1.)) - diameter / 2.;
+                        let origin = bounds.origin + point(offset(i % 3), offset(i / 3));
+                        let dot = Bounds::new(origin, size(diameter, diameter));
+                        window.paint_quad(
+                            fill(dot, color.opacity(alpha)).corner_radii(diameter / 2.),
+                        );
+                    }
+                },
+            )
+            .size_full()
+        };
+        let base = div().size(px(edge)).flex_none();
+        if t.reduce_motion {
+            return base.child(grid(0.)).into_any_element();
+        }
+        // Three cycles keep periods such as 1400 ms exact without drifting off beat.
+        let beat = if self == Self::Waiting { 50 } else { 60 };
+        let cycles = if self.period_ms().is_multiple_of(beat) {
+            1
+        } else {
+            3
+        };
+        let duration = self.period_ms() * cycles;
+        base.with_animation(
+            id,
+            Animation::new(Duration::from_millis(duration))
+                .repeat_synced()
+                .with_steps((duration / beat) as usize),
+            move |el, p| el.child(grid((p * cycles as f32).fract())),
+        )
+        .into_any_element()
+    }
+}
+
+// Status text is short and localized. Sample on the dot beat rather than
+// scheduling a separate continuous shimmer for the entire workbench.
+pub(super) fn glint(label: SharedString, t: Theme) -> AnyElement {
+    shimmer(label, "thread-status-shimmer", 1620, 27, t)
+}
+
+pub(super) fn tool_label(label: SharedString, running: bool, index: usize, t: Theme) -> AnyElement {
+    // A tool may supply a long command as its name. Keep glints to short labels.
+    if !running || t.reduce_motion || label.len() > 96 {
+        return label.into_any_element();
+    }
+    shimmer(label, ("tool-glint", index), 1400, 28, t)
+}
+
+fn shimmer(
+    label: SharedString,
+    id: impl Into<gpui::ElementId>,
+    ms: u64,
+    steps: usize,
+    t: Theme,
+) -> AnyElement {
+    let base = t.c("thread-muted");
+    let shine = t.c("thread-shimmer");
+    let count = label.chars().count().max(1) as f32;
+    div()
+        .min_w_0()
+        .truncate()
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(ms))
+                .repeat_synced()
+                .with_steps(steps),
+            move |el, progress| {
+                let centre = 2. * progress - 0.5;
+                let highlights =
+                    label
+                        .char_indices()
+                        .enumerate()
+                        .filter_map(|(i, (offset, ch))| {
+                            let distance = ((i as f32 + 0.5) / count - centre).abs();
+                            let alpha = 1. - distance / 0.36;
+                            (alpha > 0.).then(|| {
+                                (
+                                    offset..offset + ch.len_utf8(),
+                                    gpui::HighlightStyle {
+                                        color: Some(crate::pages::kit::mix(base, shine, alpha)),
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                        });
+                el.child(gpui::StyledText::new(label.clone()).with_highlights(highlights))
+            },
+        )
+        .into_any_element()
+}
+
+pub(crate) fn render_working_dots(
+    id: impl Into<gpui::ElementId>,
+    t: Theme,
+    edge: f32,
+    color: Hsla,
+) -> AnyElement {
+    Phase::Working.dots(id, t, edge, color)
+}
+
+pub(crate) fn render_thinking_dots(
+    id: impl Into<gpui::ElementId>,
+    t: Theme,
+    edge: f32,
+    color: Hsla,
+) -> AnyElement {
+    Phase::Thinking.dots(id, t, edge, color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_dots_travel_clockwise_with_a_dim_centre_and_fading_tail() {
+        for (step, cell) in [0, 1, 2, 5, 8, 7, 6, 3].into_iter().enumerate() {
+            let phase = step as f32 / 8.;
+            assert_eq!(Phase::Working.opacity(cell, phase), 1.);
+            assert_eq!(Phase::Working.opacity(4, phase), 0.22);
+        }
+        assert_eq!(Phase::Working.opacity(3, 0.), 0.76);
+        assert_eq!(Phase::Working.opacity(0, 0.5), 0.22);
+    }
+
+    #[test]
+    fn phase_patterns_keep_their_distinct_peaks() {
+        assert_eq!(Phase::Thinking.opacity(0, 0.15), 1.);
+        assert_eq!(Phase::Read(1).opacity(3, 1.2 / 3.6), 1.);
+        assert_eq!(Phase::Edit(1).opacity(0, 0.5), 1.);
+        assert_eq!(Phase::Edit(1).opacity(1, 0.5), 0.22);
+        assert_eq!(Phase::Search.opacity(1, 0.25), 1.);
+        assert_eq!(Phase::Search.opacity(2, 0.5), 1.);
+        assert_eq!(Phase::Fetch(1).opacity(4, 0.), 1.);
+        assert_eq!(Phase::Writing.opacity(8, 0.4), 1.);
+        assert_eq!(Phase::Waiting.opacity(4, 0.5), 1.);
+    }
+
+    #[test]
+    fn phases_follow_live_work_without_counting_completed_or_previous_steps() {
+        let tool = |kind: &str, status: &str| Message::Tool {
+            title: String::new(),
+            body: String::new(),
+            expanded: false,
+            info: Some(std::sync::Arc::new(crate::session::ToolInfo {
+                kind: kind.to_owned(),
+                status: status.to_owned(),
+                path: None,
+                changes: vec![],
+                review: None,
+            })),
+        };
+        let mut messages = vec![tool("edit", "pending"), Message::User("go".into())];
+        assert_eq!(Phase::running(&messages, false), Phase::Working);
+        assert_eq!(Phase::running(&messages, true), Phase::Thinking);
+        messages.extend([
+            tool("edit", "in_progress"),
+            tool("read", "in_progress"),
+            tool("delete", "pending"),
+            tool("move", "completed"),
+        ]);
+        assert_eq!(Phase::running(&messages, false), Phase::Edit(2));
+        messages.push(Message::Assistant("hi".into()));
+        assert_eq!(Phase::running(&messages, false), Phase::Writing);
+    }
+}
