@@ -1901,6 +1901,56 @@ export async function verifyLiveFiles(FilesService) {
       assert.deepEqual(diffRes.encoding, { before: 'utf-8', after: 'utf-8', chosen: null })
       assert(!JSON.stringify(diffRes).includes('private-host-field'))
       await assert.rejects(extSend('diff', { path: '.env.local' }), blocked)
+      diffPayload.oldText = undefined
+      await assert.rejects(extSend('diff', { path: 'src/a.ts' }), { code: 'request_failed' })
+
+      const prefix = 'same\r\n'.repeat(10_000)
+      diffPayload = {
+        path: 'src/a.ts',
+        oldText: prefix + 'old\r\nend',
+        newText: prefix.replaceAll('\r\n', '\n') + 'new\u202e\nend\n',
+        binary: false,
+        tooLarge: false,
+      }
+      const sparse = await extSend('diff', { path: 'src/a.ts' })
+      assert.equal(sparse.hunks.length, 1)
+      assert.deepEqual(sparse.hunks[0], {
+        oldStart: 9998,
+        oldLines: 5,
+        newStart: 9998,
+        newLines: 5,
+        lines: [
+          ...[9998, 9999, 10000].map((n) => ({
+            kind: 'context',
+            oldLine: n,
+            newLine: n,
+            text: 'same',
+          })),
+          { kind: 'remove', oldLine: 10001, newLine: null, text: 'old' },
+          { kind: 'add', oldLine: null, newLine: 10001, text: 'new' },
+          { kind: 'context', oldLine: 10002, newLine: 10002, text: 'end' },
+        ],
+      })
+      assert.equal(sparse.truncated, false)
+      diffPayload.oldText = null
+      diffPayload.newText = 'insert\n'.repeat(2_500)
+      const inserted = await extSend('diff', { path: 'src/a.ts' })
+      assert.equal(inserted.additions, 2500)
+      assert.equal(inserted.deletions, 0)
+      assert.equal(inserted.hunks[0].lines.length, 2000)
+      assert.equal(inserted.hunks[0].oldStart, 0)
+      assert.equal(inserted.truncated, true)
+      diffPayload.newText = 'small\n' + '界'.repeat(175_000)
+      const bounded = await extSend('diff', { path: 'src/a.ts' })
+      assert.equal(bounded.additions, 2)
+      assert.equal(bounded.truncated, true)
+      assert.equal(bounded.hunks[0].newLines, 1)
+      diffPayload.newText = 'insert\n'.repeat(20_001)
+      assert.deepEqual(await extSend('diff', { path: 'src/a.ts' }), {
+        kind: 'too-large',
+        path: 'src/a.ts',
+        reason: 'diff-too-large',
+      })
 
       diffPayload = {
         path: 'src/a.ts',
@@ -3205,9 +3255,11 @@ export async function verifyLiveFiles(FilesService) {
 if (import.meta.main) {
   // Keep the module runner alive for the on-demand Office imports.
   const { createServer } = await import('vite')
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
   const server = await createServer({
     root: import.meta.dirname,
     configFile: false,
+    define: await testKernelDefines(),
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
     server: { middlewareMode: true, watch: null, hmr: false },

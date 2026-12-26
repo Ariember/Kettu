@@ -9,6 +9,7 @@ mod edits;
 mod entry_codec;
 mod exec;
 mod export_write;
+mod file_diff;
 mod file_io;
 mod file_list;
 mod files;
@@ -63,6 +64,7 @@ pub use export_write::{
     ExportWriteCancel, NativeExportStream, copy_export_file_atomic, create_export_write_cancel,
     open_export_stream, write_export_file_atomic,
 };
+pub use file_diff::file_diff_preview;
 pub use file_io::{
     file_io_commit_rename, file_io_create, file_io_delete, file_io_execute_copy,
     file_io_execute_move, file_io_file_stamp, file_io_inspect_file, file_io_locate,

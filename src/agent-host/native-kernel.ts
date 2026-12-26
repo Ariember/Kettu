@@ -97,6 +97,13 @@ export interface HostKernel
   compactEdit(before: string, after: string): Promise<string | null>
   compactEditSync(before: string, after: string, options?: CompactDiffOptions): string | null
   diffCounts(before: string, after: string): { added: number; removed: number } | null
+  fileDiffPreview(
+    before: string,
+    after: string,
+    context: number,
+    maxHunks: number,
+    maxLines: number,
+  ): Promise<string | null>
   spawnPty(
     file: string,
     args: string[],

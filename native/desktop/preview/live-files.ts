@@ -6,7 +6,6 @@ import nodePath from 'node:path'
 import { platform, stderr } from 'node:process'
 import type { HostEvent, Project } from '@shared/agent-host'
 import { ATTACHMENT_BYTES, EMBED_BYTES, MEDIA_EMBED_BYTES } from '@shared/attachments'
-import { diffLinesMyers } from '@shared/diff-hunks'
 import {
   FILE_MATCH_CHARS,
   FILE_READ_LIMIT,
@@ -43,6 +42,7 @@ import {
   type TextEncoding,
 } from '@shared/text-encoding'
 import { modelImageType } from '../../../src/agent-host/attachments'
+import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { isInside, samePath } from '../../../src/agent-host/paths'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
@@ -308,6 +308,13 @@ interface WireDiffHunk {
   lines: WireDiffLine[]
 }
 
+interface FileDiffPreview {
+  additions: number
+  deletions: number
+  hunks: Omit<WireDiffLine, 'kind'>[][]
+  truncated: boolean
+}
+
 function sanitizeDiffLineText(raw: string): string {
   return redactLogText(
     raw
@@ -316,14 +323,6 @@ function sanitizeDiffLineText(raw: string): string {
       .replace(/[\u202a-\u202e\u2066-\u2069]/gu, '')
       .replace(/\p{Cs}/gu, '\uFFFD'),
   )
-}
-
-function splitDiffLines(text: string): string[] {
-  if (text.length === 0) return []
-  const normalized = text.replace(/\r\n/g, '\n')
-  const lines = normalized.split('\n')
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-  return lines
 }
 
 function parseUnifiedPatch(patch: string): {
@@ -390,7 +389,7 @@ function parseUnifiedPatch(patch: string): {
   return { hunks, additions, deletions, truncated }
 }
 
-function buildFileDiffView(
+async function buildFileDiffView(
   diff: FileDiff,
   path: string,
   oldPath: string | null,
@@ -423,90 +422,47 @@ function buildFileDiffView(
         : 'file-too-large'
     return { kind: 'too-large' as const, path, reason }
   }
+  if (
+    (diff.oldText !== null && typeof diff.oldText !== 'string') ||
+    (diff.newText !== null && typeof diff.newText !== 'string')
+  ) {
+    throw new PreviewError('request_failed')
+  }
   const before = diff.oldText ?? ''
   const after = diff.newText ?? ''
   if (diff.oldText !== null && diff.newText !== null && before === after) {
     return { kind: 'same' as const, path, ...encodingPart }
   }
-  const oldLines = splitDiffLines(before)
-  const newLines = splitDiffLines(after)
-  const ops = diffLinesMyers(oldLines, newLines)
-  if (ops === null) {
+  const encoded = await hostKernel().fileDiffPreview(
+    before,
+    after,
+    DIFF_CONTEXT_LINES,
+    MAX_DIFF_HUNKS,
+    MAX_DIFF_LINES,
+  )
+  if (encoded === null) {
     return { kind: 'too-large' as const, path, reason: 'diff-too-large' as const }
   }
-  const entries: WireDiffLine[] = []
-  let oldNum = 1
-  let newNum = 1
-  let additions = 0
-  let deletions = 0
-  for (const op of ops) {
-    if (op.type === 'equal') {
-      entries.push({
-        kind: 'context',
-        oldLine: oldNum,
-        newLine: newNum,
-        text: sanitizeDiffLineText(op.line),
-      })
-      oldNum += 1
-      newNum += 1
-    } else if (op.type === 'delete') {
-      deletions += 1
-      entries.push({
-        kind: 'remove',
-        oldLine: oldNum,
-        newLine: null,
-        text: sanitizeDiffLineText(op.line),
-      })
-      oldNum += 1
-    } else {
-      additions += 1
-      entries.push({
-        kind: 'add',
-        oldLine: null,
-        newLine: newNum,
-        text: sanitizeDiffLineText(op.line),
-      })
-      newNum += 1
-    }
-  }
-  const changedIndices: number[] = []
-  for (let i = 0; i < entries.length; i += 1) {
-    if (entries[i]!.kind !== 'context') changedIndices.push(i)
-  }
-  if (changedIndices.length === 0) {
-    return { kind: 'same' as const, path }
-  }
-  const ranges: Array<[number, number]> = []
-  for (const idx of changedIndices) {
-    const start = Math.max(0, idx - DIFF_CONTEXT_LINES)
-    const end = Math.min(entries.length - 1, idx + DIFF_CONTEXT_LINES)
-    const prev = ranges[ranges.length - 1]
-    if (prev && start <= prev[1] + 1) {
-      prev[1] = Math.max(prev[1], end)
-    } else {
-      ranges.push([start, end])
-    }
-  }
+  const preview = JSON.parse(encoded) as FileDiffPreview
+  const { additions, deletions } = preview
+  if (!additions && !deletions) return { kind: 'same' as const, path, ...encodingPart }
+
+  // The byte budget applies to the sanitized text that actually crosses the pipe.
   const hunks: WireDiffHunk[] = []
-  let totalLines = 0
   let totalBytes = 0
   let truncated = false
-  for (const [start, end] of ranges) {
-    if (hunks.length >= MAX_DIFF_HUNKS) {
-      truncated = true
-      break
-    }
-    const slice = entries.slice(start, end + 1)
+  for (const lines of preview.hunks) {
     const kept: WireDiffLine[] = []
-    for (const line of slice) {
-      const cost = Buffer.byteLength(line.text, 'utf8') + 24
-      if (totalLines >= MAX_DIFF_LINES || totalBytes + cost > MAX_DIFF_BYTES) {
+    for (const { oldLine, newLine, text: raw } of lines) {
+      const text = sanitizeDiffLineText(raw)
+      const cost = Buffer.byteLength(text, 'utf8') + 24
+      if (totalBytes + cost > MAX_DIFF_BYTES) {
         truncated = true
         break
       }
-      totalLines += 1
       totalBytes += cost
-      kept.push(line)
+      const kind = oldLine === null ? 'add' : newLine === null ? 'remove' : 'context'
+      kept.push({ kind, oldLine, newLine, text })
     }
     if (kept.length === 0) break
     let hunkOldStart = 0
@@ -541,7 +497,7 @@ function buildFileDiffView(
     additions,
     deletions,
     hunks,
-    truncated,
+    truncated: truncated || preview.truncated,
     ...encodingPart,
   }
 }
@@ -2867,7 +2823,12 @@ export class FilesService {
           if (!diff || typeof diff !== 'object' || diff.path !== path) {
             throw new PreviewError('request_failed')
           }
-          return buildFileDiffView(diff, path, oldPath, ref)
+          const view = await buildFileDiffView(diff, path, oldPath, ref)
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          return view
         }
         case 'fileHistory': {
           optionalFields(body, ['path'], ['limit', 'skip', 'root'])
