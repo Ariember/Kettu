@@ -2205,12 +2205,8 @@ export class FilesService {
         }
       }
       if (loaded.kind === 'bytes') {
-        try {
-          const office = await extractOfficePreview(grant.mimeType, loaded.bytes)
-          if (office) return office
-        } catch {
-          // Malformed Office archive falls back safely to document card.
-        }
+        const office = await extractOfficePreview(grant.mimeType, loaded.bytes)
+        if (office) return office
       }
       return {
         kind: 'media' as const,
@@ -3322,11 +3318,7 @@ export class FilesService {
                 sessionId,
               )
               if (loaded.kind === 'bytes') {
-                try {
-                  preview = await extractOfficePreview(grant.mimeType, loaded.bytes)
-                } catch {
-                  preview = null
-                }
+                preview = await extractOfficePreview(grant.mimeType, loaded.bytes)
               }
             }
           }

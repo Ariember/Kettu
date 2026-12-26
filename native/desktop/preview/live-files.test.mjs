@@ -76,6 +76,61 @@ function grantVersion(bytes, mtimeMs = 1000, ctimeMs = 1000) {
   return `${bytes.length}:${mtimeMs}:${ctimeMs}:${hash}`
 }
 
+async function verifyOfficeFailure(
+  FilesService,
+  extension,
+  bytes,
+  { readerUnavailable = false } = {},
+) {
+  const project = 'E:\\project'
+  const mimeType = {
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  }[extension]
+  const grant = { kind: 'document', mimeType, size: bytes.length, tooLarge: false }
+  const service = new FilesService(
+    {
+      workspace: () => project,
+      session: () => 'session',
+      port: {
+        async request(method, params) {
+          if (method === 'files.read') return { kind: 'media', path: params.path, grant }
+          if (method === 'media.open') return { kind: 'granted', grant }
+          assert.fail('Unexpected Office preview call')
+        },
+      },
+    },
+    { allowLocalFileActions: true, readBytes: async () => ({ kind: 'bytes', bytes }) },
+  )
+  let token = 0
+  const send = (action) =>
+    service.handle(1, ++token, { project, action, path: `report.${extension}` })
+  try {
+    if (readerUnavailable) {
+      for (const action of ['preview', 'mediaOpen']) {
+        await assert.rejects(send(action), {
+          name: 'PreviewError',
+          code: 'request_failed',
+          message: 'request_failed',
+        })
+      }
+    } else {
+      assert.deepEqual(await send('preview'), {
+        kind: 'media',
+        mediaKind: 'document',
+        mimeType,
+        size: bytes.length,
+        tooLarge: false,
+        reason: 'unsupported',
+      })
+      assert.deepEqual(await send('mediaOpen'), { status: 'granted', grant })
+    }
+  } finally {
+    await service.close()
+  }
+}
+
 export async function verifyLiveFiles(FilesService) {
   const project = 'E:\\project'
   const version = 'a'.repeat(64)
@@ -2176,6 +2231,15 @@ export async function verifyLiveFiles(FilesService) {
     const { deflateSync } = await import('node:zlib')
     const { default: JSZip } = await import('jszip')
     const excelMod = await import('exceljs')
+    // A truncated ZIP and a DOCX without its document part are content errors.
+    const truncated = Buffer.from('PK\x03\x04broken')
+    await verifyOfficeFailure(FilesService, 'xlsx', truncated)
+    await verifyOfficeFailure(FilesService, 'pptx', truncated)
+    await verifyOfficeFailure(
+      FilesService,
+      'docx',
+      await new JSZip().generateAsync({ type: 'nodebuffer' }),
+    )
     const WorkbookCtor = excelMod.Workbook ?? excelMod.default.Workbook
     const richRoot = await mkdtemp(path.join(tmpdir(), 'kettu-live-files-rich-'))
     const outsideDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-files-out2-'))
@@ -3274,7 +3338,7 @@ if (import.meta.main) {
   // Keep the module runner alive for the on-demand Office imports.
   const { createServer } = await import('vite')
   const { testKernelDefines } = await import('../../host-kernel/build.mjs')
-  const server = await createServer({
+  const config = {
     root: import.meta.dirname,
     configFile: false,
     define: await testKernelDefines(),
@@ -3283,7 +3347,44 @@ if (import.meta.main) {
     server: { middlewareMode: true, watch: null, hmr: false },
     optimizeDeps: { noDiscovery: true },
     appType: 'custom',
-  })
+  }
+  const { default: JSZip } = await import('jszip')
+  const archive = await new JSZip().generateAsync({ type: 'nodebuffer' })
+  // Leave JSZip available in the first run so the additional Word reader is reached.
+  for (const readers of [['exceljs', 'mammoth'], ['jszip']]) {
+    const loaded = new Set()
+    const missing = await createServer({
+      ...config,
+      ssr: { noExternal: readers },
+      plugins: [
+        {
+          name: 'missing-office-reader',
+          enforce: 'pre',
+          resolveId(id) {
+            if (readers.includes(id)) return `\0missing:${id}`
+          },
+          load(id) {
+            if (!id.startsWith('\0missing:')) return
+            loaded.add(id.slice('\0missing:'.length))
+            return 'throw new Error("private-reader-path"); export default null'
+          },
+        },
+      ],
+    })
+    try {
+      const { FilesService } = await missing.ssrLoadModule(
+        path.join(import.meta.dirname, 'live-files.ts'),
+      )
+      assert.equal(loaded.size, 0, 'Office readers must stay unloaded during startup')
+      for (const extension of readers.includes('jszip') ? ['docx', 'pptx'] : ['xlsx', 'docx']) {
+        await verifyOfficeFailure(FilesService, extension, archive, { readerUnavailable: true })
+      }
+      assert.deepEqual(loaded, new Set(readers))
+    } finally {
+      await missing.close()
+    }
+  }
+  const server = await createServer(config)
   try {
     const module = await server.ssrLoadModule(path.join(import.meta.dirname, 'live-files.ts'))
     await verifyLiveFiles(module.FilesService)

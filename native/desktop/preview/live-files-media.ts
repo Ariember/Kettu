@@ -6,6 +6,7 @@ import { inflateSync } from 'node:zlib'
 import { MEDIA_EMBED_BYTES } from '@shared/attachments'
 import { redactLogText } from '@shared/log/process-log'
 import { DOCX_TYPE, OFFICE_PREVIEW_LIMIT, PPTX_TYPE, XLSX_TYPE } from '@shared/media'
+import { PreviewError } from './protocol'
 
 export const AUDIO_PREVIEW_LIMIT = MEDIA_EMBED_BYTES // 10 MB
 export const PDF_PREVIEW_LIMIT = OFFICE_PREVIEW_LIMIT // 25 MB
@@ -199,9 +200,13 @@ function headingLevelOfStyle(pXml: string): number {
   return 0
 }
 
+function readerUnavailable(): never {
+  throw new PreviewError('request_failed')
+}
+
 export async function extractDocxPreview(bytes: Buffer): Promise<OfficeDocxPreviewWire | null> {
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
-  const { default: JSZip } = await import('jszip')
+  const { default: JSZip } = await import('jszip').catch(readerUnavailable)
   const zip = await JSZip.loadAsync(bytes)
   const docXml = await readBoundedZipXml(zip, 'word/document.xml')
   const blocks: DocxBlockWire[] = []
@@ -270,22 +275,18 @@ export async function extractDocxPreview(bytes: Buffer): Promise<OfficeDocxPrevi
   }
 
   if (blocks.length === 0 && tables.length === 0) {
-    const { default: mammoth } = await import('mammoth')
-    try {
-      const extracted = await mammoth.extractRawText({ buffer: bytes })
-      for (const line of extracted.value.split(/\r?\n/)) {
-        const text = cleanText(line, 4000)
-        if (!text) continue
-        const cost = Buffer.byteLength(text, 'utf8') + 16
-        if (blocks.length >= MAX_DOCX_BLOCKS || cost > remainingBytes) {
-          truncated = true
-          break
-        }
-        remainingBytes -= cost
-        blocks.push({ heading: 0, text })
+    const { default: mammoth } = await import('mammoth').catch(readerUnavailable)
+    const extracted = await mammoth.extractRawText({ buffer: bytes })
+    for (const line of extracted.value.split(/\r?\n/)) {
+      const text = cleanText(line, 4000)
+      if (!text) continue
+      const cost = Buffer.byteLength(text, 'utf8') + 16
+      if (blocks.length >= MAX_DOCX_BLOCKS || cost > remainingBytes) {
+        truncated = true
+        break
       }
-    } catch {
-      // Keep empty result if mammoth also cannot extract text.
+      remainingBytes -= cost
+      blocks.push({ heading: 0, text })
     }
   }
 
@@ -333,7 +334,7 @@ function formatExcelCell(value: unknown): string {
 
 export async function extractXlsxPreview(bytes: Buffer): Promise<OfficeXlsxPreviewWire | null> {
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
-  const { default: ExcelJS } = await import('exceljs')
+  const { default: ExcelJS } = await import('exceljs').catch(readerUnavailable)
   const workbook = new ExcelJS.Workbook()
   await workbook.xlsx.load(
     bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
@@ -440,7 +441,7 @@ function extractDrawingTextBlocks(xml: string): { title: string | null; blocks: 
 
 export async function extractPptxPreview(bytes: Buffer): Promise<OfficePptxPreviewWire | null> {
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
-  const { default: JSZip } = await import('jszip')
+  const { default: JSZip } = await import('jszip').catch(readerUnavailable)
   const zip = await JSZip.loadAsync(bytes)
   const slideEntries: Array<{ num: number; path: string }> = []
   zip.forEach((relPath, entry) => {
@@ -995,14 +996,20 @@ export async function extractOfficePreview(
   bytes: Buffer,
 ): Promise<OfficePreviewWire | null> {
   if (bytes.length > OFFICE_PREVIEW_LIMIT) return null
-  switch (mimeType) {
-    case DOCX_TYPE:
-      return await extractDocxPreview(bytes)
-    case XLSX_TYPE:
-      return await extractXlsxPreview(bytes)
-    case PPTX_TYPE:
-      return await extractPptxPreview(bytes)
-    default:
-      return null
+  try {
+    switch (mimeType) {
+      case DOCX_TYPE:
+        return await extractDocxPreview(bytes)
+      case XLSX_TYPE:
+        return await extractXlsxPreview(bytes)
+      case PPTX_TYPE:
+        return await extractPptxPreview(bytes)
+      default:
+        return null
+    }
+  } catch (error) {
+    if (error instanceof PreviewError) throw error
+    // Malformed Office archives fall back to the document card.
+    return null
   }
 }
