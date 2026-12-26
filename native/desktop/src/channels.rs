@@ -313,21 +313,17 @@ fn side_placeholder(has_messages: bool, session_running: bool, t: Theme) -> &'st
 }
 
 fn clean_quote_excerpt(raw: &str) -> Option<String> {
-    let lines: Vec<&str> = raw
+    let mut chars = raw
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("~~~") && !line.starts_with("```"))
-        .collect();
-    if lines.is_empty() {
-        return None;
+        .enumerate()
+        .flat_map(|(i, line)| (i > 0).then_some(' ').into_iter().chain(line.chars()));
+    let mut clipped: String = chars.by_ref().take(220).collect();
+    if chars.next().is_some() {
+        clipped.push('…');
     }
-    let joined = lines.join(" ");
-    let clipped: String = joined.chars().take(220).collect();
-    if joined.chars().count() > 220 {
-        Some(format!("{clipped}…"))
-    } else {
-        Some(clipped)
-    }
+    (!clipped.is_empty()).then_some(clipped)
 }
 
 fn latest_quotable_passage(messages: &[Message]) -> Option<String> {
@@ -2293,6 +2289,22 @@ mod tests {
             reduce_motion: false,
             reduce_transparency: false,
         }
+    }
+
+    #[test]
+    fn quote_excerpt_counts_joined_characters_and_skips_fence_lines() {
+        assert_eq!(clean_quote_excerpt(" \n ```rust\n~~~\n"), None);
+        let text = "🦊".repeat(218);
+        let exact = format!(" {text} \r\n\n```\n 好 \n~~~");
+        assert_eq!(clean_quote_excerpt(&exact), Some(format!("{text} 好")));
+        assert_eq!(
+            clean_quote_excerpt(&format!("{exact}\nmore")),
+            Some(format!("{text} 好…"))
+        );
+        assert_eq!(
+            clean_quote_excerpt(&format!("{text}x\ny")),
+            Some(format!("{text}x …"))
+        );
     }
 
     #[test]

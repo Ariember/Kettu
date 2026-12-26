@@ -258,6 +258,83 @@ fn latest_answer(messages: &[Message]) -> Option<String> {
     })
 }
 
+fn can_suggest(
+    chat: &sidechat::Chat,
+    live: &Live,
+    text: &str,
+    quoted: bool,
+    composing: bool,
+) -> bool {
+    chat.entries.is_empty()
+        && chat.queue.is_empty()
+        && !quoted
+        && !composing
+        && text.is_empty()
+        && live.can_edit_queue()
+        && !live.images.has_images()
+}
+
+fn suggested_questions(t: Theme) -> [&'static str; 3] {
+    [
+        t.tr("Where are we now?", "现在做到哪了？"),
+        t.tr("Which files changed?", "刚才改了哪些文件？"),
+        t.tr("What did we miss?", "还有什么没考虑到？"),
+    ]
+}
+
+fn suggestions(id: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let mut buttons = row().w_full().min_w_0().flex_wrap().gap(px(6.));
+    for (index, question) in suggested_questions(t).into_iter().enumerate() {
+        buttons = buttons.child(
+            div()
+                .id(("side-suggestion", index))
+                .role(gpui::Role::Button)
+                .aria_label(question)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .min_w_0()
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .rounded(px(7.))
+                .px(px(9.))
+                .py(px(5.))
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(t.c("text-secondary"))
+                .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                .active(|s| s.bg(t.c("bg-selected")))
+                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .child(question)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.can_ask_side(id) {
+                        return;
+                    }
+                    let Some(side) = this.channels.side_sessions.get_mut(&id) else {
+                        return;
+                    };
+                    let input = side.input.read(cx);
+                    if !can_suggest(
+                        &this.sessions[id].side_chat.chat,
+                        &side.live,
+                        &input.value(),
+                        side.quote.is_some(),
+                        input.is_composing(),
+                    ) {
+                        return;
+                    }
+                    side.live.edited();
+                    side.input.update(cx, |state, cx| {
+                        state.set_value(question, window, cx);
+                        state.focus(window, cx);
+                    });
+                    cx.notify();
+                })),
+        );
+    }
+    buttons
+}
+
 fn action(
     id: &str,
     glyph: &'static str,
@@ -3032,7 +3109,20 @@ impl Workbench {
                 } else {
                     chat.route
                 };
-                body = body.child(empty(empty_mark, empty_route, unavailable, t));
+                let mut blank = empty(empty_mark, empty_route, unavailable, t);
+                let input = side.input.read(cx);
+                if can_ask
+                    && can_suggest(
+                        chat,
+                        &side.live,
+                        &input.value(),
+                        side.quote.is_some(),
+                        input.is_composing(),
+                    )
+                {
+                    blank = blank.child(suggestions(id, t, cx));
+                }
+                body = body.child(blank);
             }
         } else {
             let mut history = col().w_full().flex_none().mt_auto().gap(px(20.));
@@ -3425,6 +3515,34 @@ mod tests {
             restore_question(&queued, "next", Some("first\nsecond")),
             ("What changed?\nnext".into(), Some("first\nsecond".into()))
         );
+    }
+
+    #[test]
+    fn suggestions_only_fill_empty_side_chats_without_a_draft_or_composition() {
+        let mut chat = sidechat::Chat::default();
+        let live = Live::default();
+        assert!(can_suggest(&chat, &live, "", false, false));
+        assert!(!can_suggest(&chat, &live, "draft", false, false));
+        assert!(!can_suggest(&chat, &live, " ", false, false));
+        assert!(!can_suggest(&chat, &live, "", true, false));
+        assert!(!can_suggest(&chat, &live, "", false, true));
+        let item: Queued = serde_json::from_str(r#"{"id":"a","question":"queued"}"#).unwrap();
+        chat.queue.push(item.clone());
+        assert!(!can_suggest(&chat, &live, "", false, false));
+        chat.queue.clear();
+        let editing = Live {
+            editing: Some(item),
+            ..Default::default()
+        };
+        assert!(!can_suggest(&chat, &editing, "", false, false));
+        for zh in [false, true] {
+            let prompts = suggested_questions(crate::channels::tests::test_theme(zh));
+            assert!(
+                prompts
+                    .iter()
+                    .all(|prompt| prompt.ends_with(if zh { '？' } else { '?' }))
+            );
+        }
     }
 
     #[test]
