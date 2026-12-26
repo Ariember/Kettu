@@ -13,6 +13,8 @@ mod controls;
 pub(crate) use controls::{clear_targets, record_target};
 mod files;
 mod host;
+#[cfg(test)]
+mod in_memory;
 mod input;
 mod panel;
 mod remote;
