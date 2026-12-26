@@ -127,7 +127,7 @@ fn update_or_build_index(
     }
 }
 
-fn index_message(msg_ix: usize, msg: &Message) -> Option<IndexedMessage> {
+pub(super) fn index_message(msg_ix: usize, msg: &Message) -> Option<IndexedMessage> {
     match msg {
         Message::User(text) => {
             let first_line = clean_first_line(text);

@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 use gpui::{
     AnyElement, BoxShadow, ClipboardItem, Context, Entity, FontWeight, MouseButton, ScrollStrategy,
@@ -11,16 +8,22 @@ use gpui_component::{
     input::{Input, InputState},
     tooltip::Tooltip,
 };
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::{
     Page, Workbench,
+    actions::Overlay,
     layout::{GAP, HEADER},
+    session::Message,
     ui::{Theme, col, icon, row},
 };
 
 use super::{
-    history_hits::{LocatorStatus, SessionNotice, SessionOutlineEntry, bound_session_key},
-    index::{IndexStore, SessionStamp, marked_text, query_words, snippet_around},
+    Mode,
+    history_hits::{
+        LocatorStatus, OutlineAction, SessionNotice, SessionOutlineEntry, bound_session_key,
+    },
+    index::{fold_str, index_message, marked_text, query_words},
 };
 
 #[derive(Clone, Debug)]
@@ -28,21 +31,35 @@ pub(super) struct OutlineItem {
     pub(super) turn_number: usize,
     pub(super) msg_ix: Option<usize>,
     pub(super) anchor: Option<String>,
+    at: Option<u64>,
+    local_time: OnceCell<Option<OffsetDateTime>>,
     pub(super) label: String,
     pub(super) snippet: Option<String>,
     pub(super) is_latest: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+impl OutlineItem {
+    fn trailing_label(&self, now: OffsetDateTime, zh: bool) -> String {
+        // Only resolve the local zone for rows the virtual list actually displays.
+        self.local_time
+            .get_or_init(|| self.at.and_then(outline_local_time))
+            .map(|at| format_outline_time(at, now, zh))
+            .unwrap_or_else(|| format!("#{}", self.turn_number))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OutlineCacheKey {
     session_ix: usize,
-    stamp: SessionStamp,
-    query: String,
+    len: usize,
+    history_revision: u64,
+    user_tail_revision: Option<u64>,
     zh: bool,
     outline_summaries: bool,
     remote_revision: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct OutlineSyncInput<'a> {
     pub(super) session_ix: usize,
     pub(super) session: &'a crate::session::Session,
@@ -57,9 +74,134 @@ pub(super) struct OutlineSyncInput<'a> {
 struct OutlineTurn {
     msg_ix: Option<usize>,
     anchor: Option<String>,
+    at: Option<u64>,
     label: String,
+    folded_label: String,
     plain: String,
     folded: String,
+}
+
+impl OutlineSyncInput<'_> {
+    fn key(&self) -> OutlineCacheKey {
+        OutlineCacheKey {
+            session_ix: self.session_ix,
+            len: self.session.messages.len(),
+            history_revision: self.session.history_revision,
+            // Streaming assistant and tool text cannot change a prompt.
+            user_tail_revision: matches!(self.session.messages.last(), Some(Message::User(_)))
+                .then_some(self.session.tail_revision),
+            zh: self.theme.zh,
+            outline_summaries: self.outline_summaries,
+            remote_revision: self.remote_revision,
+        }
+    }
+
+    fn turns(&self, loaded: &mut Vec<usize>) -> Vec<OutlineTurn> {
+        loaded.clear();
+        let mut by_anchor = HashMap::new();
+        let mut local = Vec::new();
+        for (msg_ix, msg) in self.session.messages.iter().enumerate() {
+            if !matches!(msg, Message::User(_)) {
+                continue;
+            }
+            let Some(prompt) = index_message(msg_ix, msg) else {
+                continue;
+            };
+            loaded.push(msg_ix);
+            let anchor = self
+                .host
+                .and_then(|h| h.message_anchor(self.session_ix, msg_ix));
+            if self.remote.is_some()
+                && let Some(anchor) = anchor
+            {
+                by_anchor.entry(anchor).or_insert(local.len());
+            }
+            local.push(Some(OutlineTurn {
+                msg_ix: Some(msg_ix),
+                anchor: anchor.map(str::to_owned),
+                at: None,
+                label: prompt.first_line.chars().take(120).collect(),
+                folded_label: String::new(),
+                plain: prompt.plain,
+                folded: prompt.folded,
+            }));
+        }
+
+        let remote = self.remote.unwrap_or_default();
+        let mut turns = Vec::with_capacity(remote.len().max(local.len()));
+        for entry in remote {
+            let mut turn = by_anchor
+                .get(entry.anchor.as_str())
+                .and_then(|&slot| local[slot].take())
+                .unwrap_or_else(|| {
+                    let text = entry
+                        .body
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&entry.text);
+                    OutlineTurn {
+                        msg_ix: None,
+                        anchor: Some(entry.anchor.clone()),
+                        at: None,
+                        label: String::new(),
+                        folded_label: String::new(),
+                        plain: text.to_owned(),
+                        folded: fold_str(text),
+                    }
+                });
+            turn.at = entry.at;
+            if self.outline_summaries
+                && let Some(title) = &entry.title
+            {
+                turn.label.clone_from(title);
+            } else if turn.label.is_empty() {
+                turn.label.clone_from(&entry.text);
+            }
+            turns.push(turn);
+        }
+
+        // A newly sent prompt may predate the next stored outline snapshot.
+        turns.extend(local.into_iter().flatten());
+        for turn in &mut turns {
+            if turn.label.is_empty() {
+                turn.label = self.theme.tr("No text", "没有文字").to_owned();
+            }
+            turn.folded_label = fold_str(&turn.label);
+        }
+        turns
+    }
+}
+
+// The host bounds previews. Local prompts can be much longer, so slice only the visible context.
+fn outline_snippet(plain: &str, folded_start: usize) -> String {
+    let mut offset = 0;
+    let at = if plain.is_ascii() {
+        folded_start
+    } else {
+        plain
+            .char_indices()
+            .find_map(|(pos, ch)| {
+                offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                (offset > folded_start).then_some(pos)
+            })
+            .unwrap_or(plain.len())
+    };
+    let mut from = plain[..at]
+        .char_indices()
+        .rev()
+        .nth(11)
+        .map_or(0, |(pos, _)| pos);
+    if from > 0
+        && let Some(space) = plain[from..at].find(' ')
+    {
+        from += space + 1;
+    }
+    let mut line = String::new();
+    if from > 0 {
+        line.push('…');
+    }
+    line.extend(plain[from..].chars().take(80));
+    line
 }
 
 #[derive(Default)]
@@ -67,8 +209,10 @@ pub(super) struct OutlineState {
     pub(super) selected: usize,
     pub(super) scroll: UniformListScrollHandle,
     cache_key: Option<OutlineCacheKey>,
-    pub(super) words: Vec<String>,
-    pub(super) total_turns: usize,
+    query: String,
+    turns: Vec<OutlineTurn>,
+    loaded: Vec<usize>,
+    pub(super) words: Rc<Vec<String>>,
     pub(super) has_snippets: bool,
     pub(super) rows: Rc<Vec<OutlineItem>>,
 }
@@ -76,208 +220,81 @@ pub(super) struct OutlineState {
 impl OutlineState {
     pub(super) fn invalidate(&mut self) {
         self.cache_key = None;
+        self.turns.clear();
     }
 
-    pub(super) fn sync(&mut self, input: OutlineSyncInput<'_>, store: &mut IndexStore) -> bool {
-        let OutlineSyncInput {
-            session_ix,
-            session,
-            raw_query,
-            theme: t,
-            outline_summaries,
-            host,
-            remote,
-            remote_revision,
-        } = input;
-        let stamp = SessionStamp::of(session);
-        let trimmed = raw_query.trim().to_owned();
-        let key = OutlineCacheKey {
-            session_ix,
-            stamp,
-            query: trimmed.clone(),
-            zh: t.zh,
-            outline_summaries,
-            remote_revision,
-        };
-        if self.cache_key.as_ref() == Some(&key) {
+    pub(super) fn sync(&mut self, input: OutlineSyncInput<'_>) -> bool {
+        let key = input.key();
+        let query = input.raw_query.trim();
+        let new_query = self.query != query
+            || self
+                .cache_key
+                .is_none_or(|prev| prev.session_ix != key.session_ix);
+        if self.cache_key != Some(key) {
+            self.turns = input.turns(&mut self.loaded);
+            self.cache_key = Some(key);
+        } else if !new_query {
             return false;
         }
-        let query_changed = self
-            .cache_key
-            .as_ref()
-            .is_none_or(|prev| prev.query != trimmed || prev.session_ix != session_ix);
-        self.cache_key = Some(key);
-        self.words = query_words(&trimmed);
+        if new_query {
+            self.query = query.to_owned();
+            self.words = Rc::new(query_words(query));
+        }
 
-        let indexed = store.session(session_ix, session);
-        let no_text = t.tr("No text", "没有文字");
-
-        let turns: Vec<OutlineTurn> = if let Some(remote_entries) = remote {
-            let mut local_by_anchor: HashMap<&str, usize> =
-                HashMap::with_capacity(indexed.user_slots.len());
-            if let Some(host) = host {
-                for &slot in &indexed.user_slots {
-                    let msg_ix = indexed.entries[slot].msg_ix;
-                    if let Some(anchor) = host.message_anchor(session_ix, msg_ix) {
-                        local_by_anchor.entry(anchor).or_insert(slot);
-                    }
-                }
-            }
-            let mut used_local = HashSet::with_capacity(local_by_anchor.len());
-            let mut merged = Vec::with_capacity(remote_entries.len().max(indexed.user_slots.len()));
-
-            for entry in remote_entries {
-                let local_slot = local_by_anchor.get(entry.anchor.as_str()).copied();
-                if let Some(slot) = local_slot {
-                    used_local.insert(slot);
-                }
-                let msg_ix = local_slot
-                    .map(|slot| indexed.entries[slot].msg_ix)
-                    .or_else(|| host.and_then(|h| h.message_index(session_ix, &entry.anchor)));
-
-                // Only use already-stored summary titles when the setting is enabled.
-                let stored_title = if outline_summaries {
-                    entry.title.as_deref().filter(|s| !s.trim().is_empty())
-                } else {
-                    None
-                };
-                let label = if let Some(title) = stored_title {
-                    title.to_owned()
-                } else if let Some(slot) = local_slot
-                    && !indexed.entries[slot].first_line.is_empty()
-                {
-                    indexed.entries[slot].first_line.clone()
-                } else if !entry.text.is_empty() {
-                    entry.text.clone()
-                } else {
-                    no_text.to_owned()
-                };
-
-                let (plain, folded) = if let Some(slot) = local_slot {
-                    let local = &indexed.entries[slot];
-                    (local.plain.clone(), local.folded.clone())
-                } else {
-                    let text = entry
-                        .body
-                        .as_deref()
-                        .filter(|b| !b.is_empty())
-                        .unwrap_or(entry.text.as_str());
-                    let plain = text.to_owned();
-                    let folded = plain.to_lowercase();
-                    (plain, folded)
-                };
-
-                merged.push(OutlineTurn {
-                    msg_ix,
-                    anchor: Some(entry.anchor.clone()),
-                    label,
-                    plain,
-                    folded,
-                });
-            }
-
-            // Append any newly sent local turns that are not yet in the host outline.
-            for &slot in &indexed.user_slots {
-                if used_local.contains(&slot) {
-                    continue;
-                }
-                let local = &indexed.entries[slot];
-                let label = if local.first_line.is_empty() {
-                    no_text.to_owned()
-                } else {
-                    local.first_line.clone()
-                };
-                let anchor = host
-                    .and_then(|h| h.message_anchor(session_ix, local.msg_ix))
-                    .map(str::to_owned);
-                merged.push(OutlineTurn {
-                    msg_ix: Some(local.msg_ix),
-                    anchor,
-                    label,
-                    plain: local.plain.clone(),
-                    folded: local.folded.clone(),
-                });
-            }
-            merged
-        } else {
-            indexed
-                .user_slots
-                .iter()
-                .map(|&slot| {
-                    let entry = &indexed.entries[slot];
-                    let label = if entry.first_line.is_empty() {
-                        no_text.to_owned()
-                    } else {
-                        entry.first_line.clone()
+        let mut out = Vec::with_capacity(self.turns.len());
+        self.has_snippets = false;
+        'turns: for (turn_idx, turn) in self.turns.iter().enumerate() {
+            let mut first_match = None;
+            for word in self.words.iter() {
+                if !turn.folded_label.contains(word) {
+                    let Some(at) = turn.folded.find(word) else {
+                        continue 'turns;
                     };
-                    let anchor = host
-                        .and_then(|h| h.message_anchor(session_ix, entry.msg_ix))
-                        .map(str::to_owned);
-                    OutlineTurn {
-                        msg_ix: Some(entry.msg_ix),
-                        anchor,
-                        label,
-                        plain: entry.plain.clone(),
-                        folded: entry.folded.clone(),
-                    }
-                })
-                .collect()
-        };
-
-        self.total_turns = turns.len();
-        let mut out = Vec::with_capacity(self.total_turns);
-        let mut any_snippet = false;
-
-        for (turn_idx, turn) in turns.into_iter().enumerate() {
-            let is_latest = turn_idx + 1 == self.total_turns;
-            if self.words.is_empty() {
-                out.push(OutlineItem {
-                    turn_number: turn_idx + 1,
-                    msg_ix: turn.msg_ix,
-                    anchor: turn.anchor,
-                    label: turn.label,
-                    snippet: None,
-                    is_latest,
-                });
-            } else {
-                let title_folded = turn.label.to_lowercase();
-                let matches_all = self
-                    .words
-                    .iter()
-                    .all(|w| title_folded.contains(w.as_str()) || turn.folded.contains(w.as_str()));
-                if !matches_all {
-                    continue;
+                    first_match.get_or_insert(at);
                 }
-                let missing_in_title = self
-                    .words
-                    .iter()
-                    .find(|w| !title_folded.contains(w.as_str()));
-                let snippet = missing_in_title.map(|missing| {
-                    any_snippet = true;
-                    snippet_around(&turn.plain, std::slice::from_ref(missing), 0, 68).0
-                });
-                out.push(OutlineItem {
-                    turn_number: turn_idx + 1,
-                    msg_ix: turn.msg_ix,
-                    anchor: turn.anchor,
-                    label: turn.label,
-                    snippet,
-                    is_latest,
-                });
             }
+            self.has_snippets |= first_match.is_some();
+            out.push(OutlineItem {
+                turn_number: turn_idx + 1,
+                msg_ix: turn.msg_ix,
+                anchor: turn.anchor.clone(),
+                at: turn.at,
+                local_time: OnceCell::new(),
+                label: turn.label.clone(),
+                snippet: first_match.map(|at| outline_snippet(&turn.plain, at)),
+                is_latest: turn_idx + 1 == self.turns.len(),
+            });
         }
 
-        self.has_snippets = any_snippet;
-        self.rows = Rc::new(out);
-        if self.rows.is_empty() {
+        if out.is_empty() || new_query {
             self.selected = 0;
-        } else if query_changed {
-            self.selected = 0;
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        } else if self.selected >= self.rows.len() {
-            self.selected = self.rows.len() - 1;
+            if !out.is_empty() {
+                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+        } else {
+            let selected = self
+                .rows
+                .get(self.selected)
+                .and_then(|old| {
+                    out.iter().position(|row| match &old.anchor {
+                        Some(anchor) => row.anchor.as_ref() == Some(anchor),
+                        None => old.msg_ix.is_some() && row.msg_ix == old.msg_ix,
+                    })
+                })
+                .unwrap_or_else(|| self.selected.min(out.len() - 1));
+            if selected != self.selected {
+                self.scroll
+                    .scroll_to_item(selected, ScrollStrategy::Nearest);
+            }
+            self.selected = selected;
         }
+        self.rows = Rc::new(out);
         true
+    }
+
+    fn reading_user_msg(&self, top_ix: usize) -> Option<usize> {
+        let after = self.loaded.partition_point(|&msg_ix| msg_ix <= top_ix);
+        self.loaded.get(after.saturating_sub(1)).copied()
     }
 
     pub(super) fn move_selection(&mut self, delta: isize) {
@@ -316,36 +333,69 @@ fn outline_shadow(t: Theme) -> Vec<BoxShadow> {
     ]
 }
 
+fn outline_count(total: usize, filtered: Option<usize>, zh: bool) -> String {
+    match filtered {
+        Some(matched) => format!("{matched} / {total}"),
+        None if total == 0 => String::new(),
+        None if zh => format!("共 {total} 轮"),
+        None if total == 1 => "1 turn".into(),
+        None => format!("{total} turns"),
+    }
+}
+
+fn outline_local_time(ms: u64) -> Option<OffsetDateTime> {
+    let utc = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()?;
+    utc.checked_to_offset(UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC))
+}
+
+fn format_outline_time(at: OffsetDateTime, now: OffsetDateTime, zh: bool) -> String {
+    if at.date() == now.date() {
+        if zh {
+            return format!("{:02}:{:02}", at.hour(), at.minute());
+        }
+        let hour = (at.hour() + 11) % 12 + 1;
+        let period = if at.hour() < 12 { "AM" } else { "PM" };
+        format!("{hour}:{:02} {period}", at.minute())
+    } else if zh {
+        format!("{}月{}日", at.month() as u8, at.day())
+    } else {
+        format!("{} {}", &at.month().to_string()[..3], at.day())
+    }
+}
+
+fn outline_prompt(messages: &[Message], msg_ix: usize) -> Option<&str> {
+    match messages.get(msg_ix)? {
+        Message::User(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
 impl Workbench {
     /// Determines the active user turn currently at or above the conversation scroll top.
-    pub(super) fn current_reading_user_msg(&mut self, session_ix: usize) -> Option<usize> {
+    pub(super) fn current_reading_user_msg(&self, session_ix: usize) -> Option<usize> {
         let session = self.sessions.get(session_ix)?;
-        let top_ix = session.list.logical_scroll_top().item_ix;
-        let indexed = self.finder.index.session(session_ix, session);
-        let mut current = indexed
-            .user_slots
-            .first()
-            .map(|&slot| indexed.entries[slot].msg_ix);
-        for &slot in &indexed.user_slots {
-            let msg_ix = indexed.entries[slot].msg_ix;
-            if msg_ix <= top_ix {
-                current = Some(msg_ix);
-            } else {
-                break;
-            }
-        }
-        current
+        self.finder
+            .outline
+            .reading_user_msg(session.list.logical_scroll_top().item_ix)
     }
 
     pub(super) fn copy_outline_prompt(&mut self, msg_ix: usize, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get(self.active) else {
+        if self.overlay != Some(Overlay::Find(Mode::Outline)) {
             return;
-        };
-        if let Some(crate::session::Message::User(text)) = session.messages.get(msg_ix)
-            && !text.trim().is_empty()
+        }
+        if let Some(text) = self
+            .sessions
+            .get(self.active)
+            .and_then(|session| outline_prompt(&session.messages, msg_ix))
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
             self.notice(self.theme.tr("Prompt copied", "已复制提示词"), cx);
+        } else {
+            self.notice(
+                self.theme
+                    .tr("No prompt text to copy", "没有可复制的提示词"),
+                cx,
+            );
         }
     }
 
@@ -366,18 +416,68 @@ impl Workbench {
             remote,
             remote_revision,
         };
-        self.finder.outline.sync(input, &mut self.finder.index);
+        self.finder.outline.sync(input);
     }
 
-    pub(super) fn accept_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sel = self.finder.outline.selected;
-        let Some(item) = self.finder.outline.rows.get(sel).cloned() else {
+    pub(super) fn activate_outline(
+        &mut self,
+        action: OutlineAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.finder.outline_input.as_ref() else {
             return;
         };
+        let query = input.read(cx).value().to_string();
+        self.sync_outline_state(self.active, &query);
+        self.activate_outline_row(
+            self.active,
+            self.finder.outline.selected,
+            action,
+            window,
+            cx,
+        );
+    }
+
+    fn activate_outline_row(
+        &mut self,
+        row: usize,
+        ix: usize,
+        action: OutlineAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if row != self.active || self.overlay != Some(Overlay::Find(Mode::Outline)) {
+            return;
+        }
+        let Some(item) = self.finder.outline.rows.get(ix) else {
+            return;
+        };
+        self.finder.outline.selected = ix;
+        if let Some(anchor) = &item.anchor {
+            self.locate_session_outline_anchor(row, anchor.clone(), action, window, cx);
+            return;
+        }
+        // Local-only rows have no host anchor. Never apply an old offset after a rewrite.
+        let Some(session) = self.sessions.get(row) else {
+            return;
+        };
+        if self.finder.outline.cache_key.is_none_or(|key| {
+            key.session_ix != row
+                || key.history_revision != session.history_revision
+                || key.len != session.messages.len()
+                || key
+                    .user_tail_revision
+                    .is_some_and(|rev| rev != session.tail_revision)
+        }) {
+            return;
+        }
         if let Some(msg_ix) = item.msg_ix {
-            self.jump_to_message(self.active, msg_ix, window, cx);
-        } else if let Some(anchor) = item.anchor {
-            self.locate_session_outline_anchor(self.active, anchor, window, cx);
+            self.cancel_outline_locator(cx);
+            match action {
+                OutlineAction::Jump => self.jump_to_message(row, msg_ix, window, cx),
+                OutlineAction::Copy => self.copy_outline_prompt(msg_ix, cx),
+            }
         }
     }
 
@@ -426,16 +526,10 @@ impl Workbench {
             (h * 0.14).clamp(16., 100.)
         };
 
-        let total_turns = self.finder.outline.total_turns;
+        let total_turns = self.finder.outline.turns.len();
         let matched_count = self.finder.outline.rows.len();
         let filtering = !self.finder.outline.words.is_empty();
-        let count_text = if filtering {
-            format!("{matched_count}/{total_turns}")
-        } else if total_turns > 0 {
-            total_turns.to_string()
-        } else {
-            String::new()
-        };
+        let count_text = outline_count(total_turns, filtering.then_some(matched_count), t.zh);
 
         let field = Input::new(input)
             .appearance(false)
@@ -482,6 +576,8 @@ impl Workbench {
             .when(!count_text.is_empty(), |el| {
                 el.child(
                     div()
+                        .id("outline-filter-count")
+                        .role(gpui::Role::Status)
                         .flex_shrink_0()
                         .text_size(px(11.5))
                         .text_color(t.c("thread-faint"))
@@ -559,15 +655,17 @@ impl Workbench {
                 .into_any_element()
         } else {
             let rows = self.finder.outline.rows.clone();
-            let words = Rc::new(self.finder.outline.words.clone());
+            let words = self.finder.outline.words.clone();
             let selected = self.finder.outline.selected.min(rows.len() - 1);
             let two_line = self.finder.outline.has_snippets;
             let row_h = if two_line { 48.0f32 } else { 32.0f32 };
             let list_h = (rows.len() as f32 * row_h).min(max_body_h);
             let weak = cx.weak_entity();
             let mark_bg = t.c("match");
-            let copy_tip = t.tr("Copy prompt", "复制提示词");
+            let copy_tip = t.tr("Copy prompt (Ctrl+Shift+C)", "复制提示词（Ctrl+Shift+C）");
             let earlier_tip = t.tr("Earlier message (click to load)", "更早消息（点击加载）");
+            let now = OffsetDateTime::now_utc();
+            let now = now.to_offset(UtcOffset::local_offset_at(now).unwrap_or(UtcOffset::UTC));
             let locating_anchor = match &locator {
                 LocatorStatus::Loading { anchor } => Some(anchor.clone()),
                 _ => None,
@@ -581,17 +679,17 @@ impl Workbench {
                     let is_reading = item.msg_ix.is_some() && reading_msg_ix == item.msg_ix;
                     let is_locating = locating_anchor.is_some()
                         && item.anchor.as_deref() == locating_anchor.as_deref();
-                    let show_running = running && item.is_latest;
+                    let show_running = running && item.is_latest && !is_locating;
                     let msg_ix = item.msg_ix;
-                    let anchor_click = item.anchor.clone();
+                    let click_rows = rows.clone();
+                    let copy_rows = rows.clone();
                     let weak_click = weak.clone();
                     let weak_hover = weak.clone();
                     let weak_copy = weak.clone();
 
                     let title_el = marked_text(&item.label, &words, mark_bg, None, None);
 
-                    let text_col = if two_line {
-                        let sub = item.snippet.as_deref().unwrap_or("");
+                    let text_col = if let Some(sub) = item.snippet.as_deref() {
                         let sub_el = marked_text(sub, &words, mark_bg, None, None);
                         col()
                             .flex_1()
@@ -642,7 +740,7 @@ impl Workbench {
                                     )),
                             )
                         })
-                        .when_some(is_selected.then_some(msg_ix).flatten(), |r, loaded_ix| {
+                        .when(is_selected && !is_locating, |r| {
                             r.child(
                                 row()
                                     .id(("outline-copy", ix))
@@ -656,33 +754,46 @@ impl Workbench {
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(copy_tip).build(window, cx)
                                     })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
                                         cx.stop_propagation();
                                     })
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         let _ = weak_copy.update(cx, |this, cx| {
-                                            this.copy_outline_prompt(loaded_ix, cx);
+                                            if Rc::ptr_eq(&copy_rows, &this.finder.outline.rows) {
+                                                this.activate_outline_row(
+                                                    active,
+                                                    ix,
+                                                    OutlineAction::Copy,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         });
                                     })
                                     .child(icon("Copy01Icon", 12., t.c("thread-muted"))),
                             )
                         })
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(if is_selected || is_reading || is_locating {
-                                    t.c("thread-muted")
-                                } else {
-                                    t.c("thread-faint")
-                                })
-                                .child(SharedString::from(format!("#{}", item.turn_number))),
-                        );
+                        .when(!show_running && !is_locating, |r| {
+                            r.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(if is_selected || is_reading || is_locating {
+                                        t.c("thread-muted")
+                                    } else {
+                                        t.c("thread-faint")
+                                    })
+                                    .child(SharedString::from(item.trailing_label(now, t.zh))),
+                            )
+                        });
 
                     out.push(
                         row()
                             .id(("outline-row", ix))
+                            .role(gpui::Role::Button)
+                            .aria_label(item.label.clone())
                             .w_full()
                             .h(px(row_h))
                             .px(px(8.))
@@ -713,14 +824,14 @@ impl Workbench {
                                 });
                             })
                             .on_click(move |_, window, cx| {
-                                let anchor_click = anchor_click.clone();
                                 let _ = weak_click.update(cx, |this, cx| {
-                                    this.finder.outline.selected = ix;
-                                    if let Some(loaded_ix) = msg_ix {
-                                        this.jump_to_message(active, loaded_ix, window, cx);
-                                    } else if let Some(anchor) = anchor_click {
-                                        this.locate_session_outline_anchor(
-                                            active, anchor, window, cx,
+                                    if Rc::ptr_eq(&click_rows, &this.finder.outline.rows) {
+                                        this.activate_outline_row(
+                                            active,
+                                            ix,
+                                            OutlineAction::Jump,
+                                            window,
+                                            cx,
                                         );
                                     }
                                 });
@@ -756,6 +867,7 @@ impl Workbench {
         let mut card = col()
             .id("finder-outline-card")
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.cancel_outline_locator(cx);
                 this.overlay = None;
                 cx.notify();
             }))
@@ -806,9 +918,15 @@ impl Workbench {
                 .text_size(px(11.5))
         };
 
+        let action = self.finder.session_outline.action;
         match locator {
             LocatorStatus::Loading { .. } => {
-                let msg = t.tr("Locating earlier turn…", "正在定位更早轮次…");
+                let msg = match action {
+                    OutlineAction::Copy => {
+                        t.tr("Loading prompt to copy…", "正在载入要复制的提示词…")
+                    }
+                    OutlineAction::Jump => t.tr("Locating earlier turn…", "正在定位更早轮次…"),
+                };
                 let cancel = t.tr("Cancel", "取消");
                 return Some(
                     strip_base(false, SharedString::from(msg))
@@ -883,6 +1001,7 @@ impl Workbench {
                                     this.locate_session_outline_anchor(
                                         active,
                                         anchor_continue.clone(),
+                                        action,
                                         window,
                                         cx,
                                     );
@@ -949,6 +1068,7 @@ impl Workbench {
                                     this.locate_session_outline_anchor(
                                         active,
                                         anchor_retry.clone(),
+                                        action,
                                         window,
                                         cx,
                                     );
@@ -1076,7 +1196,113 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{FAKE_AGENT, Message, Session};
+    use crate::session::{FAKE_AGENT, Session};
+
+    fn input(session: &Session) -> OutlineSyncInput<'_> {
+        OutlineSyncInput {
+            session_ix: 0,
+            session,
+            raw_query: "",
+            theme: Theme {
+                dark: false,
+                zh: false,
+                ui: 13.,
+                prose: 14.,
+                reduce_motion: false,
+                reduce_transparency: false,
+            },
+            outline_summaries: true,
+            host: None,
+            remote: None,
+            remote_revision: 0,
+        }
+    }
+
+    #[test]
+    fn outline_clock_and_count_use_local_day_and_language() {
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let yesterday = now - time::Duration::days(1);
+        assert_eq!(format_outline_time(now, now, false), "10:13 PM");
+        assert_eq!(format_outline_time(now, now, true), "22:13");
+        let midnight = now.date().midnight().assume_utc();
+        assert_eq!(format_outline_time(midnight, now, false), "12:00 AM");
+        assert_eq!(format_outline_time(yesterday, now, false), "Nov 13");
+        assert_eq!(format_outline_time(yesterday, now, true), "11月13日");
+        assert!(outline_local_time(u64::MAX).is_none());
+        assert_eq!(outline_count(1, None, false), "1 turn");
+        assert_eq!(outline_count(3, None, false), "3 turns");
+        assert_eq!(outline_count(3, None, true), "共 3 轮");
+        assert_eq!(outline_count(3, Some(0), true), "0 / 3");
+    }
+
+    #[test]
+    fn outline_copy_uses_only_complete_loaded_prompts() {
+        let text = format!("  # Heading\n{}\n", "正文🌏".repeat(300));
+        let messages = [
+            Message::User(text.clone()),
+            Message::Assistant("Response".into()),
+            Message::User(" \n".into()),
+        ];
+        assert_eq!(outline_prompt(&messages, 0), Some(text.as_str()));
+        for ix in 1..=3 {
+            assert_eq!(outline_prompt(&messages, ix), None);
+        }
+    }
+
+    #[test]
+    fn outline_reuses_prompts_while_filtering_and_streaming() {
+        let mut session = Session::new(
+            "/repo".into(),
+            "Thread",
+            FAKE_AGENT,
+            vec![
+                Message::User("Setup\nLong introductory text İ🌏   Needle 正文".into()),
+                Message::Assistant("Response".into()),
+                Message::User("Second".into()),
+                Message::Assistant("Streaming".into()),
+            ],
+        );
+        let mut outline = OutlineState::default();
+        assert!(outline.sync(input(&session)));
+        assert_eq!(outline.reading_user_msg(1), Some(0));
+        assert_eq!(outline.reading_user_msg(3), Some(2));
+        outline.align_to_reading(Some(2));
+        assert_eq!(outline.selected, 1);
+        outline.move_selection(1);
+        assert_eq!(outline.selected, 0);
+        outline.move_selection(-1);
+        assert_eq!(outline.selected, 1);
+
+        let rows = outline.rows.clone();
+        let prompts = outline.turns.as_ptr();
+        session.invalidate_messages(3);
+        session.messages[3] = Message::Assistant("Streaming more".into());
+        assert!(!outline.sync(input(&session)));
+        assert!(Rc::ptr_eq(&outline.rows, &rows));
+        assert!(outline.sync(OutlineSyncInput {
+            raw_query: "SETUP needle 正文",
+            ..input(&session)
+        }));
+        assert_eq!(outline.turns.as_ptr(), prompts);
+        assert_eq!(outline.selected, 0);
+        assert_eq!(outline.rows.len(), 1);
+        let snippet = outline.rows[0].snippet.as_deref().unwrap();
+        assert!(snippet.starts_with('…') && snippet.ends_with("İ🌏 Needle 正文"));
+        assert!(outline.sync(OutlineSyncInput {
+            raw_query: "streaming",
+            ..input(&session)
+        }));
+        assert!(outline.rows.is_empty());
+
+        session.invalidate_messages(3);
+        session.messages[3] = Message::User("Streaming query".into());
+        assert!(outline.sync(OutlineSyncInput {
+            raw_query: "streaming",
+            ..input(&session)
+        }));
+        assert_eq!(outline.rows[0].msg_ix, Some(3));
+        assert_eq!(outline.rows[0].snippet, None);
+    }
 
     #[test]
     fn outline_respects_stored_titles_setting_and_preserves_unloaded_anchors() {
@@ -1089,83 +1315,59 @@ mod tests {
         let remote = vec![
             SessionOutlineEntry {
                 anchor: "a".repeat(64),
+                at: Some(1_700_000_000_000),
                 text: "Earlier raw first line".into(),
                 title: Some("Stored summary title".into()),
                 body: Some("Earlier raw first line with hidden needle".into()),
             },
             SessionOutlineEntry {
                 anchor: "b".repeat(64),
+                at: None,
                 text: "Untiled turn".into(),
                 title: None,
                 body: None,
             },
         ];
-        let mut store = IndexStore::default();
         let mut outline = OutlineState::default();
-        let theme = Theme {
-            dark: false,
-            zh: false,
-            ui: 13.,
-            prose: 14.,
-            reduce_motion: false,
-            reduce_transparency: false,
+        assert!(outline.sync(input(&session)));
+        let sync = OutlineSyncInput {
+            remote: Some(&remote),
+            remote_revision: 1,
+            ..input(&session)
         };
-
-        // When outline_summaries is true, stored title is displayed.
-        assert!(outline.sync(
-            OutlineSyncInput {
-                session_ix: 0,
-                session: &session,
-                raw_query: "",
-                theme,
-                outline_summaries: true,
-                host: None,
-                remote: Some(&remote),
-                remote_revision: 1,
-            },
-            &mut store,
-        ));
-        assert_eq!(outline.total_turns, 3);
+        // An earlier page arriving asynchronously keeps the current prompt selected.
+        assert!(outline.sync(sync));
+        assert_eq!(outline.selected, 2);
+        assert_eq!(outline.turns.len(), 3);
         assert_eq!(outline.rows[0].label, "Stored summary title");
         assert_eq!(outline.rows[0].msg_ix, None);
+        assert_eq!(outline.rows[0].at, Some(1_700_000_000_000));
         assert_eq!(
             outline.rows[0].anchor.as_deref(),
             Some(remote[0].anchor.as_str())
         );
         assert_eq!(outline.rows[1].label, "Untiled turn");
+        assert_eq!(
+            outline.rows[1].trailing_label(OffsetDateTime::UNIX_EPOCH, false),
+            "#2"
+        );
+        assert!(outline.rows[0].local_time.get().is_none());
         assert_eq!(outline.rows[2].label, "Recent local prompt");
         assert_eq!(outline.rows[2].msg_ix, Some(0));
 
         // When outline_summaries is false, stored title is ignored in favor of first line.
-        assert!(outline.sync(
-            OutlineSyncInput {
-                session_ix: 0,
-                session: &session,
-                raw_query: "",
-                theme,
-                outline_summaries: false,
-                host: None,
-                remote: Some(&remote),
-                remote_revision: 1,
-            },
-            &mut store,
-        ));
+        assert!(outline.sync(OutlineSyncInput {
+            outline_summaries: false,
+            ..sync
+        }));
         assert_eq!(outline.rows[0].label, "Earlier raw first line");
 
         // Filtering matches unloaded entry body and produces a snippet.
-        assert!(outline.sync(
-            OutlineSyncInput {
-                session_ix: 0,
-                session: &session,
-                raw_query: "needle",
-                theme,
-                outline_summaries: true,
-                host: None,
-                remote: Some(&remote),
-                remote_revision: 1,
-            },
-            &mut store,
-        ));
+        assert!(outline.sync(OutlineSyncInput {
+            raw_query: "stored needle",
+            ..sync
+        }));
+        assert_eq!(outline.selected, 0);
         assert_eq!(outline.rows.len(), 1);
         assert_eq!(outline.rows[0].label, "Stored summary title");
         assert!(

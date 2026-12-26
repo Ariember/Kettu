@@ -94,6 +94,7 @@ pub(super) struct SessionOutlineEntry {
     pub(super) text: String,
     pub(super) title: Option<String>,
     pub(super) body: Option<String>,
+    pub(super) at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -128,6 +129,7 @@ impl SessionOutlineResults {
                 || !safe_text(&entry.text, MAX_OUTLINE_TEXT_UNITS)
                 || !title_ok
                 || !body_ok
+                || entry.at.is_some_and(|ms| ms > (1 << 53) - 1)
             {
                 valid = false;
                 return false;
@@ -406,24 +408,47 @@ pub(super) struct SessionOutlineState {
     stale: bool,
     revision: u64,
     pub(super) locator: LocatorStatus,
+    pub(super) action: OutlineAction,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum OutlineAction {
+    #[default]
+    Jump,
+    Copy,
 }
 
 impl SessionOutlineState {
     pub(super) fn reset(&mut self) {
+        if self.row.is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.row = None;
         self.session_key.clear();
         self.stage = OutlineStage::Idle;
         self.stale = false;
-        self.locator = LocatorStatus::Idle;
-        self.revision = self.revision.wrapping_add(1);
+        self.clear_locator();
     }
 
     pub(super) fn clear_locator(&mut self) {
         self.locator = LocatorStatus::Idle;
+        self.action = OutlineAction::Jump;
+    }
+
+    pub(super) fn pending_action(
+        &self,
+        row: usize,
+        key: &str,
+        anchor: &str,
+    ) -> Option<OutlineAction> {
+        (self.row == Some(row)
+            && self.session_key == key
+            && matches!(&self.locator, LocatorStatus::Loading { anchor: target } if target == anchor))
+            .then_some(self.action)
     }
 
     pub(super) fn mark_stale_for_open(&mut self, row: usize, key: Option<&str>) {
-        self.locator = LocatorStatus::Idle;
+        self.clear_locator();
         if self.row != Some(row) || key.is_none_or(|k| self.session_key != k) {
             self.reset();
             return;
@@ -718,7 +743,6 @@ impl Workbench {
 
     pub(super) fn retry_session_outline(&mut self, cx: &mut Context<Self>) {
         self.finder.session_outline.reset();
-        self.finder.outline.invalidate();
         cx.notify();
     }
 
@@ -741,7 +765,6 @@ impl Workbench {
             .session_outline
             .receive(id, token, current_key.as_deref(), result)
         {
-            self.finder.outline.invalidate();
             cx.notify();
             return true;
         }
@@ -814,20 +837,26 @@ impl Workbench {
         &mut self,
         row: usize,
         anchor: String,
+        action: OutlineAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if row != self.active || !is_valid_anchor(&anchor) {
+        if row != self.active
+            || self.overlay != Some(Overlay::Find(Mode::Outline))
+            || !is_valid_anchor(&anchor)
+        {
             return;
         }
+        self.cancel_outline_locator(cx);
         if let Some(msg_ix) = self
             .host
             .as_ref()
             .and_then(|host| host.message_index(row, &anchor))
         {
-            self.finder.session_outline.clear_locator();
-            self.cancel_session_reveal_for(Mode::Outline);
-            self.jump_to_message(row, msg_ix, window, cx);
+            match action {
+                OutlineAction::Jump => self.jump_to_message(row, msg_ix, window, cx),
+                OutlineAction::Copy => self.copy_outline_prompt(msg_ix, cx),
+            }
             return;
         }
         let Some(session_key) = self
@@ -838,11 +867,15 @@ impl Workbench {
         else {
             return;
         };
-        if !self.older_page_state(row).has_more {
+        if self.finder.session_outline.row != Some(row)
+            || self.finder.session_outline.session_key != session_key
+            || !self.older_page_state(row).has_more
+        {
             self.finder.session_outline.locator = LocatorStatus::NotFound;
             cx.notify();
             return;
         }
+        self.finder.session_outline.action = action;
         self.finder.session_outline.locator = LocatorStatus::Loading {
             anchor: anchor.clone(),
         };
@@ -932,7 +965,7 @@ mod tests {
         let ok = json!({
             "action": "sessionOutline",
             "entries": [
-                { "anchor": a, "text": "Fix bug", "title": "Stored title", "body": "Fix bug details" },
+                { "anchor": a, "text": "Fix bug", "title": "Stored title", "body": "Fix bug details", "at": 1700000000000_u64 },
                 { "anchor": a, "text": "Duplicate", "title": null }
             ],
             "truncated": true
@@ -941,6 +974,17 @@ mod tests {
         assert_eq!(parsed.entries.len(), 1);
         assert!(parsed.truncated);
         assert_eq!(parsed.entries[0].title.as_deref(), Some("Stored title"));
+        assert_eq!(parsed.entries[0].at, Some(1_700_000_000_000));
+        for at in [json!(-1), json!(0.5), json!("123"), json!(1_u64 << 53)] {
+            assert!(
+                SessionOutlineResults::decode(json!({
+                    "action": "sessionOutline",
+                    "entries": [{ "anchor": a, "text": "Prompt", "title": null, "at": at }],
+                    "truncated": false
+                }))
+                .is_none()
+            );
+        }
 
         // Reject control chars in title/text and empty string title.
         assert!(
@@ -959,6 +1003,29 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn pending_outline_copy_is_bound_to_one_session_and_anchor() {
+        let mut state = SessionOutlineState {
+            row: Some(2),
+            session_key: "session-a".into(),
+            locator: LocatorStatus::Loading {
+                anchor: "target".into(),
+            },
+            action: OutlineAction::Copy,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.pending_action(2, "session-a", "target"),
+            Some(OutlineAction::Copy)
+        );
+        assert_eq!(state.pending_action(3, "session-a", "target"), None);
+        assert_eq!(state.pending_action(2, "session-b", "target"), None);
+        assert_eq!(state.pending_action(2, "session-a", "other"), None);
+        state.mark_stale_for_open(2, Some("session-a"));
+        assert_eq!(state.pending_action(2, "session-a", "target"), None);
+        assert_eq!(state.action, OutlineAction::Jump);
     }
 
     #[test]

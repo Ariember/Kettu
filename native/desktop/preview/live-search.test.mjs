@@ -651,7 +651,7 @@ export async function verifyLiveSearch(SearchService) {
   sessionBindings.set(1, 'sess-live')
 
   // Valid sessionOutline reads stored titles only via sessions.outline (never sessions.outlineTitles),
-  // redacts credentials, strips control/bidi/surrogate chars, drops raw pos/entryId/at.
+  // redacts credentials, strips control/bidi/surrogate chars and drops raw pos/entryId.
   sessionCalls.length = 0
   outlineAnswer = () => ({
     entries: [
@@ -686,6 +686,7 @@ export async function verifyLiveSearch(SearchService) {
         text: 'First line token=<redacted>',
         title: 'Stored summary token=<redacted>',
         body: 'First line token=<redacted> more detail \uFFFD end',
+        at: 1700000000000,
       },
       {
         anchor: sessionAnchor('sess-live', 'u-2'),
@@ -696,6 +697,28 @@ export async function verifyLiveSearch(SearchService) {
     truncated: false,
   })
   assert.deepEqual(sessionCalls, [['sessions.outline', { sessionId: 'sess-live' }]])
+
+  // Invalid or absent timestamps stay unknown and cannot pass through extra host fields.
+  const invalidTimes = [null, '1700000000000', -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]
+  outlineAnswer = () => ({
+    entries: invalidTimes.map((at, i) => ({
+      entryId: `invalid-${i}`,
+      pos: i,
+      text: 'Prompt',
+      title: null,
+      at,
+      metadata: { original: 'private' },
+    })),
+  })
+  const invalidClock = await sessionService.handle(1, 16, { action: 'sessionOutline' })
+  assert.deepEqual(
+    invalidClock.entries,
+    invalidTimes.map((_, i) => ({
+      anchor: sessionAnchor('sess-live', `invalid-${i}`),
+      text: 'Prompt',
+      title: null,
+    })),
+  )
 
   // Caps outline entries > 1000 and marks truncated: true.
   outlineAnswer = () => ({

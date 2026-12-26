@@ -123,8 +123,7 @@ impl Workbench {
                 window,
                 |this, _, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.finder.outline.invalidate();
-                        cx.notify();
+                        this.cancel_outline_locator(cx);
                     }
                 },
             );
@@ -364,6 +363,13 @@ impl Workbench {
                     cx.stop_propagation();
                     return true;
                 }
+                ("c", true) if mode == Mode::Outline => {
+                    if !event.is_held {
+                        self.activate_outline(history_hits::OutlineAction::Copy, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return true;
+                }
                 // Let standard text-editing chords reach the focused InputState.
                 ("a" | "c" | "v" | "x" | "z" | "y", _)
                 | ("left" | "right" | "home" | "end" | "backspace" | "delete", _) => {
@@ -543,7 +549,9 @@ impl Workbench {
                 match mode {
                     Mode::Global => self.accept_global(window, cx),
                     Mode::Find => self.step_find(if m.shift { -1 } else { 1 }, true, window, cx),
-                    Mode::Outline => self.accept_outline(window, cx),
+                    Mode::Outline => {
+                        self.activate_outline(history_hits::OutlineAction::Jump, window, cx)
+                    }
                 }
                 cx.stop_propagation();
                 true

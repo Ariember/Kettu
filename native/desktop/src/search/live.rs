@@ -4,13 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{Context, Task, Window};
+use gpui::{Context, ListOffset, ListState, Task, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
     Mode,
-    history_hits::{LocatorStatus, bound_session_key},
+    history_hits::{LocatorStatus, OutlineAction, bound_session_key},
     index::{long_enough, query_words},
 };
 use crate::{Page, Session, Theme, Workbench, actions::Overlay};
@@ -592,6 +592,7 @@ impl Workbench {
             started: Instant::now(),
             pages: 0,
             previous_len: None,
+            copy_top: None,
         });
         if self.sessions.get(id).is_some_and(|s| s.live.current()) {
             self.search_thread_loaded(id, 0, cx);
@@ -712,6 +713,22 @@ impl Workbench {
             }
             return;
         }
+        let outline_action = if pending.target == RevealTarget::SessionOutline {
+            self.finder
+                .session_outline
+                .pending_action(id, &pending.session_id, &pending.anchor)
+        } else {
+            None
+        };
+        if outline_action == Some(OutlineAction::Copy)
+            && let Some(host) = &self.host
+        {
+            pending.preserve_copy_top(
+                &session.list,
+                |ix| host.message_anchor(id, ix),
+                |anchor| host.message_index(id, anchor),
+            );
+        }
         let loaded = session.messages.len();
         if let Some(index) = self
             .host
@@ -740,8 +757,23 @@ impl Workbench {
                 }
                 RevealTarget::SessionOutline => {
                     self.finder.session_outline.clear_locator();
-                    self.overlay = None;
-                    self.thread.request_reveal(id, index);
+                    match outline_action {
+                        Some(OutlineAction::Copy) if pending.started.elapsed() <= REVEAL_WINDOW => {
+                            self.copy_outline_prompt(index, cx);
+                        }
+                        Some(OutlineAction::Copy) => {
+                            self.notice(
+                                self.theme
+                                    .tr("Copy timed out. Try again.", "复制超时，请重试。"),
+                                cx,
+                            );
+                        }
+                        Some(OutlineAction::Jump) => {
+                            self.overlay = None;
+                            self.thread.request_reveal(id, index);
+                        }
+                        None => {}
+                    }
                 }
             }
             cx.notify();
@@ -813,6 +845,7 @@ pub(super) struct Reveal {
     started: Instant,
     pages: usize,
     previous_len: Option<usize>,
+    copy_top: Option<(ListOffset, String)>,
 }
 
 impl Reveal {
@@ -825,7 +858,33 @@ impl Reveal {
             started: Instant::now(),
             pages: 0,
             previous_len: None,
+            copy_top: None,
         }
+    }
+
+    // A changed streaming tail can prevent the host from recognizing a prefix insertion.
+    // Respect both an automatic anchor shift and any scrolling while the page was loading.
+    fn preserve_copy_top<'a>(
+        &mut self,
+        list: &ListState,
+        anchor_at: impl Fn(usize) -> Option<&'a str>,
+        locate: impl FnOnce(&str) -> Option<usize>,
+    ) {
+        if list.is_following_tail() {
+            self.copy_top = None;
+            return;
+        }
+        let mut top = list.logical_scroll_top();
+        if let Some((before, anchor)) = self.copy_top.take()
+            && before == top
+            && anchor_at(top.item_ix) != Some(anchor.as_str())
+            && let Some(moved) = locate(&anchor)
+            && moved > top.item_ix
+        {
+            top.item_ix = moved;
+            list.scroll_to(top);
+        }
+        self.copy_top = anchor_at(top.item_ix).map(|anchor| (top, anchor.to_owned()));
     }
 
     fn next_page(&mut self, loaded: usize) -> bool {
@@ -961,6 +1020,39 @@ mod tests {
         let mut invalid = saved;
         invalid["summary"] = json!({});
         assert!(Results::decode(reply(vec![invalid]), visible()).is_none());
+    }
+
+    #[test]
+    fn outline_copy_preserves_the_visible_prompt_without_overriding_user_scroll() {
+        use gpui::{ListAlignment, px};
+        let list = ListState::new(6, ListAlignment::Top, px(540.));
+        let mut reveal = Reveal::for_global(1, hit("old"));
+        reveal.target = RevealTarget::SessionOutline;
+        let mut top = ListOffset {
+            item_ix: 1,
+            offset_in_item: px(12.),
+        };
+        list.scroll_to(top);
+        reveal.preserve_copy_top(&list, |_| Some("reading"), |_| unreachable!());
+        reveal.preserve_copy_top(
+            &list,
+            |ix| (ix == 3).then_some("reading"),
+            |anchor| {
+                assert_eq!(anchor, "reading");
+                Some(3)
+            },
+        );
+        top.item_ix = 3;
+        assert_eq!(list.logical_scroll_top(), top);
+
+        top.offset_in_item = px(28.);
+        list.scroll_to(top);
+        reveal.preserve_copy_top(&list, |_| Some("moved"), |_| unreachable!());
+        assert_eq!(list.logical_scroll_top(), top);
+        list.splice(0..0, 2);
+        reveal.preserve_copy_top(&list, |_| Some("moved"), |_| unreachable!());
+        top.item_ix += 2;
+        assert_eq!(list.logical_scroll_top(), top);
     }
 
     #[test]

@@ -43,6 +43,7 @@ export interface WireSessionOutlineEntry {
   text: string
   title: string | null
   body?: string
+  at?: number
 }
 
 export interface WireSessionOutlineResponse {
@@ -247,11 +248,13 @@ function projectOutlineEntry(raw: unknown, sessionId: string): WireSessionOutlin
   const text = safeLine(entry.text, MAX_OUTLINE_TEXT_UNITS)
   const title = entry.title === null ? null : safeLine(entry.title, MAX_OUTLINE_TITLE_UNITS) || null
   const body = typeof entry.body === 'string' ? safeLine(entry.body, MAX_OUTLINE_BODY_UNITS) : ''
+  const at = entry.at
   return {
     anchor: messageAnchor(sessionId, entryId),
     text,
     title,
     ...(body && body !== text ? { body } : {}),
+    ...(typeof at === 'number' && Number.isSafeInteger(at) && at >= 0 ? { at } : {}),
   }
 }
 
