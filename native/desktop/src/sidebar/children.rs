@@ -52,6 +52,12 @@ pub(super) struct SessionHierarchy {
 
 impl SessionHierarchy {
     pub(super) fn build(sessions: &[Session], visible_ids: &[usize]) -> Self {
+        if !visible_ids
+            .iter()
+            .any(|&id| sessions[id].live.parent_key().is_some())
+        {
+            return Self::default();
+        }
         let mut key_to_idx: HashMap<&str, usize> = HashMap::with_capacity(visible_ids.len());
         for &id in visible_ids {
             if let Some(key) = sessions[id].live.session_key() {

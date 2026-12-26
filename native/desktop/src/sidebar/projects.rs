@@ -919,24 +919,14 @@ impl Workbench {
         ))
     }
 
-    /// Computes multi-root folder health (primary missing, missing added folders, total added
-    /// folders) for a live project so sidebar rows can render missing / `+N` badges.
-    #[allow(dead_code)]
-    pub(crate) fn project_folder_health(
+    pub(super) fn render_project_folder_status_badge(
         &self,
-        project_key: &str,
-    ) -> Option<edit_model::ProjectFolderHealth> {
-        let project = self.live.as_ref()?.project(project_key)?;
-        Some(edit_model::ProjectFolderHealth::from_project(project))
-    }
-
-    /// Renders a compact sidebar pill when a project has missing folders or multiple source
-    /// folders (`+N`), suitable for wiring into `sidebar.rs`'s project header row.
-    pub(crate) fn render_project_folder_status_badge(
-        &self,
-        project_key: &str,
+        project: &crate::host::live::projects::Project,
     ) -> Option<AnyElement> {
-        let health = self.project_folder_health(project_key)?;
+        if !project.missing && project.folders.is_empty() {
+            return None;
+        }
+        let health = edit_model::ProjectFolderHealth::from_project(project);
         let t = self.theme;
         let label = health.badge_label(t)?;
         let (bg, fg) = if health.any_missing() {
@@ -1273,6 +1263,7 @@ impl Workbench {
         mut scroller: Stateful<Div>,
         group: &ProjectGroup,
         member_projects: &[&str],
+        folders: &HashMap<&str, rows::ProjectFolder<'_>>,
         data: &SidebarData<'_>,
         child_ix: &mut usize,
         window: &mut Window,
@@ -1296,7 +1287,7 @@ impl Workbench {
 
         let mut group_stats = FolderStats::default();
         for &proj in member_projects {
-            group_stats.merge(self.project_folder_stats(proj, data, false));
+            group_stats.merge(folders[proj].stats);
         }
 
         if let Some(ProjectEditor::RenameGroup {
@@ -1480,7 +1471,7 @@ impl Workbench {
                         inner = self.append_project_folder(
                             inner,
                             proj_key,
-                            false,
+                            &folders[proj_key],
                             data,
                             &mut { target_ix },
                             window,

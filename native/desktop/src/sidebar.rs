@@ -232,6 +232,13 @@ impl FolderStats {
         self.unread += usize::from(s.unread);
     }
 
+    fn record_tree(&mut self, root: &Session, descendants: children::DescendantStats) {
+        self.record(root);
+        self.waiting += descendants.waiting;
+        self.running += descendants.running;
+        self.unread += descendants.unread;
+    }
+
     fn record_task(&mut self, task: &crate::tasks_live::SidebarTask<'_>) {
         let needs_attention = task.active && (task.needs_you || task.error);
         self.waiting += usize::from(needs_attention);
@@ -250,30 +257,8 @@ pub(super) struct SidebarData<'a> {
     pub(super) real_indices: &'a [usize],
     pub(super) active_real_chat_idx: Option<usize>,
     pub(super) live_tasks: &'a [crate::tasks_live::SidebarTask<'a>],
-    project_task_stats: HashMap<&'a str, FolderStats>,
+    total_stats: FolderStats,
     m: Metrics,
-}
-
-fn build_project_task_stats<'a>(
-    live_tasks: &[crate::tasks_live::SidebarTask<'a>],
-) -> HashMap<&'a str, FolderStats> {
-    let mut by_project: HashMap<&'a str, FolderStats> = HashMap::new();
-    for task in live_tasks {
-        if task.pinned {
-            continue;
-        }
-        let Some(project_path) = task.project_path else {
-            continue;
-        };
-        if project_path.trim().is_empty() {
-            continue;
-        }
-        by_project
-            .entry(project_path)
-            .or_default()
-            .record_task(task);
-    }
-    by_project
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1356,7 +1341,6 @@ impl Workbench {
         for task in &live_tasks {
             total_stats.record_task(task);
         }
-        let project_task_stats = build_project_task_stats(&live_tasks);
         *self.sidebar.hierarchy.borrow_mut() =
             children::SessionHierarchy::build(&self.sessions, &real_indices);
         let covered_task_ids: HashSet<&str> = if self.live.is_some() && !remote_workspace {
@@ -1400,7 +1384,7 @@ impl Workbench {
             real_indices: &real_indices,
             active_real_chat_idx,
             live_tasks: &live_tasks,
-            project_task_stats,
+            total_stats,
             m,
         };
 
@@ -1433,7 +1417,6 @@ impl Workbench {
                 })
                 .child(self.render_activity_sidebar_body(
                     &sidebar_data,
-                    total_stats,
                     overview_waiting,
                     active_is_empty_chat,
                     archives,
@@ -1930,12 +1913,15 @@ impl Workbench {
             .flatten()
     }
 
-    fn is_authorized_live_project(&self, project_key: &str) -> bool {
-        !project_key.trim().is_empty()
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|live| live.project(project_key).is_some())
+    fn sidebar_project_rows<'a>(&'a self, data: &SidebarData<'a>) -> rows::ProjectRows<'a> {
+        rows::project_rows(
+            self.live.as_ref(),
+            &self.sidebar.pinned_projects,
+            &self.sessions,
+            data.real_indices,
+            &self.sidebar.hierarchy.borrow(),
+            data.live_tasks,
+        )
     }
 
     fn append_projects_view(
@@ -2024,7 +2010,16 @@ impl Workbench {
             *child_ix += 1;
         }
 
-        self.append_projects_list_body(scroller, data, true, m, child_ix, window, cx)
+        self.append_projects_list_body(
+            scroller,
+            data,
+            self.sidebar_project_rows(data),
+            true,
+            m,
+            child_ix,
+            window,
+            cx,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2032,13 +2027,13 @@ impl Workbench {
         &self,
         mut scroller: Stateful<Div>,
         data: &SidebarData<'_>,
+        project_rows: rows::ProjectRows<'_>,
         show_projects_head: bool,
         m: Metrics,
         child_ix: &mut usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let real_indices = data.real_indices;
         let active_real_chat_idx = data.active_real_chat_idx;
         let live_tasks = data.live_tasks;
         let t = self.theme;
@@ -2048,12 +2043,8 @@ impl Workbench {
             mut pinned_projects,
             mut unpinned_projects,
             mut pinned_sessions,
-        } = rows::project_rows(
-            self.live.as_ref(),
-            &self.sidebar.pinned_projects,
-            &self.sessions,
-            real_indices,
-        );
+            folders,
+        } = project_rows;
         if self.live.is_some() {
             rows::order_pinned_projects(
                 &mut pinned_projects,
@@ -2089,7 +2080,7 @@ impl Workbench {
             rows::order_activity_projects(
                 &mut unpinned_projects,
                 &self.sidebar.projects.meta.by_path,
-                |path| self.project_folder_stats(path, data, false),
+                |path| folders[path].stats,
             );
         } else if self.live.is_some() {
             rows::order_manual_projects(
@@ -2108,16 +2099,12 @@ impl Workbench {
             let pinned_hovered = self.sidebar.hovered == Some(HoveredItem::PinnedHead);
             let mut pinned_stats = FolderStats::default();
             for &proj in &pinned_projects {
-                pinned_stats.merge(self.project_folder_stats(proj, data, self.live.is_none()));
+                pinned_stats.merge(folders[proj].stats);
             }
             {
                 let hierarchy = self.sidebar.hierarchy.borrow();
                 for &idx in &pinned_sessions {
-                    pinned_stats.record(&self.sessions[idx]);
-                    let ds = hierarchy.stats_of(idx);
-                    pinned_stats.waiting += ds.waiting;
-                    pinned_stats.running += ds.running;
-                    pinned_stats.unread += ds.unread;
+                    pinned_stats.record_tree(&self.sessions[idx], hierarchy.stats_of(idx));
                 }
             }
             for task in &pinned_tasks {
@@ -2257,7 +2244,7 @@ impl Workbench {
                         inner = self.append_project_folder(
                             inner,
                             proj_key,
-                            self.live.is_none(),
+                            &folders[proj_key],
                             data,
                             &mut { pinned_target_ix },
                             window,
@@ -2500,14 +2487,22 @@ impl Workbench {
                 &self.sidebar.projects.meta.by_path,
             );
             if let Some(proj_key) = partitioned.no_project {
-                scroller = self
-                    .append_project_folder(scroller, proj_key, false, data, child_ix, window, cx);
+                scroller = self.append_project_folder(
+                    scroller,
+                    proj_key,
+                    &folders[proj_key],
+                    data,
+                    child_ix,
+                    window,
+                    cx,
+                );
             }
             for section in partitioned.grouped {
                 scroller = self.append_project_group_section(
                     scroller,
                     section.group,
                     &section.projects,
+                    &folders,
                     data,
                     child_ix,
                     window,
@@ -2527,14 +2522,27 @@ impl Workbench {
                 *child_ix += 1;
                 for proj_key in partitioned.ungrouped {
                     scroller = self.append_project_folder(
-                        scroller, proj_key, false, data, child_ix, window, cx,
+                        scroller,
+                        proj_key,
+                        &folders[proj_key],
+                        data,
+                        child_ix,
+                        window,
+                        cx,
                     );
                 }
             }
         } else {
             for proj_key in unpinned_projects {
-                scroller = self
-                    .append_project_folder(scroller, proj_key, false, data, child_ix, window, cx);
+                scroller = self.append_project_folder(
+                    scroller,
+                    proj_key,
+                    &folders[proj_key],
+                    data,
+                    child_ix,
+                    window,
+                    cx,
+                );
             }
         }
         scroller = self.append_archived_projects_link(scroller, m, child_ix, cx);
@@ -2579,11 +2587,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let mut kids = hierarchy.children_of(idx).to_vec();
+        let kids = hierarchy.children_of(idx);
         let has_children = !kids.is_empty();
-        if has_children {
-            rows::sort_rows(&mut kids, &self.sessions, child_sort_mode, self.demo);
-        }
         let stats = hierarchy.stats_of(idx);
         let child_selected =
             active_real_chat_idx.is_some_and(|active| hierarchy.contains_descendant(idx, active));
@@ -2624,6 +2629,8 @@ impl Workbench {
                     let mut inner = col()
                         .id(SharedString::from(format!("sess-kids-inner:{scope}:{idx}")))
                         .w_full();
+                    let mut kids = kids.to_vec();
+                    rows::sort_rows(&mut kids, &self.sessions, child_sort_mode, self.demo);
                     let last = kids.len().saturating_sub(1);
                     for (pos, child_id) in kids.into_iter().enumerate() {
                         let child_branch = if pos == last {
@@ -2662,13 +2669,12 @@ impl Workbench {
         &self,
         mut scroller: Stateful<Div>,
         project_key: &str,
-        include_pinned: bool,
+        folder: &rows::ProjectFolder<'_>,
         data: &SidebarData<'_>,
         child_ix: &mut usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let real_indices = data.real_indices;
         let active_real_chat_idx = data.active_real_chat_idx;
         let m = data.m;
         let t = self.theme;
@@ -2685,33 +2691,16 @@ impl Workbench {
             .is_some_and(|live| live.project_pin_pending(project_key))
             || self.sidebar.projects.meta.project_pending(project_key);
 
-        let mut folder_sessions: Vec<usize> = real_indices
-            .iter()
-            .copied()
-            .filter(|&i| {
-                rows::in_folder(&self.sessions[i], project_key, include_pinned)
-                    && !hierarchy.is_nested(i)
-            })
-            .collect();
-
-        let mode = self.session_sort_for_project(project_key);
-        rows::sort_rows_with_order(
-            &mut folder_sessions,
-            &self.sessions,
-            mode,
-            self.custom_session_order_for_project(project_key),
-            self.demo,
-        );
-
-        let stats = self.project_folder_stats(project_key, data, include_pinned);
+        let stats = folder.stats;
         let is_scratch = project_key.trim().is_empty();
         let display_name = if is_scratch {
             t.tr("No project", "无项目")
+        } else if self.live.is_some() {
+            folder
+                .live_project
+                .map_or(project_key, |project| project.name.as_str())
         } else {
-            self.live.as_ref().map_or_else(
-                || project_display_name(project_key, t),
-                |live| live.project_name(project_key),
-            )
+            project_display_name(project_key, t)
         }
         .to_string();
         let row_fg = if show_tools {
@@ -2792,7 +2781,7 @@ impl Workbench {
                             render_project_folder_mark(t).into_any_element()
                         })
                         .child(div().min_w_0().truncate().child(display_name))
-                        .children(self.render_project_folder_status_badge(project_key))
+                        .children(folder.live_project.and_then(|project| self.render_project_folder_status_badge(project)))
                         .when(saving_pin, |el| {
                             el.child(div().flex_shrink_0().text_color(t.c("shell-faint"))
                                 .child(t.tr("Saving…", "保存中…")))
@@ -2881,8 +2870,7 @@ impl Workbench {
             self.append_project_archive_confirm_if_active(scroller, project_key, child_ix, cx);
 
         let folder_target_ix = *child_ix;
-        let has_folder_tasks = self.is_authorized_live_project(project_key);
-        if (has_folder_tasks || !folder_sessions.is_empty())
+        if (folder.live_project.is_some() || !folder.sessions.is_empty())
             && let Some(body) = crate::ui::disclosure_opt(
                 SharedString::from(format!("folder-body:{project_key}")),
                 open,
@@ -2893,10 +2881,11 @@ impl Workbench {
                     let mut inner = col()
                         .id(SharedString::from(format!("folder-inner:{project_key}")))
                         .w_full();
-                    if has_folder_tasks {
+                    let mode = self.session_sort_for_project(project_key);
+                    if !folder.tasks.is_empty() {
                         let active_task_id = self.active_sidebar_task_id();
-                        let folder_tasks =
-                            rows::project_tasks(data.live_tasks, project_key, true, mode);
+                        let mut folder_tasks = folder.tasks.clone();
+                        rows::sort_sidebar_tasks(&mut folder_tasks, mode);
                         for task in folder_tasks {
                             let is_active = active_task_id == Some(task.id);
                             self.record_row_scroll(is_active, folder_target_ix);
@@ -2915,22 +2904,23 @@ impl Workbench {
                         }
                     }
 
-                    if !folder_sessions.is_empty() {
+                    if !folder.sessions.is_empty() {
+                        let mut folder_sessions = folder.sessions.clone();
+                        rows::sort_rows_with_order(
+                            &mut folder_sessions,
+                            &self.sessions,
+                            mode,
+                            self.custom_session_order_for_project(project_key),
+                            self.demo,
+                        );
                         let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
                         let total = folder_sessions.len();
-                        if !all_shown && total > rows::ROWS_SHOWN {
-                            rows::limit_rows_keeping(
+                        if !all_shown {
+                            rows::limit_project_rows(
                                 &mut folder_sessions,
                                 &self.sessions,
                                 active_real_chat_idx,
-                                |id| {
-                                    active_real_chat_idx.is_some_and(|active| {
-                                        hierarchy.contains_descendant(id, active)
-                                    }) || {
-                                        let ds = hierarchy.stats_of(id);
-                                        ds.has_active() || ds.has_draft
-                                    }
-                                },
+                                &hierarchy,
                             );
                         }
                         let hidden = total - folder_sessions.len();
@@ -4148,32 +4138,6 @@ impl Workbench {
         scroller
     }
 
-    fn project_folder_stats(
-        &self,
-        project_key: &str,
-        data: &SidebarData<'_>,
-        include_pinned: bool,
-    ) -> FolderStats {
-        let hierarchy = self.sidebar.hierarchy.borrow();
-        let mut stats = FolderStats::default();
-        for &idx in data.real_indices {
-            let s = &self.sessions[idx];
-            if !rows::in_folder(s, project_key, include_pinned) {
-                continue;
-            }
-            if !include_pinned && rows::globally_pinned(&self.sessions[hierarchy.root_of(idx)]) {
-                continue;
-            }
-            stats.record(s);
-        }
-        if self.is_authorized_live_project(project_key)
-            && let Some(&task_stats) = data.project_task_stats.get(project_key)
-        {
-            stats.merge(task_stats);
-        }
-        stats
-    }
-
     fn render_collapsed_stats_indicator(
         &self,
         dots_id: impl Into<ElementId>,
@@ -5243,8 +5207,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountMenuEntries, SIDEBAR_PAGES, account_menu_entries, build_project_task_stats,
-        dot_opacity, overview_badge_count, page_icon, show_host_menu_add, show_top_nav_page,
+        AccountMenuEntries, SIDEBAR_PAGES, account_menu_entries, dot_opacity, overview_badge_count,
+        page_icon, show_host_menu_add, show_top_nav_page,
     };
     use crate::Page;
 
@@ -5568,11 +5532,20 @@ mod tests {
             make("t-other", Some("/repo/b"), false, false, false, true),
             make("t-none", None, true, true, false, true),
         ];
-        let grouped = build_project_task_stats(&tasks);
-        assert_eq!(grouped.len(), 2);
-        let a = grouped["/repo/a"];
+        let mut live = crate::host::live::Live::default();
+        live.projects = serde_json::from_value(serde_json::json!([
+            {"path": "/repo/a", "name": "A", "missing": false},
+            {"path": "/repo/b", "name": "B", "missing": false}
+        ]))
+        .unwrap();
+        let grouped =
+            super::rows::project_rows(Some(&live), &[], &[], &[], &Default::default(), &tasks)
+                .folders;
+        assert_eq!(grouped.len(), 3);
+        assert!(grouped[""].tasks.is_empty());
+        let a = grouped["/repo/a"].stats;
         assert_eq!((a.waiting, a.running, a.unread), (1, 1, 1));
-        let b = grouped["/repo/b"];
+        let b = grouped["/repo/b"].stats;
         assert_eq!((b.waiting, b.running, b.unread), (0, 0, 1));
     }
 

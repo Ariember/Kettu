@@ -9,12 +9,16 @@ use gpui_component::tooltip::Tooltip;
 
 use super::{
     FolderStats, SessionSortMode,
+    children::SessionHierarchy,
     projects::{LivePinnedSort, ProjectGroup, ProjectMeta},
     session_is_running,
 };
 use crate::{
     Session, Workbench,
-    host::live::Live,
+    host::live::{
+        Live,
+        projects::{Project, compare_path_key},
+    },
     reminders_live::{
         ReminderStatus, SessionReminder, format_reminder_time, local_offset, now_millis,
     },
@@ -29,6 +33,15 @@ pub(super) struct ProjectRows<'a> {
     pub pinned_projects: Vec<&'a str>,
     pub unpinned_projects: Vec<&'a str>,
     pub pinned_sessions: Vec<usize>,
+    pub folders: HashMap<&'a str, ProjectFolder<'a>>,
+}
+
+#[derive(Default)]
+pub(super) struct ProjectFolder<'a> {
+    pub live_project: Option<&'a Project>,
+    pub sessions: Vec<usize>,
+    pub tasks: Vec<SidebarTask<'a>>,
+    pub stats: FolderStats,
 }
 
 pub(super) struct GroupedProjects<'a> {
@@ -48,7 +61,7 @@ pub(super) struct ActivityTasks<'a> {
     pub completed: Vec<SidebarTask<'a>>,
 }
 
-fn sort_sidebar_tasks(tasks: &mut [SidebarTask<'_>], mode: SessionSortMode) {
+pub(super) fn sort_sidebar_tasks(tasks: &mut [SidebarTask<'_>], mode: SessionSortMode) {
     match mode {
         SessionSortMode::Title => {
             tasks.sort_by_cached_key(|task| (task.title.to_lowercase(), task.id));
@@ -60,26 +73,6 @@ fn sort_sidebar_tasks(tasks: &mut [SidebarTask<'_>], mode: SessionSortMode) {
             tasks.sort_by_key(|task| (Reverse((task.updated_at, task.created_at)), task.id));
         }
     }
-}
-
-/// Match non-pinned workflow tasks to an authorized project by exact canonical path only.
-/// Never falls back to folder basename or fuzzy matching, and never duplicates pinned tasks.
-pub(super) fn project_tasks<'a>(
-    tasks: &[SidebarTask<'a>],
-    project_key: &str,
-    authorized: bool,
-    mode: SessionSortMode,
-) -> Vec<SidebarTask<'a>> {
-    if !authorized || project_key.trim().is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<SidebarTask<'a>> = tasks
-        .iter()
-        .copied()
-        .filter(|task| !task.pinned && task.project_path == Some(project_key))
-        .collect();
-    sort_sidebar_tasks(&mut out, mode);
-    out
 }
 
 pub(super) fn pinned_tasks<'a>(
@@ -156,15 +149,14 @@ pub(super) fn order_activity_projects<'a>(
 
 /// Apply persisted host pinned-project order while keeping unlisted entries in pin-time order.
 pub(super) fn order_pinned_projects(projects: &mut [&str], pinned_order: &[String]) {
-    if pinned_order.is_empty() {
+    if pinned_order.is_empty() || projects.len() < 2 {
         return;
     }
-    projects.sort_by_key(|&path| {
-        pinned_order
-            .iter()
-            .position(|entry| entry == path)
-            .map_or((1u8, usize::MAX), |pos| (0u8, pos))
-    });
+    let mut positions = HashMap::with_capacity(pinned_order.len());
+    for (i, key) in pinned_order.iter().enumerate() {
+        positions.entry(key.as_str()).or_insert(i);
+    }
+    projects.sort_by_cached_key(|&path| positions.get(path).copied().unwrap_or(usize::MAX));
 }
 
 /// Partition unpinned projects into the built-in No project folder (always first),
@@ -209,10 +201,6 @@ pub(super) fn globally_pinned(session: &Session) -> bool {
     session.pinned && session.live.project_pinned_at.is_none()
 }
 
-pub(super) fn in_folder(session: &Session, path: &str, include_pinned: bool) -> bool {
-    session.project == path && (include_pinned || !globally_pinned(session))
-}
-
 /// Live projects exist independently of their sessions. The built-in No project
 /// folder (`""`) is always present at the top of unpinned folders, even before
 /// any scratch session exists. A global session pin stays in Pinned even when
@@ -222,19 +210,28 @@ pub(super) fn project_rows<'a>(
     local_pins: &'a [String],
     sessions: &'a [Session],
     ids: &[usize],
+    hierarchy: &SessionHierarchy,
+    tasks: &[SidebarTask<'a>],
 ) -> ProjectRows<'a> {
-    let mut seen = HashSet::new();
     let mut pinned = Vec::new();
     let mut unpinned_projects = vec![""];
     let mut pinned_sessions = Vec::new();
-    seen.insert("");
+    let project_count = live.map_or(0, |host| host.projects.len());
+    let mut folders = HashMap::with_capacity(project_count + 1);
+    folders.insert("", ProjectFolder::default());
+    // Live::project uses the first equivalent host path. Session and task
+    // membership still use exact keys, even when two paths share a name.
+    let mut projects_by_key = HashMap::with_capacity(project_count);
     if let Some(live) = live {
         for project in &live.projects {
             let path = project.path.as_str();
             if path.trim().is_empty() {
                 continue;
             }
-            seen.insert(path);
+            let first = *projects_by_key
+                .entry(compare_path_key(path))
+                .or_insert(project);
+            folders.entry(path).or_default().live_project = Some(first);
             if let Some(at) = project.pinned_at() {
                 pinned.push((at, path));
             } else {
@@ -242,14 +239,47 @@ pub(super) fn project_rows<'a>(
             }
         }
     }
+    let local: HashSet<&str> = local_pins
+        .iter()
+        .map(String::as_str)
+        .filter(|path| live.is_none() && !path.trim().is_empty())
+        .collect();
     for &id in ids {
         let session = &sessions[id];
-        let is_scratch = session.project.trim().is_empty();
-        let local_pin = live.is_none() && !is_scratch && local_pins.contains(&session.project);
+        let path = session.project.as_str();
+        let local_pin = local.contains(path);
         if globally_pinned(session) && !local_pin {
             pinned_sessions.push(id);
-        } else if !is_scratch && seen.insert(session.project.as_str()) && !local_pin {
-            unpinned_projects.push(session.project.as_str());
+            continue;
+        }
+        if !path.is_empty() && path.trim().is_empty() {
+            continue;
+        }
+        let folder = folders.entry(path).or_insert_with(|| {
+            if !local_pin {
+                unpinned_projects.push(path);
+            }
+            ProjectFolder {
+                live_project: live
+                    .and_then(|_| projects_by_key.get(&compare_path_key(path)).copied()),
+                ..Default::default()
+            }
+        });
+        // A nested row belongs to the same folder as its visible root. Use
+        // the root's rollup once, so global pins also take their children.
+        if !hierarchy.is_nested(id) {
+            folder.sessions.push(id);
+            folder.stats.record_tree(session, hierarchy.stats_of(id));
+        }
+    }
+    for &task in tasks {
+        if !task.pinned
+            && let Some(path) = task.project_path
+            && let Some(folder) = folders.get_mut(path)
+            && folder.live_project.is_some()
+        {
+            folder.tasks.push(task);
+            folder.stats.record_task(&task);
         }
     }
     let pinned_projects = if live.is_some() {
@@ -259,13 +289,14 @@ pub(super) fn project_rows<'a>(
         local_pins
             .iter()
             .map(String::as_str)
-            .filter(|path| !path.trim().is_empty() && seen.contains(path))
+            .filter(|path| !path.trim().is_empty() && folders.contains_key(path))
             .collect()
     };
     ProjectRows {
         pinned_projects,
         unpinned_projects,
         pinned_sessions,
+        folders,
     }
 }
 
@@ -384,6 +415,25 @@ pub(super) fn sort_activity(ids: &mut [usize], sessions: &[Session], demo: bool)
     }
 }
 
+pub(super) fn limit_project_rows(
+    ids: &mut Vec<usize>,
+    sessions: &[Session],
+    active: Option<usize>,
+    hierarchy: &SessionHierarchy,
+) {
+    if ids.len() <= ROWS_SHOWN {
+        return;
+    }
+    limit_rows_keeping(ids, sessions, active, |id| {
+        let stats = hierarchy.stats_of(id);
+        stats.has_active()
+            || stats.has_draft
+            || active.is_some_and(|selected| {
+                stats.total_children > 0 && hierarchy.contains_descendant(id, selected)
+            })
+    });
+}
+
 #[cfg(test)]
 fn limit_rows(ids: &mut Vec<usize>, sessions: &[Session], active: Option<usize>) {
     limit_rows_keeping(ids, sessions, active, |_| false);
@@ -391,7 +441,7 @@ fn limit_rows(ids: &mut Vec<usize>, sessions: &[Session], active: Option<usize>)
 
 /// Match sidebar-drafts.ts::limitSidebarRows / keepInSight. Limiting a
 /// folder must never put a request, active run, visible chat or draft out of reach.
-pub(super) fn limit_rows_keeping(
+fn limit_rows_keeping(
     ids: &mut Vec<usize>,
     sessions: &[Session],
     active: Option<usize>,
@@ -830,13 +880,13 @@ mod tests {
             );
         }
         let local = ["/ordinary".into(), String::new()];
-        let rows = project_rows(Some(&live), &local, &[], &[]);
+        let rows = project_rows(Some(&live), &local, &[], &[], &Default::default(), &[]);
         assert_eq!(rows.pinned_projects, ["/earliest", "/a", "/z"]);
         assert_eq!(rows.unpinned_projects, ["", "/ordinary"]);
         assert!(rows.pinned_sessions.is_empty());
 
         let empty_pins = [String::new()];
-        let empty_rows = project_rows(None, &empty_pins, &[], &[]);
+        let empty_rows = project_rows(None, &empty_pins, &[], &[], &Default::default(), &[]);
         assert!(empty_rows.pinned_projects.is_empty());
         assert_eq!(empty_rows.unpinned_projects, [""]);
     }
@@ -864,7 +914,7 @@ mod tests {
             ]))
             .unwrap();
             let ids = [0, 1, 2, 3];
-            let rows = project_rows(Some(&live), &[], &sessions, &ids);
+            let rows = project_rows(Some(&live), &[], &sessions, &ids, &Default::default(), &[]);
             assert_eq!(rows.pinned_projects.is_empty(), at.is_none());
             let expected_unpinned: Vec<&str> = if at.is_some() {
                 vec![""]
@@ -873,19 +923,101 @@ mod tests {
             };
             assert_eq!(rows.unpinned_projects, expected_unpinned);
             assert_eq!(rows.pinned_sessions, [0]);
-            let mut folder: Vec<_> = ids
-                .into_iter()
-                .filter(|&id| in_folder(&sessions[id], "/a", false))
-                .collect();
+            let mut folder = rows.folders["/a"].sessions.clone();
+            assert_eq!(folder, [1, 2, 3]);
             for mode in [SessionSortMode::Activity, SessionSortMode::Title] {
                 sort_rows(&mut folder, &sessions, mode, false);
                 assert_eq!(folder, [2, 3, 1]);
             }
         }
         let local = ["/a".into()];
-        let rows = project_rows(None, &local, &sessions, &[0, 1]);
+        let rows = project_rows(None, &local, &sessions, &[0, 1], &Default::default(), &[]);
+        assert_eq!(rows.folders["/a"].sessions, [0, 1]);
         assert_eq!(rows.pinned_projects, ["/a"]);
         assert!(rows.pinned_sessions.is_empty());
+    }
+
+    #[test]
+    fn folder_rollups_follow_visible_roots_and_their_pin_scope() {
+        let mut sessions = [
+            chat("Pinned", 1, None),
+            chat("Pinned child", 2, None),
+            chat("Parent", 3, None),
+            chat("Child", 4, None),
+            chat("Grandchild", 5, None),
+            chat("Hidden", 6, None),
+        ];
+        for (i, parent) in [None, Some("0"), None, Some("2"), Some("3"), None]
+            .into_iter()
+            .enumerate()
+        {
+            sessions[i].project = "/a".into();
+            sessions[i]
+                .live
+                .bind_test_hierarchy(&i.to_string(), parent, false);
+        }
+        sessions[0].pinned = true;
+        sessions[1].waiting = true;
+        sessions[2].running = true;
+        sessions[3].running = true;
+        sessions[3].waiting = true;
+        sessions[4].unread = true;
+        sessions[5].unread = true;
+
+        let ids = [0, 1, 2, 3, 4];
+        let tree = SessionHierarchy::build(&sessions, &ids);
+        let rows = project_rows(None, &[], &sessions, &ids, &tree, &[]);
+        assert_eq!(rows.pinned_sessions, [0]);
+        assert_eq!(rows.folders["/a"].sessions, [2]);
+        let stats = rows.folders["/a"].stats;
+        assert_eq!((stats.waiting, stats.running, stats.unread), (1, 1, 1));
+
+        let local = ["/a".to_owned()];
+        let rows = project_rows(None, &local, &sessions, &ids, &tree, &[]);
+        assert!(rows.pinned_sessions.is_empty());
+        assert_eq!(rows.folders["/a"].sessions, [0, 2]);
+        let stats = rows.folders["/a"].stats;
+        assert_eq!((stats.waiting, stats.running, stats.unread), (2, 1, 1));
+    }
+
+    #[test]
+    fn folder_names_follow_host_path_rules_but_tasks_stay_on_the_exact_key() {
+        let mut live = Live::default();
+        live.projects = serde_json::from_value(serde_json::json!([
+            {"path":"D:/Repo","name":"Project","missing":false},
+            {"path":"d:/repo/","name":"Duplicate","missing":false}
+        ]))
+        .unwrap();
+        let mut session = chat("Alias", 1, None);
+        session.project = r"d:\repo".into();
+        let sessions = [session];
+        let tasks = [sample_task(
+            "task",
+            Some(r"d:\repo"),
+            false,
+            true,
+            true,
+            false,
+            50,
+        )];
+        let rows = project_rows(
+            Some(&live),
+            &[],
+            &sessions,
+            &[0],
+            &Default::default(),
+            &tasks,
+        );
+        for key in ["D:/Repo", "d:/repo/", r"d:\repo"] {
+            assert!(std::ptr::eq(
+                rows.folders[key].live_project.unwrap(),
+                live.project(key).unwrap(),
+            ));
+        }
+        assert!(rows.folders["D:/Repo"].tasks.is_empty());
+        assert!(rows.folders["d:/repo/"].tasks.is_empty());
+        assert_eq!(rows.folders[r"d:\repo"].tasks, tasks);
+        assert_eq!(rows.folders[r"d:\repo"].stats.waiting, 1);
     }
 
     #[test]
@@ -955,6 +1087,25 @@ mod tests {
         let mut kept: Vec<_> = (0..sessions.len()).collect();
         limit_rows_keeping(&mut kept, &sessions, None, |id| id == 9);
         assert_eq!(kept, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn limited_folders_keep_roots_of_selected_active_and_drafted_children() {
+        let mut sessions: Vec<_> = (0..12).map(|id| chat("test", id, None)).collect();
+        for (id, session) in sessions.iter_mut().enumerate() {
+            let parent = id.checked_sub(9).map(|i| (i + 6).to_string());
+            session
+                .live
+                .bind_test_hierarchy(&id.to_string(), parent.as_deref(), true);
+        }
+        sessions[10].waiting = true;
+        sessions[11].draft = "unsent".into();
+        let ids: Vec<_> = (0..sessions.len()).collect();
+        let tree = SessionHierarchy::build(&sessions, &ids);
+        let rows = project_rows(None, &[], &sessions, &ids, &tree, &[]);
+        let mut roots = rows.folders[""].sessions.clone();
+        limit_project_rows(&mut roots, &sessions, Some(9), &tree);
+        assert_eq!(roots, [0, 1, 2, 3, 4, 6, 7, 8]);
     }
 
     #[test]
@@ -1057,6 +1208,10 @@ mod tests {
         let mut pinned = vec!["/a", "/b", "/c"];
         order_pinned_projects(&mut pinned, &["/c".into(), "/a".into()]);
         assert_eq!(pinned, ["/c", "/a", "/b"]);
+
+        let mut pinned = vec!["/b", "/a", "/c", "/d"];
+        order_pinned_projects(&mut pinned, &["/d".into(), "/a".into(), "/d".into()]);
+        assert_eq!(pinned, ["/d", "/a", "/b", "/c"]);
     }
 
     fn sample_task<'a>(
@@ -1095,15 +1250,34 @@ mod tests {
             sample_task("t-unauth", None, false, false, false, false, 100),
         ];
 
-        let proj_a = project_tasks(&tasks, "/work/app", true, SessionSortMode::Activity);
+        let mut live = Live::default();
+        live.projects = serde_json::from_value(serde_json::json!([
+            {"path":"/work/app","name":"A","missing":false},
+            {"path":"/other/app","name":"B","missing":false}
+        ]))
+        .unwrap();
+        let rows = project_rows(Some(&live), &[], &[], &[], &Default::default(), &tasks);
+        let proj_a = &rows.folders["/work/app"].tasks;
         assert_eq!(proj_a.iter().map(|t| t.id).collect::<Vec<_>>(), vec!["t-a"]);
 
-        let proj_b = project_tasks(&tasks, "/other/app", true, SessionSortMode::Activity);
+        let proj_b = &rows.folders["/other/app"].tasks;
         assert_eq!(proj_b.iter().map(|t| t.id).collect::<Vec<_>>(), vec!["t-b"]);
 
         // Unauthorized or scratch folder never receives tasks.
-        assert!(project_tasks(&tasks, "/work/app", false, SessionSortMode::Activity).is_empty());
-        assert!(project_tasks(&tasks, "", true, SessionSortMode::Activity).is_empty());
+        live.projects.remove(0);
+        let mut session = chat("Orphan", 1, None);
+        session.project = "/work/app".into();
+        let sessions = [session];
+        let rows = project_rows(
+            Some(&live),
+            &[],
+            &sessions,
+            &[0],
+            &Default::default(),
+            &tasks,
+        );
+        assert!(rows.folders["/work/app"].tasks.is_empty());
+        assert!(rows.folders[""].tasks.is_empty());
 
         let pinned = pinned_tasks(&tasks, LivePinnedSort::Pin);
         assert_eq!(

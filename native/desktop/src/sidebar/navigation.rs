@@ -5,10 +5,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    FolderStats, ProjectSortMode, SessionSortMode, build_project_task_stats, children,
-    projects::ProjectsMetaState, rows, session_is_running,
+    ProjectSortMode, SessionSortMode, children, projects::ProjectsMetaState, rows,
+    session_is_running,
 };
-use crate::{Page, Session, Workbench, host::live::Live};
+use crate::{Page, Session, Workbench, host::live::Live, tasks_live::SidebarTask};
 
 pub(super) struct OrderContext<'a> {
     pub sessions: &'a [Session],
@@ -27,7 +27,7 @@ pub(super) struct OrderContext<'a> {
     pub title_sorted_projects: &'a HashSet<String>,
     pub collapsed_groups: &'a HashSet<String>,
     pub projects_meta: &'a ProjectsMetaState,
-    pub project_task_stats: &'a HashMap<&'a str, FolderStats>,
+    pub live_tasks: &'a [SidebarTask<'a>],
 }
 
 fn session_sort_for(ctx: &OrderContext<'_>, project_key: &str) -> SessionSortMode {
@@ -42,34 +42,6 @@ fn session_sort_for(ctx: &OrderContext<'_>, project_key: &str) -> SessionSortMod
     }
 }
 
-fn folder_stats(
-    ctx: &OrderContext<'_>,
-    real_indices: &[usize],
-    hierarchy: &children::SessionHierarchy,
-    project_key: &str,
-    include_pinned: bool,
-) -> FolderStats {
-    let mut stats = FolderStats::default();
-    for &idx in real_indices {
-        let s = &ctx.sessions[idx];
-        if !rows::in_folder(s, project_key, include_pinned) {
-            continue;
-        }
-        if !include_pinned && rows::globally_pinned(&ctx.sessions[hierarchy.root_of(idx)]) {
-            continue;
-        }
-        stats.record(s);
-    }
-    let authorized = !project_key.trim().is_empty()
-        && ctx
-            .live
-            .is_some_and(|live| live.project(project_key).is_some());
-    if authorized && let Some(&task_stats) = ctx.project_task_stats.get(project_key) {
-        stats.merge(task_stats);
-    }
-    stats
-}
-
 fn append_tree_order(
     out: &mut Vec<usize>,
     idx: usize,
@@ -78,11 +50,10 @@ fn append_tree_order(
     ctx: &OrderContext<'_>,
 ) {
     out.push(idx);
-    let mut kids = hierarchy.children_of(idx).to_vec();
+    let kids = hierarchy.children_of(idx);
     if kids.is_empty() {
         return;
     }
-    rows::sort_rows(&mut kids, ctx.sessions, child_sort_mode, ctx.demo);
     let stats = hierarchy.stats_of(idx);
     let child_selected = ctx
         .active_real_chat_idx
@@ -94,6 +65,8 @@ fn append_tree_order(
     let expanded =
         children::resolve_parent_expansion(true, user_expanded, stats.has_active(), child_selected);
     if expanded {
+        let mut kids = kids.to_vec();
+        rows::sort_rows(&mut kids, ctx.sessions, child_sort_mode, ctx.demo);
         for child_id in kids {
             append_tree_order(out, child_id, child_sort_mode, hierarchy, ctx);
         }
@@ -103,25 +76,14 @@ fn append_tree_order(
 fn append_folder_order(
     out: &mut Vec<usize>,
     project_key: &str,
-    include_pinned: bool,
-    real_indices: &[usize],
+    folder: &rows::ProjectFolder<'_>,
     hierarchy: &children::SessionHierarchy,
     ctx: &OrderContext<'_>,
 ) {
-    if ctx.collapsed_projects.contains(project_key) {
+    if ctx.collapsed_projects.contains(project_key) || folder.sessions.is_empty() {
         return;
     }
-    let mut folder_sessions: Vec<usize> = real_indices
-        .iter()
-        .copied()
-        .filter(|&i| {
-            rows::in_folder(&ctx.sessions[i], project_key, include_pinned)
-                && !hierarchy.is_nested(i)
-        })
-        .collect();
-    if folder_sessions.is_empty() {
-        return;
-    }
+    let mut folder_sessions = folder.sessions.clone();
     let mode = session_sort_for(ctx, project_key);
     let custom = if project_key.trim().is_empty() {
         &ctx.projects_meta.no_project.session_order[..]
@@ -132,20 +94,12 @@ fn append_folder_order(
             .map_or(&[] as &[String], |meta| meta.session_order.as_slice())
     };
     rows::sort_rows_with_order(&mut folder_sessions, ctx.sessions, mode, custom, ctx.demo);
-    let all_shown = ctx.expanded_all_rows.contains(project_key);
-    if !all_shown && folder_sessions.len() > rows::ROWS_SHOWN {
-        rows::limit_rows_keeping(
+    if !ctx.expanded_all_rows.contains(project_key) {
+        rows::limit_project_rows(
             &mut folder_sessions,
             ctx.sessions,
             ctx.active_real_chat_idx,
-            |id| {
-                ctx.active_real_chat_idx
-                    .is_some_and(|active| hierarchy.contains_descendant(id, active))
-                    || {
-                        let ds = hierarchy.stats_of(id);
-                        ds.has_active() || ds.has_draft
-                    }
-            },
+            hierarchy,
         );
     }
     for idx in folder_sessions {
@@ -196,7 +150,15 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
         mut pinned_projects,
         mut unpinned_projects,
         mut pinned_sessions,
-    } = rows::project_rows(ctx.live, ctx.pinned_projects, ctx.sessions, &real_indices);
+        folders,
+    } = rows::project_rows(
+        ctx.live,
+        ctx.pinned_projects,
+        ctx.sessions,
+        &real_indices,
+        &hierarchy,
+        ctx.live_tasks,
+    );
     if ctx.live.is_some() {
         rows::order_pinned_projects(
             &mut pinned_projects,
@@ -220,7 +182,7 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
 
     if ctx.project_sort == ProjectSortMode::Activity {
         rows::order_activity_projects(&mut unpinned_projects, &ctx.projects_meta.by_path, |path| {
-            folder_stats(ctx, &real_indices, &hierarchy, path, false)
+            folders[path].stats
         });
     } else if ctx.live.is_some() {
         rows::order_manual_projects(&mut unpinned_projects, &ctx.projects_meta.by_path);
@@ -229,14 +191,7 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
     let mut out = Vec::with_capacity(real_indices.len());
     if !ctx.pinned_collapsed {
         for &proj_key in &pinned_projects {
-            append_folder_order(
-                &mut out,
-                proj_key,
-                ctx.live.is_none(),
-                &real_indices,
-                &hierarchy,
-                ctx,
-            );
+            append_folder_order(&mut out, proj_key, &folders[proj_key], &hierarchy, ctx);
         }
         for &idx in &pinned_sessions {
             let child_mode = session_sort_for(ctx, &ctx.sessions[idx].project);
@@ -251,22 +206,22 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
             &ctx.projects_meta.by_path,
         );
         if let Some(proj_key) = partitioned.no_project {
-            append_folder_order(&mut out, proj_key, false, &real_indices, &hierarchy, ctx);
+            append_folder_order(&mut out, proj_key, &folders[proj_key], &hierarchy, ctx);
         }
         for section in partitioned.grouped {
             if ctx.collapsed_groups.contains(&section.group.id) {
                 continue;
             }
             for &proj_key in &section.projects {
-                append_folder_order(&mut out, proj_key, false, &real_indices, &hierarchy, ctx);
+                append_folder_order(&mut out, proj_key, &folders[proj_key], &hierarchy, ctx);
             }
         }
         for &proj_key in &partitioned.ungrouped {
-            append_folder_order(&mut out, proj_key, false, &real_indices, &hierarchy, ctx);
+            append_folder_order(&mut out, proj_key, &folders[proj_key], &hierarchy, ctx);
         }
     } else {
         for &proj_key in &unpinned_projects {
-            append_folder_order(&mut out, proj_key, false, &real_indices, &hierarchy, ctx);
+            append_folder_order(&mut out, proj_key, &folders[proj_key], &hierarchy, ctx);
         }
     }
 
@@ -313,7 +268,6 @@ impl Workbench {
         } else {
             Vec::new()
         };
-        let project_task_stats = build_project_task_stats(&live_tasks);
         let ctx = OrderContext {
             sessions: &self.sessions,
             live: self.live.as_ref(),
@@ -332,7 +286,7 @@ impl Workbench {
             title_sorted_projects: &self.sidebar.title_sorted_projects,
             collapsed_groups: &self.sidebar.projects.collapsed_groups,
             projects_meta: &self.sidebar.projects.meta,
-            project_task_stats: &project_task_stats,
+            live_tasks: &live_tasks,
         };
         collect_visible_sessions(&ctx)
     }
@@ -431,7 +385,6 @@ mod tests {
         let mut expanded_parents = HashMap::from([("pin-parent".into(), true)]);
         let title_sorted_projects = HashSet::new();
         let pinned_projects = Vec::new();
-        let project_task_stats = HashMap::new();
 
         let collect = |sessions: &[Session],
                        expanded_parents: &HashMap<String, bool>,
@@ -454,7 +407,7 @@ mod tests {
                 title_sorted_projects: &title_sorted_projects,
                 collapsed_groups: &collapsed_groups,
                 projects_meta: &meta,
-                project_task_stats: &project_task_stats,
+                live_tasks: &[],
             })
         };
 
@@ -505,7 +458,7 @@ mod tests {
             title_sorted_projects: &title_sorted_projects,
             collapsed_groups: &collapsed_groups,
             projects_meta: &meta,
-            project_task_stats: &project_task_stats,
+            live_tasks: &[],
         });
         assert!(collapsed_projects_order.is_empty());
     }
@@ -546,7 +499,7 @@ mod tests {
             title_sorted_projects: &HashSet::new(),
             collapsed_groups: &HashSet::new(),
             projects_meta: &ProjectsMetaState::default(),
-            project_task_stats: &HashMap::new(),
+            live_tasks: &[],
         });
         assert_eq!(order, vec![1, 0, 2]);
     }

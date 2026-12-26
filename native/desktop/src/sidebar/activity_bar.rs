@@ -1241,7 +1241,6 @@ impl Workbench {
     pub(super) fn render_activity_sidebar_body(
         &self,
         data: &SidebarData<'_>,
-        total_stats: FolderStats,
         overview_waiting: usize,
         active_is_empty_chat: bool,
         archives: bool,
@@ -1271,7 +1270,7 @@ impl Workbench {
                 ActivityBarRenderParams {
                     active_is_empty_chat,
                     panel_collapsed,
-                    total_stats,
+                    total_stats: data.total_stats,
                     overview_waiting,
                     signed_in,
                     demo_signed_in,
@@ -2302,12 +2301,7 @@ impl Workbench {
         });
 
         // 3. Projects collapsible explorer section
-        let project_rows = rows::project_rows(
-            self.live.as_ref(),
-            &self.sidebar.pinned_projects,
-            &self.sessions,
-            data.real_indices,
-        );
+        let project_rows = self.sidebar_project_rows(data);
         let project_count = project_rows.pinned_projects.len().saturating_add(
             project_rows
                 .unpinned_projects
@@ -2315,27 +2309,10 @@ impl Workbench {
                 .filter(|p| !p.trim().is_empty())
                 .count(),
         );
-        let mut projects_folded_stats = FolderStats::default();
-        if !projects_open {
-            for &idx in data.real_indices {
-                projects_folded_stats.record(&self.sessions[idx]);
-            }
-            for task in data.live_tasks {
-                projects_folded_stats.record_task(task);
-            }
-        }
+        let projects_folded_stats = data.total_stats;
         let projects_hovered = self.sidebar.hovered == Some(HoveredItem::ActivityProjectsHead);
         let sort_active = self.sidebar.project_sort == ProjectSortMode::Activity;
         let can_locate = data.active_real_chat_idx.is_some();
-        let all_project_keys: Vec<String> = project_rows
-            .pinned_projects
-            .iter()
-            .chain(project_rows.unpinned_projects.iter())
-            .map(|s| (*s).to_owned())
-            .collect();
-        let any_project_open = all_project_keys
-            .iter()
-            .any(|k| !self.sidebar.collapsed_projects.contains(k));
 
         let projects_head = row()
             .id("ab-view-projects-head")
@@ -2426,7 +2403,15 @@ impl Workbench {
             .when(
                 projects_hovered || sort_active || self.layout.narrow,
                 |el| {
-                    let collapse_all_keys = all_project_keys.clone();
+                    let collapse_all_keys: Vec<String> = project_rows
+                        .pinned_projects
+                        .iter()
+                        .chain(project_rows.unpinned_projects.iter())
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                    let any_project_open = collapse_all_keys
+                        .iter()
+                        .any(|k| !self.sidebar.collapsed_projects.contains(k));
                     let (fold_glyph, fold_label) = if any_project_open {
                         (
                             "ArrowUp01Icon",
@@ -2468,7 +2453,7 @@ impl Workbench {
                                     )),
                                 )
                             })
-                            .when(projects_open && !all_project_keys.is_empty(), |tools| {
+                            .when(projects_open && !collapse_all_keys.is_empty(), |tools| {
                                 tools.child(
                                     icon_btn(
                                         "ab-projects-fold-all",
@@ -2623,8 +2608,16 @@ impl Workbench {
                         .hover_fill
                         .layer(crate::ui::motion::Fill::Sidebar, t),
                 );
-            scroller =
-                self.append_projects_list_body(scroller, data, false, m, &mut child_ix, window, cx);
+            scroller = self.append_projects_list_body(
+                scroller,
+                data,
+                project_rows,
+                false,
+                m,
+                &mut child_ix,
+                window,
+                cx,
+            );
             projects_section = projects_section.child(scroller);
         }
 
