@@ -15,7 +15,7 @@ pub(crate) use turn_usage::format_full_time;
 mod waiting;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
     ops::RangeInclusive,
     rc::Rc,
@@ -159,30 +159,40 @@ fn auto_expand_depth_mode(settings: &Settings) -> AutoExpandDepth {
 
 fn should_auto_expand_run(run: &[Message], settings: &Settings) -> bool {
     let mode = auto_expand_tools_mode(settings);
-    let mut has_thought = false;
-    let mut has_non_thought = false;
-    let mut has_failed_tool = false;
-    for msg in run {
+    if settings.thinking_mode != 1 && mode == AutoExpandTools::None {
+        return false;
+    }
+    run.iter().any(|msg| {
         let Message::Tool {
             title, body, info, ..
         } = msg
         else {
-            continue;
+            return false;
         };
         if is_thought_title(title) {
-            if tool_has_real_body(body) {
-                has_thought = true;
-            }
+            settings.thinking_mode == 1 && tool_has_real_body(body)
         } else {
-            has_non_thought = true;
-            if cards::tool_is_failed(title, body, info.as_deref(), false) {
-                has_failed_tool = true;
-            }
+            mode == AutoExpandTools::All
+                || (mode == AutoExpandTools::Failed
+                    && cards::tool_is_failed(title, body, info.as_deref(), false))
         }
+    })
+}
+
+// The list still visits zero-height rows inside a collapsed group. Reuse the
+// current run in either layout direction, only for this list's render pass.
+#[derive(Default)]
+struct ToolRows {
+    turn: OnceCell<Option<usize>>,
+    group: Cell<Option<(usize, usize, bool)>>,
+}
+
+impl ToolRows {
+    fn active(&self, messages: &[Message], running: bool, ix: usize) -> bool {
+        self.turn
+            .get_or_init(|| active_turn_start(messages, running))
+            .is_some_and(|start| ix >= start)
     }
-    (settings.thinking_mode == 1 && has_thought)
-        || (mode == AutoExpandTools::Failed && has_failed_tool)
-        || (mode == AutoExpandTools::All && has_non_thought)
 }
 
 #[derive(Default)]
@@ -577,6 +587,25 @@ impl ThreadState {
         running: bool,
         settings: &Settings,
     ) -> bool {
+        self.tool_expanded_in_pass(
+            session_ix,
+            msg_ix,
+            messages,
+            running,
+            settings,
+            &ToolRows::default(),
+        )
+    }
+
+    fn tool_expanded_in_pass(
+        &self,
+        session_ix: usize,
+        msg_ix: usize,
+        messages: &[Message],
+        running: bool,
+        settings: &Settings,
+        rows: &ToolRows,
+    ) -> bool {
         let Some(Message::Tool {
             title,
             body,
@@ -599,8 +628,7 @@ impl ThreadState {
         if *expanded {
             return true;
         }
-        let turn_start = active_turn_start(messages, running);
-        let in_active_turn = turn_start.is_some_and(|ts| msg_ix >= ts);
+        let in_active_turn = rows.active(messages, running, msg_ix);
 
         if is_thought_title(title) {
             match settings.thinking_mode {
@@ -635,35 +663,83 @@ impl ThreadState {
         running: bool,
         settings: &Settings,
     ) -> ToolRowPlan {
+        self.resolve_tool_row_in_pass(
+            session_ix,
+            messages,
+            msg_ix,
+            running,
+            settings,
+            &ToolRows::default(),
+        )
+    }
+
+    fn resolve_tool_row_in_pass(
+        &self,
+        session_ix: usize,
+        messages: &[Message],
+        msg_ix: usize,
+        running: bool,
+        settings: &Settings,
+        rows: &ToolRows,
+    ) -> ToolRowPlan {
         let is_running_step = running && msg_ix + 1 == messages.len();
         let expanded =
-            self.effective_tool_expanded(session_ix, msg_ix, messages, running, settings);
-
-        if !messages.get(msg_ix).is_some_and(is_groupable_tool) {
-            return ToolRowPlan::Standalone {
-                expanded,
-                is_running_step,
-            };
+            || self.tool_expanded_in_pass(session_ix, msg_ix, messages, running, settings, rows);
+        let standalone = || ToolRowPlan::Standalone {
+            expanded: expanded(),
+            is_running_step,
+        };
+        if !messages.get(msg_ix).is_some_and(is_groupable_tool)
+            || rows.active(messages, running, msg_ix)
+        {
+            return standalone();
         }
 
-        let (run_start, run_end) = tool_run(messages, msg_ix);
+        let (run_start, run_end, group_open) = if let Some((start, end, open)) = rows.group.get()
+            && (start..=end).contains(&msg_ix)
+        {
+            (start, end, open)
+        } else {
+            let (start, end) = tool_run(messages, msg_ix);
+            if start == end {
+                return standalone();
+            }
+            let group = (
+                start,
+                end,
+                self.tool_group_open(session_ix, messages, start, end, settings),
+            );
+            rows.group.set(Some(group));
+            group
+        };
 
-        if run_end - run_start + 1 < 2 {
-            return ToolRowPlan::Standalone {
-                expanded,
+        if group_open {
+            ToolRowPlan::UnfoldedGroupItem {
+                run_start,
+                run_end,
+                show_header: msg_ix == run_start,
+                expanded: expanded(),
                 is_running_step,
-            };
+            }
+        } else if msg_ix == run_start {
+            ToolRowPlan::FoldedGroupSummary { run_start, run_end }
+        } else {
+            ToolRowPlan::FoldedGroupHidden
         }
+    }
 
-        let turn_start = active_turn_start(messages, running);
-        let run_in_active_turn = turn_start.is_some_and(|ts| run_end >= ts);
-        if run_in_active_turn {
-            return ToolRowPlan::Standalone {
-                expanded,
-                is_running_step,
-            };
+    fn tool_group_open(
+        &self,
+        session_ix: usize,
+        messages: &[Message],
+        run_start: usize,
+        run_end: usize,
+        settings: &Settings,
+    ) -> bool {
+        let manual = self.open_groups.get(&(session_ix, run_start)).copied();
+        if manual == Some(true) {
+            return true;
         }
-
         let pinned = |ix| {
             if let Some(&choice) = self.manual_tools.get(&(session_ix, ix)) {
                 choice
@@ -679,28 +755,10 @@ impl ThreadState {
                 )
             }
         };
-        let any_pinned = (run_start..=run_end).any(pinned);
-        let auto_open_run = !settings.collapse_after_turn
-            && should_auto_expand_run(&messages[run_start..=run_end], settings);
-        let group_open = match self.open_groups.get(&(session_ix, run_start)).copied() {
-            Some(true) => true,
-            Some(false) => any_pinned,
-            None => auto_open_run || any_pinned,
-        };
-
-        if group_open {
-            ToolRowPlan::UnfoldedGroupItem {
-                run_start,
-                run_end,
-                show_header: msg_ix == run_start,
-                expanded,
-                is_running_step,
-            }
-        } else if msg_ix == run_start {
-            ToolRowPlan::FoldedGroupSummary { run_start, run_end }
-        } else {
-            ToolRowPlan::FoldedGroupHidden
-        }
+        (run_start..=run_end).any(pinned)
+            || (manual.is_none()
+                && !settings.collapse_after_turn
+                && should_auto_expand_run(&messages[run_start..=run_end], settings))
     }
 
     fn collect_range_segments(
@@ -722,6 +780,7 @@ impl ThreadState {
             return catalog;
         }
 
+        let tool_rows = ToolRows::default();
         for (msg_ix, msg) in messages.iter().enumerate().take(end + 1).skip(start) {
             match msg {
                 Message::User(text) => {
@@ -744,8 +803,9 @@ impl ThreadState {
                     if info.as_deref().is_some_and(|i| i.review.is_some()) {
                         continue;
                     }
-                    let plan =
-                        self.resolve_tool_row(session_ix, messages, msg_ix, running, settings);
+                    let plan = self.resolve_tool_row_in_pass(
+                        session_ix, messages, msg_ix, running, settings, &tool_rows,
+                    );
                     let (is_open, is_running_step) = match plan {
                         ToolRowPlan::Standalone {
                             expanded,
@@ -862,10 +922,11 @@ impl ThreadState {
         if list.is_following_tail() || from >= messages.len() {
             return;
         }
+        let tool_rows = ToolRows::default();
         let mut ix = from;
         while ix < messages.len() {
             if let ToolRowPlan::FoldedGroupSummary { run_start, run_end } =
-                self.resolve_tool_row(session_ix, messages, ix, false, settings)
+                self.resolve_tool_row_in_pass(session_ix, messages, ix, false, settings, &tool_rows)
             {
                 if anchor_list_before_collapse(list, run_start, run_end) {
                     return;
@@ -1527,10 +1588,11 @@ impl Workbench {
         let tail_viewport = (running && list_state.is_following_tail() && !window.is_a11y_active())
             .then(|| list_state.viewport_bounds().size.height)
             .filter(|height| *height > px(0.));
+        let tool_rows = ToolRows::default();
         let list_el = list(
             list_state.clone(),
             cx.processor(move |this, ix: usize, _window, cx| -> AnyElement {
-                this.render_thread_row(session_ix, ix, content_width, tail_viewport, cx)
+                this.render_thread_row(session_ix, ix, content_width, tail_viewport, &tool_rows, cx)
             }),
         )
         .size_full()
@@ -1640,6 +1702,7 @@ impl Workbench {
         msg_ix: usize,
         width: f32,
         tail_viewport: Option<Pixels>,
+        tool_rows: &ToolRows,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let assistant_links_md = if self.live.is_some() {
@@ -1683,12 +1746,13 @@ impl Workbench {
         let deck_open = focused && self.pane == Some(Pane::Deck);
 
         let tool_plan = is_groupable_tool(msg).then(|| {
-            self.thread.resolve_tool_row(
+            self.thread.resolve_tool_row_in_pass(
                 session_ix,
                 &session.messages,
                 msg_ix,
                 running,
                 &self.settings,
+                tool_rows,
             )
         });
 
@@ -1726,12 +1790,13 @@ impl Workbench {
             )
         );
         let prev_expanded = msg_ix > 0
-            && self.thread.effective_tool_expanded(
+            && self.thread.tool_expanded_in_pass(
                 session_ix,
                 msg_ix - 1,
                 &session.messages,
                 running,
                 &self.settings,
+                tool_rows,
             );
         let on_rail = matches!(
             tool_plan,

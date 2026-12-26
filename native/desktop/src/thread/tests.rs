@@ -308,6 +308,45 @@ fn sticky_header_moves_out_with_its_group() {
 }
 
 #[test]
+fn tool_row_pass_handles_reverse_layout_and_manual_changes_in_the_next_frame() {
+    let mut thread = ThreadState::default();
+    let settings = Settings::default();
+    let tool = || Message::Tool {
+        title: "Read".into(),
+        body: "contents".into(),
+        info: None,
+        expanded: false,
+    };
+    let messages = [tool(), tool(), Message::User("Next".into()), tool(), tool()];
+    for (running, manual, pinned) in [
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        thread.open_groups.insert((0, 0), manual);
+        thread.manual_tools.insert((0, 0), pinned);
+        let pass = super::ToolRows::default();
+        for ix in [4, 3, 2, 1, 0, 1, 4, 0] {
+            assert_eq!(
+                thread.resolve_tool_row_in_pass(0, &messages, ix, running, &settings, &pass),
+                thread.resolve_tool_row(0, &messages, ix, running, &settings),
+            );
+        }
+        assert_eq!(
+            matches!(
+                thread.resolve_tool_row_in_pass(0, &messages, 1, running, &settings, &pass),
+                ToolRowPlan::UnfoldedGroupItem {
+                    show_header: false,
+                    ..
+                }
+            ),
+            manual || pinned
+        );
+    }
+}
+
+#[test]
 fn default_grouping_keeps_complete_runs_compact_and_separates_turns() {
     let thread = ThreadState::default();
     let settings = Settings::default();
@@ -846,6 +885,14 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
         tool(),
         Message::Assistant("Done".into()),
     ];
+
+    let rows = super::ToolRows::default();
+    for ix in [5, 4, 3, 2, 1, 4] {
+        assert_eq!(
+            thread.resolve_tool_row_in_pass(0, &messages, ix, false, &settings, &rows),
+            thread.resolve_tool_row(0, &messages, ix, false, &settings)
+        );
+    }
 
     assert_eq!(
         thread.resolve_tool_row(0, &messages, 1, false, &settings),
