@@ -1,10 +1,8 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import process from 'node:process'
-import { promisify } from 'node:util'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
 import { buildHostKernel, publishHostKernel } from '../../host-kernel/build.mjs'
 
@@ -102,6 +100,19 @@ async function publish(dir) {
   }
 }
 
+export async function buildLiveHelpers(bundle, check = false) {
+  const { buildNativeHelper } = await import('../../../tools/build/native-helper.mjs')
+  const crates = check ? [mcpBridge] : [mcpBridge, browserHost]
+  // A failed launcher can exit and remove its directory as soon as we return.
+  const builds = await Promise.allSettled(crates.map((crate) => buildNativeHelper(crate, bundle)))
+  const failures = builds
+    .filter((result) => result.status === 'rejected')
+    .map((result) => result.reason)
+  if (failures.length === 1) throw failures[0]
+  if (failures.length) throw new AggregateError(failures, 'Native helper builds failed')
+  await writeFile(join(bundle, 'node.path'), process.execPath)
+}
+
 export async function buildLiveBundle(check = false) {
   // A second launcher must not overwrite the first host's lazy workers, even before locking.
   await mkdir(output, { recursive: true })
@@ -130,15 +141,7 @@ export async function buildLiveBundle(check = false) {
       build: { outDir: bundle },
     }),
   ])
-  await promisify(execFile)(process.execPath, [join(mcpBridge, 'build.mjs'), bundle], {
-    windowsHide: true,
-  })
-  await writeFile(join(bundle, 'node.path'), process.execPath)
-  if (!check) {
-    await promisify(execFile)(process.execPath, [join(browserHost, 'build.mjs'), bundle], {
-      windowsHide: true,
-    })
-  }
+  await buildLiveHelpers(bundle, check)
   if (key && key === (await fingerprint())) {
     const next = join(outDir, 'next')
     await cp(bundle, join(next, 'bundle'), { recursive: true })

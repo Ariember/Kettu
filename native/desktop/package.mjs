@@ -5,6 +5,7 @@ import { access, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } fro
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { build } from 'vite'
+import { buildNativeHelper } from '../../tools/build/native-helper.mjs'
 import { buildHostKernel, rustNotices } from '../host-kernel/build.mjs'
 import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
@@ -111,8 +112,8 @@ async function assemble(dir) {
   await copyDevices(runtime, { root })
   await copyCuaDriver(runtime, { root })
   await copyInstalledWeb(runtime)
-  run(process.execPath, [join(root, 'native/browser-host/build.mjs'), runtime])
-  run(process.execPath, [join(root, 'native/mcp-bridge/build.mjs'), runtime])
+  await buildNativeHelper(join(root, 'native/browser-host'), runtime)
+  await buildNativeHelper(join(root, 'native/mcp-bridge'), runtime)
   for (const name of [
     'desktop.cjs',
     'kettu-host.node',
