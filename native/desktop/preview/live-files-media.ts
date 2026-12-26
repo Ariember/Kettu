@@ -3,9 +3,6 @@
 
 import { Buffer } from 'node:buffer'
 import { inflateSync } from 'node:zlib'
-import ExcelJS from 'exceljs'
-import JSZip from 'jszip'
-import mammoth from 'mammoth'
 import { MEDIA_EMBED_BYTES } from '@shared/attachments'
 import { redactLogText } from '@shared/log/process-log'
 import { DOCX_TYPE, OFFICE_PREVIEW_LIMIT, PPTX_TYPE, XLSX_TYPE } from '@shared/media'
@@ -204,6 +201,7 @@ function headingLevelOfStyle(pXml: string): number {
 
 export async function extractDocxPreview(bytes: Buffer): Promise<OfficeDocxPreviewWire | null> {
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
+  const { default: JSZip } = await import('jszip')
   const zip = await JSZip.loadAsync(bytes)
   const docXml = await readBoundedZipXml(zip, 'word/document.xml')
   const blocks: DocxBlockWire[] = []
@@ -272,6 +270,7 @@ export async function extractDocxPreview(bytes: Buffer): Promise<OfficeDocxPrevi
   }
 
   if (blocks.length === 0 && tables.length === 0) {
+    const { default: mammoth } = await import('mammoth')
     try {
       const extracted = await mammoth.extractRawText({ buffer: bytes })
       for (const line of extracted.value.split(/\r?\n/)) {
@@ -334,6 +333,7 @@ function formatExcelCell(value: unknown): string {
 
 export async function extractXlsxPreview(bytes: Buffer): Promise<OfficeXlsxPreviewWire | null> {
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
+  const { default: ExcelJS } = await import('exceljs')
   const workbook = new ExcelJS.Workbook()
   await workbook.xlsx.load(
     bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
@@ -440,6 +440,7 @@ function extractDrawingTextBlocks(xml: string): { title: string | null; blocks: 
 
 export async function extractPptxPreview(bytes: Buffer): Promise<OfficePptxPreviewWire | null> {
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
+  const { default: JSZip } = await import('jszip')
   const zip = await JSZip.loadAsync(bytes)
   const slideEntries: Array<{ num: number; path: string }> = []
   zip.forEach((relPath, entry) => {

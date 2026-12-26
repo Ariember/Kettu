@@ -1,4 +1,6 @@
+import { createRequire } from 'node:module'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 import { buildLiveBundle } from './live-service-build.mjs'
 
 function fail(code) {
@@ -13,16 +15,18 @@ async function run() {
   const closedBeforeStart = () => process.exit(0)
   process.stdin.once('end', closedBeforeStart)
   process.stdin.once('readable', () => process.stdin.read(0))
-  let loaded
+  let start
   try {
-    loaded = await import(await buildLiveBundle())
+    // Use the same CommonJS loader as the packaged host. An ESM import first
+    // scans the entire bundle a second time to discover named exports.
+    const entry = fileURLToPath(await buildLiveBundle())
+    start = createRequire(import.meta.url)(entry).startLiveHost
   } catch {
     return fail('build_failed')
   } finally {
     process.stdin.off('end', closedBeforeStart)
   }
   try {
-    const start = loaded.startLiveHost ?? loaded.default?.startLiveHost
     await start()
   } catch (error) {
     fail(error?.code === 'profile_busy' ? 'profile_busy' : 'host_start_failed')

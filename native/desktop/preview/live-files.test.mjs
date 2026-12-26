@@ -2135,6 +2135,19 @@ export async function verifyLiveFiles(FilesService) {
       const docxBytes = await docxZip.generateAsync({ type: 'nodebuffer' })
       await writeFile(path.join(richRoot, 'docs', 'report.docx'), docxBytes)
 
+      // A different XML namespace prefix needs the full Word reader.
+      const alternate = new JSZip()
+      alternate.file(
+        'word/document.xml',
+        `<d:document xmlns:d="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+           <d:body><d:p><d:r><d:t>Alternate prefix</d:t></d:r></d:p></d:body>
+         </d:document>`,
+      )
+      await writeFile(
+        path.join(richRoot, 'docs', 'alternate.docx'),
+        await alternate.generateAsync({ type: 'nodebuffer' }),
+      )
+
       // Synthetic XLSX
       const wb = new WorkbookCtor()
       const s1 = wb.addWorksheet('Summary')
@@ -2261,6 +2274,11 @@ export async function verifyLiveFiles(FilesService) {
               if (method === 'files.read') {
                 const map = {
                   'docs/report.docx': {
+                    kind: 'document',
+                    mimeType:
+                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                  },
+                  'docs/alternate.docx': {
                     kind: 'document',
                     mimeType:
                       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -2409,6 +2427,9 @@ export async function verifyLiveFiles(FilesService) {
       assert.equal(docxPrev.headings, 1)
       assert.equal(docxPrev.blocks[0].text, 'Quarterly Report')
       assert.equal(docxPrev.tables[0][0][0], 'Metric')
+
+      const alternatePrev = await richSend('preview', { path: 'docs/alternate.docx' })
+      assert.deepEqual(alternatePrev.blocks, [{ heading: 0, text: 'Alternate prefix' }])
 
       const xlsxPrev = await richSend('preview', { path: 'docs/sheet.xlsx' })
       assert.equal(xlsxPrev.kind, 'office')
@@ -3182,11 +3203,22 @@ export async function verifyLiveFiles(FilesService) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-files.ts'), {
+  // Keep the module runner alive for the on-demand Office imports.
+  const { createServer } = await import('vite')
+  const server = await createServer({
+    root: import.meta.dirname,
+    configFile: false,
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
+    server: { middlewareMode: true, watch: null, hmr: false },
+    optimizeDeps: { noDiscovery: true },
+    appType: 'custom',
   })
-  await verifyLiveFiles(module.FilesService)
-  console.log('Live files checks passed.')
+  try {
+    const module = await server.ssrLoadModule(path.join(import.meta.dirname, 'live-files.ts'))
+    await verifyLiveFiles(module.FilesService)
+    console.log('Live files checks passed.')
+  } finally {
+    await server.close()
+  }
 }
