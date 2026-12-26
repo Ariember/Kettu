@@ -1,4 +1,5 @@
 mod diff;
+mod file_list;
 mod popover;
 mod pr;
 mod repositories;
@@ -22,7 +23,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, BoxShadow, ClipboardItem, Context, Div, FontWeight, ListHorizontalSizingBehavior,
-    MouseButton, MouseDownEvent, SharedString, Window, anchored, deferred, div, list, prelude::*,
+    MouseButton, MouseDownEvent, Role, SharedString, Window, anchored, deferred, div, prelude::*,
     px, uniform_list,
 };
 use gpui_component::{
@@ -123,6 +124,7 @@ pub(super) fn render(
                             width,
                             height,
                             t,
+                            window,
                             cx,
                         )
                     } else {
@@ -190,6 +192,7 @@ pub(super) fn render(
                             width,
                             height,
                             t,
+                            window,
                             cx,
                         )
                     } else {
@@ -215,6 +218,7 @@ pub(super) fn render(
                         width,
                         height,
                         t,
+                        window,
                         cx,
                     )
                 } else {
@@ -559,7 +563,8 @@ fn workspace(
     width: f32,
     height: f32,
     t: Theme,
-    cx: &Context<Workbench>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
 ) -> Div {
     let active_page = state.active_page();
     let on_changes = *active_page == Page::Changes;
@@ -783,7 +788,7 @@ fn workspace(
         Page::Commits => commits(state, repo, t, cx),
         Page::Graph => sections::graph_view(state, width, t, cx),
         Page::PullRequest => pr::render(state, t, cx),
-        Page::Changes | Page::Commit { .. } => changes(state, repo, width, height, t, cx),
+        Page::Changes | Page::Commit { .. } => changes(state, repo, width, height, t, window, cx),
     };
     col().size_full().min_h_0().child(tabs).child(
         col()
@@ -1323,7 +1328,8 @@ fn changes(
     width: f32,
     height: f32,
     t: Theme,
-    cx: &Context<Workbench>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
 ) -> Div {
     let mut body = col().w_full().flex_1().min_h_0().gap(px(5.));
     let active_page = state.active_page();
@@ -1578,20 +1584,9 @@ fn changes(
         );
     }
     if let Some(scroll) = state.active_list() {
-        let files = list(
-            scroll.clone(),
-            cx.processor(move |this, index: usize, _, cx| {
-                file_row(&this.live_git, index, width, height, t, cx).into_any_element()
-            }),
-        );
-        body = body.child(
-            div()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(files.size_full()),
-        );
+        body = body.child(file_list::render(
+            state, scroll, width, height, t, window, cx,
+        ));
     }
     if working {
         body = body.child(sections::stash_section(state, repo, width, t, cx));
@@ -1630,6 +1625,7 @@ pub(super) fn badge(status: Change, t: Theme) -> Div {
 fn file_row(
     state: &State,
     index: usize,
+    focused: bool,
     width: f32,
     height: f32,
     t: Theme,
@@ -1650,13 +1646,14 @@ fn file_row(
     let conflict = file.status == Change::Conflicted;
     let name = file_name(&file.path).to_owned();
     let folder = parent_folder(&file.path).to_owned();
-    let tip = file
+    let tip: SharedString = file
         .old_path
         .as_ref()
-        .map_or_else(|| file.path.clone(), |p| format!("{p} → {}", file.path));
+        .map_or_else(|| file.path.clone(), |p| format!("{p} → {}", file.path))
+        .into();
     let mut line = row()
         .w_full()
-        .h(px(30.))
+        .h(px(file_list::ROW_HEIGHT))
         .gap(px(5.))
         .px(px(5.))
         .rounded(px(6.))
@@ -1673,6 +1670,16 @@ fn file_row(
     }
     let entry = row()
         .id(("git-file-diff", index))
+        .role(Role::Button)
+        .aria_label(tip.clone())
+        .aria_expanded(open)
+        .when(focused, |d| {
+            d.aria_active_descendant().shadow(vec![
+                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                    .spread_radius(px(1.))
+                    .inset(),
+            ])
+        })
         .flex_1()
         .min_w_0()
         .h_full()
@@ -1680,7 +1687,9 @@ fn file_row(
         .cursor_pointer()
         .rounded(px(6.))
         .hover(|s| s.bg(t.c("bg-hover")))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(move |window, cx| {
+            Tooltip::new(format!("{tip}\n{}", file_list::navigation_hint(t))).build(window, cx)
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.live_git.toggle_active_diff(index);
             cx.notify();
