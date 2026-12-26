@@ -1338,10 +1338,14 @@ impl Workbench {
                     .live
                     .is_some()
                     .then(|| notifications::pending_keys(state));
-                let live_thoughts = self
-                    .live
-                    .is_some()
-                    .then(|| collect_live_thoughts(session, &state.anchors, running));
+                let live_thoughts = self.live.is_some().then(|| {
+                    let previous = self
+                        .thread_insights
+                        .rows
+                        .get(&id)
+                        .filter(|_| was_synced && change.prepended == 0);
+                    collect_live_thoughts(session, &state.anchors, from, previous)
+                });
                 session.live.permissions = state.permissions.len();
                 let now_in_turn = running
                     || info.as_ref().is_some_and(|i| {
@@ -1544,26 +1548,59 @@ impl Workbench {
 fn collect_live_thoughts(
     session: &Session,
     anchors: &[Option<Box<str>>],
-    running: bool,
+    from: usize,
+    previous: Option<&crate::thread_insights::SessionInsights>,
 ) -> Vec<(String, String, bool)> {
-    let msg_count = session.messages.len();
-    let mut out = Vec::new();
-    for (idx, msg) in session.messages.iter().enumerate() {
-        if let Message::Tool {
-            title,
-            body,
-            info: None,
-            ..
-        } = msg
-            && title == "Thinking"
-            && let Some(anchor) = anchors.get(idx).and_then(Option::as_deref)
-            && !anchor.is_empty()
-        {
-            let thought_finished = !running || idx + 1 < msg_count;
-            out.push((anchor.to_owned(), body.clone(), thought_finished));
-        }
-    }
-    out
+    let previous = previous.filter(|row| {
+        row.thread_thoughts_seeded
+            && session
+                .live
+                .live_handle()
+                .is_none_or(|handle| row.handle == handle)
+    });
+    // The wire boundary also covers anchor-only changes that message equality misses.
+    // Its predecessor may just have finished when another row arrived or the turn ended.
+    let start = if previous.is_some() {
+        from.saturating_sub(1)
+    } else {
+        0
+    };
+    live_thoughts_since(session, anchors, start)
+        .filter(|(anchor, _, finished)| {
+            *finished
+                && previous.is_none_or(|row| !row.seen_finished_thought_anchors.contains(*anchor))
+        })
+        .map(|(anchor, body, finished)| (anchor.to_owned(), body.to_owned(), finished))
+        .collect()
+}
+
+fn live_thoughts_since<'a>(
+    session: &'a Session,
+    anchors: &'a [Option<Box<str>>],
+    start: usize,
+) -> impl Iterator<Item = (&'a str, &'a str, bool)> {
+    session
+        .messages
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(move |(idx, msg)| {
+            let Message::Tool {
+                title,
+                body,
+                info: None,
+                ..
+            } = msg
+            else {
+                return None;
+            };
+            let anchor = anchors.get(idx)?.as_deref()?;
+            (title == "Thinking" && !anchor.is_empty()).then_some((
+                anchor,
+                body.as_str(),
+                !session.running || idx + 1 < session.messages.len(),
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -1953,6 +1990,10 @@ mod tests {
     #[test]
     fn thread_append_merges_tail_and_trailing_rows_safely() {
         let (mut state, mut session) = thread();
+        let baseline = crate::thread_insights::SessionInsights {
+            thread_thoughts_seeded: true,
+            ..Default::default()
+        };
         let initial: Response = serde_json::from_value(serde_json::json!({
             "v": 1,
             "op": "thread",
@@ -2046,6 +2087,7 @@ mod tests {
         assert_eq!(change.from, 1);
         assert_eq!(change.prepended, 0);
         assert_eq!(state.anchors[1].as_deref(), Some("t1"));
+        assert!(collect_live_thoughts(&session, &state.anchors, from, Some(&baseline)).is_empty());
         assert!(matches!(
             &session.messages[1],
             Message::Tool { body, expanded: true, info: None, .. } if body == "step 1 -> 完成"
@@ -2102,6 +2144,10 @@ mod tests {
         assert_eq!(session.messages.len(), 3);
         assert_eq!(state.anchors[2].as_deref(), Some("a1"));
         assert_eq!(session.messages[2], Message::Assistant("Reply".into()));
+        assert_eq!(
+            collect_live_thoughts(&session, &state.anchors, from, Some(&baseline)),
+            vec![("t1".into(), "step 1 -> 完成!".into(), true)]
+        );
 
         // Invalid append leaves messages and anchors untouched.
         let bad_append = stream::ThreadAppend {
@@ -2140,7 +2186,7 @@ mod tests {
             changes: vec![],
             review: None,
         });
-        let session = Session::new(
+        let mut session = Session::new(
             "test".into(),
             "Live",
             "ClaudeMark",
@@ -2175,21 +2221,95 @@ mod tests {
 
         // While running, an earlier thought followed by later entries is finished,
         // while the trailing thought is still streaming.
+        session.running = true;
         assert_eq!(
-            collect_live_thoughts(&session, &anchors, true),
+            live_thoughts_since(&session, &anchors, 0).collect::<Vec<_>>(),
             vec![
-                ("th1".into(), "First thought body".into(), true),
-                ("th2".into(), "Trailing thought".into(), false),
+                ("th1", "First thought body", true),
+                ("th2", "Trailing thought", false),
             ]
         );
         // Once the turn finishes (running == false), the trailing thought is finished too.
+        session.running = false;
         assert_eq!(
-            collect_live_thoughts(&session, &anchors, false),
+            live_thoughts_since(&session, &anchors, 0).collect::<Vec<_>>(),
             vec![
-                ("th1".into(), "First thought body".into(), true),
-                ("th2".into(), "Trailing thought".into(), true),
+                ("th1", "First thought body", true),
+                ("th2", "Trailing thought", true),
             ]
         );
+    }
+
+    #[test]
+    fn live_thought_deltas_seed_history_and_finish_the_previous_tail_once() {
+        use crate::thread_insights::{SessionInsights, model::detect_newly_finished_thought};
+        let thought = |body: &str| Message::Tool {
+            title: "Thinking".into(),
+            body: body.into(),
+            info: None,
+            expanded: false,
+        };
+        let mut session = Session::new(
+            "test".into(),
+            "Live",
+            "ClaudeMark",
+            vec![
+                thought("Historical"),
+                Message::Assistant("Answer".into()),
+                thought("Streaming"),
+            ],
+        );
+        let mut anchors = vec![Some("old".into()), None, Some("tail".into())];
+        let mut row = SessionInsights::default();
+        session.running = true;
+        // A cleared insights row needs a fresh baseline even on a tail append.
+        let baseline = collect_live_thoughts(&session, &anchors, 3, Some(&row));
+        assert_eq!(baseline, vec![("old".into(), "Historical".into(), true)]);
+        assert_eq!(
+            detect_newly_finished_thought(
+                &mut row.seen_finished_thought_anchors,
+                &mut row.thread_thoughts_seeded,
+                true,
+                true,
+                false,
+                &baseline,
+            ),
+            None
+        );
+        assert!(collect_live_thoughts(&session, &anchors, 3, Some(&row)).is_empty());
+
+        // A status-only completion has no new rows.
+        session.running = false;
+        let finished = collect_live_thoughts(&session, &anchors, 3, Some(&row));
+        assert_eq!(
+            detect_newly_finished_thought(
+                &mut row.seen_finished_thought_anchors,
+                &mut row.thread_thoughts_seeded,
+                true,
+                true,
+                false,
+                &finished,
+            ),
+            Some(("tail".into(), "Streaming".into()))
+        );
+        assert!(collect_live_thoughts(&session, &anchors, 0, Some(&row)).is_empty());
+
+        // Replayed text can have a different wire anchor in a full snapshot.
+        anchors[0] = Some("earlier".into());
+        let page = collect_live_thoughts(&session, &anchors, 0, Some(&row));
+        assert_eq!(page, vec![("earlier".into(), "Historical".into(), true)]);
+        assert_eq!(
+            detect_newly_finished_thought(
+                &mut row.seen_finished_thought_anchors,
+                &mut row.thread_thoughts_seeded,
+                true,
+                true,
+                true,
+                &page,
+            ),
+            None
+        );
+        assert!(row.seen_finished_thought_anchors.contains("earlier"));
     }
 
     #[test]
