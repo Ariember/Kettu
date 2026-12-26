@@ -19,6 +19,7 @@ pub(super) struct OrderContext<'a> {
     pub projects_collapsed: bool,
     pub pinned_collapsed: bool,
     pub project_sort: ProjectSortMode,
+    pub filters: &'a [rows::StatusFilter],
     pub pinned_sort: SessionSortMode,
     pub pinned_projects: &'a [String],
     pub collapsed_projects: &'a HashSet<String>,
@@ -94,7 +95,7 @@ fn append_folder_order(
             .map_or(&[] as &[String], |meta| meta.session_order.as_slice())
     };
     rows::sort_rows_with_order(&mut folder_sessions, ctx.sessions, mode, custom, ctx.demo);
-    if !ctx.expanded_all_rows.contains(project_key) {
+    if ctx.filters.is_empty() && !ctx.expanded_all_rows.contains(project_key) {
         rows::limit_project_rows(
             &mut folder_sessions,
             ctx.sessions,
@@ -146,12 +147,7 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
     }
 
     let hierarchy = children::SessionHierarchy::build(ctx.sessions, &real_indices);
-    let rows::ProjectRows {
-        mut pinned_projects,
-        mut unpinned_projects,
-        mut pinned_sessions,
-        folders,
-    } = rows::project_rows(
+    let mut projects = rows::project_rows(
         ctx.live,
         ctx.pinned_projects,
         ctx.sessions,
@@ -159,6 +155,13 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
         &hierarchy,
         ctx.live_tasks,
     );
+    projects.filter(ctx.filters, ctx.sessions, &hierarchy);
+    let rows::ProjectRows {
+        mut pinned_projects,
+        mut unpinned_projects,
+        mut pinned_sessions,
+        folders,
+    } = projects;
     if ctx.live.is_some() {
         rows::order_pinned_projects(
             &mut pinned_projects,
@@ -278,6 +281,7 @@ impl Workbench {
                 && self.sidebar.activity_projects_collapsed,
             pinned_collapsed: self.sidebar.pinned_collapsed,
             project_sort: self.sidebar.project_sort,
+            filters: &self.sidebar.project_filters,
             pinned_sort: self.sidebar.pinned_sort,
             pinned_projects: &self.sidebar.pinned_projects,
             collapsed_projects: &self.sidebar.collapsed_projects,
@@ -399,6 +403,7 @@ mod tests {
                 projects_collapsed: false,
                 pinned_collapsed,
                 project_sort: ProjectSortMode::Manual,
+                filters: &[],
                 pinned_sort: SessionSortMode::Activity,
                 pinned_projects: &pinned_projects,
                 collapsed_projects: &collapsed_projects,
@@ -450,6 +455,7 @@ mod tests {
             projects_collapsed: true,
             pinned_collapsed: false,
             project_sort: ProjectSortMode::Manual,
+            filters: &[],
             pinned_sort: SessionSortMode::Activity,
             pinned_projects: &pinned_projects,
             collapsed_projects: &collapsed_projects,
@@ -491,6 +497,7 @@ mod tests {
             projects_collapsed: false,
             pinned_collapsed: false,
             project_sort: ProjectSortMode::Activity,
+            filters: &[],
             pinned_sort: SessionSortMode::Activity,
             pinned_projects: &[],
             collapsed_projects: &HashSet::new(),

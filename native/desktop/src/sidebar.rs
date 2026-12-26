@@ -9,6 +9,7 @@ mod peek;
 pub(crate) mod plan_ring;
 pub(crate) mod plugins;
 pub(crate) mod projects;
+mod projects_menu;
 pub(crate) mod reorder;
 mod reveal;
 pub(crate) mod rows;
@@ -203,7 +204,6 @@ enum HoveredItem {
     Task(String, &'static str),
     BotsHead,
     PinnedHead,
-    ProjectsHead,
     ActivityProjectsHead,
     ProjectGroup(String),
     Project(String),
@@ -229,6 +229,7 @@ enum SidebarPopup {
         key: String,
         pos: Point<Pixels>,
     },
+    Projects(projects_menu::Menu),
     PinnedSort {
         pos: Point<Pixels>,
     },
@@ -379,6 +380,7 @@ pub(crate) struct SidebarState {
     pub(crate) window_pinned: bool,
     pub(crate) project_sort: ProjectSortMode,
     project_sort_synced: bool,
+    project_filters: Vec<rows::StatusFilter>,
     pub(crate) plugins: plugins::State,
     pub(crate) pinned_sort: SessionSortMode,
     pub(crate) collapsed_projects: HashSet<String>,
@@ -438,6 +440,7 @@ impl Default for SidebarState {
             window_pinned: false,
             project_sort: ProjectSortMode::Manual,
             project_sort_synced: false,
+            project_filters: Vec::new(),
             plugins: plugins::State::default(),
             pinned_sort: SessionSortMode::Activity,
             collapsed_projects: HashSet::new(),
@@ -506,11 +509,13 @@ impl SidebarState {
     pub(crate) fn disconnect_projects(&mut self) {
         self.session_card.dismiss();
         self.projects.disconnect();
+        self.project_filters.clear();
         self.cache_wakeup.borrow_mut().take();
         if matches!(
             self.popup,
             Some(
-                SidebarPopup::Project { .. }
+                SidebarPopup::Projects(_)
+                    | SidebarPopup::Project { .. }
                     | SidebarPopup::ProjectGroup { .. }
                     | SidebarPopup::PinnedSort { .. }
                     | SidebarPopup::Reminder { .. }
@@ -952,6 +957,59 @@ fn account_initials(label: &str) -> String {
         .take(2)
         .collect::<String>()
         .to_uppercase()
+}
+
+fn popup_card(id: &'static str, width: f32, t: Theme) -> Stateful<Div> {
+    col()
+        .id(id)
+        .w(px(width))
+        .p(px(5.))
+        .rounded(px(12.))
+        .bg(t.c("bg-surface"))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .shadow(popover_shadows(t))
+        .text_size(px(t.ui))
+        .text_color(t.c("shell-ink"))
+        .occlude()
+}
+
+fn popup_row(
+    id: impl Into<ElementId>,
+    glyph: Option<&'static str>,
+    label: &'static str,
+    enabled: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .role(Role::MenuItem)
+        .aria_label(label)
+        .relative()
+        .w_full()
+        .h(px((30. * t.ui_scale()).round().max(24.)))
+        .px(px(8.))
+        .gap(px(8.))
+        .rounded(px(7.))
+        .when(!enabled, |el| el.opacity(0.42))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(t.c("shell-select")))
+                .hover(|s| s.text_color(t.c("shell-ink")))
+                .child(hover_tint(t.c("shell-hover"), 7., 150., t))
+        })
+        .child(
+            row()
+                .size(px(16.))
+                .justify_center()
+                .flex_shrink_0()
+                .when_some(glyph, |el, name| {
+                    el.child(icon(name, 15., t.c("shell-muted")))
+                }),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
 fn menu_divider(t: Theme) -> Div {
@@ -2208,7 +2266,7 @@ impl Workbench {
         &self,
         mut scroller: Stateful<Div>,
         data: &SidebarData<'_>,
-        project_rows: rows::ProjectRows<'_>,
+        mut project_rows: rows::ProjectRows<'_>,
         show_projects_head: bool,
         m: Metrics,
         child_ix: &mut usize,
@@ -2220,6 +2278,9 @@ impl Workbench {
         let t = self.theme;
         let chip = t.c("shell-chip");
 
+        let count = show_projects_head.then(|| project_rows.project_count());
+        let filters = &self.sidebar.project_filters;
+        project_rows.filter(filters, &self.sessions, &self.sidebar.hierarchy.borrow());
         let rows::ProjectRows {
             mut pinned_projects,
             mut unpinned_projects,
@@ -2270,10 +2331,13 @@ impl Workbench {
             );
         }
 
-        let pinned_tasks = rows::pinned_tasks(
+        let mut pinned_tasks = rows::pinned_tasks(
             live_tasks,
             self.sidebar.projects.meta.no_project.pinned_session_sort,
         );
+        pinned_tasks.retain(|task| rows::matches_task(task, filters));
+        let no_matches =
+            folders.is_empty() && pinned_sessions.is_empty() && pinned_tasks.is_empty();
 
         if !pinned_projects.is_empty() || !pinned_sessions.is_empty() || !pinned_tasks.is_empty() {
             let pinned_open = !self.sidebar.pinned_collapsed;
@@ -2476,11 +2540,7 @@ impl Workbench {
             }
         }
 
-        let projects_hovered = self.sidebar.hovered == Some(HoveredItem::ProjectsHead);
-        let sort_active = self.project_sort_mode() == ProjectSortMode::Activity;
-        let can_locate = active_real_chat_idx.is_some();
-
-        if show_projects_head {
+        if let Some(count) = count {
             scroller = scroller.child(
                 row()
                     .id("section-projects-head")
@@ -2488,167 +2548,25 @@ impl Workbench {
                     .h(m.sec_h)
                     .mt(m.snap(11.0))
                     .px(m.row_pad)
-                    .justify_between()
+                    .gap(px(4.))
+                    .text_size(m.text(12.))
+                    .text_color(t.c("shell-faint"))
                     .flex_shrink_0()
-                    .on_hover(cx.listener(|this, &hov, _, cx| {
-                        this.set_hovered(HoveredItem::ProjectsHead, hov, cx)
-                    }))
                     .child(
                         div()
-                            .text_size(m.text(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("shell-faint"))
                             .child(t.tr("Projects", "项目")),
                     )
-                    .child(
-                        row()
-                            .gap(px(2.))
-                            .flex_shrink_0()
-                            .when(
-                                (projects_hovered || sort_active)
-                                    && unpinned_projects
-                                        .iter()
-                                        .filter(|p| !p.trim().is_empty())
-                                        .count()
-                                        > 1,
-                                |el| {
-                                    let fg = if sort_active {
-                                        t.c("shell-ink")
-                                    } else {
-                                        t.c("shell-muted")
-                                    };
-                                    el.child(
-                                        icon_btn(
-                                            "section-projects-sort",
-                                            (24., 24.),
-                                            6.,
-                                            "ArrowUpDownIcon",
-                                            13.5,
-                                            t.tr("Sort projects", "排序项目"),
-                                            fg,
-                                            chip,
-                                            t,
-                                        )
-                                        .when(sort_active, |b| b.bg(t.c("shell-select")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_project_sort(cx);
-                                        })),
-                                    )
-                                },
-                            )
-                            .map(|el| {
-                                let label = if can_locate {
-                                    t.tr("Locate current session", "定位当前会话")
-                                } else {
-                                    t.tr("No active session to locate", "当前没有可定位的会话")
-                                };
-                                el.child(
-                                    row()
-                                        .id("section-projects-locate")
-                                        .role(Role::Button)
-                                        .aria_label(label)
-                                        .size(px(24.))
-                                        .rounded(px(6.))
-                                        .justify_center()
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(label).build(window, cx)
-                                        })
-                                        .when(can_locate, |b| {
-                                            b.cursor_pointer()
-                                                .focusable()
-                                                .tab_stop(true)
-                                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                                .hover(move |s| s.bg(chip))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.locate_active_session(cx)
-                                                }))
-                                        })
-                                        .when(!can_locate, |b| b.opacity(0.42))
-                                        .child(icon(
-                                            "Gps01Icon",
-                                            14.,
-                                            t.c(if projects_hovered && can_locate {
-                                                "shell-muted"
-                                            } else {
-                                                "shell-faint"
-                                            }),
-                                        )),
-                                )
-                            })
-                            .when(
-                                self.live.is_some()
-                                    && !self.is_remote_workspace()
-                                    && self.services_ready(),
-                                |el| {
-                                    el.child(
-                                        icon_btn(
-                                            "section-projects-new-group",
-                                            (24., 24.),
-                                            6.,
-                                            "Layers01Icon",
-                                            14.,
-                                            t.tr("New group", "新建分组"),
-                                            t.c("shell-muted"),
-                                            chip,
-                                            t,
-                                        )
-                                        .on_click(cx.listener(
-                                            |this, _, window, cx| {
-                                                this.open_create_group_editor(None, window, cx);
-                                            },
-                                        )),
-                                    )
-                                    .child(
-                                        icon_btn(
-                                            "section-projects-browse",
-                                            (24., 24.),
-                                            6.,
-                                            "Folder01Icon",
-                                            14.,
-                                            t.tr("Browse host folders…", "浏览主机文件夹…"),
-                                            t.c("shell-muted"),
-                                            chip,
-                                            t,
-                                        )
-                                        .on_click(cx.listener(
-                                            |this, _, window, cx| {
-                                                this.sidebar.close_popups();
-                                                this.open_host_folder_browser(
-                                                    crate::worktrees_live::folders::FolderPurpose::AddProject,
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )),
-                                    )
-                                },
-                            )
-                            .when(!self.is_remote_workspace(), |el| {
-                                el.child(
-                                    icon_btn(
-                                        "section-projects-open",
-                                        (24., 24.),
-                                        6.,
-                                        "FolderAddIcon",
-                                        15.,
-                                        t.tr("Open project", "打开项目"),
-                                        t.c("shell-muted"),
-                                        chip,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.sidebar.close_popups();
-                                            this.prompt_open_project(window, cx);
-                                        },
-                                    )),
-                                )
-                            }),
-                    ),
+                    .when(count > 0, |el| el.child(count.to_string()))
+                    .child(self.projects_tools(m, cx)),
             );
             *child_ix += 1;
         }
 
+        if !filters.is_empty() {
+            scroller = scroller.child(self.projects_filter_bar(no_matches, m, cx));
+            *child_ix += 1;
+        }
         scroller = self.append_projects_status_and_create_editor(scroller, m, child_ix, cx);
         if self.live.is_some()
             && !self.is_remote_workspace()
@@ -2679,6 +2597,9 @@ impl Workbench {
                 );
             }
             for section in partitioned.grouped {
+                if !filters.is_empty() && section.projects.is_empty() {
+                    continue;
+                }
                 scroller = self.append_project_group_section(
                     scroller,
                     section.group,
@@ -3104,7 +3025,8 @@ impl Workbench {
                         );
                         let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
                         let total = folder_sessions.len();
-                        if !all_shown {
+                        let filtering = !self.sidebar.project_filters.is_empty();
+                        if !all_shown && !filtering {
                             rows::limit_project_rows(
                                 &mut folder_sessions,
                                 &self.sessions,
@@ -3132,7 +3054,7 @@ impl Workbench {
                             );
                         }
 
-                        if hidden > 0 || (all_shown && total > rows::ROWS_SHOWN) {
+                        if !filtering && (hidden > 0 || (all_shown && total > rows::ROWS_SHOWN)) {
                             let more = HoveredItem::More(proj.clone());
                             let more_label = if all_shown {
                                 t.tr("Show less", "收起").to_string()
@@ -4613,29 +4535,18 @@ impl Workbench {
         let t = self.theme;
 
         let card_shell = |id: &'static str, width: f32, cx: &mut Context<Self>| {
-            col()
-                .id(id)
-                .w(px(width))
-                .p(px(5.))
-                .rounded(px(12.))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c("border-default"))
-                .shadow(popover_shadows(t))
-                .text_size(px(t.ui))
-                .text_color(t.c("shell-ink"))
-                .occlude()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    if this.close_sidebar_popups(cx) {
-                        cx.notify();
-                    }
-                }))
+            popup_card(id, width, t).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.close_sidebar_popups(cx) {
+                    cx.notify();
+                }
+            }))
         };
 
         let live = self.live.is_some();
         let remote_workspace = self.is_remote_workspace();
 
         let menu_elem = match popup {
+            SidebarPopup::Projects(menu) => self.render_projects_menu(menu, cx),
             SidebarPopup::Toolbar { pos } => {
                 let layout = self.resolve_folded_toolbar(
                     self.layout.sidebar,
@@ -5409,31 +5320,8 @@ impl Workbench {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
         let t = self.theme;
-        row()
-            .id(id)
-            .role(Role::MenuItem)
-            .aria_label(label)
-            .relative()
-            .w_full()
-            .h(px((30. * t.ui_scale()).round().max(24.)))
-            .px(px(8.))
-            .gap(px(8.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| s.bg(t.c("shell-select")))
-            .hover(|s| s.text_color(t.c("shell-ink")))
+        popup_row(id, Some(icon_name), label, true, t)
             .on_click(on_click)
-            .child(hover_tint(t.c("shell-hover"), 7., 150., t))
-            .child(
-                row()
-                    .size(px(16.))
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(icon(icon_name, 15., t.c("shell-muted"))),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(label))
             .when_some(shortcut, |el, key| {
                 el.child(
                     div()
@@ -5456,6 +5344,13 @@ impl Workbench {
         let (real_indices, _, _) = rows::visible_rows(&self.sessions);
         let hierarchy = children::SessionHierarchy::build(&self.sessions, &real_indices);
         let root = hierarchy.root_of(self.active);
+        if !rows::matches_tree(
+            &self.sessions[root],
+            hierarchy.stats_of(root),
+            &self.sidebar.project_filters,
+        ) {
+            self.sidebar.project_filters.clear();
+        }
         let proj = self.sessions[root].project.clone();
         let mut unfolding = self.sidebar.activity_projects_collapsed;
         for ancestor in hierarchy.ancestors_of(self.active) {

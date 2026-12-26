@@ -15,9 +15,9 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use super::{
-    FolderStats, HoveredItem, Metrics, ProjectSortMode, SIDEBAR_PAGES, SidebarData, SidebarPopup,
-    TOP_BAR_H, account_initials, icon_btn, menu_divider, overview_badge_count, page_icon,
-    page_label, plan_ring, rows, show_top_nav_page,
+    FolderStats, HoveredItem, Metrics, SIDEBAR_PAGES, SidebarData, SidebarPopup, TOP_BAR_H,
+    account_initials, icon_btn, menu_divider, overview_badge_count, page_icon, page_label,
+    plan_ring, rows, show_top_nav_page,
 };
 use crate::{
     Page, Workbench,
@@ -1305,15 +1305,7 @@ impl Workbench {
                     .bg(t.c("border-subtle"))
                     .flex_shrink_0(),
             )
-            .child(self.render_activity_explorer_panel(
-                data,
-                archives,
-                remote_workspace,
-                star_card,
-                m,
-                window,
-                cx,
-            ))
+            .child(self.render_activity_explorer_panel(data, archives, star_card, m, window, cx))
     }
 
     fn render_activity_bar_column(
@@ -1851,7 +1843,6 @@ impl Workbench {
         &self,
         data: &SidebarData<'_>,
         archives: bool,
-        remote_workspace: bool,
         star_card: Option<Div>,
         m: Metrics,
         window: &mut Window,
@@ -1928,7 +1919,7 @@ impl Workbench {
             scroller = self.append_activity_view(scroller, data, m, &mut child_ix, cx);
             self.sidebar_scroller(scroller).into_any_element()
         } else {
-            self.render_activity_stacked_views(data, remote_workspace, m, window, cx)
+            self.render_activity_stacked_views(data, m, window, cx)
                 .into_any_element()
         };
 
@@ -2028,7 +2019,6 @@ impl Workbench {
     fn render_activity_stacked_views(
         &self,
         data: &SidebarData<'_>,
-        remote_workspace: bool,
         m: Metrics,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2276,17 +2266,9 @@ impl Workbench {
 
         // 3. Projects collapsible explorer section
         let project_rows = self.sidebar_project_rows(data);
-        let project_count = project_rows.pinned_projects.len().saturating_add(
-            project_rows
-                .unpinned_projects
-                .iter()
-                .filter(|p| !p.trim().is_empty())
-                .count(),
-        );
+        let project_count = project_rows.project_count();
         let projects_folded_stats = data.total_stats;
         let projects_hovered = self.sidebar.hovered == Some(HoveredItem::ActivityProjectsHead);
-        let sort_active = self.sidebar.project_sort == ProjectSortMode::Activity;
-        let can_locate = data.active_real_chat_idx.is_some();
 
         let projects_head = row()
             .id("ab-view-projects-head")
@@ -2374,180 +2356,7 @@ impl Workbench {
                     ))
                 },
             )
-            .when(
-                projects_hovered || sort_active || self.layout.narrow,
-                |el| {
-                    let collapse_all_keys: Vec<String> = project_rows
-                        .pinned_projects
-                        .iter()
-                        .chain(project_rows.unpinned_projects.iter())
-                        .map(|s| (*s).to_owned())
-                        .collect();
-                    let any_project_open = collapse_all_keys
-                        .iter()
-                        .any(|k| !self.sidebar.collapsed_projects.contains(k));
-                    let (fold_glyph, fold_label) = if any_project_open {
-                        (
-                            "ArrowUp01Icon",
-                            t.tr("Collapse all projects", "折叠全部项目"),
-                        )
-                    } else {
-                        (
-                            "ArrowDown01Icon",
-                            t.tr("Expand all projects", "展开全部项目"),
-                        )
-                    };
-                    el.child(
-                        row()
-                            .gap(px(1.))
-                            .flex_shrink_0()
-                            .when(project_count > 1, |tools| {
-                                let fg = if sort_active {
-                                    t.c("shell-ink")
-                                } else {
-                                    t.c("shell-muted")
-                                };
-                                tools.child(
-                                    icon_btn(
-                                        "ab-projects-sort",
-                                        (24., 24.),
-                                        6.,
-                                        "ArrowUpDownIcon",
-                                        13.5,
-                                        t.tr("Sort projects", "排序项目"),
-                                        fg,
-                                        chip,
-                                        t,
-                                    )
-                                    .when(sort_active, |b| b.bg(t.c("shell-select")))
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.toggle_project_sort(cx);
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(projects_open && !collapse_all_keys.is_empty(), |tools| {
-                                tools.child(
-                                    icon_btn(
-                                        "ab-projects-fold-all",
-                                        (24., 24.),
-                                        6.,
-                                        fold_glyph,
-                                        13.5,
-                                        fold_label,
-                                        t.c("shell-muted"),
-                                        chip,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            if any_project_open {
-                                                for k in &collapse_all_keys {
-                                                    this.sidebar
-                                                        .collapsed_projects
-                                                        .insert(k.clone());
-                                                }
-                                            } else {
-                                                for k in &collapse_all_keys {
-                                                    this.sidebar.collapsed_projects.remove(k);
-                                                }
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(can_locate, |tools| {
-                                tools.child(
-                                    icon_btn(
-                                        "ab-projects-locate",
-                                        (24., 24.),
-                                        6.,
-                                        "Gps01Icon",
-                                        14.,
-                                        t.tr("Locate current session", "定位当前会话"),
-                                        t.c("shell-muted"),
-                                        chip,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.sidebar.activity_projects_collapsed = false;
-                                            this.locate_active_session(cx);
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(self.live.is_some() && !remote_workspace, |tools| {
-                                tools.child(
-                                    icon_btn(
-                                        "ab-projects-archives",
-                                        (24., 24.),
-                                        6.,
-                                        "Archive01Icon",
-                                        14.,
-                                        t.tr("Archived sessions", "已归档会话"),
-                                        t.c("shell-muted"),
-                                        chip,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.close_sidebar_popups(cx);
-                                            this.load_archives(0, cx);
-                                            this.load_live_projects_meta(cx);
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(
-                                self.live.is_some() && !remote_workspace && self.services_ready(),
-                                |tools| {
-                                    tools.child(
-                                        icon_btn(
-                                            "ab-projects-new-group",
-                                            (24., 24.),
-                                            6.,
-                                            "Layers01Icon",
-                                            14.,
-                                            t.tr("New group", "新建分组"),
-                                            t.c("shell-muted"),
-                                            chip,
-                                            t,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.open_create_group_editor(None, window, cx);
-                                            }),
-                                        ),
-                                    )
-                                },
-                            )
-                            .when(!remote_workspace, |tools| {
-                                tools.child(
-                                    icon_btn(
-                                        "ab-projects-open",
-                                        (24., 24.),
-                                        6.,
-                                        "FolderAddIcon",
-                                        15.,
-                                        t.tr("Open project", "打开项目"),
-                                        t.c("shell-muted"),
-                                        chip,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.close_sidebar_popups(cx);
-                                            this.prompt_open_project(window, cx);
-                                        },
-                                    )),
-                                )
-                            }),
-                    )
-                },
-            );
+            .child(self.projects_tools(m, cx));
 
         let mut projects_section = col()
             .id("ab-view-projects")

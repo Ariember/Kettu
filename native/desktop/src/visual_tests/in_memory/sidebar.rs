@@ -281,6 +281,156 @@ fn sidebar_preview_dismisses_before_an_empty_composer_can_reject_a_review() {
     });
 }
 
+fn projects_click(h: &mut Harness, id: &str) {
+    let position = bounds(id).unwrap().center();
+    h.window.simulate_mouse_move(position);
+    h.draw();
+    h.window.simulate_click(position, MouseButton::Left);
+    h.draw();
+}
+
+#[test]
+fn projects_menu_groups_actions_and_opens_submenus_in_both_sidebars() {
+    for (zh, dark, width, height) in CASES {
+        for activity in [false, true] {
+            let mut h = sidebar(zh, dark, width, height);
+            h.update(|app, _, cx| {
+                app.settings.activity_sidebar = activity;
+                app.sessions.push(Session::new(
+                    "second".into(),
+                    "Other",
+                    "CodexMark",
+                    vec![Message::User("Other".into())],
+                ));
+                cx.notify();
+            });
+            h.draw();
+            let more = bounds("projects-more").unwrap();
+            let add = bounds("projects-add").unwrap();
+            assert!(more.right() <= add.left());
+            assert_eq!(more.center().y, add.center().y);
+            projects_click(&mut h, "projects-more");
+            let rows = [
+                "projects-locate",
+                "projects-sort",
+                "projects-only",
+                "projects-fold",
+                "projects-group",
+                "projects-import",
+            ]
+            .map(|id| bounds(id).unwrap());
+            assert!(rows[0].top() >= more.bottom());
+            for (i, pair) in rows.windows(2).enumerate() {
+                let gap = pair[1].top() - pair[0].bottom();
+                assert_eq!(gap > px(4.), matches!(i, 0 | 2 | 4));
+            }
+            assert!(rows[5].bottom() <= px(height));
+            projects_click(&mut h, "projects-group");
+            projects_click(&mut h, "projects-import");
+            h.read(|app, _| assert!(app.sidebar.has_popup() && !app.migration_dialog_open()));
+            h.window.simulate_mouse_move(rows[1].center());
+            h.draw();
+            let recent = bounds("projects-recent").unwrap();
+            assert!(recent.left() >= rows[1].right() || recent.right() <= rows[1].left());
+            assert!(recent.left() >= px(0.) && recent.right() <= px(width));
+            projects_click(&mut h, "projects-recent");
+            h.read(|app, _| {
+                assert!(!app.sidebar.has_popup());
+                assert_eq!(
+                    app.project_sort_mode(),
+                    crate::sidebar::ProjectSortMode::Activity
+                );
+            });
+            projects_click(&mut h, "projects-more");
+            projects_click(&mut h, "projects-fold");
+            h.read(|app, _| {
+                for key in ["", "example", "second"] {
+                    assert!(app.sidebar.collapsed_projects.contains(key));
+                }
+            });
+            projects_click(&mut h, "projects-more");
+            projects_click(&mut h, "projects-locate");
+            h.read(|app, _| {
+                assert!(!app.sidebar.collapsed_projects.contains("example"));
+                assert!(app.sidebar.collapsed_projects.contains("second"));
+            });
+            projects_click(&mut h, "projects-more");
+            projects_click(&mut h, "projects-more");
+            h.read(|app, _| assert!(!app.sidebar.has_popup()));
+        }
+    }
+}
+
+#[test]
+fn projects_menu_filters_rows_and_navigation_and_recovers_hidden_sessions() {
+    let mut h = sidebar(true, false, 680., 640.);
+    h.update(|app, _, cx| {
+        for i in 1..=8 {
+            let mut s = Session::new(
+                "other".into(),
+                "Other",
+                "CodexMark",
+                vec![Message::User("Other".into())],
+            );
+            s.running = i <= 6;
+            s.waiting = i == 7;
+            app.sessions.push(s);
+        }
+        cx.notify();
+    });
+    h.draw();
+    let filter = |h: &mut Harness, id| {
+        projects_click(h, "projects-more");
+        projects_click(h, "projects-only");
+        projects_click(h, id);
+    };
+    filter(&mut h, "projects-running");
+    assert!(bounds("folder-btn:example").is_err());
+    assert!(bounds("sidebar-session-6").is_ok());
+    assert!(bounds("sidebar-session-7").is_err());
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), (1..=6).collect::<Vec<_>>()));
+    filter(&mut h, "projects-waiting");
+    assert!(bounds("sidebar-session-7").is_ok());
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), (1..=7).collect::<Vec<_>>()));
+    projects_click(&mut h, "projects-more");
+    projects_click(&mut h, "projects-locate");
+    assert!(bounds("folder-btn:example").is_ok());
+    assert!(bounds("projects-clear").is_err());
+    filter(&mut h, "projects-unread");
+    h.read(|app, _| assert!(app.visible_sidebar_sessions().is_empty()));
+    h.update(|app, _, cx| {
+        for session in &mut app.sessions[1..=6] {
+            session.running = false;
+            session.unread = true;
+        }
+        cx.notify();
+    });
+    h.draw();
+    assert!(bounds("sidebar-session-6").is_ok());
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), (1..=6).collect::<Vec<_>>()));
+    projects_click(&mut h, "projects-clear");
+    assert!(bounds("sidebar-session-0").is_ok());
+    assert!(bounds("sidebar-session-6").is_err());
+    for _ in 0..2 {
+        projects_click(&mut h, "projects-more");
+        projects_click(&mut h, "projects-fold");
+    }
+    h.read(|app, _| assert!(app.sidebar.collapsed_projects.is_empty()));
+    projects_click(&mut h, "projects-more");
+    projects_click(&mut h, "projects-sort");
+    let header = bounds("projects-more").unwrap();
+    let outside = point(header.left() - px(20.), header.center().y);
+    h.window.simulate_mouse_move(outside);
+    h.window.simulate_click(outside, MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert!(!app.sidebar.has_popup()));
+    projects_click(&mut h, "projects-more");
+    projects_click(&mut h, "projects-only");
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    h.read(|app, _| assert!(!app.sidebar.has_popup() && app.layout.drawer));
+}
+
 fn open_project_menu(h: &mut Harness) {
     let folder = bounds("folder-btn:example").unwrap().center();
     h.window.simulate_mouse_move(folder);

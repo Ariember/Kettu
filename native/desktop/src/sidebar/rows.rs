@@ -36,6 +36,87 @@ pub(super) struct ProjectRows<'a> {
     pub folders: HashMap<&'a str, ProjectFolder<'a>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusFilter {
+    Running,
+    Waiting,
+    Unread,
+}
+
+impl StatusFilter {
+    pub(super) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Running => t.tr("Running", "运行中"),
+            Self::Waiting => t.tr("Needs you", "等你处理"),
+            Self::Unread => t.tr("Unread", "未读"),
+        }
+    }
+
+    fn matches(self, stats: FolderStats) -> bool {
+        match self {
+            Self::Running => stats.running > 0,
+            Self::Waiting => stats.waiting > 0,
+            Self::Unread => stats.unread > 0,
+        }
+    }
+}
+
+pub(super) fn matches_tree(
+    root: &Session,
+    descendants: super::children::DescendantStats,
+    filters: &[StatusFilter],
+) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let mut stats = FolderStats::default();
+    stats.record_tree(root, descendants);
+    filters.iter().any(|filter| filter.matches(stats))
+}
+
+pub(super) fn matches_task(task: &SidebarTask<'_>, filters: &[StatusFilter]) -> bool {
+    filters.is_empty()
+        || filters.iter().any(|filter| match filter {
+            StatusFilter::Running => task.active && task.running,
+            StatusFilter::Waiting => task.active && (task.needs_you || task.error),
+            StatusFilter::Unread => task.unread,
+        })
+}
+
+impl ProjectRows<'_> {
+    pub(super) fn project_count(&self) -> usize {
+        self.pinned_projects.len()
+            + self
+                .unpinned_projects
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .count()
+    }
+
+    pub(super) fn filter(
+        &mut self,
+        filters: &[StatusFilter],
+        sessions: &[Session],
+        hierarchy: &SessionHierarchy,
+    ) {
+        if filters.is_empty() {
+            return;
+        }
+        // As in sidebar-view.ts, a matching descendant keeps its parent tree visible.
+        let keep = |&id: &usize| matches_tree(&sessions[id], hierarchy.stats_of(id), filters);
+        self.pinned_sessions.retain(keep);
+        self.folders.retain(|_, folder| {
+            folder.sessions.retain(keep);
+            folder.tasks.retain(|task| matches_task(task, filters));
+            !folder.sessions.is_empty() || !folder.tasks.is_empty()
+        });
+        self.pinned_projects
+            .retain(|key| self.folders.contains_key(key));
+        self.unpinned_projects
+            .retain(|key| self.folders.contains_key(key));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProjectFolder<'a> {
     pub live_project: Option<&'a Project>,
@@ -978,6 +1059,30 @@ mod tests {
         assert_eq!(rows.folders["/a"].sessions, [0, 2]);
         let stats = rows.folders["/a"].stats;
         assert_eq!((stats.waiting, stats.running, stats.unread), (2, 1, 1));
+    }
+
+    #[test]
+    fn project_filters_respect_pinned_trees_and_task_status() {
+        let mut sessions = [
+            chat("Parent", 1, None),
+            chat("Child", 2, None),
+            chat("Idle", 3, None),
+        ];
+        sessions[0].pinned = true;
+        sessions[0].live.bind_test_hierarchy("parent", None, true);
+        sessions[1]
+            .live
+            .bind_test_hierarchy("child", Some("parent"), true);
+        sessions[1].unread = true;
+        let ids = [0, 1, 2];
+        let tree = SessionHierarchy::build(&sessions, &ids);
+        let mut rows = project_rows(None, &[], &sessions, &ids, &tree, &[]);
+        rows.filter(&[StatusFilter::Unread], &sessions, &tree);
+        assert_eq!(rows.pinned_sessions, [0]);
+        assert!(rows.unpinned_projects.is_empty());
+        let waiting = sample_task("review", Some("/a"), false, true, true, false, 1);
+        assert!(matches_task(&waiting, &[StatusFilter::Waiting]));
+        assert!(!matches_task(&waiting, &[StatusFilter::Running]));
     }
 
     #[test]
