@@ -1401,7 +1401,7 @@ impl Workbench {
                     );
                 }
                 if self.live.is_some() {
-                    self.search_thread_loaded(id, from, cx);
+                    self.search_thread_loaded(id, from, change.prepended, window, cx);
                     self.reconcile_live_review_html(cx);
                 }
                 if self.live.is_some() && self.page == Page::Overview && !self.sessions[id].waiting

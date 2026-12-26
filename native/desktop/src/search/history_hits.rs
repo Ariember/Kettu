@@ -12,7 +12,7 @@ use super::{
     index::{long_enough, query_words},
     live::RevealTarget,
 };
-use crate::{Session, Theme, Workbench, actions::Overlay};
+use crate::{Session, Theme, Workbench, actions::Overlay, session::Message};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const QUERY_UNITS: usize = 200;
@@ -405,6 +405,7 @@ pub(super) struct SessionOutlineState {
     row: Option<usize>,
     session_key: String,
     stage: OutlineStage,
+    prompts: Vec<(usize, Box<str>)>,
     stale: bool,
     revision: u64,
     pub(super) locator: LocatorStatus,
@@ -426,8 +427,47 @@ impl SessionOutlineState {
         self.row = None;
         self.session_key.clear();
         self.stage = OutlineStage::Idle;
+        self.prompts.clear();
         self.stale = false;
         self.clear_locator();
+    }
+
+    fn update_prompts<'a>(
+        &mut self,
+        from: usize,
+        prepended: usize,
+        prompts: impl Iterator<Item = (usize, &'a str)> + Clone,
+    ) {
+        let start = self.prompts.partition_point(|(ix, _)| *ix < from);
+        let old = &self.prompts[start..];
+        let mut prior = old.iter();
+        if prompts.clone().all(|(ix, anchor)| {
+            prior
+                .next()
+                .is_some_and(|(old_ix, old_anchor)| *old_ix == ix && old_anchor.as_ref() == anchor)
+        }) && prior.next().is_none()
+        {
+            return;
+        }
+        // Loading an older page moves the existing prompts but does not edit the outline.
+        let changed = !old.iter().map(|(_, anchor)| anchor.as_ref()).eq(prompts
+            .clone()
+            .filter(|(ix, _)| *ix >= prepended)
+            .map(|(_, anchor)| anchor));
+        self.prompts.truncate(start);
+        self.prompts
+            .extend(prompts.map(|(ix, anchor)| (ix, Box::from(anchor))));
+        if changed
+            && matches!(
+                self.stage,
+                OutlineStage::Pending { .. } | OutlineStage::Ready { .. }
+            )
+        {
+            // A rewrite can leave the visible text unchanged. Drop both the old rows
+            // and any in-flight reply before the next render requests the new snapshot.
+            self.stage = OutlineStage::Idle;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub(super) fn clear_locator(&mut self) {
@@ -453,9 +493,7 @@ impl SessionOutlineState {
             self.reset();
             return;
         }
-        if !matches!(self.stage, OutlineStage::Pending { .. }) {
-            self.stale = true;
-        }
+        self.stale = true;
     }
 
     pub(super) fn matches_pending(&self, id: usize, token: u32) -> bool {
@@ -690,6 +728,30 @@ impl Workbench {
         false
     }
 
+    pub(super) fn update_outline_prompts(&mut self, id: usize, from: usize, prepended: usize) {
+        let (Some(session), Some(host)) = (self.sessions.get(id), self.host.as_ref()) else {
+            return;
+        };
+        let outline = &mut self.finder.session_outline;
+        if outline.row != Some(id)
+            || bound_session_key(session) != Some(outline.session_key.as_str())
+        {
+            return;
+        }
+        let prompts = session
+            .messages
+            .iter()
+            .enumerate()
+            .skip(from)
+            .filter_map(|(ix, msg)| {
+                if !matches!(msg, Message::User(_)) {
+                    return None;
+                }
+                host.message_anchor(id, ix).map(|anchor| (ix, anchor))
+            });
+        outline.update_prompts(from, prepended, prompts);
+    }
+
     pub(super) fn sync_session_outline(&mut self, cx: &mut Context<Self>) -> Option<SessionNotice> {
         let live_error = self.live.as_ref()?.error.is_some();
         let active = self.active;
@@ -726,10 +788,18 @@ impl Workbench {
             self.finder.session_outline.reset();
         }
 
-        let data = json!({ "action": "sessionOutline" });
         self.finder.session_outline.row = Some(active);
         self.finder.session_outline.session_key = key.clone();
         self.finder.session_outline.stale = false;
+        self.update_outline_prompts(active, 0, 0);
+        // An unchanged request may still be in flight when the outline is reopened.
+        if matches!(
+            self.finder.session_outline.stage,
+            OutlineStage::Pending { .. }
+        ) {
+            return Some(SessionNotice::Loading);
+        }
+        let data = json!({ "action": "sessionOutline" });
         self.finder.session_outline.stage = match self.send_service("search", active, data, cx) {
             Some(token) => OutlineStage::Pending {
                 id: active,
@@ -826,6 +896,7 @@ impl Workbench {
             session_key,
             anchor,
             RevealTarget::SessionFind { keep_overlay },
+            window,
             cx,
         );
         if keep_overlay && let Some(inp) = self.finder.find_input.clone() {
@@ -879,7 +950,14 @@ impl Workbench {
         self.finder.session_outline.locator = LocatorStatus::Loading {
             anchor: anchor.clone(),
         };
-        self.start_session_reveal(row, session_key, anchor, RevealTarget::SessionOutline, cx);
+        self.start_session_reveal(
+            row,
+            session_key,
+            anchor,
+            RevealTarget::SessionOutline,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn cancel_find_locator(&mut self, cx: &mut Context<Self>) {
@@ -1003,6 +1081,67 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn outline_refreshes_after_a_prompt_rewrite_but_not_streaming_or_paging() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut state = SessionOutlineState {
+            row: Some(2),
+            session_key: "thread".into(),
+            ..Default::default()
+        };
+        state.update_prompts(0, 0, [(0, a.as_str()), (2, b.as_str())].into_iter());
+        state.stage = OutlineStage::Pending {
+            id: 2,
+            token: 5,
+            session_key: "thread".into(),
+        };
+        let response = json!({
+            "action": "sessionOutline",
+            "entries": [{"anchor": a, "text": "A"}, {"anchor": b, "text": "B"}],
+            "truncated": false
+        });
+        assert!(state.receive(2, 5, Some("thread"), Ok(response)));
+        let revision = state.revision();
+        state.update_prompts(3, 0, std::iter::empty());
+        state.update_prompts(0, 0, [(0, a.as_str()), (2, b.as_str())].into_iter());
+        state.update_prompts(
+            0,
+            2,
+            [(0, "earlier"), (2, a.as_str()), (4, b.as_str())].into_iter(),
+        );
+        assert_eq!(state.revision(), revision);
+        assert_eq!(state.entries_for(2, "thread").unwrap().len(), 2);
+
+        // Replacing the last prompt can leave both the message count and the text unchanged.
+        state.update_prompts(4, 0, [(4, "replacement")].into_iter());
+        assert_ne!(state.revision(), revision);
+        assert!(state.entries_for(2, "thread").is_none());
+        assert!(matches!(state.stage, OutlineStage::Idle));
+    }
+
+    #[test]
+    fn an_outline_reply_cannot_restore_a_retracted_prompt() {
+        let mut state = SessionOutlineState {
+            row: Some(2),
+            session_key: "thread".into(),
+            ..Default::default()
+        };
+        state.update_prompts(0, 0, [(0, "first"), (2, "second")].into_iter());
+        state.stage = OutlineStage::Pending {
+            id: 2,
+            token: 9,
+            session_key: "thread".into(),
+        };
+        state.mark_stale_for_open(2, Some("thread"));
+        state.update_prompts(0, 0, [(0, "first"), (2, "second")].into_iter());
+        assert!(state.matches_pending(2, 9));
+        state.update_prompts(2, 0, std::iter::empty());
+        assert!(!state.matches_pending(2, 9));
+        assert!(!state.receive(2, 9, Some("thread"), Err("unsupported_op".into())));
+        assert!(matches!(state.stage, OutlineStage::Idle));
     }
 
     #[test]

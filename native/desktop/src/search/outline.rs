@@ -11,10 +11,11 @@ use gpui_component::{
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::{
-    Page, Workbench,
+    Page, Pane, Workbench,
     actions::Overlay,
-    layout::{GAP, HEADER},
+    layout::HEADER,
     session::Message,
+    shell::terminal_dock,
     ui::{Theme, col, icon, row},
 };
 
@@ -323,7 +324,7 @@ impl OutlineState {
     }
 }
 
-fn outline_shadow(t: Theme) -> Vec<BoxShadow> {
+pub(super) fn outline_shadow(t: Theme) -> Vec<BoxShadow> {
     let edge = t
         .c("border-default")
         .opacity(if t.dark { 0.85 } else { 0.65 });
@@ -333,7 +334,7 @@ fn outline_shadow(t: Theme) -> Vec<BoxShadow> {
     ]
 }
 
-fn outline_count(total: usize, filtered: Option<usize>, zh: bool) -> String {
+pub(super) fn outline_count(total: usize, filtered: Option<usize>, zh: bool) -> String {
     match filtered {
         Some(matched) => format!("{matched} / {total}"),
         None if total == 0 => String::new(),
@@ -341,6 +342,11 @@ fn outline_count(total: usize, filtered: Option<usize>, zh: bool) -> String {
         None if total == 1 => "1 turn".into(),
         None => format!("{total} turns"),
     }
+}
+
+fn outline_session_height(height: f32, dock: Option<f32>) -> f32 {
+    dock.and_then(|preferred| terminal_dock::compute_split(height, preferred))
+        .map_or(height, |split| split.top_height)
 }
 
 fn outline_local_time(ms: u64) -> Option<OffsetDateTime> {
@@ -510,9 +516,14 @@ impl Workbench {
             None
         };
         let frame = self.layout.geometry(w, h, pane);
+        let session_height = outline_session_height(
+            frame.height,
+            (pane != Some(Pane::Terminal) && self.terminal_bottom_open())
+                .then_some(self.layout.bottom_terminal_height),
+        );
         let cell = self
             .split
-            .pane_box(self.active, frame.content, frame.height);
+            .pane_box(self.active, frame.content, session_height);
         let card_w = (cell.map_or(w, |r| r.size.width.as_f32()) - 32.).clamp(260., 316.);
         let raw_left = if self.page == Page::Chat && frame.content > 0. {
             frame.left + cell.map_or(0., |r| r.left().as_f32()) + 24.
@@ -563,6 +574,7 @@ impl Workbench {
                         .hover(|s| s.bg(t.c("bg-hover")))
                         .tooltip(move |window, cx| Tooltip::new(clear_tip).build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            this.cancel_outline_locator(cx);
                             clear_input.update(cx, |state, cx| {
                                 state.set_value(String::new(), window, cx);
                                 state.focus(window, cx);
@@ -602,9 +614,9 @@ impl Workbench {
 
         let status_strip =
             self.build_outline_status_strip(active, &locator, live_notice, truncated, cx);
-        let bottom = cell.map_or(h - GAP, |r| r.bottom().as_f32());
+        let bottom = cell.map_or(session_height, |r| r.bottom().as_f32());
         let chrome_h = if status_strip.is_some() { 122. } else { 88. };
-        let max_body_h = (bottom - top - chrome_h).clamp(80., 400.);
+        let max_body_h = (bottom - top - chrome_h).clamp(32., 400.);
 
         let body: AnyElement = if total_turns == 0 {
             let loading_outline = matches!(live_notice, Some(SessionNotice::Loading));
@@ -1173,7 +1185,10 @@ impl Workbench {
         }
 
         if truncated {
-            let msg = t.tr("Showing the first 1,000 turns.", "仅显示前 1,000 轮消息。");
+            let msg = t.tr(
+                "First 1,000 turns plus loaded prompts.",
+                "前 1,000 轮和已加载的提示词。",
+            );
             return Some(
                 strip_base(false, SharedString::from(msg))
                     .child(icon("InformationCircleIcon", 12., t.c("text-tertiary")))
@@ -1216,6 +1231,14 @@ mod tests {
             remote: None,
             remote_revision: 0,
         }
+    }
+
+    #[test]
+    fn outline_uses_the_chat_area_above_the_bottom_terminal() {
+        assert_eq!(outline_session_height(792., None), 792.);
+        assert_eq!(outline_session_height(792., Some(260.)), 524.);
+        assert_eq!(outline_session_height(320., Some(260.)), 200.);
+        assert_eq!(outline_session_height(260., Some(260.)), 260.);
     }
 
     #[test]

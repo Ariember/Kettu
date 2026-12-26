@@ -572,7 +572,7 @@ impl Workbench {
         self.open_session(id, window, cx);
         self.finder.reveal = Some(Reveal::for_global(id, hit));
         if self.sessions[id].live.current() {
-            self.search_thread_loaded(id, 0, cx);
+            self.search_thread_loaded(id, 0, 0, window, cx);
         }
     }
 
@@ -582,6 +582,7 @@ impl Workbench {
         session_id: String,
         anchor: String,
         target: RevealTarget,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.finder.reveal = Some(Reveal {
@@ -595,7 +596,7 @@ impl Workbench {
             copy_top: None,
         });
         if self.sessions.get(id).is_some_and(|s| s.live.current()) {
-            self.search_thread_loaded(id, 0, cx);
+            self.search_thread_loaded(id, 0, 0, window, cx);
         }
         cx.notify();
     }
@@ -673,7 +674,17 @@ impl Workbench {
 
     // Full snapshots and older pages start at zero. Ignore incremental updates
     // while a page is in flight so streaming cannot enqueue additional pages.
-    pub(crate) fn search_thread_loaded(&mut self, id: usize, from: usize, cx: &mut Context<Self>) {
+    pub(crate) fn search_thread_loaded(
+        &mut self,
+        id: usize,
+        from: usize,
+        prepended: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active == id && self.overlay == Some(Overlay::Find(Mode::Outline)) {
+            self.update_outline_prompts(id, from, prepended);
+        }
         let Some(mut pending) = self.finder.reveal.take() else {
             return;
         };
@@ -752,7 +763,7 @@ impl Workbench {
                     let _ = self.finder.find.select_message_index(index);
                     self.thread.request_reveal(id, index);
                     if !keep_overlay {
-                        self.overlay = None;
+                        self.dismiss(window, cx);
                     }
                 }
                 RevealTarget::SessionOutline => {
@@ -769,7 +780,7 @@ impl Workbench {
                             );
                         }
                         Some(OutlineAction::Jump) => {
-                            self.overlay = None;
+                            self.dismiss(window, cx);
                             self.thread.request_reveal(id, index);
                         }
                         None => {}
