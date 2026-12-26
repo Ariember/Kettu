@@ -10,6 +10,8 @@ import {
   buildReportFiles,
   settingsForReport,
   settingsPatchForLog,
+  zipReport,
+  type ReportContent,
   type ReportParts,
 } from './report-bundle'
 import { createRedactor } from './redact'
@@ -140,6 +142,25 @@ async function parts(extras: ReportExtra[]): Promise<ReportParts> {
 function text(files: Map<string, string | Uint8Array>): string {
   return [...files.values()].filter((value) => typeof value === 'string').join('\n')
 }
+
+describe('zipReport', () => {
+  it('packs only the files selected when the report was requested', async () => {
+    const screenshot = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    const files = new Map<string, ReportContent>([
+      ['description.txt', 'It froze'],
+      ['screenshot.png', screenshot],
+    ])
+    const pending = zipReport(files)
+    files.clear()
+    files.set('later.log', 'Another report')
+    const bytes = await pending
+    const { default: JSZip } = await import('jszip')
+    const zip = await JSZip.loadAsync(bytes, { checkCRC32: true })
+    expect(Object.keys(zip.files)).toEqual(['description.txt', 'screenshot.png'])
+    expect(await zip.file('description.txt')!.async('string')).toBe('It froze')
+    expect(await zip.file('screenshot.png')!.async('uint8array')).toEqual(screenshot)
+  })
+})
 
 describe('buildReportFiles', () => {
   it('holds the facts and the range of the logs, and nothing chosen when nothing is', async () => {

@@ -5,7 +5,6 @@
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import JSZip from 'jszip'
 import type { AgentDiagnostics, DiagnosticsBundle, SessionSummary } from '../agent-host'
 import type { DeviceReport } from '../remote/host-admin'
 import {
@@ -474,8 +473,11 @@ export function reportListing(files: Map<string, ReportContent>): ReportFileInfo
 }
 
 export async function zipReport(files: Map<string, ReportContent>): Promise<Uint8Array> {
+  // Capture the selected files before yielding to load the compressor.
+  const entries = [...files]
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
-  for (const [name, content] of files) zip.file(name, content)
+  for (const [name, content] of entries) zip.file(name, content)
   return zip.generateAsync({
     type: 'uint8array',
     compression: 'DEFLATE',
