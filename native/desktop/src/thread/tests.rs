@@ -792,6 +792,7 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
                 digest: "a".repeat(64),
                 risk: ReviewRisk::High,
                 op: None,
+                git_commit_count: None,
                 version: None,
                 summary: None,
                 rows: vec![],

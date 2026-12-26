@@ -24,6 +24,7 @@ use super::{
 };
 
 mod edit;
+mod git;
 pub(crate) mod hook_failure;
 mod permissions;
 pub(crate) mod plugin_slot;
@@ -3178,6 +3179,11 @@ pub(super) fn render_review_message(
     card: CardContext<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    if review.kind == crate::review_live::ReviewKind::Git
+        && let Some(marker) = git::render(review, card, cx)
+    {
+        return marker;
+    }
     let (anchor, live_ready) = live;
     crate::review_live::render_card(
         title,

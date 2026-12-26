@@ -172,6 +172,7 @@ pub(crate) struct ReviewAction {
 pub(crate) struct ReviewRow {
     pub label: String,
     pub value: String,
+    pub oid: Option<String>,
     #[serde(default)]
     pub before: Option<String>,
     #[serde(default)]
@@ -509,6 +510,7 @@ pub(crate) struct Review {
     pub risk: ReviewRisk,
     #[serde(default)]
     pub op: Option<String>,
+    pub git_commit_count: Option<usize>,
     #[serde(default)]
     pub version: Option<u32>,
     #[serde(default)]

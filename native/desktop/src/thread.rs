@@ -50,6 +50,7 @@ pub(super) enum CopiedTarget {
     Selection,
     Message(usize, usize),
     CodeBlock((usize, usize, usize)),
+    GitCommit(usize, usize, usize),
     ToolBody(usize, usize),
     ToolSection(usize, usize, usize),
 }
@@ -377,7 +378,9 @@ impl ThreadState {
 
             if let Some((target, _)) = &mut self.copied {
                 match target {
-                    CopiedTarget::Message(s, m) | CopiedTarget::ToolBody(s, m)
+                    CopiedTarget::Message(s, m)
+                    | CopiedTarget::GitCommit(s, m, _)
+                    | CopiedTarget::ToolBody(s, m)
                         if *s == session_ix && *m >= from =>
                     {
                         *m += prepended;

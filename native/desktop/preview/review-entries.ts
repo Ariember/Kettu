@@ -339,6 +339,7 @@ export interface WireReviewAction {
 export interface WireReviewRow {
   label: string
   value: string
+  oid?: string
   before?: string
   warning?: string
   mono?: boolean
@@ -350,6 +351,7 @@ export interface WireReview {
   digest: string
   risk: WireReviewRisk
   op?: string
+  gitCommitCount?: number
   version?: number
   summary?: string
   rows: WireReviewRow[]
@@ -3563,16 +3565,27 @@ function projectGit(entry: GitEntry): ProjectedReviewEntry {
   const rows: WireReviewRow[] = []
   let title = 'Git milestone'
   let summary = ''
+  let gitCommitCount: number | undefined
   switch (entry.event) {
     case 'commit': {
-      title = `Git · ${entry.commits.length} commit${entry.commits.length === 1 ? '' : 's'}`
-      summary = entry.more > 0 ? `+${entry.more} more` : ''
+      gitCommitCount = entry.commits.length + entry.more
+      title = `Git · ${gitCommitCount} commit${gitCommitCount === 1 ? '' : 's'}`
       for (const c of entry.commits.slice(0, 6)) {
-        pushRow(rows, c.oid.slice(0, 7), c.subject, { mono: true })
+        const label = sanitizeLine(c.oid.slice(0, 7), 7)
+        if (!label) continue
+        rows.push({
+          label,
+          value: sanitizeLine(c.subject, MAX_VALUE_CHARS),
+          ...(/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(c.oid) ? { oid: c.oid } : {}),
+          mono: true,
+        })
       }
+      const more = gitCommitCount - rows.length
+      summary = more > 0 ? `+${more} more` : ''
       break
     }
     case 'push':
+      gitCommitCount = entry.count
       title = `Git · Pushed ${entry.count}`
       pushRow(rows, 'Upstream', entry.upstream, { mono: true })
       break
@@ -3591,6 +3604,7 @@ function projectGit(entry: GitEntry): ProjectedReviewEntry {
     digest: computeDigest({ kind: entry.kind, id: entry.id, event: entry.event }),
     risk: 'info',
     op: entry.event,
+    ...(gitCommitCount !== undefined ? { gitCommitCount } : {}),
     ...(summary ? { summary } : {}),
     rows,
     actions: [],

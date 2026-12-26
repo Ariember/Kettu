@@ -881,6 +881,7 @@ mod tests {
             digest: hex('a'),
             risk: crate::review_live::ReviewRisk::Caution,
             op: Some("html".into()),
+            git_commit_count: None,
             version: None,
             summary: None,
             rows: Vec::new(),

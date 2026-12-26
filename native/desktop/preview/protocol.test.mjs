@@ -64,6 +64,7 @@ function applyWireDiff(previous, diff) {
 export function verifyStreamAppendProtocol({
   diffThreadMessages,
   encodeAdapterResponse,
+  MessageMapper,
   ThreadWireMapper,
 }) {
   const a1 = 'a'.repeat(64)
@@ -260,6 +261,41 @@ export function verifyStreamAppendProtocol({
     assert.ok(!JSON.stringify(mappedHandoff).includes('bot-ops-1'))
     assert.ok(!JSON.stringify(mappedHandoff).includes('reports/latency.csv'))
     assert.deepEqual(mapper.review(handoffUser, 'sess-1'), mappedHandoff)
+  }
+
+  // Git markers keep full copy targets separate from the visible transcript.
+  {
+    const mapper = new MessageMapper(null, true)
+    const git = (event, data) =>
+      mapper.entry({ kind: 'git', id: `git-${event}`, event, ...data }, 'sess-1')
+    const oid = 'd5e44a9' + 'a'.repeat(33)
+    const commits = git('commit', {
+      commits: [
+        { oid, subject: 'Adjust transitions\n  and delay' },
+        { oid: 'b'.repeat(64), subject: '' },
+        { oid: 'abc1234', subject: 'token=hidden' },
+      ],
+      more: 2,
+    })
+    assert.equal(commits.kind, 'tool')
+    assert.equal(commits.info.review.kind, 'git')
+    assert.equal(commits.info.review.gitCommitCount, 5)
+    assert.deepEqual(commits.info.review.rows, [
+      { label: 'd5e44a9', oid, value: 'Adjust transitions and delay', mono: true },
+      { label: 'bbbbbbb', oid: 'b'.repeat(64), value: '', mono: true },
+      { label: 'abc1234', value: 'token=[redacted]', mono: true },
+    ])
+    assert.ok(commits.body.includes('d5e44a9: Adjust transitions and delay'))
+    assert.ok(!commits.body.includes(oid))
+    assert.ok(!JSON.stringify(commits).includes('hidden'))
+    const push = git('push', { upstream: 'origin/main', count: 3 }).info.review
+    assert.equal(push.gitCommitCount, 3)
+    assert.equal(push.rows[0].value, 'origin/main')
+    const branch = git('branch', { branch: 'feat/transitions' }).info.review
+    assert.equal(branch.rows[0].value, 'feat/transitions')
+    const pr = git('pull_request', { url: 'https://example.org/org/app/pull/42?ref=private' })
+    assert.equal(pr.info.review.rows[0].value, 'https://example.org/org/app/pull/42')
+    assert.ok(!JSON.stringify(pr).includes('private'))
   }
 }
 
