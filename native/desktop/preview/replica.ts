@@ -15,6 +15,7 @@ import {
   type OlderPage,
   type Patch,
   type PatchBatch,
+  type PlanEntry,
   type QuestionAnswer,
   type SessionSnapshot,
   type SessionView,
@@ -150,6 +151,19 @@ function formValues(fields: FormField[], answers: QuestionAnswer[]): FormValues 
   return checkedValues(fields, Object.fromEntries(pairs))
 }
 
+// A partial replica ignores updates outside the loaded pages. The header still
+// owns the latest plan there until the page containing it arrives.
+function patchEarlierPlan(plan: PlanEntry | null, patches: Patch[]): PlanEntry | null {
+  if (!plan) return null
+  for (const patch of patches) {
+    if (patch.op === 'thread.reset') return null
+    if (patch.op === 'entry.update' && patch.id === plan.id) {
+      plan = { ...plan, ...patch.changes } as PlanEntry
+    }
+  }
+  return plan
+}
+
 interface SessionSlot {
   readonly permissionReplies: Map<string, string>
   readonly entryAnchors: Map<string, string>
@@ -161,6 +175,7 @@ interface SessionSlot {
   state: ThreadState | null
   seq: number
   older: number | null
+  earlierPlan: PlanEntry | null
   pendingBeforeSnapshot: PatchBatch[]
   pendingOverflowed: boolean
   incomingLive: PatchBatch[]
@@ -731,6 +746,7 @@ export class ReplicaManager {
       state: null,
       seq: 0,
       older: null,
+      earlierPlan: null,
       pendingBeforeSnapshot: [],
       pendingOverflowed: false,
       incomingLive: [],
@@ -1021,7 +1037,12 @@ export class ReplicaManager {
         if (this.closed || slot.gen !== gen || this.slotsById.get(id) !== slot) return
         this.applyIncomingLiveBatches(slot)
         if (!slot.state || slot.older !== before) return
-        slot.state = prependEntries(slot.state, page.entries)
+        const plan = slot.earlierPlan
+        const entries = plan
+          ? page.entries.map((entry) => (entry.id === plan.id ? plan : entry))
+          : page.entries
+        slot.state = prependEntries(slot.state, entries)
+        if (plan && (slot.state.byId[plan.id] || page.older === null)) slot.earlierPlan = null
         slot.older = page.older
         slot.forceFullEmit = true
         this.flushSlot(slot, true, true)
@@ -1392,6 +1413,7 @@ export class ReplicaManager {
     if (this.live && snapshot.session.id !== slot.sessionId)
       throw new PreviewError('snapshot_failed')
     let state = threadFromSnapshot(snapshot)
+    let earlierPlan = snapshot.plan ?? null
     let seq = snapshot.seq
     const older = snapshot.older
     const partial = older !== null
@@ -1412,6 +1434,7 @@ export class ReplicaManager {
       }
       try {
         state = applyPatches(state, batch.patches, { partial })
+        earlierPlan = patchEarlierPlan(earlierPlan, batch.patches)
         seq = batch.seq
       } catch (error) {
         if (error instanceof UnknownEntryError) {
@@ -1424,6 +1447,7 @@ export class ReplicaManager {
     }
 
     slot.state = state
+    slot.earlierPlan = earlierPlan
     slot.seq = seq
     slot.older = older
     slot.forceFullEmit = slot.lastSent === null
@@ -1455,6 +1479,7 @@ export class ReplicaManager {
       try {
         const resets = batch.patches.some((patch) => patch.op === 'thread.reset')
         slot.state = applyPatches(slot.state, batch.patches, { partial: slot.older !== null })
+        slot.earlierPlan = patchEarlierPlan(slot.earlierPlan, batch.patches)
         slot.seq = batch.seq
         if (resets) {
           slot.older = null
@@ -1503,13 +1528,14 @@ export class ReplicaManager {
     const plan = this.plans.get(slot.state.session.agentId)
     const pendingInterSession = mapPendingInterSession(slot.state.session.pendingInterSession)
     const hadPendingInterSession = (slot.lastSent?.pendingInterSession?.length ?? 0) > 0
+    const info = displayInfo(
+      slot.state.session,
+      plan?.forSession(slot.state.session),
+      plan?.accountKind,
+    )
     const nextSnapshot: SentThreadSnapshot = {
-      messages: this.mapper.mapThread(slot.state),
-      info: displayInfo(
-        slot.state.session,
-        plan?.forSession(slot.state.session),
-        plan?.accountKind,
-      ),
+      messages: this.mapper.mapThread(slot.state, info, slot.earlierPlan),
+      info,
       running: isRunningStatus(slot.state.session.status),
       more: slot.older !== null,
       queue: mapSessionQueue(slot.state.session.queue, this.live),

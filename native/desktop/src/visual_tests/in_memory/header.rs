@@ -105,6 +105,57 @@ fn floating_plan_folds_as_one_card_without_activating_the_thread_behind_it() {
 }
 
 #[test]
+fn hovering_a_paged_plan_tracks_the_current_step_and_closes_on_leave() {
+    use std::time::Duration;
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![Message::Assistant("Working".into())],
+        );
+        let update = |h: &mut Harness, body: &str| {
+            h.update(|app, _, cx| {
+                let s = &mut app.sessions[0];
+                s.running = true;
+                s.apply_host_info(
+                    serde_json::from_value(serde_json::json!({
+                        "taskPlan": { "current": true, "earlierBody": body, "updatedAt": 1000 }
+                    }))
+                    .unwrap(),
+                );
+                cx.notify();
+            });
+            h.draw();
+        };
+        update(&mut h, "[>] Read\n[ ] Test");
+        let trigger = bounds("header-plan").unwrap();
+        h.window.simulate_mouse_move(trigger.center());
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(125));
+        h.draw();
+        let popup = bounds("header-popup").unwrap();
+        assert!(bounds("plan-updated").is_ok());
+        let first = bounds("plan-running").unwrap();
+        h.window.simulate_mouse_move(popup.center());
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(250));
+        h.draw();
+        assert!(bounds("header-popup").is_ok());
+        update(&mut h, "[x] Read\n[>] Test");
+        assert!(bounds("plan-running").unwrap().top() > first.top());
+        h.window
+            .simulate_mouse_move(gpui::point(px(10.), px(height - 12.)));
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(250));
+        h.draw();
+        assert!(bounds("header-popup").is_err());
+        assert!(bounds("header-plan").is_ok());
+    }
+}
+
+#[test]
 fn long_plans_render_the_visible_rows_and_scroll_without_moving_the_thread() {
     let items = (0..240)
         .map(|i| format!("[ ] Step {i}"))

@@ -238,6 +238,73 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
     await manager.close()
   }
 
+  // A plan outside the loaded page stays in the header and accepts live updates.
+  {
+    const session = makeSession()
+    const plan = {
+      kind: 'plan',
+      id: 'p1',
+      items: [{ content: 'Read', status: 'in_progress', priority: 'high' }],
+      updatedAt: 101,
+    }
+    const emitted = []
+    const manager = new ReplicaManager({
+      port: {
+        async request(method) {
+          if (method === 'sessions.open') {
+            const entries = [{ kind: 'agent', id: 'a1', markdown: 'Reading', streaming: true }]
+            return { session, entries, seq: 1, older: 10, plan }
+          }
+          if (method === 'sessions.page') return { entries: [plan], older: null }
+        },
+      },
+      projectPath: null,
+      live: true,
+      maxCoalescedPatches: 1,
+      emit: (frame) => {
+        if (frame.op === 'thread') emitted.push(frame)
+      },
+    })
+    await manager.attachNewSession(0, session.id)
+    const latest = () => emitted.at(-1)
+    assert.deepEqual(latest().info.taskPlan, {
+      current: true,
+      earlierBody: '[>] Read',
+      updatedAt: 101,
+    })
+    assert.equal(latest().messages.length, 1)
+    const items = [
+      { content: 'Read', status: 'completed', priority: 'high' },
+      { content: 'Check', status: 'in_progress', priority: 'high' },
+    ]
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 2,
+      patches: [{ op: 'entry.update', id: 'p1', changes: { items, updatedAt: 202 } }],
+    })
+    assert.equal(latest().info.taskPlan.earlierBody, '[x] Read\n[>] Check')
+    assert.deepEqual(latest().messages, [])
+    await manager.loadOlderPage(0)
+    assert.equal(latest().messages[0].body, '[x] Read\n[>] Check')
+    assert.deepEqual(latest().info.taskPlan, { current: true, updatedAt: 202 })
+    const entry = { kind: 'user', id: 'u2', content: [{ type: 'text', text: 'Also test' }] }
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 3,
+      patches: [{ op: 'entry.add', entry: { ...entry, steered: true } }],
+    })
+    assert.equal(latest().info.taskPlan.current, true)
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 4,
+      patches: [{ op: 'entry.add', entry: { ...entry, id: 'u3' } }],
+    })
+    assert.equal(latest().info.taskPlan.current, false)
+    manager.receivePatchBatch({ sessionId: session.id, seq: 5, patches: [{ op: 'thread.reset' }] })
+    assert.equal(latest().info.taskPlan, undefined)
+    await manager.close()
+  }
+
   // 3. Live ReplicaManager resolves user entries with from.handoff via reviewEntry()
   //    and rejects ordinary user entries.
   {

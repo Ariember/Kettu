@@ -29,6 +29,7 @@ pub(crate) struct HostInfo {
     pub(crate) context: Option<ContextReport>,
     pub(crate) usage: Option<SessionUsage>,
     pub(crate) plan: Option<UsagePlan>,
+    pub(crate) task_plan: Option<TaskPlan>,
     #[serde(default)]
     pub(crate) cache_expiry: Option<PromptCacheExpiry>,
     #[serde(default)]
@@ -41,6 +42,14 @@ pub(crate) struct HostInfo {
     pub(crate) swarm: Option<SwarmSnapshot>,
     #[serde(default)]
     pub(crate) background_digest: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskPlan {
+    pub(crate) current: bool,
+    pub(crate) updated_at: Option<i64>,
+    pub(crate) earlier_body: Option<String>,
 }
 
 impl HostInfo {

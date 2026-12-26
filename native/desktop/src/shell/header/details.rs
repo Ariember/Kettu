@@ -2,6 +2,46 @@ use super::{Chip, Detail, PlanStepState, Workbench, pr_badge_color, ui};
 use crate::ui::{col, icon, row};
 use gpui::{Context, Div, ListAlignment, ListState, Role, div, list, prelude::*, px};
 
+fn step_indicator(state: PlanStepState, running: bool, t: ui::Theme) -> Div {
+    let scale = t.ui_scale();
+    let accent = t.c("thread-trail");
+    row()
+        .mt(px(2.5 * scale))
+        .size(px(14. * scale))
+        .flex_none()
+        .justify_center()
+        .rounded_full()
+        .bg(t.c("bg-surface"))
+        .map(|d| match state {
+            PlanStepState::Completed => {
+                d.bg(accent)
+                    .child(icon("Tick02Icon", 11. * scale, t.c("bg-surface")))
+            }
+            _ if running => d.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let arc = |sweep, color, window: &mut gpui::Window| {
+                            crate::sidebar::paint_ring_arc(
+                                window,
+                                bounds.center(),
+                                6. * scale,
+                                1.6 * scale,
+                                0.6,
+                                sweep,
+                                color,
+                            );
+                        };
+                        arc(std::f32::consts::TAU, accent.opacity(0.16), window);
+                        arc(2.2, accent, window);
+                    },
+                )
+                .size_full(),
+            ),
+            _ => d.border_1().border_color(t.c("shell-line-strong")),
+        })
+}
+
 impl Workbench {
     pub(super) fn header_details(
         &self,
@@ -97,14 +137,44 @@ impl Workbench {
         let mut body = col().min_w_0().pb(px(2.));
         match &chip.detail {
             Detail::Plan(plan) if item == 0 => {
+                let updated = self.sessions[index]
+                    .host_info
+                    .task_plan
+                    .as_ref()
+                    .and_then(|p| p.updated_at)
+                    .map(|at| {
+                        let age = crate::reminders_live::format_relative_ago(
+                            at,
+                            crate::reminders_live::now_millis(),
+                            t.zh,
+                        );
+                        if t.zh {
+                            format!("{age}更新")
+                        } else {
+                            format!("Updated {age}")
+                        }
+                    });
                 body = body.child(
                     row()
-                        .px(px(6.))
-                        .py(px(5.))
-                        .gap(px(7.))
-                        .font_weight(ui::ui_medium(t))
-                        .child(chip.mark(t))
-                        .child(t.tr("Plan", "计划"))
+                        .px(px(7. * scale))
+                        .py(px(4. * scale))
+                        .gap(px(9. * scale))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(ui::ui_medium(t))
+                                .child(t.tr("Task progress", "任务进度")),
+                        )
+                        .when_some(updated, |d, text| {
+                            d.child(
+                                ui::test_target(div(), "plan-updated")
+                                    .text_size(px(t.ui - 1.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(text),
+                            )
+                        })
                         .child(div().text_color(t.c("text-secondary")).child(plan.count())),
                 );
             }
@@ -112,40 +182,74 @@ impl Workbench {
                 let msg_ix = plan.progress.msg_ix;
                 let i = item - 1;
                 if let Some(step) = plan.progress.steps.get(i) {
-                    let (glyph, tone, status) = match step.state {
-                        PlanStepState::Completed => {
-                            ("Tick02Icon", "thread-trail", t.tr("Completed", "已完成"))
-                        }
-                        PlanStepState::InProgress => {
-                            ("Clock01Icon", "thread-trail", t.tr("In progress", "进行中"))
-                        }
-                        PlanStepState::Pending => {
-                            ("CircleIcon", "shell-faint", t.tr("Pending", "未开始"))
-                        }
+                    let running = step.state == PlanStepState::InProgress && plan.current;
+                    let status = match step.state {
+                        PlanStepState::Completed => t.tr("Completed", "已完成"),
+                        PlanStepState::InProgress if running => t.tr("In progress", "进行中"),
+                        PlanStepState::InProgress => t.tr("Unfinished", "未完成"),
+                        PlanStepState::Pending => t.tr("Pending", "未开始"),
                     };
-                    body = body.child(
-                        line("plan-line", i, format!("{status} · {}", step.text))
-                            .items_start()
-                            .child(div().pt(px(2.)).child(icon(glyph, 14. * scale, t.c(tone))))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .line_height(px(19. * scale))
-                                    .when(step.state != PlanStepState::InProgress, |d| {
-                                        d.text_color(t.c("text-secondary"))
-                                    })
-                                    .child(step.text.clone()),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                    let accent = t.c("thread-trail");
+                    let mark = step_indicator(step.state, running, t);
+                    let label = format!("{status} · {}", step.text);
+                    let step_row = if let Some(ix) = msg_ix {
+                        line("plan-line", i, label).on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.close_header_popup(cx);
                                 this.focus_split(index, window, cx);
-                                if let Some(ix) = msg_ix {
-                                    this.sessions[index].reveal(ix);
-                                }
+                                this.sessions[index].reveal(ix);
                                 cx.notify();
-                            })),
-                    );
+                            },
+                        ))
+                    } else {
+                        row()
+                            .id(("plan-line", i))
+                            .role(Role::Group)
+                            .aria_label(label)
+                            .w_full()
+                            .px(px(7. * scale))
+                            .gap(px(8.))
+                    };
+                    body = body
+                        .pb(px(0.))
+                        .relative()
+                        .when(plan.progress.total > 1, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(px(14. * scale - 0.5))
+                                    .top(px(if i == 0 { 15. * scale } else { 0. }))
+                                    .when(i + 1 == plan.progress.total, |d| d.h(px(15. * scale)))
+                                    .when(i + 1 < plan.progress.total, |d| d.bottom_0())
+                                    .w(px(1.))
+                                    .bg(t.c("shell-line-strong")),
+                            )
+                        })
+                        .child(
+                            step_row
+                                .relative()
+                                .items_start()
+                                .py(px(5.5 * scale))
+                                .child(mark)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .line_height(px(19. * scale))
+                                        .when(!running, |d| d.text_color(t.c("text-secondary")))
+                                        .child(step.text.clone()),
+                                )
+                                .when(running, |d| {
+                                    d.child(
+                                        ui::test_target(div(), "plan-running")
+                                            .flex_none()
+                                            .line_height(px(19. * scale))
+                                            .text_size(px(t.ui - 1.))
+                                            .text_color(accent)
+                                            .child(status),
+                                    )
+                                }),
+                        );
                 }
             }
             Detail::Family(children) => {

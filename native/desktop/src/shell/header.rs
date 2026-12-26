@@ -191,7 +191,7 @@ impl Workbench {
                 [56., 56., 56., 26.]
             };
             let count = plan.count();
-            let title = format!("{} · {count}", t.tr("Plan", "计划"));
+            let title = format!("{} · {count}", t.tr("Task progress", "任务进度"));
             chips.push(Chip {
                 id: "header-plan",
                 glyph: "Task01Icon",
@@ -328,8 +328,13 @@ impl Workbench {
             return;
         }
         popup.hover.timer = Some(cx.spawn(async move |weak, cx| {
+            let delay = if show && key.1 == "header-plan" {
+                100
+            } else {
+                200
+            };
             cx.background_executor()
-                .timer(Duration::from_millis(200))
+                .timer(Duration::from_millis(delay))
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.header_popup.target == Some(key) {
@@ -425,7 +430,13 @@ impl Workbench {
                 Detail::Pane(p) => Some(p),
                 _ => None,
             };
-            let hoverable = !matches!(chip.detail, Detail::Pane(_) | Detail::More);
+            let hoverable = match chip.detail {
+                Detail::Pane(_) => false,
+                Detail::More => hidden
+                    .iter()
+                    .any(|item| matches!(item.detail, Detail::Plan(_))),
+                _ => true,
+            };
             let targeted = self.header_popup.target == Some(key);
             if targeted {
                 self.header_popup.rendered.set(true);
@@ -519,11 +530,16 @@ impl Workbench {
                     .min(f32::from(window.viewport_size().height) - 86.)
                     .max(1.);
                 let body = self.header_details(index, group, max_height, cx);
+                let panel_width = if matches!(chip.detail, Detail::Plan(_)) {
+                    352.
+                } else {
+                    380.
+                };
                 let surface = ui::test_target(col(), "header-popup")
                     .id("header-popup")
                     .role(Role::Group)
                     .aria_label(chip.label.clone())
-                    .w(px((380. * scale)
+                    .w(px((panel_width * scale)
                         .min(f32::from(window.viewport_size().width) - 24.)
                         .max(1.)))
                     .rounded(px(12.))

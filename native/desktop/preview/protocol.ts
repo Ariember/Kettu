@@ -25,6 +25,7 @@ import type {
   PendingInterSessionTask,
   PendingPermission,
   PendingQuestion,
+  PlanEntry,
   PermissionKind,
   PermissionOption,
   QuestionAnswer,
@@ -1406,6 +1407,15 @@ function permissionMessage(
 
 export type ReviewCapabilities = Omit<ComputerReviewScope, 'generation' | 'sessionId'>
 
+function planBody(entry: PlanEntry): string {
+  return entry.items
+    .map((item) => {
+      const mark = item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '>' : ' '
+      return `[${mark}] ${item.content}`
+    })
+    .join('\n')
+}
+
 function mapEntryUncached(
   entry: ThreadEntry,
   projectPath: string | null,
@@ -1488,13 +1498,7 @@ function mapEntryUncached(
         ? {
             kind: 'tool',
             title: 'Plan',
-            body: entry.items
-              .map((item) => {
-                const mark =
-                  item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '>' : ' '
-                return `[${mark}] ${item.content}`
-              })
-              .join('\n'),
+            body: planBody(entry),
           }
         : null
     case 'notice': {
@@ -1673,8 +1677,10 @@ export class MessageMapper {
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
-  mapThread(state: ThreadState): WireMessage[] {
+  mapThread(state: ThreadState, info?: DisplayInfo, earlierPlan?: PlanEntry | null): WireMessage[] {
     const messages: WireMessage[] = []
+    let plan = earlierPlan
+    let current = true
     let turnUserIdx: number | null = null
     let turnLastAssistantIdx: number | null = null
     let turnEnded = false
@@ -1704,7 +1710,12 @@ export class MessageMapper {
         }
         continue
       }
+      if (entry.kind === 'plan') {
+        plan = entry
+        current = true
+      }
       if (entry.kind === 'user' && !entry.approval && !entry.steered) {
+        if (!entry.from) current = false
         turnUserIdx = null
         turnLastAssistantIdx = null
         turnEnded = false
@@ -1758,6 +1769,15 @@ export class MessageMapper {
         ) {
           turnLastAssistantIdx = idx
         }
+      }
+    }
+    // Keep the step text in one place. Loaded plans already have a message and a jump target.
+    if (info && plan) {
+      const at = plan.updatedAt
+      info.taskPlan = {
+        current,
+        ...(typeof at === 'number' && Number.isSafeInteger(at) && at > 0 ? { updatedAt: at } : {}),
+        ...(plan === earlierPlan || !plan.items.length ? { earlierBody: planBody(plan) } : {}),
       }
     }
     return messages
@@ -2656,6 +2676,7 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
+  taskPlan?: { current: boolean; updatedAt?: number; earlierBody?: string }
   cacheExpiry?: ReturnType<typeof displayCacheExpiry>
   cacheDrop?: DisplayCacheDrop | null
   interruption?: WireInterruption | null
@@ -2757,6 +2778,7 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     isDeepStrictEqual(a.context, b.context) &&
     isDeepStrictEqual(a.usage, b.usage) &&
     isDeepStrictEqual(a.plan, b.plan) &&
+    isDeepStrictEqual(a.taskPlan, b.taskPlan) &&
     isDeepStrictEqual(a.cacheExpiry ?? null, b.cacheExpiry ?? null) &&
     isDeepStrictEqual(a.cacheDrop ?? null, b.cacheDrop ?? null) &&
     isDeepStrictEqual(a.interruption ?? null, b.interruption ?? null)

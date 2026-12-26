@@ -182,7 +182,7 @@ pub(crate) struct PlanProgress {
 }
 
 impl PlanProgress {
-    pub(crate) fn parse(msg_ix: usize, body: &str) -> Option<Self> {
+    pub(crate) fn parse(msg_ix: Option<usize>, body: &str) -> Option<Self> {
         let steps: Vec<_> = body
             .lines()
             .filter_map(|line| {
@@ -201,7 +201,7 @@ impl PlanProgress {
             })
             .collect();
         (!steps.is_empty()).then(|| Self {
-            msg_ix: Some(msg_ix),
+            msg_ix,
             done: steps
                 .iter()
                 .filter(|s| s.state == PlanStepState::Completed)
@@ -671,7 +671,7 @@ pub(super) fn index_messages(
             Message::Assistant(text) => text,
             Message::Tool { title, body, .. } => {
                 if title.eq_ignore_ascii_case("plan") || title == "计划" {
-                    if let Some(plan) = PlanProgress::parse(msg_ix, body) {
+                    if let Some(plan) = PlanProgress::parse(Some(msg_ix), body) {
                         push(Entry::Plan(plan));
                     }
                 } else if let Some(name) = subagent(title) {

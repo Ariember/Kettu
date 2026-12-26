@@ -12,6 +12,17 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    fn parse(index: Option<usize>, body: &str, current: bool) -> Option<Self> {
+        let progress = PlanProgress::parse(index, body)?;
+        let position = |state| progress.steps.iter().position(|step| step.state == state);
+        let step = position(PlanStepState::InProgress).or_else(|| position(PlanStepState::Pending));
+        Some(Self {
+            progress: Rc::new(progress),
+            step,
+            current,
+        })
+    }
+
     pub(super) fn label(&self) -> Option<&str> {
         self.step.map(|ix| self.progress.steps[ix].text.as_str())
     }
@@ -30,6 +41,7 @@ pub(super) struct Lookup {
     len: usize,
     prefix: Option<Plan>,
     latest: Option<Plan>,
+    earlier: Option<(String, Option<Plan>)>,
 }
 
 fn extend(previous: &Option<Plan>, messages: &[Message], offset: usize) -> Option<Plan> {
@@ -39,16 +51,8 @@ fn extend(previous: &Option<Plan>, messages: &[Message], offset: usize) -> Optio
             Message::Tool { title, body, .. }
                 if title.eq_ignore_ascii_case("plan") || title == "计划" =>
             {
-                if let Some(progress) = PlanProgress::parse(offset + ix, body) {
-                    let position =
-                        |state| progress.steps.iter().position(|step| step.state == state);
-                    let step = position(PlanStepState::InProgress)
-                        .or_else(|| position(PlanStepState::Pending));
-                    return Some(Plan {
-                        progress: Rc::new(progress),
-                        step,
-                        current,
-                    });
+                if let Some(plan) = Plan::parse(Some(offset + ix), body, current) {
+                    return Some(plan);
                 }
             }
             Message::User(_) => current = false,
@@ -79,8 +83,19 @@ impl Lookup {
             self.tail = session.tail_revision;
             self.history = session.history_revision;
         }
-        let mut plan = self.latest.clone()?;
-        plan.current &= session.running || session.waiting;
+        let meta = session.host_info.task_plan.as_ref();
+        let mut plan = if let Some(body) = meta.and_then(|p| p.earlier_body.as_ref()) {
+            if self.earlier.as_ref().is_none_or(|(old, _)| old != body) {
+                self.earlier = Some((body.clone(), Plan::parse(None, body, true)));
+            }
+            self.earlier.as_ref()?.1.clone()?
+        } else {
+            self.earlier = None;
+            self.latest.clone()?
+        };
+        // Only the host can distinguish a new prompt from steering the same turn.
+        plan.current =
+            meta.map_or(plan.current, |p| p.current) && (session.running || session.waiting);
         (plan.current || plan.progress.done != plan.progress.total).then_some(plan)
     }
 }
