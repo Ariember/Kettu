@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -134,7 +134,7 @@ function createCtx(profile, overrides = {}) {
 }
 
 export async function verifyLiveSsh({ LiveSsh, SshService }) {
-  const root = await mkdtemp(path.join(tmpdir(), 'gpui-live-ssh-'))
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gpui-live-ssh-')))
   try {
     // 1. Fresh profile: load() never creates files, never reads ~/.ssh, never runs ssh.
     const profile = path.join(root, 'profile-main')
