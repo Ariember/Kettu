@@ -19,6 +19,7 @@ import { paramsRange, parseParams, type PageParam } from '@shared/artifact-param
 import { markSources, sourceMark } from '@shared/artifact-source'
 import { dirOf, inlineHtml, toDataUrl } from '@shared/inline-html'
 import { safeInlineJson } from '@shared/sandbox-html-inject'
+import { framePalettes } from './live-theme-colors'
 import { PreviewError } from './protocol'
 
 export type ArtifactFrameThemeMode = 'light' | 'dark'
@@ -92,66 +93,7 @@ export const ARTIFACT_FRAME_MAX_INLINE_ASSET_BYTES = 2 * 1024 * 1024
 
 const UTF8_ENCODER = new TextEncoder()
 
-export const ARTIFACT_FRAME_THEME_TOKENS: Readonly<
-  Record<ArtifactFrameThemeMode, Readonly<Record<string, string>>>
-> = {
-  light: {
-    '--bg-app': '#ffffff',
-    '--bg-sidebar': '#f8f8f8',
-    '--bg-surface': '#ffffff',
-    '--bg-subtle': '#f4f4f5',
-    '--bg-code-block': '#f5f5f7',
-    '--bg-hover': 'rgb(0 0 0 / 4%)',
-    '--bg-selected': 'rgb(0 0 0 / 6%)',
-    '--bg-raised': '#ffffff',
-    '--border-default': 'rgb(0 0 0 / 10%)',
-    '--border-subtle': 'rgb(0 0 0 / 6%)',
-    '--border-strong': 'rgb(0 0 0 / 16%)',
-    '--text-primary': '#262626',
-    '--text-secondary': '#5c5c5c',
-    '--text-tertiary': '#737373',
-    '--control-on': '#0060e2',
-    '--primary-from': 'rgb(0 96 226 / 9%)',
-    '--primary-hover-from': 'rgb(0 96 226 / 15%)',
-    '--primary-foreground': '#0a59cc',
-    '--success': '#2e7550',
-    '--success-tint': '#eaf1ed',
-    '--warning': '#936600',
-    '--warning-tint': '#f9f6f0',
-    '--danger': '#ac3b2d',
-    '--danger-tint': '#faf3f2',
-    '--font-sans': 'Inter, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif',
-    '--font-mono': '"JetBrains Mono", ui-monospace, Consolas, monospace',
-  },
-  dark: {
-    '--bg-app': '#141416',
-    '--bg-sidebar': '#18181b',
-    '--bg-surface': '#212124',
-    '--bg-subtle': '#2a2a2d',
-    '--bg-code-block': '#1b1b1f',
-    '--bg-hover': 'rgb(255 255 255 / 6%)',
-    '--bg-selected': 'rgb(255 255 255 / 10%)',
-    '--bg-raised': '#2a2a2d',
-    '--border-default': 'rgb(255 255 255 / 12%)',
-    '--border-subtle': 'rgb(255 255 255 / 8%)',
-    '--border-strong': 'rgb(255 255 255 / 18%)',
-    '--text-primary': '#e4e4e7',
-    '--text-secondary': '#ababad',
-    '--text-tertiary': '#8f8f94',
-    '--control-on': '#5b9aff',
-    '--primary-from': 'rgb(91 154 255 / 16%)',
-    '--primary-hover-from': 'rgb(91 154 255 / 24%)',
-    '--primary-foreground': '#a3c6ff',
-    '--success': '#6fbf8f',
-    '--success-tint': '#1e2a2d',
-    '--warning': '#d9b463',
-    '--warning-tint': '#272b2d',
-    '--danger': '#ea8a7d',
-    '--danger-tint': '#28282f',
-    '--font-sans': 'Inter, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif',
-    '--font-mono': '"JetBrains Mono", ui-monospace, Consolas, monospace',
-  },
-}
+export const ARTIFACT_FRAME_THEME_TOKENS = framePalettes('artifact')
 
 const PARENT_SHELL_CSP = [
   "default-src 'none'",
@@ -423,7 +365,7 @@ async function renderDocumentHtml(
   const cssVars = Object.entries(vars)
     .map(([k, v]) => `${k}:${v}`)
     .join(';')
-  return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${cssVars}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
+  return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${escapeHtml(cssVars)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
 *{box-sizing:border-box}
 body{margin:0;padding:36px 24px 64px;background:var(--bg-app);color:var(--text-primary);font:15px/1.7 var(--font-sans);-webkit-font-smoothing:antialiased}
 article{max-width:780px;margin:0 auto}
@@ -541,7 +483,7 @@ async function renderSlidesHtml(
   const cssVars = Object.entries(vars)
     .map(([k, v]) => `${k}:${v}`)
     .join(';')
-  return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${cssVars}"><head><meta charset="utf-8"><title>${escapeHtml(deck.title || title)}</title><style>
+  return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${escapeHtml(cssVars)}"><head><meta charset="utf-8"><title>${escapeHtml(deck.title || title)}</title><style>
 *{box-sizing:border-box}
 body{margin:0;padding:24px;background:var(--bg-subtle);color:var(--text-primary);font:15px/1.5 var(--font-sans)}
 .ks-deck{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:24px}
@@ -654,7 +596,7 @@ function renderSheetHtml(
     .map(([k, v]) => `${k}:${v}`)
     .join(';')
   const emptyText = locale === 'zh' ? '工作簿暂无工作表' : 'No sheets in workbook'
-  return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${cssVars}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
+  return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${escapeHtml(cssVars)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg-app);color:var(--text-primary);font:13px/1.4 var(--font-sans);display:flex;flex-direction:column;height:100vh}
 .ksh-tabs{display:flex;gap:4px;padding:8px 12px;background:var(--bg-sidebar);border-bottom:1px solid var(--border-subtle);flex:none;overflow-x:auto}
@@ -938,6 +880,13 @@ window.addEventListener('unhandledrejection',function(ev){
 
 function handleDrive(msg){
   if(!msg||typeof msg!=='object')return;
+  if(msg.t==='theme'&&msg.tokens){
+    var page=document.documentElement;
+    page.dataset.theme=msg.mode;
+    page.style.colorScheme=msg.mode;
+    Object.keys(msg.tokens).forEach(function(k){page.style.setProperty(k,msg.tokens[k]);});
+    return;
+  }
   if(msg.t==='answer'&&msg.id&&waiting.has(msg.id)){
     waiting.get(msg.id)(msg.answer);
     return;
@@ -1168,6 +1117,7 @@ var btnReload=document.getElementById('kaf-reload');
 var btnClose=document.getElementById('kaf-close');
 
 var port=null,mode=null,sideView=null,picked=null,activeThreadId=null;
+var pageTheme=null;
 var threads=CFG.threads.slice();
 var paramDraft={};
 
@@ -1433,6 +1383,7 @@ window.addEventListener('message',function(ev){
     }
   };
   frame.contentWindow.postMessage({t:'kettu-artifact-port'},'*',[ch.port2]);
+  if(pageTheme)port.postMessage(pageTheme);
   if(mode)port.postMessage({t:'mode',mode:mode,accent:CFG.accent});
   pushPins();
   sendHost({t:'live'});
@@ -1451,6 +1402,11 @@ if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventLi
       root.style.colorScheme=root.dataset.theme;
       Object.keys(told.tokens).forEach(function(k){root.style.setProperty(k,String(told.tokens[k]));});
       if(told.tokens['--control-on'])CFG.accent=String(told.tokens['--control-on']);
+      // Only the built-in renderers use host colors. Web and canvas own their styles.
+      if(CFG.kind==='document'||CFG.kind==='sheet'||CFG.kind==='slides'){
+        pageTheme={t:'theme',mode:root.dataset.theme,tokens:told.tokens};
+        if(port)port.postMessage(pageTheme);
+      }
       return;
     }
     if(told.t==='threads'&&Array.isArray(told.threads)){
@@ -1511,7 +1467,7 @@ mountFrame();
 
   const document = [
     '<!doctype html>',
-    `<html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${input.theme}" style="color-scheme:${input.theme};${cssVars}">`,
+    `<html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${input.theme}" style="color-scheme:${input.theme};${escapeHtml(cssVars)}">`,
     '<head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${PARENT_SHELL_CSP}">`,
     '<meta http-equiv="x-dns-prefetch-control" content="off">',

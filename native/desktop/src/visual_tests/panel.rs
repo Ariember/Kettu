@@ -27,6 +27,9 @@ pub(super) fn check_tab_edge(image: &image::RgbaImage, scale: f32) -> Result<()>
             let [r, g, b, _] = image.get_pixel(x, y).0;
             (u16::from(r) + u16::from(g) + u16::from(b)) / 3
         };
+        if light(start).abs_diff(light(end - 1)) <= 2 {
+            return Err(std::io::Error::other("Selected tab blends into the title bar").into());
+        }
         let floor = light(start).min(light(end - 1));
         if (start..end).any(|y| light(y) + 2 < floor) {
             return Err(std::io::Error::other(format!("Dark rim at tab edge {edge:?}")).into());

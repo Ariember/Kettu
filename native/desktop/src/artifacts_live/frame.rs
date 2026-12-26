@@ -106,44 +106,15 @@ struct WireReadFilePayload {
     base64: String,
 }
 
-fn theme_tokens_json(dark: bool) -> Value {
-    if dark {
-        json!({
-            "mode": "dark",
-            "tokens": {
-                "--bg-app": "#141416",
-                "--bg-sidebar": "#18181b",
-                "--bg-surface": "#212124",
-                "--bg-subtle": "#2a2a2d",
-                "--border-default": "rgb(255 255 255 / 12%)",
-                "--border-subtle": "rgb(255 255 255 / 8%)",
-                "--text-primary": "#e4e4e7",
-                "--text-secondary": "#ababad",
-                "--text-tertiary": "#8f8f94",
-                "--control-on": "#5b9aff",
-                "--primary-from": "rgb(91 154 255 / 16%)",
-                "--primary-foreground": "#a3c6ff"
-            }
-        })
-    } else {
-        json!({
-            "mode": "light",
-            "tokens": {
-                "--bg-app": "#ffffff",
-                "--bg-sidebar": "#f8f8f8",
-                "--bg-surface": "#ffffff",
-                "--bg-subtle": "#f4f4f5",
-                "--border-default": "rgb(0 0 0 / 10%)",
-                "--border-subtle": "rgb(0 0 0 / 6%)",
-                "--text-primary": "#262626",
-                "--text-secondary": "#5c5c5c",
-                "--text-tertiary": "#737373",
-                "--control-on": "#0060e2",
-                "--primary-from": "rgb(0 96 226 / 9%)",
-                "--primary-foreground": "#0a59cc"
-            }
-        })
-    }
+fn theme_tokens_json(dark: bool) -> &'static Value {
+    static THEMES: std::sync::LazyLock<[Value; 2]> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/artifact-themes.json"
+        )))
+        .expect("invalid bundled artifact themes")
+    });
+    &THEMES[usize::from(dark)]
 }
 
 impl Workbench {
@@ -649,6 +620,26 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_theme_switch_updates_text_surfaces_and_interaction_states() {
+        let light = theme_tokens_json(false);
+        let dark = theme_tokens_json(true);
+        assert_eq!(light["tokens"]["--text-primary"], "#383838");
+        assert_eq!(dark["tokens"]["--text-primary"], "#d0d0d0");
+        assert_eq!(light["tokens"]["--bg-sidebar"], "#f8f8f8");
+        assert_eq!(dark["tokens"]["--bg-sidebar"], "#0e0e10");
+        for key in [
+            "--control-on",
+            "--bg-hover",
+            "--bg-selected",
+            "--primary-hover-from",
+        ] {
+            assert!(light["tokens"][key].is_string());
+            assert!(dark["tokens"][key].is_string());
+            assert_ne!(light["tokens"][key], dark["tokens"][key]);
+        }
+    }
 
     #[test]
     fn frame_state_tracks_open_logs_and_resets_on_close() {

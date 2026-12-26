@@ -15,6 +15,7 @@ import {
   synthesizeNotificationSoundWav,
 } from '../../src/shared/notification-sounds.ts'
 import { compileSettings } from './settings-assets.mjs'
+import { frameTokens } from './preview/frame-theme.ts'
 
 const output = process.argv[2]
 const refs = JSON.parse(readFileSync(process.argv[3], 'utf8'))
@@ -178,6 +179,18 @@ writeFileSync(join(output, 'icons.rs'), 'match name {\n' + entries.join('\n') + 
 
 const css = readFileSync('assets/tokens.css', 'utf8')
 const { light, dark } = parseTokens(css)
+for (const kind of ['artifact', 'plugin']) {
+  const themes = [light, dark].map((palette) => ({
+    mode: palette === dark ? 'dark' : 'light',
+    tokens: frameTokens(kind, (key) => {
+      const name = '--' + key
+      const value = palette.get(name) ?? light.get(name)
+      if (!value || !parseRgba(value)) throw new Error('Expected a frame color for ' + name)
+      return value
+    }),
+  }))
+  writeFileSync(join(output, kind + '-themes.json'), JSON.stringify(themes))
+}
 const roles = css
   .split('\n[data-theme] {')
   .at(-1)

@@ -32,6 +32,40 @@ pub(crate) struct HeaderEdges {
 
 const TOOL_SIZE: f32 = 28.;
 const TOOL_GAP: f32 = 2.;
+const SHEET_TOP: f32 = GAP / 2.;
+
+// Paint one surface behind the title and body. Keep the full Windows caption
+// hit area and the body's existing one-pixel inset, including in split panes.
+pub(crate) fn headed_sheet(
+    t: Theme,
+    header: impl IntoElement,
+    body: impl IntoElement,
+    focused: bool,
+) -> Div {
+    col()
+        .relative()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .child(
+            ui::sheet(t)
+                .absolute()
+                .top(px(SHEET_TOP))
+                .bottom_0()
+                .h_auto()
+                .when(focused, |s| s.border_color(t.c("border-strong"))),
+        )
+        .child(header)
+        .child(
+            col()
+                .flex_1()
+                .min_h_0()
+                .p(px(1.))
+                .overflow_hidden()
+                .rounded_b(px(crate::settings::themes::radius("radius-card", 12.)))
+                .child(body),
+        )
+}
 
 // The panel toggle moves between the session and tab headers without moving on screen.
 pub(crate) fn header_right_padding(captioned: bool) -> f32 {
@@ -325,9 +359,9 @@ impl Render for Workbench {
                     root = root.child(
                         div()
                             .absolute()
-                            .top(px(HEADER))
+                            .top(px(SHEET_TOP))
                             .left(px(wing_left))
-                            .h(px((f.height - HEADER).max(0.)))
+                            .h(px((f.height - SHEET_TOP).max(0.)))
                             .w(px(right_wing + 18.))
                             .bg(t.c("bg-app"))
                             .border_1()
@@ -352,7 +386,7 @@ impl Render for Workbench {
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(HEADER))
+                                    .top(px(SHEET_TOP))
                                     .bottom_0()
                                     .w(px(radius - sidebar_delta))
                                     .rounded_l(px(radius))
@@ -377,7 +411,7 @@ impl Render for Workbench {
                                 div()
                                     .absolute()
                                     .left(px(-sidebar_delta))
-                                    .top(px(HEADER))
+                                    .top(px(SHEET_TOP))
                                     .bottom_0()
                                     .w(px(radius))
                                     .border_t_1()
@@ -391,7 +425,7 @@ impl Render for Workbench {
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(HEADER))
+                                    .top(px(SHEET_TOP))
                                     .bottom_0()
                                     .w(px(1.))
                                     .bg(t.c("border-subtle")),
@@ -858,8 +892,8 @@ impl Workbench {
                     .gap(px(8.))
                     .text_size(px(t.ui))
                     .font_weight(ui::text_medium(&title))
-                    .text_color(t.c("text-primary"))
-                    .child(icon(glyph, 16., t.c("text-primary")))
+                    .text_color(t.c("shell-ink"))
+                    .child(icon(glyph, 16., t.c("shell-ink")))
                     .child(div().min_w_0().truncate().child(title)),
             )
             .when(
@@ -983,13 +1017,7 @@ impl Workbench {
                 .p(px(12.))
                 .child(items);
             if !local {
-                return col()
-                    .size_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(head)
-                    .child(ui::sheet(t).flex_1().child(panel))
-                    .into_any_element();
+                return headed_sheet(t, head, panel, false).into_any_element();
             }
             (Some(panel), height - space)
         } else {
@@ -1002,18 +1030,11 @@ impl Workbench {
             Page::PluginView => self.render_standalone_plugin_view_page(width, height, window, cx),
             _ => self.render_page(self.page, width, height, window, cx),
         };
-        col()
+        let body = col()
             .size_full()
-            .min_w_0()
-            .min_h_0()
-            .child(head)
-            .child(
-                ui::sheet(t)
-                    .flex_1()
-                    .children(members)
-                    .child(div().relative().flex_1().min_h_0().w_full().child(content)),
-            )
-            .into_any_element()
+            .children(members)
+            .child(div().relative().flex_1().min_h_0().w_full().child(content));
+        headed_sheet(t, head, body, false).into_any_element()
     }
 
     pub(crate) fn session_header(
@@ -1188,9 +1209,9 @@ impl Workbench {
                     .px(px(4.))
                     .rounded(px(7.))
                     .text_color(t.c(if focused {
-                        "text-primary"
+                        "thread-ink"
                     } else {
-                        "shell-text"
+                        "thread-quiet"
                     }))
                     .font_weight(ui::text_medium(&label))
                     .hover(|s| s.text_color(t.c("shell-ink")))
@@ -1816,29 +1837,31 @@ impl Workbench {
             .focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-        col()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .relative()
-            .track_focus(&focus)
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
-                this.tab_strip.used = true;
-                this.layout.bottom_terminal_used = false;
-            }))
-            .child(self.tabs(pane, width, h, edges, window, cx))
-            .child(
-                ui::sheet(t).flex_1().child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .min_h_0()
-                        .flex_1()
-                        .overflow_hidden()
-                        .child(content),
-                ),
-            )
-            .into_any_element()
+        headed_sheet(
+            t,
+            self.tabs(pane, width, h, edges, window, cx),
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(content),
+            false,
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(HEADER))
+                .left(px(1.))
+                .right(px(1.))
+                .h(px(1.))
+                .bg(t.c("border-subtle")),
+        )
+        .track_focus(&focus)
+        .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            this.tab_strip.used = true;
+            this.layout.bottom_terminal_used = false;
+        }))
+        .into_any_element()
     }
 }
 

@@ -637,6 +637,18 @@ fn deserializes_frame_and_slot_responses_and_events() {
     let theme_json = frame_theme_json(true);
     assert_eq!(theme_json["mode"], "dark");
     assert!(theme_json["tokens"]["--bg-app"].is_string());
+    assert_eq!(theme_json["tokens"]["--bg-sidebar"], "#0e0e10");
+    assert_eq!(
+        theme_json["tokens"]["--bg-selected"],
+        "rgb(255 255 255 / 8%)"
+    );
+    let light = frame_theme_json(false);
+    assert_eq!(light["mode"], "light");
+    assert_eq!(light["tokens"]["--text-primary"], "#383838");
+    for key in ["--font-mono", "--series-1", "--radius-md", "--ui-scale"] {
+        assert!(light["tokens"][key].is_string());
+        assert_eq!(theme_json["tokens"][key], light["tokens"][key]);
+    }
     let (stop_t, _) = frame_stopped_copy("hung", dark_theme);
     assert!(!stop_t.is_empty());
 }

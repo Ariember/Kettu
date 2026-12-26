@@ -1087,7 +1087,7 @@
   --composer-border: rgb(0 0 0 / 6%);
   --composer-shadow:
     0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px 0 rgb(0 0 0 / 5%);
-  --tab-active-bg: var(--bg-app);
+  --tab-active-bg: var(--bg-selected);
   --scrollbar-thumb-hover: rgb(0 0 0 / 34%);
   --scrollbar-thumb-active: rgb(0 0 0 / 46%);
   --subagent-bg: #ffffff;
@@ -1115,9 +1115,9 @@
   --message-agent-fg: rgb(0 0 0 / 78%);
   --composer-fg: rgb(0 0 0 / 88%);
   --sidebar-item-fg: rgb(0 0 0 / 78%);
-  --sidebar-item-hover-bg: rgb(0 0 0 / 3%);
+  --sidebar-item-hover-bg: rgb(0 0 0 / 2.5%);
   --sidebar-item-hover-fg: rgb(0 0 0 / 88%);
-  --sidebar-item-active-bg: rgb(0 0 0 / 5.5%);
+  --sidebar-item-active-bg: rgb(0 0 0 / 4%);
   --sidebar-item-active-fg: rgb(0 0 0 / 88%);
   --sidebar-group-fg: rgb(0 0 0 / 42%);
   --tab-track-bg: rgb(0 0 0 / 5.5%);
@@ -1876,9 +1876,9 @@
     --message-agent-fg: rgb(255 255 255 / 80%);
     --composer-fg: rgb(255 255 255 / 90%);
     --sidebar-item-fg: rgb(255 255 255 / 80%);
-    --sidebar-item-hover-bg: rgb(255 255 255 / 5%);
+    --sidebar-item-hover-bg: rgb(255 255 255 / 4%);
     --sidebar-item-hover-fg: rgb(255 255 255 / 90%);
-    --sidebar-item-active-bg: rgb(255 255 255 / 8%);
+    --sidebar-item-active-bg: rgb(255 255 255 / 6%);
     --sidebar-item-active-fg: rgb(255 255 255 / 90%);
     --sidebar-group-fg: rgb(255 255 255 / 42%);
     --tab-track-bg: rgb(0 0 0 / 32%);
@@ -2630,9 +2630,9 @@
   --message-agent-fg: rgb(255 255 255 / 80%);
   --composer-fg: rgb(255 255 255 / 90%);
   --sidebar-item-fg: rgb(255 255 255 / 80%);
-  --sidebar-item-hover-bg: rgb(255 255 255 / 5%);
+  --sidebar-item-hover-bg: rgb(255 255 255 / 4%);
   --sidebar-item-hover-fg: rgb(255 255 255 / 90%);
-  --sidebar-item-active-bg: rgb(255 255 255 / 8%);
+  --sidebar-item-active-bg: rgb(255 255 255 / 6%);
   --sidebar-item-active-fg: rgb(255 255 255 / 90%);
   --sidebar-group-fg: rgb(255 255 255 / 42%);
   --tab-track-bg: rgb(0 0 0 / 32%);

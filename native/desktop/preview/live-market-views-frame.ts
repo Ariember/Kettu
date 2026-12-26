@@ -21,6 +21,7 @@ import {
 } from '@shared/plugin-frame/protocol'
 import type { PluginViewParams } from '@shared/plugin-views'
 import { safeInlineJson } from '@shared/sandbox-html-inject'
+import { framePalettes } from './live-theme-colors'
 import { PreviewError } from './protocol'
 
 export type PluginFrameThemeMode = 'light' | 'dark'
@@ -51,95 +52,7 @@ export const PLUGIN_FRAME_WINDOW_MAX_BYTES = 12 * 1024 * 1024
 
 const UTF8_ENCODER = new TextEncoder()
 
-// Semantic CSS custom properties mirrored from `native/desktop/assets/tokens.css`.
-export const PLUGIN_FRAME_THEME_TOKENS: Readonly<
-  Record<PluginFrameThemeMode, Readonly<Record<string, string>>>
-> = {
-  light: {
-    '--bg-app': '#ffffff',
-    '--bg-sidebar': '#f8f8f8',
-    '--bg-surface': '#ffffff',
-    '--bg-subtle': '#f4f4f5',
-    '--bg-code-block': '#f5f5f7',
-    '--bg-hover': 'rgb(0 0 0 / 4%)',
-    '--bg-selected': 'rgb(0 0 0 / 6%)',
-    '--bg-raised': '#ffffff',
-    '--border-default': 'rgb(0 0 0 / 10%)',
-    '--border-subtle': 'rgb(0 0 0 / 6%)',
-    '--border-strong': 'rgb(0 0 0 / 16%)',
-    '--text-primary': '#383838',
-    '--text-secondary': '#5c5c5c',
-    '--text-tertiary': '#686868',
-    '--text-placeholder': '#686868',
-    '--focus': '#0060e2',
-    '--primary-from': 'rgb(0 96 226 / 9%)',
-    '--primary-hover-from': 'rgb(0 96 226 / 14%)',
-    '--primary-foreground': '#0a59cc',
-    '--success': '#2e7550',
-    '--success-tint': '#eaf1ed',
-    '--warning': '#936600',
-    '--warning-tint': '#f9f6f0',
-    '--danger': '#ac3b2d',
-    '--danger-tint': '#faf3f2',
-    '--danger-border': '#f0dcd9',
-    '--attention': '#c2410c',
-    '--attention-dot': '#fa5615',
-    '--series-1': '#2f6bff',
-    '--series-2': '#8b5cf6',
-    '--series-3': '#14b8a6',
-    '--series-4': '#f59e0b',
-    '--series-5': '#ec4899',
-    '--series-6': '#64748b',
-    '--font-sans': 'Inter, system-ui, -apple-system, sans-serif',
-    '--font-mono': '"JetBrains Mono", ui-monospace, monospace',
-    '--radius-sm': '6px',
-    '--radius-md': '8px',
-    '--radius-lg': '12px',
-    '--ui-scale': '1',
-  },
-  dark: {
-    '--bg-app': '#141416',
-    '--bg-sidebar': '#18181b',
-    '--bg-surface': '#212124',
-    '--bg-subtle': '#2a2a2d',
-    '--bg-code-block': '#1b1b1f',
-    '--bg-hover': 'rgb(255 255 255 / 6%)',
-    '--bg-selected': 'rgb(255 255 255 / 10%)',
-    '--bg-raised': '#2a2a2d',
-    '--border-default': 'rgb(255 255 255 / 12%)',
-    '--border-subtle': 'rgb(255 255 255 / 8%)',
-    '--border-strong': 'rgb(255 255 255 / 18%)',
-    '--text-primary': '#d0d0d0',
-    '--text-secondary': '#ababad',
-    '--text-tertiary': '#98989b',
-    '--text-placeholder': '#98989b',
-    '--focus': '#5b9aff',
-    '--primary-from': 'rgb(91 154 255 / 16%)',
-    '--primary-hover-from': 'rgb(91 154 255 / 23%)',
-    '--primary-foreground': '#a3c6ff',
-    '--success': '#6fbf8f',
-    '--success-tint': '#1e2a2d',
-    '--warning': '#d9b463',
-    '--warning-tint': '#272b2d',
-    '--danger': '#ea8a7d',
-    '--danger-tint': '#28282f',
-    '--danger-border': '#413539',
-    '--attention': '#fb8a55',
-    '--attention-dot': '#fa6e28',
-    '--series-1': '#2f6bff',
-    '--series-2': '#8b5cf6',
-    '--series-3': '#14b8a6',
-    '--series-4': '#f59e0b',
-    '--series-5': '#ec4899',
-    '--series-6': '#64748b',
-    '--font-sans': 'Inter, system-ui, -apple-system, sans-serif',
-    '--font-mono': '"JetBrains Mono", ui-monospace, monospace',
-    '--radius-sm': '6px',
-    '--radius-md': '8px',
-    '--radius-lg': '12px',
-    '--ui-scale': '1',
-  },
-}
+export const PLUGIN_FRAME_THEME_TOKENS = framePalettes('plugin')
 
 export function frameThemeFor(mode: PluginFrameThemeMode): FrameTheme {
   return {
@@ -487,8 +400,10 @@ function sendHost(data){
 }
 
 var root=document.documentElement;
+var latestTheme=null;
 function applyShellTheme(t){
   if(!t||typeof t!=='object')return;
+  latestTheme=t;
   root.dataset.theme=t.mode==='dark'?'dark':'light';
   root.style.colorScheme=root.dataset.theme;
   if(t.tokens&&typeof t.tokens==='object'){
@@ -592,6 +507,7 @@ window.addEventListener('message',function(ev){
       }
     };
     frame.contentWindow.postMessage({t:FRAME_PORT},'*',[ch.port2]);
+    if(latestTheme)port.postMessage({t:'theme',theme:latestTheme});
     pingTimer=setInterval(function(){
       missed+=1;
       if(missed>MISSED_MAX)stopFrame('hung');
@@ -641,7 +557,7 @@ mountFrame();
 
   const document = [
     '<!doctype html>',
-    `<html lang="${escapeHtml(input.locale)}" data-theme="${input.theme}" style="color-scheme:${input.theme};${cssVars}">`,
+    `<html lang="${escapeHtml(input.locale)}" data-theme="${input.theme}" style="color-scheme:${input.theme};${escapeHtml(cssVars)}">`,
     '<head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${PARENT_SHELL_CSP}">`,
     '<meta http-equiv="x-dns-prefetch-control" content="off">',

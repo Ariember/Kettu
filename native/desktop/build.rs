@@ -76,6 +76,7 @@ fn main() -> io::Result<()> {
         "badge-image.mjs",
         "settings-assets.mjs",
         "settings-rows.mjs",
+        "preview/frame-theme.ts",
         "preview/host-setting-fields.ts",
         "../../src/shared/settings-catalog.ts",
         "../../pnpm-lock.yaml",

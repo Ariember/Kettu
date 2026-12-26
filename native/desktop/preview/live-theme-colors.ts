@@ -17,6 +17,7 @@ import {
 } from '@shared/themes'
 import { computeDarkenOverlayFixes } from '@shared/theme-tweaks'
 import tokensCss from '../assets/tokens.css?raw'
+import { frameTokens, type FrameKind } from './frame-theme'
 import { CODE_PRESETS } from './theme-presets'
 
 const isCodeTheme = (id: string) => Object.hasOwn(CODE_PRESETS, id)
@@ -88,6 +89,13 @@ export function builtinColors(css: string): Record<ThemeMode, Colors> {
 }
 
 export const BUILTIN_COLORS = builtinColors(tokensCss)
+
+export function framePalettes(kind: FrameKind) {
+  return {
+    light: frameTokens(kind, (key) => BUILTIN_COLORS.light[key]),
+    dark: frameTokens(kind, (key) => BUILTIN_COLORS.dark[key]),
+  }
+}
 
 /**
  * A theme's colors in a mode: for each token it leaves out, the one of its own that the token

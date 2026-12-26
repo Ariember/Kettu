@@ -26,6 +26,8 @@ async function run() {
     theme: 'light',
   })
   const parentHead = builtEn.document.split('</head>')[0]
+  assert.ok(parentHead.includes('--text-primary:#383838'))
+  assert.ok(parentHead.includes('--font-mono:&quot;JetBrains Mono&quot;'))
   assert.ok(parentHead.includes("script-src 'unsafe-inline' data:;"))
   assert.ok(parentHead.includes("connect-src 'none'"))
   assert.match(builtEn.frameId, /^[0-9a-f]{32}$/)
@@ -51,6 +53,8 @@ async function run() {
   assert.ok(builtZh.document.includes('正在重新加载…'))
   assert.ok(builtZh.document.includes('点击“重新加载”重试。'))
   assert.ok(builtZh.document.includes('var FIT_MODE=true;'))
+  assert.ok(builtZh.document.includes('--bg-sidebar:#0e0e10'))
+  assert.ok(builtZh.document.includes('--bg-selected:rgb(255 255 255 / 8%)'))
   assert.ok(builtZh.document.includes('ResizeObserver'))
 
   // 2. Large >= 3.5 MiB plugin HTML builds cleanly without hitting the old 2 MiB NavigateToString limit,

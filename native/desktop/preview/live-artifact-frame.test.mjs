@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
+import vm from 'node:vm'
 
 const WEB_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D6'
 const CANVAS_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D7'
@@ -14,6 +15,54 @@ const encoder = new globalThis.TextEncoder()
 function toBuffer(text) {
   const bytes = encoder.encode(text)
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
+
+// Run only the trusted shell, keeping the artifact itself inside the mock iframe.
+function checkThemeUpdates(built, palettes, followsTheme) {
+  const frame = { contentWindow: { postMessage() {} } }
+  const updates = []
+  const root = { dataset: {}, style: { setProperty() {} } }
+  let hostMessage, frameMessage
+  const script = built.document.match(/<script>([\s\S]*?)<\/script>/)[1]
+  vm.runInNewContext(script, {
+    document: {
+      documentElement: root,
+      getElementById: (id) => (id === 'kaf-frame' ? frame : null),
+      querySelectorAll: () => [],
+    },
+    window: {
+      addEventListener: (_, fn) => {
+        frameMessage = fn
+      },
+      chrome: {
+        webview: {
+          addEventListener: (_, fn) => {
+            hostMessage = fn
+          },
+        },
+      },
+    },
+    MessageChannel: class {
+      port1 = {
+        postMessage(msg) {
+          if (msg.t === 'theme') updates.push(msg)
+        },
+      }
+    },
+  })
+  const switchTo = (mode) => {
+    const data = { t: 'theme', mode, tokens: palettes[mode] }
+    hostMessage({ data: { token: built.bridgeToken, data } })
+    assert.equal(root.dataset.theme, mode)
+  }
+  switchTo('dark')
+  frameMessage({ source: frame.contentWindow, data: { t: 'kettu-artifact-ready' } })
+  switchTo('light')
+  assert.deepEqual(
+    updates.map((msg) => msg.mode),
+    followsTheme ? ['dark', 'light'] : [],
+  )
+  for (const msg of updates) assert.deepEqual(msg.tokens, palettes[msg.mode])
 }
 
 async function run() {
@@ -100,6 +149,11 @@ async function run() {
   assert.equal(builtWeb.params.length, 2)
   assert.equal(builtWeb.params[0].name, 'accent')
   assert.ok(builtWeb.document.includes('sandbox="allow-scripts"'))
+  assert.ok(builtWeb.document.includes('--bg-sidebar:#0e0e10'))
+  assert.ok(builtWeb.document.includes('--text-primary:#d0d0d0'))
+  assert.ok(
+    builtWeb.document.includes('--font-sans:Inter, system-ui, -apple-system, &quot;Segoe UI&quot;'),
+  )
   assert.ok(builtWeb.document.includes('kettu-artifact-ready'))
   assert.ok(builtWeb.document.includes('Interactive Dashboard'))
   // Untrusted closing </script> must be escaped inside safeInlineJson, never raw in the outer shell.
@@ -131,6 +185,7 @@ async function run() {
     threads: [],
   })
   assert.ok(canvasBuilt.document.includes(':nth-child(2 of [data-page])'))
+  assert.ok(canvasBuilt.document.includes('--text-primary:#383838'))
 
   // 3. Typed artifact renderers (Document, Slides, Sheet) produce rich HTML with data-kettu-src anchors.
   const docBuilt = await buildArtifactFrameWindow({
@@ -210,6 +265,13 @@ async function run() {
   })
   assert.ok(sheetBuilt.document.includes('Revenue'))
   assert.ok(sheetBuilt.document.includes('=SUM(B2:B5)'))
+
+  for (const page of [docBuilt, slidesBuilt, sheetBuilt]) {
+    checkThemeUpdates(page, frameMod.ARTIFACT_FRAME_THEME_TOKENS, true)
+  }
+  for (const page of [builtWeb, canvasBuilt]) {
+    checkThemeUpdates(page, frameMod.ARTIFACT_FRAME_THEME_TOKENS, false)
+  }
 
   // 4. ArtifactsService openFrame (web + canvas + real CommentThread protocol) & readFile integration.
   const THREAD_OPEN = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'

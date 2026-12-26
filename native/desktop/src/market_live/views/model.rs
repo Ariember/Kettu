@@ -2067,48 +2067,15 @@ pub(crate) fn frame_stopped_copy(reason: &str, t: Theme) -> (&'static str, &'sta
     }
 }
 
-pub(crate) fn frame_theme_json(dark: bool) -> Value {
-    if dark {
-        serde_json::json!({
-            "mode": "dark",
-            "tokens": {
-                "--bg-app": "#141416",
-                "--bg-sidebar": "#18181b",
-                "--bg-surface": "#212124",
-                "--bg-subtle": "#2a2a2d",
-                "--border-default": "rgb(255 255 255 / 12%)",
-                "--border-subtle": "rgb(255 255 255 / 8%)",
-                "--text-primary": "#d0d0d0",
-                "--text-secondary": "#ababad",
-                "--text-tertiary": "#98989b",
-                "--focus": "#5b9aff",
-                "--primary-foreground": "#a3c6ff",
-                "--success": "#6fbf8f",
-                "--warning": "#d9b463",
-                "--danger": "#ea8a7d"
-            }
-        })
-    } else {
-        serde_json::json!({
-            "mode": "light",
-            "tokens": {
-                "--bg-app": "#ffffff",
-                "--bg-sidebar": "#f8f8f8",
-                "--bg-surface": "#ffffff",
-                "--bg-subtle": "#f4f4f5",
-                "--border-default": "rgb(0 0 0 / 10%)",
-                "--border-subtle": "rgb(0 0 0 / 6%)",
-                "--text-primary": "#383838",
-                "--text-secondary": "#5c5c5c",
-                "--text-tertiary": "#686868",
-                "--focus": "#0060e2",
-                "--primary-foreground": "#0a59cc",
-                "--success": "#2e7550",
-                "--warning": "#936600",
-                "--danger": "#ac3b2d"
-            }
-        })
-    }
+pub(crate) fn frame_theme_json(dark: bool) -> &'static Value {
+    static THEMES: std::sync::LazyLock<[Value; 2]> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/plugin-themes.json"
+        )))
+        .expect("invalid bundled plugin themes")
+    });
+    &THEMES[usize::from(dark)]
 }
 
 pub(crate) fn missing_settings_words(items: &[WireMissingSetting], zh: bool) -> String {

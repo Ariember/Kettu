@@ -9,7 +9,7 @@ use crate::{
     layout::{HAS_CAPTION_BUTTONS, HEADER},
     session::Session,
     sidebar,
-    ui::{self, Theme, col, icon, row},
+    ui::{self, Theme, icon, row},
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DragMoveEvent, Empty, FontWeight, KeyDownEvent,
@@ -1159,12 +1159,7 @@ impl Workbench {
                     )
                 });
             let sheet = if top_row {
-                col().size_full().min_w_0().min_h_0().child(header).child(
-                    ui::sheet(t)
-                        .flex_1()
-                        .when(active && is_split, |s| s.border_color(t.c("border-strong")))
-                        .child(body),
-                )
+                crate::shell::headed_sheet(t, header, body, active && is_split)
             } else {
                 ui::sheet(t)
                     .when(active && is_split, |s| s.border_color(t.c("border-strong")))
