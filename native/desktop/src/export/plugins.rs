@@ -821,7 +821,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let t = self.theme;
-        if self.live.is_none() || !self.services_ready() {
+        if self.live.is_none() {
+            return;
+        }
+        if !self.services_ready() {
+            self.notice(super::export_connection_required(t), cx);
             return;
         }
         if self.plugin_needs_setup(&entry.plugin_id) {

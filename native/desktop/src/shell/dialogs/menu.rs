@@ -278,7 +278,7 @@ struct Placement {
     split: bool,
     shown: bool,
     visible: bool,
-    has_older: bool,
+    export_blocked: Option<&'static str>,
     sending: bool,
     sub_sessions: usize,
     parent_session: Option<usize>,
@@ -458,7 +458,7 @@ impl Menu {
                 split: app.split.is_split(),
                 shown,
                 visible: app.page == Page::Chat && shown,
-                has_older: app.host.as_ref().is_some_and(|host| host.has_more(id)),
+                export_blocked: app.conversation_export_blocker(id),
                 sending: app.host.as_ref().is_some_and(|host| host.sending(id)),
                 sub_sessions,
                 parent_session: app.parent_session(id),
@@ -1084,10 +1084,6 @@ impl Menu {
                 );
             }
         }
-        let export_disabled = place.has_older.then_some(t.tr(
-            "Load earlier messages before exporting.",
-            "请先加载更早的消息再导出。",
-        ));
         items.push(
             Item::new(
                 Export,
@@ -1095,13 +1091,8 @@ impl Menu {
                 t.tr("Export conversation…", "导出对话…"),
                 Some("E"),
             )
-            .disabled(export_disabled),
+            .disabled(place.export_blocked),
         );
-        let plugin_export_disabled = export_disabled.or_else(|| {
-            place
-                .disconnected
-                .then_some(t.tr("Host disconnected", "主机已断开"))
-        });
         let export_items: Vec<Item> = place
             .export_formats
             .iter()
@@ -1122,7 +1113,7 @@ impl Menu {
                 )
                 .trailing(trailing)
                 .description(desc)
-                .disabled(plugin_export_disabled)
+                .disabled(place.export_blocked)
             })
             .collect();
         if !export_items.is_empty() {
@@ -1133,7 +1124,7 @@ impl Menu {
                     t.tr("Export as", "导出为"),
                     None,
                 )
-                .disabled(plugin_export_disabled),
+                .disabled(place.export_blocked),
             );
         }
 
@@ -2131,6 +2122,7 @@ mod tests {
             );
             assert_eq!(header.items[0].command, Command::Rename);
             assert_eq!(command(&header, "r"), Some(Command::Rename));
+            assert_eq!(command(&header, "e"), Some(Command::Export));
             assert_eq!(command(&header, "u"), None);
             assert_eq!(
                 header.items.iter().any(|i| i.command == Command::Leave),
@@ -2214,7 +2206,7 @@ mod tests {
             &session,
             t,
             Placement {
-                has_older: true,
+                export_blocked: Some("请先加载更早的消息再导出。"),
                 can_split: [false, true],
                 ..Default::default()
             },
@@ -2583,26 +2575,27 @@ mod tests {
                 .activated_by(&Keystroke::parse("right").unwrap(), Some(Command::ExportAs))
         );
 
+        let reason = Some("Load earlier messages before exporting.");
         let blocked = Menu::for_session(
             &session,
             t,
             Placement {
                 is_live: true,
-                has_older: true,
+                export_blocked: reason,
                 export_formats: vec![fmt],
                 ..Default::default()
             },
         );
-        assert!(
-            blocked
-                .items
-                .iter()
-                .find(|i| i.command == Command::ExportAs)
-                .unwrap()
-                .disabled
-                .is_some()
-        );
-        assert!(blocked.export_items[0].disabled.is_some());
+        assert_eq!(command(&blocked, "e"), None);
+        assert_eq!(blocked.items[export_ix].command, Command::Export);
+        assert_eq!(blocked.items[export_ix + 1].command, Command::ExportAs);
+        assert_eq!(blocked.items[export_ix].disabled, reason);
+        assert_eq!(blocked.items[export_ix + 1].disabled, reason);
+        assert_eq!(blocked.export_items[0].disabled, reason);
+        assert!(!blocked.export_items[0].activated_by(
+            &Keystroke::parse("enter").unwrap(),
+            Some(Command::PluginExport(0))
+        ));
     }
 
     #[test]

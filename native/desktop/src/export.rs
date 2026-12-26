@@ -11,8 +11,9 @@ pub(crate) use markdown::{
 pub(crate) use plugins::{ArtifactSourceFetch, State, plugin_export_icon_glyph};
 
 use crate::{
-    Message, Workbench,
+    Message, Session, Workbench,
     composer::contains_secret_like,
+    host::{OlderPageState, live},
     session::ToolInfo,
     thread::{format_full_time, transcript_tool_label},
     ui::Theme,
@@ -269,21 +270,73 @@ pub(crate) fn save(path: &Path, text: &str) -> io::Result<()> {
     save_bytes(path, text.as_bytes())
 }
 
+fn export_connection_required(t: Theme) -> &'static str {
+    t.tr(
+        "Connect to the host before exporting.",
+        "请先连接主机再导出。",
+    )
+}
+
+fn live_export_blocker(session: &Session, connected: bool, t: Theme) -> Option<&'static str> {
+    if !connected {
+        return Some(export_connection_required(t));
+    }
+    if session.archived {
+        return Some(t.tr(
+            "Unarchive this session before exporting.",
+            "请先取消归档再导出。",
+        ));
+    }
+    if session.live.is_unlisted() {
+        return Some(live::label("not_found", t));
+    }
+    if let Some(error) = session.live.error.as_deref() {
+        return Some(live::label(error, t));
+    }
+    // Detaching clears the paging cursor but can leave the old messages in memory.
+    (!session.live.current()).then_some(t.tr(
+        "Open this session and wait for it to load before exporting.",
+        "请打开此会话，等待加载完成后再导出。",
+    ))
+}
+
+fn history_export_blocker(page: &OlderPageState, t: Theme) -> &'static str {
+    if page.loading {
+        t.tr("Loading earlier messages…", "正在加载更早的消息…")
+    } else if page.error.is_some() {
+        t.tr(
+            "Retry loading earlier messages before exporting.",
+            "请重试加载更早的消息后再导出。",
+        )
+    } else {
+        t.tr(
+            "Load earlier messages before exporting.",
+            "请先加载更早的消息再导出。",
+        )
+    }
+}
+
 impl Workbench {
+    pub(crate) fn conversation_export_blocker(&self, id: usize) -> Option<&'static str> {
+        if self.live.is_some()
+            && let Some(reason) =
+                live_export_blocker(self.sessions.get(id)?, self.services_ready(), self.theme)
+        {
+            return Some(reason);
+        }
+        let host = self.host.as_ref()?;
+        host.has_more(id)
+            .then(|| history_export_blocker(&host.page_state(id), self.theme))
+    }
+
     pub(super) fn build_conversation_transcript(
         &mut self,
         id: usize,
         cx: &mut Context<Self>,
     ) -> Option<Transcript> {
         let t = self.theme;
-        if self.host.as_ref().is_some_and(|h| h.has_more(id)) {
-            self.notice(
-                t.tr(
-                    "Load earlier messages before exporting.",
-                    "请先加载更早的消息再导出。",
-                ),
-                cx,
-            );
+        if let Some(reason) = self.conversation_export_blocker(id) {
+            self.notice(reason, cx);
             return None;
         }
         let session = self.sessions.get(id)?;
@@ -382,6 +435,58 @@ mod tests {
             reduce_motion: false,
             reduce_transparency: false,
         }
+    }
+
+    #[test]
+    fn detached_conversations_cannot_export_stale_messages() {
+        let t = theme(false);
+        let mut session = Session::blank("/project".into(), t);
+        session.live.bind_test_hierarchy("saved", None, false);
+        session
+            .messages
+            .push(Message::Assistant("old snapshot".into()));
+        assert_eq!(
+            live_export_blocker(&session, true, t),
+            Some("Open this session and wait for it to load before exporting.")
+        );
+        assert_eq!(
+            live_export_blocker(&session, false, theme(true)),
+            Some("请先连接主机再导出。")
+        );
+        session.live.error = Some("snapshot_failed".into());
+        assert_eq!(
+            live_export_blocker(&session, true, t),
+            Some("Could not sync this conversation. Reopen it to continue.")
+        );
+        session.archived = true;
+        assert_eq!(
+            live_export_blocker(&session, true, t),
+            Some("Unarchive this session before exporting.")
+        );
+    }
+
+    #[test]
+    fn incomplete_history_explains_loading_and_retry_states() {
+        let t = theme(false);
+        let mut page = OlderPageState {
+            has_more: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            history_export_blocker(&page, t),
+            "Load earlier messages before exporting."
+        );
+        page.loading = true;
+        assert_eq!(
+            history_export_blocker(&page, t),
+            "Loading earlier messages…"
+        );
+        page.loading = false;
+        page.error = Some("page_failed".into());
+        assert_eq!(
+            history_export_blocker(&page, t),
+            "Retry loading earlier messages before exporting."
+        );
     }
 
     #[test]
