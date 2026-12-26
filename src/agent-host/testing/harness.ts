@@ -408,7 +408,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     mcp: DEFAULT_SETTINGS.mcp,
     marketplace: DEFAULT_SETTINGS.marketplace,
     startModes: DEFAULT_SETTINGS.startModes,
-    idleSessions: DEFAULT_SETTINGS.idleSessions,
+    idleSessions: TEST_IDLE_SESSIONS,
     workflow: DEFAULT_SETTINGS.workflow,
     startedSessions: options.startedSessions ?? DEFAULT_SETTINGS.startedSessions,
     usage: { fromComputer: false },

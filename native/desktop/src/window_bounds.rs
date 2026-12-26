@@ -1188,14 +1188,14 @@ mod tests {
     }
 
     #[test]
-    fn capture_window_state_handles_macos_zoom_and_cross_monitor_reanchor() {
+    fn maximized_window_prefers_windows_restore_bounds_and_reanchors_across_monitors() {
         let stale_primary = Rect {
             x: 640.0,
             y: 300.0,
             width: 1280.0,
             height: 820.0,
         };
-        let last_on_left = Rect {
+        let restore_on_left = Rect {
             x: -1760.0,
             y: 120.0,
             width: 1320.0,
@@ -1204,15 +1204,15 @@ mod tests {
 
         let captured = capture_window_state(CaptureWindowStateInput {
             current_bounds: LEFT_SIDE,
-            normal_bounds: stale_primary,
-            last_normal_bounds: Some(last_on_left),
+            normal_bounds: restore_on_left,
+            last_normal_bounds: Some(stale_primary),
             maximized: true,
             work_areas: &THREE_MONITORS,
-            is_macos: true,
+            is_macos: false,
             min: MIN_WINDOW_SIZE,
             scale_factor: Some(2.0),
         });
-        assert_eq!(captured.state.bounds, last_on_left);
+        assert_eq!(captured.state.bounds, restore_on_left);
         assert!(captured.state.maximized);
         assert_eq!(captured.state.scale_factor, Some(2.0));
 
@@ -1223,7 +1223,7 @@ mod tests {
             last_normal_bounds: Some(stale_primary),
             maximized: true,
             work_areas: &THREE_MONITORS,
-            is_macos: true,
+            is_macos: false,
             min: MIN_WINDOW_SIZE,
             scale_factor: Some(1.5),
         });

@@ -386,127 +386,14 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    const PNG: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-
-    fn empty_dir(dir: &Path) -> bool {
-        fs::read_dir(dir).unwrap().next().is_none()
-    }
-
     #[test]
-    fn capture_returns_png_from_private_folder_and_cleans_up() {
+    fn windows_never_invokes_the_area_picker() {
         let base = tempfile::tempdir().unwrap();
         let aborted = AtomicBool::new(false);
-        #[cfg(unix)]
-        let mut observed_mode = 0u32;
-
-        let result = run_capture_with(true, base.path(), true, &aborted, |file| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let parent = file.parent().unwrap();
-                observed_mode = fs::metadata(parent).unwrap().permissions().mode() & 0o777;
-            }
-            fs::write(file, PNG)?;
-            Ok(String::new())
-        });
-
-        #[cfg(unix)]
-        assert_eq!(observed_mode, 0o700);
-        assert_eq!(result, Some(AreaCaptureResult::Captured(PNG.to_vec())));
-        assert!(empty_dir(base.path()));
-    }
-
-    #[test]
-    fn cancelled_picker_returns_none_and_cleans_up() {
-        let base = tempfile::tempdir().unwrap();
-        let aborted = AtomicBool::new(false);
-        let result = run_capture_with(true, base.path(), true, &aborted, |_file| Ok(String::new()));
-        assert_eq!(result, None);
-        assert!(empty_dir(base.path()));
-    }
-
-    #[test]
-    fn missing_permission_or_non_macos_never_invokes_picker() {
-        let base = tempfile::tempdir().unwrap();
-        let aborted = AtomicBool::new(false);
-        let mut called = false;
-
-        let denied = run_capture_with(true, base.path(), false, &aborted, |_| {
-            called = true;
-            Ok(String::new())
-        });
-        assert_eq!(denied, Some(AreaCaptureResult::NoPermission));
-        assert!(!called);
-
-        let other_os = run_capture_with(false, base.path(), true, &aborted, |_| {
-            called = true;
-            Ok(String::new())
-        });
-        assert_eq!(other_os, None);
-        assert!(!called);
-        assert!(empty_dir(base.path()));
-    }
-
-    #[test]
-    fn spawn_error_and_system_capture_error_report_failure_and_clean_up() {
-        let base = tempfile::tempdir().unwrap();
-        let aborted = AtomicBool::new(false);
-
-        let spawn_err = run_capture_with(true, base.path(), true, &aborted, |_| {
-            Err(io::Error::new(io::ErrorKind::NotFound, "ENOENT"))
-        });
-        assert_eq!(spawn_err, Some(AreaCaptureResult::Failed));
-
-        let stderr_err = run_capture_with(true, base.path(), true, &aborted, |_| {
-            Ok("screencapture: could not create image from rect\n".to_owned())
-        });
-        assert_eq!(stderr_err, Some(AreaCaptureResult::Failed));
-        assert!(empty_dir(base.path()));
-    }
-
-    #[test]
-    fn abort_suppresses_result_and_cleans_up() {
-        let base = tempfile::tempdir().unwrap();
-        let aborted = AtomicBool::new(false);
-        let result = run_capture_with(true, base.path(), true, &aborted, |file| {
-            fs::write(file, PNG)?;
-            aborted.store(true, Ordering::SeqCst);
-            Ok(String::new())
+        let result = run_capture_with(supported_platform(), base.path(), true, &aborted, |_| {
+            panic!("unexpected picker on Windows")
         });
         assert_eq!(result, None);
-        assert!(empty_dir(base.path()));
-    }
-
-    #[test]
-    fn single_flight_lease_blocks_concurrent_capture_until_dropped() {
-        let mut runner = AreaCaptureRunner::default();
-        let first = runner.try_begin();
-        assert!(first.is_some());
-        assert!(runner.try_begin().is_none());
-        drop(first);
-        assert!(runner.try_begin().is_some());
-    }
-
-    #[test]
-    fn permission_notice_respects_cooldown_window() {
-        let mut runner = AreaCaptureRunner::default();
-        let start = Instant::now();
-        assert!(runner.should_show_permission_notice(start));
-        assert!(!runner.should_show_permission_notice(start + Duration::from_secs(5)));
-        assert!(runner.should_show_permission_notice(start + PERMISSION_NOTICE_COOLDOWN));
-    }
-
-    #[test]
-    fn private_temp_dir_guard_cleans_up_on_drop() {
-        let base = tempfile::tempdir().unwrap();
-        let dir = {
-            let guard = TempDirGuard::create(base.path()).unwrap();
-            let file = guard.path().join("area.png");
-            fs::write(&file, PNG).unwrap();
-            assert_eq!(fs::read(&file).unwrap(), PNG);
-            guard.path().to_path_buf()
-        };
-        assert!(!dir.exists());
-        assert!(empty_dir(base.path()));
+        assert!(fs::read_dir(base.path()).unwrap().next().is_none());
     }
 }

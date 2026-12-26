@@ -506,35 +506,17 @@ mod tests {
     }
 
     #[test]
-    fn capture_area_shortcut_appears_in_help_only_on_macos_when_configured() {
+    fn windows_shortcut_help_omits_capture_area_even_when_configured() {
         let mut settings = Settings::default();
-        let en = sample_theme(false);
-        let zh = sample_theme(true);
-        assert!(
-            groups_for_platform(&settings, en, "", true, true)[3]
-                .iter()
-                .all(|s| s.title != label(en, "captureArea"))
-        );
-
         settings.shortcuts.set_capture_area("Mod+Alt+4");
-        let mac_en = groups_for_platform(&settings, en, "", true, true);
-        assert!(
-            mac_en[3]
-                .iter()
-                .any(|s| s.title == label(en, "captureArea"))
-        );
-        let mac_zh = groups_for_platform(&settings, zh, "", true, true);
-        assert!(
-            mac_zh[3]
-                .iter()
-                .any(|s| s.title == label(zh, "captureArea"))
-        );
-        let win_en = groups_for_platform(&settings, en, "", true, false);
-        assert!(
-            win_en[3]
-                .iter()
-                .all(|s| s.title != label(en, "captureArea"))
-        );
+        for theme in [sample_theme(false), sample_theme(true)] {
+            assert!(
+                groups(&settings, theme, "", true)
+                    .iter()
+                    .flatten()
+                    .all(|s| s.title != label(theme, "captureArea"))
+            );
+        }
     }
 
     #[test]

@@ -127,12 +127,13 @@ for (const action of ['cancel', 'close']) {
 {
   const writes = []
   const runner = async (spec, text) => {
+    assert.equal(spec.command, 'C:\\Windows\\System32\\clip.exe')
     assert(!JSON.stringify(spec).includes(text))
     writes.push(text)
   }
   const signal = new AbortController().signal
-  const config = { runner, platform: 'darwin' }
-  const command = 'TRAE_HOME="/tmp/中文" traecli login --personal'
+  const config = { runner, platform: 'win32', env: { SystemRoot: 'C:\\Windows' } }
+  const command = '$env:TRAE_HOME="C:\\工作目录"; traecli login --personal'
   await clipboard.copyTerminalLoginToClipboard(command, signal, config)
   await assert.rejects(clipboard.copyTerminalLoginToClipboard(command + '\nextra', signal, config))
   await assert.rejects(clipboard.copyRecoveryCodeToClipboard(command, signal, config))

@@ -197,9 +197,7 @@ jobs:
       # Vitest builds and loads the same Rust kernel as the desktop and daemon.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - name: Run tests
-        run: >-
-          pnpm exec vitest run
-          ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_WINDOWS_RUNNER != '' && '--maxWorkers=6' || '' }}
+        run: pnpm test
 
   gpui:
     name: GPUI desktop

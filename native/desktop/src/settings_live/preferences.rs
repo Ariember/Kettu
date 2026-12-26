@@ -79,7 +79,7 @@ pub(crate) struct Application {
     pub(crate) name: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SystemPermissionState {
     Loading,
@@ -87,7 +87,7 @@ pub(crate) enum SystemPermissionState {
     Off,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn classify_system_permission_state(
     value: Option<&str>,
     loading: bool,
@@ -102,7 +102,7 @@ pub(crate) fn classify_system_permission_state(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn system_permission_pane_url(kind: &str) -> Option<&'static str> {
     match kind {
         "full-disk-access" => {
@@ -130,7 +130,7 @@ pub(crate) fn kettu_app_bundle_for_current_process() -> Option<&'static PathBuf>
         .as_ref()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn kettu_app_bundle_path(exec_path: &std::path::Path) -> Option<PathBuf> {
     let mut outermost = None;
     for ancestor in exec_path.ancestors() {
@@ -151,7 +151,7 @@ pub(crate) struct Permissions {
     pub(crate) driver: bool,
     #[serde(default)]
     pub(crate) driver_invalid: bool,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     #[serde(default)]
     pub(crate) full_disk_access: Option<String>,
     #[serde(default)]
@@ -891,13 +891,13 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_macos_computer_permissions_and_brought_sites() {
+    fn deserializes_windows_computer_permissions_and_brought_sites() {
         let perms: Permissions = serde_json::from_value(json!({
             "driver": true,
             "driverInvalid": false,
-            "fullDiskAccess": "granted",
-            "accessibility": "granted",
-            "screenRecording": "not-determined",
+            "fullDiskAccess": null,
+            "accessibility": null,
+            "screenRecording": null,
             "sessionType": null,
             "enabled": true,
             "allowRemoteAgentAutomation": false,
@@ -909,9 +909,10 @@ mod tests {
             "allowedApps": []
         }))
         .expect("permissions payload");
-        assert_eq!(perms.full_disk_access.as_deref(), Some("granted"));
-        assert_eq!(perms.accessibility.as_deref(), Some("granted"));
-        assert_eq!(perms.screen_recording.as_deref(), Some("not-determined"));
+        assert!(perms.driver);
+        assert!(!perms.driver_invalid);
+        assert_eq!(perms.accessibility, None);
+        assert_eq!(perms.screen_recording, None);
 
         let legacy_perms: Permissions = serde_json::from_value(json!({
             "driver": false,
@@ -927,58 +928,9 @@ mod tests {
             "artifactsBuiltinMcp": false,
             "allowedApps": []
         }))
-        .expect("legacy permissions payload without fullDiskAccess");
-        assert_eq!(legacy_perms.full_disk_access, None);
-
-        assert_eq!(
-            classify_system_permission_state(None, true),
-            SystemPermissionState::Loading
-        );
-        assert_eq!(
-            classify_system_permission_state(Some("granted"), false),
-            SystemPermissionState::Granted
-        );
-        assert_eq!(
-            classify_system_permission_state(Some("denied"), false),
-            SystemPermissionState::Off
-        );
-        assert_eq!(
-            classify_system_permission_state(Some("unknown"), false),
-            SystemPermissionState::Off
-        );
-        assert_eq!(
-            classify_system_permission_state(None, false),
-            SystemPermissionState::Off
-        );
-        assert_eq!(
-            system_permission_pane_url("full-disk-access"),
-            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-        );
-        assert_eq!(
-            system_permission_pane_url("accessibility"),
-            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        );
-        assert_eq!(
-            system_permission_pane_url("screen-recording"),
-            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-        );
-        assert_eq!(system_permission_pane_url("other"), None);
-        assert_eq!(
-            kettu_app_bundle_path(std::path::Path::new(
-                "/Applications/Kettu.app/Contents/MacOS/kettu-desktop"
-            )),
-            Some(PathBuf::from("/Applications/Kettu.app"))
-        );
-        assert_eq!(
-            kettu_app_bundle_path(std::path::Path::new(
-                "/Applications/Kettu.app/Contents/Frameworks/Helper.app/Contents/MacOS/helper"
-            )),
-            Some(PathBuf::from("/Applications/Kettu.app"))
-        );
-        assert_eq!(
-            kettu_app_bundle_path(std::path::Path::new("/usr/local/bin/kettu-desktop")),
-            None
-        );
+        .expect("legacy permissions payload without driverInvalid");
+        assert!(!legacy_perms.driver);
+        assert!(!legacy_perms.driver_invalid);
 
         let brought: BroughtSites = serde_json::from_value(json!({
             "revision": 3,

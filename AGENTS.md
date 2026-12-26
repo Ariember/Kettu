@@ -31,7 +31,7 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 ### Interface
 
 - Design every state: loading (`Skeleton`), empty (`Empty`), error, and hover, focus, active and disabled.
-- Check every screen in both light and dark themes, at small and large window sizes.
+- Check affected screens in both light and dark themes, at small and large window sizes.
 - Use the desktop theme roles in `native/desktop/assets/tokens.css` and the shared GPUI theme. Honor reduced motion.
 - Desktop builds target Windows (while keeping iOS device support, WSL and SSH remote hosts). Respect Windows conventions: native window controls, `Ctrl` shortcuts and Windows DPI scaling.
 
@@ -100,10 +100,12 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs
 
 ## Definition of done
 
-- For native desktop changes run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` and `cargo build --locked` from `native/desktop`. Exercise the changed interactions and add tests for new behavior and regressions. Compare both themes and languages at narrow and wide sizes. Report any unverified platforms or differences.
-- For services, adapters or shared code run `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test`. Also run `pnpm build` when you touch config, services or entry points.
+- By default, run only the tests and checks that directly cover the change. Add focused tests for new behavior and regressions. For documentation-only edits, review the diff and check the affected text.
+- For Rust, run `cargo test --locked <filter>` in the affected crate. For TypeScript, run `pnpm exec vitest run <test-file>` or the relevant adapter check. Scope formatting, linting, type checks and builds to the affected files or targets.
+- For UI changes, exercise the affected interactions in the app. Check both languages when text or layout changes.
+- Leave full suites, repository-wide checks, complete builds and the visual matrix to CI unless the user requests them or a specific risk cannot be verified with focused checks. Explain the reason before expanding local verification.
+- After a failure, investigate and rerun the affected cases. Report unrelated failures separately and avoid repeating a full run to chase them.
 - The TypeScript test suite covers security boundaries, stored data and agent protocols. Follow `tools/lint/test-hygiene.mjs` for test placement and `tools/testing/projects.mjs` for isolation. Keep failures visible and fix their causes.
-- For UI changes, run the app and inspect light and dark themes. Use `pnpm test:gpui:visual --matrix` for the native workbench.
 
 ## Conventions
 

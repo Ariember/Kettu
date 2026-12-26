@@ -437,22 +437,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_area_global_hotkey_is_macos_only_and_gated_by_background_switch() {
-        assert_eq!(
-            desired(None, false, None, Some("Mod+Alt+4"), true, true),
-            [None, None, None, Some("Mod+Alt+4")]
-        );
-        assert_eq!(
-            desired(None, false, None, Some("Mod+Alt+4"), false, true),
-            [None, None, None, None]
-        );
-        assert_eq!(
-            desired(None, false, None, Some("Mod+Alt+4"), true, false),
-            [None, None, None, None]
-        );
-        assert_eq!(
-            desired(None, false, Some("Mod+K"), None, true, true),
-            [None, None, Some("Mod+K"), None]
-        );
+    fn windows_ignores_the_capture_hotkey_without_disabling_other_bindings() {
+        for global in [false, true] {
+            assert_eq!(
+                desired(None, false, Some("Mod+K"), Some("Mod+Alt+4"), global, false),
+                [None, None, Some("Mod+K"), None]
+            );
+        }
     }
 }

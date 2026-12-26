@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { ALREADY_ANSWERED } from '@shared/agent-host'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
-import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
+import { startTestHost, TEST_IDLE_SESSIONS, type TestHost, type TestPort } from '../testing/harness'
 import { tempFolder } from '../testing/temp'
 
 const hosts: TestHost[] = []
@@ -794,7 +794,7 @@ it('silences bot_work turn-ended and error attention by default, restores with o
     mcp: DEFAULT_SETTINGS.mcp,
     marketplace: DEFAULT_SETTINGS.marketplace,
     startModes: DEFAULT_SETTINGS.startModes,
-    idleSessions: DEFAULT_SETTINGS.idleSessions,
+    idleSessions: TEST_IDLE_SESSIONS,
     workflow: DEFAULT_SETTINGS.workflow,
     startedSessions: DEFAULT_SETTINGS.startedSessions,
     usage: { fromComputer: false },

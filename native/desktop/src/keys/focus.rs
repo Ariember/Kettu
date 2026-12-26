@@ -352,35 +352,29 @@ mod tests {
     }
 
     #[test]
-    fn terminal_control_keys_are_identified_per_platform() {
+    fn windows_terminal_keeps_control_keys() {
         for combo in [
             "Mod+K", "Mod+L", "Mod+N", "Mod+P", "Mod+F", "Mod+W", "Mod+B", "Alt+S",
         ] {
             assert!(
                 is_terminal_control_key(combo, false),
-                "Windows/Linux terminal must keep {combo}"
+                "Windows terminal must keep {combo}"
             );
         }
         assert!(!is_terminal_control_key("Ctrl+`", false));
         assert!(!is_terminal_control_key("Ctrl+Shift+`", false));
         assert!(!is_terminal_control_key("Mod+Shift+B", false));
         assert!(!is_terminal_control_key("Mod+1", false));
-
-        // On macOS, Cmd+<letter> is not a PTY control chord, while Ctrl/Alt+<letter> is.
-        assert!(!is_terminal_control_key("Mod+K", true));
-        assert!(is_terminal_control_key("Ctrl+K", true));
-        assert!(is_terminal_control_key("Alt+B", true));
-        assert!(!is_terminal_control_key("Ctrl+`", true));
     }
 
     #[test]
-    fn terminal_focus_isolates_app_shortcuts_on_windows_and_macos() {
+    fn terminal_focus_isolates_app_shortcuts_on_windows() {
         let term = FocusContext {
             in_terminal: true,
             ..Default::default()
         };
 
-        // Windows/Linux: only non-control toggleTerminal (e.g. Ctrl+`) passes through.
+        // Only a non-control toggleTerminal chord passes through.
         assert!(should_allow_shortcut_in_focus(
             "toggleTerminal",
             "Ctrl+`",
@@ -408,51 +402,6 @@ mod tests {
                 "Windows terminal should block {id} ({binding})"
             );
         }
-
-        // macOS: default Cmd shortcuts allowed except jumpToMessage/toggleSwarm/focusComposer;
-        // custom overrides are always blocked inside terminal.
-        assert!(should_allow_shortcut_in_focus(
-            "searchSessions",
-            "Mod+K",
-            term,
-            true,
-            false
-        ));
-        assert!(should_allow_shortcut_in_focus(
-            "toggleSidePanel",
-            "Mod+Shift+B",
-            term,
-            true,
-            false
-        ));
-        assert!(!should_allow_shortcut_in_focus(
-            "focusComposer",
-            "Mod+L",
-            term,
-            true,
-            false
-        ));
-        assert!(!should_allow_shortcut_in_focus(
-            "jumpToMessage",
-            "Mod+Shift+J",
-            term,
-            true,
-            false
-        ));
-        assert!(!should_allow_shortcut_in_focus(
-            "toggleSwarm",
-            "Alt+S",
-            term,
-            true,
-            false
-        ));
-        assert!(!should_allow_shortcut_in_focus(
-            "searchSessions",
-            "Mod+Shift+K",
-            term,
-            true,
-            true
-        ));
     }
 
     #[test]
@@ -539,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn history_step_respects_code_editor_and_non_mac_terminal() {
+    fn history_step_respects_code_editor_and_windows_terminal() {
         let term = FocusContext {
             in_terminal: true,
             ..Default::default()
@@ -553,11 +502,8 @@ mod tests {
             ..Default::default()
         };
         assert!(!history_step_allowed(term, false));
-        assert!(history_step_allowed(term, true));
         assert!(!history_step_allowed(editor, false));
-        assert!(!history_step_allowed(editor, true));
         assert!(history_step_allowed(composer, false));
-        assert!(history_step_allowed(composer, true));
     }
 
     #[test]

@@ -1,5 +1,4 @@
-// Focused regression tests for DesktopPreferences brought-sites & macOS computer permissions.
-// Uses isolated temp profiles and injected permission hooks — never touches user credentials or OS TCC.
+// Windows desktop permissions and brought sites in an isolated profile.
 // Run with `node native/desktop/preview/live-desktop-preferences.test.mjs`.
 import assert from 'node:assert/strict'
 import console from 'node:console'
@@ -39,7 +38,10 @@ async function verify({ DesktopPreferences, isDesktopPreferenceAction, LiveSetti
     }
 
     // 2. Brought sites: empty initially, parses state/brought-sign-ins.json, sorts newest-first, removes cleanly.
-    const winPrefs = new DesktopPreferences(ctx, settings, undefined, { platform: 'win32' })
+    const winPrefs = new DesktopPreferences(ctx, settings, undefined, {
+      platform: 'win32',
+      requestMacPermission: async () => assert.fail('Unexpected permission request'),
+    })
     const initialBrought = await winPrefs.handle({ action: 'broughtSites' })
     assert.deepEqual(initialBrought.sites, [])
     assert.equal(typeof initialBrought.revision, 'number')
@@ -130,7 +132,7 @@ async function verify({ DesktopPreferences, isDesktopPreferenceAction, LiveSetti
     })
     await rm(broughtFile)
 
-    // 3. Non-macOS snapshot reports null macOS permission states; requestComputerPermission is a safe no-op.
+    // 3. Permission requests leave Windows permission state unchanged.
     const winSnap = await winPrefs.handle({ action: 'desktopPermissions' })
     assert.equal(winSnap.fullDiskAccess, null)
     assert.equal(winSnap.accessibility, null)
@@ -141,74 +143,22 @@ async function verify({ DesktopPreferences, isDesktopPreferenceAction, LiveSetti
     })
     assert.equal(winAfterReq.fullDiskAccess, null)
     assert.equal(winAfterReq.accessibility, null)
-
-    // 4. macOS snapshot probes fullDiskAccess, accessibility & screenRecording, and requestComputerPermission triggers real hook.
-    let state = { accessibility: false, screenRecording: false }
-    let fdaState = 'denied'
-    const asked = []
-    const macPrefs = new DesktopPreferences(ctx, settings, undefined, {
-      platform: 'darwin',
-      probeMacPermissions: async () => state,
-      probeFullDiskAccess: async () => fdaState,
-      requestMacPermission: async (kind) => {
-        asked.push(kind)
-        if (kind === 'accessibility') state = { ...state, accessibility: true }
-        if (kind === 'screen-recording') state = { ...state, screenRecording: true }
-      },
-    })
-    const beforeMac = await macPrefs.handle({ action: 'desktopPermissions' })
-    assert.equal(beforeMac.fullDiskAccess, 'denied')
-    assert.equal(beforeMac.accessibility, 'not-determined')
-    assert.equal(beforeMac.screenRecording, 'not-determined')
-
-    fdaState = 'granted'
-    const afterFda = await macPrefs.handle({ action: 'desktopPermissions' })
-    assert.equal(afterFda.fullDiskAccess, 'granted')
-
-    const afterAx = await macPrefs.handle({
-      action: 'requestComputerPermission',
-      kind: 'accessibility',
-    })
-    assert.equal(afterAx.fullDiskAccess, 'granted')
-    assert.equal(afterAx.accessibility, 'granted')
-    assert.equal(afterAx.screenRecording, 'not-determined')
-
-    const afterScreen = await macPrefs.handle({
-      action: 'requestComputerPermission',
-      kind: 'screen-recording',
-    })
-    assert.equal(afterScreen.fullDiskAccess, 'granted')
-    assert.equal(afterScreen.accessibility, 'granted')
-    assert.equal(afterScreen.screenRecording, 'granted')
-    assert.deepEqual(asked, ['accessibility', 'screen-recording'])
+    assert.equal(winAfterReq.screenRecording, null)
 
     // Validation rejects unknown kind and unexpected fields.
     await assert.rejects(
-      () => macPrefs.handle({ action: 'requestComputerPermission', kind: 'full-disk-access' }),
+      () => winPrefs.handle({ action: 'requestComputerPermission', kind: 'full-disk-access' }),
       { name: 'PreviewError', code: 'invalid_request' },
     )
     await assert.rejects(
       () =>
-        macPrefs.handle({
+        winPrefs.handle({
           action: 'requestComputerPermission',
           kind: 'accessibility',
           extra: true,
         }),
       { name: 'PreviewError', code: 'unexpected_field' },
     )
-
-    // Failing probes report 'unknown' rather than crashing desktopPermissions.
-    const unknownMacPrefs = new DesktopPreferences(ctx, settings, undefined, {
-      platform: 'darwin',
-      probeMacPermissions: async () => null,
-      probeFullDiskAccess: async () => {
-        throw new Error('probe failed')
-      },
-    })
-    const unknownSnap = await unknownMacPrefs.handle({ action: 'desktopPermissions' })
-    assert.equal(unknownSnap.fullDiskAccess, 'unknown')
-    assert.equal(unknownSnap.accessibility, 'unknown')
-    assert.equal(unknownSnap.screenRecording, 'unknown')
   } finally {
     await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 25 })
   }

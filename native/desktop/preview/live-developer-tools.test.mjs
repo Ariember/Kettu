@@ -2,7 +2,7 @@
 // without touching real user profiles, credentials, or external hosts.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -55,26 +55,15 @@ try {
   const js = path.join(dir, 'tool.js')
   const txt = path.join(dir, 'readme.txt')
   const sub = path.join(dir, 'folder.cjs')
-  const exe = path.join(dir, process.platform === 'win32' ? 'codex.cmd' : 'codex')
+  const exe = path.join(dir, 'codex.cmd')
   await mkdir(sub)
   for (const file of [cjs, mjs, js, txt]) {
-    await writeFile(file, 'console.log("ok")\n', { mode: 0o644 })
-    if (process.platform !== 'win32') await chmod(file, 0o644)
+    await writeFile(file, 'console.log("ok")\n')
   }
-  await writeFile(exe, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\necho ok\n', {
-    mode: 0o755,
-  })
-  if (process.platform !== 'win32') await chmod(exe, 0o755)
+  await writeFile(exe, '@echo off\r\n')
 
-  assert.equal(await validateAgentProgramPath(exe, process.platform), path.resolve(exe))
-  for (const script of [cjs, mjs, js]) {
-    assert.equal(await validateAgentProgramPath(script, process.platform), path.resolve(script))
-    if (process.platform === 'win32') {
-      assert.equal(await validateAgentProgramPath(script, 'win32'), path.win32.resolve(script))
-    } else {
-      assert.equal(await validateAgentProgramPath(script, 'linux'), path.posix.resolve(script))
-      assert.equal(await validateAgentProgramPath(script, 'darwin'), path.posix.resolve(script))
-    }
+  for (const program of [exe, cjs, mjs, js]) {
+    assert.equal(await validateAgentProgramPath(program, 'win32'), path.win32.resolve(program))
   }
 
   for (const bad of [
@@ -87,7 +76,7 @@ try {
     sub,
     path.join(dir, 'missing.cjs'),
   ]) {
-    await assert.rejects(validateAgentProgramPath(bad, process.platform), {
+    await assert.rejects(validateAgentProgramPath(bad, 'win32'), {
       code: 'invalid_path',
     })
   }
@@ -108,12 +97,11 @@ try {
   assert.doesNotThrow(() => validateSettingsPatch({ agents: stripped }))
 
   // loadAgentBinaries restores persisted overrides without probing disk.
-  const missingOnBoot =
-    process.platform === 'win32' ? 'Z:\\disconnected\\codex.exe' : '/mnt/offline/codex'
+  const missingOnBoot = 'Z:\\disconnected\\codex.exe'
   const restored = loadAgentBinaries(
     structuredClone(DEFAULT_SETTINGS),
     { codex: missingOnBoot, zcode: cjs },
-    process.platform,
+    'win32',
   )
   assert.equal(restored.agents.codex?.binaryPath, path.resolve(missingOnBoot))
   assert.equal(restored.agents.zcode?.binaryPath, path.resolve(cjs))

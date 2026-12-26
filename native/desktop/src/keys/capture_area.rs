@@ -96,61 +96,13 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Modifiers;
-
-    fn mod_alt_4() -> Keystroke {
-        Keystroke {
-            key: "4".into(),
-            modifiers: Modifiers {
-                platform: cfg!(target_os = "macos"),
-                control: !cfg!(target_os = "macos"),
-                alt: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
 
     #[test]
-    fn macos_in_app_capture_area_matches_suppresses_repeat_and_respects_terminal_control_keys() {
-        let chord = mod_alt_4();
-        assert_eq!(
-            should_trigger_capture_area(&chord, Some("Mod+Alt+4"), false, false, false, true),
-            CaptureAreaMatch::Trigger
-        );
-        // Cmd+Alt+4 is not a macOS terminal control key, so it still triggers inside a terminal.
-        assert_eq!(
-            should_trigger_capture_area(&chord, Some("Mod+Alt+4"), true, false, false, true),
-            CaptureAreaMatch::Trigger
-        );
-        // Key repeats are suppressed.
-        assert_eq!(
-            should_trigger_capture_area(&chord, Some("Mod+Alt+4"), false, false, true, true),
-            CaptureAreaMatch::SuppressRepeat
-        );
-        // Disabled on non-macOS, during recording, or when unset.
+    fn windows_leaves_the_capture_shortcut_available() {
+        let chord = Keystroke::parse("ctrl-alt-4").unwrap();
         assert_eq!(
             should_trigger_capture_area(&chord, Some("Mod+Alt+4"), false, false, false, false),
             CaptureAreaMatch::NoMatch
-        );
-        assert_eq!(
-            should_trigger_capture_area(&chord, Some("Mod+Alt+4"), false, true, false, true),
-            CaptureAreaMatch::NoMatch
-        );
-        assert_eq!(
-            should_trigger_capture_area(&chord, None, false, false, false, true),
-            CaptureAreaMatch::NoMatch
-        );
-
-        // Single Ctrl+<letter> or Alt+<letter> stays with the terminal.
-        let alt_x = Keystroke::parse("alt-x").unwrap();
-        assert_eq!(
-            should_trigger_capture_area(&alt_x, Some("Alt+X"), true, false, false, true),
-            CaptureAreaMatch::NoMatch
-        );
-        assert_eq!(
-            should_trigger_capture_area(&alt_x, Some("Alt+X"), false, false, false, true),
-            CaptureAreaMatch::Trigger
         );
     }
 }

@@ -30,7 +30,7 @@
     "build:only": "pnpm build:gpui && pnpm build:services",
     "build:services": "vite build -c vite.daemon.config.mts",
     "typecheck": "pnpm typecheck:node && pnpm typecheck:artifact && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui",
-    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/node.tsbuildinfo",
+    "typecheck:node": "node --max-old-space-size=8192 node_modules/typescript/bin/tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/node.tsbuildinfo",
     "typecheck:artifact": "tsc -p tsconfig.artifact.json",
     "typecheck:tools": "tsc -p tsconfig.tools.json",
     "typecheck:shared": "tsc -p src/shared/tsconfig.json",

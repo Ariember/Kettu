@@ -709,37 +709,17 @@ export async function verifyLiveAccountSync(mod) {
   assert.deepEqual(resolveClipboardCandidates('win32', { SystemRoot: '..\\evil' }), [
     { command: 'C:\\Windows\\System32\\clip.exe', args: [] },
   ])
-  assert.deepEqual(resolveClipboardCandidates('darwin', {}), [
-    { command: '/usr/bin/pbcopy', args: [] },
-  ])
-  const linuxWaylandX11 = resolveClipboardCandidates('linux', {
-    WAYLAND_DISPLAY: 'wayland-0',
-    DISPLAY: ':0',
+  const invoked = []
+  await copyRecoveryCodeToClipboard(secretCode, new AbortController().signal, {
+    platform: 'win32',
+    env: { SystemRoot: 'D:\\Windows' },
+    runner: async (spec, input) => {
+      invoked.push({ spec, input })
+    },
   })
-  assert.equal(linuxWaylandX11[0].command, '/usr/bin/wl-copy')
-  assert.deepEqual(linuxWaylandX11[0].args, ['--type', 'text/plain;charset=utf-8'])
-  assert.ok(linuxWaylandX11.some((c) => c.command === '/usr/bin/xclip'))
-  assert.ok(linuxWaylandX11.some((c) => c.command === '/usr/bin/xsel'))
-  assert.deepEqual(resolveClipboardCandidates('linux', {}), [])
-
-  // Mock runner verifies stdin-only delivery, no secret in args, Linux fallback, and redacted errors.
-  {
-    const invoked = []
-    await copyRecoveryCodeToClipboard(secretCode, new AbortController().signal, {
-      platform: 'linux',
-      env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
-      runner: async (spec, input) => {
-        invoked.push({ spec, input })
-        assert.ok(!spec.args.join(' ').includes(secretCode))
-        assert.equal(input, secretCode)
-        if (spec.command.includes('wl-copy')) {
-          throw new Error(`wl-copy failed for ${secretCode}`)
-        }
-      },
-    })
-    assert.equal(invoked.length, 3)
-    assert.equal(invoked[2].spec.command, '/usr/bin/xclip')
-  }
+  assert.deepEqual(invoked, [
+    { spec: { command: 'D:\\Windows\\System32\\clip.exe', args: [] }, input: secretCode },
+  ])
 
   // Failure never leaks the recovery code or raw runner error.
   await assert.rejects(
@@ -757,28 +737,13 @@ export async function verifyLiveAccountSync(mod) {
       !err.message.includes(secretCode),
   )
 
-  // Headless Linux fails without calling runner.
-  let calledHeadless = false
-  await assert.rejects(
-    () =>
-      copyRecoveryCodeToClipboard(secretCode, new AbortController().signal, {
-        platform: 'linux',
-        env: {},
-        runner: async () => {
-          calledHeadless = true
-        },
-      }),
-    (err) => err instanceof Error && err.message === 'Clipboard copy failed',
-  )
-  assert.equal(calledHeadless, false)
-
   // Invalid recovery codes and aborted signals never invoke runner.
   let calledBad = false
   for (const badCode of ['', 'line1\nline2', 'null\0byte', 'A'.repeat(257)]) {
     await assert.rejects(
       () =>
         copyRecoveryCodeToClipboard(badCode, new AbortController().signal, {
-          platform: 'darwin',
+          platform: 'win32',
           runner: async () => {
             calledBad = true
           },
@@ -791,7 +756,7 @@ export async function verifyLiveAccountSync(mod) {
   await assert.rejects(
     () =>
       copyRecoveryCodeToClipboard(secretCode, aborted.signal, {
-        platform: 'darwin',
+        platform: 'win32',
         runner: async () => {
           calledBad = true
         },

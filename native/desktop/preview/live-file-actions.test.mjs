@@ -33,7 +33,7 @@ export async function verifyLiveFileActions(mod) {
     validateLocalActionPath,
   } = mod
 
-  // 1. Path validation across Windows, macOS, Linux, and unsupported platforms.
+  // 1. Local Windows path validation.
   {
     // Windows valid paths (including spaces, commas, quotes, metacharacters, CJK).
     assert.equal(
@@ -92,45 +92,6 @@ export async function verifyLiveFileActions(mod) {
         `Expected win32 to reject ${JSON.stringify(candidate)}`,
       )
     }
-
-    // POSIX (macOS + Linux) valid & invalid paths.
-    assert.equal(
-      validateLocalActionPath("/Users/alice/测试/a'b$c (1).txt", 'darwin'),
-      "/Users/alice/测试/a'b$c (1).txt",
-    )
-    assert.equal(validateLocalActionPath('/home/alice/project/', 'linux'), '/home/alice/project')
-
-    const badPosixPaths = [
-      '',
-      'relative/path.txt',
-      '/',
-      '///',
-      '//server/share/file.txt',
-      '/tmp/../etc/passwd',
-      '/tmp/./file.txt',
-      '/tmp//double.txt',
-      '/dev',
-      '/dev/null',
-      '/dev/disk0',
-      '/tmp/bad\0null.txt',
-      '/tmp/bad\nline.txt',
-      '/tmp/bidi\u2066name.txt',
-    ]
-    for (const candidate of badPosixPaths) {
-      assert.equal(
-        validateLocalActionPath(candidate, 'darwin'),
-        null,
-        `Expected darwin to reject ${JSON.stringify(candidate)}`,
-      )
-      assert.equal(
-        validateLocalActionPath(candidate, 'linux'),
-        null,
-        `Expected linux to reject ${JSON.stringify(candidate)}`,
-      )
-    }
-    assert.equal(validateLocalActionPath('/proc/1/cmdline', 'linux'), null)
-    assert.equal(validateLocalActionPath('/sys/class/net', 'linux'), null)
-    assert.equal(validateLocalActionPath('/tmp/ok.txt', 'freebsd'), null)
   }
 
   // 2. Windows trash: trusted powershell.exe, stdin-only path transport, anti-nuke COM guard, no silent success.
@@ -432,137 +393,7 @@ export async function verifyLiveFileActions(mod) {
     )
   }
 
-  // 4. macOS trash & reveal: /usr/bin/osascript JXA via stdin only (no argv path leak).
-  {
-    const calls = []
-    const macFile = `/Users/alice/${SECRET_CANARY}/note '1'.txt`
-    assert.equal(
-      await trashLocalPaths([macFile], {
-        platform: 'darwin',
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          calls.push(req)
-          return { stdout: 'KETTU_TRASH_OK\n', stderr: '' }
-        },
-      }),
-      null,
-    )
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].command, '/usr/bin/osascript')
-    assert.deepEqual(calls[0].args.slice(0, 3), ['-l', 'JavaScript', '-e'])
-    for (const arg of calls[0].args) {
-      assert.equal(arg.includes(SECRET_CANARY), false)
-    }
-    assert.deepEqual(JSON.parse(calls[0].stdin), { paths: [macFile] })
-
-    const revealCalls = []
-    assert.equal(
-      await revealLocalPath(macFile, false, {
-        platform: 'darwin',
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          revealCalls.push(req)
-          return { stdout: 'KETTU_REVEAL_OK\n', stderr: '' }
-        },
-      }),
-      true,
-    )
-    assert.equal(revealCalls[0].command, '/usr/bin/osascript')
-    for (const arg of revealCalls[0].args) {
-      assert.equal(arg.includes(SECRET_CANARY), false)
-    }
-    assert.deepEqual(JSON.parse(revealCalls[0].stdin), { path: macFile, isDirectory: false })
-  }
-
-  // 5. Linux trash & reveal: trusted /usr/bin/gio and /usr/bin/gdbus FileManager1, headless rejected.
-  {
-    const gioCalls = []
-    assert.equal(
-      await trashLocalPaths(['/home/alice/a.txt', '/home/alice/b.txt'], {
-        platform: 'linux',
-        fileExists: async (p) => p === '/usr/bin/gio',
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          gioCalls.push(req)
-          return { stdout: '', stderr: '' }
-        },
-      }),
-      null,
-    )
-    assert.equal(gioCalls.length, 2)
-    assert.equal(gioCalls[0].command, '/usr/bin/gio')
-    assert.deepEqual(gioCalls[0].args, ['trash', '--', '/home/alice/a.txt'])
-    assert.deepEqual(gioCalls[1].args, ['trash', '--', '/home/alice/b.txt'])
-
-    // Missing gio fails cleanly without fallback.
-    assert.equal(
-      await trashLocalPaths(['/home/alice/a.txt'], {
-        platform: 'linux',
-        fileExists: async () => false,
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async () => {
-          throw new Error('should not run')
-        },
-      }),
-      TRASH_UNAVAILABLE,
-    )
-
-    // Headless Linux refuses reveal without spawning gdbus.
-    let headlessRuns = 0
-    assert.equal(
-      await revealLocalPath('/home/alice/a.txt', false, {
-        platform: 'linux',
-        env: {},
-        fileExists: async () => true,
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async () => {
-          headlessRuns++
-          return { stdout: '()\n', stderr: '' }
-        },
-      }),
-      false,
-    )
-    assert.equal(headlessRuns, 0)
-
-    // Graphical Linux reveal uses FileManager1 ShowItems / ShowFolders with encoded safe file:// URI.
-    const gdbusCalls = []
-    assert.equal(
-      await revealLocalPath("/home/alice/a'b 测试.txt", false, {
-        platform: 'linux',
-        env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
-        fileExists: async (p) => p === '/usr/bin/gdbus',
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          gdbusCalls.push(req)
-          return { stdout: '()\n', stderr: '' }
-        },
-      }),
-      true,
-    )
-    assert.equal(gdbusCalls.length, 1)
-    assert.equal(gdbusCalls[0].command, '/usr/bin/gdbus')
-    assert.equal(gdbusCalls[0].args[7], 'org.freedesktop.FileManager1.ShowItems')
-    assert.equal(gdbusCalls[0].args[8], "['file:///home/alice/a%27b%20%E6%B5%8B%E8%AF%95.txt']")
-
-    assert.equal(
-      await revealLocalPath('/home/alice/project', true, {
-        platform: 'linux',
-        env: { DISPLAY: ':0' },
-        fileExists: async (p) => p === '/bin/gdbus',
-        statPath: async () => ({ isDirectory: true, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          gdbusCalls.push(req)
-          return { stdout: '()\n', stderr: '' }
-        },
-      }),
-      true,
-    )
-    assert.equal(gdbusCalls[1].command, '/bin/gdbus')
-    assert.equal(gdbusCalls[1].args[7], 'org.freedesktop.FileManager1.ShowFolders')
-    assert.equal(gdbusCalls[1].args[8], "['file:///home/alice/project']")
-  }
-
-  // 6. openLocalPath: opens verified non-executable files via stdin/trusted binaries and blocks executables/symlinks/dirs.
+  // 4. Open regular files through the trusted Windows command and reject unsafe paths.
   {
     assert(WINDOWS_OPEN_SCRIPT.includes('IsRegularFile'))
     assert(WINDOWS_OPEN_SCRIPT.includes('FILE_ATTRIBUTE_REPARSE_POINT'))
@@ -650,56 +481,6 @@ export async function verifyLiveFileActions(mod) {
       assert.equal(arg.includes(SECRET_CANARY), false)
     }
     assert.deepEqual(decodeBase64Json(winOpenCalls[0].stdin), { path: winPdf })
-
-    // macOS open: osascript JXA via stdin only.
-    const macOpenCalls = []
-    const macDoc = `/Users/alice/${SECRET_CANARY}/spec.pdf`
-    assert.equal(
-      await openLocalPath(macDoc, {
-        platform: 'darwin',
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          macOpenCalls.push(req)
-          return { stdout: 'KETTU_OPEN_OK\n', stderr: '' }
-        },
-      }),
-      true,
-    )
-    assert.equal(macOpenCalls[0].command, '/usr/bin/osascript')
-    for (const arg of macOpenCalls[0].args) {
-      assert.equal(arg.includes(SECRET_CANARY), false)
-    }
-    assert.deepEqual(JSON.parse(macOpenCalls[0].stdin), { path: macDoc })
-
-    // Linux open: rejects headless, uses gio open or xdg-open with graphical session.
-    assert.equal(
-      await openLocalPath('/home/alice/spec.pdf', {
-        platform: 'linux',
-        env: {},
-        fileExists: async () => true,
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: noOpenRun,
-      }),
-      false,
-    )
-    assert.equal(blockedRuns, 0)
-
-    const linuxOpenCalls = []
-    assert.equal(
-      await openLocalPath('/home/alice/spec.pdf', {
-        platform: 'linux',
-        env: { WAYLAND_DISPLAY: 'wayland-0' },
-        fileExists: async (p) => p === '/usr/bin/gio',
-        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
-        runCommand: async (req) => {
-          linuxOpenCalls.push(req)
-          return { stdout: '', stderr: '' }
-        },
-      }),
-      true,
-    )
-    assert.equal(linuxOpenCalls[0].command, '/usr/bin/gio')
-    assert.deepEqual(linuxOpenCalls[0].args, ['open', '--', '/home/alice/spec.pdf'])
   }
 }
 

@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rename, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type * as acp from '@agentclientprotocol/sdk/unstable'
@@ -10,6 +10,7 @@ import {
   swarmBoardMessageInvolvesMember,
   type SwarmSnapshot,
 } from '@shared/swarm'
+import { renameWithRetry } from '../storage'
 import {
   AgySwarm,
   agySwarmDir,
@@ -522,7 +523,10 @@ describe('agy-swarm 只读观测与降级引擎', () => {
             },
           }),
         )
-        await rename(path.join(tempHome, 'members.next.json'), path.join(dir, 'members.json'))
+        await renameWithRetry(
+          path.join(tempHome, 'members.next.json'),
+          path.join(dir, 'members.json'),
+        )
         await engine.refresh(coordId)
         expect(engine.diskMemberStateOf(coordId, workerConv, 'builder')).toBe('working')
         expect(woken).toEqual([[workerConv]])

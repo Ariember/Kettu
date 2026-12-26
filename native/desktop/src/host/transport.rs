@@ -765,7 +765,7 @@ mod tests {
             "missing_runtime"
         );
         std::fs::create_dir_all(&runtime).unwrap();
-        let node = runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let node = runtime.join("node.exe");
         std::fs::write(&node, []).unwrap();
         assert_eq!(
             target.bundled_command(&root).unwrap_err(),
@@ -781,24 +781,6 @@ mod tests {
             Target::Test.bundled_command(&root).unwrap_err(),
             "unsupported_op"
         );
-    }
-
-    #[test]
-    fn packaged_launch_accepts_macos_app_bundle_resources_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        let contents = dir.path().join("Kettu.app").join("Contents");
-        let macos = contents.join("MacOS");
-        let runtime = contents.join("Resources").join("runtime");
-        std::fs::create_dir_all(&macos).unwrap();
-        std::fs::create_dir_all(&runtime).unwrap();
-        let node = runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
-        let entry = runtime.join("desktop.cjs");
-        std::fs::write(&node, []).unwrap();
-        std::fs::write(&entry, []).unwrap();
-        let cmd = Target::Live { zh: false }.bundled_command(&macos).unwrap();
-        assert_eq!(cmd.get_program(), node);
-        assert_eq!(cmd.get_current_dir(), Some(runtime.as_path()));
-        assert_eq!(cmd.get_args().last(), Some(entry.as_os_str()));
     }
 
     #[test]

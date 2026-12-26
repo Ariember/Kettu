@@ -49,15 +49,11 @@ const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 
 assert.equal(desktopInstallerAsset('win32', 'x64', '0.1.1'), 'Kettu-0.1.1-x64-setup.exe')
 assert.equal(desktopInstallerAsset('win32', 'arm64', '0.1.1'), 'Kettu-0.1.1-arm64-setup.exe')
-assert.equal(desktopInstallerAsset('darwin', 'arm64', '0.1.1'), 'Kettu-0.1.1-arm64.dmg')
-assert.equal(desktopInstallerAsset('darwin', 'x64', '0.1.1'), 'Kettu-0.1.1-x64.dmg')
-assert.equal(desktopInstallerAsset('linux', 'x64', '0.1.1'), 'Kettu-0.1.1-amd64.deb')
-assert.equal(desktopInstallerAsset('linux', 'arm64', '0.1.1'), 'Kettu-0.1.1-arm64.deb')
-assert.equal(desktopInstallerAsset('freebsd', 'x64', '0.1.1'), null)
+assert.equal(desktopInstallerAsset('win32', 'ia32', '0.1.1'), null)
 
 const installerBytes = Buffer.from('synthetic-nsis-installer-payload-v0.1.1')
 const installerHash = sha256(installerBytes)
-const checksumsText = `${'0'.repeat(64)}  Kettu-0.1.1-amd64.deb\n${installerHash}  Kettu-0.1.1-x64-setup.exe\n`
+const checksumsText = `${'0'.repeat(64)}  Kettu-0.1.1-arm64-setup.exe\n${installerHash}  Kettu-0.1.1-x64-setup.exe\n`
 assert.equal(parseSha256ForAsset(checksumsText, 'Kettu-0.1.1-x64-setup.exe'), installerHash)
 assert.equal(parseSha256ForAsset(checksumsText, 'missing.exe'), null)
 
@@ -778,7 +774,7 @@ try {
   }
 
   // 8. autoResumeAfterUpdate runtime: immediate install writes update-resume.json consumed once by AgentHost;
-  //    non-quitting platforms (darwin/linux), launch failures, and wait-for-idle auto-restarts clear it.
+  //    installs without a quit, launch failures and wait-for-idle auto-restarts clear it.
   const resumeProfile = await mkdtemp(join(tmpdir(), 'kettu-desktop-updates-resume-'))
   try {
     let launchShouldQuit = true
@@ -836,7 +832,7 @@ try {
     const afterFail = await consumeUpdateResume(resumeProfile)
     assert.equal(afterFail, null)
 
-    // Re-download and install with shouldQuit === false (e.g. macOS DMG): manifest must be cleared.
+    // Clear the manifest if the installer returns without requesting a quit.
     failLaunch = false
     launchShouldQuit = false
     const errSnap = resumeUpdater.snapshot()
