@@ -981,9 +981,19 @@ impl Workbench {
         was_synced: bool,
         in_turn: bool,
         prepended: bool,
-        thoughts: &[(String, String, bool)],
+        start: usize,
         cx: &mut Context<Self>,
     ) -> bool {
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        let Some(thoughts) = self
+            .host
+            .as_ref()
+            .and_then(|host| host.live_thoughts(id, session, start))
+        else {
+            return false;
+        };
         let handle = self.session_handle_for_insights(id);
         let row = self.thread_insights.entry_mut(id, handle.as_deref());
         let Some((anchor, text)) = detect_newly_finished_thought(
@@ -1977,7 +1987,7 @@ mod tests {
                 false,
                 false,
                 false,
-                &[("anc-old".into(), "Earlier thought.".into(), true)],
+                [("anc-old", "Earlier thought.", true)],
             ),
             None
         );
@@ -1989,9 +1999,9 @@ mod tests {
                 true,
                 true,
                 false,
-                &[
-                    ("anc-old".into(), "Earlier thought.".into(), true),
-                    ("anc-live".into(), "Streaming thought...".into(), false),
+                [
+                    ("anc-old", "Earlier thought.", true),
+                    ("anc-live", "Streaming thought...", false),
                 ],
             ),
             None
@@ -2004,14 +2014,30 @@ mod tests {
                 true,
                 true,
                 false,
-                &[
-                    ("anc-old".into(), "Earlier thought.".into(), true),
-                    ("anc-live".into(), "First finished thought.".into(), true),
-                    ("anc-latest".into(), "Newest finished thought.".into(), true),
+                [
+                    ("anc-old", "Earlier thought.", true),
+                    ("anc-live", "First finished thought.", true),
+                    ("anc-latest", "Newest finished thought.", true),
+                    ("anc-latest", "Duplicate anchor.", true),
+                    ("anc-empty", "  ", true),
                 ],
             ),
             Some(("anc-latest".into(), "Newest finished thought.".into()))
         );
+        assert!(seen.contains("anc-live") && seen.contains("anc-empty"));
+        // Finishing outside a turn records the anchor without scheduling a later translation.
+        assert_eq!(
+            detect_newly_finished_thought(
+                &mut seen,
+                &mut seeded,
+                true,
+                false,
+                false,
+                [("anc-idle", "While idle.", true)],
+            ),
+            None
+        );
+        assert!(seen.contains("anc-idle"));
         // Re-delivering the same anchors never fires again.
         assert_eq!(
             detect_newly_finished_thought(
@@ -2020,7 +2046,10 @@ mod tests {
                 true,
                 true,
                 false,
-                &[("anc-latest".into(), "Newest finished thought.".into(), true)],
+                [
+                    ("anc-latest", "Newest finished thought.", true),
+                    ("anc-idle", "While idle.", true),
+                ],
             ),
             None
         );

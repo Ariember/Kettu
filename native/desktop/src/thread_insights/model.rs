@@ -892,33 +892,27 @@ pub(super) struct WireTranslateThoughtReply {
 /// upstream `finishedThought`: initial load / older-page prepends seed the baseline
 /// without translating history, and when multiple thoughts finish in one batch only
 /// the newest one is returned.
-pub(crate) fn detect_newly_finished_thought(
+pub(crate) fn detect_newly_finished_thought<'a>(
     seen_anchors: &mut BTreeSet<String>,
     seeded: &mut bool,
     was_synced: bool,
     in_turn: bool,
     prepended: bool,
-    thoughts: &[(String, String, bool)],
+    thoughts: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
 ) -> Option<(String, String)> {
-    if !was_synced || prepended || !*seeded {
-        for (anchor, _, finished) in thoughts {
-            if *finished {
-                seen_anchors.insert(anchor.clone());
-            }
-        }
-        *seeded = true;
-        return None;
-    }
-    let mut newest: Option<(String, String)> = None;
+    let translate = *seeded && was_synced && in_turn && !prepended;
+    *seeded = true;
+    let mut newest = None;
     for (anchor, text, finished) in thoughts {
-        if !*finished {
+        if !finished || seen_anchors.contains(anchor) {
             continue;
         }
-        if seen_anchors.insert(anchor.clone()) && in_turn && !text.trim().is_empty() {
-            newest = Some((anchor.clone(), text.clone()));
+        seen_anchors.insert(anchor.to_owned());
+        if translate && !text.trim().is_empty() {
+            newest = Some((anchor, text));
         }
     }
-    newest
+    newest.map(|(anchor, text)| (anchor.to_owned(), text.to_owned()))
 }
 
 #[derive(Debug, Deserialize)]
