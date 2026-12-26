@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { rmSync, stat as statFile } from 'node:fs'
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import process from 'node:process'
@@ -9,9 +9,9 @@ import { buildHostKernel, publishHostKernel } from '../../host-kernel/build.mjs'
 const preview = fileURLToPath(new URL('.', import.meta.url))
 const output = join(preview, '../../../out/desktop-live')
 const root = join(preview, '../../..')
-const browserHost = join(root, 'native/browser-host')
-const mcpBridge = join(root, 'native/mcp-bridge')
-const kernel = join(root, 'native/host-kernel')
+const browserHost = 'native/browser-host'
+const mcpBridge = 'native/mcp-bridge'
+const kernel = 'native/host-kernel'
 const cache = join(output, 'dev-bundle')
 
 // Windows keeps loaded DLLs mapped through process.exit. Put only the immutable
@@ -22,15 +22,58 @@ async function prepareWindowsKernel(bundle) {
   await writeFile(join(bundle, 'kettu-host.cjs'), `module.exports = require('../../${name}')\n`)
 }
 
+// Read sibling directories concurrently and record links without descending into them.
+async function collectFiles(dir, files, recursive = true) {
+  const children = []
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const file = join(dir, entry.name)
+    if (!entry.isDirectory() || entry.name === 'node_modules') files.push(file)
+    else if (recursive) children.push(collectFiles(file, files))
+  }
+  await Promise.all(children)
+}
+
+// One promise for thousands of stat requests. Preserve the sorted order across callbacks.
+function fileMetadata(files) {
+  return new Promise((resolve, reject) => {
+    const results = new Array(files.length)
+    let remaining = files.length
+    if (!remaining) return resolve(results)
+    files.forEach((file, i) => {
+      statFile(file, (error, details) => {
+        if (error) return reject(error)
+        results[i] = details
+        if (--remaining === 0) resolve(results)
+      })
+    })
+  })
+}
+
 // Development builds bundle the services and lazy workers together. Invalidate
 // the whole set on edits, additions, removals or a dependency reinstall.
-async function fingerprint() {
-  const hash = createHash('sha256').update(process.version).update(process.execPath).update(root)
-  const files = ['package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'node_modules'].map((file) =>
-    join(root, file),
-  )
+export async function liveBundleFingerprint(base = root, target = process.env.CARGO_BUILD_TARGET) {
+  const hash = createHash('sha256').update(process.version).update(process.execPath).update(base)
+  // vite.live.config.mts embeds the selected web directory path at build time.
+  let web = 'out/web'
+  try {
+    await stat(join(base, web))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    web = 'out/desktop-web'
+  }
+  hash.update(JSON.stringify([process.platform, process.arch, target, web]))
+  const files = [
+    'package.json',
+    'pnpm-lock.yaml',
+    'tsconfig.json',
+    'node_modules',
+    'native/desktop/assets/tokens.css',
+    'native/bridge/version.json',
+    'tools/daemon/install.sh',
+    'tools/daemon/uninstall.sh',
+  ].map((file) => join(base, file))
   for (const dir of [browserHost, mcpBridge]) {
-    files.push(...['build.mjs', 'Cargo.toml', 'Cargo.lock'].map((name) => join(dir, name)))
+    files.push(...['build.mjs', 'Cargo.toml', 'Cargo.lock'].map((name) => join(base, dir, name)))
   }
   files.push(
     ...[
@@ -40,23 +83,24 @@ async function fingerprint() {
       'Cargo.lock',
       'rust-toolchain.toml',
       'LICENSE-Pinara',
-    ].map((name) => join(kernel, name)),
+    ].map((name) => join(base, kernel, name)),
   )
-  for (const dir of [
-    preview,
+  const directories = [
+    'native/desktop/preview',
     join(browserHost, 'src'),
     join(mcpBridge, 'src'),
     join(kernel, 'src'),
-    join(root, 'src'),
-    join(root, 'tools/build'),
-    join(root, 'patches'),
-  ]) {
-    const entries = await readdir(dir, { recursive: true, withFileTypes: true })
-    for (const entry of entries) {
-      if (!entry.isDirectory()) files.push(join(entry.parentPath, entry.name))
-    }
-  }
-  const metadata = await Promise.all(files.sort().map((file) => stat(file)))
+    'src',
+    'tools/build',
+    'patches',
+    'packages/plugin-api/template',
+  ]
+  await Promise.all([
+    ...directories.map((dir) => collectFiles(join(base, dir), files)),
+    // Plugin authoring embeds the API's top-level files alongside its starter template.
+    collectFiles(join(base, 'packages/plugin-api'), files, false),
+  ])
+  const metadata = await fileMetadata(files.sort())
   metadata.forEach(({ mtimeMs, ctimeMs, size }, i) => {
     hash.update(JSON.stringify([files[i], mtimeMs, ctimeMs, size]))
   })
@@ -104,7 +148,9 @@ export async function buildLiveHelpers(bundle, check = false) {
   const { buildNativeHelper } = await import('../../../tools/build/native-helper.mjs')
   const crates = check ? [mcpBridge] : [mcpBridge, browserHost]
   // A failed launcher can exit and remove its directory as soon as we return.
-  const builds = await Promise.allSettled(crates.map((crate) => buildNativeHelper(crate, bundle)))
+  const builds = await Promise.allSettled(
+    crates.map((crate) => buildNativeHelper(join(root, crate), bundle)),
+  )
   const failures = builds
     .filter((result) => result.status === 'rejected')
     .map((result) => result.reason)
@@ -124,7 +170,7 @@ export async function buildLiveBundle(check = false) {
       process.stderr.write('Live bundle cleanup failed.\n')
     }
   })
-  const key = check ? null : await fingerprint()
+  const key = check ? null : await liveBundleFingerprint()
   const bundle = join(outDir, 'bundle')
   const entry = pathToFileURL(join(bundle, check ? 'live-service.cjs' : 'live-host.cjs')).href
   if (key && (await reuse(outDir, key))) {
@@ -142,7 +188,7 @@ export async function buildLiveBundle(check = false) {
     }),
   ])
   await buildLiveHelpers(bundle, check)
-  if (key && key === (await fingerprint())) {
+  if (key && key === (await liveBundleFingerprint())) {
     const next = join(outDir, 'next')
     await cp(bundle, join(next, 'bundle'), { recursive: true })
     await writeFile(join(next, 'manifest.json'), await manifest(next, key))

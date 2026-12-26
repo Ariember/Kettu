@@ -1,17 +1,100 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { channel } from 'node:diagnostics_channel'
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
-import { buildLiveHelpers } from './live-service-build.mjs'
+import { buildLiveHelpers, liveBundleFingerprint } from './live-service-build.mjs'
 
 const run = promisify(execFile)
 const binary = (crate) => 'kettu-' + crate + (process.platform === 'win32' ? '.exe' : '')
 const cli = (crate) => join(import.meta.dirname, '../..', crate, 'build.mjs')
+
+test('live bundle reuse tracks build inputs, target and the selected web root', async (t) => {
+  const parent = await realpath(tmpdir())
+  const root = await mkdtemp(join(parent, 'kettu live inputs-'))
+  t.after(async () => {
+    assert.equal(dirname(await realpath(root)), parent)
+    await rm(root, { recursive: true, force: true, maxRetries: 3 })
+  })
+  async function put(name, text = 'initial') {
+    const file = join(root, name)
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, text)
+  }
+  const inputs = [
+    'src/agent-host/subdir/service.ts',
+    'native/desktop/assets/tokens.css',
+    'native/bridge/version.json',
+    'tools/daemon/install.sh',
+    'tools/daemon/uninstall.sh',
+    'packages/plugin-api/checks.mjs',
+    'packages/plugin-api/template/test/plugin.test.mjs',
+  ]
+  const ignored = [
+    'node_modules/.cache/tool/result',
+    'src/shared/node_modules/.bin/tool',
+    'packages/plugin-api/sample/index.js',
+    'unrelated/nested/source.ts',
+  ]
+  for (const file of [
+    ...inputs,
+    ...ignored,
+    'package.json',
+    'pnpm-lock.yaml',
+    'tsconfig.json',
+    'native/desktop/preview/live-host.ts',
+    'native/host-kernel/build.rs',
+    'native/host-kernel/rust-toolchain.toml',
+    'native/host-kernel/LICENSE-Pinara',
+    'tools/build/native-helper.mjs',
+    'patches/test.patch',
+  ]) {
+    await put(file)
+  }
+  for (const crate of ['browser-host', 'mcp-bridge', 'host-kernel']) {
+    for (const file of ['Cargo.toml', 'Cargo.lock', 'build.mjs', 'src/main.rs']) {
+      await put(join('native', crate, file))
+    }
+  }
+  await symlink(join(root, 'unrelated'), join(root, 'src/linked'), 'junction')
+  const key = (target = 'x86_64-pc-windows-msvc') => liveBundleFingerprint(root, target)
+  let previous = await key()
+  assert.notEqual(await key('aarch64-pc-windows-msvc'), previous)
+  for (const file of ignored) await put(file, 'not bundled')
+  assert.equal(await key(), previous)
+  await put('out/web/index.html')
+  const web = await key()
+  assert.notEqual(web, previous)
+  await put('out/web/extra.js')
+  assert.equal(await key(), web)
+
+  previous = web
+  for (const file of inputs) {
+    await put(file, 'changed contents')
+    const current = await key()
+    assert.notEqual(current, previous, file)
+    previous = current
+  }
+  await put('src/new-worker.ts')
+  assert.notEqual(await key(), previous)
+  await rm(join(root, 'src/new-worker.ts'))
+  assert.equal(await key(), previous)
+  await rm(join(root, 'native/bridge/version.json'))
+  await assert.rejects(key(), { code: 'ENOENT' })
+})
 
 test('live builds invoke Cargo directly and keep the service check free of the browser host', async () => {
   const parent = await realpath(tmpdir())
