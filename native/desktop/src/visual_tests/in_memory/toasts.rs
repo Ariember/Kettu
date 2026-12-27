@@ -38,6 +38,30 @@ fn notifications_center_over_chat_and_give_focus_back_without_stopping_a_turn() 
 }
 
 #[test]
+fn top_notices_clear_find_only_when_their_columns_overlap() {
+    for (zh, dark, width, overlap) in [(true, true, 840., true), (false, false, 1920., false)] {
+        let mut h = Harness::new(zh, dark, width, 740., vec![Message::User("Chat".into())]);
+        h.update(|app, window, cx| app.open_thread_find(window, cx));
+        h.draw();
+        let bar = bounds("thread-inpage-find-bar").unwrap();
+        h.update(|app, _, cx| app.notice("Copied", cx));
+        h.draw();
+        let card = bounds("toast-card-0").unwrap();
+        if overlap {
+            assert!(card.top() >= bar.bottom() + px(8.));
+        } else {
+            assert!(card.right() < bar.left());
+            assert!((card.top() - px(crate::layout::HEADER + 8.)).abs() <= px(1.));
+        }
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        assert!(bounds("thread-inpage-find-bar").is_err());
+        let card = bounds("toast-card-0").unwrap();
+        assert!((card.top() - px(crate::layout::HEADER + 8.)).abs() <= px(1.));
+    }
+}
+
+#[test]
 fn stacked_notices_pause_once_across_hover_and_window_visibility() {
     let mut h = Harness::new(false, true, 1100., 800., vec![]);
     h.update(|app, _, cx| {

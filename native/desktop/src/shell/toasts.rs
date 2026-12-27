@@ -336,7 +336,11 @@ impl Workbench {
         let Some(entry) = self.toasts.entries.remove(index) else {
             return;
         };
-        let slide = self.toasts.slide.filter(|s| s.id == entry.id);
+        // Dismissing a returning card must fade it out, not finish the snap-back to full opacity.
+        let slide = self
+            .toasts
+            .slide
+            .filter(|s| s.id == entry.id && s.to != gpui::Point::default());
         let bounds = slide.map_or_else(|| entry.bounds.get(), |slide| slide.bounds);
         let card = if (index == 0 || slide.is_some())
             && bounds.size.width > px(0.)
@@ -616,7 +620,15 @@ impl Workbench {
                 child: content,
             });
         }
-        let top = HEADER + 8.;
+        let mut top = HEADER + 8.;
+        if !blocked && let Some(bar) = self.thread_find_bounds() {
+            let center = left + width * 0.5;
+            let half = max_width * 0.5 + 8.;
+            if bar.left() < px(center + half) && bar.right() > px(center - half) {
+                let limit = window.viewport_size().height.as_f32() - 64.;
+                top = top.max((bar.bottom().as_f32() + 8.).min(limit));
+            }
+        }
         let mut area = row()
             .absolute()
             .top(px(top))

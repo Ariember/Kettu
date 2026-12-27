@@ -3,11 +3,11 @@
 //! Provides live match counting, Prev/Next/Close controls, exact occurrence scroll
 //! positioning, automatic unfolding of hidden code/tool blocks, and real-time
 //! text highlighting in the conversation body without closing on outside click.
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Entity, EntityInputHandler, Focusable as _, KeyDownEvent,
-    MouseButton, Subscription, Window, div, prelude::*, px,
+    AnyElement, Bounds, BoxShadow, Context, Entity, EntityInputHandler, Focusable as _,
+    KeyDownEvent, MouseButton, Pixels, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     input::{Enter, Escape, Input, InputEvent, InputState},
@@ -18,7 +18,7 @@ use crate::{
     Message, Page, Workbench,
     keys::{is_ime_preedit, matches_binding},
     session::Session,
-    ui::{Theme, col, icon, motion, row, test_target},
+    ui::{Theme, col, icon, motion, row},
 };
 
 use super::selection::FindMarks;
@@ -74,6 +74,7 @@ impl SessionStamp {
 #[derive(Default)]
 pub(crate) struct ThreadFind {
     open: bool,
+    panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     session_ix: Option<usize>,
     input: Option<Entity<InputState>>,
     input_sub: Option<Subscription>,
@@ -457,6 +458,7 @@ impl ThreadFind {
 
     pub(super) fn clear_state(&mut self) {
         self.open = false;
+        self.panel_bounds.set(None);
         self.query.clear();
         self.words = Arc::from([]);
         self.ready = false;
@@ -677,6 +679,14 @@ impl Workbench {
         self.page == Page::Chat && self.thread.find.is_open_for(self.active)
     }
 
+    pub(crate) fn thread_find_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.thread
+            .find
+            .panel_bounds
+            .get()
+            .filter(|_| self.is_thread_find_open())
+    }
+
     pub(crate) fn thread_find_input(&self) -> Option<&Entity<InputState>> {
         self.thread
             .find
@@ -748,6 +758,7 @@ impl Workbench {
         self.thread.find.open = true;
         self.thread.find.session_ix = Some(active);
         if switched_session {
+            self.thread.find.panel_bounds.set(None);
             self.thread.find.cursor = None;
             self.thread.find.reveal = None;
             self.thread.find.stamp = None;
@@ -1093,7 +1104,19 @@ impl Workbench {
                 })),
             );
 
-        let panel = test_target(col(), "thread-inpage-find-bar")
+        // Include the query hint and the actual pane origin in split conversations.
+        let bounds = self.thread.find.panel_bounds.clone();
+        let panel = col()
+            .on_children_prepainted(move |rects, window, _| {
+                let area = rects.iter().copied().reduce(|a, b| a.union(&b));
+                if bounds.replace(area) != area {
+                    window.request_animation_frame();
+                }
+                #[cfg(feature = "visual-tests")]
+                if let Some(rect) = rects.first() {
+                    crate::visual_tests::record_target("thread-inpage-find-bar", *rect);
+                }
+            })
             .absolute()
             .top(px(12.))
             .right(px(24.))
