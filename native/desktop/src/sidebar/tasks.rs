@@ -310,7 +310,7 @@ impl Workbench {
             .flex_shrink_0()
             .cursor_pointer()
             .focusable()
-            .tab_stop(true)
+            .tab_stop(false)
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .when_some(pill_bg, |el, bg| el.bg(bg))
             .hover(move |s| s.bg(chip))
@@ -330,7 +330,7 @@ impl Workbench {
         &self,
         params: TaskRowParams<'_>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> super::row_focus::Button {
         let t = self.theme;
         let task = params.task;
         let scope = params.scope;
@@ -420,8 +420,6 @@ impl Workbench {
             )))
             .flex_shrink_0()
             .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .text_color(row_fg)
             .when(is_selected, |el| el.bg(t.c("shell-select")))
@@ -523,6 +521,11 @@ impl Workbench {
                             ))
                         }),
                 )
+            })
+            .map(|button| {
+                self.sidebar
+                    .row_focus
+                    .row(button, super::FocusRow::Item, params.is_active, cx)
             })
     }
 

@@ -18,7 +18,7 @@ use gpui_component::input::{Input, InputState};
 const MAX_EXPANDED_CHATS: usize = 6;
 const MAX_FOLDED_AVATARS: usize = 4;
 const MAX_IDLE_STACK_AVATARS: usize = 3;
-const BOT_HEAD_MENU_KEY: &str = "__kettu_bot_head_menu__";
+pub(super) const BOT_HEAD_MENU_KEY: &str = "__kettu_bot_head_menu__";
 
 pub(super) fn show_group(live: bool, loaded: bool, failed: bool) -> bool {
     live && (loaded || failed)
@@ -119,6 +119,7 @@ impl Workbench {
             .child(
                 row()
                     .id("live-bot-toggle")
+                    .role(Role::Button)
                     .aria_label(title)
                     .aria_expanded(open)
                     .flex_1()
@@ -126,8 +127,6 @@ impl Workbench {
                     .h_full()
                     .gap(px(4.))
                     .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.live_bots.sidebar_menu_bot = None;
@@ -171,7 +170,15 @@ impl Workbench {
                             t,
                         ))
                     })
-                    .when(!open && total_count > 0, |el| el.child(folded_avatars)),
+                    .when(!open && total_count > 0, |el| el.child(folded_avatars))
+                    .map(|button| {
+                        self.sidebar.row_focus.row(
+                            button,
+                            super::FocusRow::Bots,
+                            active && !open,
+                            cx,
+                        )
+                    }),
             )
             .when(!bots.is_empty() && hovered, |el| {
                 el.child(
@@ -186,6 +193,7 @@ impl Workbench {
                         t.c("shell-chip"),
                         t,
                     )
+                    .tab_stop(false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar.compact_bots = !this.sidebar.compact_bots;
                         cx.notify();
@@ -204,6 +212,7 @@ impl Workbench {
                     t.c("shell-chip"),
                     t,
                 )
+                .tab_stop(false)
                 .when(head_menu_open, |el| el.bg(t.c("shell-chip")))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.live_bots.bot_groups.close_menus();
@@ -228,6 +237,7 @@ impl Workbench {
                     t.c("shell-chip"),
                     t,
                 )
+                .tab_stop(false)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.sidebar.close_popups();
                     this.live_bots.sidebar_menu_bot = None;
@@ -297,8 +307,9 @@ impl Workbench {
             scroller = scroller.child(head_menu);
             *child_ix += 1;
         }
+        let sidebar_row_focus = &self.sidebar.row_focus;
         if let Some(body) =
-            crate::ui::sidebar_fold("live-bot-group-body", open, t, window, cx, |window, cx| {
+            sidebar_row_focus.fold("live-bot-group-body", open, t, window, cx, |window, cx| {
                 let mut list = col().w_full();
                 if bots.is_empty() && self.live_bots.error.is_some() {
                     list = list.child(
@@ -632,8 +643,6 @@ impl Workbench {
                             .h_full()
                             .gap(px(4.))
                             .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
                             .focus_visible(|s| s.bg(t.c("control-on-tint")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.sidebar.close_popups();
@@ -673,6 +682,14 @@ impl Workbench {
                                         .text_color(t.c("shell-faint"))
                                         .child(t.tr("Saving…", "保存中…")),
                                 )
+                            })
+                            .map(|button| {
+                                self.sidebar.row_focus.row(
+                                    button,
+                                    super::FocusRow::BotGroup(group.id.clone()),
+                                    false,
+                                    cx,
+                                )
                             }),
                     )
                     .when(!group_open && (has_waiting || has_running), |el| {
@@ -694,6 +711,7 @@ impl Workbench {
                             t.c("shell-chip"),
                             t,
                         )
+                        .tab_stop(false)
                         .when(group_menu_open, |b| b.bg(t.c("shell-chip")))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.live_bots.sidebar_menu_bot = None;
@@ -813,7 +831,7 @@ impl Workbench {
 
         let start_ix = *bot_row_ix;
         *bot_row_ix += group_bots.len();
-        if let Some(group_body) = crate::ui::sidebar_fold(
+        if let Some(group_body) = self.sidebar.row_focus.fold(
             SharedString::from(format!("live-bot-group-items:{}", group.id)),
             group_open,
             t,
@@ -933,15 +951,18 @@ impl Workbench {
             )
             .child(
                 row()
-                    .id(("live-sidebar-bot-detail", index))
+                    .id(SharedString::from(format!(
+                        "live-sidebar-bot-detail:{}",
+                        bot.id
+                    )))
+                    .role(Role::Button)
                     .aria_label(bot.name.clone())
+                    .when(has_multiple_chats, |button| button.aria_expanded(expanded))
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .gap(px(8.))
                     .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.sidebar.close_popups();
@@ -984,7 +1005,15 @@ impl Workbench {
                                         .child(subtitle),
                                 )
                             }),
-                    ),
+                    )
+                    .map(|button| {
+                        self.sidebar.row_focus.row(
+                            button,
+                            super::FocusRow::Bot(bot.id.clone()),
+                            selected && !expanded,
+                            cx,
+                        )
+                    }),
             )
             .when(needs_total > 0, |el| {
                 el.child(div().size(px(6.)).rounded_full().bg(t.c("warning")))
@@ -1028,6 +1057,7 @@ impl Workbench {
                     t.c("shell-chip"),
                     t,
                 )
+                .tab_stop(false)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.live_bots.bot_groups.close_menus();
                     if this.live_bots.sidebar_menu_bot.as_deref() == Some(menu_id.as_str()) {
@@ -1051,6 +1081,7 @@ impl Workbench {
                         t.c("shell-chip"),
                         t,
                     )
+                    .tab_stop(false)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.sidebar.close_popups();
                         this.live_bots.sidebar_menu_bot = None;
@@ -1313,7 +1344,13 @@ impl Workbench {
                         .when(!chat_sel, |el| el.hover(|s| s.bg(t.c("shell-hover"))))
                         .child(
                             row()
-                                .id(("live-sidebar-bot-subchat-open", row_idx))
+                                .id(SharedString::from(format!(
+                                    "live-sidebar-bot-subchat-open:{}:{}",
+                                    bot.id, chat.id
+                                )))
+                                .role(Role::Button)
+                                .aria_label(chat_title.clone())
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
@@ -1343,7 +1380,15 @@ impl Workbench {
                                             t.c("shell-muted")
                                         })
                                         .child(chat_title.clone()),
-                                ),
+                                )
+                                .map(|button| {
+                                    self.sidebar.row_focus.row(
+                                        button,
+                                        super::FocusRow::BotChat(bot.id.clone(), chat.id.clone()),
+                                        chat_sel,
+                                        cx,
+                                    )
+                                }),
                         )
                         .child(
                             icon_btn(
@@ -1357,6 +1402,7 @@ impl Workbench {
                                 t.c("shell-chip"),
                                 t,
                             )
+                            .tab_stop(false)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     let key = (bid_cm.clone(), cid_cm.clone());

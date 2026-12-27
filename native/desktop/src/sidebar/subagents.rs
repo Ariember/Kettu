@@ -150,7 +150,7 @@ impl Workbench {
             .text_color(t.c("text-secondary"))
             .cursor_pointer()
             .focusable()
-            .tab_stop(true)
+            .tab_stop(false)
             .focus_visible(|s| s.border_color(t.c("focus")))
             .hover(|s| s.bg(t.c("bg-selected")))
             .on_hover(cx.listener(move |this, &over: &bool, window, cx| {

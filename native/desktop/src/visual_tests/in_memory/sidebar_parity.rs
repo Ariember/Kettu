@@ -1,6 +1,7 @@
 use super::{CASES, Harness, bounds};
 use crate::{
     Message, Session,
+    actions::Overlay,
     sidebar::selection::{PinScope, session_pin_scope},
 };
 use gpui::{MouseButton, point, px};
@@ -53,6 +54,110 @@ fn hover_pin(h: &mut Harness) {
     let button = bounds("sidebar-pin-0").unwrap();
     h.window.simulate_mouse_move(button.center());
     h.draw();
+}
+
+fn press(h: &mut Harness, key: &str) {
+    h.window.simulate_keystroke(key);
+    h.draw();
+}
+
+#[test]
+fn sidebar_arrows_move_one_tab_stop_without_opening_or_renaming_the_wrong_session() {
+    for activity_sidebar in [false, true] {
+        let mut h = project(activity_sidebar, !activity_sidebar, 1280., 820.);
+        h.update(|app, _, cx| {
+            app.settings.activity_sidebar = activity_sidebar;
+            app.sessions.push(Session::new(
+                "example".into(),
+                "Second",
+                "CodexMark",
+                vec![Message::User("Continue".into())],
+            ));
+            cx.notify();
+        });
+        h.draw();
+        click(&mut h, "folder-btn:example");
+        h.read(|app, _| assert!(app.visible_sidebar_sessions().is_empty()));
+        let folder = h.update(|_, window, cx| window.focused(cx).unwrap());
+        press(&mut h, "right");
+        h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [0, 1]));
+        press(&mut h, "down");
+        let first = h.update(|_, window, cx| window.focused(cx).unwrap());
+        assert_ne!(first, folder);
+        press(&mut h, "down");
+        press(&mut h, "down");
+        h.update(|app, window, cx| {
+            assert_eq!(app.active, 0);
+            let second = window.focused(cx).unwrap();
+            assert_ne!(second, first);
+            assert!(second.tab_stop);
+            window.focus_prev(cx);
+            assert!(!first.is_focused(window) && !folder.is_focused(window));
+            window.focus_next(cx);
+            assert!(second.is_focused(window));
+        });
+        press(&mut h, "up");
+        press(&mut h, "up");
+        h.update(|_, window, _| assert!(folder.is_focused(window)));
+        press(&mut h, "left");
+        h.read(|app, _| assert!(app.visible_sidebar_sessions().is_empty()));
+        press(&mut h, "shift-f10");
+        h.read(|app, _| assert!(app.sidebar.has_popup()));
+        press(&mut h, "escape");
+        press(&mut h, "right");
+        press(&mut h, "end");
+        press(&mut h, "f2");
+        h.read(|app, _| {
+            assert_eq!(app.overlay, Some(Overlay::Rename(1, false)));
+            assert_eq!(app.active, 0);
+        });
+        press(&mut h, "home");
+        h.window.simulate_input("Edited ");
+        h.draw();
+        press(&mut h, "enter");
+        h.read(|app, _| assert_eq!(app.sessions[1].title, "Edited Second"));
+    }
+}
+
+#[test]
+fn sidebar_home_and_end_reveal_the_focused_nested_row() {
+    let mut h = project(true, true, 680., 640.);
+    h.update(|app, _, cx| {
+        for _ in 1..=30 {
+            let mut session = Session::new(
+                "example".into(),
+                "Review",
+                "CodexMark",
+                vec![Message::User("Running".into())],
+            );
+            session.running = true;
+            app.sessions.push(session);
+        }
+        cx.notify();
+    });
+    h.draw();
+    click(&mut h, "folder-btn:example");
+    press(&mut h, "right");
+    press(&mut h, "end");
+    h.read(|app, _| {
+        let scroll = &app.sidebar.scroll_handle;
+        assert!(scroll.offset().y < px(0.));
+        assert!(
+            scroll
+                .bounds()
+                .contains(&bounds("sidebar-session-30").unwrap().center())
+        );
+        assert_eq!(app.active, 0);
+    });
+    press(&mut h, "home");
+    h.read(|app, _| {
+        assert!(
+            app.sidebar
+                .scroll_handle
+                .bounds()
+                .contains(&bounds("folder-btn:example").unwrap().center())
+        )
+    });
 }
 
 #[test]
@@ -120,6 +225,7 @@ fn hovering_pin_never_claims_editor_keys_or_focus() {
     });
     h.window.simulate_keystroke("escape");
     h.draw();
+    hover_pin(&mut h);
     click(&mut h, "sidebar-pin-0");
     h.window.simulate_keystroke("down");
     h.window.simulate_keystroke("enter");

@@ -14,6 +14,7 @@ pub(crate) mod projects;
 mod projects_menu;
 pub(crate) mod reorder;
 mod reveal;
+mod row_focus;
 pub(crate) mod rows;
 pub(crate) mod selection;
 mod session_card;
@@ -21,6 +22,7 @@ mod subagents;
 pub(crate) mod tasks;
 mod toolbar;
 pub(crate) use navigation::step_in_order;
+use row_focus::Kind as FocusRow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -461,6 +463,7 @@ pub(crate) struct SidebarState {
     popup: Option<SidebarPopup>,
     pending_scroll_active: Cell<bool>,
     reveal: reveal::Reveal,
+    row_focus: row_focus::RowFocus,
     toolbar_fold_count: Cell<Option<usize>>,
     hierarchy: RefCell<children::SessionHierarchy>,
     visible_split: RefCell<Vec<usize>>,
@@ -527,6 +530,7 @@ impl Default for SidebarState {
             popup: None,
             pending_scroll_active: Cell::new(false),
             reveal: Default::default(),
+            row_focus: Default::default(),
             toolbar_fold_count: Cell::new(None),
             hierarchy: RefCell::new(children::SessionHierarchy::default()),
             visible_split: Default::default(),
@@ -1571,6 +1575,13 @@ impl Workbench {
         let remote_workspace = self.is_remote_workspace();
 
         // Cached frames reuse the previous sidebar, including its preview.
+        self.sidebar.row_focus.begin(
+            window,
+            &self.sidebar.scroll_handle,
+            self.settings
+                .activity_sidebar
+                .then_some(&self.sidebar.bots_scroll_handle),
+        );
         self.sidebar.session_card.rendered.set(false);
         self.schedule_live_reminders_initial_load(window, cx);
         let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
@@ -1699,6 +1710,7 @@ impl Workbench {
         if self.settings.activity_sidebar {
             return col()
                 .id("sidebar-root")
+                .on_key_down(cx.listener(Self::sidebar_row_key))
                 .size_full()
                 .bg(t.c("bg-sidebar"))
                 .children(self.settings.theme_background("sidebar", t, 0.))
@@ -1897,6 +1909,7 @@ impl Workbench {
 
         col()
             .id("sidebar-root")
+            .on_key_down(cx.listener(Self::sidebar_row_key))
             .size_full()
             .pb(m.snap(8.0))
             .bg(t.c("bg-sidebar"))
@@ -2318,13 +2331,13 @@ impl Workbench {
                     .child(
                         row()
                             .id("section-bots-toggle")
+                            .role(Role::Button)
+                            .aria_label(t.tr("Bots", "Bot"))
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .gap(px(2.))
                             .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
                             .focus_visible(|s| s.bg(t.c("control-on-tint")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sidebar.close_popups();
@@ -2343,6 +2356,11 @@ impl Workbench {
                             )
                             .when(bots_hovered, |el| {
                                 el.child(icon("ArrowRight01Icon", 12., t.c("shell-faint")))
+                            })
+                            .map(|button| {
+                                self.sidebar
+                                    .row_focus
+                                    .row(button, FocusRow::Item, bots_active, cx)
                             }),
                     )
                     .child(
@@ -2357,6 +2375,7 @@ impl Workbench {
                             chip,
                             t,
                         )
+                        .tab_stop(false)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sidebar.close_popups();
                             this.navigate(Page::Bots, window, cx);
@@ -2497,8 +2516,6 @@ impl Workbench {
                             .h_full()
                             .gap(px(2.))
                             .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
                             .focus_visible(|s| s.bg(t.c("control-on-tint")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar.pinned_collapsed = !this.sidebar.pinned_collapsed;
@@ -2535,6 +2552,11 @@ impl Workbench {
                                     t.c("shell-faint"),
                                     t,
                                 ))
+                            })
+                            .map(|button| {
+                                self.sidebar
+                                    .row_focus
+                                    .row(button, FocusRow::Pinned, false, cx)
                             }),
                     )
                     .when(
@@ -2572,6 +2594,7 @@ impl Workbench {
                                     chip,
                                     t,
                                 )
+                                .tab_stop(false)
                                 .when(sort_active, |b| b.bg(t.c("shell-select")))
                                 .on_click(cx.listener(
                                     |this, ev: &ClickEvent, _, cx| {
@@ -2609,7 +2632,7 @@ impl Workbench {
             *child_ix += 1;
 
             let pinned_target_ix = *child_ix;
-            if let Some(body) = crate::ui::sidebar_fold(
+            if let Some(body) = self.sidebar.row_focus.fold(
                 "section-pinned-body",
                 pinned_open,
                 t,
@@ -2852,7 +2875,7 @@ impl Workbench {
 
         if has_children {
             let kids_target_ix = *child_ix;
-            if let Some(body) = crate::ui::sidebar_fold(
+            if let Some(body) = self.sidebar.row_focus.fold(
                 SharedString::from(format!("sess-kids:{scope}:{idx}")),
                 expanded,
                 self.theme,
@@ -2992,8 +3015,6 @@ impl Workbench {
                         .gap(m.snap(8.0))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
                         .focus_visible(|s| s.bg(t.c("control-on-tint")))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.sidebar.close_popups();
@@ -3033,7 +3054,8 @@ impl Workbench {
                                 t.c("shell-faint"),
                                 t,
                             )))
-                        }),
+                        })
+                        .map(|button| self.sidebar.row_focus.row(button, FocusRow::Project(project_key.to_owned()), false, cx)),
                 )
                 .when(m.compact_tools && !open && !stats.is_empty(), |el| {
                     el.child(self.render_collapsed_stats_indicator(
@@ -3060,6 +3082,7 @@ impl Workbench {
                                     chip,
                                     t,
                                 )
+                                .tab_stop(false)
                                 .when(menu_open, |b| b.bg(chip))
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                     let same = matches!(
@@ -3093,6 +3116,7 @@ impl Workbench {
                                     chip,
                                     t,
                                 )
+                                .tab_stop(false)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.sidebar.close_popups();
                                     let arg = (!p_add.trim().is_empty()).then(|| p_add.clone());
@@ -3120,7 +3144,7 @@ impl Workbench {
 
         let folder_target_ix = drag_target_ix.unwrap_or(*child_ix);
         if (folder.live_project.is_some() || !folder.sessions.is_empty())
-            && let Some(body) = crate::ui::sidebar_fold(
+            && let Some(body) = self.sidebar.row_focus.fold(
                 SharedString::from(format!("folder-body:{project_key}")),
                 open,
                 t,
@@ -3230,8 +3254,6 @@ impl Workbench {
                                     )))
                                     .flex_shrink_0()
                                     .cursor_pointer()
-                                    .focusable()
-                                    .tab_stop(true)
                                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                                     .text_color(t.c("shell-muted"))
                                     .hover(|s| s.text_color(t.c("shell-ink")))
@@ -3252,7 +3274,15 @@ impl Workbench {
                                         }
                                         cx.notify();
                                     }))
-                                    .child(div().min_w_0().truncate().child(more_label)),
+                                    .child(div().min_w_0().truncate().child(more_label))
+                                    .map(|button| {
+                                        self.sidebar.row_focus.row(
+                                            button,
+                                            FocusRow::Item,
+                                            false,
+                                            cx,
+                                        )
+                                    }),
                             );
                         }
                     }
@@ -3362,6 +3392,7 @@ impl Workbench {
             })
             .flatten();
         let picked = self.is_session_selected(index);
+        let front = active;
         let active = active || picked || completed_picked;
         let menu_open = self.pin_open((index, scope))
             || matches!(self.overlay, Some(Overlay::Session(id, _)) if id == index)
@@ -3676,7 +3707,7 @@ impl Workbench {
                         .justify_center()
                         .cursor_pointer()
                         .focusable()
-                        .tab_stop(true)
+                        .tab_stop(false)
                         .focus_visible(|s| s.bg(t.c("control-on-tint")))
                         .hover(move |s| s.bg(chip))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3792,8 +3823,6 @@ impl Workbench {
                     .justify_center()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if !renaming {
@@ -3873,6 +3902,11 @@ impl Workbench {
                                 .text_color(t.c("shell-faint"))
                                 .child(sub),
                         )
+                    })
+                    .map(|button| {
+                        self.sidebar
+                            .row_focus
+                            .row(button, FocusRow::Item, front, cx)
                     }),
             )
             .when_some(
@@ -3929,7 +3963,7 @@ impl Workbench {
                         .flex_shrink_0()
                         .cursor_pointer()
                         .focusable()
-                        .tab_stop(true)
+                        .tab_stop(false)
                         .focus_visible(|s| s.bg(t.c("control-on-tint")))
                         .text_size(m.text(11.5))
                         .text_color(t.c("shell-faint"))

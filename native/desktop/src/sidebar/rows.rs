@@ -852,7 +852,7 @@ pub(crate) fn render_session_pr_badge(
             .flex_shrink_0()
             .cursor_pointer()
             .focusable()
-            .tab_stop(true)
+            .tab_stop(false)
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .hover(move |s| s.bg(chip))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -949,7 +949,7 @@ pub(crate) fn render_session_reminder_badge(
         .flex_shrink_0()
         .cursor_pointer()
         .focusable()
-        .tab_stop(true)
+        .tab_stop(false)
         .focus_visible(|s| s.bg(t.c("control-on-tint")))
         .hover(move |s| s.bg(chip))
         .on_click(cx.listener(move |this, _, window, cx| {

@@ -2133,8 +2133,6 @@ impl Workbench {
                                 .h_full()
                                 .gap(px(2.))
                                 .cursor_pointer()
-                                .focusable()
-                                .tab_stop(true)
                                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_sidebar_popups(cx);
@@ -2159,7 +2157,15 @@ impl Workbench {
                                             t.c("shell-muted")
                                         })
                                         .child(t.tr("Bots", "Bot")),
-                                ),
+                                )
+                                .map(|button| {
+                                    self.sidebar.row_focus.row(
+                                        button,
+                                        super::FocusRow::Fixed,
+                                        bots_active,
+                                        cx,
+                                    )
+                                }),
                         )
                         .child(
                             icon_btn(
@@ -2173,6 +2179,7 @@ impl Workbench {
                                 chip,
                                 t,
                             )
+                            .tab_stop(false)
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.close_sidebar_popups(cx);
@@ -2280,8 +2287,6 @@ impl Workbench {
                     .h_full()
                     .gap(px(2.))
                     .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar.activity_projects_collapsed =
@@ -2334,6 +2339,11 @@ impl Workbench {
                                 .text_color(t.c("shell-faint"))
                                 .child(project_count.to_string()),
                         )
+                    })
+                    .map(|button| {
+                        self.sidebar
+                            .row_focus
+                            .row(button, super::FocusRow::Fixed, false, cx)
                     }),
             )
             .when(

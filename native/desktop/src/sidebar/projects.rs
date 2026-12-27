@@ -1355,8 +1355,6 @@ impl Workbench {
                             .h_full()
                             .gap(px(4.))
                             .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
                             .focus_visible(|s| s.bg(t.c("control-on-tint")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.sidebar.close_popups();
@@ -1398,6 +1396,14 @@ impl Workbench {
                                         .text_color(t.c("shell-faint"))
                                         .child(t.tr("Saving…", "保存中…")),
                                 )
+                            })
+                            .map(|button| {
+                                self.sidebar.row_focus.row(
+                                    button,
+                                    super::FocusRow::Group(group.id.clone()),
+                                    false,
+                                    cx,
+                                )
                             }),
                     )
                     .when(!open && !show_tools && !group_stats.is_empty(), |el| {
@@ -1419,6 +1425,7 @@ impl Workbench {
                                 chip,
                                 t,
                             )
+                            .tab_stop(false)
                             .when(menu_open, |b| b.bg(chip))
                             .on_click(cx.listener(
                                 move |this, ev: &ClickEvent, _, cx| {
@@ -1445,7 +1452,7 @@ impl Workbench {
         }
 
         let target_ix = *child_ix;
-        if let Some(body) = crate::ui::sidebar_fold(
+        if let Some(body) = self.sidebar.row_focus.fold(
             SharedString::from(format!("group-body:{}", group.id)),
             open,
             t,

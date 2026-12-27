@@ -55,6 +55,7 @@ impl Workbench {
                 t.c("shell-chip"),
                 t,
             )
+            .tab_stop(false)
         };
         row()
             .ml_auto()
