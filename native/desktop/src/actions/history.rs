@@ -10,8 +10,12 @@ use crate::{
     sidebar,
     ui::Theme,
 };
-use gpui::{Context, ScrollHandle, Task, Window};
-use std::time::{Duration, Instant};
+use gpui::{Context, Pixels, Point, ScrollHandle, Task, WeakFocusHandle, Window};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 const LIMIT: usize = 50;
 const MENU_LIMIT: usize = 12;
@@ -71,7 +75,10 @@ pub(crate) struct History {
     forward: Vec<Step>,
     pub cursor: Option<usize>,
     pub scroll: ScrollHandle,
+    anchors: [Rc<Cell<Option<Point<Pixels>>>>; 2],
+    pub(super) origin: Option<WeakFocusHandle>,
     hold: Option<Task<()>>,
+    held: bool,
     restoring: bool,
     landing: Option<(Page, SubPage)>,
 }
@@ -251,6 +258,14 @@ impl History {
     pub(crate) fn cancel_hold(&mut self) {
         self.hold = None;
     }
+
+    pub(crate) fn anchor(&self, back: bool) -> Rc<Cell<Option<Point<Pixels>>>> {
+        self.anchors[usize::from(back)].clone()
+    }
+
+    pub(crate) fn take_held(&mut self) -> bool {
+        std::mem::take(&mut self.held)
+    }
 }
 
 fn ago(elapsed: Duration, t: Theme) -> String {
@@ -333,6 +348,38 @@ impl Workbench {
             .any(|step| self.can_show_place(&step.place))
     }
 
+    pub(crate) fn history_destination(&self, back: bool) -> Option<String> {
+        let steps = if back {
+            &self.history.back
+        } else {
+            &self.history.forward
+        };
+        let step = steps
+            .iter()
+            .rev()
+            .find(|step| self.can_show_place(&step.place))?;
+        self.history_presentation(&step.place, step.title_hint.as_deref())
+            .map(|(title, _)| title)
+    }
+
+    fn history_presentation(
+        &self,
+        place: &Place,
+        hint: Option<&str>,
+    ) -> Option<(String, &'static str)> {
+        let session = self.sessions.get(place.session)?;
+        let title = (!session.messages.is_empty()).then_some(session.title.as_str());
+        let detail = place.detail.as_ref().and_then(|d| self.detail_title(d));
+        Some(place_presentation(
+            place,
+            title,
+            session.agent,
+            detail.as_deref(),
+            hint,
+            self.theme,
+        ))
+    }
+
     pub(crate) fn go_to_history(
         &mut self,
         offset: i32,
@@ -376,6 +423,15 @@ impl Workbench {
     }
 
     pub(crate) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.overlay,
+            Some(Overlay::History | Overlay::HistoryMenu(..))
+        ) {
+            self.history.origin = window
+                .focused(cx)
+                .filter(|_| !self.layout.drawer && !self.sidebar.peek.visible())
+                .map(|handle| handle.downgrade());
+        }
         self.sidebar.close_popups();
         self.history.cancel_hold();
         self.history.reset_cursor();
@@ -383,14 +439,31 @@ impl Workbench {
     }
 
     pub(crate) fn history_menu(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(anchor) = self.history.anchor(back).get() else {
+            return;
+        };
+        let enabled = if back {
+            self.can_back()
+        } else {
+            self.can_forward()
+        };
+        if self.overlay.is_some() || !enabled {
+            return;
+        }
+        self.history.origin = window
+            .focused(cx)
+            .filter(|_| !self.layout.drawer && !self.sidebar.peek.visible())
+            .map(|handle| handle.downgrade());
         self.sidebar.close_popups();
+        self.history.cancel_hold();
         self.history.reset_cursor();
-        self.overlay = Some(Overlay::HistoryMenu(back, window.mouse_position()));
+        self.overlay = Some(Overlay::HistoryMenu(back, anchor));
         self.focus.focus(window, cx);
         cx.notify();
     }
 
     pub(crate) fn hold_history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.held = false;
         self.history.hold = Some(cx.spawn_in(window, async move |view, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(450))
@@ -399,6 +472,7 @@ impl Workbench {
                 if let Some(view) = view.upgrade() {
                     view.update(cx, |this, cx| {
                         if this.overlay.is_none() {
+                            this.history.held = true;
                             this.history_menu(back, window, cx);
                         }
                     });
@@ -415,18 +489,7 @@ impl Workbench {
                 if offset != 0 && !self.can_show_place(place) {
                     return None;
                 }
-                let session = self.sessions.get(place.session)?;
-                let session_title =
-                    (!session.messages.is_empty()).then_some(session.title.as_str());
-                let detail_live_title = place.detail.as_ref().and_then(|d| self.detail_title(d));
-                let (title, icon) = place_presentation(
-                    place,
-                    session_title,
-                    session.agent,
-                    detail_live_title.as_deref(),
-                    title_hint,
-                    t,
-                );
+                let (title, icon) = self.history_presentation(place, title_hint)?;
                 if !filter.is_empty() && !title.to_lowercase().contains(&filter) {
                     return None;
                 }

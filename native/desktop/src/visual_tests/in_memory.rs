@@ -4,6 +4,7 @@ mod artifacts;
 mod composer;
 mod composer_parity;
 mod header;
+mod history;
 mod layout;
 mod onboarding;
 mod outline;

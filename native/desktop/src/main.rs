@@ -442,6 +442,9 @@ impl Workbench {
                 InputEvent::Change => {
                     if this.overlay == Some(actions::Overlay::History) {
                         this.history.reset_cursor();
+                        if !input.read(cx).value().trim().is_empty() {
+                            this.history.cursor = Some(0);
+                        }
                     }
                     cx.notify();
                 }

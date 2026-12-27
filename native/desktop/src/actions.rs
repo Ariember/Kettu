@@ -488,6 +488,17 @@ impl Workbench {
             return;
         }
         let closing_settings = self.overlay == Some(Overlay::Settings);
+        let history_origin = if matches!(
+            self.overlay,
+            Some(Overlay::History | Overlay::HistoryMenu(..))
+        ) {
+            self.history
+                .origin
+                .take()
+                .and_then(|handle| handle.upgrade())
+        } else {
+            None
+        };
         if closing_settings && self.dismiss_report_dialog(window, cx) {
             return;
         }
@@ -534,7 +545,11 @@ impl Workbench {
         self.sidebar.peek.clear();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
-        self.focus_page(window, cx);
+        if let Some(origin) = history_origin {
+            origin.focus(window, cx);
+        } else {
+            self.focus_page(window, cx);
+        }
         if closing_settings && self.live.is_some() {
             self.sync_live_settings(cx);
         }

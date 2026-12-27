@@ -64,7 +64,9 @@ impl Workbench {
                     }),
                 )
             });
-        let shade = if matches!(overlay, Overlay::Find(Mode::Global)) {
+        let shade = if overlay == Overlay::History {
+            crate::ui::motion::enter(shade, "history-scrim", (0., 0.), 160, t)
+        } else if matches!(overlay, Overlay::Find(Mode::Global)) {
             crate::ui::motion::enter(shade, "global-search-scrim", (0., 0.), 200, t)
         } else {
             shade.into_any_element()

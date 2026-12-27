@@ -1401,77 +1401,6 @@ impl Workbench {
                 )
             });
 
-        let history_btn = |id: &'static str,
-                           glyph: &'static str,
-                           label: &'static str,
-                           enabled: bool,
-                           back: bool| {
-            row()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label)
-                .w(px(24.))
-                .h(px(28.))
-                .rounded(px(8.))
-                .justify_center()
-                .flex_shrink_0()
-                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(move |s| s.bg(t.c("control-on-tint")))
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.history_menu(back, window, cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.hold_history(back, window, cx);
-                            }),
-                        )
-                        .capture_any_mouse_up(cx.listener(
-                            |this, event: &gpui::MouseUpEvent, _, _| {
-                                if event.button == MouseButton::Left {
-                                    this.history.cancel_hold();
-                                }
-                            },
-                        ))
-                        .on_hover(cx.listener(|this, over: &bool, _, _| {
-                            if !*over {
-                                this.history.cancel_hold();
-                            }
-                        }))
-                        .on_key_down(cx.listener(
-                            move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                if matches!(event.keystroke.key.as_str(), "up" | "down") {
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                    this.history_menu(back, window, cx);
-                                }
-                            },
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if matches!(this.overlay, Some(Overlay::HistoryMenu(..))) {
-                                return;
-                            }
-                            this.sidebar.close_popups();
-                            if back {
-                                this.back(window, cx);
-                            } else {
-                                this.forward(window, cx);
-                            }
-                        }))
-                })
-                .when(!enabled, |el| el.opacity(0.38))
-                .child(icon(glyph, 18., muted))
-        };
-
         row()
             .id("sidebar-corner")
             .on_hover(cx.listener(|this, &over, _, cx| this.hover_sidebar_region(true, over, cx)))
@@ -1482,20 +1411,8 @@ impl Workbench {
                     .toolbar
                     .visible(crate::settings::ToolbarItem::History),
                 |el| {
-                    el.child(history_btn(
-                        "corner-history-back",
-                        "ArrowLeft01Icon",
-                        t.tr("Back", "后退"),
-                        self.can_back(),
-                        true,
-                    ))
-                    .child(history_btn(
-                        "corner-history-forward",
-                        "ArrowRight01Icon",
-                        t.tr("Forward", "前进"),
-                        self.can_forward(),
-                        false,
-                    ))
+                    el.child(self.history_button(true, cx))
+                        .child(self.history_button(false, cx))
                 },
             )
             .children(
