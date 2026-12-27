@@ -210,7 +210,12 @@ describe("a Bot's work that goes on on another computer (#10479)", () => {
       archivedAt: null,
     }
     await h.restart(async () => {
-      await new BotStorage(h.folder, () => {}).saveRequests([request])
+      const storage = new BotStorage(h.folder, () => {})
+      try {
+        expect(await storage.saveRequests([request])).toBe(true)
+      } finally {
+        await storage.close()
+      }
     })
     const work = async () => {
       const { requests } = await h.window().request('bots.list', undefined)

@@ -90,7 +90,12 @@ it('keeps archived Bot work of any age until the user deletes it', async () => {
     endedAt: archivedAt,
     archivedAt,
   }
-  await new BotStorage(dir, () => {}).saveRequests([request])
+  const storage = new BotStorage(dir, () => {})
+  try {
+    expect(await storage.saveRequests([request])).toBe(true)
+  } finally {
+    await storage.close()
+  }
 
   vi.useFakeTimers({
     toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
