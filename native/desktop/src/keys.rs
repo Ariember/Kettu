@@ -347,6 +347,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches_binding(&event.keystroke, "Esc")
+            && self.dragging_sidebar_folder()
+            && cx.stop_active_drag(window)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.live_ssh.sign_in.current().is_some() {
             if (matches_binding(&event.keystroke, "Esc")
                 || matches_binding(&event.keystroke, "Mod+W"))

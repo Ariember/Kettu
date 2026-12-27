@@ -187,7 +187,7 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
         rows::order_activity_projects(&mut unpinned_projects, &ctx.projects_meta.by_path, |path| {
             folders[path].stats
         });
-    } else if ctx.live.is_some() {
+    } else {
         rows::order_manual_projects(&mut unpinned_projects, &ctx.projects_meta.by_path);
     }
 

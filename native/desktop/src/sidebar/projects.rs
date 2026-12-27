@@ -1467,17 +1467,16 @@ impl Workbench {
                             .child(t.tr("No projects in this group.", "此分组暂无项目。")),
                     );
                 } else {
-                    for &proj_key in member_projects {
-                        inner = self.append_project_folder(
-                            inner,
-                            proj_key,
-                            &folders[proj_key],
-                            data,
-                            &mut { target_ix },
-                            window,
-                            cx,
-                        );
-                    }
+                    inner = self.append_project_folders(
+                        inner,
+                        member_projects,
+                        super::folder_reorder::Section::Group,
+                        folders,
+                        data,
+                        &mut { target_ix },
+                        window,
+                        cx,
+                    );
                 }
                 inner.into_any_element()
             },
@@ -1943,17 +1942,7 @@ impl Workbench {
                     .project(project_key)
                     .is_some_and(|p| p.pinned_at().is_none())
             {
-                let mut section: Vec<&str> = live
-                    .projects
-                    .iter()
-                    .filter(|p| p.pinned_at().is_none())
-                    .map(|p| p.path.as_str())
-                    .collect();
-                rows::order_manual_projects(&mut section, &meta.by_path);
-                let section: Vec<&str> = section
-                    .into_iter()
-                    .filter(|p| meta.group_id_of(p) == current_group.as_deref())
-                    .collect();
+                let section = self.folder_order(project_key, false);
                 if let Some(pos) = section.iter().position(|&p| p == project_key) {
                     if pos > 0 {
                         let path = project_key.to_owned();
@@ -2010,14 +1999,7 @@ impl Workbench {
                     .project(project_key)
                     .is_some_and(|p| p.pinned_at().is_some())
             {
-                let mut pinned_pairs: Vec<(u64, &str)> = live
-                    .projects
-                    .iter()
-                    .filter_map(|p| p.pinned_at().map(|at| (at, p.path.as_str())))
-                    .collect();
-                pinned_pairs.sort_unstable();
-                let mut pinned: Vec<&str> = pinned_pairs.into_iter().map(|(_, p)| p).collect();
-                rows::order_pinned_projects(&mut pinned, &meta.no_project.pinned_project_order);
+                let pinned = self.folder_order(project_key, true);
                 if let Some(pos) = pinned.iter().position(|&p| p == project_key) {
                     if pos > 0 {
                         let mut up: Vec<String> = pinned.iter().map(|&p| p.to_owned()).collect();

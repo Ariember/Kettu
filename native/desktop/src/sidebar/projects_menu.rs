@@ -399,7 +399,7 @@ impl Workbench {
                         "projects-manual",
                         Action::Sort(ProjectSortMode::Manual),
                         "Tick02Icon",
-                        t.tr("Manual order", "手动排序"),
+                        t.tr("Custom order", "自定义排序"),
                         true,
                     ))
                     .child(item(

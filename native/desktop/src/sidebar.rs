@@ -4,6 +4,7 @@ mod archives;
 mod bots;
 mod children;
 pub(crate) mod completed_archive;
+mod folder_reorder;
 mod navigation;
 mod peek;
 pub(crate) mod plan_ring;
@@ -393,6 +394,8 @@ pub(crate) struct SidebarState {
     pub(crate) selection: selection::Selection,
     pub(crate) completed_selection: RefCell<completed_archive::CompletedSelectionState>,
     pub(crate) reorder: reorder::State,
+    folder_press: Point<Pixels>,
+    folder_drag: std::rc::Weak<folder_reorder::FolderDrag>,
     hovered: Option<HoveredItem>,
     session_card: session_card::State,
     panel_was_visible: bool,
@@ -453,6 +456,8 @@ impl Default for SidebarState {
             selection: Default::default(),
             completed_selection: RefCell::new(Default::default()),
             reorder: Default::default(),
+            folder_press: Default::default(),
+            folder_drag: Default::default(),
             hovered: None,
             session_card: Default::default(),
             panel_was_visible: false,
@@ -2325,7 +2330,7 @@ impl Workbench {
                 &self.sidebar.projects.meta.by_path,
                 |path| folders[path].stats,
             );
-        } else if self.live.is_some() {
+        } else {
             rows::order_manual_projects(
                 &mut unpinned_projects,
                 &self.sidebar.projects.meta.by_path,
@@ -2486,17 +2491,16 @@ impl Workbench {
                 cx,
                 |window, cx| {
                     let mut inner = col().id("section-pinned-inner").w_full();
-                    for proj_key in pinned_projects {
-                        inner = self.append_project_folder(
-                            inner,
-                            proj_key,
-                            &folders[proj_key],
-                            data,
-                            &mut { pinned_target_ix },
-                            window,
-                            cx,
-                        );
-                    }
+                    inner = self.append_project_folders(
+                        inner,
+                        &pinned_projects,
+                        folder_reorder::Section::Pinned,
+                        &folders,
+                        data,
+                        &mut { pinned_target_ix },
+                        window,
+                        cx,
+                    );
                     let hierarchy = self.sidebar.hierarchy.borrow();
                     for &idx in &pinned_sessions {
                         let child_mode = self.session_sort_for_project(&self.sessions[idx].project);
@@ -2579,24 +2583,25 @@ impl Workbench {
             *child_ix += 1;
         }
 
+        if unpinned_projects.first() == Some(&"") {
+            scroller = self.append_project_folder(
+                scroller,
+                "",
+                &folders[""],
+                None,
+                data,
+                child_ix,
+                window,
+                cx,
+            );
+        }
         let has_groups = self.live.is_some() && !self.sidebar.projects.meta.groups.is_empty();
-        if has_groups {
+        let ungrouped = if has_groups {
             let partitioned = rows::partition_projects_by_group(
                 &unpinned_projects,
                 &self.sidebar.projects.meta.groups,
                 &self.sidebar.projects.meta.by_path,
             );
-            if let Some(proj_key) = partitioned.no_project {
-                scroller = self.append_project_folder(
-                    scroller,
-                    proj_key,
-                    &folders[proj_key],
-                    data,
-                    child_ix,
-                    window,
-                    cx,
-                );
-            }
             for section in partitioned.grouped {
                 if !filters.is_empty() && section.projects.is_empty() {
                     continue;
@@ -2623,31 +2628,22 @@ impl Workbench {
                         .flex_shrink_0(),
                 );
                 *child_ix += 1;
-                for proj_key in partitioned.ungrouped {
-                    scroller = self.append_project_folder(
-                        scroller,
-                        proj_key,
-                        &folders[proj_key],
-                        data,
-                        child_ix,
-                        window,
-                        cx,
-                    );
-                }
             }
+            partitioned.ungrouped
         } else {
-            for proj_key in unpinned_projects {
-                scroller = self.append_project_folder(
-                    scroller,
-                    proj_key,
-                    &folders[proj_key],
-                    data,
-                    child_ix,
-                    window,
-                    cx,
-                );
-            }
-        }
+            unpinned_projects.retain(|path| !path.is_empty());
+            unpinned_projects
+        };
+        scroller = self.append_project_folders(
+            scroller,
+            &ungrouped,
+            folder_reorder::Section::Root,
+            &folders,
+            data,
+            child_ix,
+            window,
+            cx,
+        );
         scroller = self.append_archived_projects_link(scroller, m, child_ix, cx);
         scroller
     }
@@ -2772,6 +2768,7 @@ impl Workbench {
         mut scroller: Stateful<Div>,
         project_key: &str,
         folder: &rows::ProjectFolder<'_>,
+        drag: Option<Rc<folder_reorder::FolderDrag>>,
         data: &SidebarData<'_>,
         child_ix: &mut usize,
         window: &mut Window,
@@ -2819,6 +2816,7 @@ impl Workbench {
             proj.clone(),
         );
 
+        let drag_target_ix = drag.as_ref().map(|_| *child_ix);
         let button_id = format!("folder-btn:{project_key}");
         scroller = scroller.child(
             row()
@@ -2852,6 +2850,7 @@ impl Workbench {
                         .role(Role::Button)
                         .aria_label(display_name.clone())
                         .aria_expanded(open)
+                        .when_some(drag, |button, drag| folder_reorder::draggable(button, drag, cx))
                         .flex_1()
                         .min_w_0()
                         .h_full()
@@ -2980,7 +2979,7 @@ impl Workbench {
         scroller =
             self.append_project_archive_confirm_if_active(scroller, project_key, child_ix, cx);
 
-        let folder_target_ix = *child_ix;
+        let folder_target_ix = drag_target_ix.unwrap_or(*child_ix);
         if (folder.live_project.is_some() || !folder.sessions.is_empty())
             && let Some(body) = crate::ui::sidebar_fold(
                 SharedString::from(format!("folder-body:{project_key}")),

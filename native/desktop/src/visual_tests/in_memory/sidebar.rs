@@ -1,6 +1,6 @@
 use super::{CASES, Harness, bounds};
 use crate::{Message, Session, actions::Overlay};
-use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
 use std::time::Duration;
 
 #[test]
@@ -384,6 +384,212 @@ fn projects_click(h: &mut Harness, id: &str) {
     h.draw();
     h.window.simulate_click(position, MouseButton::Left);
     h.draw();
+}
+
+fn add_second_folder(h: &mut Harness) {
+    h.update(|app, _, cx| {
+        for title in ["One", "Two"] {
+            app.sessions.push(Session::new(
+                "second".into(),
+                title,
+                "CodexMark",
+                vec![Message::User(title.into())],
+            ));
+        }
+        cx.notify();
+    });
+    h.draw();
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [0, 1, 2]));
+}
+
+fn move_folder(h: &mut Harness, position: gpui::Point<gpui::Pixels>) {
+    h.window.simulate_event(MouseMoveEvent {
+        position,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Default::default(),
+    });
+    h.draw();
+}
+
+fn start_folder_drag(h: &mut Harness, id: &str, target: gpui::Point<gpui::Pixels>) {
+    let start = bounds(id).unwrap().center();
+    h.window.simulate_mouse_move(start);
+    h.draw();
+    h.window.simulate_mouse_down(start, MouseButton::Left);
+    h.draw();
+    let step = if start.y > target.y { -8. } else { 8. };
+    move_folder(h, point(start.x, start.y + px(step)));
+    h.read(|_, cx| assert!(cx.has_active_drag()));
+    move_folder(h, target);
+}
+
+fn drag_second_folder_before_first(h: &mut Harness, release_outside: bool) {
+    let first = bounds("folder-btn:example").unwrap();
+    assert!(bounds("folder-btn:second").unwrap().top() > first.bottom());
+    let mut target = point(first.center().x, first.top() + px(4.));
+    start_folder_drag(h, "folder-btn:second", target);
+    assert!(bounds("folder-btn:second").unwrap().top() < first.bottom());
+    assert!(bounds("folder-btn:example").unwrap().top() > first.bottom());
+    if release_outside {
+        target.x = h.read(|app, _| app.sidebar.scroll_handle.bounds().right() + px(50.));
+        move_folder(h, target);
+    }
+    h.window.simulate_mouse_up(target, MouseButton::Left);
+    h.draw();
+}
+
+#[test]
+fn sidebar_folder_drag_sends_handles_and_restores_the_host_order() {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+
+    for pinned in [false, true] {
+        let mut h = sidebar(true, false, 1280., 820.);
+        let (host, commands) = Host::fixture();
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.settings.activity_sidebar = pinned;
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.fixture_update(
+                json!({"op":"catalog","projects":[
+                    {"path":"example","name":"A","missing":false,"handle":"a","pinnedAt":pinned.then_some(1)},
+                    {"path":"second","name":"B","missing":false,"handle":"b","pinnedAt":pinned.then_some(2)}
+                ],"sessions":[]}),
+                window, cx,
+            );
+        });
+        h.draw();
+        let request = |action: &str| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .find_map(|line| match line.request {
+                    Request::Service {
+                        service: "projects",
+                        token,
+                        data,
+                    } if data["action"] == action => Some((token, data)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {action} request"))
+        };
+        let reply = |h: &mut Harness, token: u32, action: &str, reversed: bool| {
+            let order = if reversed {
+                ["second", "example"]
+            } else {
+                ["example", "second"]
+            };
+            h.update(|app, window, cx| {
+                app.fixture_update(
+                    json!({
+                        "op":"service","service":"projects","id":0,"token":token,
+                        "data":{"action":action,"groups":[],"projects":[
+                            {"path":"example","name":"A","order":usize::from(reversed)},
+                            {"path":"second","name":"B","order":usize::from(!reversed)}
+                        ],"noProject":{"pinnedProjectOrder":order}}
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            h.draw();
+        };
+        reply(&mut h, request("list").0, "list", false);
+        drag_second_folder_before_first(&mut h, false);
+        let action = if pinned { "setPinnedOrder" } else { "move" };
+        let (token, data) = request(action);
+        let expected = if pinned {
+            json!({"action":action,"handles":["b","a"]})
+        } else {
+            json!({"action":action,"handle":"b","beforeHandle":"a"})
+        };
+        assert_eq!(data, expected);
+        reply(&mut h, token, action, true);
+        assert!(
+            bounds("folder-btn:second").unwrap().top()
+                < bounds("folder-btn:example").unwrap().top()
+        );
+        h.update(|app, _, cx| app.load_live_projects_meta(cx));
+        reply(&mut h, request("list").0, "list", true);
+        assert!(
+            bounds("folder-btn:second").unwrap().top()
+                < bounds("folder-btn:example").unwrap().top()
+        );
+    }
+}
+
+#[test]
+fn sidebar_folder_drag_moves_sessions_and_navigation_together() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        add_second_folder(&mut h);
+        drag_second_folder_before_first(&mut h, false);
+        let rows = [
+            "folder-btn:",
+            "folder-btn:second",
+            "sidebar-session-1",
+            "sidebar-session-2",
+            "folder-btn:example",
+            "sidebar-session-0",
+        ]
+        .map(|id| bounds(id).unwrap().center().y);
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+        h.read(|app, cx| {
+            assert_eq!(app.visible_sidebar_sessions(), [1, 2, 0]);
+            assert_eq!(app.active, 0);
+            assert_eq!(app.composer.value(cx), "draft");
+        });
+        let end = bounds("sidebar-session-0").unwrap().center();
+        start_folder_drag(&mut h, "folder-btn:second", end);
+        h.window.simulate_mouse_up(end, MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [0, 1, 2]));
+    }
+}
+
+#[test]
+fn sidebar_folder_drag_scrolls_at_the_edge_and_escape_cancels() {
+    let mut h = sidebar(false, true, 1280., 820.);
+    let list = h.update(|app, _, cx| {
+        for i in 1..20 {
+            app.sessions.push(Session::new(
+                format!("folder-{i}"),
+                "Test",
+                "CodexMark",
+                vec![Message::User("test".into())],
+            ));
+        }
+        cx.notify();
+        app.sidebar.scroll_handle.clone()
+    });
+    h.draw();
+    let start = bounds("folder-btn:example").unwrap().center();
+    let edge = point(start.x, list.bounds().bottom() - px(6.));
+    let original = h.read(|app, _| app.visible_sidebar_sessions());
+    start_folder_drag(&mut h, "folder-btn:example", edge);
+    assert!(list.offset().y < px(0.));
+    h.window.simulate_keystroke("escape");
+    h.draw();
+    h.read(|_, cx| assert!(!cx.has_active_drag()));
+    h.window.simulate_mouse_up(edge, MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), original));
+}
+
+#[test]
+fn sidebar_folder_drag_cancels_outside_and_preserves_collapse_on_drop() {
+    let mut h = sidebar(true, true, 1280., 820.);
+    add_second_folder(&mut h);
+    projects_click(&mut h, "folder-btn:second");
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [0]));
+    let first = || bounds("folder-btn:example").unwrap().top();
+    let second = || bounds("folder-btn:second").unwrap().top();
+    drag_second_folder_before_first(&mut h, true);
+    assert!(first() < second());
+    drag_second_folder_before_first(&mut h, false);
+    assert!(second() < first());
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [0]));
+    projects_click(&mut h, "folder-btn:second");
+    h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [1, 2, 0]));
 }
 
 #[test]
