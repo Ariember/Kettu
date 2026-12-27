@@ -53,7 +53,7 @@ impl Workbench {
         let scale = self.theme.ui_scale();
         let count = |chip: &Chip| match &chip.detail {
             Detail::Plan(plan) => 1 + plan.progress.steps.len(),
-            Detail::Family(children) => children.len(),
+            Detail::Family(family) => 1 + family.members.len(),
             Detail::PullRequests => self.sessions[index].live.prs().len(),
             Detail::Pane(_) => 1,
             Detail::More => 0,
@@ -252,41 +252,13 @@ impl Workbench {
                         );
                 }
             }
-            Detail::Family(children) => {
-                if let Some(&child) = children.get(item)
-                    && let Some(session) = self.sessions.get(child)
-                {
-                    let label = session.title.clone();
-                    let status = if session.waiting {
-                        t.tr("Waiting", "待处理")
-                    } else if session.running {
-                        t.tr("Running", "运行中")
-                    } else {
-                        t.tr("Idle", "空闲")
-                    };
-                    body = body.child(
-                        line("child-session", child, format!("{label} · {status}"))
-                            .child(icon(
-                                session.agent,
-                                15.,
-                                crate::sidebar::agent_mark_color(session.agent, t),
-                            ))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .child(
-                                div()
-                                    .text_size(px(t.ui - 1.))
-                                    .text_color(t.c("text-secondary"))
-                                    .child(status),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_header_popup(cx);
-                                if this.header_children(index, true).rows.contains(&child) {
-                                    this.focus_split(index, window, cx);
-                                    this.open_session(child, window, cx);
-                                }
-                            })),
-                    );
-                }
+            Detail::Family(family) => {
+                return if item == 0 {
+                    self.family_summary(index, chip, family, cx)
+                } else {
+                    let (id, depth) = family.members[item - 1];
+                    self.family_member(index, id, depth, cx)
+                };
             }
             Detail::PullRequests => {
                 if let Some(pr) = self.sessions[index].live.prs().get(item) {

@@ -2518,7 +2518,7 @@ fn render_embedded_step_conversation(
                     pending: approved.is_none(),
                     at: None,
                 }),
-                crate::session::Message::Deck => None,
+                crate::session::Message::Subagent { .. } | crate::session::Message::Deck => None,
             })
             .collect();
         let total = mapped.len();

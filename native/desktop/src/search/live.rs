@@ -576,6 +576,38 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn show_in_parent(
+        &mut self,
+        child: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.parent_session(child) else {
+            self.dismiss(window, cx);
+            self.notice(crate::host::live::label("not_found", self.theme), cx);
+            return;
+        };
+        let Some(id) = self.sessions[child].live.session_key().map(str::to_owned) else {
+            return;
+        };
+        self.close_header_popup(cx);
+        self.open_session(parent, window, cx);
+        self.locate_active_session(cx);
+        if self.active != parent {
+            return;
+        }
+        if let Some(key) = bound_session_key(&self.sessions[parent]) {
+            self.start_session_reveal(
+                parent,
+                key.to_owned(),
+                id,
+                RevealTarget::Subagent,
+                window,
+                cx,
+            );
+        }
+    }
+
     pub(super) fn start_session_reveal(
         &mut self,
         id: usize,
@@ -624,7 +656,7 @@ impl Workbench {
     pub(crate) fn clear_search_reveal(&mut self) {
         if let Some(pending) = self.finder.reveal.take() {
             match pending.target {
-                RevealTarget::Global => {}
+                RevealTarget::Global | RevealTarget::Subagent => {}
                 RevealTarget::SessionFind { .. } => self.finder.session_find.clear_locator(),
                 RevealTarget::SessionOutline => self.finder.session_outline.clear_locator(),
             }
@@ -645,7 +677,7 @@ impl Workbench {
         };
         let code = self.older_page_state(id).error;
         match pending.target {
-            RevealTarget::Global => {
+            RevealTarget::Global | RevealTarget::Subagent => {
                 self.notice(
                     self.theme.tr(
                         "Could not load older messages to locate the match.",
@@ -691,13 +723,13 @@ impl Workbench {
         let valid_view = self.active == pending.id
             && self.page == Page::Chat
             && match pending.target {
-                RevealTarget::Global => self.overlay.is_none(),
+                RevealTarget::Global | RevealTarget::Subagent => self.overlay.is_none(),
                 RevealTarget::SessionFind { .. } => self.overlay == Some(Overlay::Find(Mode::Find)),
                 RevealTarget::SessionOutline => self.overlay == Some(Overlay::Find(Mode::Outline)),
             };
         if !valid_view {
             match pending.target {
-                RevealTarget::Global => {}
+                RevealTarget::Global | RevealTarget::Subagent => {}
                 RevealTarget::SessionFind { .. } => self.finder.session_find.clear_locator(),
                 RevealTarget::SessionOutline => self.finder.session_outline.clear_locator(),
             }
@@ -712,13 +744,15 @@ impl Workbench {
         };
         let key_matches = match pending.target {
             RevealTarget::Global => listed_key(session) == Some(pending.session_id.as_str()),
-            RevealTarget::SessionFind { .. } | RevealTarget::SessionOutline => {
+            RevealTarget::Subagent
+            | RevealTarget::SessionFind { .. }
+            | RevealTarget::SessionOutline => {
                 bound_session_key(session) == Some(pending.session_id.as_str())
             }
         };
         if !session.live.current() || !key_matches {
             match pending.target {
-                RevealTarget::Global => {}
+                RevealTarget::Global | RevealTarget::Subagent => {}
                 RevealTarget::SessionFind { .. } => self.finder.session_find.clear_locator(),
                 RevealTarget::SessionOutline => self.finder.session_outline.clear_locator(),
             }
@@ -741,13 +775,22 @@ impl Workbench {
             );
         }
         let loaded = session.messages.len();
-        if let Some(index) = self
-            .host
-            .as_ref()
-            .and_then(|host| host.message_index(id, &pending.anchor))
-        {
+        let index = if pending.target == RevealTarget::Subagent {
+            if self.subagent_index(id, &pending.anchor).is_none() {
+                self.notice(crate::host::live::label("not_found", self.theme), cx);
+                return;
+            }
+            session.messages.iter().position(|message| matches!(
+                message, crate::Message::Subagent { session_id } if session_id == &pending.anchor
+            ))
+        } else {
+            self.host
+                .as_ref()
+                .and_then(|host| host.message_index(id, &pending.anchor))
+        };
+        if let Some(index) = index {
             match pending.target {
-                RevealTarget::Global => {
+                RevealTarget::Global | RevealTarget::Subagent => {
                     self.thread.request_reveal(id, index);
                 }
                 RevealTarget::SessionFind { keep_overlay } => {
@@ -804,7 +847,7 @@ impl Workbench {
             return;
         }
         match pending.target {
-            RevealTarget::Global => {
+            RevealTarget::Global | RevealTarget::Subagent => {
                 self.notice(
                     self.theme.tr(
                         "Session opened. Could not locate the match in the loaded messages.",
@@ -844,6 +887,7 @@ impl Workbench {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RevealTarget {
     Global,
+    Subagent,
     SessionFind { keep_overlay: bool },
     SessionOutline,
 }

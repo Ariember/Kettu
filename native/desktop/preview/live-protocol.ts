@@ -274,6 +274,15 @@ export function sameLiveSummaryCache(
   )
 }
 
+export interface SubagentDigest {
+  tools?: number
+  durationMs?: number
+  startedAt?: number
+  cancelled?: true
+  taskFailed?: true
+  failed?: true
+}
+
 type LiveSummary = Pick<
   SessionSummary,
   | 'id'
@@ -297,6 +306,7 @@ type LiveSummary = Pick<
   routineId?: string
   child: boolean
   parentId?: string
+  digest?: SubagentDigest
   background: boolean
   unread?: boolean
   scratch?: true

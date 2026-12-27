@@ -1,5 +1,6 @@
 //! Session context in the native title bar, measured outside the window drag region.
 mod details;
+mod family;
 mod fit;
 mod plan;
 
@@ -41,6 +42,7 @@ pub(crate) struct Popup {
     over_trigger: bool,
     hover: motion::HoverPair,
     rows: std::cell::OnceCell<gpui::ListState>,
+    usage_requested: Cell<bool>,
 }
 
 impl Popup {
@@ -60,7 +62,7 @@ impl Popup {
 #[derive(Clone)]
 enum Detail {
     Plan(Plan),
-    Family(Vec<usize>),
+    Family(family::Family),
     PullRequests,
     Pane(Pane),
     More,
@@ -125,6 +127,27 @@ impl Chip {
             .size(px(14. * scale))
             .flex_none()
             .into_any_element();
+        }
+        if let Detail::Family(family) = &self.detail
+            && let Some(color) = family.dot
+        {
+            return div()
+                .relative()
+                .flex_none()
+                .size(px(14. * scale))
+                .child(icon(self.glyph, 14. * scale, self.color))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-3. * scale))
+                        .right(px(-3. * scale))
+                        .size(px(8. * scale))
+                        .rounded_full()
+                        .bg(color)
+                        .border_1()
+                        .border_color(t.c("bg-surface")),
+                )
+                .into_any_element();
         }
         icon(self.glyph, 14. * scale, self.color).into_any_element()
     }
@@ -211,47 +234,10 @@ impl Workbench {
                 detail: Detail::Plan(plan),
             });
         }
-        let show_children = self.header_popup.open
-            && matches!(self.header_popup.target, Some((owner, "header-family" | "header-more")) if owner == index);
-        let children = self.header_children(index, show_children);
-        if children.total > 0 {
-            let waiting = children.waiting;
-            let running = children.running;
-            let count = if waiting > 0 {
-                waiting
-            } else if running > 0 {
-                running
-            } else {
-                children.total
-            };
-            let text = if waiting > 0 {
-                t.tr("waiting", "待处理")
-            } else if running > 0 {
-                t.tr("running", "运行中")
-            } else {
-                t.tr(
-                    if count == 1 { "subagent" } else { "subagents" },
-                    "个子智能体",
-                )
-            };
-            chips.push(Chip {
-                id: "header-family",
-                glyph: "UserMultiple02Icon",
-                label: format!("{count} {text}"),
-                count: count.to_string(),
-                color: if waiting > 0 { t.c("warning") } else { muted },
-                size: Size {
-                    priority: if waiting > 0 {
-                        10
-                    } else if running > 0 {
-                        20
-                    } else {
-                        40
-                    },
-                    widths: [124., 58., 58., 58.],
-                },
-                detail: Detail::Family(children.rows),
-            });
+        if self.parent_session(index).is_none()
+            && let Some(chip) = self.family_chip(index)
+        {
+            chips.push(chip);
         }
         let prs = s.live.prs();
         if let Some(summary) = summarize_session_prs(prs) {
@@ -371,6 +357,95 @@ impl Workbench {
             };
             cx.notify();
         }
+    }
+
+    fn header_panel(
+        &self,
+        index: usize,
+        chip: &Chip,
+        group: &[&Chip],
+        left: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = (index, chip.id);
+        let t = self.theme;
+        let scale = t.ui_scale();
+        if group
+            .iter()
+            .any(|item| matches!(item.detail, Detail::Family(_)))
+            && self.services_ready()
+            && !self.header_popup.usage_requested.replace(true)
+        {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.header_popup.target == Some(key)
+                        && this.header_popup.open
+                        && !this
+                            .thread_insights
+                            .row(index)
+                            .is_some_and(|r| r.usages.loading)
+                    {
+                        this.load_family_usages(index, cx);
+                    }
+                });
+            });
+        }
+        let max_height = (440. * scale)
+            .min(f32::from(window.viewport_size().height) - 86.)
+            .max(1.);
+        let body = self.header_details(index, group, max_height, cx);
+        let panel_width = if matches!(chip.detail, Detail::Plan(_)) {
+            352.
+        } else {
+            380.
+        };
+        let surface = ui::test_target(col(), "header-popup")
+            .id("header-popup")
+            .role(Role::Group)
+            .aria_label(chip.label.clone())
+            .w(px((panel_width * scale)
+                .min(f32::from(window.viewport_size().width) - 24.)
+                .max(1.)))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .bg(t.c("bg-surface"))
+            .shadow(ui::dialog_shadow(t))
+            .text_color(t.c("text-primary"))
+            .text_size(px(t.ui))
+            .occlude()
+            .on_hover(cx.listener(move |this, &over, _, cx| {
+                this.hover_chip(key, motion::HoverPart::Popup, over, cx);
+            }))
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if this.header_popup.target == Some(key) && !this.header_popup.over_trigger {
+                    this.close_header_popup(cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(body);
+        let panel = motion::enter(surface, ("header-details", index), (0., -4.), 180, t);
+        div()
+            .absolute()
+            .bottom_0()
+            .when(left, |d| d.left_0())
+            .when(!left, |d| d.right_0())
+            .child(
+                deferred(
+                    anchored()
+                        .anchor(if left {
+                            Anchor::TopLeft
+                        } else {
+                            Anchor::TopRight
+                        })
+                        .offset(point(px(0.), px(8.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(panel),
+                )
+                .with_priority(90),
+            )
     }
 
     pub(super) fn header_context(
@@ -502,13 +577,12 @@ impl Workbench {
                         t,
                     ));
                 }
-                let count = if tier == Tier::Wide
-                    && matches!(chip.detail, Detail::Family(_) | Detail::Pane(Pane::Swarm))
-                {
-                    &chip.label
-                } else {
-                    &chip.count
-                };
+                let count =
+                    if tier == Tier::Wide && matches!(chip.detail, Detail::Pane(Pane::Swarm)) {
+                        &chip.label
+                    } else {
+                        &chip.count
+                    };
                 button = button.child(
                     div()
                         .min_w_0()
@@ -526,54 +600,7 @@ impl Workbench {
                 } else {
                     std::slice::from_ref(&chip)
                 };
-                let max_height = (440. * scale)
-                    .min(f32::from(window.viewport_size().height) - 86.)
-                    .max(1.);
-                let body = self.header_details(index, group, max_height, cx);
-                let panel_width = if matches!(chip.detail, Detail::Plan(_)) {
-                    352.
-                } else {
-                    380.
-                };
-                let surface = ui::test_target(col(), "header-popup")
-                    .id("header-popup")
-                    .role(Role::Group)
-                    .aria_label(chip.label.clone())
-                    .w(px((panel_width * scale)
-                        .min(f32::from(window.viewport_size().width) - 24.)
-                        .max(1.)))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .bg(t.c("bg-surface"))
-                    .shadow(ui::dialog_shadow(t))
-                    .text_color(t.c("text-primary"))
-                    .text_size(px(t.ui))
-                    .occlude()
-                    .on_hover(cx.listener(move |this, &over, _, cx| {
-                        this.hover_chip(key, motion::HoverPart::Popup, over, cx);
-                    }))
-                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                        if this.header_popup.target == Some(key) && !this.header_popup.over_trigger
-                        {
-                            this.close_header_popup(cx);
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(body);
-                let panel = motion::enter(surface, ("header-details", index), (0., -4.), 180, t);
-                slot = slot.child(
-                    div().absolute().right_0().bottom_0().child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::TopRight)
-                                .offset(point(px(0.), px(8.)))
-                                .snap_to_window_with_margin(px(8.))
-                                .child(panel),
-                        )
-                        .with_priority(90),
-                    ),
-                );
+                slot = slot.child(self.header_panel(index, chip, group, false, window, cx));
             }
             group = group.child(slot);
         }

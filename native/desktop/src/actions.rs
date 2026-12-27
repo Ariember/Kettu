@@ -544,7 +544,7 @@ impl Workbench {
     fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == Page::Chat && self.panel_covers_chat(window) {
             self.focus_panel(window, cx);
-        } else if self.page == Page::Chat {
+        } else if self.page == Page::Chat && !self.sessions[self.active].subagent_read_only() {
             self.composer.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
@@ -879,6 +879,16 @@ impl Workbench {
             return false;
         }
         let id = self.active;
+        if self.sessions[id].subagent_read_only() {
+            self.notice(
+                self.theme.tr(
+                    "Send messages in the parent session.",
+                    "请在父会话中发送消息。",
+                ),
+                cx,
+            );
+            return false;
+        }
         if message.text.trim().is_empty() && !message.has_files() {
             return false;
         }

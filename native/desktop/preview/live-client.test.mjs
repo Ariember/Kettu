@@ -4,6 +4,7 @@ import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setImmediate } from 'node:timers/promises'
+import { verifyLiveSubagents } from './live-subagents.test.mjs'
 
 export async function verifyLiveClient(LiveClient) {
   const project = await realpath(tmpdir())
@@ -307,6 +308,7 @@ export async function verifyLiveClient(LiveClient) {
 
   await verifyProgressiveAndDraftSwitching(LiveClient, project)
   await verifyDeviceSessionSync(LiveClient, project)
+  await verifyLiveSubagents(LiveClient)
 }
 
 async function verifyDeviceSessionSync(LiveClient, project) {

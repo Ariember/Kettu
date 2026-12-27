@@ -9,6 +9,8 @@ pub(crate) const FAKE_AGENT: &str = "FakeAgentMark";
 pub(crate) struct HostInfo {
     pub(crate) status: Option<crate::host::live::Status>,
     #[serde(default)]
+    pub(crate) subagent_can_cancel: bool,
+    #[serde(default)]
     pub(crate) full_access: bool,
     #[serde(default)]
     pub(crate) mode_look: Option<crate::host::live::ModeLook>,
@@ -542,6 +544,9 @@ impl ToolInfo {
 pub(crate) enum Message {
     User(String),
     Assistant(String),
+    Subagent {
+        session_id: String,
+    },
     Tool {
         title: String,
         body: String,
@@ -661,6 +666,16 @@ impl Session {
         }
         let project = self.project.trim();
         (!project.is_empty()).then_some(project)
+    }
+
+    pub(crate) fn subagent_read_only(&self) -> bool {
+        self.live.source.origin.as_deref() == Some("subagent")
+            && !self
+                .host_info
+                .swarm
+                .as_ref()
+                .and_then(|swarm| swarm.worker.as_ref())
+                .is_some_and(|worker| worker.direct_promptable && !worker.killed && !self.archived)
     }
 
     pub(crate) fn has_swarm(&self) -> bool {

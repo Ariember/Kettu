@@ -455,6 +455,9 @@ fn live_tool_groups_stop_at_plans_compactions_permissions_and_messages() {
     for boundary in [
         step("Plan"),
         step("Compaction (completed)"),
+        Message::Subagent {
+            session_id: "child".into(),
+        },
         Message::Permission {
             title: "Review".into(),
             detail: "Details".into(),

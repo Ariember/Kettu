@@ -72,6 +72,7 @@ export interface ReplicaManagerOptions {
   openAuthorization?: (url: string) => Promise<boolean>
   computerGeneration?: (sessionId: string) => number | undefined
   reviewCapabilities?: import('./protocol').ReviewCapabilities
+  isChild?: (parentId: string, childId: string) => boolean
   working?: WorkingProject
   emit: (response: AdapterResponse) => void
   batchWindowMs?: number
@@ -225,6 +226,7 @@ export class ReplicaManager {
       !!this.openAuthorization,
       options.computerGeneration,
       options.reviewCapabilities,
+      options.isChild,
     )
     this.working = options.working?.project === options.projectPath ? options.working : undefined
     this.emit = options.emit
@@ -267,6 +269,24 @@ export class ReplicaManager {
     return this.slotsById.get(id)?.sessionId
   }
 
+  refreshChildLinks(parentId: string): void {
+    const slot = this.slotsBySessionId.get(parentId)
+    if (!slot?.state) return
+    // A directory update changes the projection even if a text append is the only queued patch.
+    slot.state = { ...slot.state }
+    this.scheduleFlush(slot)
+  }
+
+  showsChild(parentId: string, childId: string): boolean {
+    const slot = this.slotsBySessionId.get(parentId)
+    return (
+      !slot?.suppressEmit &&
+      !!slot?.lastSent?.messages.some(
+        (message) => message.kind === 'subagent' && message.sessionId === childId,
+      )
+    )
+  }
+
   sessionProjectPath(id: number): string | undefined {
     return this.slotsById.get(id)?.state?.session.projectPath
   }
@@ -307,6 +327,16 @@ export class ReplicaManager {
       return false
     const status = slot.state?.session.status
     return status === 'failed' || status === 'auth_required'
+  }
+
+  subagentAllows(id: number, sessionId: string, cancel: boolean): boolean {
+    const session = this.liveSlot(id, sessionId)?.state.session
+    if (session?.origin !== 'subagent') return false
+    const worker = session.subagent?.swarmMember
+    return (
+      (cancel && session.subagent?.canCancel === true) ||
+      (worker?.directPromptable === true && worker.killed !== true)
+    )
   }
 
   /**

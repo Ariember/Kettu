@@ -98,6 +98,7 @@ impl Submenu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Open,
     Retry,
     Rename,
     Regenerate,
@@ -261,7 +262,9 @@ impl Item {
     }
 
     fn activated_by(&self, stroke: &Keystroke, selected: Option<Command>) -> bool {
-        if self.disabled.is_some() {
+        if self.disabled.is_some()
+            || (self.command == Command::Open && selected.is_some_and(|item| item != self.command))
+        {
             return false;
         }
         let matches = |key| matches_binding(stroke, key);
@@ -400,6 +403,28 @@ fn build_pin_items(session: &Session, t: Theme, disabled: Option<&'static str>) 
     }
 }
 
+fn build_split_items(t: Theme, can_split: [bool; 2]) -> [Item; 2] {
+    use Command::*;
+    [
+        Item::new(
+            Right,
+            "SidebarRightIcon",
+            t.tr("To the right", "放在右侧"),
+            Some("Mod+\\"),
+        ),
+        Item::new(
+            Below,
+            "SidebarBottomIcon",
+            t.tr("Below", "放在下方"),
+            Some("Shift+Mod+\\"),
+        ),
+    ]
+    .map(|side| {
+        let enabled = can_split[usize::from(side.command == Below)];
+        side.disabled((!enabled).then_some(t.tr("No room in the window", "窗口空间不足")))
+    })
+}
+
 fn build_split_pane_items(t: Theme) -> Vec<Item> {
     use Command::*;
     vec![
@@ -449,7 +474,10 @@ impl Menu {
     }
 
     fn new(app: &Workbench, id: usize, in_header: bool, window: &Window) -> Self {
-        if !in_header && let Some(targets) = app.multi_session_targets_for(id) {
+        if !in_header
+            && app.sessions[id].live.source.origin.as_deref() != Some("subagent")
+            && let Some(targets) = app.multi_session_targets_for(id)
+        {
             return Self::for_multi(app, targets);
         }
         let shown = app.active == id || app.split.contains(id);
@@ -699,30 +727,13 @@ impl Menu {
             items[ending].separator = true;
         }
 
-        let dummy_sides = [
-            Item::new(
-                Right,
-                "SidebarRightIcon",
-                t.tr("To the right", "放在右侧"),
-                Some("Mod+\\"),
-            )
-            .disabled(Some("")),
-            Item::new(
-                Below,
-                "SidebarBottomIcon",
-                t.tr("Below", "放在下方"),
-                Some("Shift+Mod+\\"),
-            )
-            .disabled(Some("")),
-        ];
-
         Self {
             in_header: false,
             header_label,
             multi_targets: targets,
             items,
             pin_items: Vec::new(),
-            sides: dummy_sides,
+            sides: build_split_items(t, [false; 2]),
             split_pane_items: Vec::new(),
             export_items: Vec::new(),
             plugin_more_items: Vec::new(),
@@ -735,6 +746,53 @@ impl Menu {
         use Command::*;
         let in_header = place.in_header;
         let running = session.running || session.waiting;
+        if session.live.source.origin.as_deref() == Some("subagent") {
+            let mut items = vec![
+                Item::new(
+                    Open,
+                    "LinkSquare01Icon",
+                    t.tr("Open", "打开"),
+                    Some("Enter"),
+                )
+                .disabled(place.visible.then_some(t.tr("Already open", "已打开"))),
+            ];
+            if place.parent_session.is_some() {
+                items.push(
+                    Item::new(
+                        ShowInParent,
+                        "ArrowTurnBackwardIcon",
+                        t.tr("Show in parent", "在父会话中显示"),
+                        None,
+                    )
+                    .separated(),
+                );
+            }
+            if place.visible {
+                let leave = if place.split { SplitClose } else { Leave };
+                items.push(
+                    Item::new(
+                        leave,
+                        "Cancel01Icon",
+                        t.tr("Leave session", "离开会话"),
+                        Some("Mod+W"),
+                    )
+                    .separated(),
+                );
+            }
+            return Self {
+                in_header,
+                items,
+                header_label: None,
+                multi_targets: vec![],
+                pin_items: vec![],
+                sides: build_split_items(t, [false; 2]),
+                split_pane_items: vec![],
+                export_items: vec![],
+                plugin_more_items: vec![],
+                export_formats: vec![],
+                plugin_actions: vec![],
+            };
+        }
         let unavailable = Some(t.tr(
             "Unavailable in the isolated preview.",
             "隔离预览暂不支持此操作。",
@@ -1268,24 +1326,7 @@ impl Menu {
                 .disabled(delete_disabled),
         );
         items[ending].separator = true;
-        let sides = [
-            Item::new(
-                Right,
-                "SidebarRightIcon",
-                t.tr("To the right", "放在右侧"),
-                Some("Mod+\\"),
-            ),
-            Item::new(
-                Below,
-                "SidebarBottomIcon",
-                t.tr("Below", "放在下方"),
-                Some("Shift+Mod+\\"),
-            ),
-        ]
-        .map(|side| {
-            let enabled = place.can_split[usize::from(side.command == Below)];
-            side.disabled((!enabled).then_some(t.tr("No room in the window", "窗口空间不足")))
-        });
+        let sides = build_split_items(t, place.can_split);
         Self {
             in_header,
             header_label: None,
@@ -1500,14 +1541,8 @@ impl Workbench {
                 let project = self.sessions[id].project.clone();
                 self.new_session(Some(project), window, cx);
             }
-            Command::ShowInParent => {
-                if let Some(parent_id) = self.parent_session(id) {
-                    self.open_session(parent_id, window, cx);
-                    self.locate_active_session(cx);
-                } else {
-                    self.dismiss(window, cx);
-                }
-            }
+            Command::Open => self.open_session(id, window, cx),
+            Command::ShowInParent => self.show_in_parent(id, window, cx),
             Command::Terminal => {
                 self.focus_split(id, window, cx);
                 self.dismiss(window, cx);
@@ -1843,6 +1878,29 @@ impl Workbench {
             .track_scroll(&scroll);
         if in_header {
             let (mark, agent, model) = self.session_agent_model(id);
+            let session = &self.sessions[id];
+            let model = if session.live.source.origin.as_deref() == Some("subagent") {
+                session
+                    .host_info
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.tokens.as_ref())
+                    .map(|tok| tok.total)
+                    .or(session.host_info.context_used)
+                    .map(|n| {
+                        format!(
+                            "{} tokens",
+                            crate::composer::format_live_tokens(
+                                n,
+                                t.zh,
+                                self.settings.usage_token_unit
+                            )
+                        )
+                    })
+                    .unwrap_or_else(|| t.tr("Subagent", "子智能体").into())
+            } else {
+                model
+            };
             list = list.child(
                 col()
                     .flex_shrink_0()
@@ -2010,7 +2068,12 @@ fn menu_item(
     } else {
         t.c("icon-default")
     };
-    let mut button = row()
+    let line = if item.command == Command::ShowInParent {
+        crate::ui::test_target(row(), "session-show-in-parent")
+    } else {
+        row()
+    };
+    let mut button = line
         .id(("session-menu", index))
         .role(Role::MenuItem)
         .aria_label(item.title.clone())

@@ -16,6 +16,7 @@ mod reveal;
 pub(crate) mod rows;
 pub(crate) mod selection;
 mod session_card;
+mod subagents;
 pub(crate) mod tasks;
 mod toolbar;
 pub(crate) use navigation::step_in_order;
@@ -388,6 +389,8 @@ pub(crate) struct SidebarState {
     folder_drag: std::rc::Weak<folder_reorder::FolderDrag>,
     hovered: Option<HoveredItem>,
     session_card: session_card::State,
+    subagents: RefCell<HashMap<usize, subagents::Group>>,
+    show_finished_subagents: bool,
     panel_was_visible: bool,
     last_quick_archive: Option<Instant>,
     nav_fill: crate::ui::motion::GlideFill,
@@ -450,6 +453,8 @@ impl Default for SidebarState {
             folder_drag: Default::default(),
             hovered: None,
             session_card: Default::default(),
+            subagents: Default::default(),
+            show_finished_subagents: false,
             panel_was_visible: false,
             last_quick_archive: None,
             nav_fill: Default::default(),
@@ -1479,6 +1484,15 @@ impl Workbench {
         let remote_away = remote_workspace
             && self.remote_connection_status()
                 != crate::host::remote::RemoteConnectionStatus::Online;
+        *self.sidebar.subagents.borrow_mut() = if remote_away {
+            HashMap::new()
+        } else {
+            subagents::groups(
+                &self.sessions,
+                &real_indices,
+                self.sidebar.show_finished_subagents,
+            )
+        };
         let cache_deadline = real_indices
             .iter()
             .filter_map(|&idx| sidebar_cache_state(&self.sessions[idx], now).next_wakeup_at(now))
@@ -3199,11 +3213,26 @@ impl Workbench {
         let disabled = completed_selecting && tree.completed_pick == Some(false);
         let hovered =
             !disabled && self.sidebar.hovered == Some(HoveredItem::Session { index, scope });
-        let card_id = session_card::Row { index, scope };
+        let card_id = session_card::Row {
+            index,
+            scope,
+            subagents: false,
+        };
+        let badge_id = session_card::Row {
+            subagents: true,
+            ..card_id
+        };
+        let groups = self.sidebar.subagents.borrow();
+        let subagents = groups.get(&index).filter(|_| !completed_selecting);
+        let badge_open = subagents.is_some()
+            && self.sidebar.session_card.visible(badge_id)
+            && self.session_card_allowed(badge_id, cx);
         let card_visible =
             self.sidebar.session_card.visible(card_id) && self.session_card_allowed(card_id, cx);
-        let in_view =
-            menu_open || self.sidebar.visible_split.borrow().contains(&index) || card_visible;
+        let in_view = menu_open
+            || self.sidebar.visible_split.borrow().contains(&index)
+            || card_visible
+            || badge_open;
         let show_tools = !completed_selecting && (hovered || menu_open || m.compact_tools);
         let hide_end = show_tools && !m.compact_tools;
         let row_fg = if active || hovered || in_view {
@@ -3257,7 +3286,8 @@ impl Workbench {
         let rolled = tree.rolled_up.unwrap_or_default();
         let signal = RowSignal::for_session(sess, rolled, cache_ending);
         let description = signal.map_or(cache_gone_label, |signal| signal.label(t));
-        let indicator = signal.filter(|_| !hide_end).map(|signal| {
+        let show_indicator = !hide_end || subagents.is_some();
+        let indicator = signal.filter(|_| show_indicator).map(|signal| {
             let slot = row().size(px(16.)).justify_center().flex_shrink_0();
             let id = SharedString::from(format!("sess-status:{scope}:{index}"));
             match signal {
@@ -3284,6 +3314,12 @@ impl Workbench {
             }
         });
 
+        // Keep the badge and status in place when hover tools replace the row end.
+        let (indicator, badge_status) = if subagents.is_some() {
+            (None, indicator)
+        } else {
+            (indicator, None)
+        };
         let renaming = self.overlay == Some(Overlay::Rename(index, false));
         let can_rename = !completed_selecting
             && sess.live.source.listed()
@@ -3897,6 +3933,15 @@ impl Workbench {
                         actions.child(button)
                     });
                 el.child(tools)
+            })
+            .when_some(subagents.filter(|_| !renaming), |el, group| {
+                el.child(self.render_subagent_badge(badge_id, group, badge_open, m, cx))
+                    .when_some(badge_status, |el, status| {
+                        el.child(div().ml(m.snap(6.)).child(status))
+                    })
+                    .when(badge_open && can_preview, |el| {
+                        el.child(self.render_subagents_card(badge_id, group, m, cx))
+                    })
             })
             .when(completed_selecting, |el| {
                 el.child(row().ml(m.snap(6.0)).flex_shrink_0().child(

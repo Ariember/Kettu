@@ -13,8 +13,8 @@ use crate::{
     },
 };
 use gpui::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, Pixels, Point, Window, anchored,
-    deferred, div, point, prelude::*, px,
+    Anchor, AnyElement, Context, Div, FontWeight, MouseButton, Pixels, Point, Stateful, Window,
+    anchored, deferred, div, point, prelude::*, px,
 };
 use std::{cell::Cell, time::Duration};
 
@@ -22,6 +22,7 @@ use std::{cell::Cell, time::Duration};
 pub(super) struct Row {
     pub index: usize,
     pub scope: &'static str,
+    pub subagents: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +34,8 @@ pub(super) struct State {
     pub(super) rendered: Cell<bool>,
     position: Point<Pixels>,
     width: Pixels,
+    above: bool,
+    pub(super) available_height: Pixels,
     scroll: Pixels,
 }
 
@@ -60,9 +63,25 @@ impl Workbench {
             if self.overlay.is_some() || self.sidebar.has_popup() || cx.has_active_drag() {
                 return;
             }
-            let x = self.sidebar.scroll_handle.bounds().right().max(anchor.x) + px(10.);
-            let width =
-                (window.viewport_size().width - x - px(8.)).min(px(340. * self.theme.ui_scale()));
+            let viewport = window.viewport_size();
+            let scale = self.theme.ui_scale();
+            let (position, width, above) = if id.subagents {
+                let width = (viewport.width - px(16.)).min(px(360. * scale));
+                let above = anchor.y > viewport.height / 2.;
+                let offset = px(9. * scale + 6.);
+                (
+                    point(
+                        anchor.x - width / 2.,
+                        anchor.y + if above { -offset } else { offset },
+                    ),
+                    width,
+                    above,
+                )
+            } else {
+                let x = self.sidebar.scroll_handle.bounds().right().max(anchor.x) + px(10.);
+                let width = (viewport.width - x - px(8.)).min(px(340. * scale));
+                (point(x, anchor.y - px(4. + 5. * scale)), width, false)
+            };
             if width < px(160.) {
                 return;
             }
@@ -72,6 +91,9 @@ impl Workbench {
             if self.sidebar.session_card.row != Some(id)
                 || self.sidebar.session_card.live_key.as_deref() != session.live.session_key()
             {
+                if self.sidebar.session_card.open {
+                    cx.notify();
+                }
                 self.sidebar.session_card = State {
                     row: Some(id),
                     live_key: session.live.session_key().map(str::to_owned),
@@ -79,11 +101,33 @@ impl Workbench {
                 };
             }
             let card = &mut self.sidebar.session_card;
-            card.position = point(x, anchor.y - px(4. + 5. * self.theme.ui_scale()));
+            card.position = position;
             card.width = width;
+            card.above = above;
+            card.available_height = if above {
+                position.y
+            } else {
+                viewport.height - position.y
+            };
             card.scroll = self.sidebar.scroll_handle.offset().y;
         }
         self.update_session_card(id, HoverPart::Trigger, over, cx);
+    }
+
+    pub(super) fn open_subagent_badge(
+        &mut self,
+        id: Row,
+        anchor: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_session_card(id, true, anchor, window, cx);
+        if self.sidebar.session_card.row == Some(id) && self.session_card_allowed(id, cx) {
+            let card = &mut self.sidebar.session_card;
+            card.hover.timer = None;
+            card.open = true;
+            cx.notify();
+        }
     }
 
     fn update_session_card(
@@ -101,7 +145,12 @@ impl Workbench {
         if show == state.open {
             return;
         }
-        let delay = Duration::from_millis(if show { 600 } else { 150 });
+        let delay = Duration::from_millis(match (id.subagents, show) {
+            (true, true) => 300,
+            (true, false) => 200,
+            (false, true) => 600,
+            (false, false) => 150,
+        });
         state.hover.timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
@@ -122,6 +171,7 @@ impl Workbench {
         let state = &self.sidebar.session_card;
         self.overlay.is_none()
             && !self.sidebar.has_popup()
+            && (!id.subagents || self.sidebar.subagents.borrow().contains_key(&id.index))
             && !cx.has_active_drag()
             && !self.sidebar.plan_ring_hovered
             && self.sidebar.scroll_handle.offset().y == state.scroll
@@ -138,8 +188,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let state = &self.sidebar.session_card;
-        state.rendered.set(true);
         let session = &self.sessions[id.index];
         let host_name = self.current_computer_label();
         let platform = if self.is_remote_workspace() {
@@ -193,23 +241,8 @@ impl Workbench {
             Some(RowSignal::Running | RowSignal::Starting) => ("Clock01Icon", "control-on"),
             _ => ("CheckmarkCircle02Icon", "success"),
         };
-        let body = test_target(col(), "sidebar-session-card")
-            .id("sidebar-session-card")
-            .relative()
-            .occlude()
-            .w(state.width)
-            .rounded(px(12.))
-            .bg(t.c("popover"))
-            .border_1()
-            .border_color(t.c("border-subtle"))
-            .shadow(popover_shadows(t))
-            .text_size(m.text(11.5))
-            .line_height(m.text(16.))
-            .text_color(t.c("text-tertiary"))
-            .on_hover(cx.listener(move |this, &over: &bool, _, cx| {
-                this.update_session_card(id, HoverPart::Popup, over, cx)
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let body = self
+            .session_card_body(id, m, cx)
             .child(
                 col()
                     .w_full()
@@ -307,17 +340,59 @@ impl Workbench {
                         )
                     }),
             );
+        self.place_session_card(body)
+    }
+
+    pub(super) fn session_card_body(
+        &self,
+        id: Row,
+        m: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let state = &self.sidebar.session_card;
+        state.rendered.set(true);
+        let name = if id.subagents {
+            "sidebar-subagents-popup"
+        } else {
+            "sidebar-session-card"
+        };
+        test_target(col(), name)
+            .id(name)
+            .relative()
+            .occlude()
+            .w(state.width)
+            .rounded(px(12.))
+            .bg(t.c("popover"))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .shadow(popover_shadows(t))
+            .text_size(m.text(11.5))
+            .line_height(m.text(16.))
+            .text_color(t.c("text-tertiary"))
+            .on_hover(cx.listener(move |this, &over: &bool, _, cx| {
+                this.update_session_card(id, HoverPart::Popup, over, cx)
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+
+    pub(super) fn place_session_card(&self, body: Stateful<Div>) -> AnyElement {
+        let state = &self.sidebar.session_card;
         deferred(
             anchored()
                 .position(state.position)
-                .anchor(Anchor::TopLeft)
+                .anchor(if state.above {
+                    Anchor::BottomLeft
+                } else {
+                    Anchor::TopLeft
+                })
                 .snap_to_window_with_margin(px(8.))
                 .child(motion::enter(
                     body,
                     "sidebar-session-enter",
                     (-4., 0.),
                     150,
-                    t,
+                    self.theme,
                 )),
         )
         .with_priority(29)

@@ -1,4 +1,186 @@
 use super::{CASES, Harness, Message, MouseButton, bounds, px};
+use crate::host::{CommandLine, Host, Request};
+use async_channel::Receiver;
+use serde_json::{Value, json};
+
+fn open_epoch(commands: &Receiver<CommandLine>, id: usize) -> u32 {
+    std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|line| match line.request {
+            Request::Open { epoch, .. } if line.id == id => Some(epoch),
+            _ => None,
+        })
+        .expect("opening a family member subscribes to its thread")
+}
+
+fn show_thread(h: &mut Harness, id: usize, epoch: u32, messages: Value, more: bool) {
+    h.update(|app, window, cx| {
+        app.fixture_update(
+            json!({
+                "op":"thread", "id":id, "epoch":epoch, "from":0, "messages":messages,
+                "info":{"status":"ready","model":"Codex","contextUsed":46000,"contextSize":256000},
+                "running":false, "more":more, "queue":[], "paused":false
+            }),
+            window,
+            cx,
+        );
+        cx.notify();
+    });
+    h.draw();
+}
+
+fn click(h: &mut Harness, name: &str) {
+    let at = bounds(name).unwrap().center();
+    h.window.simulate_mouse_move(at);
+    h.window.simulate_click(at, MouseButton::Left);
+    h.draw();
+}
+
+fn family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
+    let (host, commands) = Host::fixture();
+    let (root, child) = h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.settings.usage_local_scan = false;
+        let session = |id: &str, parent: Option<&str>, status: &str| json!({
+            "id":id,"handle":format!("handle-{id}"),"projectPath":"example","agentId":"codex",
+            "title":id,"createdAt":100,"updatedAt":500,"permissionCount":0,
+            "parentId":parent,"child":parent.is_some(),"status":status,
+            "origin":if parent.is_some() { "subagent" } else { "user" },
+            "digest":{"tools":9,"durationMs":115000}
+        });
+        app.fixture_update(json!({
+            "op":"catalog","projects":[{"path":"example","name":"Example","missing":false,"handle":"example"}],
+            "sessions":[session("root", None, "ready"),session("reference", Some("root"), "ready"),
+                        session("worker", Some("root"), "running")]
+        }),window,cx);
+        let root = app.session_index_by_key("root").unwrap();
+        let child = app.subagent_index(root, "reference").unwrap();
+        assert!(app.subagent_index(child, "worker").is_none());
+        assert_eq!(app.sessions[child].live.digest.tools, Some(9));
+        app.open_session(root,window,cx);
+        (root,child)
+    });
+    let epoch = open_epoch(&commands, root);
+    show_thread(
+        h,
+        root,
+        epoch,
+        json!([
+            {"kind":"user","text":"Review"},
+            {"kind":"subagent","sessionId":"reference"},
+            {"kind":"subagent","sessionId":"worker"}
+        ]),
+        false,
+    );
+    (commands, root, child)
+}
+
+#[test]
+fn subagent_card_navigates_and_reveals_the_original_across_pages() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (commands, root, child) = family(&mut h);
+        let first = bounds("thread-subagent-1").unwrap();
+        let second = bounds("thread-subagent-2").unwrap();
+        assert!(first.bottom() <= second.top() && first.size.height >= px(40.));
+        click(&mut h, "thread-subagent-1");
+        h.read(|app, _| assert_eq!(app.active, child));
+        let epoch = open_epoch(&commands, child);
+        show_thread(
+            &mut h,
+            child,
+            epoch,
+            json!([{"kind":"assistant","text":"Done"}]),
+            false,
+        );
+        assert!(bounds("subagent-bar").is_ok());
+        assert!(bounds("subagent-stop").is_err());
+        click(&mut h, "header-parent");
+        assert!(bounds("family-summary").is_ok());
+        assert!(bounds(&format!("child-session-{root}")).is_ok());
+        click(&mut h, &format!("child-session-{child}"));
+        assert!(bounds("header-popup").is_err());
+        click(&mut h, "session-more");
+        click(&mut h, "session-show-in-parent");
+        h.read(|app, _| {
+            assert_eq!(app.active, root);
+            assert!(app.search_reveal_active(root));
+        });
+        let epoch = open_epoch(&commands, root);
+        show_thread(
+            &mut h,
+            root,
+            epoch,
+            json!([{"kind":"assistant","text":"Later"}]),
+            true,
+        );
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|line| line.id == root && matches!(line.request, Request::Page))
+        );
+        show_thread(
+            &mut h,
+            root,
+            epoch,
+            json!([
+                {"kind":"subagent","sessionId":"reference"},
+                {"kind":"assistant","text":"Later"}
+            ]),
+            false,
+        );
+        h.read(|app, _| assert!(!app.search_reveal_active(root)));
+        assert!(bounds("thread-subagent-0").is_ok());
+    }
+}
+
+#[test]
+fn subagent_family_opens_from_header_and_uses_real_member_handles() {
+    let mut h = Harness::new(true, false, 1380., 860., vec![]);
+    let (commands, root, child) = family(&mut h);
+    assert!(bounds(&format!("sidebar-subagents-{root}")).is_ok());
+    click(&mut h, "header-family");
+    let token = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|line| match line.request {
+            Request::Service {
+                service: "insights",
+                token,
+                data,
+            } if data["action"] == "usages" => {
+                assert_eq!(line.id, root);
+                assert_eq!(
+                    data["handles"],
+                    json!(["handle-root", "handle-reference", "handle-worker"])
+                );
+                Some(token)
+            }
+            _ => None,
+        })
+        .unwrap();
+    h.update(|app, window, cx| {
+        app.fixture_update(
+            json!({
+                "op":"service","service":"insights","id":root,"token":token,
+                "data":{"action":"usages","items":[
+                    {"handle":"handle-root","usage":{"used":46000,"size":256000}},
+                    {"handle":"handle-reference","usage":null},
+                    {"handle":"handle-worker","usage":null}
+                ],"rollup":{"memberCount":3,"tokensKnown":0,"tokensMissing":3,"tokensPartial":false,
+                    "costKnown":0,"costMissing":3,"costPartial":false,"costs":[]}}
+            }),
+            window,
+            cx,
+        );
+        assert_eq!(app.thread_insights.row(root).unwrap().usages.items.len(), 3);
+    });
+    h.draw();
+    click(&mut h, &format!("child-session-{child}"));
+    h.read(|app, _| assert_eq!(app.active, child));
+    click(&mut h, "subagent-back");
+    h.read(|app, _| assert_eq!(app.active, root));
+    click(&mut h, &format!("sidebar-subagents-{root}"));
+    assert!(bounds("sidebar-subagents-popup").is_ok());
+}
 
 fn plan(body: &str) -> Message {
     Message::Tool {

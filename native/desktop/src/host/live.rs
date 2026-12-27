@@ -136,6 +136,17 @@ pub(crate) enum Status {
     AuthRequired,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SubagentDigest {
+    pub(crate) tools: Option<usize>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) started_at: Option<i64>,
+    pub(crate) cancelled: bool,
+    pub(crate) task_failed: bool,
+    pub(crate) failed: bool,
+}
+
 #[derive(Deserialize)]
 struct LegacySessionPr {
     number: u64,
@@ -149,6 +160,8 @@ struct LegacySessionPr {
 pub(super) struct Summary {
     #[serde(flatten)]
     source: linked::Source,
+    #[serde(default)]
+    digest: SubagentDigest,
     id: String,
     project_path: String,
     agent_id: String,
@@ -260,6 +273,7 @@ pub(crate) struct AgentPreview {
 #[derive(Default)]
 pub(crate) struct Slot {
     pub(crate) source: linked::Source,
+    pub(crate) digest: SubagentDigest,
     key: Option<String>,
     pub agent_id: String,
     pub checked: Option<Box<Agent>>,
@@ -422,6 +436,7 @@ impl Session {
         self.live.preview = None;
         self.live.key = Some(summary.id);
         self.live.source = summary.source;
+        self.live.digest = summary.digest;
         self.live.checked = None;
         self.live.handle = summary.handle;
         self.live.created_at = summary.created_at;
@@ -485,6 +500,7 @@ impl Session {
 
     pub(crate) fn failed_turn_epoch(&self) -> Option<u32> {
         if self.live.current()
+            && !self.subagent_read_only()
             && !self.live.archiving()
             && matches!(
                 self.host_info.status,
@@ -789,6 +805,14 @@ impl Workbench {
             _ => return Err("unsupported_op".into()),
         }
         let session = &self.sessions[id];
+        if session.subagent_read_only()
+            && (matches!(
+                request,
+                Request::Prompt { .. } | Request::Queue { .. } | Request::Resume
+            ) || (matches!(request, Request::Cancel) && !session.host_info.subagent_can_cancel))
+        {
+            return Err("operation_restricted".into());
+        }
         if let Some(reason) = session.live_blocker() {
             return Err(reason.into());
         }

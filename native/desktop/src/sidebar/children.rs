@@ -7,50 +7,53 @@ use std::collections::HashMap;
 use super::{rows, session_is_running};
 use crate::{Session, Workbench};
 
-#[derive(Default)]
-pub(crate) struct HeaderChildren {
-    pub total: usize,
-    pub running: usize,
-    pub waiting: usize,
-    pub rows: Vec<usize>,
-}
-
 impl Workbench {
-    pub(crate) fn header_children(&self, index: usize, with_rows: bool) -> HeaderChildren {
-        let Some(parent) = self.sessions.get(index).filter(|s| s.session_available()) else {
-            return HeaderChildren::default();
-        };
-        let Some(key) = parent.live.session_key() else {
-            return HeaderChildren::default();
-        };
-        if !self.workspace_includes_local() {
-            return HeaderChildren::default();
+    /// The family follows validated session links even when a member has its own pin
+    /// or is a native subagent that does not have a sidebar row.
+    pub(crate) fn session_family(&self, index: usize) -> Vec<(usize, usize)> {
+        let mut root = index;
+        while let Some(parent) = self.parent_session(root) {
+            root = parent;
         }
-        direct_children(&self.sessions, key, with_rows)
+        family_rows(&self.sessions, root)
     }
 }
 
-// The header follows parent IDs, even for subagents and independently pinned sessions.
-fn direct_children(sessions: &[Session], key: &str, with_rows: bool) -> HeaderChildren {
-    let mut children = HeaderChildren::default();
+fn family_rows(sessions: &[Session], root: usize) -> Vec<(usize, usize)> {
+    let Some(parent) = sessions.get(root).filter(|s| s.session_available()) else {
+        return Vec::new();
+    };
+    let Some(root_key) = parent.live.session_key() else {
+        return vec![(root, 0)];
+    };
+    let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, child) in sessions.iter().enumerate() {
-        if child.live.parent_key() != Some(key)
-            || child.live.session_key().is_none_or(|id| id == key)
-            || !child.session_available()
+        if let Some(key) = child.live.parent_key()
+            && child.live.session_key().is_some_and(|id| id != key)
+            && child.session_available()
+            && child.project == parent.project
+            && child.live.is_scratch() == parent.live.is_scratch()
         {
-            continue;
-        }
-        children.total += 1;
-        children.running += usize::from(child.running);
-        children.waiting += usize::from(child.waiting);
-        if with_rows {
-            children.rows.push(i);
+            children.entry(key).or_default().push(i);
         }
     }
-    children
-        .rows
-        .sort_unstable_by_key(|&i| (sessions[i].started_at, sessions[i].live.session_key()));
-    children
+    let mut rows = Vec::new();
+    let mut stack = vec![(root, root_key, 0)];
+    // Remove each adjacency list on first visit. This also bounds malformed cycles.
+    while let Some((index, key, depth)) = stack.pop() {
+        rows.push((index, depth));
+        if let Some(mut ids) = children.remove(key) {
+            ids.sort_unstable_by_key(|&i| (sessions[i].started_at, sessions[i].live.session_key()));
+            for i in ids.into_iter().rev() {
+                if i != root
+                    && let Some(id) = sessions[i].live.session_key()
+                {
+                    stack.push((i, id, depth + 1));
+                }
+            }
+        }
+    }
+    rows
 }
 
 /// Safety cap for nested rendering depth so malformed deep chains stay legible on narrow sidebars.
@@ -290,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn header_children_only_include_direct_available_sessions_in_creation_order() {
+    fn family_includes_available_descendants_in_creation_order() {
         let mut sessions = vec![
             live_row("/a", "parent", Some("parent"), false),
             live_row("/a", "first", Some("parent"), false),
@@ -308,12 +311,14 @@ mod tests {
         }
         sessions[1].running = true;
         sessions[5].waiting = true;
-        let counts = direct_children(&sessions, "parent", false);
-        assert_eq!((counts.total, counts.running, counts.waiting), (3, 1, 1));
-        assert!(counts.rows.is_empty());
-        assert_eq!(direct_children(&sessions, "parent", true).rows, [1, 4, 5]);
-        assert_eq!(direct_children(&sessions, "first", true).rows, [2]);
-        assert!(direct_children(&sessions, "last", true).rows.is_empty());
+        sessions.push(live_row("/b", "outside", Some("parent"), false));
+        sessions.push(live_row("/a", "scratch", Some("parent"), true));
+        assert_eq!(
+            family_rows(&sessions, 0),
+            [(0, 0), (1, 1), (2, 2), (4, 1), (5, 1)]
+        );
+        assert_eq!(family_rows(&sessions, 1), [(1, 0), (2, 1)]);
+        assert_eq!(family_rows(&sessions, 5), [(5, 0)]);
     }
 
     #[test]

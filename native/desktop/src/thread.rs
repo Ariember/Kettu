@@ -1,4 +1,5 @@
 mod cards;
+pub(crate) use cards::subagent_summary;
 mod changes;
 pub(crate) use changes::working::WorkingDiff;
 pub(crate) mod find;
@@ -201,6 +202,7 @@ impl ToolRows {
 #[derive(Default)]
 struct SessionTrack {
     reveal: Option<usize>,
+    subagent_highlight: Option<(String, gpui::Task<()>)>,
     activity: turn::Activity,
     secondary_selection: Option<Rc<RefCell<SelectionState>>>,
     handler_bound: bool,
@@ -1420,6 +1422,22 @@ impl Workbench {
                 .resize_with(session_ix + 1, SessionTrack::default);
         }
         let track = &mut self.thread.sessions[session_ix];
+        if let Some(Message::Subagent { session_id }) =
+            reveal.and_then(|ix| session.messages.get(ix))
+        {
+            let timer = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1600))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(track) = this.thread.sessions.get_mut(session_ix) {
+                        track.subagent_highlight = None;
+                        cx.notify();
+                    }
+                });
+            });
+            track.subagent_highlight = Some((session_id.clone(), timer));
+        }
         if !focused {
             track
                 .secondary_selection
@@ -1980,6 +1998,12 @@ impl Workbench {
             .then(|| markdown::CodeFenceSlots::from_workbench(self));
         let tool_slots = matches!(msg, Message::Tool { .. })
             .then(|| cards::ToolCardSlots::from_workbench(self, session_ix, msg_ix));
+        let child = match msg {
+            Message::Subagent { session_id } => self
+                .subagent_index(session_ix, session_id)
+                .map(|index| &self.sessions[index]),
+            _ => None,
+        };
         let thread = &mut self.thread;
         if thread.sessions.len() <= session_ix {
             thread
@@ -2314,6 +2338,17 @@ impl Workbench {
                 } else {
                     row.into_any_element()
                 }
+            }
+
+            Message::Subagent { session_id } => {
+                if let Some(slot) = docs.get_mut(msg_ix) {
+                    *slot = None;
+                }
+                let highlighted = track
+                    .subagent_highlight
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == session_id);
+                cards::render_subagent(session_id, child, highlighted, card, cx).into_any_element()
             }
 
             Message::Deck => {

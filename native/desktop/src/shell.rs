@@ -1182,43 +1182,14 @@ impl Workbench {
                 cx,
             );
             if let Some(parent) = parent {
-                let title = self.sessions[parent].title.clone();
-                let tip = format!("{} · {title}", t.tr("Parent session", "父会话"));
-                head = head.child(
-                    ui::test_target(row(), "header-parent")
-                        .id(("header-parent", index))
-                        .role(gpui::Role::Button)
-                        .aria_label(tip.clone())
-                        .focusable()
-                        .tab_stop(true)
-                        .cursor_pointer()
-                        .gap(px(5.))
-                        .px(px(5.))
-                        .min_w_0()
-                        .max_w(px(136. * t.ui_scale()))
-                        .h(px(26. * t.ui_scale()))
-                        .rounded(px(7.))
-                        .hover(|s| s.bg(t.c("bg-hover")))
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .text_size(px(t.ui - 1.))
-                        .text_color(t.c("text-secondary"))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .child(icon("ArrowLeft01Icon", 14., t.c("shell-muted")))
-                        .when(room > 480., |d| {
-                            d.child(div().min_w_0().truncate().child(title))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.parent_session(index) == Some(parent) {
-                                this.focus_split(index, window, cx);
-                                this.open_session(parent, window, cx);
-                            }
-                        })),
-                );
+                head = head.child(self.family_crumb(index, parent, room, window, cx));
             }
             let fill = ui::motion::GlideFill::default();
             let more_open = matches!(self.overlay, Some(crate::actions::Overlay::SessionMore(id, _)) if id == index);
-            let editable = session.live.source.origin.as_deref() != Some("bot_work")
-                && self.session_change_blocker(index).is_none();
+            let editable = !matches!(
+                session.live.source.origin.as_deref(),
+                Some("bot_work" | "subagent")
+            ) && self.session_change_blocker(index).is_none();
             let name = if renaming {
                 let measure = |text: gpui::SharedString| {
                     let mut run = window.text_style().to_run(text.len());
@@ -1767,12 +1738,22 @@ impl Workbench {
             .when_some(computer_banner, |el, banner| {
                 el.child(div().w(px(column)).flex_shrink_0().pb(px(6.)).child(banner))
             })
-            .child(col().w(px(column)).flex_shrink_0().child(if focused {
-                self.render_composer(column, available_height.max(1.), window, cx)
-                    .into_any_element()
-            } else {
-                self.render_secondary_composer(index, column, available_height.max(1.), window, cx)
-            }))
+            .child(col().w(px(column)).flex_shrink_0().child(
+                if self.sessions[index].subagent_read_only() {
+                    self.subagent_bar(index, cx).into_any_element()
+                } else if focused {
+                    self.render_composer(column, available_height.max(1.), window, cx)
+                        .into_any_element()
+                } else {
+                    self.render_secondary_composer(
+                        index,
+                        column,
+                        available_height.max(1.),
+                        window,
+                        cx,
+                    )
+                },
+            ))
             .when_some(start_list_el, |el, list| el.child(list))
             .when_some(star_line_el, |el, line| {
                 el.child(

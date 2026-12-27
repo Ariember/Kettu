@@ -273,6 +273,7 @@ export type WireMessage = { anchor?: string } & (
   | { kind: 'user'; text: string; images?: WireThreadImage[]; turnEnd?: WireTurnEnd }
   | { kind: 'assistant'; text: string; at?: number; turnEnd?: WireTurnEnd }
   | { kind: 'tool'; title: string; body: string; info?: WireToolInfo }
+  | { kind: 'subagent'; sessionId: string }
   | {
       kind: 'permission'
       entry: string
@@ -1494,6 +1495,11 @@ function mapEntryUncached(
       const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : undefined
       return { kind: 'assistant', text: entry.markdown, ...(at !== undefined ? { at } : {}) }
     }
+    case 'subagent':
+    case 'session_started':
+      return liveSession && parseEntryId(entry.sessionId) && entry.sessionId !== liveSession
+        ? { kind: 'subagent', sessionId: entry.sessionId }
+        : null
     case 'tool': {
       if (entry.permission !== null || entry.permissionResult !== null) {
         return permissionMessage(entry, projectPath, liveSession, canOpenAuthorization)
@@ -1652,6 +1658,7 @@ export class MessageMapper {
     private readonly canOpenAuthorization = false,
     private readonly computerGeneration?: (sessionId: string) => number | undefined,
     private readonly reviewCapabilities?: ReviewCapabilities,
+    private readonly isChild?: (parentId: string, childId: string) => boolean,
   ) {}
 
   private anchored<T extends WireMessage | null>(message: T, session: string, id: string): T {
@@ -1676,6 +1683,8 @@ export class MessageMapper {
         if (!sessionReportFrom(entry)?.handoff && !entry.from?.handoff) return null
         break
       case 'agent':
+      case 'subagent':
+      case 'session_started':
       case 'tool':
       case 'thought':
       case 'plan':
@@ -1696,6 +1705,11 @@ export class MessageMapper {
 
   entry(entry: ThreadEntry, sessionId: string): WireMessage | null {
     if (!this.live) return null
+    if (
+      (entry.kind === 'subagent' || entry.kind === 'session_started') &&
+      !this.isChild?.(sessionId, entry.sessionId)
+    )
+      return null
     const mapped = mapEntryUncached(
       entry,
       this.projectPath,
@@ -1801,6 +1815,12 @@ export class MessageMapper {
       }
       // App grants are scoped to this turn and the current local permission epoch.
       if (entry.kind === 'computer_app') dynamic = true
+      // A child can be announced after its entry or disappear while the parent stays open.
+      if (
+        (entry.kind === 'subagent' || entry.kind === 'session_started') &&
+        !this.isChild?.(state.session.id, entry.sessionId)
+      )
+        continue
       let mapped = entry.kind === 'computer_app' ? undefined : this.cache.get(entry)
       if (mapped === undefined) {
         mapped = mapEntryUncached(
@@ -1963,6 +1983,8 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
       if (lineageA !== undefined && lineageA === wireLineage.get(other)) return true
       return a.text === other.text
     }
+    case 'subagent':
+      return b.kind === 'subagent' && b.sessionId === a.sessionId
     case 'tool': {
       const other = b as typeof a
       if (a.title !== other.title || a.body.length !== other.body.length) return false
@@ -2718,6 +2740,7 @@ export function displayCacheDrop(raw: SessionView['cacheDrop']): DisplayCacheDro
 // commands and connection settings stay in the host.
 export interface DisplayInfo {
   status?: SessionStatus
+  subagentCanCancel?: true
   fullAccess?: boolean
   modeLook?: 'asks' | 'edits' | 'plan' | 'auto' | 'full'
   collaboration?: 'default' | 'plan'
@@ -2809,6 +2832,9 @@ export function displayInfo(
     ...(cacheExpiry ? { cacheExpiry } : {}),
     ...(cacheDrop ? { cacheDrop } : {}),
     ...(interruption ? { interruption } : {}),
+    ...(session.origin === 'subagent' && session.subagent?.canCancel === true
+      ? { subagentCanCancel: true as const }
+      : {}),
     ...(swarmSupported ? { swarmSupported: true } : {}),
     ...(swarm ? { swarm } : {}),
     ...(backgroundDigest ? { backgroundDigest } : {}),
@@ -2818,6 +2844,7 @@ export function displayInfo(
 function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
   return (
     a.status === b.status &&
+    a.subagentCanCancel === b.subagentCanCancel &&
     a.fullAccess === b.fullAccess &&
     a.modeLook === b.modeLook &&
     a.collaboration === b.collaboration &&

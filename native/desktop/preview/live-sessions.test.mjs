@@ -1380,6 +1380,13 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     { ...saved, id: 'bot-main', origin: 'bot_main', bot: { botId: 'bot-2' } },
   ]
   records.splice(0, records.length, ...linkedRows)
+  for (const parent of linkedRows.filter(
+    (row) => row.origin === 'task' || row.origin === 'routine',
+  )) {
+    const id = parent.id + '-child'
+    records.push({ ...saved, id, origin: 'subagent', parentId: parent.id })
+    openEntries.set(parent.id, [{ kind: 'subagent', id: 's:' + id, sessionId: id }])
+  }
   calls.length = 0
   frames.length = 0
   lookup = undefined
@@ -1397,10 +1404,18 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     assert.equal(projected.stepName, row.task?.stepName)
     assert.equal(projected.routineId, row.routine?.routineId)
     assert.equal(projected.botId, row.bot?.botId)
+    assert.ok(!frames.some((frame) => frame.op === 'summary' && frame.session.parentId === row.id))
     frames.length = 0
     send({ op: 'open', session: row.id, id, epoch: 7 })
     await client.drain()
     assert.ok(frames.some((frame) => frame.op === 'thread' && frame.id === id && frame.epoch === 7))
+    if (row.origin === 'task' || row.origin === 'routine') {
+      const child = frames.findIndex((f) => f.op === 'summary' && f.session.parentId === row.id)
+      const thread = frames.findIndex((f) => f.op === 'thread' && f.id === id)
+      assert.ok(child >= 0 && child < thread)
+      assert.equal(frames[child].session.id, row.id + '-child')
+      assert.equal(frames[thread].messages[0].sessionId, frames[child].session.id)
+    }
     frames.length = 0
     client.receive({ type: 'session.summary', summary: { ...row, title: 'Updated work' } })
     assert.ok(

@@ -726,7 +726,7 @@ pub(super) fn index_messages(
                 }
                 detail
             }
-            Message::Deck => continue,
+            Message::Subagent { .. } | Message::Deck => continue,
         };
         if text.contains("github.com/") || text.contains('#') {
             for reference in extract_github_references_in_text(text) {

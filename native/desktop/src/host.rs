@@ -362,6 +362,10 @@ enum WireMessage {
         #[serde(default, rename = "turnEnd")]
         turn_end: Option<Box<TurnEnd>>,
     },
+    Subagent {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
     Tool {
         title: String,
         body: String,
@@ -638,6 +642,7 @@ impl RemoteSession {
                     }
                     Message::Assistant(text)
                 }
+                WireMessage::Subagent { session_id } => Message::Subagent { session_id },
                 WireMessage::Tool { title, body, info } => Message::Tool {
                     title,
                     body,
@@ -1928,6 +1933,48 @@ mod tests {
         let _ = state.map_rows(&session, 0, vec![row("earlier"), row("one"), row("three")]);
         assert_eq!(state.anchors[1].as_deref(), Some("one"));
         assert_eq!(state.anchors[2].as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn subagent_entries_survive_streaming_replacement_and_history_prepend() {
+        let (mut state, mut session) = thread();
+        let row = |id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind": "subagent", "sessionId": id, "anchor": id
+            }))
+            .unwrap()
+        };
+        let frame = |from, rows, more| ThreadFrame {
+            from,
+            rows,
+            append: None,
+            running: true,
+            more,
+        };
+        state
+            .apply_thread(&mut session, frame(0, vec![row("first")], true), true)
+            .unwrap();
+        state
+            .apply_thread(&mut session, frame(1, vec![row("pending")], true), true)
+            .unwrap();
+        state
+            .apply_thread(&mut session, frame(1, vec![row("second")], true), true)
+            .unwrap();
+        let page = state
+            .apply_thread(
+                &mut session,
+                frame(0, vec![row("old"), row("first"), row("second")], false),
+                true,
+            )
+            .unwrap();
+        assert_eq!(page.prepended, 1);
+        assert_eq!(session.list.item_count(), 3);
+        for (ix, id) in ["old", "first", "second"].iter().enumerate() {
+            assert_eq!(state.anchors[ix].as_deref(), Some(*id));
+            assert!(
+                matches!(&session.messages[ix], Message::Subagent { session_id } if session_id == id)
+            );
+        }
     }
 
     #[test]

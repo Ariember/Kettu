@@ -9,7 +9,9 @@
 pub(crate) mod model;
 mod view;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use gpui::{Context, Window};
 use serde_json::{Value, json};
@@ -581,70 +583,6 @@ impl Workbench {
             return None;
         }
         session.live.live_handle().map(str::to_owned)
-    }
-
-    pub(super) fn family_handles_for(&self, id: usize) -> Vec<(usize, String, String)> {
-        let Some(current) = self.sessions.get(id) else {
-            return Vec::new();
-        };
-        let Some(current_key) = current.live.session_key() else {
-            return self
-                .session_handle_for_insights(id)
-                .map(|h| vec![(id, h, current.title.clone())])
-                .unwrap_or_default();
-        };
-
-        // Walk up to family root without cycling.
-        let mut root_key = current_key.to_owned();
-        let mut seen_up = BTreeSet::new();
-        seen_up.insert(root_key.clone());
-        while let Some(idx) = self.session_index_by_key(&root_key) {
-            let Some(parent) = self
-                .sessions
-                .get(idx)
-                .and_then(|s| s.live.parent_key())
-                .map(str::to_owned)
-            else {
-                break;
-            };
-            if !seen_up.insert(parent.clone()) {
-                break;
-            }
-            if self.session_index_by_key(&parent).is_none() {
-                break;
-            }
-            root_key = parent;
-        }
-
-        // Collect root + all descendants in stable order.
-        let mut visited = BTreeSet::new();
-        let mut queue = vec![root_key];
-        let mut out = Vec::new();
-        while let Some(key) = queue.pop() {
-            if !visited.insert(key.clone()) {
-                continue;
-            }
-            if let Some(idx) = self.session_index_by_key(&key)
-                && let Some(session) = self.sessions.get(idx)
-                && let Some(handle) = session.live.live_handle()
-            {
-                out.push((idx, handle.to_owned(), session.title.clone()));
-            }
-            for session in &self.sessions {
-                if session.live.parent_key() == Some(key.as_str())
-                    && let Some(child_key) = session.live.session_key()
-                    && !visited.contains(child_key)
-                {
-                    queue.push(child_key.to_owned());
-                }
-            }
-        }
-        if out.is_empty()
-            && let Some(h) = self.session_handle_for_insights(id)
-        {
-            out.push((id, h, current.title.clone()));
-        }
-        out
     }
 
     fn send_insight(
@@ -1308,8 +1246,11 @@ impl Workbench {
     }
 
     pub(crate) fn load_family_usages(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
-        let family = self.family_handles_for(id);
-        let handles: Vec<String> = family.into_iter().map(|(_, h, _)| h).collect();
+        let handles: Vec<_> = self
+            .session_family(id)
+            .into_iter()
+            .filter_map(|(index, _)| self.session_handle_for_insights(index))
+            .collect();
         let row = self.thread_insights.entry_mut(id, None);
         row.usages.loading = true;
         row.usages.error = None;

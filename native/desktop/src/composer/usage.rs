@@ -255,7 +255,7 @@ pub(crate) fn token_count(n: u64, zh: bool, unit: TokenUnit) -> String {
     }
 }
 
-fn cost_text(cost: &UsageCost, t: Theme) -> String {
+pub(crate) fn cost_text(cost: &UsageCost, t: Theme) -> String {
     let prefix = match cost.currency.as_str() {
         "USD" => t.tr("$", "US$").to_owned(),
         "EUR" => "€".to_owned(),

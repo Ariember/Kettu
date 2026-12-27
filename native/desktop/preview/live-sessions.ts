@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type { AgentAccount, HostEvent, RunningWork, SessionSummary } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import type { WorktreeInspection } from '@shared/git'
 import { PortRequestError } from '@shared/port-rpc'
+import { subagentRunning } from '@shared/session-groups'
 import {
   liveProject,
   liveSummary,
   projectLiveSummaryCache,
   sameLiveSummaryCache,
+  type SubagentDigest,
 } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { ArchivedLibrary } from './live-admin-archives'
@@ -42,6 +45,22 @@ function projectSummary(
 ): Summary {
   const base = liveSummary(s, parentId, accountKind) as ReturnType<typeof liveSummary> & {
     unread?: boolean
+  }
+  if (s.origin === 'subagent' && (typeof base.title !== 'string' || !base.title.trim())) {
+    base.title = sanitizeLabel(s.description) || null
+  }
+  if (parentId && subagentRunning(s)) {
+    const startedAt = s.turnStartedAt
+    if (startedAt != null && Number.isSafeInteger(startedAt) && startedAt > 0) {
+      base.digest = { startedAt }
+    }
+  } else if (parentId && s.lastTurn) {
+    const { workedMs, reason } = s.lastTurn
+    if (workedMs != null && Number.isSafeInteger(workedMs) && workedMs >= 0) {
+      base.digest = { durationMs: workedMs }
+    }
+    if (reason === 'cancelled') base.digest = { ...base.digest, cancelled: true }
+    if (reason === 'failed') base.digest = { ...base.digest, taskFailed: true }
   }
   if (typeof base.unread === 'boolean') return { ...base, handle }
   return s.attention === undefined
@@ -148,6 +167,8 @@ export class SessionDirectory {
   private readonly rows = new Map<number, Entry>()
   private readonly removed = new Set<string>()
   private readonly deferred = new Map<string, SessionSummary>()
+  private readonly pendingSubagents = new Map<string, Map<string, SessionSummary>>()
+  private readonly pendingParents = new Map<string, string>()
   private creating = 0
   private readonly byRawParent = new Map<string, Set<Entry>>()
   private childListener?: (sessions: Summary[]) => void
@@ -162,6 +183,7 @@ export class SessionDirectory {
     ) => string | undefined,
     private readonly publish?: (summary: Summary) => void,
     private readonly accountKindOf?: (agentId: AgentId) => AgentAccount['kind'] | null,
+    private readonly refreshChildLinks?: (parentId: string) => void,
   ) {}
 
   refreshAgentCache(agentId: AgentId): void {
@@ -281,6 +303,8 @@ export class SessionDirectory {
           ? parent!.summary.id
           : undefined
         if (next !== prev) {
+          if (prev) this.refreshChildLinks?.(prev)
+          if (next) this.refreshChildLinks?.(next)
           if (next !== undefined) {
             child.summary.parentId = next
           } else {
@@ -309,6 +333,13 @@ export class SessionDirectory {
 
   rawSummary(key: string): SessionSummary | undefined {
     return this.entries.get(key)?.rawSummary
+  }
+
+  setDigest(key: string, digest: SubagentDigest): void {
+    const entry = this.entries.get(key)
+    if (!entry?.summary.parentId || isDeepStrictEqual(entry.summary.digest, digest)) return
+    entry.summary = { ...entry.summary, digest }
+    this.publish?.(entry.summary)
   }
 
   handleOf(key: string): string | undefined {
@@ -439,12 +470,88 @@ export class SessionDirectory {
     }
   }
 
+  // The host sorts its catalog newest first, so a nested child may precede all its ancestors.
+  // Keep unlinked records out of the desktop catalog until their parent is actually available.
+  catalog(sessions: SessionSummary[]): Summary[] {
+    const rows: Summary[] = []
+    for (const s of sessions) {
+      if (s.archivedAt != null) continue
+      if (userSession(s)) rows.push(this.track(s))
+      else this.deferSubagent(s)
+    }
+    this.resolveSubagents(rows)
+    return rows
+  }
+
+  private deferSubagent(s: SessionSummary): void {
+    if (s.origin !== 'subagent' || s.missing || !linkableSession(s)) return
+    const parent = validParentId(s.id, s.parentId)
+    if (!parent || this.removed.has(parent)) return
+    const siblings = this.pendingSubagents.get(parent) ?? new Map<string, SessionSummary>()
+    siblings.set(s.id, s)
+    this.pendingSubagents.set(parent, siblings)
+    this.pendingParents.set(s.id, parent)
+  }
+
+  private dropPendingSubagent(id: string): boolean {
+    const parent = this.pendingParents.get(id)
+    if (!parent) return false
+    this.pendingParents.delete(id)
+    const siblings = this.pendingSubagents.get(parent)
+    siblings?.delete(id)
+    if (!siblings?.size) this.pendingSubagents.delete(parent)
+    return true
+  }
+
+  private resolveSubagents(rows: Summary[]): void {
+    if (this.pendingSubagents.size === 0) return
+    // Appending to the queue visits each reachable descendant once, in parent-first order.
+    for (const parent of rows) {
+      const children = this.pendingSubagents.get(parent.id)
+      if (!children) continue
+      this.pendingSubagents.delete(parent.id)
+      for (const child of children.values()) {
+        this.pendingParents.delete(child.id)
+        if (
+          this.entries.has(child.id) ||
+          this.removed.has(child.id) ||
+          !this.canLinkParent(
+            {
+              id: child.id,
+              archivedAt: child.archivedAt,
+              scratch: Boolean(child.scratch),
+              hostProjectPath: child.projectPath,
+            },
+            this.entries.get(parent.id),
+          )
+        )
+          continue
+        rows.push(this.track(child, 'link'))
+      }
+    }
+  }
+
+  publishSubagents(parentId: string): void {
+    if (!this.pendingSubagents.has(parentId)) return
+    const parent = this.get(parentId)
+    if (!parent || parent.archivedAt != null) return
+    const rows = [parent]
+    this.resolveSubagents(rows)
+    for (const child of rows.slice(1)) this.publish?.(child)
+  }
+
   // False revokes a known row whose identity no longer matches.
   receiveSummary(s: SessionSummary): boolean {
-    if (this.entries.has(s.id)) {
+    const known = this.entries.has(s.id)
+    if (known) {
       if (!this.matches(s)) return false
     } else {
-      if (this.removed.has(s.id) || !userSession(s) || s.archivedAt != null) {
+      this.dropPendingSubagent(s.id)
+      if (
+        this.removed.has(s.id) ||
+        s.archivedAt != null ||
+        (!userSession(s) && s.origin !== 'subagent')
+      ) {
         this.deferred.delete(s.id)
         return true
       }
@@ -452,9 +559,15 @@ export class SessionDirectory {
         this.deferred.set(s.id, s)
         return true
       }
+      if (s.origin === 'subagent') {
+        this.deferSubagent(s)
+        if (s.parentId) this.publishSubagents(s.parentId)
+        return true
+      }
     }
     const summary = this.track(s)
     this.publish?.(summary)
+    if (!known) this.publishSubagents(summary.id)
     return true
   }
 
@@ -494,7 +607,20 @@ export class SessionDirectory {
       )
       known.cacheSource = cacheSourceOf(s)
       known.rawSummary = s
+      const previous = known.summary
       known.summary = projectSummary(s, known.summary.handle, parentId, accountKind)
+      if (previous.parentId !== parentId) {
+        if (previous.parentId) this.refreshChildLinks?.(previous.parentId)
+        if (parentId) this.refreshChildLinks?.(parentId)
+      } else if (
+        previous.digest &&
+        previous.status === s.status &&
+        (previous.updatedAt === s.updatedAt || subagentRunning(s)) &&
+        previous.agentId === s.agentId &&
+        previous.origin === 'subagent'
+      ) {
+        known.summary.digest = { ...previous.digest, ...known.summary.digest }
+      }
       this.reconcileDescendantsOf(s.id, true)
       return known.summary
     }
@@ -521,14 +647,17 @@ export class SessionDirectory {
     this.entries.set(s.id, entry)
     this.handles.set(summary.handle, entry)
     this.indexRawParent(entry, rawParentId)
+    if (parentId) this.refreshChildLinks?.(parentId)
     this.reconcileDescendantsOf(s.id, true)
     return summary
   }
 
   remove(key: string): boolean {
+    if (this.dropPendingSubagent(key)) this.removed.add(key)
     if (this.deferred.delete(key)) this.removed.add(key)
     const entry = this.entries.get(key)
     if (!entry) return false
+    if (entry.summary.parentId) this.refreshChildLinks?.(entry.summary.parentId)
     this.indexRawParent(entry, null)
     this.handles.delete(entry.summary.handle)
     this.entries.delete(key)

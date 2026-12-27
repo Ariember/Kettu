@@ -32,7 +32,8 @@ import { ReplicaManager, type HostRequester } from './replica'
 import { liveRequestsPage } from './requests'
 import { isSideOp } from './side'
 import { LiveServices, type DesktopRuntime } from './live-services'
-import { SessionDirectory, userSession } from './live-sessions'
+import { SessionDirectory } from './live-sessions'
+import { LiveSubagents } from './live-subagents'
 import {
   attachPreparedId,
   claimPreparedIdForCreate,
@@ -71,10 +72,6 @@ const fallback: Record<Command['op'], SafeErrorCode> = {
   unqueue: 'unqueue_failed',
   sendnow: 'sendnow_failed',
   resume: 'resume_failed',
-}
-
-function listed(s: SessionSummary): boolean {
-  return userSession(s) && s.archivedAt == null
 }
 
 function panelRequest(req: LiveRequest): req is PanelRequest {
@@ -144,6 +141,7 @@ export class LiveClient {
   private preview?: Draft
   private readonly checkTasks = new Set<Promise<void>>()
   private readonly replicas: ReplicaManager
+  private readonly subagents: LiveSubagents
   private readonly services: LiveServices
   private readonly mediaGrants?: DesktopRuntime['mediaGrants']
   private readonly projects: ProjectDirectory
@@ -162,6 +160,7 @@ export class LiveClient {
       if (!this.closing) this.emit({ v: 1, op: 'summary', session })
     },
     (agentId) => this.accountKinds.get(agentId) ?? null,
+    (parentId) => this.replicas.refreshChildLinks(parentId),
   )
   private readonly beforeCatalog = new Map<string, SessionSummary | null>()
   private readonly bindings = new Map<number, string>()
@@ -363,6 +362,7 @@ export class LiveClient {
       ...(openAuthorization ? { openAuthorization } : {}),
       ...(computer ? { computerGeneration: (id: string) => computer.generation(id) } : {}),
       reviewCapabilities: this.services.reviewCapabilities(),
+      isChild: (parentId, childId) => this.sessions.get(childId)?.parentId === parentId,
       emit: (frame) => {
         if (this.closing || (frame.op !== 'thread' && frame.op !== 'side' && frame.op !== 'error'))
           return
@@ -378,9 +378,13 @@ export class LiveClient {
           // User titles live in the host index. Thread snapshots carry only the agent's title.
           const info = frame.info && { ...frame.info, title: summary.title }
           this.emit({ ...frame, info, epoch })
+          for (const message of frame.messages) {
+            if (message.kind === 'subagent') this.subagents.refresh(message.sessionId)
+          }
         } else this.emit({ v: 1, op: 'failure', action: 'snapshot', id, error: frame.error, epoch })
       },
     })
+    this.subagents = new LiveSubagents(port, this.sessions, this.replicas)
   }
 
   get remoteMarketAdmin(): RemoteMarketAdminAdapter | undefined {
@@ -426,16 +430,16 @@ export class LiveClient {
     ])
     if (this.closing) return
     // A push can arrive while the project and session lists are still in flight.
-    const visible = sessions.filter((s) => listed(s) && !this.beforeCatalog.has(s.id))
+    const visible = sessions.filter((s) => !this.beforeCatalog.has(s.id))
     for (const summary of this.beforeCatalog.values()) {
-      if (summary && listed(summary)) visible.push(summary)
+      if (summary) visible.push(summary)
     }
     this.beforeCatalog.clear()
     this.emit({
       v: 1,
       op: 'catalog',
       projects: this.projects.catalog(projects),
-      sessions: visible.map((session) => this.sessions.track(session)),
+      sessions: this.sessions.catalog(visible),
     })
     this.catalogSent = true
     if (!this.remote && this.settingsRef) {
@@ -618,7 +622,11 @@ export class LiveClient {
         this.beforeCatalog.set(key, summary)
         return
       }
-      if (summary && this.sessions.receiveSummary(summary)) return
+      if (summary && this.sessions.receiveSummary(summary)) {
+        if (summary.origin === 'subagent') this.subagents.refresh(key)
+        return
+      }
+      this.subagents.forget(key)
       if (this.sessions.remove(key))
         this.emit({
           v: 1,
@@ -795,6 +803,9 @@ export class LiveClient {
   private async open(id: number, epoch: number, session: string): Promise<void> {
     if (!this.sessions.has(session)) throw new PreviewError('not_found')
     this.sessions.bind(id, session)
+    // Task and routine parents arrive via openLinked, after their children were listed.
+    // The open request confirms that the desktop has accepted the parent row.
+    this.sessions.publishSubagents(session)
     this.bindings.set(id, session)
     if (this.preview?.req.id === id) this.releaseDraft(this.preview)
     this.activeDraftChecks.delete(id)
@@ -872,6 +883,16 @@ export class LiveClient {
     if (this.closing) return
     const { id } = req
     this.sessions.checkRow(id, req.op)
+    const checkSubagent = () => {
+      const key = this.bindings.get(id)
+      if (
+        key &&
+        this.sessions.get(key)?.origin === 'subagent' &&
+        !this.replicas.subagentAllows(id, key, req.op === 'cancel')
+      ) {
+        throw new PreviewError('operation_restricted')
+      }
+    }
     switch (req.op) {
       case 'addproject': {
         if (this.remote) {
@@ -984,6 +1005,7 @@ export class LiveClient {
       case 'open':
         return this.open(id, req.epoch, req.session)
       case 'retry':
+        checkSubagent()
         if (this.epochs.get(id) !== req.epoch || !this.replicas.canRetry(id))
           throw new PreviewError('retry_failed')
         return this.port.request('sessions.retry', { sessionId: this.bindings.get(id)! })
@@ -997,6 +1019,7 @@ export class LiveClient {
 
     const sessionId = this.replicas.sessionIdOf(id)
     if (!sessionId || !this.epochs.has(id)) throw new PreviewError('session_not_started')
+    if (req.op !== 'choose' && req.op !== 'page') checkSubagent()
     const attachmentProject = () => {
       const session = this.sessions.get(sessionId)
       if (!session || !this.sessions.has(sessionId)) throw new PreviewError('session_closed')
@@ -1009,6 +1032,7 @@ export class LiveClient {
           req,
           attachmentProject,
           (content) => {
+            checkSubagent()
             if (this.closing || !this.sessions.has(sessionId))
               throw new PreviewError('session_closed')
             return this.port.request('sessions.prompt', { sessionId, content })
@@ -1043,6 +1067,7 @@ export class LiveClient {
           req,
           attachmentProject,
           (content) => {
+            checkSubagent()
             if (this.closing || !this.sessions.has(sessionId))
               throw new PreviewError('session_closed')
             return this.port.request('sessions.queue', { sessionId, content })
@@ -1099,6 +1124,7 @@ export class LiveClient {
 
   async close(): Promise<void> {
     this.closing = true
+    this.subagents.close()
     for (const unsub of this.unsubAgentOrder.splice(0)) {
       try {
         unsub()

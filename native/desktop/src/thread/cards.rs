@@ -30,9 +30,12 @@ pub(crate) mod hook_failure;
 mod permissions;
 pub(crate) mod plugin_slot;
 mod quote;
+mod subagent;
 use crate::host::review::{Outcome, Risk};
 pub(super) use edit::UserEdits;
 pub(super) use plugin_slot::ToolCardSlots;
+pub(super) use subagent::render_subagent;
+pub(crate) use subagent::subagent_summary;
 
 const TOOL_PREVIEW_LINES: usize = 28;
 const THOUGHT_PREVIEW_LINES: usize = 12;

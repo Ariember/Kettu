@@ -351,6 +351,22 @@ impl Slot {
 }
 
 impl Session {
+    pub(crate) fn subagent_failed(&self) -> bool {
+        matches!(
+            self.host_info.status,
+            Some(Status::Failed | Status::AuthRequired)
+        ) || (!self.subagent_running() && self.live.digest.task_failed)
+    }
+
+    pub(crate) fn subagent_running(&self) -> bool {
+        self.running
+            || self.waiting
+            || matches!(
+                self.host_info.status,
+                Some(Status::Starting | Status::Running | Status::AwaitingPermission)
+            )
+    }
+
     pub(crate) fn session_available(&self) -> bool {
         !self.archived && !self.live.unlisted
     }
@@ -1576,6 +1592,12 @@ impl Workbench {
             };
             cx.notify();
         }
+    }
+
+    pub(crate) fn subagent_index(&self, parent: usize, key: &str) -> Option<usize> {
+        let child = self.session_index_by_key(key)?;
+        (self.workspace_includes_local() && self.parent_session(child) == Some(parent))
+            .then_some(child)
     }
 
     pub(crate) fn parent_session(&self, id: usize) -> Option<usize> {
