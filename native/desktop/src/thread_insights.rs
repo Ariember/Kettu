@@ -94,7 +94,6 @@ struct ThoughtTranslateRequest {
 }
 
 impl State {
-    #[cfg(test)]
     pub(crate) fn row(&self, id: usize) -> Option<&SessionInsights> {
         self.rows.get(&id)
     }
