@@ -51,23 +51,11 @@ impl Workbench {
         {
             self.show_pane(None, cx);
         }
-        let session = &self.sessions[id];
-        if self.settings.collapse_after_turn
-            && matches!(session.messages[index], Message::Tool { .. })
-        {
-            let mut start = index;
-            while start > 0 && matches!(session.messages[start - 1], Message::Tool { .. }) {
-                start -= 1;
-            }
-            let mut end = index + 1;
-            while matches!(session.messages.get(end), Some(Message::Tool { .. })) {
-                end += 1;
-            }
-            if end > start + 1 && self.thread.open_groups.insert((id, start), true) != Some(true) {
-                session.list.remeasure_items(start..end);
-            }
+        if matches!(self.sessions[id].messages[index], Message::Tool { .. }) {
+            self.thread.request_reveal(id, index);
+        } else {
+            self.sessions[id].reveal(index);
         }
-        session.reveal(index);
         self.composer.focus(window, cx);
         cx.notify();
     }

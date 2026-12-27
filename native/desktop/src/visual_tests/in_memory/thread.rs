@@ -315,6 +315,85 @@ fn jump_to_latest_restores_tail_following_in_a_running_turn() {
 }
 
 #[test]
+fn live_tool_group_grows_and_keeps_manual_disclosures_until_the_reply() {
+    let call = |title: &str, status: &str| Message::Tool {
+        title: title.into(),
+        body: "Command output".into(),
+        expanded: false,
+        info: Some(std::sync::Arc::new(crate::session::ToolInfo {
+            kind: "execute".into(),
+            status: status.into(),
+            ..Default::default()
+        })),
+    };
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![
+                Message::User("Inspect".into()),
+                call("Run first", "completed"),
+            ],
+        );
+        h.update(|app, _, cx| {
+            app.settings.auto_expand_tools_mode = 1;
+            app.settings.collapse_after_turn = true;
+            app.sessions[0].running = true;
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("tool-group-summary").is_err());
+        h.update(|app, _, cx| {
+            app.sessions[0]
+                .messages
+                .push(call("Run second", "in_progress"));
+            app.thread.changed(0, 2, 0);
+            cx.notify();
+        });
+        h.draw();
+        let summary = bounds("tool-group-summary").unwrap();
+        assert!(bounds("turn-progress").unwrap().top() > summary.bottom());
+        h.window.simulate_click(summary.center(), MouseButton::Left);
+        h.draw();
+        let header = bounds("tool-group-open").unwrap();
+        let footer = bounds("tool-group-end").unwrap();
+        let mut second = footer.center();
+        second.y = footer.top() - px(15.);
+        h.window.simulate_click(second, MouseButton::Left);
+        h.draw();
+        assert!(bounds("tool-group-end").unwrap().top() > footer.top());
+        h.window.simulate_click(header.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("tool-group-end").is_err());
+        h.update(|app, _, cx| {
+            app.sessions[0].messages[2] = call("Run second", "failed");
+            app.sessions[0]
+                .messages
+                .push(call("Run third", "completed"));
+            app.thread.changed(0, 2, 0);
+            cx.notify();
+        });
+        h.draw();
+        assert_eq!(bounds("tool-group-summary").unwrap(), summary);
+        assert!(bounds("tool-group-open").is_err());
+        assert!(bounds("turn-progress").is_ok());
+        h.update(|app, _, cx| {
+            app.sessions[0]
+                .messages
+                .push(Message::Assistant("Done".into()));
+            app.sessions[0].running = false;
+            app.thread.changed(0, 4, 0);
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("tool-group-summary").is_ok());
+        assert!(bounds("turn-progress").is_err());
+    }
+}
+
+#[test]
 fn tool_group_opens_from_summary_and_collapses_from_footer_at_larger_text_size() {
     for (zh, dark, width, height) in CASES {
         let read = |name| Message::Tool {

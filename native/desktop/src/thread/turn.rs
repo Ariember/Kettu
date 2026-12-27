@@ -104,7 +104,7 @@ impl Phase {
             if !matches!(info.status.as_str(), "pending" | "in_progress") {
                 continue;
             }
-            let kind = match info.kind.as_str() {
+            let kind = match info.display_kind() {
                 "delete" | "move" => "edit",
                 kind => kind,
             };
@@ -425,7 +425,7 @@ mod tests {
                 status: status.to_owned(),
                 path: None,
                 changes: vec![],
-                review: None,
+                ..Default::default()
             })),
         };
         let mut messages = vec![tool("edit", "pending"), Message::User("go".into())];

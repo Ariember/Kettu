@@ -263,6 +263,41 @@ export function verifyStreamAppendProtocol({
     assert.deepEqual(mapper.review(handoffUser, 'sess-1'), mappedHandoff)
   }
 
+  // An MCP display hint changes the summary, never the tool kind used by plugin filters.
+  {
+    const mapper = new MessageMapper(null, true)
+    const project = (title, rawInput, toolKind = 'execute') =>
+      mapper.entry(
+        {
+          id: 'call',
+          kind: 'tool',
+          title,
+          rawInput,
+          toolKind,
+          status: 'completed',
+          content: [],
+          locations: [],
+          permission: null,
+          permissionResult: null,
+        },
+        'session',
+      ).info
+    const memory = JSON.stringify({ id: 'gpui-windows', unrelated: 'private' })
+    assert.deepEqual(project('kettu: read_memory', memory), {
+      kind: 'execute',
+      status: 'completed',
+      mcpDisplay: { kettuTool: 'read_memory', memoryId: 'gpui-windows' },
+      path: null,
+      changes: [],
+    })
+    assert.equal(project('Run Get-Content README.md').mcpDisplay, undefined)
+    assert.equal(project('kettu: read_memory', memory, 'read').kind, 'read')
+    assert.deepEqual(project('mcp__other__read_memory', memory).mcpDisplay, {})
+    assert.deepEqual(project('kettu: read_memory', '{"id":"a/b"}').mcpDisplay, {
+      kettuTool: 'read_memory',
+    })
+  }
+
   // Git markers keep full copy targets separate from the visible transcript.
   {
     const mapper = new MessageMapper(null, true)

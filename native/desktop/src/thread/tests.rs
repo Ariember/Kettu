@@ -386,7 +386,7 @@ fn tool_row_pass_handles_reverse_layout_and_manual_changes_in_the_next_frame() {
 }
 
 #[test]
-fn default_grouping_keeps_complete_runs_compact_and_separates_turns() {
+fn default_grouping_keeps_live_and_complete_runs_compact_and_separates_turns() {
     let thread = ThreadState::default();
     let settings = Settings::default();
     let tool = || Message::Tool {
@@ -415,13 +415,24 @@ fn default_grouping_keeps_complete_runs_compact_and_separates_turns() {
         thread.resolve_tool_row(0, &messages, 2, true, &settings),
         ToolRowPlan::FoldedGroupHidden,
     );
-    assert!(matches!(
-        thread.resolve_tool_row(0, &messages, 6, true, &settings),
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages[..6], 5, true, &settings),
         ToolRowPlan::Standalone {
+            expanded: false,
             is_running_step: true,
-            ..
         },
-    ));
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 5, true, &settings),
+        ToolRowPlan::FoldedGroupSummary {
+            run_start: 5,
+            run_end: 6
+        },
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 6, true, &settings),
+        ToolRowPlan::FoldedGroupHidden,
+    );
     assert_eq!(
         thread.resolve_tool_row(0, &messages, 5, false, &settings),
         ToolRowPlan::FoldedGroupSummary {
@@ -429,6 +440,45 @@ fn default_grouping_keeps_complete_runs_compact_and_separates_turns() {
             run_end: 6
         },
     );
+}
+
+#[test]
+fn live_tool_groups_stop_at_plans_compactions_permissions_and_messages() {
+    let thread = ThreadState::default();
+    let settings = Settings::default();
+    let step = |title: &str| Message::Tool {
+        title: title.into(),
+        body: "Details".into(),
+        info: None,
+        expanded: false,
+    };
+    for boundary in [
+        step("Plan"),
+        step("Compaction (completed)"),
+        Message::Permission {
+            title: "Review".into(),
+            detail: "Details".into(),
+            approved: None,
+        },
+        Message::Assistant("Next".into()),
+    ] {
+        let messages = [
+            step("Read"),
+            step("Read"),
+            boundary,
+            step("Read"),
+            step("Read"),
+        ];
+        for start in [0, 3] {
+            assert_eq!(
+                thread.resolve_tool_row(0, &messages, start, true, &settings),
+                ToolRowPlan::FoldedGroupSummary {
+                    run_start: start,
+                    run_end: start + 1,
+                }
+            );
+        }
+    }
 }
 
 #[test]
@@ -448,7 +498,7 @@ fn changes_merge_same_paths_only_for_completed_edits_of_this_turn() {
                 deletions: usize::from(!created),
                 preview: diff.into(),
             }],
-            review: None,
+            ..Default::default()
         })),
         expanded: false,
     };
@@ -490,7 +540,7 @@ fn pending_search_hit_survives_an_older_page_before_the_first_frame() {
 }
 
 #[test]
-fn collapse_after_turn_folds_completed_runs_and_preserves_active_or_single_steps() {
+fn collapse_after_turn_keeps_live_runs_auto_expanded_and_folds_finished_runs() {
     let t = test_theme();
     let mut settings = Settings::default();
     settings.collapse_after_turn = true;
@@ -541,14 +591,18 @@ fn collapse_after_turn_folds_completed_runs_and_preserves_active_or_single_steps
         Message::Assistant("Updated calendar.".into()),
     ];
 
-    assert!(matches!(
-        thread.resolve_tool_row(0, &multi, 1, true, &settings),
-        ToolRowPlan::Standalone { expanded: true, .. }
-    ));
-    assert!(matches!(
-        thread.resolve_tool_row(0, &multi, 2, true, &settings),
-        ToolRowPlan::Standalone { expanded: true, .. }
-    ));
+    for ix in [1, 2] {
+        assert_eq!(
+            thread.resolve_tool_row(0, &multi, ix, true, &settings),
+            ToolRowPlan::UnfoldedGroupItem {
+                run_start: 1,
+                run_end: 3,
+                show_header: ix == 1,
+                expanded: true,
+                is_running_step: false,
+            }
+        );
+    }
 
     assert_eq!(
         thread.resolve_tool_row(0, &multi, 1, false, &settings),
@@ -566,7 +620,7 @@ fn collapse_after_turn_folds_completed_runs_and_preserves_active_or_single_steps
         ToolRowPlan::FoldedGroupHidden
     );
 
-    let summary = summarize_tool_group(&multi, 1, 3, t);
+    let summary = summarize_tool_group(&multi, 1, 3, false, t);
     assert_eq!(summary.thought_count, 1);
     assert_eq!(summary.tool_count, 2);
     assert_eq!(summary.failed_count, 1);
@@ -908,6 +962,7 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
                 file_access: None,
                 market_publish: None,
             }),
+            ..Default::default()
         })),
         expanded: false,
     };
@@ -1028,7 +1083,7 @@ fn auto_expand_tools_modes_and_depths_control_runs_steps_and_full_bodies() {
             status: "completed".into(),
             path: None,
             changes: vec![],
-            review: None,
+            ..Default::default()
         })),
         expanded: false,
     };
@@ -1040,7 +1095,7 @@ fn auto_expand_tools_modes_and_depths_control_runs_steps_and_full_bodies() {
             status: "failed".into(),
             path: None,
             changes: vec![],
-            review: None,
+            ..Default::default()
         })),
         expanded: false,
     };
@@ -1404,7 +1459,7 @@ fn hook_failure_rows_summarize_bilingually_expand_raw_details_and_collect_select
         status: "failed".into(),
         path: None,
         changes: vec![],
-        review: None,
+        ..Default::default()
     });
 
     // Structured ToolInfo path (live Claude Code / ACP hook failures).
@@ -1435,7 +1490,7 @@ fn hook_failure_rows_summarize_bilingually_expand_raw_details_and_collect_select
         status: "failed".into(),
         path: None,
         changes: vec![],
-        review: None,
+        ..Default::default()
     });
     let exec_meta = described_tool(&title, "Failed", &exec_info, en);
     assert!(exec_meta.is_hook_failure);
@@ -1539,6 +1594,6 @@ fn hook_failure_rows_summarize_bilingually_expand_raw_details_and_collect_select
         && s.raw_text.as_ref() == body));
 
     // Tool group summary accurately counts failed hooks.
-    let group = summarize_tool_group(&messages, 1, 3, en);
+    let group = summarize_tool_group(&messages, 1, 3, false, en);
     assert_eq!(group.failed_count, 3);
 }

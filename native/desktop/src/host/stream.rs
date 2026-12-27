@@ -168,7 +168,7 @@ mod tests {
             status: "in_progress".into(),
             path: None,
             changes: vec![],
-            review: None,
+            ..Default::default()
         });
         let session = sample_session(vec![
             Message::User("prompt".into()),

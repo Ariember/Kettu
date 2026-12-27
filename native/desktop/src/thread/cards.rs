@@ -1472,7 +1472,9 @@ fn file_summary_names(paths: &[String], t: Theme) -> String {
 
 pub(super) struct ToolGroupSummary {
     parts: Vec<ToolPartCount>,
-    running: bool,
+    current: Option<String>,
+    completed_count: usize,
+    elapsed_ms: Option<u64>,
     pub glyphs: Vec<&'static str>,
     pub thought_count: usize,
     pub tool_count: usize,
@@ -1482,7 +1484,21 @@ pub(super) struct ToolGroupSummary {
 }
 
 impl ToolGroupSummary {
+    fn completed_label(&self, t: Theme) -> Option<String> {
+        let n = self.completed_count;
+        (self.current.is_some() && n > 0).then(|| {
+            if t.zh {
+                format!("· 已完成 {n} 项")
+            } else {
+                format!("· {n} done")
+            }
+        })
+    }
+
     pub fn label(&self, t: Theme) -> String {
+        if let Some(current) = &self.current {
+            return current.clone();
+        }
         if !self.parts.is_empty() {
             return self
                 .parts
@@ -1514,17 +1530,130 @@ impl ToolGroupSummary {
     }
 }
 
+// Prefer work in progress to queued calls. Between calls, only the live tail
+// keeps naming the last one to finish. Thread order breaks ties and missing times.
+fn current_call(run: &[Message], latest: bool, t: Theme) -> Option<String> {
+    let (priority, _, title, body, info) = run
+        .iter()
+        .filter_map(|msg| {
+            let Message::Tool {
+                title,
+                body,
+                info: Some(info),
+                ..
+            } = msg
+            else {
+                return None;
+            };
+            let (priority, at) = match info.status.as_str() {
+                "in_progress" => (2, info.started_at),
+                "pending" => (1, info.started_at),
+                _ if latest => (0, info.ended_at),
+                _ => return None,
+            };
+            Some((priority, at, title, body, info))
+        })
+        .reduce(|prev, next| {
+            if prev.0 > next.0
+                || (prev.0 == next.0 && matches!((prev.1, next.1), (Some(a), Some(b)) if a > b))
+            {
+                prev
+            } else {
+                next
+            }
+        })?;
+    let meta = described_tool(title, body, info, t);
+    let mut text = meta.verb.to_string();
+    if let Some(target) = meta.target {
+        text.push(' ');
+        text.push_str(&target);
+    }
+    if priority == 0
+        && let Some(Message::Tool {
+            title,
+            body,
+            info: None,
+            ..
+        }) = run.last()
+        && is_thought_title(title)
+        && let Some(heading) = clean_thought_preview(body)
+    {
+        text.push_str(" · ");
+        text.push_str(&heading);
+    }
+    // A command can include a whole script. Bound the label before layout.
+    let text = text.lines().next()?.trim();
+    (!text.is_empty()).then(|| text.chars().take(500).collect())
+}
+
+fn tool_elapsed_ms(info: &crate::session::ToolInfo) -> Option<u64> {
+    let start = info.started_at?;
+    match info.ended_at {
+        Some(end) => end.checked_sub(start),
+        None if matches!(info.status.as_str(), "pending" | "in_progress") => {
+            Some(elapsed_turn_ms(start.try_into().ok()?))
+        }
+        None => None,
+    }
+}
+
+// The live stopwatch pauses between calls and counts concurrent work once.
+// The finished summary instead reports the sum of the individual durations.
+fn group_elapsed_ms(run: &[Message], ongoing: bool) -> Option<u64> {
+    let mut total = 0u64;
+    let mut intervals = Vec::new();
+    for msg in run {
+        let Message::Tool {
+            info: Some(info), ..
+        } = msg
+        else {
+            return None;
+        };
+        let start = info.started_at?;
+        if ongoing {
+            intervals.push((start, start.checked_add(tool_elapsed_ms(info)?)?));
+        } else {
+            total = total.checked_add(info.ended_at?.checked_sub(start)?)?;
+        }
+    }
+    intervals.sort_unstable();
+    let mut until = 0;
+    for (start, end) in intervals {
+        total += end.saturating_sub(start.max(until));
+        until = until.max(end);
+    }
+    Some(total)
+}
+
+fn tool_duration(ms: u64, live: bool) -> String {
+    match ms {
+        0..1000 if !live => format!("{}ms", ms.max(1)),
+        0..60_000 => format!("{}.{}s", ms / 1000, ms / 100 % 10),
+        60_000..3_600_000 => format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60),
+        3_600_000..86_400_000 => format!("{}h {:02}m", ms / 3_600_000, ms / 60_000 % 60),
+        _ => format!("{}d {}h", ms / 86_400_000, ms / 3_600_000 % 24),
+    }
+}
+
 pub(super) fn summarize_tool_group<'a>(
     messages: &'a [Message],
     run_start: usize,
     run_end: usize,
+    running: bool,
     t: Theme,
 ) -> ToolGroupSummary {
     use std::collections::HashSet;
 
+    let end = run_end.saturating_add(1).min(messages.len());
+    let run = messages.get(run_start..end).unwrap_or_default();
+    let current = running
+        .then(|| current_call(run, end == messages.len(), t))
+        .flatten();
     let mut summary = ToolGroupSummary {
         parts: Vec::new(),
-        running: false,
+        elapsed_ms: group_elapsed_ms(run, current.is_some()),
+        current,
+        completed_count: 0,
         glyphs: Vec::with_capacity(3),
         thought_count: 0,
         tool_count: 0,
@@ -1532,8 +1661,6 @@ pub(super) fn summarize_tool_group<'a>(
         adds: 0,
         dels: 0,
     };
-    let end = run_end.saturating_add(1).min(messages.len());
-    let run = messages.get(run_start..end).unwrap_or_default();
     let structured = run
         .iter()
         .any(|m| matches!(m, Message::Tool { info: Some(_), .. }));
@@ -1585,7 +1712,8 @@ pub(super) fn summarize_tool_group<'a>(
         };
         let (glyph, status) = if let Some(info) = info {
             summary.tool_count += 1;
-            let kind = ToolPart::of(&info.kind);
+            summary.completed_count += usize::from(info.status == "completed");
+            let kind = ToolPart::of(info.display_kind());
             let file_kind = |path: &str| {
                 if kind == ToolPart::Edit && created.contains(path) {
                     ToolPart::Create
@@ -1608,7 +1736,7 @@ pub(super) fn summarize_tool_group<'a>(
             } else {
                 add(kind, None);
             }
-            (tool_glyph(&info.kind), tool_status(&info.status))
+            (tool_glyph(info.display_kind()), tool_status(&info.status))
         } else {
             let meta = inspect_tool(title, body, false, t);
             let kind = if meta.kind == ToolKind::Thought {
@@ -1637,7 +1765,6 @@ pub(super) fn summarize_tool_group<'a>(
         } else if summary.glyphs.len() < 3 && !summary.glyphs.contains(&glyph) {
             summary.glyphs.push(glyph);
         }
-        summary.running |= status == ToolStatus::Running;
         summary.failed_count += usize::from(status == ToolStatus::Failed);
     }
     if summary.glyphs.is_empty() {
@@ -1795,14 +1922,14 @@ pub(super) fn render_tool_group_open_header(
 }
 
 pub(super) fn render_tool_group_sticky(
-    messages: &[Message],
+    session: &crate::session::Session,
     start: usize,
     end: usize,
     width: f32,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let summary = summarize_tool_group(messages, start, end, t);
+    let summary = summarize_tool_group(&session.messages, start, end, session.running, t);
     div()
         .relative()
         .w_full()
@@ -1907,17 +2034,23 @@ fn tool_group_header(
         GroupHeader::Sticky { width, t } => (true, true, *width, *t),
     };
     let label = summary.label(t);
-    let failure = (!summary.running && summary.failed_count > 0).then(|| {
+    let ongoing = summary.current.is_some();
+    let completed = summary.completed_label(t);
+    let failure = (summary.failed_count > 0).then(|| {
         if t.zh {
             format!("· {} 项失败", summary.failed_count)
         } else {
             format!("· {} failed", summary.failed_count)
         }
     });
-    let accessible = match &failure {
-        Some(failed) => format!("{label} {failed}"),
-        None => label.clone(),
-    };
+    let duration = summary
+        .elapsed_ms
+        .map(|ms| format!("· {}", tool_duration(ms, ongoing)));
+    let mut accessible = label.clone();
+    for suffix in [&completed, &failure, &duration].into_iter().flatten() {
+        accessible.push(' ');
+        accessible.push_str(suffix);
+    }
     // Structured edits have their own changes card. Old transcripts carry
     // counts only in the body, so keep their inline badge.
     let diff = if summary.parts.is_empty() {
@@ -1998,14 +2131,36 @@ fn tool_group_header(
                             .min_w_0()
                             .truncate()
                             .font_weight(crate::ui::text_medium(&label))
-                            .child(label),
+                            .child(super::turn::tool_label(label.into(), ongoing, run_start, t)),
                     )
                     .when_some(diff, |d, badge| d.child(badge))
+                    .when_some(completed, |d, text| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(width >= 320., |d| d.flex_none())
+                                .text_color(t.c("thread-muted"))
+                                .child(text),
+                        )
+                    })
                     .when_some(failure, |d, text| {
                         d.child(div().flex_none().text_color(t.c("danger")).child(text))
+                    })
+                    .when_some(duration.filter(|_| width >= 320.), |d, text| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(t.c("thread-faint"))
+                                .child(text),
+                        )
                     }),
             ),
     )
+}
+
+fn builtin_tool_label(tool: &str, t: Theme) -> Option<&'static str> {
+    include!(concat!(env!("OUT_DIR"), "/tool_labels.rs"))
 }
 
 pub(super) fn described_tool(
@@ -2022,14 +2177,18 @@ pub(super) fn described_tool(
             status,
             has_real_body: base_real_body || hook.has_expandable_detail,
             is_hook_failure: true,
-            glyph: tool_glyph(&info.kind),
+            glyph: tool_glyph(info.display_kind()),
             verb: hook_failure::hook_failed_label(t).into(),
             target: hook_failure::hook_failure_summary(&hook, t).map(Into::into),
             diff_counts: None,
         };
     }
     let done = status == ToolStatus::Completed;
-    let part = ToolPart::of(&info.kind);
+    let part = ToolPart::of(info.display_kind());
+    let builtin = info.mcp_display.as_deref().and_then(|display| {
+        let tool = display.kettu_tool.as_deref()?;
+        Some((builtin_tool_label(tool, t)?, display.memory_id.as_deref()))
+    });
     let target = match part {
         ToolPart::Read | ToolPart::Edit | ToolPart::Delete | ToolPart::Move => {
             info.path.as_deref().filter(|p| !p.is_empty())
@@ -2043,11 +2202,14 @@ pub(super) fn described_tool(
         }
         _ => None,
     };
-    let verb = if target.is_some() {
-        part.verb(done, t)
-    } else {
-        title
-    };
+    let (verb, target) = builtin.unwrap_or_else(|| {
+        let verb = if target.is_some() {
+            part.verb(done, t)
+        } else {
+            title
+        };
+        (verb, target)
+    });
     let diff_counts = if info.changes.is_empty() {
         None
     } else {
@@ -2061,7 +2223,7 @@ pub(super) fn described_tool(
         has_real_body: base_real_body
             || (status == ToolStatus::Failed && hook_failure::is_long_failed_title(title)),
         is_hook_failure: false,
-        glyph: tool_glyph(&info.kind),
+        glyph: tool_glyph(info.display_kind()),
         verb: verb.to_owned().into(),
         target: target.map(|target| {
             if cfg!(windows)
@@ -2107,7 +2269,16 @@ pub(super) fn render_tool_message(
     let diff_badge = meta
         .diff_counts
         .and_then(|(a, d)| render_diff_counts(a, d, settings.code_family(), t));
-    let status_badge = render_tool_status_badge(meta.status, t);
+    let status_badge = render_tool_status_badge(meta.status, t).or_else(|| {
+        let ms = tool_elapsed_ms(opts.info?)?;
+        Some(
+            div()
+                .flex_none()
+                .text_size(px(12. * t.ui_scale()))
+                .text_color(t.c("thread-muted"))
+                .child(tool_duration(ms, active_running)),
+        )
+    });
     let metrics = ToolMetrics::new(t.ui_scale());
     let row_height = if opts.on_rail {
         metrics.step
@@ -2230,6 +2401,9 @@ pub(super) fn render_tool_message(
                             div()
                                 .min_w_0()
                                 .truncate()
+                                .when(meta.target.is_some() && meta.verb.len() <= 24, |d| {
+                                    d.flex_none()
+                                })
                                 .when(opts.on_rail, |d| d.text_color(t.c("text-primary")))
                                 .when(!opts.on_rail, |d| {
                                     d.font_weight(crate::ui::text_medium(&meta.verb))
@@ -4562,9 +4736,98 @@ mod tool_summary_tests {
                 status: status.into(),
                 path: path.map(str::to_owned),
                 changes,
-                review: None,
+                ..Default::default()
             })),
         }
+    }
+
+    #[test]
+    fn tool_group_progress_selects_the_latest_active_call_and_then_the_latest_finish() {
+        let call = |title: &str, status: &str, started_at, ended_at| Message::Tool {
+            title: title.into(),
+            body: "Output".into(),
+            expanded: false,
+            info: Some(Arc::new(ToolInfo {
+                kind: "execute".into(),
+                status: status.into(),
+                started_at,
+                ended_at,
+                ..Default::default()
+            })),
+        };
+        let mut steps = vec![
+            call("Run failed", "failed", Some(5), Some(205)),
+            call("Run cancelled", "cancelled", Some(5), Some(105)),
+            call("Run first", "completed", Some(5), Some(505)),
+            call("Run second", "in_progress", Some(30), None),
+            call("Run third", "in_progress", Some(25), None),
+            call("Run queued", "pending", Some(50), None),
+        ];
+        let live = |steps: &[Message]| summarize_tool_group(steps, 0, 5, true, THEME);
+        assert_eq!(live(&steps).label(THEME), "Run second");
+        assert_eq!(
+            live(&steps).completed_label(THEME).as_deref(),
+            Some("· 1 done")
+        );
+        assert_eq!(live(&steps).failed_count, 1);
+        steps[3] = call("Run second", "completed", Some(30), Some(1530));
+        steps[4] = call("Run third", "completed", Some(25), Some(625));
+        assert_eq!(live(&steps).label(THEME), "Run queued");
+        steps[5] = call("Run queued", "completed", Some(50), Some(450));
+        assert_eq!(live(&steps).label(THEME), "Ran second");
+        assert_eq!(live(&steps).completed_count, 4);
+        assert_eq!(live(&steps).elapsed_ms, Some(1525));
+        steps.push(Message::Assistant("Next".into()));
+        assert_eq!(live(&steps).label(THEME), "Ran 6 commands");
+        assert!(live(&steps).completed_label(THEME).is_none());
+        assert_eq!(live(&steps).elapsed_ms, Some(3300));
+    }
+
+    #[test]
+    fn tool_group_switches_from_live_progress_to_categories_without_inventing_times() {
+        let zh = Theme { zh: true, ..THEME };
+        let memory = || Message::Tool {
+            title: "Read memory".into(),
+            body: "Contents".into(),
+            expanded: false,
+            info: Some(Arc::new(ToolInfo {
+                kind: "execute".into(),
+                mcp_display: Some(Box::new(crate::session::McpDisplay {
+                    kettu_tool: Some("read_memory".into()),
+                    memory_id: Some("gpui-windows".into()),
+                })),
+                status: "completed".into(),
+                ..Default::default()
+            })),
+        };
+        let steps = [
+            step("execute", None, "completed", vec![]),
+            memory(),
+            memory(),
+            memory(),
+            step("execute", None, "failed", vec![]),
+        ];
+        let live = summarize_tool_group(&steps, 0, 4, true, zh);
+        assert_eq!(
+            current_call(&steps[..4], true, zh).unwrap(),
+            "读取记忆 gpui-windows"
+        );
+        assert_eq!(
+            current_call(&steps[..4], true, THEME).unwrap(),
+            "Read memory gpui-windows"
+        );
+        assert_eq!(live.label(zh), "运行 Agent title");
+        assert_eq!(live.completed_label(zh).as_deref(), Some("· 已完成 4 项"));
+        assert_eq!(live.failed_count, 1);
+        assert_eq!(live.elapsed_ms, None);
+        let done = summarize_tool_group(&steps, 0, 4, false, zh);
+        assert_eq!(done.label(zh), "运行了 2 条命令 · 使用了 3 个工具");
+        assert_eq!(done.glyphs, ["Wrench01Icon", "ComputerTerminal01Icon"]);
+        assert_eq!(done.failed_count, 1);
+        assert_eq!(tool_duration(612, false), "612ms");
+        assert_eq!(tool_duration(612, true), "0.6s");
+        assert_eq!(tool_duration(2049, false), "2.0s");
+        assert_eq!(tool_duration(65_000, false), "1m 05s");
     }
 
     #[test]
@@ -4581,7 +4844,7 @@ mod tool_summary_tests {
             step("execute", None, "completed", vec![]),
             read(Some("a/src/index.ts")),
         ];
-        let summary = summarize_tool_group(&steps, 0, steps.len() - 1, THEME);
+        let summary = summarize_tool_group(&steps, 0, steps.len() - 1, false, THEME);
         assert_eq!(
             summary.label(THEME),
             "Read a/src/index.ts, b/src/index.ts and 1 more · Searched 2 times · Used a tool · Edited clock.ts · Ran a command"
@@ -4615,7 +4878,7 @@ mod tool_summary_tests {
             ),
             step("edit", None, "completed", vec![change("src/a.ts", false)]),
         ];
-        let summary = summarize_tool_group(&steps, 0, 1, THEME);
+        let summary = summarize_tool_group(&steps, 0, 1, false, THEME);
         assert_eq!(summary.label(THEME), "Created a.ts · Edited b.ts");
         assert_eq!(summary.glyphs, ["FileEditIcon"]);
         assert_eq!(summary.adds, 3);

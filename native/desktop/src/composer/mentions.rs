@@ -696,7 +696,7 @@ mod tests {
                         preview: String::new(),
                     })
                     .collect(),
-                review: None,
+                ..Default::default()
             })),
             expanded: false,
         };

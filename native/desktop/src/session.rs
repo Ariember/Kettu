@@ -501,14 +501,37 @@ pub(crate) struct FileChange {
     pub preview: String,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpDisplay {
+    pub kettu_tool: Option<String>,
+    pub memory_id: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct ToolInfo {
     pub kind: String,
     pub status: String,
+    #[serde(rename = "mcpDisplay")]
+    pub mcp_display: Option<Box<McpDisplay>>,
+    #[serde(skip)]
+    pub started_at: Option<u64>,
+    #[serde(skip)]
+    pub ended_at: Option<u64>,
     pub path: Option<String>,
     pub changes: Vec<FileChange>,
     #[serde(default)]
     pub review: Option<crate::review_live::Review>,
+}
+
+impl ToolInfo {
+    pub fn display_kind(&self) -> &str {
+        if self.kind == "execute" && self.mcp_display.is_some() {
+            "other"
+        } else {
+            &self.kind
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -73,7 +73,7 @@ impl Header {
         slot.set(None);
         let render = cx.processor(move |app, group: Visible, _, cx| {
             cards::render_tool_group_sticky(
-                &app.sessions[session_ix].messages,
+                &app.sessions[session_ix],
                 group.start,
                 group.end,
                 width,

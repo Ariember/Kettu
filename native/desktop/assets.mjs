@@ -71,12 +71,22 @@ writeFileSync(
   join(output, 'shortcut_labels.rs'),
   'match action {\n' + labels.join('\n') + '\n _ => panic!("Unknown shortcut {action}"),\n}\n',
 )
+const sessionCopy = (lang) =>
+  JSON.parse(readFileSync('../../src/shared/locales/' + lang + '/session.json', 'utf8'))
+const sessionEn = sessionCopy('en')
+const sessionZh = sessionCopy('zh-CN')
+const toolLabels = Object.entries(sessionEn.kettuTool).map(([key, name]) => {
+  const zh = sessionZh.kettuTool[key]
+  if (!zh) throw new Error('Missing tool translation for ' + key)
+  return `${JSON.stringify(key)} => Some(t.tr(${JSON.stringify(name)}, ${JSON.stringify(zh)})),`
+})
+writeFileSync(
+  join(output, 'tool_labels.rs'),
+  'match tool {\n' + toolLabels.join('\n') + '\n_ => None,\n}\n',
+)
 // Use the same time-of-day and returning-user phrases as NewSessionView.
-const greetings = (lang) =>
-  JSON.parse(readFileSync('../../src/shared/locales/' + lang + '/session.json', 'utf8')).newSession
-    .greeting
-const greetingEn = greetings('en')
-const greetingZh = greetings('zh-CN')
+const greetingEn = sessionEn.newSession.greeting
+const greetingZh = sessionZh.newSession.greeting
 const phrases = (g, key) => {
   if (key === 'first') return [g.first]
   const hello = g.hello[key]

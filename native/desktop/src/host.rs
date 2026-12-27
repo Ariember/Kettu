@@ -394,6 +394,7 @@ impl CommandLine {
 #[derive(Default)]
 struct RemoteSession {
     anchors: Vec<Option<Box<str>>>,
+    saw_snapshot: bool,
     permissions: BTreeMap<usize, String>,
     reviews: BTreeMap<usize, Arc<Review>>,
     turn_meta: BTreeMap<usize, Arc<MessageTurnMeta>>,
@@ -497,16 +498,31 @@ impl RemoteSession {
                 });
             }
             let append_index = stream::apply_append_validated(&append, session);
-            let messages = self.map_rows(from, rows);
+            let messages = self.map_rows(session, from, rows);
             let mut change = self.replace(session, from, messages, running, more)?;
             change.from = change.from.min(append_index);
             return Ok(change);
         }
-        let messages = self.map_rows(from, rows);
+        let messages = self.map_rows(session, from, rows);
         self.replace(session, from, messages, running, more)
     }
 
-    fn map_rows(&mut self, from: usize, rows: Vec<WireRow>) -> Vec<WireMessage> {
+    fn map_rows(
+        &mut self,
+        session: &Session,
+        from: usize,
+        mut rows: Vec<WireRow>,
+    ) -> Vec<WireMessage> {
+        // Tool entries have no clock. Only time calls whose start this window observed.
+        if self.saw_snapshot
+            && rows
+                .iter()
+                .any(|r| matches!(r.message, WireMessage::Tool { info: Some(_), .. }))
+        {
+            let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
+            self.observe_tool_times(session, from, &mut rows, now);
+        }
+        self.saw_snapshot = true;
         self.anchors.truncate(from);
         rows.into_iter()
             .map(|row| {
@@ -514,6 +530,42 @@ impl RemoteSession {
                 row.message
             })
             .collect()
+    }
+
+    fn observe_tool_times(&self, session: &Session, from: usize, rows: &mut [WireRow], now: u64) {
+        // Replacements can prepend history or reorder calls. Titles and indexes are not identities.
+        let prior: HashMap<_, _> = self
+            .anchors
+            .iter()
+            .zip(&session.messages)
+            .skip(from)
+            .filter_map(|(key, message)| match message {
+                Message::Tool {
+                    info: Some(info), ..
+                } => Some((key.as_deref()?, info)),
+                _ => None,
+            })
+            .collect();
+        for row in rows {
+            let Some(key) = row.anchor.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let WireMessage::Tool {
+                info: Some(info), ..
+            } = &mut row.message
+            else {
+                continue;
+            };
+            let running = matches!(info.status.as_str(), "pending" | "in_progress");
+            if let Some(old) = prior.get(key) {
+                info.started_at = old.started_at;
+                if !running && let Some(start) = old.started_at {
+                    info.ended_at = old.ended_at.or_else(|| (now >= start).then_some(now));
+                }
+            } else if running && info.review.is_none() {
+                info.started_at = Some(now);
+            }
+        }
     }
 
     fn replace(
@@ -1800,20 +1852,84 @@ mod tests {
 
     #[test]
     fn history_anchors_distinguish_duplicates_and_follow_suffix_replacements() {
-        let (mut state, _) = thread();
+        let (mut state, session) = thread();
         let row = |key: &str| {
             serde_json::from_value(serde_json::json!({
                 "kind": "assistant", "anchor": key, "text": "Same reply"
             }))
             .unwrap()
         };
-        let _ = state.map_rows(0, vec![row("one"), row("two")]);
-        let _ = state.map_rows(1, vec![row("three")]);
+        let _ = state.map_rows(&session, 0, vec![row("one"), row("two")]);
+        let _ = state.map_rows(&session, 1, vec![row("three")]);
         assert_eq!(state.anchors[0].as_deref(), Some("one"));
         assert_eq!(state.anchors[1].as_deref(), Some("three"));
-        let _ = state.map_rows(0, vec![row("earlier"), row("one"), row("three")]);
+        let _ = state.map_rows(&session, 0, vec![row("earlier"), row("one"), row("three")]);
         assert_eq!(state.anchors[1].as_deref(), Some("one"));
         assert_eq!(state.anchors[2].as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn tool_times_follow_observed_calls_across_thread_rewrites() {
+        let (mut state, mut session) = thread();
+        let row = |anchor: Option<&str>, status| {
+            serde_json::from_value(serde_json::json!({
+                "kind": "tool", "anchor": anchor, "title": "Same", "body": "",
+                "info": {
+                    "kind": "execute", "mcpDisplay": {}, "status": status,
+                    "changes": [], "startedAt": 1, "endedAt": 2
+                }
+            }))
+            .unwrap()
+        };
+        let frame = |from, rows| ThreadFrame {
+            from,
+            rows,
+            append: None,
+            running: true,
+            more: false,
+        };
+        let times = |session: &Session, ix: usize| {
+            let Message::Tool {
+                info: Some(info), ..
+            } = &session.messages[ix]
+            else {
+                panic!("expected tool");
+            };
+            assert_eq!(info.kind, "execute");
+            assert_eq!(info.display_kind(), "other");
+            (info.started_at, info.ended_at)
+        };
+        let initial = frame(0, vec![row(Some("old"), "in_progress")]);
+        state.apply_thread(&mut session, initial, true).unwrap();
+        assert_eq!(times(&session, 0), (None, None));
+        let pending = frame(
+            1,
+            vec![row(Some("new"), "pending"), row(None, "in_progress")],
+        );
+        state.apply_thread(&mut session, pending, true).unwrap();
+        let (Some(start), None) = times(&session, 1) else {
+            panic!("missing start");
+        };
+        assert_eq!(times(&session, 2), (None, None));
+        let rewritten = || {
+            frame(
+                0,
+                vec![
+                    row(Some("new"), "failed"),
+                    row(Some("other"), "completed"),
+                    row(Some("old"), "completed"),
+                ],
+            )
+        };
+        state.apply_thread(&mut session, rewritten(), true).unwrap();
+        let elapsed = times(&session, 0);
+        assert_eq!(elapsed.0, Some(start));
+        assert!(elapsed.1.is_some_and(|end| end >= start));
+        assert_eq!(times(&session, 1), (None, None));
+        assert_eq!(times(&session, 2), (None, None));
+        let replay = state.apply_thread(&mut session, rewritten(), true).unwrap();
+        assert_eq!(replay.from, 3);
+        assert_eq!(times(&session, 0), elapsed);
     }
 
     #[test]
@@ -2368,7 +2484,7 @@ mod tests {
             status: "completed".into(),
             path: None,
             changes: vec![],
-            review: None,
+            ..Default::default()
         });
         let mut session = Session::new(
             "test".into(),

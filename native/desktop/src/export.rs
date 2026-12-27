@@ -557,7 +557,7 @@ mod tests {
                     status: status.into(),
                     path: path.map(str::to_owned),
                     changes: Vec::new(),
-                    review: None,
+                    ..Default::default()
                 })
             }),
             expanded: true,

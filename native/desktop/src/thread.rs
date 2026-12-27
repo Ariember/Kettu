@@ -695,9 +695,7 @@ impl ThreadState {
             expanded: expanded(),
             is_running_step,
         };
-        if !messages.get(msg_ix).is_some_and(is_groupable_tool)
-            || rows.active(messages, running, msg_ix)
-        {
+        if !messages.get(msg_ix).is_some_and(is_groupable_tool) {
             return standalone();
         }
 
@@ -713,7 +711,14 @@ impl ThreadState {
             let group = (
                 start,
                 end,
-                self.tool_group_open(session_ix, messages, start, end, settings),
+                self.tool_group_open(
+                    session_ix,
+                    messages,
+                    start,
+                    end,
+                    rows.active(messages, running, start),
+                    settings,
+                ),
             );
             rows.group.set(Some(group));
             group
@@ -740,6 +745,7 @@ impl ThreadState {
         messages: &[Message],
         run_start: usize,
         run_end: usize,
+        active_turn: bool,
         settings: &Settings,
     ) -> bool {
         let manual = self.open_groups.get(&(session_ix, run_start)).copied();
@@ -763,7 +769,7 @@ impl ThreadState {
         };
         (run_start..=run_end).any(pinned)
             || (manual.is_none()
-                && !settings.collapse_after_turn
+                && (active_turn || !settings.collapse_after_turn)
                 && should_auto_expand_run(&messages[run_start..=run_end], settings))
     }
 
@@ -976,7 +982,14 @@ fn is_review_tool(msg: &Message) -> bool {
 }
 
 fn is_groupable_tool(msg: &Message) -> bool {
-    matches!(msg, Message::Tool { .. }) && !is_review_tool(msg)
+    match msg {
+        Message::Tool {
+            info: Some(info), ..
+        } => info.review.is_none(),
+        // The adapter projects plans and history dividers as untyped tool cards.
+        Message::Tool { title, .. } => title != "Plan" && !title.starts_with("Compaction ("),
+        _ => false,
+    }
 }
 
 fn tool_run(messages: &[Message], msg_ix: usize) -> (usize, usize) {
@@ -1308,7 +1321,7 @@ impl Workbench {
             });
         let mut reserve_header = None;
         if let Some(ix) = reveal
-            && is_groupable_tool(&session.messages[ix])
+            && !is_review_tool(&session.messages[ix])
             && let Message::Tool {
                 title, body, info, ..
             } = &session.messages[ix]
@@ -1786,7 +1799,7 @@ impl Workbench {
         let focused = self.active == session_ix;
         let deck_open = focused && self.pane == Some(Pane::Deck);
 
-        let tool_plan = is_groupable_tool(msg).then(|| {
+        let tool_plan = matches!(msg, Message::Tool { .. }).then(|| {
             self.thread.resolve_tool_row_in_pass(
                 session_ix,
                 &session.messages,
@@ -1869,7 +1882,7 @@ impl Workbench {
             ) => Some((
                 run_start,
                 run_end,
-                summarize_tool_group(&session.messages, run_start, run_end, t),
+                summarize_tool_group(&session.messages, run_start, run_end, running, t),
             )),
             _ => None,
         };
@@ -2857,16 +2870,8 @@ impl Workbench {
         self.thread.entrance = (!collapsing).then(|| motion::Entrance::tools(run_start, run_end));
         if collapsing {
             self.anchor_range_before_collapse(run_start, run_end);
-            let auto_open = !self.settings.collapse_after_turn
-                && self.sessions.get(session_ix).is_some_and(|s| {
-                    run_end < s.messages.len()
-                        && should_auto_expand_run(&s.messages[run_start..=run_end], &self.settings)
-                });
-            if auto_open {
-                self.thread.open_groups.insert(key, false);
-            } else {
-                self.thread.open_groups.remove(&key);
-            }
+            // A later step can trigger auto-expansion after the user closed the run.
+            self.thread.open_groups.insert(key, false);
             for ix in run_start..=run_end {
                 self.thread.manual_tools.remove(&(session_ix, ix));
                 if let Some(session) = self.sessions.get_mut(session_ix)

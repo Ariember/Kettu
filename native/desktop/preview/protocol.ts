@@ -4,6 +4,14 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { harnessOf, isAgentId } from '@shared/agents'
 import { hunksOfDiff, structuredDiffToPatch } from '@shared/diff-hunks'
+import {
+  displayMcpCallsOf,
+  isMcpToolDisplay,
+  KETTU_SERVER,
+  kettuGatewayCallOf,
+  parseJsonToolInput,
+} from '@shared/mcp-call'
+import { MEMORY_ID } from '@shared/memory'
 import { PortRequestError } from '@shared/port-rpc'
 import type { OwnRelayProblem } from '@shared/remote/own-relay'
 import { FORM_FIELDS, FORM_KEY_CHARS } from '../../../src/agent-host/elicitation'
@@ -224,6 +232,7 @@ type WireQuestion = PendingQuestion & {
 interface WireToolInfo {
   kind: ToolEntry['toolKind']
   status: ToolEntry['status']
+  mcpDisplay?: { kettuTool?: string; memoryId?: string }
   path: string | null
   changes: WireFileChange[]
   review?: WireReview
@@ -936,13 +945,33 @@ function formatToolOutput(entry: ToolEntry, projectPath: string | null): string 
   return parts.join('\n\n')
 }
 
+// Keep the original kind for plugin matching. Only pass the display name and
+// a memory slug, never an MCP argument object, to the native tool row.
+function mcpDisplay(entry: ToolEntry): WireToolInfo['mcpDisplay'] {
+  const resolved = displayMcpCallsOf(entry.title, entry.rawInput)
+  if (!resolved) return entry.toolKind === 'execute' && isMcpToolDisplay(entry) ? {} : undefined
+  const [call] = resolved.calls
+  if (!resolved.allowKettuLookup || resolved.calls.length !== 1 || call?.server !== KETTU_SERVER) {
+    return entry.toolKind === 'execute' ? {} : undefined
+  }
+  const gateway = kettuGatewayCallOf(entry.title, entry.rawInput)
+  const kettuTool = gateway?.tool ?? call.tool
+  if (!/^[a-z0-9_]{1,80}$/.test(kettuTool)) return {}
+  if (kettuTool !== 'read_memory' || !call.direct) return { kettuTool }
+  const args = gateway?.arguments ?? resolved.unwrappedArgs ?? parseJsonToolInput(entry.rawInput)
+  const id = args?.id
+  return typeof id === 'string' && MEMORY_ID.test(id) ? { kettuTool, memoryId: id } : { kettuTool }
+}
+
 // Derive both counts and visible lines from the same bounded edit script. Keep
 // common lines separate from edits in compact hunks and whole-file replacements.
 function toolInfo(entry: ToolEntry, projectPath: string | null): WireToolInfo {
   const { images, generatedImages } = projectToolImages(entry, projectPath)
+  const display = mcpDisplay(entry)
   const info: WireToolInfo = {
     kind: entry.toolKind,
     status: entry.status,
+    ...(display ? { mcpDisplay: display } : {}),
     path: entry.locations[0] ? relativeDisplayPath(entry.locations[0].path, projectPath) : null,
     changes: [],
     ...(images.length > 0 ? { images } : {}),
