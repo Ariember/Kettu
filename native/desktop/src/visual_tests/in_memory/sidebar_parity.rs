@@ -227,11 +227,24 @@ fn hovering_pin_never_claims_editor_keys_or_focus() {
     h.draw();
     hover_pin(&mut h);
     click(&mut h, "sidebar-pin-0");
+    assert!(bounds("sidebar-pin-project").is_ok());
+    h.update(|app, window, cx| assert!(!app.composer.editor_focused(window, cx)));
     h.window.simulate_keystroke("down");
     h.window.simulate_keystroke("enter");
     h.draw();
     h.update(|app, window, cx| {
         assert_eq!(session_pin_scope(&app.sessions[0]), Some(PinScope::Project));
+        assert!(app.composer.editor_focused(window, cx));
+        assert_eq!(app.composer.value(cx).to_lowercase(), "pp");
+    });
+    hover_pin(&mut h);
+    h.app.advance_clock(Duration::from_millis(160));
+    h.draw();
+    assert!(bounds("sidebar-pin-global").is_ok());
+    click(&mut h, "sidebar-pin-0");
+    press(&mut h, "shift-p");
+    h.update(|app, window, cx| {
+        assert_eq!(session_pin_scope(&app.sessions[0]), Some(PinScope::Global));
         assert!(app.composer.editor_focused(window, cx));
         assert_eq!(app.composer.value(cx).to_lowercase(), "pp");
     });

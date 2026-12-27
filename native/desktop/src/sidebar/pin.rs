@@ -23,6 +23,31 @@ type Row = (usize, &'static str);
 pub(super) struct State {
     row: Option<Row>,
     hover: HoverPair,
+    focus: Option<MenuFocus>,
+}
+
+struct MenuFocus {
+    window: gpui::AnyWindowHandle,
+    menu: gpui::FocusHandle,
+    previous: Option<gpui::FocusHandle>,
+}
+
+impl State {
+    pub(super) fn release_focus(&mut self, cx: &mut Context<Workbench>) {
+        let Some(focus) = self.focus.take() else {
+            return;
+        };
+        // A click outside can focus another control before the menu disappears.
+        cx.defer(move |cx| {
+            let _ = focus.window.update(cx, |_, window, cx| {
+                if focus.menu.is_focused(window)
+                    && let Some(previous) = focus.previous.filter(|p| p.is_rendered(window))
+                {
+                    previous.focus(window, cx);
+                }
+            });
+        });
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,7 +59,6 @@ pub(super) struct Menu {
     current: Option<PinScope>,
     project: bool,
     viewport_height: Pixels,
-    interactive: bool,
     cursor: Option<usize>,
 }
 
@@ -70,11 +94,11 @@ impl Workbench {
             })
     }
 
-    pub(super) fn dismiss_stale_pin(&mut self) {
+    pub(super) fn dismiss_stale_pin(&mut self, cx: &mut Context<Self>) {
         if let Some(SidebarPopup::Pin(menu)) = &self.sidebar.popup
             && !self.pin_available(menu)
         {
-            self.sidebar.close_popups();
+            self.close_sidebar_popups(cx);
         }
     }
 
@@ -88,7 +112,6 @@ impl Workbench {
             current: session_pin_scope(session),
             project: supports_project_pin(session),
             viewport_height: window.viewport_size().height,
-            interactive: false,
             cursor: None,
         })
     }
@@ -201,13 +224,21 @@ impl Workbench {
                     }))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        let was_open = this.pin_open(id);
+                        let was_open = this.pin_open(id) && this.sidebar.pin.focus.is_some();
                         this.close_sidebar_popups(cx);
                         if (!was_open || ev.is_keyboard())
                             && let Some(mut menu) = this.pin_target(id, anchor.get(), window)
                             && this.pin_available(&menu)
                         {
-                            menu.interactive = true;
+                            // GPUI resolves editor key bindings before capture_key_down.
+                            // Only an explicit activation transfers focus to the menu.
+                            let focus = MenuFocus {
+                                window: window.window_handle(),
+                                menu: cx.focus_handle(),
+                                previous: window.focused(cx),
+                            };
+                            focus.menu.focus(window, cx);
+                            this.sidebar.pin.focus = Some(focus);
                             menu.cursor = ev.is_keyboard().then_some(0);
                             this.sidebar.pin.row = Some(id);
                             this.sidebar
@@ -237,7 +268,12 @@ impl Workbench {
         };
         let key = &event.keystroke;
         // Hover must leave typing and caret movement with the focused editor.
-        if !menu.interactive
+        if !self
+            .sidebar
+            .pin
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.menu.is_focused(window))
             || self.overlay.is_some()
             || self.composer.is_composing(cx)
             || is_ime_preedit(key)
@@ -299,6 +335,9 @@ impl Workbench {
             .bg(t.c("popover"))
             .role(Role::Menu)
             .aria_label(t.tr("Pin", "置顶"))
+            .when_some(self.sidebar.pin.focus.as_ref(), |body, focus| {
+                body.track_focus(&focus.menu)
+            })
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_hover(cx.listener(move |this, &over, window, cx| {
                 this.hover_pin(id, None, over, window, cx);

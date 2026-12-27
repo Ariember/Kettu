@@ -1963,7 +1963,7 @@ impl Workbench {
     }
 
     pub(crate) fn sync_sidebar_visibility(&mut self, cx: &mut Context<Self>) -> bool {
-        self.dismiss_stale_pin();
+        self.dismiss_stale_pin(cx);
         if self.page != Page::Chat || self.sidebar.collapsed_over != Some(self.active) {
             self.sidebar.collapsed_over = None;
         }
@@ -1991,6 +1991,7 @@ impl Workbench {
 
     pub(crate) fn close_sidebar_popups(&mut self, cx: &mut Context<Self>) -> bool {
         let was_host = self.sidebar.is_host_popup_open();
+        self.sidebar.pin.release_focus(cx);
         let closed = self.sidebar.close_popups();
         if was_host && self.is_remote_workspace() {
             self.unwatch_remote_host_load(cx);
