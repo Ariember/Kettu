@@ -147,7 +147,7 @@ fn delay(index: usize) -> f32 {
     index.min(8) as f32 * 20.
 }
 
-fn height_limit(viewport: f32) -> f32 {
+pub(super) fn height_limit(viewport: f32) -> f32 {
     if viewport.is_finite() && viewport > 0. {
         (viewport * 0.85).round().clamp(480., 960.)
     } else {

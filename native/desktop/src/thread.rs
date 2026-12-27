@@ -202,6 +202,7 @@ impl ToolRows {
 #[derive(Default)]
 struct SessionTrack {
     reveal: Option<usize>,
+    expanded_prompts: HashSet<usize>,
     closing: Option<motion::Closing>,
     subagent_highlight: Option<(String, gpui::Task<()>)>,
     activity: turn::Activity,
@@ -331,6 +332,12 @@ impl ThreadState {
         track.changes_by_reply.retain(|&reply, _| reply < from);
         if prepended > 0 {
             track.activity.prepend(from, prepended);
+            if !track.expanded_prompts.is_empty() {
+                track.expanded_prompts = std::mem::take(&mut track.expanded_prompts)
+                    .into_iter()
+                    .map(|ix| if ix >= from { ix + prepended } else { ix })
+                    .collect();
+            }
             if let Some(index) = &mut track.reveal
                 && *index >= from
             {
@@ -456,6 +463,7 @@ impl ThreadState {
         if track.docs.len() > from + 1 {
             track.docs.truncate(from + 1);
         }
+        track.expanded_prompts.retain(|&ix| ix < from);
         self.code_wrap
             .retain(|&(s, m, _)| s != session_ix || m <= from);
         self.code_fold_overrides
@@ -1434,6 +1442,15 @@ impl Workbench {
             }
         }
         let mut unfolded_for_find = false;
+        if let Some(ix) = reveal
+            && matches!(session.messages[ix], Message::User(_))
+            && self.thread.sessions[session_ix].expanded_prompts.insert(ix)
+        {
+            unfolded_for_find = true;
+            if ix < list_state.item_count() {
+                list_state.remeasure_items(ix..ix + 1);
+            }
+        }
         if let Some(fr) = find_reveal.as_ref()
             && fr.msg_ix < msg_count
         {
@@ -2205,6 +2222,7 @@ impl Workbench {
                     turn_meta.as_ref(),
                     card,
                     &thread.user_edits,
+                    track.expanded_prompts.contains(&msg_ix),
                     edit_mode,
                     rewind_panel,
                     user_plugin_actions,

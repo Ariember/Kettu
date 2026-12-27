@@ -118,6 +118,30 @@ impl SelectionState {
         self.painted.clear();
     }
 
+    // The whole prompt lays out at its natural height. Only visible lines
+    // may receive clicks or participate in drag selection below the fold.
+    pub fn clip_prompt(&mut self, msg_ix: usize, bottom: Pixels) {
+        self.painted.retain_mut(|segment| {
+            if segment.node.msg_ix != msg_ix || segment.bounds.bottom() <= bottom {
+                return true;
+            }
+            if segment.bounds.top() >= bottom {
+                return false;
+            }
+            segment.bounds.size.height = bottom - segment.bounds.top();
+            let last_row = point(
+                segment.bounds.right() + px(1.),
+                bottom - segment.layout.line_height() * 0.5,
+            );
+            segment.visible_end = byte_at_layout(
+                &segment.layout,
+                &segment.raw_text[..segment.visible_end],
+                last_row,
+            );
+            true
+        });
+    }
+
     pub fn clear(&mut self) {
         self.anchor = None;
         self.head = None;

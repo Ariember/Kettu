@@ -24,6 +24,7 @@ use super::{
     turn::Phase,
 };
 
+mod clamp;
 mod edit;
 mod git;
 pub(crate) mod hook_failure;
@@ -501,6 +502,7 @@ pub(super) fn render_user_message(
     meta: Option<&crate::host::MessageTurnMeta>,
     card: CardContext<'_>,
     edits: &UserEdits,
+    expanded: bool,
     edit_mode: UserEditMode,
     rewind_panel: Option<Div>,
     plugin_actions: Vec<AnyElement>,
@@ -803,7 +805,7 @@ pub(super) fn render_user_message(
                     )))
                     .border_color(t.c("message-user-border"))
                     .bg(t.c("message-user-bg"))
-                    .child(bubble_body),
+                    .child(clamp::render(bubble_body, expanded, card, window, cx)),
             )
         })
         .child(footer)

@@ -543,6 +543,18 @@ fn pending_search_hit_survives_an_older_page_before_the_first_frame() {
 }
 
 #[test]
+fn long_prompt_expansion_follows_history_and_expires_on_replacement() {
+    let mut thread = ThreadState::default();
+    thread.changed(0, 0, 0);
+    thread.sessions[0].expanded_prompts.extend([2, 5]);
+    thread.changed(1, 0, 10);
+    thread.changed(0, 3, 10);
+    assert_eq!(thread.sessions[0].expanded_prompts, [2, 15].into());
+    thread.changed(0, 15, 0);
+    assert_eq!(thread.sessions[0].expanded_prompts, [2].into());
+}
+
+#[test]
 fn collapse_after_turn_keeps_live_runs_auto_expanded_and_folds_finished_runs() {
     let t = test_theme();
     let mut settings = Settings::default();

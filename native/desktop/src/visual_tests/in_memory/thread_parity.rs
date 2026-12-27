@@ -1,7 +1,48 @@
 //! Transcript controls through the live thread and native pointer dispatch.
 use super::{CASES, Harness, Message, MouseButton, bounds, host::Request, thread_images::connect};
+use gpui::px;
 use serde_json::json;
 use std::time::Duration;
+
+#[test]
+fn long_prompt_clamps_only_the_body_and_search_reveals_the_last_line() {
+    for (zh, dark, width, height) in [(true, true, 680., 720.), (false, false, 1240., 850.)] {
+        let prompt = format!(
+            "{}needle",
+            if zh { "继续\n" } else { "Continue\n" }.repeat(18)
+        );
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User(prompt.clone())]);
+        h.draw();
+        let height = || bounds("user-message-clip").unwrap().size.height;
+        assert_eq!(height(), px(300.));
+        let copy = bounds("message-action-0-1").unwrap();
+        h.window.simulate_mouse_move(copy.center());
+        h.draw();
+        h.window.simulate_click(copy.center(), MouseButton::Left);
+        h.draw();
+        h.read(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(prompt.as_str())
+            )
+        });
+
+        let toggle = || bounds("user-message-toggle").unwrap().center();
+        h.window.simulate_click(toggle(), MouseButton::Left);
+        h.draw();
+        let expanded = height();
+        assert!(expanded > px(324.));
+        h.window.simulate_click(toggle(), MouseButton::Left);
+        h.draw();
+        assert_eq!(height(), px(300.));
+        h.update(|app, window, cx| app.open_thread_find(window, cx));
+        h.draw();
+        h.window.simulate_input("needle");
+        h.draw();
+        assert_eq!(height(), expanded);
+        h.read(|app, _| assert_eq!(app.thread.find.outline_hits(0, 0..1), Some((1, true))));
+    }
+}
 
 #[test]
 fn folded_code_keeps_the_full_copy_and_wrap_position() {
