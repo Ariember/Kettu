@@ -1012,6 +1012,28 @@ fn tool_run(messages: &[Message], msg_ix: usize) -> (usize, usize) {
     (run_start, run_end)
 }
 
+// A turn end is attached to its last reply or originating prompt, even if tools
+// or a steered message follow it. A newer turn without metadata still supersedes it.
+fn latest_cancelled_message(
+    host: &crate::host::Host,
+    session: usize,
+    messages: &[Message],
+) -> Option<usize> {
+    let (index, _) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(ix, msg)| match msg {
+            Message::User(_) => !host
+                .message_turn_meta(session, *ix)
+                .is_some_and(|m| m.sent.steered),
+            Message::Assistant(text) => !text.trim().is_empty(),
+            _ => false,
+        })?;
+    let end = host.message_turn_meta(session, index)?.turn_end.as_ref()?;
+    (end.stop_reason == "cancelled").then_some(index)
+}
+
 fn active_turn_start(messages: &[Message], running: bool) -> Option<usize> {
     if !running || messages.is_empty() {
         return None;
@@ -1626,12 +1648,9 @@ impl Workbench {
         if !scrolled_up || phase.is_some() {
             track.unseen_ended = false;
         } else if track.was_running || track.was_waiting || (!track.was_failed && failed) {
-            let cancelled = self
-                .host
-                .as_ref()
-                .and_then(|host| host.message_turn_meta(session_ix, msg_count - 1))
-                .and_then(|meta| meta.turn_end.as_ref())
-                .is_some_and(|end| end.stop_reason == "cancelled");
+            let cancelled = self.host.as_ref().is_some_and(|host| {
+                latest_cancelled_message(host, session_ix, &session.messages).is_some()
+            });
             track.unseen_ended = failed || !cancelled;
         }
         track.was_running = running;
@@ -2063,14 +2082,36 @@ impl Workbench {
                 if let Some(slot) = docs.get_mut(msg_ix) {
                     *slot = None;
                 }
-                let edit_mode = if self.live.is_some() {
-                    cards::UserEditMode::LiveRewind
-                } else if self.host.is_some() {
-                    cards::UserEditMode::HostCopyOnly
+                let edit_mode = if session.archived || text.is_empty() {
+                    cards::UserEditMode::Hidden
+                } else if self.live.is_none() {
+                    if self.host.is_some() {
+                        cards::UserEditMode::HostCopyOnly
+                    } else {
+                        cards::UserEditMode::LocalFork
+                    }
+                } else if turn_meta.as_ref().is_some_and(|m| m.sent.steered) {
+                    cards::UserEditMode::Steered
+                } else if turn_meta.as_ref().is_some_and(|m| m.sent.no_edit) {
+                    cards::UserEditMode::Hidden
+                } else if !running
+                    && !waiting
+                    && turn_meta
+                        .as_ref()
+                        .and_then(|m| m.turn_end.as_ref())
+                        .is_some_and(|end| end.stop_reason == "cancelled")
+                    && self.host.as_ref().is_some_and(|host| {
+                        latest_cancelled_message(host, session_ix, &session.messages)
+                            == Some(msg_ix)
+                    })
+                {
+                    cards::UserEditMode::Cancelled
                 } else {
-                    cards::UserEditMode::LocalFork
+                    cards::UserEditMode::LiveRewind
                 };
-                let rewind_panel = matches!(edit_mode, cards::UserEditMode::LiveRewind)
+                let rewind_panel = self
+                    .live
+                    .is_some()
                     .then(|| {
                         self.live_rewind.render_message_panel(
                             crate::rewind_live::MessagePanelContext {
@@ -2088,13 +2129,9 @@ impl Workbench {
                         )
                     })
                     .flatten();
-                let user_end_tag = turn_meta
-                    .as_ref()
-                    .and_then(|m| m.turn_end.as_ref())
-                    .and_then(|end| turn_usage::render_turn_end_tag(end, t));
                 render_user_message(
                     text,
-                    turn_meta.as_ref().map_or(&[], |meta| &meta.images),
+                    turn_meta.as_ref(),
                     card,
                     &thread.user_edits,
                     edit_mode,
@@ -2103,7 +2140,6 @@ impl Workbench {
                     window,
                     cx,
                 )
-                .when_some(user_end_tag, |el, tag| el.child(tag))
                 .into_any_element()
             }
 

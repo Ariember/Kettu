@@ -338,9 +338,18 @@ pub(crate) struct TurnEnd {
     pub usage: Option<TurnUsage>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct SentMessage {
+    pub device_name: Option<String>,
+    pub steered: bool,
+    pub no_edit: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MessageTurnMeta {
     pub at: Option<i64>,
+    pub sent: SentMessage,
     pub turn_end: Option<TurnEnd>,
     pub images: Arc<[images::Picture]>,
 }
@@ -350,6 +359,10 @@ pub(crate) struct MessageTurnMeta {
 enum WireMessage {
     User {
         text: String,
+        #[serde(default)]
+        at: Option<i64>,
+        #[serde(flatten)]
+        sent: SentMessage,
         #[serde(default)]
         images: Vec<images::Picture>,
         #[serde(default, rename = "turnEnd")]
@@ -606,13 +619,20 @@ impl RemoteSession {
             .map(|(offset, message)| match message {
                 WireMessage::User {
                     text,
+                    at,
+                    sent,
                     images,
                     turn_end,
                 } => {
-                    if turn_end.is_some() || !images.is_empty() {
+                    if at.is_some()
+                        || sent != SentMessage::default()
+                        || turn_end.is_some()
+                        || !images.is_empty()
+                    {
                         let index = from + offset;
                         let meta = MessageTurnMeta {
-                            at: None,
+                            at,
+                            sent,
                             turn_end: turn_end.map(|end| *end),
                             images: images.into(),
                         };
@@ -631,7 +651,7 @@ impl RemoteSession {
                         let meta = MessageTurnMeta {
                             at,
                             turn_end: turn_end.map(|b| *b),
-                            images: Arc::default(),
+                            ..Default::default()
                         };
                         let stored = prior_turn_meta
                             .get(&index)
@@ -2110,6 +2130,8 @@ mod tests {
                 vec![
                     WireMessage::User {
                         text: "earlier".into(),
+                        at: None,
+                        sent: SentMessage::default(),
                         images: Vec::new(),
                         turn_end: None,
                     },
@@ -2713,6 +2735,45 @@ mod tests {
             apply_thoughts(&mut row, &session, &anchors, 0, true, false),
             None
         );
+    }
+
+    #[test]
+    fn sent_message_footer_tracks_live_updates_and_history_pages() {
+        let mut session = Session::new("test".into(), "Live", "ClaudeMark", vec![]);
+        let mut state = RemoteSession::default();
+        let bare = serde_json::json!({ "kind": "user", "text": "Continue" });
+        let marked = serde_json::json!({
+            "kind": "user", "text": "Continue", "at": 1_700_000_000_000_i64,
+            "deviceName": "iPad", "steered": true, "noEdit": true
+        });
+        let wire = |value| serde_json::from_value(value).unwrap();
+        state
+            .replace(&mut session, 0, vec![wire(bare.clone())], false, true)
+            .unwrap();
+        let updated = state
+            .replace(&mut session, 0, vec![wire(marked.clone())], false, true)
+            .unwrap();
+        assert_eq!(updated.from, 0);
+        let older = state
+            .replace(
+                &mut session,
+                0,
+                vec![wire(bare.clone()), wire(marked)],
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(older.prepended, 1);
+        assert!(!state.turn_meta.contains_key(&0));
+        let meta = &state.turn_meta[&1];
+        assert_eq!(meta.at, Some(1_700_000_000_000));
+        assert_eq!(meta.sent.device_name.as_deref(), Some("iPad"));
+        assert!(meta.sent.steered && meta.sent.no_edit);
+        let restored = state
+            .replace(&mut session, 1, vec![wire(bare)], false, false)
+            .unwrap();
+        assert_eq!(restored.from, 1);
+        assert!(state.turn_meta.is_empty());
     }
 
     #[test]

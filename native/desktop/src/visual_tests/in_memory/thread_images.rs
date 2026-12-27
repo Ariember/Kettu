@@ -8,7 +8,7 @@ use crate::{actions::Overlay, base64::encode_base64, thread::images::Source};
 use async_channel::Receiver;
 use serde_json::{Value, json};
 
-fn connect(h: &mut Harness, messages: Value) -> (Receiver<CommandLine>, u32) {
+pub(super) fn connect(h: &mut Harness, messages: Value) -> (Receiver<CommandLine>, u32) {
     let (mut host, requests) = Host::fixture();
     host.ready = true;
     let epoch = h.update(|app, window, cx| {

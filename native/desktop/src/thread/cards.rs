@@ -487,6 +487,9 @@ fn command_button(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UserEditMode {
+    Hidden,
+    Steered,
+    Cancelled,
     LocalFork,
     HostCopyOnly,
     LiveRewind,
@@ -495,7 +498,7 @@ pub(super) enum UserEditMode {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_user_message(
     text: &str,
-    pictures: &[super::images::Picture],
+    meta: Option<&crate::host::MessageTurnMeta>,
     card: CardContext<'_>,
     edits: &UserEdits,
     edit_mode: UserEditMode,
@@ -712,7 +715,57 @@ pub(super) fn render_user_message(
         t.tr("Copy", "复制")
     };
 
-    let has_rewind_panel = rewind_panel.is_some();
+    let pictures = meta.map_or(&[][..], |m| m.images.as_ref());
+    let end_tag = meta
+        .and_then(|m| m.turn_end.as_ref())
+        .and_then(|end| super::turn_usage::render_turn_end_tag(end, t));
+    let inline_edit = edit_mode == UserEditMode::Cancelled;
+    let controls = CardContext {
+        actions_focus: None,
+        actions_opacity: if rewind_panel.is_some() {
+            1.
+        } else {
+            card.actions_opacity
+        },
+        ..card
+    };
+    let edit = (edit_mode != UserEditMode::Hidden)
+        .then(|| edit::action(controls, edit_mode, full_copy.clone(), cx));
+    let (hover, inline) = if inline_edit {
+        (None, edit)
+    } else {
+        (edit, None)
+    };
+    let actions = action_bar(controls)
+        .justify_end()
+        .children(hover)
+        .when(!text.is_empty(), |d| {
+            d.child(
+                action_button(("usr-copy", msg_ix as u64), copy_label, controls)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(full_copy.to_string()));
+                        this.thread
+                            .mark_copied(CopiedTarget::Message(session_ix, msg_ix), cx);
+                    }))
+                    .child(super::motion::CopyGlyph {
+                        copied: msg_copied,
+                        t,
+                    }),
+            )
+        })
+        .children(plugin_actions);
+    let footer = row()
+        .when_some(card.actions_focus, |d, handle| d.track_focus(handle))
+        .min_w_0()
+        .max_w_full()
+        .justify_end()
+        .gap(px(6. * t.ui_scale()))
+        .when(end_tag.is_none(), |d| d.mr(px(-6.)))
+        .children(meta.and_then(|m| super::turn_usage::render_user_meta(m, controls, cx)))
+        .child(actions)
+        .when_some(end_tag, |d, tag| d.child(tag))
+        .children(inline);
 
     col()
         .w_full()
@@ -753,33 +806,7 @@ pub(super) fn render_user_message(
                     .child(bubble_body),
             )
         })
-        .child(
-            action_bar(card)
-                .justify_end()
-                .mr(px(-6.))
-                .child(
-                    edit::action(card, edit_mode, full_copy.clone(), cx)
-                        .when(has_rewind_panel, |button| button.opacity(1.)),
-                )
-                .when(!text.is_empty(), |d| {
-                    d.child(
-                        action_button(("usr-copy", msg_ix as u64), copy_label, card)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    full_copy.to_string(),
-                                ));
-                                this.thread
-                                    .mark_copied(CopiedTarget::Message(session_ix, msg_ix), cx);
-                            }))
-                            .child(super::motion::CopyGlyph {
-                                copied: msg_copied,
-                                t,
-                            }),
-                    )
-                })
-                .children(plugin_actions),
-        )
+        .child(footer)
         .children(rewind_panel)
 }
 

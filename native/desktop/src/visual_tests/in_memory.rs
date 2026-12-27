@@ -14,6 +14,7 @@ mod settings;
 mod sidebar;
 mod thread;
 mod thread_images;
+mod thread_parity;
 
 use super::controls::bounds;
 use crate::{

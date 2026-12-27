@@ -1,11 +1,11 @@
 //! A local edit forks the conversation on send. Test-host sessions can only
 //! restore text to the composer because the preview protocol has no rewind.
-use super::CardContext;
+use super::{CardContext, UserEditMode};
 use crate::{
     Message, Page, Session, Workbench,
     host::MAX_PROMPT_UNITS,
     keys::matches_binding,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
     Context, Div, Entity, EntityId, EntityInputHandler as _, Focusable as _, FontWeight,
@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::{
     Sizable as _,
     input::{Enter, Escape, InputEvent, RopeExt as _, Textarea, TextareaState},
+    tooltip::Tooltip,
 };
 use std::collections::HashMap;
 
@@ -67,7 +68,7 @@ fn edited_session(session: &Session, index: usize, source: &str) -> Option<Sessi
 
 pub(super) fn action(
     card: CardContext<'_>,
-    mode: super::UserEditMode,
+    mode: UserEditMode,
     source: SharedString,
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
@@ -77,26 +78,70 @@ pub(super) fn action(
         t,
         ..
     } = card;
-    let copy_only = matches!(mode, super::UserEditMode::HostCopyOnly);
+    if mode == UserEditMode::Steered {
+        let reason = t.tr(
+            "Can't edit a steered message. Edit the one that started this turn.",
+            "插进去的话不能单独改，请改这一轮开头那条",
+        );
+        return test_target(row(), "steered-edit")
+            .id(("usr-steered", msg_ix))
+            .aria_label(reason)
+            .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+            .size(px(28. * t.ui_scale()))
+            .flex_none()
+            .justify_center()
+            .opacity(0.5 * card.actions_opacity)
+            .child(icon("Undo03Icon", 16., t.c("icon-default")));
+    }
+    let copy_only = mode == UserEditMode::HostCopyOnly;
     let label = if copy_only {
         t.tr("Copy to composer", "复制到输入框")
     } else {
         t.tr("Edit from here", "从这里重新编辑")
     };
-    super::action_button(("usr-edit", msg_ix), label, card)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.begin_message_edit(session_ix, msg_ix, source.clone(), window, cx);
-        }))
-        .child(icon("PencilEdit02Icon", 16., t.c("icon-default")))
-        .when(copy_only, |el| {
-            el.w_auto()
-                .px(px(6.))
-                .gap(px(4.))
-                .text_size(px(12. * t.ui_scale()))
-                .text_color(t.c("thread-muted"))
-                .child(label)
-        })
+    let button = if mode == UserEditMode::Cancelled {
+        test_target(row(), "cancelled-edit")
+            .id(("usr-edit", msg_ix))
+            .role(Role::Button)
+            .aria_label(label)
+            .when(card.focused, |d| {
+                d.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(t.c("thread-hover")))
+            })
+            .h(px(24. * t.ui_scale()))
+            .flex_none()
+            .ml(px(-4.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .text_size(px(12. * t.ui_scale()))
+            .text_color(t.c("link"))
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(t.c("primary-from"))
+                    .text_color(t.c("primary-foreground"))
+            })
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(t.tr("Edit", "重新编辑"))
+    } else {
+        super::action_button(("usr-edit", msg_ix), label, card)
+            .child(icon("Undo03Icon", 16., t.c("icon-default")))
+            .when(copy_only, |el| {
+                el.w_auto()
+                    .px(px(6.))
+                    .gap(px(4.))
+                    .text_size(px(12. * t.ui_scale()))
+                    .text_color(t.c("thread-muted"))
+                    .child(label)
+            })
+    };
+    button.on_click(cx.listener(move |this, _, window, cx| {
+        cx.stop_propagation();
+        this.begin_message_edit(session_ix, msg_ix, source.clone(), window, cx);
+    }))
 }
 
 impl Workbench {

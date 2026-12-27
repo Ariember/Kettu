@@ -4,6 +4,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { harnessOf, isAgentId } from '@shared/agents'
 import { hunksOfDiff, structuredDiffToPatch } from '@shared/diff-hunks'
+import { redactLogText } from '@shared/log/process-log'
 import {
   displayMcpCallsOf,
   isMcpToolDisplay,
@@ -270,7 +271,16 @@ export interface WireTurnEnd {
 }
 
 export type WireMessage = { anchor?: string } & (
-  | { kind: 'user'; text: string; images?: WireThreadImage[]; turnEnd?: WireTurnEnd }
+  | {
+      kind: 'user'
+      text: string
+      at?: number
+      deviceName?: string
+      steered?: true
+      noEdit?: true
+      images?: WireThreadImage[]
+      turnEnd?: WireTurnEnd
+    }
   | { kind: 'assistant'; text: string; at?: number; turnEnd?: WireTurnEnd }
   | { kind: 'tool'; title: string; body: string; info?: WireToolInfo }
   | { kind: 'subagent'; sessionId: string }
@@ -844,6 +854,12 @@ export function isLargeHistoryPrompt(text: string): boolean {
     trimmed === '/scenario large-history' ||
     trimmed.startsWith('/scenario large-history ')
   )
+}
+
+function messageDeviceName(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 256) return undefined
+  const name = value.replace(/[\s\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim()
+  return name && redactLogText(name) === name ? name : undefined
 }
 
 function userText(content: readonly UserContent[], includeImageAttachmentNames = false): string {
@@ -1486,9 +1502,27 @@ function mapEntryUncached(
       }
       const text = userText(entry.content)
       const images = projectUserImages(entry)
-      return text.length > 0 || images.length > 0
-        ? { kind: 'user', text, ...(images.length > 0 ? { images } : {}) }
-        : null
+      if (text.length === 0 && images.length === 0) return null
+      const at = entry.at
+      const deviceName = messageDeviceName(entry.device?.name)
+      // The rewind service rechecks the original entry before restoring a plain-text prompt.
+      const noEdit =
+        entry.from ||
+        entry.kettu ||
+        entry.device ||
+        entry.channel ||
+        entry.shown ||
+        entry.attached?.length ||
+        entry.content.some((item) => item.type !== 'text' || item.command !== undefined)
+      return {
+        kind: 'user',
+        text,
+        ...(typeof at === 'number' && Number.isSafeInteger(at) && at > 0 ? { at } : {}),
+        ...(deviceName ? { deviceName } : {}),
+        ...(entry.steered ? { steered: true as const } : {}),
+        ...(noEdit ? { noEdit: true as const } : {}),
+        ...(images.length > 0 ? { images } : {}),
+      }
     }
     case 'agent': {
       if (entry.markdown.length === 0 && !entry.streaming) return null
@@ -1971,6 +2005,10 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
       const other = b as typeof a
       return (
         a.text === other.text &&
+        a.at === other.at &&
+        a.deviceName === other.deviceName &&
+        a.steered === other.steered &&
+        a.noEdit === other.noEdit &&
         sameTurnEnd(a.turnEnd, other.turnEnd) &&
         isDeepStrictEqual(a.images, other.images)
       )

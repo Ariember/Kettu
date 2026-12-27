@@ -200,6 +200,42 @@ export function verifyStreamAppendProtocol({
   const userDiff = diffThreadMessages(userBefore, userAfter, false, true)
   assert.equal('append' in userDiff, false)
 
+  // A stored message and a live patch retain the same footer without leaking a device id.
+  {
+    const mapper = new MessageMapper(null, true)
+    const user = {
+      id: 'prompt',
+      kind: 'user',
+      content: [{ type: 'text', text: 'hi' }],
+      at: 1_700_000_000_000,
+      device: { id: 'private-device-id', name: 'iPad\n Pro' },
+    }
+    const live = mapper.entry(user, 'session')
+    assert.equal(live.deviceName, 'iPad Pro')
+    assert.equal(live.at, user.at)
+    assert.equal(live.noEdit, true)
+    assert.ok(!JSON.stringify(live).includes(user.device.id))
+    const supplement = { ...user, id: 'more', steered: true, device: undefined }
+    const end = { kind: 'turn_end', id: 'end', stopReason: 'cancelled', durationMs: 460 }
+    const stored = mapper.mapThread({
+      session: { id: 'session' },
+      order: ['prompt', 'more', 'end'],
+      byId: { prompt: user, more: supplement, end },
+    })
+    assert.deepEqual(stored[0], { ...live, turnEnd: { stopReason: 'cancelled', durationMs: 460 } })
+    assert.equal(stored[1].steered, true)
+    assert.equal(stored[1].turnEnd, undefined)
+    for (const change of [{ at: user.at + 1 }, { deviceName: 'Phone' }, { steered: true }]) {
+      const updated = { ...live, ...change }
+      const diff = diffThreadMessages(snap([live]), snap([updated]), false, true)
+      assert.deepEqual(diff.messages, [updated])
+      assert.equal(diff.from, 0)
+    }
+    const invalid = mapper.entry({ ...user, at: 0.5, device: { name: '  ', id: 'x' } }, 'session')
+    assert.equal(invalid.at, undefined)
+    assert.equal(invalid.deviceName, undefined)
+  }
+
   // 5. Split UTF-16 surrogate pair falls back to full replacement cleanly, then resumes append.
   const splitHigh = snap([{ kind: 'assistant', anchor: a1, text: 'hi\uD83D' }])
   const splitComplete = snap([{ kind: 'assistant', anchor: a1, text: 'hi\uD83D\uDE00' }])

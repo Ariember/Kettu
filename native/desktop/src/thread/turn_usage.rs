@@ -17,7 +17,7 @@ use crate::{
     host::{MessageTurnMeta, TurnEnd, TurnModelUsage, TurnUsage},
     settings::TokenUnit,
     settings_live::LiveAgentsOverview,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 use super::cards::{float_shadows, with_shadows};
@@ -161,6 +161,17 @@ pub(crate) fn format_came_at(at_ms: i64, now_ms: i64, zh: bool) -> String {
         };
     }
     format_month_day(at_ms, zh)
+}
+
+fn format_sent_at(at: i64, now: i64, zh: bool) -> String {
+    let mut label = format_came_at(at, now, zh);
+    if !zh && !label.is_empty() {
+        if now.saturating_sub(at) >= WEEK_MS {
+            return format!("on {label}");
+        }
+        label.make_ascii_lowercase();
+    }
+    label
 }
 
 /// Compact elapsed duration for a completed turn: "< 1s", "3s", "1m", "1m 12s", "1h", "1h 4m".
@@ -471,6 +482,88 @@ pub(super) fn render_turn_end_tag(end: &TurnEnd, t: Theme) -> Option<Div> {
             .child(icon(glyph, 13.5, t.c("thread-muted")))
             .child(div().min_w_0().truncate().child(SharedString::from(text))),
     )
+}
+
+pub(super) fn render_user_meta(
+    meta: &MessageTurnMeta,
+    card: super::cards::CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    let sent = &meta.sent;
+    if !sent.steered && sent.device_name.is_none() && meta.at.is_none() {
+        return None;
+    }
+    let t = card.t;
+    let key = ((card.session_ix as u64) << 32) | card.msg_ix as u64;
+    let mut info = row()
+        .min_w_0()
+        .gap(px(4.))
+        .text_size(px(12. * t.ui_scale()))
+        .line_height(px(16. * t.ui_scale()))
+        .text_color(t.c("thread-faint"))
+        .opacity(card.actions_opacity);
+    if sent.steered {
+        info = info
+            .child(icon("ArrowTurnDownIcon", 12., t.c("thread-faint")))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(t.tr("Steered", "已插入当前对话")),
+            );
+    }
+    if let Some(name) = &sent.device_name {
+        let label = if t.zh {
+            format!("从 {name} 发送")
+        } else {
+            format!("Sent from {name}")
+        };
+        info = info.when(sent.steered, |d| d.child("·")).child(
+            test_target(div(), "sent-device")
+                .id(("usr-device", key))
+                .min_w_0()
+                .truncate()
+                .child(label.clone())
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+        );
+    }
+    if let Some(at) = meta.at {
+        let relative = format_sent_at(at, now_epoch_ms(), t.zh);
+        let exact = format_full_time(at, t.zh);
+        if !relative.is_empty() && !exact.is_empty() {
+            let tip = exact.clone();
+            info = info
+                .when(sent.device_name.is_some(), |d| d.child("·"))
+                .child(
+                    test_target(div(), "sent-time")
+                        .id(("usr-time", key))
+                        .role(gpui::Role::Button)
+                        .aria_label(exact.clone())
+                        .when(card.focused, |d| {
+                            d.focusable().tab_stop(true).focus_visible(|s| {
+                                s.bg(t.c("thread-hover")).text_color(t.c("thread-muted"))
+                            })
+                        })
+                        .min_w_0()
+                        .truncate()
+                        .rounded(px(5.))
+                        .px(px(4.))
+                        .py(px(1.))
+                        .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-muted")))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.is_keyboard() || window.last_input_was_touch() {
+                                    this.notice(exact.clone(), cx);
+                                }
+                            }),
+                        )
+                        .child(relative),
+                );
+        }
+    }
+    Some(info)
 }
 
 /// Trailing timestamp, completed turn duration, and clickable cost/token trigger in `render_assistant_footer`.
@@ -1173,6 +1266,23 @@ mod tests {
         assert_eq!(unpriced_summary.text, "1.5K tokens");
         assert!(unpriced_summary.title.contains("1,500"));
         assert!(unpriced_summary.title.contains("No price"));
+    }
+
+    #[test]
+    fn sent_time_uses_sentence_case_and_localized_dates() {
+        let now = 1_700_000_000_000;
+        assert_eq!(format_sent_at(now - 59_999, now, false), "just now");
+        assert_eq!(format_sent_at(now - DAY_MS, now, false), "yesterday");
+        assert_eq!(format_sent_at(now - 3 * DAY_MS, now, true), "3 天前");
+        let older = now - WEEK_MS;
+        assert_eq!(
+            format_sent_at(older, now, false),
+            format!("on {}", format_month_day(older, false))
+        );
+        assert_eq!(
+            format_sent_at(older, now, true),
+            format_month_day(older, true)
+        );
     }
 
     #[test]
