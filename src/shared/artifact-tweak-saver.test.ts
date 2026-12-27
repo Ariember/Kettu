@@ -21,6 +21,37 @@ afterEach(() => {
 })
 
 describe('artifact Tweak parameter flush lifecycle (#6203)', () => {
+  it('flushes a pending frame edit on retry without waiting for the debounce timer', async () => {
+    vi.useFakeTimers()
+    const save = vi.fn(async () => ({ version: 2 }))
+    const none = () => {}
+    const session = createArtifactTweakCoordinator().open({
+      artifactId: 'a',
+      frameKey: 'params:p1',
+      path: 'one.html',
+      version: 1,
+      save,
+      onPending: none,
+      onWrote: none,
+      onFailed: none,
+      onKeepUnsaved: none,
+      onDropUnsaved: none,
+    })
+    expect(session.hasPending()).toBe(false)
+    session.change({ size: 7 })
+    expect(session.hasPending()).toBe(true)
+    expect(await session.retry()).toBe(true)
+    expect(session.hasPending()).toBe(false)
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(save).toHaveBeenCalledWith({
+      id: 'a',
+      path: 'one.html',
+      baseVersion: 1,
+      values: { size: 7 },
+    })
+    session.dispose()
+  })
+
   it('coalesces rapid edits within the debounce window into one save', async () => {
     vi.useFakeTimers()
     const coordinator = createArtifactTweakCoordinator()

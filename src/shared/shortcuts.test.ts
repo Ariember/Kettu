@@ -12,6 +12,7 @@ import {
   CUSTOMIZABLE_SHORTCUTS,
   CUSTOMIZABLE_SHORTCUT_IDS,
   buildShortcutList,
+  builtinReservedShortcuts,
   canTriggerFindInSession,
   eventToShortcut,
   findAllShortcutConflicts,
@@ -37,6 +38,37 @@ import {
   type FindInSessionContext,
   type ShortcutFocusContext,
 } from './shortcuts'
+
+it('reserves Alt+Shift+S for the prompt stash and leaves Mod+Shift+S free', () => {
+  for (const platform of ['darwin', 'win32', 'linux'] as const) {
+    for (const desktop of [true, false]) {
+      const reserved = builtinReservedShortcuts(platform, desktop)
+      expect(reserved).toContainEqual({
+        id: 'stashPrompt',
+        keys: 'Alt+Shift+S',
+      })
+      expect(reserved.some((item) => item.keys === 'Mod+Shift+S')).toBe(false)
+
+      const modShiftSConflict = findShortcutConflict(
+        'searchSessions',
+        'Mod+Shift+S',
+        {},
+        platform,
+        { desktop },
+      )
+      expect(modShiftSConflict).toBeNull()
+
+      const stashConflict = findShortcutConflict('searchSessions', 'Alt+Shift+S', {}, platform, {
+        desktop,
+      })
+      expect(stashConflict).toEqual({
+        kind: 'builtin',
+        builtinId: 'stashPrompt',
+        binding: 'Alt+Shift+S',
+      })
+    }
+  }
+})
 
 describe('global toggle window shortcut validation and conflict detection (#4242)', () => {
   it('requires at least one non-Shift modifier and rejects reserved system shortcuts', () => {

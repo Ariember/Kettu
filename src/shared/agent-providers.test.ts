@@ -24,6 +24,7 @@ import {
   resolveProviderRoute,
   resolveSideChatEffort,
   routeUpstreamProtocol,
+  sameSessionProvider,
   type SelectConfigOption,
 } from './agent-providers'
 import type { ConfigOption } from './thread'
@@ -424,7 +425,63 @@ describe('resolveConvertedProtocolProbe', () => {
   })
 })
 
+describe('sameSessionProvider', () => {
+  it('compares empty providers and matches by provider ID and model', () => {
+    expect(sameSessionProvider(null, undefined)).toBe(true)
+    expect(
+      sameSessionProvider(
+        { providerId: 'deepseek', model: 'deepseek-v4.1-flash-1017', protocol: 'anthropic' },
+        { providerId: 'deepseek', model: 'deepseek-v4.1-flash-1017' },
+      ),
+    ).toBe(true)
+    expect(
+      sameSessionProvider(
+        { providerId: 'deepseek', model: 'deepseek-v4.1-flash-1017' },
+        { providerId: 'deepseek', model: 'claude-opus-5-5' },
+      ),
+    ).toBe(false)
+    expect(
+      sameSessionProvider(null, { providerId: 'deepseek', model: 'deepseek-v4.1-flash-1017' }),
+    ).toBe(false)
+  })
+})
+
 describe('classifyProviderSwitch (D7 next-turn cross-protocol policy)', () => {
+  it('requires a handoff from an Anthropic provider back to a Claude Code subscription', () => {
+    const mode = classifyProviderSwitch({
+      harnessId: 'claude-code',
+      hasTurns: true,
+      current: {
+        kind: 'provider',
+        providerId: 'deepseek',
+        protocol: 'anthropic',
+        model: 'deepseek-v4.1-flash-1017',
+      },
+      next: { kind: 'official' },
+    })
+    expect(mode).toEqual({ kind: 'handoff', reason: 'official-boundary' })
+  })
+
+  it('keeps an OpenCode session when switching from Anthropic to Responses', () => {
+    const mode = classifyProviderSwitch({
+      harnessId: 'opencode',
+      hasTurns: true,
+      current: {
+        kind: 'provider',
+        providerId: 'anthropic-proxy',
+        protocol: 'anthropic',
+        model: 'claude-opus-5-5',
+      },
+      next: {
+        kind: 'provider',
+        providerId: 'openai-proxy',
+        protocol: 'responses',
+        model: 'gpt-5',
+      },
+    })
+    expect(mode).toEqual({ kind: 'same-protocol' })
+  })
+
   it('switches mid-session across protocols on the next turn', () => {
     expect(
       classifyProviderSwitch({

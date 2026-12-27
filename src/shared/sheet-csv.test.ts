@@ -25,6 +25,13 @@ function reordered(csv: string, order: number[]): string {
 describe('a CSV file saved over', () => {
   const numbers = 'id,price\n1.10,1.50\n1e10,12e4\n1.0,.5\n5., 7 \n'
 
+  it('preserves mixed line breaks in untouched cells and the last blank line in an edit', () => {
+    const csv = '"A\rB\n",x\r\n"C\rD\n",y\r\n'
+    const result = saved(csv, { A1: 'Z\rB\r\r' })
+    expect(parseCsv(result)[0]![0]).toBe('Z\rB\r\r')
+    expect(result.endsWith('"C\rD\n",y\r\n')).toBe(true)
+  })
+
   it('keeps how numbers nobody changed are written', () => {
     const rows = parseCsv(saved(numbers, { A6: 'new', B6: 2.5 }))
     expect(rows).toEqual([...parseCsv(numbers), ['new', '2.5']])

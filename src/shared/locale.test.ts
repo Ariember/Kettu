@@ -46,6 +46,175 @@ function createTranslator(locale: Locale, namespaces: readonly string[]) {
     (instance.t as (k: string, p?: Record<string, string | number>) => string)(key, params)
 }
 
+describe.each([
+  ['en', EN_DIR],
+  ['zh-CN', ZH_DIR],
+] as const)('%s desktop messages', (locale, dir) => {
+  const english = locale === 'en'
+  const catalog = (name: string) => flattenCatalog(loadJson(dir, name + '.json'))
+
+  function checkLabels(messages: Record<string, string>, prefix: string, keys: string[]) {
+    for (const key of keys) {
+      const path = prefix + '.' + key
+      expect(messages[path], path).toMatch(/\S/)
+    }
+  }
+
+  it('uses the shared unsaved changes prompt and keeps artifact navigation labels', () => {
+    const common = catalog('common')
+    expect(common['unsaved.title']).toBe(
+      english ? 'Save changes to “{{name}}”?' : '要保存对「{{name}}」的更改吗？',
+    )
+    expect(common['unsaved.dontSave']).toBe(english ? 'Don’t save' : '不保存')
+    expect(common['unsaved.save']).toBe(english ? 'Save' : '保存')
+    const artifacts = loadJson(dir, 'artifacts.json')
+    expect(artifacts).not.toHaveProperty('viewer.leaveUnsaved')
+    const labels = flattenCatalog(artifacts)
+    expect(labels['page.backToArtifacts']).toMatch(/\S/)
+    expect(labels['viewer.switcher.allArtifacts']).toMatch(/\S/)
+  })
+
+  it('explains Bot handle errors and how to retry a failed avatar upload', () => {
+    const bots = catalog('bots')
+    checkLabels(bots, 'create', [
+      'avatarUploadFailed',
+      'avatarRetryFailed',
+      'retryingAvatar',
+      'avatarRetryDone',
+      'retryAvatar',
+    ])
+    expect(bots['create.handleHint']).toMatch(english ? /unique/i : /重复/)
+    checkLabels(bots, 'errors', [
+      'handleTaken',
+      'handleTakenUnnamed',
+      'invalidHandle',
+      'invalidName',
+      'agentUnusable',
+      'unsafeFolder',
+      'notFound',
+      'roleConflict',
+    ])
+  })
+
+  it('distinguishes a Bot reply from work and uses the same session action across views', () => {
+    const bots = catalog('bots')
+    checkLabels(bots, 'profile', ['replying', 'replyingEmptyTitle'])
+    expect(bots['profile.replyingEmptyHint']).toContain('{{name}}')
+    expect(bots['profile.replying']).not.toBe(bots['profile.working'])
+    for (const group of ['work', 'tasks', 'delivery']) {
+      expect(bots[group + '.openSession']).toBe(english ? 'Open session' : '打开会话')
+    }
+    checkLabels(bots, 'tasks', ['detailShort', 'stopShort', 'removeShort', 'removeFromList'])
+    expect(bots['tasks.queuedAt']).toContain('{{position}}')
+  })
+
+  it('describes pinned projects, title settings and text-only workflows', () => {
+    const session = catalog('session')
+    expect(session['newSession.pinned']).toBe(english ? 'Pinned' : '已置顶')
+    expect(session['newSession.workflow.attachmentsDisabled']).toMatch(/\S/)
+    expect(catalog('composer')['attachments.addTextOnly']).toMatch(/\S/)
+    expect(catalog('settings')['general.localizeUpstreamTitles.descriptionDisabled']).toBe(
+      english
+        ? 'Only applies when "Generate titles for new sessions" is on above.'
+        : '仅在上方开启「为新会话生成标题」时生效。',
+    )
+  })
+
+  it('explains failures when saving or restoring a stashed prompt', () => {
+    checkLabels(catalog('composer'), 'stash', [
+      'stashedMemoryOnly',
+      'stashStorageFull',
+      'swapStorageFull',
+      'storageFullHint',
+      'updateStorageFailed',
+      'updateStorageFailedHint',
+      'restoreStorageFailed',
+    ])
+  })
+
+  it('distinguishes partial and failed overview operations', () => {
+    const overview = catalog('overview')
+    checkLabels(overview, 'workbench.topbar', [
+      'refreshedToast',
+      'refreshPartialToast',
+      'refreshPartialHostToast',
+      'refreshPartialHostsToast_other',
+      'refreshFailedToast',
+      'refreshFailedHostToast',
+      'refreshHostOfflineDetail',
+      'archiveReportsPartialHostToast_other',
+      'archiveReportsPartialHostsToast_other',
+      'archiveReportsFailedToast',
+      'archiveReportsFailedHostToast',
+      'archiveReportsFailedHostsToast_other',
+    ])
+    checkLabels(overview, 'inbox.answered', [
+      'undo',
+      'undoRetry',
+      'undoDismiss',
+      'undoSessionOnHost',
+      'undoneToast',
+      'undoPartialToast_other',
+      'undoFailed',
+      'undoFailedSessions_other',
+      'undoFailedDetail',
+    ])
+    if (english) {
+      checkLabels(overview, 'workbench.topbar', [
+        'refreshPartialHostsToast_one',
+        'archiveReportsPartialHostToast_one',
+        'archiveReportsPartialHostsToast_one',
+        'archiveReportsFailedHostsToast_one',
+      ])
+      checkLabels(overview, 'inbox.answered', ['undoPartialToast_one', 'undoFailedSessions_one'])
+    }
+  })
+
+  it('names the workflow being cancelled in the overview', () => {
+    const overview = loadJson(dir, 'overview.json')
+    expect(overview).not.toHaveProperty('workbench.panorama.live.pause')
+    const labels = flattenCatalog(overview)
+    expect(labels['workbench.panorama.live.cancel']).toMatch(/\S/)
+    expect(labels['workbench.panorama.live.cancelWorkflowAria']).toContain('{{name}}')
+    expect(labels['workbench.panorama.live.cancelledToast']).toContain('{{name}}')
+  })
+
+  it('explains large files and reports both counts for a truncated patch', () => {
+    const git = catalog('git')
+    checkLabels(git, 'pane.changes', [
+      'openInTab',
+      'openInFiles',
+      'openFullDiff',
+      'tooLarge',
+      'tooLargeDiff',
+      'tooLargeLongLines',
+      'tooLargeLongLinesInline',
+      'tooLargeFile',
+      'partialPatch',
+      'partialPatchTruncated',
+    ])
+    expect(git['pane.changes.partialPatchTruncated']).toContain('{{shown}}')
+    expect(git['pane.changes.partialPatchTruncated']).toContain('{{total}}')
+    checkLabels(catalog('files'), 'diff', [
+      'tooLargeTitle',
+      'tooLargeDiffTitle',
+      'tooLargeLongLinesTitle',
+      'partialPatchNotice',
+      'openFile',
+    ])
+  })
+
+  it('keeps load, stale refresh and retry labels for MCP calls and logs', () => {
+    checkLabels(catalog('marketplace'), 'mcp.page', [
+      'callsLoadFailed',
+      'callsRefreshFailed',
+      'logsLoadFailed',
+      'logsRefreshFailed',
+      'retry',
+    ])
+  })
+})
+
 describe('locale catalogs and zh-CN CLDR plural rules (#8318)', () => {
   const enFiles = readdirSync(EN_DIR)
     .filter((f) => f.endsWith('.json'))

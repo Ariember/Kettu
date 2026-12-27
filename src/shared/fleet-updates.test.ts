@@ -1284,6 +1284,28 @@ describe('mutually paired restart ordering: non-batch vs batch (#6738)', () => {
     })
   })
 
+  it('holds a ready local restart while only a remote agent update is running', () => {
+    const self = deriveFleetNode(makeSelfInput({ inBatch: true }))
+    const held = deriveFleetSummary([self], {
+      checkingAll: false,
+      batchActive: true,
+      extraRemoteBlocking: true,
+      extraRemoteBlockingHosts: ['Linux Box'],
+    })
+    expect(held.shouldHoldSelfRestart).toBe(true)
+    expect(held.selfRestartHoldHosts).toEqual(['Linux Box'])
+    expect(held.overallPhase).toBe('running')
+
+    const settled = deriveFleetSummary([self], {
+      checkingAll: false,
+      batchActive: true,
+      extraRemoteBlocking: false,
+    })
+    expect(settled.shouldHoldSelfRestart).toBe(false)
+    expect(settled.selfRestartHoldHosts).toEqual([])
+    expect(settled.overallPhase).toBe('self_ready')
+  })
+
   it('holds local restart last during batch updates and names every blocking remote computer until settled', () => {
     const selfInBatch = deriveFleetNode(makeSelfInput({ name: 'Windows-A', inBatch: true }))
 

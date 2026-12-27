@@ -7,6 +7,7 @@ import {
   coalescePatches,
   EMPTY_RETRY_CONTENT,
   entryMessageId,
+  entryTextLineage,
   failedAfterTurnEnd,
   failedTurnRetryContent,
   fenceToolOutput,
@@ -18,6 +19,7 @@ import {
   isMemoryProposal,
   isMemoryStep,
   isOptimisticSendingId,
+  isStepInfoNotice,
   isThreadEntry,
   isToolAutoReview,
   isToolContent,
@@ -104,6 +106,135 @@ const agent: ThreadEntry = {
 function state(entries: ThreadEntry[] = [user, agent]): ThreadState {
   return threadFromSnapshot({ session, entries, seq: 0 })
 }
+
+describe('isStepInfoNotice', () => {
+  it('matches plain agent/extension info notices and excludes warnings, errors, and Kettu notices', () => {
+    const extInfo: ThreadEntry = {
+      kind: 'notice',
+      id: 'n-info',
+      severity: 'info',
+      title: 'RTK: git status -> rtk git status',
+    }
+    const extWarning: ThreadEntry = {
+      kind: 'notice',
+      id: 'n-warn',
+      severity: 'warning',
+      title: 'Extension warning',
+    }
+    const extError: ThreadEntry = {
+      kind: 'notice',
+      id: 'n-err',
+      severity: 'error',
+      title: 'Extension error',
+    }
+    const kettuAnchored: ThreadEntry = {
+      kind: 'notice',
+      id: 'n-kettu',
+      severity: 'info',
+      title: 'Handoff brief',
+      after: null,
+    }
+    const kettuCausal: ThreadEntry = {
+      kind: 'notice',
+      id: 'n-cause',
+      severity: 'info',
+      title: 'Reports paused',
+      cause: 'reports_paused',
+    }
+
+    expect(isStepInfoNotice(extInfo)).toBe(true)
+    expect(isStepInfoNotice(extWarning)).toBe(false)
+    expect(isStepInfoNotice(extError)).toBe(false)
+    expect(isStepInfoNotice(kettuAnchored)).toBe(false)
+    expect(isStepInfoNotice(kettuCausal)).toBe(false)
+  })
+})
+
+describe('entryTextLineage', () => {
+  it('preserves lineage across entry.appendText and non-text entry.update, and breaks it on mid-text rewrites', () => {
+    const initial = state([
+      {
+        kind: 'agent',
+        id: 'e1',
+        markdown: 'a'.repeat(20_000),
+        attachments: [],
+        streaming: true,
+      },
+    ])
+    const l0 = entryTextLineage(initial.byId['e1']!)
+
+    const appended = applyPatches(initial, [{ op: 'entry.appendText', id: 'e1', text: ' more' }])
+    const appendedEntry = appended.byId['e1']! as Extract<ThreadEntry, { kind: 'agent' }>
+    const l1 = entryTextLineage(appendedEntry)
+    expect(l1).toBe(l0)
+    const finished = applyPatches(appended, [
+      { op: 'entry.update', id: 'e1', changes: { streaming: false } },
+    ])
+    expect(entryTextLineage(finished.byId['e1']!)).toBe(l0)
+
+    // Same-length and longer mid-text rewrites via entry.update break lineage.
+    const prevText = appendedEntry.markdown
+    const sameLenEdit = prevText.slice(0, 7_777) + 'X' + prevText.slice(7_778)
+    const editedSameLen = applyPatches(appended, [
+      { op: 'entry.update', id: 'e1', changes: { markdown: sameLenEdit } },
+    ])
+    const lSame = entryTextLineage(editedSameLen.byId['e1']!)
+    expect(lSame).not.toBe(l1)
+
+    const longerEdit = sameLenEdit + ' extra tail'
+    const editedLonger = applyPatches(appended, [
+      { op: 'entry.update', id: 'e1', changes: { markdown: longerEdit } },
+    ])
+    const lLonger = entryTextLineage(editedLonger.byId['e1']!)
+    expect(lLonger).not.toBe(l1)
+  })
+
+  it('tracks lineage for thought and compaction entries across appendText and update', () => {
+    const thought = state([
+      {
+        kind: 'thought',
+        id: 't1',
+        markdown: 'thinking',
+        streaming: true,
+      },
+    ])
+    const tl0 = entryTextLineage(thought.byId['t1']!)
+    const thoughtAppended = applyPatches(thought, [
+      { op: 'entry.appendText', id: 't1', text: ' more' },
+    ])
+    expect(entryTextLineage(thoughtAppended.byId['t1']!)).toBe(tl0)
+    const thoughtDone = applyPatches(thoughtAppended, [
+      { op: 'entry.update', id: 't1', changes: { streaming: false } },
+    ])
+    expect(entryTextLineage(thoughtDone.byId['t1']!)).toBe(tl0)
+    const thoughtEdited = applyPatches(thoughtDone, [
+      { op: 'entry.update', id: 't1', changes: { markdown: 'rewritten thought' } },
+    ])
+    expect(entryTextLineage(thoughtEdited.byId['t1']!)).not.toBe(tl0)
+
+    const compaction = state([
+      {
+        kind: 'compaction',
+        id: 'c1',
+        status: 'in_progress',
+        summary: 'summary',
+      },
+    ])
+    const cl0 = entryTextLineage(compaction.byId['c1']!)
+    const compactionAppended = applyPatches(compaction, [
+      { op: 'entry.appendText', id: 'c1', text: ' continued' },
+    ])
+    expect(entryTextLineage(compactionAppended.byId['c1']!)).toBe(cl0)
+    const compactionDone = applyPatches(compactionAppended, [
+      { op: 'entry.update', id: 'c1', changes: { status: 'completed' } },
+    ])
+    expect(entryTextLineage(compactionDone.byId['c1']!)).toBe(cl0)
+    const compactionEdited = applyPatches(compactionDone, [
+      { op: 'entry.update', id: 'c1', changes: { summary: 'replaced summary' } },
+    ])
+    expect(entryTextLineage(compactionEdited.byId['c1']!)).not.toBe(cl0)
+  })
+})
 
 describe('applyPatches', () => {
   it('returns the same state when there is nothing to apply', () => {
