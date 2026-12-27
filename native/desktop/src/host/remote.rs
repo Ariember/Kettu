@@ -607,7 +607,8 @@ impl Workbench {
                     RemoteGate::Deny(protocol::remote_restricted_notice(service, t.zh))
                 }
             }
-            Request::AddProject { .. }
+            Request::Visibility { .. }
+            | Request::AddProject { .. }
             | Request::CheckAgent { .. }
             | Request::Open { .. }
             | Request::Detach { .. }

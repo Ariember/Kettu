@@ -79,8 +79,11 @@ fn decode_entry_json_inner(raw: String) -> Option<String> {
 /// length. Returns `None` when the entry should remain stored as plaintext JSON.
 #[napi]
 pub fn encode_entry_json(json: String) -> Result<Option<String>> {
-    encode_entry_json_inner(&json)
-        .map_err(|_| Error::from_reason("Failed to compress thread entry"))
+    compress_entry(&json)
+}
+
+pub(crate) fn compress_entry(json: &str) -> Result<Option<String>> {
+    encode_entry_json_inner(json).map_err(|_| Error::from_reason("Failed to compress thread entry"))
 }
 
 /// Decodes a `KTGZ:<base64>` thread entry back to UTF-8 JSON, passing non-KTGZ plaintext rows

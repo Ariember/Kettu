@@ -1,6 +1,9 @@
-//! A streaming reply is a single variable-height list item. Keep the measured
-//! height and the exact selection/code counters of its offscreen prefix.
-use std::{cell::Cell, rc::Rc};
+//! A reply is one variable-height list item. Streaming only needs a stable
+//! prefix. After completion, keep block boundaries so readers can scroll both ways.
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gpui::{Bounds, Div, Pixels};
 
@@ -29,11 +32,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn for_tail(ctx: &MarkdownRenderCtx<'_>) -> Option<Self> {
+    fn for_layout(ctx: &MarkdownRenderCtx<'_>) -> Option<Self> {
         let (width, viewport) = ctx.tail_layout?;
         let selection = ctx.selection.borrow();
-        if !ctx.is_streaming_tail
-            || selection.dragging
+        if selection.dragging
+            || selection.find_marks.is_some()
             || selection.has_selection()
             || ctx
                 .code_wrap
@@ -75,25 +78,62 @@ impl Layout {
     }
 }
 
+#[derive(Default)]
+struct Measured {
+    live: Cell<Option<(Layout, Prefix)>>,
+    complete: RefCell<Option<(Layout, Vec<Prefix>)>>,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Measurements(Rc<Cell<Option<(Layout, Prefix)>>>);
+pub(super) struct Measurements(Rc<Measured>);
 
 impl Measurements {
     #[cfg(feature = "visual-tests")]
     pub fn skipped(&self) -> usize {
-        self.0.get().map_or(0, |(_, prefix)| prefix.blocks)
+        self.0.live.get().map_or(0, |(_, prefix)| prefix.blocks)
     }
 
     pub fn retain_prefix(&self, kept: usize) {
-        if self.0.get().is_some_and(|(_, prefix)| prefix.blocks > kept) {
-            self.0.set(None);
+        self.0.complete.take();
+        if self
+            .0
+            .live
+            .get()
+            .is_some_and(|(_, prefix)| prefix.blocks > kept)
+        {
+            self.0.live.set(None);
         }
     }
 
     pub fn prepare(&self, ctx: &MarkdownRenderCtx<'_>, blocks: usize) -> Pass {
-        let layout = Layout::for_tail(ctx).filter(|_| blocks > 2);
+        let mut layout = Layout::for_layout(ctx).filter(|_| blocks > 2);
+        let complete = !ctx.is_streaming_tail;
+        if complete {
+            self.0.live.set(None);
+            // Short replies rarely exceed a screen. Avoid indexing them.
+            layout = layout.filter(|_| blocks >= 24);
+            if let Some(layout) = layout
+                && let Some((old, rows)) = self.0.complete.borrow().as_ref()
+                && *old == layout
+                && rows.len() == blocks
+            {
+                let (prefix, end, suffix) =
+                    visible_blocks(rows, layout.viewport, ctx.scroll_offset);
+                return Pass {
+                    prefix,
+                    end,
+                    suffix,
+                    layout: None,
+                    complete,
+                    measured: self.clone(),
+                    counters: Vec::new(),
+                };
+            }
+        }
+        self.0.complete.take();
         let prefix = self
             .0
+            .live
             .get()
             .filter(|(old, prefix)| {
                 Some(*old) == layout && prefix.blocks <= blocks.saturating_sub(2)
@@ -101,10 +141,13 @@ impl Measurements {
             .map(|(_, prefix)| prefix)
             .unwrap_or_default();
         if prefix.blocks == 0 {
-            self.0.set(None);
+            self.0.live.set(None);
         }
         Pass {
             prefix,
+            end: blocks,
+            suffix: Pixels::ZERO,
+            complete,
             layout,
             measured: self.clone(),
             counters: Vec::new(),
@@ -112,8 +155,27 @@ impl Measurements {
     }
 }
 
+fn visible_blocks(
+    rows: &[Prefix],
+    viewport: Pixels,
+    offset: Option<Pixels>,
+) -> (Prefix, usize, Pixels) {
+    let height = rows.last().unwrap().height;
+    let top = offset
+        .unwrap_or(height - viewport)
+        .clamp(Pixels::ZERO, (height - viewport).max(Pixels::ZERO));
+    // Keep an extra screen on both sides for changes in the list anchor and row padding.
+    let start = rows.partition_point(|row| row.height <= top - viewport);
+    let end = (rows.partition_point(|row| row.height < top + viewport * 2.) + 1).min(rows.len());
+    let prefix = start.checked_sub(1).map(|i| rows[i]).unwrap_or_default();
+    (prefix, end, height - rows[end - 1].height)
+}
+
 pub(super) struct Pass {
     pub prefix: Prefix,
+    pub end: usize,
+    pub suffix: Pixels,
+    complete: bool,
     layout: Option<Layout>,
     measured: Measurements,
     counters: Vec<(usize, usize)>,
@@ -131,8 +193,27 @@ impl Pass {
             return container;
         };
         container.on_children_prepainted(move |children, _, _| {
-            if let Some(next) = advance(self.prefix, &children, &self.counters, layout.viewport) {
-                self.measured.0.set(Some((layout, next)));
+            if self.complete {
+                if children.len() != self.counters.len() || children.is_empty() {
+                    return;
+                }
+                let top = children[0].top();
+                let rows = children
+                    .iter()
+                    .zip(&self.counters)
+                    .enumerate()
+                    .map(|(index, (child, &(segments, code)))| Prefix {
+                        blocks: index + 1,
+                        segments,
+                        code,
+                        height: child.bottom() - top,
+                    })
+                    .collect();
+                self.measured.0.complete.replace(Some((layout, rows)));
+            } else if let Some(next) =
+                advance(self.prefix, &children, &self.counters, layout.viewport)
+            {
+                self.measured.0.live.set(Some((layout, next)));
             }
         })
     }
@@ -173,6 +254,30 @@ mod tests {
 
     fn row(y: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(y)), size(px(470.), px(height)))
+    }
+
+    #[test]
+    fn completed_reply_keeps_absolute_counters_and_both_spacers() {
+        let rows: Vec<_> = (1..=100)
+            .map(|blocks| Prefix {
+                blocks,
+                height: px(blocks as f32 * 20.),
+                segments: blocks * 3,
+                code: blocks / 4,
+            })
+            .collect();
+        let (prefix, end, suffix) = visible_blocks(&rows, px(100.), Some(px(800.)));
+        assert_eq!(prefix, rows[34]);
+        assert_eq!(end, 50);
+        assert_eq!(suffix, px(1000.));
+        assert_eq!(
+            visible_blocks(&rows, px(100.), Some(px(0.))),
+            (Prefix::default(), 10, px(1800.))
+        );
+        assert_eq!(
+            visible_blocks(&rows, px(100.), None),
+            (rows[89], 100, px(0.))
+        );
     }
 
     #[test]
@@ -267,6 +372,7 @@ mod tests {
             writing: true,
             started_live: true,
             tail_layout: Some((px(470.), px(50.))),
+            scroll_offset: None,
             code_wrap: &wrap_overrides,
             code_fold_overrides: &fold_overrides,
             unclosed_fence: false,
@@ -280,8 +386,8 @@ mod tests {
             code: 1,
             height: px(300.),
         };
-        let seed = (Layout::for_tail(&ctx).unwrap(), prefix);
-        cache.0.set(Some(seed));
+        let seed = (Layout::for_layout(&ctx).unwrap(), prefix);
+        cache.0.live.set(Some(seed));
         cache.retain_prefix(3);
         let anchor = TextPoint {
             node: SelectableId {
@@ -299,17 +405,20 @@ mod tests {
         });
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.selection.borrow_mut().clear();
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         cache.retain_prefix(2);
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         ctx.theme.prose += 2.;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.theme.prose -= 2.;
         let mut ui = Settings::default();
         ui.fonts.insert("ui".into(), "Manrope".into());
         ctx.settings = &ui;
-        cache.0.set(Some((Layout::for_tail(&ctx).unwrap(), prefix)));
+        cache
+            .0
+            .live
+            .set(Some((Layout::for_layout(&ctx).unwrap(), prefix)));
         let mut heading = Settings::default();
         heading.fonts.insert("ui".into(), "Manrope".into());
         heading.set_test_theme_heading_font("inter");
@@ -320,7 +429,10 @@ mod tests {
         themed.set_test_theme_prose_font("source-serif-4");
         ctx.settings = &themed;
         assert_eq!(ctx.prose_size(), ctx.theme.prose * 1.1);
-        cache.0.set(Some((Layout::for_tail(&ctx).unwrap(), prefix)));
+        cache
+            .0
+            .live
+            .set(Some((Layout::for_layout(&ctx).unwrap(), prefix)));
         assert_eq!(cache.prepare(&ctx, 8).prefix, prefix);
         let mut manual = Settings::default();
         manual.set_test_theme_prose_font("source-serif-4");
@@ -330,26 +442,26 @@ mod tests {
         assert_eq!(ctx.prose_size(), ctx.theme.prose);
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.settings = &settings;
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         ctx.started_live = false;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.started_live = true;
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         ctx.tail_layout = Some((px(460.), px(50.)));
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.tail_layout = Some((px(470.), px(50.)));
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         let mut ligatures = Settings::default();
         ligatures.code_ligatures = !settings.code_ligatures;
         ctx.settings = &ligatures;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         let mut expanded_settings = Settings::default();
         expanded_settings.expand_long_code_blocks = true;
         ctx.settings = &expanded_settings;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.settings = &settings;
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         let other_msg_folds = std::collections::HashMap::from([((0, 2, 0), true)]);
         ctx.code_fold_overrides = &other_msg_folds;
         assert_eq!(cache.prepare(&ctx, 8).prefix, prefix);
@@ -357,7 +469,7 @@ mod tests {
         ctx.code_fold_overrides = &same_msg_folds;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.code_fold_overrides = &fold_overrides;
-        cache.0.set(Some(seed));
+        cache.0.live.set(Some(seed));
         ctx.tail_layout = None;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
     }

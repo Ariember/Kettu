@@ -1,4 +1,4 @@
-//! One STA and one ephemeral environment per desktop connection. Each tab
+//! One STA and one ephemeral environment while the desktop has open pages. Each tab
 //! gets its own InPrivate profile. COM objects never leave the message loop.
 use crate::{
     host::CommandLine,
@@ -37,13 +37,15 @@ struct Command {
 }
 
 pub(super) struct Worker {
-    tx: mpsc::SyncSender<Command>,
+    tx: async_channel::Sender<Command>,
     thread: Arc<AtomicU32>,
 }
 
 impl Worker {
     pub(super) fn start(host: async_channel::WeakSender<CommandLine>) -> Self {
-        let (tx, rx) = mpsc::sync_channel(64);
+        // The UI is the sole producer. Keep the normal backlog bounded in
+        // send(), but always admit a close for a previously accepted tab.
+        let (tx, rx) = async_channel::unbounded();
         let (output, replies) = mpsc::sync_channel::<Reply>(128);
         // Keep JSON processing and backpressure off the window thread.
         thread::spawn(move || {
@@ -62,9 +64,13 @@ impl Worker {
             }
             let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
             tid.store(GetCurrentThreadId(), Ordering::Release);
-            run(rx, output);
+            let folder = tempfile::Builder::new().prefix("kettu-web-").tempdir();
+            run(rx, output, folder.as_ref().ok().map(|dir| dir.path()));
             tid.store(0, Ordering::Release);
             CoUninitialize();
+            if let Ok(folder) = folder {
+                inline_surface::cleanup_profile(folder);
+            }
         });
         Self { tx, thread }
     }
@@ -76,6 +82,9 @@ impl Worker {
         surface: Option<Surface>,
         data: Value,
     ) -> bool {
+        if self.tx.len() >= 64 && data["op"] != "close" {
+            return false;
+        }
         if self
             .tx
             .try_send(Command {
@@ -109,7 +118,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         // Disconnect before waking the pump, including during startup.
-        self.tx = mpsc::sync_channel(0).0;
+        self.tx.close();
         self.wake();
     }
 }
@@ -178,15 +187,22 @@ impl Endpoint {
     }
 }
 
-fn run(rx: mpsc::Receiver<Command>, out: mpsc::SyncSender<Reply>) {
-    let folder = tempfile::Builder::new().prefix("kettu-web-").tempdir();
+fn run(
+    rx: async_channel::Receiver<Command>,
+    out: mpsc::SyncSender<Reply>,
+    folder: Option<&std::path::Path>,
+) {
     let mut env = None;
     let mut tabs = HashMap::<(usize, u64), Tab>::new();
     loop {
         loop {
+            // A closed window no longer needs queued navigations or a new runtime.
+            if rx.is_closed() {
+                return;
+            }
             let cmd = match rx.try_recv() {
                 Ok(c) => c,
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(async_channel::TryRecvError::Empty) => break,
                 Err(_) => return,
             };
             let op = cmd.data["op"].as_str().unwrap_or_default();
@@ -199,10 +215,7 @@ fn run(rx: mpsc::Receiver<Command>, out: mpsc::SyncSender<Reply>) {
             let key = (cmd.id, cmd.generation);
             if op == "create" {
                 if env.is_none() {
-                    env = folder
-                        .as_ref()
-                        .ok()
-                        .and_then(|dir| environment(dir.path()).ok());
+                    env = folder.and_then(|path| environment(path).ok());
                 }
                 let tab = env
                     .as_ref()
@@ -235,7 +248,8 @@ fn run(rx: mpsc::Receiver<Command>, out: mpsc::SyncSender<Reply>) {
             }
             // Surface geometry changes post WM_NULL. CDP traffic and mouse moves
             // must not force layout checks across every background session.
-            if msg.message == WM_NULL && !msg.hwnd.is_invalid() {
+            let idle = msg.message == WM_TIMER && msg.wParam.0 == inline_surface::IDLE_TIMER;
+            if (msg.message == WM_NULL || idle) && !msg.hwnd.is_invalid() {
                 tabs.retain(|_, tab| {
                     if tab.window.0 != msg.hwnd || tab.sync().is_ok() {
                         return true;
@@ -288,7 +302,6 @@ struct Tab {
     window: Window,
     allowed: Rc<RefCell<Option<String>>>,
     pending: Rc<Cell<u64>>,
-    visible: bool,
     agent: bool,
     bounds: RECT,
     shared: Rc<Cell<bool>>,
@@ -387,7 +400,6 @@ impl Tab {
             window,
             allowed: Default::default(),
             pending: Default::default(),
-            visible: true,
             agent: false,
             bounds: RECT::default(),
             shared: Default::default(),
@@ -400,10 +412,18 @@ impl Tab {
     }
 
     fn sync(&mut self) -> webview2_com::Result<()> {
+        self.sync_at(std::time::Instant::now())
+    }
+
+    fn sync_at(&mut self, now: std::time::Instant) -> webview2_com::Result<()> {
         let hwnd = self.window.0;
+        let was_idle = self.slot.idle();
         self.slot
-            .sync(Some(&self.controller))
+            .sync_at(Some(&self.controller), self.agent, now)
             .map_err(|_| Error::TaskCanceled)?;
+        if !was_idle && self.slot.idle() && !self.shared.get() && self.pending.get() == 0 {
+            self.suspend_if_quiet();
+        }
         unsafe {
             let mut bounds = RECT::default();
             GetClientRect(hwnd, &mut bounds)?;
@@ -411,15 +431,32 @@ impl Tab {
                 self.controller.SetBounds(bounds)?;
                 self.bounds = bounds;
             }
-            // WebView2 drops CDP pointer input when its renderer is hidden. Keep
-            // the agent's renderer active without showing the backing HWND.
-            let visible = self.agent || IsWindowVisible(hwnd).as_bool();
-            if visible != self.visible {
-                self.controller.SetIsVisible(visible)?;
-                self.visible = visible;
-            }
         }
         Ok(())
+    }
+
+    fn suspend_if_quiet(&self) {
+        // IsVisible(true) resumes the document, including when an agent
+        // takes control. Never suspend active media or shared automation.
+        unsafe {
+            let Ok(view) = self.view.cast::<ICoreWebView2_8>() else {
+                return;
+            };
+            let mut playing = BOOL::default();
+            if view.IsDocumentPlayingAudio(&mut playing).is_err() || playing.as_bool() {
+                return;
+            }
+            // The runtime can decline suspension, e.g. for a busy document.
+            let completed = TrySuspendCompletedHandler::create(Box::new(|status, _| {
+                if let Err(error) = status {
+                    eprintln!("WebView2 suspend failed ({:?})", error.code());
+                }
+                Ok(())
+            }));
+            if let Err(error) = view.TrySuspend(&completed) {
+                eprintln!("WebView2 suspend unavailable ({:?})", error.code());
+            }
+        }
     }
 
     fn configure(&self) -> webview2_com::Result<()> {
@@ -756,6 +793,61 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Windows Evergreen WebView2 Runtime"]
+    fn idle_webview_restores_rendering_and_releases_its_process() {
+        use windows::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        };
+        let folder = tempfile::tempdir().unwrap();
+        // This test owns its private STA, profile and process handle.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let env = environment(folder.path()).unwrap();
+            let (out, _rx) = mpsc::sync_channel(128);
+            let mut tab = Tab::open(
+                &env,
+                Surface::default(),
+                Endpoint {
+                    id: 0,
+                    generation: 1,
+                    out,
+                },
+            )
+            .unwrap();
+            let mut pid = 0;
+            tab.view.BrowserProcessId(&mut pid).unwrap();
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap();
+            let view = tab.view.cast::<ICoreWebView2_19>().unwrap();
+            let level = || {
+                let mut target = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL;
+                view.MemoryUsageTargetLevel(&mut target).unwrap();
+                target
+            };
+            let mut visible = BOOL::default();
+            tab.controller.IsVisible(&mut visible).unwrap();
+            assert!(!visible.as_bool());
+            assert_eq!(level(), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            tab.sync_at(Instant::now() + Duration::from_secs(60))
+                .unwrap();
+            assert_eq!(level(), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            tab.command("ownership", 0, &json!({"agent": true, "shared": true}))
+                .unwrap();
+            tab.controller.IsVisible(&mut visible).unwrap();
+            assert!(visible.as_bool());
+            assert_eq!(level(), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            drop(view);
+            drop(tab);
+            drop(env);
+            CoUninitialize();
+            let outcome = WaitForSingleObject(process, 10_000);
+            CloseHandle(process).unwrap();
+            assert_eq!(outcome, WAIT_OBJECT_0);
+        }
+        folder.close().unwrap();
+    }
+
+    #[test]
     #[ignore = "opens two hidden WebView2 controllers against a loopback fixture"]
     fn builtin_browser_webview2_smoke() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -893,5 +985,15 @@ mod tests {
         assert_eq!(title["result"]["value"], "Kettu");
         worker.close(1, 3);
         worker.close(2, 2);
+        let sta = Arc::downgrade(&worker.thread);
+        drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sta.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the WebView2 worker did not retire"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

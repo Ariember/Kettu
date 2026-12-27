@@ -1551,6 +1551,7 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub writing: bool,
     pub started_live: bool,
     pub tail_layout: Option<(gpui::Pixels, gpui::Pixels)>,
+    pub scroll_offset: Option<gpui::Pixels>,
     pub unclosed_fence: bool,
     pub selection: Rc<RefCell<SelectionState>>,
     pub code_wrap: &'a std::collections::HashSet<(usize, usize, usize)>,
@@ -1693,7 +1694,11 @@ pub(super) fn render_markdown_doc_with_slots(
     if prefix.blocks > 0 {
         container = container.child(div().flex_none().h(prefix.height));
     }
-    for (b_idx, block) in doc.blocks.iter().enumerate().skip(prefix.blocks) {
+    for (b_idx, block) in doc.blocks[..tail.end]
+        .iter()
+        .enumerate()
+        .skip(prefix.blocks)
+    {
         let is_last_block = b_idx + 1 == block_count;
         let el = render_block_kind(
             &block.kind,
@@ -1709,6 +1714,9 @@ pub(super) fn render_markdown_doc_with_slots(
         tail.rendered(seg_ix, code_ix);
     }
 
+    if tail.suffix > px(0.) {
+        container = container.child(div().flex_none().h(tail.suffix));
+    }
     tail.measure(container)
 }
 

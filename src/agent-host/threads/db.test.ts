@@ -25,6 +25,7 @@ import { hostKernel } from '../native-kernel'
 import {
   assertNativeThreadSqliteHandle,
   COMPRESS_ENTRY_MIN_CHARS,
+  type NativeThreadSqliteHandle,
   schemaAt,
   SCHEMA_VERSION,
   ThreadDb,
@@ -374,6 +375,50 @@ describe('the thread database', () => {
     const page = db.page('s1', null)!
     expect(page.session.title).toBeNull()
     expect(ids(page.entries)).toEqual(['u0', 't0.0', 'a0', 'end0'])
+    db.close()
+  })
+
+  it('rolls back every chunk and the header on a late duplicate id', () => {
+    const db = open()
+    db.write('s1', { head, entries: [{ pos: 0, entry: user('start') }] })
+    const rows = Array.from({ length: 600 }, (_, i) => ({
+      pos: i + 1,
+      entry: agent(`a${i}`),
+    }))
+    const prior = db.threadState('s1')
+    expect(() =>
+      db.write('s1', {
+        head,
+        session: { ...EMPTY_SESSION, title: 'should roll back' },
+        entries: [...rows, { pos: 601, entry: agent('a0') }],
+      }),
+    ).toThrow(expect.objectContaining({ code: 'conflict' }))
+    expect(db.threadState('s1')).toEqual(prior)
+    expect(ids(db.page('s1', null)!.entries)).toEqual(['start'])
+    expect(db.load('s1')!.session.title).toBeNull()
+    db.write('s1', { head, entries: rows })
+    expect(db.load('s1')!.entries).toHaveLength(601)
+    db.close()
+  })
+
+  it('repairs an id against earlier rows in the same write and rejects fractional positions', () => {
+    const db = open()
+    const normalized = db.writeNormalized('s1', {
+      head,
+      entries: [
+        { pos: 0, entry: agent('original') },
+        { pos: 0, entry: { ...agent(''), markdown: 'replacement' } as ThreadEntry },
+      ],
+    })
+    expect(normalized?.[1]?.entry.id).toBe('original')
+    expect(db.load('s1')!.entries[0]!.entry).toMatchObject({
+      id: 'original',
+      markdown: 'replacement',
+    })
+    expect(() =>
+      db.write('s1', { head, entries: [{ pos: 0.1, entry: agent('original') }] }),
+    ).toThrow(expect.objectContaining({ code: 'conflict' }))
+    expect(db.load('s1')!.entries[0]!.entry).toMatchObject({ markdown: 'replacement' })
     db.close()
   })
 
@@ -4322,12 +4367,22 @@ describe("the thread database's token counts", () => {
     }
   })
 
-  it('keeps uncompressed plaintext rows off the native bridge and uses UTF-16 lengths for threshold and ratio', () => {
+  it('batches compression with SQLite writes and uses UTF-16 lengths for threshold and ratio', () => {
     const file = tempFile()
     const db = open(file)
     const kernel = hostKernel()
     const encodeSpy = vi.spyOn(kernel, 'encodeEntryJson')
     const decodeSpy = vi.spyOn(kernel, 'decodeEntryJson')
+    const handle = (db as unknown as { raw: NativeThreadSqliteHandle }).raw
+    const write = handle.threadWriteEntries.bind(handle)
+    const batches: boolean[][] = []
+    let randomCjk = ''
+    const batchSpy = vi
+      .spyOn(handle, 'threadWriteEntries')
+      .mockImplementation((sessionId, rows) => {
+        batches.push(rows.map((row) => row.compress))
+        write(sessionId, rows)
+      })
     const blobHash = 'c'.repeat(64)
     // Surrogate pairs count as 2 UTF-16 code units each: 2100 emojis exceed 4096 UTF-16 units.
     const emojiOverUtf16: ThreadEntry = {
@@ -4386,7 +4441,6 @@ describe("the thread database's token counts", () => {
       // Pseudo-random CJK where base64(gzip(utf8)) is < 85% of UTF-8 bytes
       // yet >= 85% of UTF-16 code units.
       let seed = 0x9e3779b9
-      let randomCjk = ''
       for (let i = 0; i < 4_200; i++) {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
         randomCjk += String.fromCharCode(0x4e00 + (seed >>> 22))
@@ -4403,9 +4457,11 @@ describe("the thread database's token counts", () => {
           { pos: 1, entry: cjkIncompressible },
         ],
       })
-      expect(encodeSpy).toHaveBeenCalledTimes(2)
-      expect(encodeSpy.mock.results[0]?.value).toEqual(expect.stringMatching(/^KTGZ:/))
-      expect(encodeSpy.mock.results[1]?.value).toBeNull()
+      expect(batches).toEqual([
+        [false, false, false, false],
+        [true, true],
+      ])
+      expect(encodeSpy).not.toHaveBeenCalled()
 
       expect(db.entry('s-utf16', 'tool-emoji-utf16')?.entry).toEqual(emojiOverUtf16)
       expect(db.entry('s-utf16', 'tool-cjk-ratio')?.entry).toEqual(cjkIncompressible)
@@ -4413,6 +4469,7 @@ describe("the thread database's token counts", () => {
       // JS->Rust `decodeEntryJson` bridge call.
       expect(decodeSpy).not.toHaveBeenCalled()
     } finally {
+      batchSpy.mockRestore()
       encodeSpy.mockRestore()
       decodeSpy.mockRestore()
       db.close()
@@ -4426,7 +4483,12 @@ describe("the thread database's token counts", () => {
       const emojiRaw = rawOf('tool-emoji-utf16')
       expect(emojiRaw.startsWith('KTGZ:')).toBe(true)
       expect(JSON.parse(kernel.decodeEntryJson(emojiRaw)!)).toEqual(emojiOverUtf16)
-      expect(rawOf('tool-cjk-ratio').startsWith('{')).toBe(true)
+      expect(rawOf('tool-cjk-ratio')).toEqual(
+        JSON.stringify({
+          ...tool('tool-cjk-ratio'),
+          content: [{ type: 'markdown', markdown: randomCjk }],
+        }),
+      )
     } finally {
       raw.close()
     }

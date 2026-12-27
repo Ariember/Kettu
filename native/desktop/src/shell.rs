@@ -703,7 +703,7 @@ impl Render for Workbench {
         let _ = block_surfaces;
         #[cfg(windows)]
         {
-            root = root.child(crate::inline_surface::finish_frame(window, block_surfaces));
+            root = root.child(crate::inline_surface::finish_frame(block_surfaces));
         }
         if let Some((banner, _)) = recovery {
             col()

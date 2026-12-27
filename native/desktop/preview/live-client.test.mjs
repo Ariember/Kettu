@@ -161,7 +161,11 @@ export async function verifyLiveClient(LiveClient) {
 
   const check = { op: 'checkagent', project, agent: 'codex', token: 1 }
   const create = { op: 'create', project, agent: 'codex', epoch: 2, text: 'first' }
+  assert.deepEqual(await invoke({ op: 'visibility', visible: false }), [])
+  assert.deepEqual(await invoke({ op: 'visibility', visible: true }), [])
   for (const req of [
+    { op: 'visibility', visible: 'false' },
+    { op: 'visibility', visible: true, session: 'saved' },
     { op: 'addproject', path: path.join('relative', 'path') },
     { ...create, token: 1 },
     { ...create, text: '\ud800' },

@@ -132,6 +132,75 @@ const CASES: [(bool, bool, f32, f32); 8] = [
 ];
 
 #[test]
+fn startup_accepts_profile_before_settings_and_forwards_window_visibility() {
+    use host::{Host, Request};
+    use serde_json::json;
+
+    let mut h = Harness::new(true, false, 1024., 760., vec![]);
+    let (host, commands) = Host::fixture();
+    h.update(|app, window, cx| {
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.fixture_update(
+            json!({"op":"catalog","projects":[],"sessions":[]}),
+            window,
+            cx,
+        );
+        let mut settings = None;
+        let mut account = None;
+        while let Ok(command) = commands.try_recv() {
+            if let Request::Service {
+                service,
+                token,
+                data,
+            } = command.request
+            {
+                match (service, data["action"].as_str()) {
+                    ("settings", Some("get")) => settings = Some((command.id, token)),
+                    ("account", Some("profile")) => account = Some((command.id, token)),
+                    _ => {}
+                }
+            }
+        }
+        let (id, token) = account.expect("profile should start without waiting for settings");
+        app.receive_account(
+            id,
+            token,
+            Ok(json!({
+                "revision": 1, "cloud": false, "account": {"state": "signed-out"}
+            })),
+            window,
+            cx,
+        );
+        assert!(app.live_account_loaded() && !app.live_settings.loaded());
+        let (id, token) = settings.unwrap();
+        let saved = crate::settings_live::capture(&app.settings);
+        app.receive_settings(id, token, Ok(saved), window, cx);
+        assert!(app.live_settings.loaded() && app.live_account_loaded());
+        while let Ok(command) = commands.try_recv() {
+            assert!(
+                !matches!(command.request, Request::Service { service: "account", data, .. }
+                if data["action"] == "profile")
+            );
+        }
+    });
+    h.update(|app, _, cx| app.sync_host_visibility(true, cx));
+    h.app.run_until_parked();
+    while commands.try_recv().is_ok() {}
+    for expected in [false, true] {
+        h.update(|app, _, cx| app.sync_host_visibility(expected, cx));
+        h.app.run_until_parked();
+        let mut sent = vec![];
+        while let Ok(command) = commands.try_recv() {
+            if let Request::Visibility { visible } = command.request {
+                sent.push(visible);
+            }
+        }
+        assert_eq!(sent, [expected]);
+    }
+}
+
+#[test]
 fn sidebar_navigation_stays_put_while_folders_scroll_and_locate_reveals_the_session() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(

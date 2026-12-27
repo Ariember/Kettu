@@ -28,6 +28,7 @@ class Page implements CdpTarget {
   url = ''
   title = ''
   closed = false
+  created = false
   loading = false
   error = false
   watching = false
@@ -320,7 +321,7 @@ export class BuiltinBrowser {
     }
   }
 
-  private async create(session: string, shared: boolean): Promise<Page> {
+  private reserve(session: string, shared: boolean): Page {
     const row = this.bridge.rowForSession(session, !shared)
     if (row === undefined) throw unavailable()
     const page = new Page(this.bridge, row, ++this.generation, session, shared)
@@ -330,14 +331,21 @@ export class BuiltinBrowser {
     tabs.push(page)
     this.tabs.set(session, tabs)
     this.byId.set(page.id, page)
+    return page
+  }
+
+  private async create(session: string, shared: boolean, blank?: Page): Promise<Page> {
+    const page = blank ?? this.reserve(session, shared)
+    if (page.loading || page.closed || page.created) throw unavailable()
     page.loading = true
     try {
       const owner = this.busy.get(session)
-      await page.request('create', { reveal: true, private: !shared })
+      await page.request('create', { reveal: !blank, private: !shared })
       if (shared && (!owner || this.busy.get(session) !== owner || !this.isBuiltin(session)))
         throw new ToolFailure('stopped', 'The browser action ended while opening the tab.')
       page.loading = false
       if (page.closed) throw unavailable()
+      page.created = true
       if (shared) this.select(session, page)
       else this.sync(page)
       return page
@@ -395,7 +403,8 @@ export class BuiltinBrowser {
     if (this.bridge.rowForSession(session, true) === undefined) throw unavailable()
     const op = data.op
     if (op === 'new') {
-      await this.create(session, false)
+      // An unused address field needs neither a controller nor a browser process.
+      this.reserve(session, false).emit('blank', { reveal: true, private: true })
       return
     }
     const selected = this.tabs.get(session)?.find((tab) => tab.generation === data.generation)
@@ -425,6 +434,7 @@ export class BuiltinBrowser {
       this.controls.answer(session, 'done')
       return
     }
+    if (op === 'share' && control.kind !== 'idle') throw restricted()
     if (
       ((selected && selected === current) || op === 'share') &&
       (control.kind === 'agent' || this.busy.has(session))
@@ -436,9 +446,20 @@ export class BuiltinBrowser {
             typeof data.url === 'string' ? normalizeBrowserAddress(data.url, selected?.url) : null,
           )
         : undefined
+    if (selected && !selected.created) {
+      if (op !== 'navigate' && op !== 'share') throw restricted()
+      await this.create(session, false, selected)
+      // Creation yields to tab removal, draft transfer and changes in control.
+      if (selected.closed || selected.session !== session) throw unavailable()
+      if (
+        op === 'share' &&
+        (this.controls.state(session).kind !== 'idle' || this.busy.has(session))
+      )
+        throw restricted()
+    }
     const page = selected ?? (await this.create(session, false))
     if (op === 'share' || op === 'private') {
-      if (control.kind !== 'idle' && (op === 'share' || current === page)) throw restricted()
+      if (control.kind !== 'idle' && current === page) throw restricted()
       page.shared = op === 'share'
       if (page.shared) this.select(session, page)
       else {

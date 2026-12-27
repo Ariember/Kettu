@@ -61,6 +61,9 @@ pub(crate) struct CommandLine {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub(crate) enum Request {
+    Visibility {
+        visible: bool,
+    },
     Service {
         service: &'static str,
         token: u32,
@@ -1440,6 +1443,28 @@ impl Workbench {
         if self.send_host(Request::Context, cx) {
             self.sessions[self.active].begin_context_read();
         }
+    }
+
+    pub(crate) fn sync_host_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !self.services_ready() {
+            return;
+        }
+        let (Some(host), Some(live)) = (&self.host, &mut self.live) else {
+            return;
+        };
+        // Keep only the latest transition if the command queue is full. A lost
+        // restore would leave the foreground replica on the hidden cadence.
+        let commands = host.connection.commands.clone();
+        live.visibility = Some(cx.spawn(async move |_, _| {
+            // A disconnected host no longer owns a replica to update.
+            let _ = commands
+                .send(CommandLine {
+                    v: VERSION,
+                    id: 0,
+                    request: Request::Visibility { visible },
+                })
+                .await;
+        }));
     }
 
     pub(crate) fn send_host(&mut self, request: Request, cx: &mut Context<Self>) -> bool {

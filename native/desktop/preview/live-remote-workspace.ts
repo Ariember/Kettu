@@ -96,6 +96,7 @@ const TERMINAL_CLEANUP_METHODS: ReadonlySet<TerminalMethod> = new Set<TerminalMe
 ])
 
 const ALLOWED_REMOTE_OPS: ReadonlySet<string> = new Set([
+  'visibility',
   'addproject',
   'checkagent',
   'open',

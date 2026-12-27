@@ -70,19 +70,39 @@ struct PageView {
 }
 
 impl Browser {
+    fn release_if_idle(&mut self) {
+        if self.worker.is_some()
+            && !self
+                .rows
+                .values()
+                .any(|tabs| tabs.pages.iter().any(|page| page.surface.is_some()))
+        {
+            // Disconnect the STA and its reply thread. Neither is joined on the UI thread.
+            self.worker = None;
+        }
+    }
+
     pub(super) fn drop_row(&mut self, id: usize) {
         self.pending.retain(|_, (row, _)| *row != id);
         if let Some(tabs) = self.rows.remove(&id)
             && let Some(worker) = &self.worker
         {
             for page in tabs.pages {
-                worker.close(id, page.generation);
+                if page.surface.is_some() {
+                    worker.close(id, page.generation);
+                }
             }
         }
+        self.release_if_idle();
     }
 }
 
 impl Workbench {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn has_builtin_webview_worker(&self) -> bool {
+        self.session_browser.builtin.worker.is_some()
+    }
+
     pub(crate) fn builtin_browser_available(&self, id: usize) -> bool {
         self.local_external_browser_available()
             && self
@@ -184,7 +204,9 @@ impl Workbench {
         if msg["event"] != "builtinBrowser" {
             return false;
         }
-        if !self.builtin_browser_available(id) {
+        // Archive or detach can make the row unavailable before the host's
+        // final close arrives. Only existing generations may be retired.
+        if !self.builtin_browser_available(id) && msg["op"] != "close" {
             return true;
         }
         let Some(generation) = msg["generation"].as_u64().filter(|n| *n > 0) else {
@@ -192,33 +214,45 @@ impl Workbench {
         };
         let browser = &mut self.session_browser.builtin;
         let op = msg["op"].as_str().unwrap_or("");
+        if op == "close" && !browser.rows.contains_key(&id) {
+            return true;
+        }
         let tabs = browser.rows.entry(id).or_default();
-        if op == "create" {
-            if tabs.pages.iter().any(|p| p.generation == generation) {
+        let existing = tabs.pages.iter().position(|p| p.generation == generation);
+        let index = if let Some(index) = existing {
+            if op == "blank" || (op == "create" && tabs.pages[index].surface.is_some()) {
                 return true;
             }
+            index
+        } else if matches!(op, "blank" | "create") {
             tabs.blank = PageView::default();
             tabs.pages.push(PageView {
                 generation,
-                control: if msg["private"] == true {
+                control: if op == "blank" || msg["private"] == true {
                     "private"
                 } else {
                     "agent"
                 }
                 .to_owned(),
-                surface: Some(Surface::default()),
-                loading: true,
                 ..Default::default()
             });
-        }
-        let Some(index) = tabs.pages.iter().position(|p| p.generation == generation) else {
+            tabs.pages.len() - 1
+        } else {
             return true;
         };
-        if matches!(op, "select" | "create") || msg["reveal"] == true {
+        if existing.is_none() || op == "select" || msg["reveal"] == true {
             tabs.select(index);
         }
         let page = &mut tabs.pages[index];
-        if op == "state" {
+        if op == "close" {
+            if page.surface.is_some()
+                && let Some(worker) = &browser.worker
+            {
+                worker.close(id, generation);
+            }
+            tabs.remove(index, msg["error"] == true);
+            browser.release_if_idle();
+        } else if op == "state" {
             page.title = msg["title"].as_str().unwrap_or_default().to_owned();
             page.can_go_back = msg["canGoBack"] == true;
             page.can_go_forward = msg["canGoForward"] == true;
@@ -234,18 +268,24 @@ impl Workbench {
                     input.update(cx, |field, cx| field.set_value(url.to_owned(), window, cx));
                 }
             }
-        } else if op != "select" {
+        } else if !matches!(op, "blank" | "select") {
             let Some(host) = &self.host else { return true };
-            let worker = browser
-                .worker
-                .get_or_insert_with(|| webview::Worker::start(host.browser_replies()));
-            if !worker.send(id, generation, page.surface.clone(), msg.clone()) {
+            if op == "create" {
+                page.surface = Some(Surface::default());
+                page.loading = true;
+                browser
+                    .worker
+                    .get_or_insert_with(|| webview::Worker::start(host.browser_replies()));
+            }
+            if page.surface.is_none() {
+                return true;
+            }
+            if !browser.worker.as_ref().is_some_and(|worker| {
+                worker.send(id, generation, page.surface.clone(), msg.clone())
+            }) {
                 page.error = true;
                 page.loading = false;
                 browser.worker = None;
-            }
-            if op == "close" {
-                tabs.remove(index, msg["error"] == true);
             }
             if op == "cdp" && browser.worker.is_some() {
                 return true;
@@ -510,7 +550,7 @@ impl Workbench {
             )
         })
         .child(toolbar)
-        .when(page.surface.is_some(), |p| {
+        .when(generation != 0, |p| {
             p.child(
                 row()
                     .px(px(8.))

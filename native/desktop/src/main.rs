@@ -479,6 +479,16 @@ impl Workbench {
             cx.notify();
         })
         .detach();
+        cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            this.sync_host_visibility(visibility.is_visible(), cx);
+            if visibility.is_visible() {
+                cx.notify();
+            } else {
+                #[cfg(windows)]
+                inline_surface::publish(window, true);
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.color_mode == settings::ColorMode::System {
                 this.apply_color_mode(window, cx);

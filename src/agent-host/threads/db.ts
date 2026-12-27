@@ -86,7 +86,6 @@ import {
   PAGE_ENTRIES,
   PAGE_LIMIT,
   parseStoredSession,
-  turnOf,
   type OutlineRow,
   type PageWindowOptions,
   type PositionedEntry,
@@ -187,19 +186,20 @@ function isCompressibleEntry(entry: Record<string, unknown>): boolean {
   return false
 }
 
-function encodeStoredEntryJson(
+function shouldCompressEntry(
   entry: Record<string, unknown>,
   json: string,
   knownHasStoredBlob?: boolean,
-): string {
-  if (
-    !isCompressibleEntry(entry) ||
-    json.length < COMPRESS_ENTRY_MIN_CHARS ||
-    (knownHasStoredBlob ?? hasStoredBlobRef(entry))
-  ) {
-    return json
-  }
-  return hostKernel().encodeEntryJson(json) ?? json
+): boolean {
+  return (
+    isCompressibleEntry(entry) &&
+    json.length >= COMPRESS_ENTRY_MIN_CHARS &&
+    !(knownHasStoredBlob ?? hasStoredBlobRef(entry))
+  )
+}
+
+function encodeStoredEntryJson(json: string, compress: boolean): string {
+  return compress ? (hostKernel().encodeEntryJson(json) ?? json) : json
 }
 
 function decodeStoredEntryJson(value: SqliteOutputValue | undefined): string | null {
@@ -345,8 +345,23 @@ export type NativeIndexedQueryName =
   | 'turnUsageCosts'
   | 'uncompressedEntries'
 
+// Bound both the number of native objects and the temporary UTF-16 text.
+// A larger individual entry is passed alone.
+const WRITE_BATCH_ROWS = 256
+const WRITE_BATCH_CHARS = 2 * 1024 * 1024
+
+interface NativeThreadEntryWrite {
+  pos: number
+  id: string
+  kind: string
+  steered: boolean
+  json: string
+  compress: boolean
+}
+
 export interface NativeThreadSqliteHandle extends NativeSqliteDatabaseHandle {
   threadMentions(sessionId: string, text: string): boolean
+  threadWriteEntries(sessionId: string, entries: NativeThreadEntryWrite[]): void
   threadOutputs(
     sessionId: string,
     accountId: string | null,
@@ -442,6 +457,7 @@ export interface NativeThreadSqliteHandle extends NativeSqliteDatabaseHandle {
 
 const REQUIRED_THREAD_QUERY_METHODS = [
   'threadMentions',
+  'threadWriteEntries',
   'threadOutputs',
   'threadUsages',
   'threadOutline',
@@ -1051,9 +1067,6 @@ function prepareAll(db: SqliteDatabase) {
     thread: sql(
       'SELECT agent_id, acp_session_id, session_json, next_pos, updated_at FROM threads WHERE session_id = ?',
     ),
-    previous: sql(
-      'SELECT pos, kind, turn FROM entries WHERE session_id = ? AND pos < ? ORDER BY pos DESC LIMIT 1',
-    ),
     byId: sql('SELECT pos FROM entries WHERE session_id = ? AND entry_id = ?'),
     idAtPos: sql('SELECT entry_id FROM entries WHERE session_id = ? AND pos = ?'),
     titles: sql('SELECT pos, title FROM outline_titles WHERE session_id = ?'),
@@ -1061,10 +1074,6 @@ function prepareAll(db: SqliteDatabase) {
     putTitle: sql(`
       INSERT INTO outline_titles (session_id, pos, title) VALUES (?, ?, ?)
       ON CONFLICT (session_id, pos) DO UPDATE SET title = excluded.title`),
-    insertEntry: sql(
-      'INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES (?, ?, ?, ?, ?, ?)',
-    ),
-    updateEntry: sql('UPDATE entries SET json = ? WHERE session_id = ? AND pos = ?'),
     upsertThread: sql(`
       INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -2295,7 +2304,8 @@ export class ThreadDb {
         )
         entry = { ...entry, id: repairedId }
       }
-      sql.insertSetAside.run(sessionId, pos, entry.id, this.storedJson(sql, sessionId, entry, kept))
+      const { json, compress } = this.storedJson(sql, sessionId, entry, kept)
+      sql.insertSetAside.run(sessionId, pos, entry.id, encodeStoredEntryJson(json, compress))
     }
     const storedRow = sql.thread.get(sessionId)
     if (storedRow?.session_json) {
@@ -2323,7 +2333,7 @@ export class ThreadDb {
     sessionId: string,
     entry: ThreadEntry,
     writtenBlobs?: Set<string>,
-  ): string {
+  ): { json: string; compress: boolean } {
     let hasBlob = false
     const stored = mapRefs(entry as unknown as Record<string, unknown>, (ref) => {
       if (
@@ -2343,7 +2353,8 @@ export class ThreadDb {
       if (!hasBlob && isRefWithStoredBlob(ref)) hasBlob = true
       return ref
     })
-    return encodeStoredEntryJson(stored, JSON.stringify(stored), hasBlob)
+    const json = JSON.stringify(stored)
+    return { json, compress: shouldCompressEntry(stored, json, hasBlob) }
   }
 
   /**
@@ -2361,7 +2372,7 @@ export class ThreadDb {
    */
   writeNormalized(sessionId: string, change: ThreadWrite): PositionedEntry[] | null {
     this.outputsRefCache.delete(sessionId)
-    return this.guard((sql, db) => {
+    return this.guard((sql, db, raw) => {
       let normalizedEntries: PositionedEntry[] | null = null
       this.transaction(db, () => {
         const prior = sql.thread.get(sessionId)
@@ -2421,6 +2432,14 @@ export class ThreadDb {
         for (const item of entries) {
           if (isValidEntryId(item?.entry?.id)) usedIds.add(item.entry.id)
         }
+        const batch: NativeThreadEntryWrite[] = []
+        let chars = 0
+        const flush = (): void => {
+          if (batch.length === 0) return
+          raw.threadWriteEntries(sessionId, batch)
+          batch.length = 0
+          chars = 0
+        }
         for (let i = 0; i < entries.length; i++) {
           const item = entries[i]!
           const { pos } = item
@@ -2431,6 +2450,8 @@ export class ThreadDb {
             continue
           }
           if (!isValidEntryId(entry.id)) {
+            // Repair reads the database, including earlier rows in this write.
+            flush()
             const repairedId = this.repairEntryId(sql, sessionId, pos, 'entries', usedIds)
             this.log(
               'warn',
@@ -2442,26 +2463,23 @@ export class ThreadDb {
           } else {
             normalizedEntries?.push(item)
           }
-          const json = this.storedJson(sql, sessionId, entry)
-          const known = sql.byId.get(sessionId, entry.id)
-          if (known) {
-            if (Number(known.pos) !== pos) {
-              throw new ThreadDbError(
-                `Entry ${entry.id} of session ${sessionId} is stored at ${String(known.pos)}, not ${pos}`,
-                'conflict',
-              )
-            }
-            sql.updateEntry.run(json, sessionId, pos)
-            continue
+          if (!Number.isSafeInteger(pos)) {
+            throw new ThreadDbError('Invalid thread entry position', 'conflict')
           }
-          const previous = sql.previous.get(sessionId, pos)
-          const turn = turnOf(
-            entry,
+          const { json, compress } = this.storedJson(sql, sessionId, entry)
+          if (chars + json.length > WRITE_BATCH_CHARS) flush()
+          batch.push({
             pos,
-            previous ? { kind: String(previous.kind), turn: Number(previous.turn) } : null,
-          )
-          sql.insertEntry.run(sessionId, pos, turn, entry.id, entry.kind, json)
+            id: entry.id,
+            kind: entry.kind,
+            steered: entry.kind === 'user' && entry.steered === true,
+            json,
+            compress,
+          })
+          chars += json.length
+          if (batch.length === WRITE_BATCH_ROWS) flush()
         }
+        flush()
         if (change.setAside !== undefined) {
           this.writeSetAside(sql, sessionId, change.setAside, change.keepBlobs)
         }
@@ -3693,8 +3711,8 @@ export class ThreadDb {
               continue
             }
             const storedAfter = encodeStoredEntryJson(
-              parsedAfter as Record<string, unknown>,
               decodedAfter,
+              shouldCompressEntry(parsedAfter as Record<string, unknown>, decodedAfter),
             )
             if (
               storedAfter.length >= storedBefore.length &&

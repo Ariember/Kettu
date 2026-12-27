@@ -7,7 +7,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs;
 use std::mem::size_of;
 use std::path::Path;
 use std::rc::Rc;
@@ -18,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use serde_json::Value;
-use tempfile::TempDir;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BasicAuthenticationRequestedEventHandler,
@@ -781,7 +779,7 @@ fn run_webview_session(
     drain_messages_briefly();
 
     drop(_com);
-    cleanup_temp_dir(user_data_dir);
+    crate::inline_surface::cleanup_profile(user_data_dir);
 
     outcome
 }
@@ -1808,7 +1806,7 @@ fn pump_until_exit(
         if state.should_exit.get() || stop_flag.load(Ordering::Acquire) {
             break;
         }
-        worker.sync(state.controller.borrow().as_ref())?;
+        worker.sync_embedded(state.controller.borrow().as_ref())?;
         // SAFETY: Waits on this thread's Win32 message queue.
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, 200, QS_ALLINPUT);
@@ -2029,18 +2027,6 @@ unsafe extern "system" fn window_proc(
         _ => {
             // SAFETY: Delegate unhandled messages to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-    }
-}
-
-fn cleanup_temp_dir(temp_dir: TempDir) {
-    let path = temp_dir.keep();
-    for attempt in 0..30 {
-        match fs::remove_dir_all(&path) {
-            Ok(()) => return,
-            Err(_) if !path.exists() => return,
-            Err(_) if attempt + 1 < 30 => thread::sleep(Duration::from_millis(50)),
-            Err(_) => return,
         }
     }
 }

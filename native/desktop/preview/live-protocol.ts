@@ -132,6 +132,7 @@ export type CreateWorktree =
 export type LiveRequest =
   | ServiceRequest
   | PanelRequest
+  | { op: 'visibility'; id: number; visible: boolean }
   | Extract<AdapterRequest, { op: SessionOp }>
   | (Extract<AdapterRequest, { op: 'prompt' | 'queue' }> & LiveMessage)
   | { op: 'addproject'; id: number; path: string }
@@ -640,6 +641,10 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
       throw new PreviewError('unexpected_field')
   }
   switch (op) {
+    case 'visibility':
+      fields('visible')
+      if (typeof data.visible !== 'boolean') throw new PreviewError('invalid_request')
+      return { op, id, visible: data.visible }
     case 'service': {
       fields('service', 'token', 'data')
       const service = services.find((name) => name === data.service)

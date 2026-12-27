@@ -680,6 +680,15 @@ export async function verifyLiveRemoteWorkspace(
     generation: 1,
     request: { v: 1, id: 1, op: 'cancel' },
   })
+  for (const visible of [false, true]) {
+    const result = await service.handle(0, 80, {
+      action: 'send',
+      workspaceId: linuxWsId,
+      generation: 1,
+      request: { v: 1, id: 0, op: 'visibility', visible },
+    })
+    assert.equal(result.ok, true)
+  }
   await service.handle(0, 81, {
     action: 'send',
     workspaceId: linuxWsId,

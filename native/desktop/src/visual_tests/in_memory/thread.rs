@@ -2,6 +2,50 @@
 use super::{CASES, Harness, Message, MouseButton, bounds, px, size};
 
 #[test]
+fn long_markdown_scroll_preserves_height_and_visible_text() {
+    let mut reply = String::new();
+    for ix in 0..100 {
+        reply.push_str(&format!(
+            "## Section {ix:03}\n\nRead **item {ix}** with `inline code` and [a link](https://example.org).\n\n\
+             | Key | Value |\n| --- | --- |\n| Index | {ix} |\n\n\
+             ```rust\nlet n = {ix};\n```\n\n"
+        ));
+    }
+    reply.push_str("End of the long reply.");
+    let mut h = Harness::new(false, true, 1100., 720., vec![Message::Assistant(reply)]);
+    let list = h.read(|app, _| app.sessions[0].list.clone());
+    let scroll = |h: &mut Harness, offset| {
+        h.update(|_, _, cx| {
+            list.pause_following_tail();
+            list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: offset,
+            });
+            cx.notify();
+        });
+        h.draw();
+        list.bounds_for_item(0).unwrap().size.height
+    };
+    let height = scroll(&mut h, px(0.));
+    assert!(height > list.viewport_bounds().size.height * 10.);
+    h.read(|app, _| assert!(app.thread.painted_in_thread("Section 000")));
+    let start = std::time::Instant::now();
+    for pos in [1., 2., 5., 8., 3., 9., 4., 2., 1., 0.] {
+        let measured = scroll(&mut h, height * (pos / 10.));
+        assert!(
+            (measured - height).abs() <= px(1.),
+            "{measured:?} vs {height:?}"
+        );
+        h.read(|app, _| assert!(app.thread.painted_in_thread("Section ")));
+    }
+    eprintln!("10 long Markdown scrolls: {:?}", start.elapsed());
+    h.read(|app, _| assert!(app.thread.painted_in_thread("Section 000")));
+    h.update(|app, _, cx| app.jump_thread_to_bottom(cx));
+    h.draw();
+    h.read(|app, _| assert!(app.thread.painted_in_thread("End of the long reply.")));
+}
+
+#[test]
 fn copy_feedback_keeps_the_adjacent_quote_button_in_place() {
     for (zh, dark, width, height) in CASES {
         let reply = if zh {

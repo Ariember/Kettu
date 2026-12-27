@@ -26,6 +26,7 @@ use crate::thread_query::{
     NativeThreadLoadRead, NativeThreadMark, NativeThreadOutline, NativeThreadOutputs,
     NativeThreadPageRead, NativeThreadPageWindowRead, NativeThreadState, NativeThreadUsageRow,
 };
+use crate::thread_write::NativeThreadEntryWrite;
 
 const STATEMENT_CACHE_CAPACITY: usize = 256;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
@@ -1003,6 +1004,25 @@ impl NativeSqliteDatabase {
     #[napi]
     pub fn thread_count(&self, env: &Env) -> Result<i64> {
         crate::thread_query::thread_count(self.connection()?).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_write_entries(
+        &self,
+        env: &Env,
+        session_id: String,
+        mut entries: Vec<NativeThreadEntryWrite>,
+    ) -> Result<()> {
+        let conn = self.connection()?;
+        for entry in &mut entries {
+            if entry.compress
+                && let Some(encoded) = crate::entry_codec::compress_entry(&entry.json)?
+            {
+                entry.json = encoded;
+            }
+        }
+        crate::thread_write::write_entries(conn, &session_id, &entries)
+            .map_err(|err| sqlite_error(env, err))
     }
 
     #[napi]

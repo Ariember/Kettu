@@ -4,12 +4,14 @@ use gpui::{Bounds, Pixels, Window, canvas, prelude::*};
 use std::{
     cell::RefCell,
     sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
-        ICoreWebView2Controller,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
+        ICoreWebView2_19, ICoreWebView2Controller,
     },
     MoveFocusRequestedEventHandler,
 };
@@ -21,6 +23,28 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::*,
 };
+use windows::core::Interface;
+
+// Avoid trimming during short tab switches, modal dialogs or initial layout.
+const IDLE_DELAY: Duration = Duration::from_secs(30);
+pub(crate) const IDLE_TIMER: usize = 0x4b57;
+
+// Run only on the owning worker after releasing COM. WebView2 can keep files
+// locked briefly while the last controller's browser process exits.
+pub(crate) fn cleanup_profile(folder: tempfile::TempDir) {
+    let path = folder.keep();
+    for attempt in 0..30 {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 29 => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => eprintln!(
+                "Could not remove temporary WebView2 profile ({:?})",
+                e.kind()
+            ),
+        }
+    }
+}
 
 fn return_focus(hwnd: HWND) -> bool {
     // SetParent associates the worker and GPUI input queues. A standalone or
@@ -268,56 +292,129 @@ impl Surface {
             surface: self.clone(),
             hwnd,
             applied: None,
+            rendering: Rendering::Active,
+            attached: Instant::now(),
         }
     }
 }
 
 // Last child of the workbench. Offscreen or virtualized rows do not paint,
 // so a surface left over from a previous frame must be hidden here.
-pub(crate) fn finish_frame(window: &Window, blocked: bool) -> impl IntoElement {
-    let parent = crate::settings_live::native_hwnd(window).map(|h| h as isize);
+pub(crate) fn finish_frame(blocked: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |_, _, _, _| {
-            SLOTS.with_borrow_mut(|slots| {
-                slots.retain_mut(|slot| {
-                    let Some(surface) = slot.surface.upgrade() else {
-                        return false;
-                    };
-                    if Some(slot.parent) != parent {
-                        return true;
-                    }
-                    let next = slot.painted.take().filter(|_| !blocked);
-                    let mut state = surface.lock().unwrap();
-                    if state.desired != next {
-                        state.desired = next;
-                        state.wake();
-                    }
-                    true
-                })
-            });
-        },
+        move |_, _, window, _| publish(window, blocked || !window.is_visible()),
     )
     .absolute()
     .inset_0()
+}
+
+// Also called on minimize: an invisible window may never paint another frame.
+pub(crate) fn publish(window: &Window, blocked: bool) {
+    let Some(parent) = crate::settings_live::native_hwnd(window) else {
+        return;
+    };
+    SLOTS.with_borrow_mut(|slots| {
+        slots.retain_mut(|slot| {
+            let Some(surface) = slot.surface.upgrade() else {
+                return false;
+            };
+            if slot.parent != parent as isize {
+                return true;
+            }
+            let next = slot.painted.take().filter(|_| !blocked);
+            let mut state = surface.lock().unwrap();
+            if state.desired != next {
+                state.desired = next;
+                state.wake();
+            }
+            true
+        })
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rendering {
+    Active,
+    Hidden(Instant),
+    Idle,
+}
+
+impl Rendering {
+    fn next(self, visible: bool, now: Instant) -> Self {
+        if visible {
+            return Self::Active;
+        }
+        match self {
+            Self::Active => Self::Hidden(now + IDLE_DELAY),
+            Self::Hidden(deadline) if now >= deadline => Self::Idle,
+            _ => self,
+        }
+    }
+}
+
+fn memory_target(controller: &ICoreWebView2Controller, idle: bool) {
+    // Older runtimes still throttle painting via SetIsVisible. Keep scripts,
+    // media and bridge connections alive even when requesting a smaller working set.
+    unsafe {
+        let Ok(view) = controller
+            .CoreWebView2()
+            .and_then(|v| v.cast::<ICoreWebView2_19>())
+        else {
+            return;
+        };
+        let level = if idle {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        if let Err(error) = view.SetMemoryUsageTargetLevel(level) {
+            eprintln!("WebView2 memory target unavailable ({:?})", error.code());
+        }
+    }
 }
 
 pub(crate) struct Worker {
     surface: Surface,
     hwnd: HWND,
     applied: Option<Placement>,
+    rendering: Rendering,
+    attached: Instant,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if matches!(self.rendering, Rendering::Hidden(_)) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDLE_TIMER);
+            }
+        }
         self.surface.0.lock().unwrap().hwnd = 0;
     }
 }
 
 impl Worker {
-    pub(crate) fn sync(
+    pub(crate) fn sync_embedded(
         &mut self,
         controller: Option<&ICoreWebView2Controller>,
+    ) -> Result<(), &'static str> {
+        // PDF.js and other embedded documents need their first animation
+        // frame before GPUI can place them. Do not suppress that frame.
+        let mounting = self.applied.is_none()
+            && self.rendering == Rendering::Active
+            && self.attached.elapsed() < IDLE_DELAY;
+        self.sync_at(controller, mounting, Instant::now())
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.rendering == Rendering::Idle
+    }
+
+    pub(crate) fn sync_at(
+        &mut self,
+        controller: Option<&ICoreWebView2Controller>,
+        keep_rendering: bool,
+        now: Instant,
     ) -> Result<(), &'static str> {
         let (next, focus) = {
             let mut state = self.surface.0.lock().unwrap();
@@ -325,9 +422,15 @@ impl Worker {
         };
         let moved = self.applied != next;
         self.position(next)?;
-        if let Some(controller) = controller
-            && next.is_some()
-        {
+        if let Some(controller) = controller {
+            // CDP pointer input needs a visible renderer even with a hidden host HWND.
+            let rendering = self.rendering.next(keep_rendering || next.is_some(), now);
+            if rendering != self.rendering {
+                self.set_rendering(controller, rendering)?;
+            }
+            if next.is_none() {
+                return Ok(());
+            }
             // WebView2 uses screen coordinates for IME candidate and popup placement.
             unsafe {
                 if moved {
@@ -336,6 +439,44 @@ impl Worker {
                 if focus {
                     let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_rendering(
+        &mut self,
+        controller: &ICoreWebView2Controller,
+        next: Rendering,
+    ) -> Result<(), &'static str> {
+        // The timer only wakes the STA once; already queued ticks are harmless
+        // because sync checks the current placement and the absolute deadline.
+        unsafe {
+            if matches!(self.rendering, Rendering::Hidden(_)) {
+                let _ = KillTimer(Some(self.hwnd), IDLE_TIMER);
+            }
+            if self.rendering == Rendering::Idle {
+                memory_target(controller, false);
+            }
+            if next == Rendering::Active || self.rendering == Rendering::Active {
+                controller
+                    .SetIsVisible(next == Rendering::Active)
+                    .map_err(|_| "request_failed")?;
+            }
+            self.rendering = next;
+            if matches!(next, Rendering::Hidden(_))
+                && SetTimer(
+                    Some(self.hwnd),
+                    IDLE_TIMER,
+                    IDLE_DELAY.as_millis() as u32,
+                    None,
+                ) == 0
+            {
+                // If a timer could not be allocated, trim the already hidden view now.
+                self.rendering = Rendering::Idle;
+            }
+            if self.rendering == Rendering::Idle {
+                memory_target(controller, true);
             }
         }
         Ok(())
@@ -540,5 +681,18 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn idle_deadline_survives_geometry_changes_and_resets_on_reveal() {
+        let start = Instant::now();
+        let hidden = Rendering::Active.next(false, start);
+        let brief = start + IDLE_DELAY / 2;
+        assert_eq!(hidden.next(false, brief), hidden);
+        assert_eq!(hidden.next(true, brief), Rendering::Active);
+        assert_eq!(hidden.next(false, start + IDLE_DELAY), Rendering::Idle);
+        assert_eq!(Rendering::Idle.next(true, brief), Rendering::Active);
+        let again = hidden.next(true, brief).next(false, brief);
+        assert_eq!(again.next(false, start + IDLE_DELAY), again);
     }
 }

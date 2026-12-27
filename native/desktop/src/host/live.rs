@@ -194,6 +194,7 @@ pub(super) struct Failure {
 #[derive(Default)]
 pub(crate) struct Live {
     pub(crate) startup: Option<gpui::Task<()>>,
+    pub(super) visibility: Option<gpui::Task<()>>,
     #[cfg(feature = "visual-tests")]
     pub(super) isolated_profile: Option<std::path::PathBuf>,
     pub projects: Vec<Project>,
@@ -749,7 +750,8 @@ impl Workbench {
             return Err(live.error.clone().unwrap_or_else(|| "connecting".into()));
         }
         match request {
-            Request::Service { .. }
+            Request::Visibility { .. }
+            | Request::Service { .. }
             | Request::AddProject { .. }
             | Request::CheckAgent { .. }
             | Request::Open { .. }
@@ -898,7 +900,11 @@ impl Workbench {
                 }
                 self.load_live_settings(cx);
                 if !self.is_remote_workspace() {
+                    self.load_live_account(cx);
                     self.load_live_hosting(cx);
+                }
+                if !window.is_visible() {
+                    self.sync_host_visibility(false, cx);
                 }
                 self.ensure_session_browser_overview(cx);
                 self.sync_session_browser_focus(cx);

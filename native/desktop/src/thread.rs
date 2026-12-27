@@ -1603,9 +1603,15 @@ impl Workbench {
 
         // ListState is borrowed while it lays out each row. Take a snapshot
         // before entering the item processor.
-        let tail_viewport = (running && list_state.is_following_tail() && !window.is_a11y_active())
-            .then(|| list_state.viewport_bounds().size.height)
-            .filter(|height| *height > px(0.));
+        let viewport = (!window.is_a11y_active())
+            .then(|| {
+                (
+                    list_state.viewport_bounds().size.height,
+                    list_state.logical_scroll_top(),
+                    list_state.is_following_tail(),
+                )
+            })
+            .filter(|(height, _, _)| *height > px(0.));
         let tool_rows = ToolRows::default();
         let entrance = if focused {
             motion::Entrance::frame(&mut self.thread.entrance, t.reduce_motion, window)
@@ -1619,7 +1625,7 @@ impl Workbench {
                     session_ix,
                     ix,
                     content_width,
-                    tail_viewport,
+                    viewport,
                     phase,
                     entrance,
                     &tool_rows,
@@ -1733,7 +1739,7 @@ impl Workbench {
         session_ix: usize,
         msg_ix: usize,
         width: f32,
-        tail_viewport: Option<Pixels>,
+        viewport: Option<(Pixels, ListOffset, bool)>,
         phase: Option<turn::Phase>,
         entrance: Option<motion::Frame>,
         tool_rows: &ToolRows,
@@ -2063,6 +2069,12 @@ impl Workbench {
                 doc.sync(raw_md);
 
                 let writing = is_last && phase == Some(turn::Phase::Writing);
+                let viewport = viewport.filter(|(_, _, following)| {
+                    (!is_streaming_tail || *following)
+                        && !fence_slots
+                            .as_ref()
+                            .is_some_and(|slots| !slots.entries.is_empty())
+                });
                 let rctx = MarkdownRenderCtx {
                     session_ix,
                     msg_ix,
@@ -2071,7 +2083,16 @@ impl Workbench {
                     is_streaming_tail,
                     writing,
                     started_live: is_streaming_tail || live_streamed,
-                    tail_layout: tail_viewport.map(|height| (px(width), height)),
+                    tail_layout: viewport.map(|(height, _, _)| (px(width), height)),
+                    scroll_offset: viewport.and_then(|(_, top, following)| {
+                        if following || top.item_ix > msg_ix {
+                            None
+                        } else if top.item_ix == msg_ix {
+                            Some(top.offset_in_item - if is_first { px(32.) } else { top_gap })
+                        } else {
+                            Some(px(0.))
+                        }
+                    }),
                     unclosed_fence: doc.unclosed_fence,
                     selection: selection.clone(),
                     code_wrap,

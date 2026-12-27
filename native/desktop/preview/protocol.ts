@@ -1609,12 +1609,13 @@ function tryTailAppend(prev: WireMessage, next: WireMessage, index: number): Thr
 }
 
 /**
- * Memoizes `ThreadEntry -> WireMessage` by object identity (`applyPatches` preserves untouched
- * `ThreadEntry` references), keeping 1,000-entry streaming diffs O(changed entries).
+ * Memoizes entries by identity. A replica can also keep its last projection
+ * when the only in-place change was appending text to the final entry.
  */
 export class MessageMapper {
   private readonly cache = new WeakMap<ThreadEntry, WireMessage | null>()
   private readonly permissionSessions = new WeakMap<ToolEntry, string>()
+  private readonly tails = new WeakMap<ThreadState, WireMessage[]>()
 
   constructor(
     private readonly projectPath: string | null = null,
@@ -1677,8 +1678,37 @@ export class MessageMapper {
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
+  appendTail(
+    state: ThreadState,
+    previous: SentThreadSnapshot,
+    info: DisplayInfo,
+  ): ThreadDiff | null {
+    const { messages } = previous
+    if (this.tails.get(state) !== messages) return null
+    const id = state.order.at(-1)
+    const entry = id === undefined ? undefined : state.byId[id]
+    const last = messages.at(-1)
+    if (!entry || !last || wireLineage.get(last) !== entryTextLineage(entry)) return null
+    let next: WireMessage
+    if (entry.kind === 'agent' && last.kind === 'assistant') {
+      next = { ...last, text: entry.markdown }
+    } else if (entry.kind === 'thought' && last.kind === 'tool') {
+      next = { ...last, body: entry.markdown }
+    } else {
+      return null
+    }
+    wireLineage.set(next, entryTextLineage(entry))
+    const append = tryTailAppend(last, next, messages.length - 1)
+    if (!append) return null
+    this.cache.set(entry, next)
+    messages[messages.length - 1] = next
+    if (previous.info.taskPlan) info.taskPlan = previous.info.taskPlan
+    return { from: messages.length, messages: [], append }
+  }
+
   mapThread(state: ThreadState, info?: DisplayInfo, earlierPlan?: PlanEntry | null): WireMessage[] {
     const messages: WireMessage[] = []
+    let dynamic = false
     let plan = earlierPlan
     let current = true
     let turnUserIdx: number | null = null
@@ -1741,6 +1771,7 @@ export class MessageMapper {
         this.permissionSessions.set(entry, state.session.id)
       }
       // App grants are scoped to this turn and the current local permission epoch.
+      if (entry.kind === 'computer_app') dynamic = true
       let mapped = entry.kind === 'computer_app' ? undefined : this.cache.get(entry)
       if (mapped === undefined) {
         mapped = mapEntryUncached(
@@ -1771,6 +1802,7 @@ export class MessageMapper {
         }
       }
     }
+    if (this.live && !dynamic) this.tails.set(state, messages)
     // Keep the step text in one place. Loaded plans already have a message and a jump target.
     if (info && plan) {
       const at = plan.updatedAt

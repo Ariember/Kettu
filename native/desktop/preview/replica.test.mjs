@@ -59,6 +59,120 @@ function applyFrame(previous, frame) {
 }
 
 export async function verifyReplicaStreamAppend({ ReplicaManager }) {
+  {
+    const session = makeSession()
+    const frames = []
+    const manager = new ReplicaManager({
+      port: {
+        async request(method) {
+          if (method === 'sessions.open')
+            return {
+              session,
+              entries: [
+                { kind: 'agent', id: 'a', streaming: true, markdown: 'Start', attachments: [] },
+              ],
+              seq: 1,
+              older: null,
+            }
+        },
+      },
+      live: true,
+      projectPath: null,
+      emit(frame) {
+        if (frame.op === 'thread') frames.push(frame)
+      },
+    })
+    await manager.attachNewSession(0, session.id)
+    let seq = 1
+    const patch = (change) =>
+      manager.receivePatchBatch({ sessionId: session.id, seq: ++seq, patches: [change] })
+    const append = (text) => patch({ op: 'entry.appendText', id: 'a', text })
+    append('A')
+    manager.setWindowVisible(false)
+    append('B')
+    await delay(60)
+    assert.equal(frames.length, 1)
+    manager.setWindowVisible(true)
+    assert.equal(frames.length, 2)
+    assert.equal(frames[1].append.text, 'AB')
+    manager.setWindowVisible(false)
+    append('C')
+    await delay(300)
+    assert.equal(frames.length, 3)
+    assert.equal(frames[2].append.text, 'C')
+    append('D')
+    patch({ op: 'session.update', changes: { status: 'idle' } })
+    assert.equal(frames.length, 4)
+    assert.equal(frames[3].running, false)
+    assert.equal(frames[3].append.text, 'D')
+    manager.setWindowVisible(true)
+    assert.equal(frames.length, 4)
+    await manager.close()
+  }
+
+  {
+    const session = makeSession()
+    let reads = 0
+    const history = Array.from({ length: 1000 }, (_, index) => ({
+      id: 'old' + index,
+      get kind() {
+        reads++
+        return 'agent'
+      },
+      markdown: 'Older response',
+      streaming: false,
+      attachments: [],
+    }))
+    const tail = { kind: 'agent', id: 'tail', streaming: true, markdown: 'Start', attachments: [] }
+    const frames = []
+    const manager = new ReplicaManager({
+      port: {
+        async request(method) {
+          if (method === 'sessions.open')
+            return {
+              session,
+              entries: [...history, tail],
+              seq: 1,
+              older: 10,
+              plan: { kind: 'plan', id: 'plan', items: [], updatedAt: 42 },
+            }
+        },
+      },
+      live: true,
+      projectPath: null,
+      maxCoalescedPatches: 1,
+      emit(frame) {
+        if (frame.op === 'thread') frames.push(frame)
+      },
+    })
+    await manager.attachNewSession(0, session.id)
+    const first = frames[0]
+    assert.ok(reads > 0)
+    reads = 0
+    for (let seq = 2; seq <= 51; seq++) {
+      manager.receivePatchBatch({
+        sessionId: session.id,
+        seq,
+        patches: [{ op: 'entry.appendText', id: tail.id, text: '中' }],
+      })
+      const frame = frames.at(-1)
+      assert.equal(frame.from, 1001)
+      assert.equal(frame.append.baseBytes, 5 + (seq - 2) * 3)
+      assert.deepEqual(frame.info.taskPlan, first.info.taskPlan)
+    }
+    assert.equal(reads, 0)
+    assert.equal(first.messages.at(-1).text, 'Start')
+    assert.equal(manager.findEntry(0, tail.id).markdown, 'Start' + '中'.repeat(50))
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 52,
+      patches: [{ op: 'entry.update', id: 'old3', changes: { markdown: 'Changed' } }],
+    })
+    assert.equal(frames.at(-1).from, 3)
+    assert.equal(frames.at(-1).messages.at(-1).text, 'Start' + '中'.repeat(50))
+    await manager.close()
+  }
+
   // 1. Live mode emits compact tail-append frames for streaming assistant & thinking text,
   //    falls back on prefix rewrite, keeps full replay for watch/page/reset, and preserves bindings.
   {

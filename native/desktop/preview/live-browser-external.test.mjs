@@ -516,6 +516,15 @@ async function run() {
         })
       await assert.rejects(draft('new', { draft: false }), { code: 'operation_restricted' })
       await assert.rejects(draft(['new']), { code: 'operation_restricted' })
+      await draft('new')
+      const empty = draftFrames.at(-1)
+      assert.equal(empty.op, 'blank')
+      assert.equal(empty.private, true)
+      await draft('close', { generation: empty.generation })
+      assert.deepEqual(
+        draftFrames.map((frame) => frame.op),
+        ['blank', 'close'],
+      )
       await draft('navigate', { url: 'localhost:5173/private' })
       const privatePage = draftFrames.find((frame) => frame.op === 'create').generation
       assert.equal(extHost.tools.builtin.available('draft:8'), false)
@@ -618,8 +627,15 @@ async function run() {
         return response.result.value.tabs
       }
       await user('new')
-      const hidden = browserFrames.findLast((frame) => frame.op === 'create').generation
+      const hidden = browserFrames.at(-1).generation
+      assert.equal(browserFrames.at(-1).op, 'blank')
+      await assert.rejects(user('navigate', { generation: hidden, url: 'file:///C:/example' }))
+      assert.ok(!browserFrames.some((f) => f.generation === hidden && f.op === 'create'))
       await user('navigate', { generation: hidden, url: 'localhost:5173/private' })
+      assert.equal(
+        browserFrames.filter((f) => f.generation === hidden && f.op === 'create').length,
+        1,
+      )
       assert.deepEqual(
         (await tabs('list')).map((t) => t.url),
         [url],
@@ -659,6 +675,11 @@ async function run() {
       await user('close', { generation: extra })
       await user('close', { generation: hidden })
       await user('takeOver', { generation })
+      await user('new')
+      const unopened = browserFrames.at(-1).generation
+      await assert.rejects(user('share', { generation: unopened }), { code: 'not_allowed' })
+      assert.ok(!browserFrames.some((f) => f.generation === unopened && f.op === 'create'))
+      await user('close', { generation: unopened })
       const paused = browserFrames.length
       assert.equal((await invoke('browser_snapshot')).error.code, 'user_has_control')
       assert.equal(browserFrames.length, paused)
@@ -672,6 +693,15 @@ async function run() {
       assert.equal((await asking).result.value.outcome, 'done')
       desktopCalls.handle(mockHost, { type: 'host:browser-turn-ended', sessionId: 'builtin-test' })
       assert.deepEqual((await invoke('browser_tabs', { action: 'close' })).result.value.tabs, [])
+      await user('new')
+      const blank = browserFrames.at(-1).generation
+      await user('share', { generation: blank })
+      assert.equal(
+        browserFrames.filter((f) => f.generation === blank && f.op === 'create').length,
+        1,
+      )
+      assert.equal((await tabs('list'))[0].url, 'about:blank')
+      await user('close', { generation: blank })
       await user('navigate', { url: 'localhost:5173' })
       assert.equal((await invoke('browser_snapshot')).error.code, 'not_allowed')
       const personal = browserFrames.findLast((frame) => frame.op === 'create').generation

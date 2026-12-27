@@ -41,6 +41,7 @@ mod system_load;
 mod terminal;
 mod terminal_process;
 mod thread_query;
+mod thread_write;
 mod transfer;
 mod undo;
 mod usage_lines;

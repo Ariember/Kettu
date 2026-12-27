@@ -3,6 +3,7 @@ import type { AgentStatus, HostMethod, HostParams, HostResult } from '@shared/ag
 import { harnessOf, isAgentId, isFullAccessMode } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import {
+  applyPatchInPlace,
   applyPatches,
   coalescePatches,
   isToolContentDigest,
@@ -79,6 +80,7 @@ export interface ReplicaManagerOptions {
 
 const DEFAULT_BATCH_WINDOW_MS = 16
 const BACKGROUND_BATCH_WINDOW_MS = 32
+const HIDDEN_WINDOW_BATCH_MS = 250
 const DEFAULT_MAX_COALESCED_PATCHES = 24
 const MAX_BUFFERED_BATCHES = 4_096
 
@@ -206,6 +208,7 @@ export class ReplicaManager {
   private readonly slotsById = new Map<number, SessionSlot>()
   private readonly slotsBySessionId = new Map<string, SessionSlot>()
   private activeId: number | null = null
+  private windowVisible = true
   private nextGen = 0
   private closed = false
 
@@ -227,6 +230,17 @@ export class ReplicaManager {
     this.emit = options.emit
     this.batchWindowMs = options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS
     this.maxCoalescedPatches = options.maxCoalescedPatches ?? DEFAULT_MAX_COALESCED_PATCHES
+  }
+
+  setWindowVisible(visible: boolean): void {
+    if (this.closed || this.windowVisible === visible) return
+    this.windowVisible = visible
+    for (const slot of this.slotsById.values()) {
+      if (slot.flushTimer === null) continue
+      this.clearSlotTimer(slot)
+      if (visible) this.flushSlot(slot)
+      else this.scheduleFlush(slot)
+    }
   }
 
   receiveAgentStatus(status: AgentStatus, initial = false): void {
@@ -1478,7 +1492,20 @@ export class ReplicaManager {
       }
       try {
         const resets = batch.patches.some((patch) => patch.op === 'thread.reset')
-        slot.state = applyPatches(slot.state, batch.patches, { partial: slot.older !== null })
+        const patch = batch.patches.length === 1 ? batch.patches[0] : undefined
+        if (
+          this.live &&
+          patch?.op === 'entry.appendText' &&
+          patch.id === slot.state.order.at(-1) &&
+          Object.hasOwn(slot.state.byId, patch.id)
+        ) {
+          // The replica owns this index. Every other change must replace the
+          // state identity so the mapper cannot reuse a stale prefix.
+          applyPatchInPlace(slot.state, patch)
+          slot.replyAnchorState = null
+        } else {
+          slot.state = applyPatches(slot.state, batch.patches, { partial: slot.older !== null })
+        }
         slot.earlierPlan = patchEarlierPlan(slot.earlierPlan, batch.patches)
         slot.seq = batch.seq
         if (resets) {
@@ -1501,10 +1528,12 @@ export class ReplicaManager {
 
   private scheduleFlush(slot: SessionSlot): void {
     if (slot.flushTimer !== null || this.closed) return
-    const delay =
-      this.activeId === null || this.activeId === slot.id
-        ? this.batchWindowMs
-        : Math.max(this.batchWindowMs, BACKGROUND_BATCH_WINDOW_MS)
+    const background = this.activeId !== null && this.activeId !== slot.id
+    const delay = Math.max(
+      this.batchWindowMs,
+      background ? BACKGROUND_BATCH_WINDOW_MS : 0,
+      this.windowVisible ? 0 : HIDDEN_WINDOW_BATCH_MS,
+    )
     slot.flushTimer = setTimeout(() => {
       slot.flushTimer = null
       this.flushSlot(slot)
@@ -1533,8 +1562,14 @@ export class ReplicaManager {
       plan?.forSession(slot.state.session),
       plan?.accountKind,
     )
+    const useFull = forceFull || slot.forceFullEmit
+    const tail =
+      !useFull && slot.lastSent ? this.mapper.appendTail(slot.state, slot.lastSent, info) : null
     const nextSnapshot: SentThreadSnapshot = {
-      messages: this.mapper.mapThread(slot.state, info, slot.earlierPlan),
+      messages:
+        tail && slot.lastSent
+          ? slot.lastSent.messages
+          : this.mapper.mapThread(slot.state, info, slot.earlierPlan),
       info,
       running: isRunningStatus(slot.state.session.status),
       more: slot.older !== null,
@@ -1558,10 +1593,9 @@ export class ReplicaManager {
         nextSnapshot.info.modeLook = modeLook(mode.value)
       }
     }
-    const useFull = forceFull || slot.forceFullEmit
     slot.forceFullEmit = false
 
-    const diff = diffThreadMessages(slot.lastSent, nextSnapshot, useFull, this.live)
+    const diff = tail ?? diffThreadMessages(slot.lastSent, nextSnapshot, useFull, this.live)
     if (diff || emitEvenIfUnchanged) {
       if (diff) slot.lastSent = nextSnapshot
       this.emit({
@@ -1569,7 +1603,11 @@ export class ReplicaManager {
         op: 'thread',
         id: slot.id,
         from: diff?.from ?? nextSnapshot.messages.length,
-        messages: diff?.messages ?? [],
+        // Snapshot arrays are private: subsequent appends replace the tail slot.
+        messages:
+          this.live && diff?.messages === nextSnapshot.messages
+            ? diff.messages.slice()
+            : (diff?.messages ?? []),
         ...(diff?.append ? { append: diff.append } : {}),
         info: nextSnapshot.info,
         running: nextSnapshot.running,

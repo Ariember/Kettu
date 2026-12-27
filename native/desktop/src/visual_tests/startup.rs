@@ -60,30 +60,31 @@ pub(super) async fn exercise(
         }
         panic!("Missing {name}.{action}");
     };
-    let (theme_id, theme_token, theme) = cx.update(|window, cx| {
-        view.update(cx, |app, cx| {
-            app.live.as_mut().unwrap().error = None;
-            app.begin_startup(window, cx);
-            app.fixture_update(
-                json!({"op":"catalog","projects":[],"sessions":[]}),
-                window,
-                cx,
-            );
-            let (id, token, _) = request("settings", "get");
-            let saved = crate::settings_live::capture(&app.settings);
-            app.receive_settings(id, token, Ok(saved), window, cx);
-            assert!(app.live_settings.loaded());
-            request("settings", "themeState")
-        })
-    })?;
+    let ((theme_id, theme_token, theme), (account_id, account_token, _)) =
+        cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                app.live.as_mut().unwrap().error = None;
+                app.begin_startup(window, cx);
+                app.fixture_update(
+                    json!({"op":"catalog","projects":[],"sessions":[]}),
+                    window,
+                    cx,
+                );
+                let (id, token, _) = request("settings", "get");
+                let account = request("account", "profile");
+                let saved = crate::settings_live::capture(&app.settings);
+                app.receive_settings(id, token, Ok(saved), window, cx);
+                assert!(app.live_settings.loaded());
+                (request("settings", "themeState"), account)
+            })
+        })?;
     frame(path, "startup-account", cx).await?;
     bounds("startup")?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
-            let (id, token, _) = request("account", "profile");
             app.receive_account(
-                id,
-                token,
+                account_id,
+                account_token,
                 Ok(json!({
                     "revision":1,"cloud":false,"account":{"state":"signed-out"}
                 })),

@@ -52,7 +52,7 @@ export { TerminalService } from './live-terminal'
 export { signInMethods } from './live-agent-signin'
 export { UsageService } from './live-usage'
 
-type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' }>
+type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' | 'visibility' }>
 type AgentCheck = Extract<Command, { op: 'checkagent' }>
 type Draft = { req: AgentCheck; draft: LiveAgents; agent?: LiveAgent; unwatch?: () => void }
 const fallback: Record<Command['op'], SafeErrorCode> = {
@@ -654,6 +654,10 @@ export class LiveClient {
       }
     }
 
+    if (req.op === 'visibility') {
+      this.replicas.setWindowVisible(req.visible)
+      return
+    }
     // Services have independent queues. A slow diff cannot hold up the terminal or Stop.
     if (req.op === 'service') {
       this.services.process(req)

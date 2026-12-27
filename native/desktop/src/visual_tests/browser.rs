@@ -50,6 +50,12 @@ pub(super) async fn exercise(
         app.pane == Some(Pane::Browser) && app.sessions[id].is_draft()
     })?;
     frame(path, "browser-empty", cx).await?;
+    check(
+        view,
+        cx,
+        "address field starts without WebView2",
+        |app, _| !app.has_builtin_webview_worker(),
+    )?;
     hit("builtin-address", cx).await?;
     key("a", cx).await?;
     key("enter", cx).await?;
@@ -105,8 +111,10 @@ pub(super) async fn exercise(
     expect_action("handBack");
     hit("builtin-new", cx).await?;
     assert_eq!(expect_action("new")["generation"], 1);
-    push(2, "create", "", cx)?;
-    push(2, "state", "private", cx)?;
+    push(2, "blank", "private", cx)?;
+    check(view, cx, "first page still owns its worker", |app, _| {
+        app.has_builtin_webview_worker()
+    })?;
     frame(path, "browser-tabs", cx).await?;
     hit("builtin-tab-0", cx).await?;
     wait_for_frame("tab selected", cx).await?;
@@ -114,8 +122,19 @@ pub(super) async fn exercise(
     assert_eq!(expect_action("close")["generation"], 1);
     push(1, "close", "", cx)?;
     wait_for_frame("neighbor selected", cx).await?;
+    check(view, cx, "blank tab keeps no WebView2 worker", |app, _| {
+        !app.has_builtin_webview_worker()
+    })?;
     hit("builtin-share", cx).await?;
     assert_eq!(expect_action("share")["generation"], 2);
+    push(2, "create", "", cx)?;
+    push(2, "state", "idle", cx)?;
+    check(view, cx, "sharing starts a fresh worker", |app, _| {
+        app.has_builtin_webview_worker()
+    })?;
     push(2, "close", "", cx)?;
+    check(view, cx, "last close releases the worker", |app, _| {
+        !app.has_builtin_webview_worker()
+    })?;
     Ok(())
 }
