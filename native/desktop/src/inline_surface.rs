@@ -298,6 +298,27 @@ impl Surface {
     }
 }
 
+// A notification can overlap several embedded views, including a view in a split.
+pub(crate) fn notification_overlay(radius: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let Some(parent) = crate::settings_live::native_hwnd(window) else {
+                return;
+            };
+            SLOTS.with_borrow_mut(|slots| {
+                for slot in slots.iter_mut().filter(|s| s.parent == parent as isize) {
+                    if let Some(placement) = slot.painted.as_mut() {
+                        placement.exclude(bounds, radius, window.scale_factor(), false);
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 // Last child of the workbench. Offscreen or virtualized rows do not paint,
 // so a surface left over from a previous frame must be hidden here.
 pub(crate) fn finish_frame(blocked: bool) -> impl IntoElement {

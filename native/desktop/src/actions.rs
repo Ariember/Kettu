@@ -853,21 +853,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.clear_foreground_notice();
-        self.toast = Some(text.into());
-        self.toast_timer = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            if let Some(view) = view.upgrade() {
-                view.update(cx, |view, cx| {
-                    view.toast = None;
-                    cx.notify();
-                });
-            }
-        }));
-        cx.notify();
-    }
-
     pub(crate) fn submit(
         &mut self,
         message: crate::composer::Submission,

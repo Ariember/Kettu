@@ -139,7 +139,7 @@ impl Workbench {
             && self.host.as_ref().is_some_and(|host| !host.disconnected())
             && self.overlay.is_none()
             && !self.links.showing()
-            && self.toast.is_none()
+            && self.toasts.message().is_none()
             && !self.live_settings.failed
             && (!self.live_settings.loaded()
                 || self.loading_native_theme()
@@ -201,7 +201,7 @@ impl Workbench {
             || self.live_settings.failed
             || self.overlay.is_some()
             || self.links.showing()
-            || self.toast.is_some()
+            || self.toasts.message().is_some()
         {
             return None;
         }

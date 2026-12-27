@@ -207,7 +207,7 @@ fn live_gallery_keeps_a_rename_draft_when_another_card_is_clicked() {
         h.read(|app, cx| {
             assert!(app.live_artifacts.selected_id.is_none());
             assert!(
-                app.toast.is_some(),
+                app.toasts.message().is_some(),
                 "the blocked navigation should explain why"
             );
             let draft = app.live_artifacts.renaming.as_ref().unwrap();

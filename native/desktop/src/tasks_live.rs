@@ -5,17 +5,14 @@ mod view;
 
 use std::time::Duration;
 
-use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, MouseButton, PathPromptOptions,
-    Role, Window, div, prelude::*, px,
-};
+use gpui::{AnyElement, App, AppContext as _, Context, Entity, PathPromptOptions, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value, json};
 
 use crate::{
     Page, Workbench,
     settings::{SectionId, SubPage as SettingsSubPage},
-    ui::{icon, row},
+    shell::toasts::Source,
 };
 
 use drafts::{InputSnapshot, PersonDraft, StepAttachmentDraft};
@@ -1839,131 +1836,34 @@ impl Workbench {
         title: String,
         cx: &mut Context<Self>,
     ) {
-        self.toast = None;
-        self.toast_timer = None;
         let serial = self.live_tasks.archive_undo.push(task_id, title);
-        let task = cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(TASK_ARCHIVE_UNDO_DURATION)
-                .await;
-            if let Some(view) = view.upgrade() {
-                view.update(cx, |this, cx| {
-                    if this.live_tasks.archive_undo.dismiss_serial(serial) {
-                        cx.notify();
-                    }
-                });
-            }
-        });
-        self.live_tasks.archive_undo.set_timer(task);
-        cx.notify();
+        self.show_toast(Source::Task(serial), TASK_ARCHIVE_UNDO_DURATION, cx);
     }
 
-    pub(crate) fn undo_archived_task(&mut self, cx: &mut Context<Self>) {
-        let Some(toast) = self.live_tasks.archive_undo.take() else {
-            return;
-        };
-        self.restore_live_task(toast.task_id, cx);
-    }
-
-    pub(crate) fn dismiss_task_archive_undo_toast(&mut self, cx: &mut Context<Self>) {
-        if self.live_tasks.archive_undo.clear() {
-            cx.notify();
-        }
-    }
-
-    /// Renders the 6-second undoable task-archive toast (matching upstream `archiveTask`).
-    /// Wire this in `shell.rs` alongside `self.toast` to show it globally across pages.
-    pub(crate) fn render_task_archive_undo_toast(
-        &self,
-        w: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let toast = self.live_tasks.archive_undo.active()?;
-        let t = self.theme;
-        let max_w = (w - 48.0).clamp(240.0, 480.0);
-        let msg = if t.zh {
+    pub(crate) fn task_archive_title(&self, serial: u64) -> Option<String> {
+        let toast = self
+            .live_tasks
+            .archive_undo
+            .active()
+            .filter(|t| t.serial == serial)?;
+        Some(if self.theme.zh {
             format!("已归档任务“{}”", toast.title)
         } else {
             format!("Archived “{}”", toast.title)
-        };
-        let undo_label = t.tr("Undo", "撤销");
-        let close_label = t.tr("Close", "关闭");
+        })
+    }
 
-        let undo_btn = row()
-            .id("task-archive-undo-action")
-            .role(Role::Button)
-            .aria_label(undo_label)
-            .flex_shrink_0()
-            .h(px(26.0))
-            .px(px(9.0))
-            .gap(px(5.0))
-            .rounded(px(7.0))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .bg(t.c("bg-subtle"))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.c("text-primary"))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.undo_archived_task(cx);
-            }))
-            .child(icon("Undo02Icon", 12.5, t.c("text-primary")))
-            .child(undo_label);
+    pub(crate) fn dismiss_task_archive(&mut self, serial: u64) {
+        self.live_tasks.archive_undo.dismiss_serial(serial);
+    }
 
-        let close_btn = row()
-            .id("task-archive-undo-close")
-            .role(Role::Button)
-            .aria_label(close_label)
-            .flex_shrink_0()
-            .size(px(22.0))
-            .justify_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dismiss_task_archive_undo_toast(cx);
-            }))
-            .child(icon("Cancel01Icon", 12.0, t.c("text-tertiary")));
-
-        Some(
-            row()
-                .absolute()
-                .bottom(px(24.0))
-                .left_0()
-                .right_0()
-                .justify_center()
-                .child(
-                    row()
-                        .max_w(px(max_w))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .gap(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .shadow_lg()
-                        .child(icon("Archive01Icon", 15.0, t.c("icon-default")))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(t.c("text-primary"))
-                                .child(msg),
-                        )
-                        .child(undo_btn)
-                        .child(close_btn),
-                )
-                .into_any_element(),
-        )
+    pub(crate) fn undo_archived_task(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let undo = &mut self.live_tasks.archive_undo;
+        if undo.active().is_some_and(|toast| toast.serial == serial)
+            && let Some(toast) = undo.take()
+        {
+            self.restore_live_task(toast.task_id, cx);
+        }
     }
 
     pub(super) fn open_settings_archived_tasks(

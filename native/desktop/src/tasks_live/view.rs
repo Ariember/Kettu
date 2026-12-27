@@ -87,9 +87,6 @@ pub(super) fn render_tasks_view(
         .child(topbar)
         .when_some(banner, |el, b| el.child(b))
         .child(body)
-        .when_some(wb.render_task_archive_undo_toast(width, cx), |el, toast| {
-            el.child(toast)
-        })
         .into_any_element()
 }
 

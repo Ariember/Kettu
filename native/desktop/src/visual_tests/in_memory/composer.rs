@@ -134,7 +134,7 @@ fn file_drop_respects_read_only_sessions_startup_and_the_draft_limit() {
     h.read(|app, _| {
         assert_eq!(app.draft_attachment_names(0).len(), ATTACHMENT_LIMIT);
         assert_eq!(
-            app.toast.as_deref(),
+            app.toasts.message(),
             Some("Only 20 attachments fit in one message")
         );
     });

@@ -282,7 +282,7 @@ pub(crate) async fn remembered_sites(
                     .browser_sites
                     .entries()
                     .eq([("example.org", false), ("example.net", true)])
-                && app.toast.as_deref() == Some(app.theme.setting("browser.clearData.cleared"))
+                && app.toasts.message() == Some(app.theme.setting("browser.clearData.cleared"))
         },
     )?;
     cx.update(|_, cx| {
@@ -319,7 +319,7 @@ pub(crate) async fn remembered_sites(
                 .entries()
                 .eq([("example.net", true)])
                 && app.live_settings.removing_link_site.is_none()
-                && app.toast.as_deref() == Some(notice.as_str())
+                && app.toasts.message() == Some(notice.as_str())
         },
     )?;
     hit("forget-link-site-0", cx).await?;
@@ -332,8 +332,7 @@ pub(crate) async fn remembered_sites(
     cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.settings.browser_sites = original;
-            app.toast_timer = None;
-            app.toast = None;
+            app.toasts.clear_messages(cx);
             cx.notify();
         })
     })?;

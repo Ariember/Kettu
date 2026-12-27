@@ -78,7 +78,7 @@ mod workflows_live;
 mod worktrees_live;
 
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Task, TitlebarOptions, Window, WindowBounds,
+    App, Bounds, Context, Entity, FocusHandle, TitlebarOptions, Window, WindowBounds,
     WindowDecorations, WindowOptions, point, prelude::*, px, size,
 };
 use gpui_component::{
@@ -354,8 +354,7 @@ struct Workbench {
     overlay: Option<actions::Overlay>,
     query: Entity<InputState>,
     focus: FocusHandle,
-    toast: Option<String>,
-    toast_timer: Option<Task<()>>,
+    toasts: shell::toasts::Stack,
     host: Option<host::Host>,
     shutdown: host::Shutdown,
     live: Option<host::live::Live>,
@@ -482,6 +481,7 @@ impl Workbench {
         .detach();
         cx.observe_window_visibility(window, |this, visibility, window, cx| {
             this.sync_host_visibility(visibility.is_visible(), cx);
+            this.toasts.set_hidden(!visibility.is_visible(), cx);
             if visibility.is_visible() {
                 cx.notify();
             } else {
@@ -549,8 +549,7 @@ impl Workbench {
             overlay: None,
             query,
             focus,
-            toast: None,
-            toast_timer: None,
+            toasts: shell::toasts::Stack::new(window, cx),
             host: None,
             shutdown,
             live: matches!(options.scene, Scene::Live | Scene::Local)

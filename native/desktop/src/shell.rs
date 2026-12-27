@@ -23,6 +23,7 @@ mod start_list;
 mod startup;
 pub(crate) mod tabs;
 pub(crate) mod terminal_dock;
+pub(crate) mod toasts;
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeaderEdges {
@@ -208,7 +209,8 @@ impl Render for Workbench {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.recover_theme_shortcut(event, window, cx)
+                if this.toast_key(event, window, cx)
+                    || this.recover_theme_shortcut(event, window, cx)
                     || this.handle_tray_panel_key(event, window, cx)
                     || this.theme_package_key(event, window, cx)
                     || this.turn_undo_key(event, window, cx)
@@ -225,6 +227,7 @@ impl Render for Workbench {
             )
             .on_drop(cx.listener(Self::finish_bottom_terminal_drag));
 
+        let mut toast_area = (0., w);
         let mut block_surfaces = self.overlay.is_some()
             || self.onboarding.is_some()
             || self.layout.drawer
@@ -379,6 +382,7 @@ impl Render for Workbench {
             // Keep the chat behind a covering panel until its fade-in is complete.
             let covered = f.content == 0. && surface.moving && surface.opacity < 1.;
             let main_width = if covered { held.panel } else { f.content };
+            toast_area = (visible_left, (w - visible_left - GAP).max(0.));
             if main_width > 0. {
                 let sidebar_delta = visible_left - f.left;
                 let radius = crate::settings::themes::radius("radius-card", 12.);
@@ -400,6 +404,7 @@ impl Render for Workbench {
                 }
                 let main = self.main_sheet(main_width, f.height, dock_surface, window, cx);
                 let main_clip_w = (main_width - sidebar_delta - surface.clip).max(0.);
+                toast_area.1 = main_clip_w + right_wing;
                 // Anchor the sheets at their final right edge. Only the mask and
                 // the narrow strip beyond their left corners follow the sidebar.
                 root = root.child(
@@ -586,11 +591,8 @@ impl Render for Workbench {
                 block_surfaces = true;
                 root = root.child(panel);
             }
-            if let Some(notice) = self.render_foreground_notice(w, cx) {
-                root = root.child(notice);
-            }
-            if let Some(toast) = self.render_archive_undo_toast(w, cx) {
-                root = root.child(toast);
+            if let Some(plugins) = self.render_island_plugins(w, cx) {
+                root = root.child(plugins);
             }
             if let Some(overlay) = self.overlay {
                 root = root.child(self.render_overlay(overlay, w, h, window, cx));
@@ -692,32 +694,13 @@ impl Render for Workbench {
         if let Some(hint) = self.render_quit_hint() {
             root = root.child(hint);
         }
-        if let Some(text) = self.toast.as_ref() {
-            root = root.child(
-                row()
-                    .absolute()
-                    .bottom(px(32.))
-                    .left_0()
-                    .right_0()
-                    .justify_center()
-                    .child(
-                        div()
-                            .rounded(px(12.))
-                            .bg(t.c("fill-ink"))
-                            .text_color(t.c("shell-on-ink"))
-                            .max_w(px((w - 64.).min(520.)))
-                            .px(px(14.))
-                            .py(px(9.))
-                            .shadow_md()
-                            .when(self.page == Page::Artifacts, |el| {
-                                el.when_some(
-                                    self.live_artifacts.frame.inline_surface(),
-                                    |el, surface| el.relative().child(surface.overlay(12., false)),
-                                )
-                            })
-                            .child(text.clone()),
-                    ),
-            );
+        if block_surfaces {
+            toast_area = (0., w);
+        }
+        if let Some(stack) = crate::settings::themes::protected(|| {
+            self.render_toasts(toast_area, block_surfaces, window, cx)
+        }) {
+            root = root.child(stack);
         }
         #[cfg(feature = "visual-tests")]
         if let Some(sample) = crate::visual_tests::paint_sample(self, cx) {

@@ -1003,7 +1003,9 @@ fn sidebar_hover_archive_is_undoable_and_unavailable_during_work() {
             0
         );
     });
-    h.update(|app, _, cx| app.undo_archived_sessions(cx));
+    let undo = bounds("archive-undo-action").unwrap().center();
+    h.window.simulate_mouse_move(undo);
+    h.window.simulate_click(undo, MouseButton::Left);
     h.draw();
     h.read(|app, _| {
         assert!(!app.sessions[0].archived);

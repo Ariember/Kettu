@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gpui::{App, Entity, Subscription, Task};
+use gpui::{App, Entity, Subscription};
 use gpui_component::input::InputState;
 use serde::Deserialize;
 use serde_json::Value;
@@ -805,7 +805,6 @@ pub(super) struct TaskArchiveUndoToast {
 pub(super) struct TaskArchiveUndoState {
     active: Option<TaskArchiveUndoToast>,
     next_serial: u64,
-    timer: Option<Task<()>>,
 }
 
 impl TaskArchiveUndoState {
@@ -825,13 +824,11 @@ impl TaskArchiveUndoState {
     }
 
     pub(super) fn take(&mut self) -> Option<TaskArchiveUndoToast> {
-        self.timer = None;
         self.active.take()
     }
 
     pub(super) fn dismiss_serial(&mut self, serial: u64) -> bool {
         if self.active.as_ref().is_some_and(|t| t.serial == serial) {
-            self.timer = None;
             self.active = None;
             true
         } else {
@@ -841,23 +838,11 @@ impl TaskArchiveUndoState {
 
     pub(super) fn dismiss_task_id(&mut self, task_id: &str) -> bool {
         if self.active.as_ref().is_some_and(|t| t.task_id == task_id) {
-            self.timer = None;
             self.active = None;
             true
         } else {
             false
         }
-    }
-
-    pub(super) fn clear(&mut self) -> bool {
-        let had = self.active.is_some();
-        self.timer = None;
-        self.active = None;
-        had
-    }
-
-    pub(super) fn set_timer(&mut self, task: Task<()>) {
-        self.timer = Some(task);
     }
 }
 

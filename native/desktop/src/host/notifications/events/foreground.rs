@@ -4,9 +4,10 @@
 use super::*;
 use crate::{
     actions::DetailStatus,
-    ui::{col, icon, row},
+    shell::toasts::{Card, Source},
+    ui::row,
 };
-use gpui::{Div, FontWeight, Role, Task, div, prelude::*, px};
+use gpui::{Div, prelude::*, px};
 use std::{
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
@@ -51,7 +52,6 @@ pub(super) struct Merged {
     entries: VecDeque<(Route, Attention, bool)>,
     expires: Option<Instant>,
     serial: u64,
-    _timer: Option<Task<()>>,
 }
 
 impl Merged {
@@ -215,35 +215,27 @@ impl Workbench {
         {
             return;
         }
-        self.toast = None;
-        self.toast_timer = None;
+        let now = self.toasts.now(cx);
         let Some(notices) = self.foreground_notices_mut() else {
             return;
         };
-        let serial = notices.push(route, kind, is_reminder, Instant::now());
-        notices._timer = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(LIFETIME).await;
-            let _ = view.update(cx, |app, cx| {
-                if app
-                    .foreground_notices_mut()
-                    .is_some_and(|n| n.serial == serial)
-                {
-                    app.clear_foreground_notice();
-                    cx.notify();
-                }
-            });
-        }));
-        cx.notify();
+        let serial = notices.push(route, kind, is_reminder, now);
+        self.show_toast(Source::Event(serial), LIFETIME, cx);
     }
 
-    fn dismiss_foreground_notice(&mut self, serial: u64, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn dismiss_foreground_notice(
+        &mut self,
+        serial: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = self.toasts.now(cx);
         let Some(notices) = self.foreground_notices_mut() else {
             return false;
         };
         if notices.serial != serial {
             return false;
         }
-        let current = notices.current(Instant::now());
+        let current = notices.current(now);
         self.clear_foreground_notice();
         cx.notify();
         current
@@ -272,147 +264,44 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn render_foreground_notice(
-        &self,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.settings.notification_island || self.is_remote_workspace() {
+    pub(crate) fn foreground_card(&self, serial: u64, cx: &Context<Self>) -> Option<Card> {
+        if !self.settings.notification_island {
+            return None;
+        }
+        let notices = &self.host.as_ref()?.notifications.other_targets.foreground;
+        if notices.serial != serial {
+            return None;
+        }
+        let content = notices.visible(
+            self.toasts.now(cx),
+            self.is_remote_workspace(),
+            |route, kind, reminder| {
+                route.available(self) && kind.allowed_for_event(reminder, &self.settings)
+            },
+        )?;
+        let target = content.latest.clone();
+        let kind = content.first;
+        let is_reminder = content.first_reminder;
+        let t = self.theme;
+        let mut card = Card::new(content.title(t.zh));
+        card.detail = Some(kind.body_for_event(None, is_reminder, t.zh).into());
+        card.icon = if content.warning {
+            Some(("AlertCircleIcon", "toast-warning"))
+        } else {
+            is_reminder.then_some(("Clock01Icon", "toast-info"))
+        };
+        card.action = Some(Box::new(move |app, window, cx| {
+            app.open_foreground_notice(serial, &target, kind, is_reminder, window, cx);
+        }));
+        Some(card)
+    }
+
+    pub(crate) fn render_island_plugins(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let lines = self.collect_island_plugin_lines();
+        if lines.is_empty() {
             return None;
         }
         let card_width = (width - 48.).clamp(160., 360.);
-        let plugin_lines = self.collect_island_plugin_lines();
-        let notice_entry = self.host.as_ref().and_then(|host| {
-            let notices = &host.notifications.other_targets.foreground;
-            let content = notices.visible(Instant::now(), false, |route, kind, is_reminder| {
-                route.available(self) && kind.allowed_for_event(is_reminder, &self.settings)
-            })?;
-            Some((notices.serial, content))
-        });
-
-        if notice_entry.is_none() && plugin_lines.is_empty() {
-            return None;
-        }
-
-        let t = self.theme;
-        let mut motion_theme = t;
-        motion_theme.reduce_motion = !self.settings.allows_motion(cx.active_window().is_some());
-
-        let notice_card = notice_entry.map(|(serial, content)| {
-            let target = content.latest.clone();
-            let kind = content.first;
-            let is_reminder = content.first_reminder;
-            let title = content.title(t.zh);
-            let body = kind.body_for_event(None, is_reminder, t.zh);
-            let open_label = t.tr("Open", "打开");
-            let open = crate::ui::test_target(row(), "foreground-notice-open")
-                .id("foreground-notice-open")
-                .role(Role::Button)
-                .aria_label(open_label)
-                .cursor_pointer()
-                .focusable()
-                .tab_stop(true)
-                .flex_shrink_0()
-                .h(px(26.))
-                .px(px(9.))
-                .rounded(px(7.))
-                .justify_center()
-                .bg(t.c("bg-subtle"))
-                .hover(|s| s.bg(t.c("bg-selected")))
-                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("text-primary"))
-                .font_weight(FontWeight::MEDIUM)
-                .child(open_label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_foreground_notice(serial, &target, kind, is_reminder, window, cx);
-                }));
-            let dismiss = crate::ui::test_target(row(), "foreground-notice-close")
-                .id("foreground-notice-close")
-                .role(Role::Button)
-                .aria_label(t.tr("Close", "关闭"))
-                .absolute()
-                .right(px(-7.))
-                .top(px(-7.))
-                .size(px(18.))
-                .justify_center()
-                .rounded_full()
-                .border_1()
-                .border_color(t.c("border-default"))
-                .bg(t.c("bg-surface"))
-                .shadow_sm()
-                .cursor_pointer()
-                .focusable()
-                .tab_stop(true)
-                .hover(|s| s.bg(t.c("bg-selected")))
-                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                .child(icon("Cancel01Icon", 12., t.c("text-tertiary")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dismiss_foreground_notice(serial, cx);
-                }));
-
-            let card = row()
-                .id("foreground-notice")
-                .role(Role::Alert)
-                .aria_label(format!("{title}. {body}"))
-                .relative()
-                .occlude()
-                .w(px(card_width))
-                .pl(px(12.))
-                .pr(px(16.))
-                .py(px(11.))
-                .gap(px(10.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .bg(t.c("bg-surface"))
-                .shadow_md()
-                .when(content.warning, |el| {
-                    el.child(icon("AlertCircleIcon", 15., t.c("warning")))
-                })
-                .when(!content.warning && is_reminder, |el| {
-                    el.child(icon("Clock01Icon", 15., t.c("attention-dot")))
-                })
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .line_height(px(18.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-primary"))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .line_height(px(17.))
-                                .text_size(px(t.ui - 1.))
-                                .text_color(t.c("text-secondary"))
-                                .child(body),
-                        ),
-                )
-                .child(open)
-                .child(dismiss);
-
-            crate::ui::motion::enter(
-                card,
-                ("foreground-notice-enter", serial as usize),
-                (0., 8.),
-                180,
-                motion_theme,
-            )
-        });
-
-        let mut stack = col().gap(px(6.)).items_center();
-        if let Some(card) = notice_card {
-            stack = stack.child(card);
-        }
-        if !plugin_lines.is_empty() {
-            stack = stack.child(self.render_island_plugin_lines(plugin_lines, card_width, cx));
-        }
-
         Some(
             row()
                 .absolute()
@@ -420,7 +309,7 @@ impl Workbench {
                 .right_0()
                 .bottom(px(32.))
                 .justify_center()
-                .child(stack),
+                .child(self.render_island_plugin_lines(lines, card_width, cx)),
         )
     }
 }

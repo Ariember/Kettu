@@ -842,7 +842,7 @@ pub(super) async fn exercise(
                 app.live_turnundo
                     .active_dialog_for(app.active, "reachability")
                     .is_some(),
-                app.toast.as_deref(),
+                app.toasts.message(),
                 app.page,
                 app.active,
                 app.sessions[app.active].running,
@@ -873,7 +873,7 @@ pub(super) async fn exercise(
                 app.turn_undo_blocking_chat(),
                 dialog.is_some(),
                 dialog.is_some_and(TurnUndoDialogState::can_confirm),
-                app.toast.as_deref(),
+                app.toasts.message(),
             )
         },
     )
