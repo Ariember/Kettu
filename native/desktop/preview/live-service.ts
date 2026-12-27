@@ -78,6 +78,7 @@ import {
   type TerminalCallHost,
 } from './live-terminal-binding'
 import type { DesktopRuntime } from './live-services'
+import { PreviewError } from './protocol'
 import { AdapterPort } from './adapter-port'
 import type { HostRequester } from './replica'
 import { watchAgentSettings } from './live-agents'
@@ -770,13 +771,24 @@ export async function startLiveService(
       return id
     }
     const editors = new LiveEditors({ file: join(profile.dir, 'editors.json') })
-    const grantUploadPath = async (localPath: string) => {
+    const grantUploadPath: NonNullable<DesktopRuntime['grantUploadPath']> = async (
+      localPath,
+      expected,
+    ) => {
       if (closing || !hostAlive || !host) throw new ServiceError('host_start_failed')
       const info = await lstat(localPath)
       if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
         throw new Error('operation_restricted')
       }
       const isDirectory = info.isDirectory()
+      if (
+        expected &&
+        (isDirectory !== (expected.size === null) ||
+          (!isDirectory && (info.nlink !== 1 || info.size !== expected.size)) ||
+          Math.abs(info.mtimeMs - expected.modified) > 1)
+      ) {
+        throw new PreviewError('invalid_path')
+      }
       const grantId = randomUUID()
       host.grant(0, [{ grantId, path: localPath, kind: isDirectory ? 'folder' : 'file' }])
       return { grantId, size: isDirectory ? 0 : info.size, isDirectory }

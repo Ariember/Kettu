@@ -8,6 +8,7 @@ mod cache_notice;
 mod completions;
 mod custom_models;
 pub(crate) mod draft_quotes;
+mod file_drop;
 mod github_refs;
 mod input_history;
 use input_history::HistoryAction;
@@ -34,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     Anchor, App, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity,
-    EntityInputHandler, ExternalPaths, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit,
+    EntityInputHandler, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit,
     PathPromptOptions, Pixels, Point, Role, SharedString, Stateful, Subscription, Window, anchored,
     deferred, div, point, prelude::*, px, rgba,
 };
@@ -2145,6 +2146,16 @@ impl Workbench {
             .rev()
             .find(|att| att.preview.is_some())
             .map(|att| att.id)
+    }
+
+    #[cfg(all(test, feature = "visual-tests"))]
+    pub(crate) fn draft_attachment_names(&self, index: usize) -> Vec<&str> {
+        self.composer
+            .drafts
+            .get(self.active, index)
+            .into_iter()
+            .flat_map(|draft| draft.attachments.iter().map(|item| item.name.as_str()))
+            .collect()
     }
 
     #[cfg(feature = "visual-tests")]
@@ -5337,19 +5348,6 @@ impl Workbench {
             .rounded(px(radius))
             .bg(t.c("composer-tray-bg"))
             .shadow(outer_composer_shadow(t))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                if this.is_workflow_text_only(index) {
-                    this.notice(
-                        t.tr(
-                            "A task takes text only: remove the attachments to send it.",
-                            "需求只能是文字：工作流模式下不支持添加附件。",
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-                this.attach_paths(index, paths.paths().to_vec(), cx);
-            }))
             .drag_over::<crate::files_live::TreeMoveDrag>(move |s, drag, _, _| {
                 if drop_workspace.as_deref() == Some(drag.workspace.as_str()) {
                     s.shadow(inset_ring(t.c("focus-ring-color")))

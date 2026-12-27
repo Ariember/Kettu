@@ -186,6 +186,43 @@ export async function verifyLiveBotMentions({ BotMentionsService }) {
       assert.deepEqual(h.handoffs[0].content, [{ type: 'text', text: longBody }])
     }
 
+    // A local bot can use a granted path without a project. The disk record is
+    // released after the host has accepted the resource reference.
+    {
+      const h = createHarness({
+        onAdd({ source }) {
+          assert.deepEqual(source, { grantId: 'local-1' })
+          return {
+            id: 'granted-1',
+            name: 'app.ts',
+            type: 'file',
+            size: fileInfo.size,
+            uri: pathToFileURL(filePath).href,
+            sent: null,
+            thumb: null,
+            blob: null,
+            mimeType: 'text/plain',
+          }
+        },
+      })
+      const modified = Math.floor(fileInfo.mtimeMs)
+      const service = new BotMentionsService(h.ctx, {
+        async grantUploadPath(localPath, expected) {
+          assert.equal(localPath, filePath)
+          assert.deepEqual(expected, { size: fileInfo.size, modified })
+          return { grantId: 'local-1', isDirectory: false, size: fileInfo.size }
+        },
+      })
+      await service.handle(0, 229, {
+        action: 'mention.handoff',
+        botId: 'bot_auditor',
+        body: 'Review',
+        attachments: [{ kind: 'local', localPath: filePath, size: fileInfo.size, modified }],
+      })
+      assert.ok(h.handoffs[0].text.includes(filePath.replaceAll('\\', '/')))
+      assert.deepEqual(h.removed, ['granted-1'])
+    }
+
     // A scoped mention stages bytes on the selected host, retaining the source session.
     {
       const h = createHarness({ workspaceRoot: tempRoot })
@@ -199,6 +236,7 @@ export async function verifyLiveBotMentions({ BotMentionsService }) {
         return local(method, params)
       }
       const service = new BotMentionsService(h.ctx, {
+        grantUploadPath: () => assert.fail('cross-host handoffs must not grant a local path'),
         targetPort: (host, bot) => {
           assert.equal(host, 'studio')
           assert.equal(bot, 'bot_auditor')
@@ -218,6 +256,23 @@ export async function verifyLiveBotMentions({ BotMentionsService }) {
       assert.equal(dest.handoffs[0].botId, 'bot_auditor')
       assert.equal(dest.handoffs[0].sessionId, 'sess_regular_1')
       assert.equal(dest.handoffs[0].content[1].ref.attachment.name, 'screen.png')
+      await service.handle(0, 231, {
+        action: 'mention.handoff',
+        botId,
+        body: 'Review',
+        attachments: [
+          {
+            kind: 'localImage',
+            localPath: imgPath,
+            size: imgInfo.size,
+            modified: Math.floor(imgInfo.mtimeMs),
+          },
+        ],
+      })
+      assert.equal(dest.handoffs[1].content[1].ref.attachment.name, 'shot.png')
+      assert.equal(dest.handoffs[1].text, 'Review')
+      assert.equal(dest.handoffs[1].content[1].ref.attachment.uri, null)
+      assert.equal(h.added.size, 0)
     }
 
     // 3. Mixed attachments (workspace file, folder, disk image, pasted text copy, clipboard PNG)

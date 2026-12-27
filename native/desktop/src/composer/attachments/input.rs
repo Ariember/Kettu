@@ -28,12 +28,12 @@ impl Problem {
         match self {
             Self::Limit => t.tr("Attach up to 20 items per message.", "每条消息最多可添加 20 个附件。"),
             Self::Size => t.tr(
-                "Attachments must total at most 20 MiB.",
-                "附件总大小不能超过 20 MiB。",
+                "Images and copied files must total at most 20 MiB.",
+                "图片和文件副本合计不能超过 20 MiB。",
             ),
             Self::CopySize => t.tr(
-                "Use images up to 3.75 MiB. Pasted images and external files share a 3.75 MiB limit.",
-                "单张图片不能超过 3.75 MiB，粘贴图片与项目外文件合计不能超过 3.75 MiB。",
+                "Each image must fit in 3.75 MiB. Pasted or resized images and files copied to a remote session share a 3.75 MiB limit.",
+                "单张图片不能超过 3.75 MiB，粘贴或缩放后的图片与复制到远端会话的文件合计不能超过 3.75 MiB。",
             ),
             Self::Retained => t.tr(
                 "Too many copies in memory. Remove files from drafts or choose a project file.",
@@ -44,16 +44,16 @@ impl Problem {
                 "无法读取所选附件，请检查访问权限后重新选择。",
             ),
             Self::Restricted => t.tr(
-                "Choose regular local files or project folders. Sensitive paths and links are blocked.",
-                "请选择本机普通文件或项目内的文件夹，不允许敏感路径和链接。",
+                "Choose regular files or folders. Sensitive paths and links are blocked.",
+                "请选择普通文件或文件夹，不允许敏感路径和链接。",
             ),
             Self::Unsupported => t.tr(
                 "Remove unsupported attachments before sending. Your draft was kept.",
                 "请移除不支持的附件后发送，已保留草稿。",
             ),
             Self::Folder => t.tr(
-                "Choose a folder inside the current project.",
-                "请选择当前项目内的文件夹。",
+                "Local folders cannot be attached to remote sessions.",
+                "远端会话不支持添加本机文件夹。",
             ),
             Self::Project => t.tr(
                 "The project changed. Remove the previous project's attachments or switch back.",
@@ -211,7 +211,7 @@ impl Input {
 
     pub(super) fn prepare(
         self,
-        project: &str,
+        local_project: Option<&str>,
         first: usize,
         existing_names: &[String],
         zh: bool,
@@ -222,19 +222,10 @@ impl Input {
         match self {
             Self::Paths(paths) => {
                 for path in paths {
-                    let selection = selected(path.clone(), project, remaining)?;
+                    let (selection, preview) = selected(&path, local_project, remaining)?;
                     if selection.copy().is_some() {
                         remaining -= selection.size();
                     }
-                    let preview = if selection.image() {
-                        if let Some(copy) = selection.copy() {
-                            ImagePreview::from_bytes(copy.clone())
-                        } else {
-                            ImagePreview::from_path(&path, COPY_BYTES)
-                        }
-                    } else {
-                        None
-                    };
                     let scaled_dimensions = if selection.copy().is_some() && selection.image() {
                         preview.as_ref().and_then(ImagePreview::dimensions)
                     } else {
@@ -283,7 +274,7 @@ impl Input {
             }
         }
         check(
-            project,
+            local_project.unwrap_or_default(),
             items.len(),
             items.iter().map(|item| &item.selection),
         )?;
@@ -328,7 +319,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn selected_project_entries_are_links_and_external_files_are_bounded_copies() {
+    fn selected_project_entries_stay_relative_and_external_files_use_local_grants() {
         let temp = tempfile::tempdir().unwrap();
         let root = normalize_canonical_path(temp.path().canonicalize().unwrap());
         let project = root.join("project");
@@ -340,32 +331,131 @@ mod tests {
         fs::write(&outside, b"external").unwrap();
         let project = project.to_str().unwrap();
         let items = Input::Paths(vec![file, folder, outside.clone()])
-            .prepare(project, 1, &[], false)
+            .prepare(Some(project), 1, &[], false)
             .unwrap();
         let selections: Vec<_> = items.into_iter().map(|item| item.selection).collect();
+        assert!(selections[0].needs_project());
+        assert!(selections[1].needs_project());
+        assert!(!selections[2].needs_project());
+        assert_eq!(selections[2].location(), "other.txt");
+        assert!(!format!("{:?}", selections[2]).contains(root.to_str().unwrap()));
         let wire = serde_json::to_value(selections).unwrap();
         assert_eq!(wire[0]["path"], "sample.txt");
         assert_eq!(wire[0]["size"], 5);
         assert!(wire[0]["modified"].is_u64());
         assert_eq!(wire[1], serde_json::json!({"kind":"folder","path":"docs"}));
+        assert_eq!(wire[2]["kind"], "local");
+        assert_eq!(wire[2]["localPath"], outside.to_str().unwrap());
+        assert_eq!(wire[2]["size"], 8);
+        assert!(wire[2]["modified"].is_u64());
+        assert!(wire[2].get("data").is_none());
+
+        let (copy, _) = selected(&outside, None, COPY_BYTES).unwrap();
         assert_eq!(
-            wire[2],
+            serde_json::to_value(copy).unwrap(),
             serde_json::json!({"kind":"copy","name":"other.txt","data":"ZXh0ZXJuYWw="})
         );
-        assert_eq!(
-            selected(root.clone(), project, COPY_BYTES),
-            Err(Problem::Folder)
-        );
-        assert_eq!(
-            selected(outside.clone(), project, 2),
-            Err(Problem::CopySize)
-        );
+        assert_eq!(selected(&root, None, COPY_BYTES), Err(Problem::Folder));
+        assert_eq!(selected(&outside, None, 2), Err(Problem::CopySize));
         let alias = root.join("alias.txt");
         fs::hard_link(outside, &alias).unwrap();
+        for target in [None, Some(project), Some("")] {
+            assert_eq!(
+                selected(&alias, target, COPY_BYTES),
+                Err(Problem::Restricted)
+            );
+        }
+    }
+
+    #[test]
+    fn projectless_local_batch_grants_large_files_folders_and_unscaled_images() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_canonical_path(temp.path().canonicalize().unwrap());
+        let clip = root.join("clip.mp4");
+        let large = root.join("large.bin");
+        let folder = root.join("docs");
+        let picture = root.join("photo.png");
+        fs::File::create(&clip).unwrap().set_len(5_100_000).unwrap();
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        fs::create_dir(&folder).unwrap();
+        image::DynamicImage::new_rgb8(2, 2).save(&picture).unwrap();
+        let paths = vec![clip, large, folder, picture];
+        let items = Input::Paths(paths.clone())
+            .prepare(Some(""), 1, &[], false)
+            .unwrap();
+        assert_eq!(items.len(), paths.len());
+        for (item, path) in items.iter().zip(&paths) {
+            let selection = &item.selection;
+            assert!(!selection.needs_project());
+            assert!(selection.copy().is_none());
+            assert_eq!(
+                selection.name(),
+                path.file_name().unwrap().to_str().unwrap()
+            );
+            let wire = serde_json::to_value(selection).unwrap();
+            assert_eq!(
+                wire["kind"],
+                if path == &paths[3] {
+                    "localImage"
+                } else {
+                    "local"
+                }
+            );
+            assert_eq!(wire["localPath"], path.to_str().unwrap());
+            assert!(wire.get("data").is_none());
+            let meta = fs::metadata(path).unwrap();
+            let modified = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            assert_eq!(wire["modified"], modified);
+            assert_eq!(
+                wire["size"],
+                serde_json::json!(meta.is_file().then_some(meta.len()))
+            );
+        }
+        assert!(items[2].selection.folder());
+        assert!(items[3].selection.image());
         assert_eq!(
-            selected(alias, project, COPY_BYTES),
-            Err(Problem::Restricted)
+            items[3].preview.as_ref().and_then(ImagePreview::dimensions),
+            Some((2, 2))
         );
+        assert!(
+            serde_json::to_value(&items[3].selection).unwrap()["thumb"]
+                .as_str()
+                .is_some_and(host_sync::is_valid_thumb_data_url)
+        );
+        assert_eq!(
+            selected(&paths[0], None, COPY_BYTES),
+            Err(Problem::CopySize)
+        );
+        let (in_project, _) = selected(&paths[1], root.to_str(), 0).unwrap();
+        assert!(in_project.needs_project());
+        assert_eq!(in_project.size(), MAX_BYTES + 1);
+        assert_eq!(in_project.location(), "large.bin");
+        assert!(in_project.copy().is_none());
+        let (remote_image, _) = selected(&paths[3], None, COPY_BYTES).unwrap();
+        assert!(remote_image.copy().is_some());
+        let (local_image, _) = selected(&paths[3], Some(""), 0).unwrap();
+        assert_eq!(local_image, items[3].selection);
+        assert_eq!(
+            serde_json::to_value(remote_image).unwrap()["kind"],
+            "picture"
+        );
+        assert!(matches!(
+            Input::Paths(vec![paths[0].clone(), root.join(".env")]).prepare(
+                Some(""),
+                1,
+                &[],
+                false
+            ),
+            Err(Problem::Restricted)
+        ));
     }
 
     #[test]
@@ -377,7 +467,7 @@ mod tests {
         ));
         let batch = pasted(&[&image]).unwrap();
         assert!(matches!(
-            batch.prepare("", 1, &[], true),
+            batch.prepare(Some(""), 1, &[], true),
             Err(Problem::Image)
         ));
         assert!(matches!(
@@ -397,7 +487,7 @@ mod tests {
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let input = memory_image(Some("screenshot.png".into()), png.clone()).unwrap();
-        let items = input.prepare("", 1, &[], false).unwrap();
+        let items = input.prepare(Some(""), 1, &[], false).unwrap();
         assert_eq!(items.len(), 1);
         assert!(items[0].selection.image());
         assert_eq!(items[0].scaled_dimensions, Some((2000, 1000)));
@@ -413,7 +503,7 @@ mod tests {
 
         let second = memory_image(Some("screenshot.png".into()), png)
             .unwrap()
-            .prepare("", 2, std::slice::from_ref(&first_name), false)
+            .prepare(Some(""), 2, std::slice::from_ref(&first_name), false)
             .unwrap();
         assert_ne!(second[0].selection.name(), first_name);
         assert!(second[0].selection.name().starts_with("screenshot-2."));
@@ -435,8 +525,12 @@ mod tests {
         fs::write(&internal, &png).unwrap();
 
         let project_str = project.to_str().unwrap();
+        assert_eq!(
+            selected(&external, Some(project_str), 0),
+            Err(Problem::CopySize)
+        );
         let items = Input::Paths(vec![external, internal])
-            .prepare(project_str, 1, &[], false)
+            .prepare(Some(project_str), 1, &[], false)
             .unwrap();
         assert_eq!(items.len(), 2);
         for item in &items {
@@ -467,7 +561,7 @@ mod tests {
             Err(Problem::CopySize)
         ));
         let batch = pasted(&[&image]).unwrap();
-        let items = batch.prepare("", 2, &[], true).unwrap();
+        let items = batch.prepare(Some(""), 2, &[], true).unwrap();
         assert_eq!(items[0].selection.name(), "图片 2.png");
         assert!(items[0].selection.image());
         assert!(
@@ -485,7 +579,10 @@ mod tests {
             .write_to(&mut big_bmp, image::ImageFormat::Bmp)
             .unwrap();
         let big = Image::from_bytes(ImageFormat::Bmp, big_bmp.into_inner());
-        let scaled = pasted(&[&big]).unwrap().prepare("", 1, &[], false).unwrap();
+        let scaled = pasted(&[&big])
+            .unwrap()
+            .prepare(Some(""), 1, &[], false)
+            .unwrap();
         assert_eq!(scaled[0].scaled_dimensions, Some((2000, 1000)));
         assert_eq!(
             scaled[0]

@@ -208,6 +208,7 @@ impl Submission {
                 parts.push(lines.join("\n"));
             }
         }
+        Selection::fit_wire_thumbnails(&mut attachments);
         let mut text = parts.join("\n\n");
         if !attachments.is_empty() && text.trim().is_empty() {
             text.clear();
@@ -590,6 +591,7 @@ impl Workbench {
             return;
         };
         let project = session.project.clone();
+        let remote = self.is_remote_workspace();
         let token = self.composer.alloc_attachment_id();
         let draft = self.composer.drafts.get_mut(self.active, id);
         if draft.selecting.is_some() {
@@ -618,7 +620,9 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let (project, result) = background
                 .spawn(async move {
-                    let result = input.prepare(&project, first, &existing_names, zh);
+                    // A local drop must not become a reference to a similarly named remote path.
+                    let local_root = (!remote).then_some(project.as_str());
+                    let result = input.prepare(local_root, first, &existing_names, zh);
                     (project, result)
                 })
                 .await;

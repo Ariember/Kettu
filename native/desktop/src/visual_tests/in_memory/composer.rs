@@ -1,6 +1,193 @@
 use super::{CASES, Harness, bounds};
 use crate::{Message, Session, composer::ComposerMenu};
-use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
+use gpui::{
+    ExternalPaths, FileDropEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point,
+    px,
+};
+
+#[test]
+fn file_drop_follows_the_pointer_and_attaches_once_after_keyboard_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("clip.mp4");
+    let project = temp.path().join("project");
+    let folder = project.join("docs");
+    let picture = temp.path().join("image.png");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(5_500_000)
+        .unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    image::DynamicImage::new_rgb8(2, 2).save(&picture).unwrap();
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (mut fixture, _requests) = super::host::Host::fixture();
+        fixture.ready = true;
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.sessions[0].project = project.to_str().unwrap().to_owned();
+            app.composer.set_value("Keep me".into(), window, cx);
+            app.reveal_composer(window, cx);
+        });
+        h.draw();
+        h.window.simulate_keystroke("left");
+        let send = bounds("composer-send-btn").unwrap().center();
+        let position = point(send.x, px(110.));
+        let enter = || FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(
+                [file.clone(), folder.clone(), picture.clone()]
+                    .into_iter()
+                    .collect(),
+            ),
+        };
+        h.window.simulate_event(enter());
+        h.draw();
+        let overlay = bounds("file-drop-overlay").unwrap();
+        assert!(overlay.contains(&position) && overlay.contains(&send));
+        let outside = point(px(10.), px(20.));
+        h.window
+            .simulate_event(FileDropEvent::Pending { position: outside });
+        h.draw();
+        assert!(bounds("file-drop-overlay").is_err());
+        h.window
+            .simulate_event(FileDropEvent::Pending { position: send });
+        h.draw();
+        assert_eq!(bounds("file-drop-overlay").unwrap(), overlay);
+        h.window.simulate_event(FileDropEvent::Exited);
+        h.draw();
+        assert!(bounds("file-drop-overlay").is_err());
+        h.read(|app, _| assert!(app.draft_attachment_names(0).is_empty()));
+
+        h.window.simulate_event(enter());
+        h.draw();
+        h.window.simulate_event(FileDropEvent::Submit { position });
+        h.draw();
+        assert!(bounds("file-drop-overlay").is_err());
+        h.read(|app, cx| {
+            assert_eq!(
+                app.draft_attachment_names(0),
+                ["clip.mp4", "docs", "image.png"]
+            );
+            assert!(app.latest_image_attachment_id().is_some());
+            assert_eq!(app.composer.value(cx), "Keep me");
+            assert!(app.sessions[0].is_draft());
+        });
+    }
+}
+
+#[test]
+fn file_drop_respects_read_only_sessions_startup_and_the_draft_limit() {
+    use crate::{composer::ATTACHMENT_LIMIT, host::live::Status};
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("one.txt");
+    std::fs::write(&file, "one").unwrap();
+    let mut h = Harness::new(
+        false,
+        false,
+        1380.,
+        860.,
+        vec![Message::User("First".into())],
+    );
+    let position = point(px(640.), px(220.));
+    let enter = |count| FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(std::iter::repeat_n(file.clone(), count).collect()),
+    };
+    for origin in ["bot_work", "subagent"] {
+        h.update(|app, _, cx| {
+            app.sessions[0].live.source.origin = Some(origin.into());
+            cx.notify();
+        });
+        h.draw();
+        h.window.simulate_event(enter(1));
+        h.draw();
+        assert!(bounds("file-drop-overlay").is_err());
+        h.window.simulate_event(FileDropEvent::Submit { position });
+        h.draw();
+        h.read(|app, _| assert!(app.draft_attachment_names(0).is_empty()));
+    }
+    h.update(|app, _, cx| {
+        app.sessions[0].live.source.origin = None;
+        app.sessions[0].host_info.status = Some(Status::Starting);
+        cx.notify();
+    });
+    h.draw();
+    h.window.simulate_event(enter(1));
+    h.draw();
+    assert!(bounds("file-drop-overlay").unwrap().contains(&position));
+    h.window.simulate_event(FileDropEvent::Submit { position });
+    h.draw();
+    h.read(|app, _| assert!(app.draft_attachment_names(0).is_empty()));
+    h.update(|app, _, cx| {
+        app.sessions[0].host_info.status = Some(Status::Ready);
+        cx.notify();
+    });
+    h.draw();
+    for count in [1, ATTACHMENT_LIMIT] {
+        h.window.simulate_event(enter(count));
+        h.window.simulate_event(FileDropEvent::Submit { position });
+        h.draw();
+    }
+    h.read(|app, _| {
+        assert_eq!(app.draft_attachment_names(0).len(), ATTACHMENT_LIMIT);
+        assert_eq!(
+            app.toast.as_deref(),
+            Some("Only 20 attachments fit in one message")
+        );
+    });
+}
+
+#[test]
+fn file_drop_targets_only_the_hovered_split_even_before_the_next_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("report.txt");
+    std::fs::write(&file, "report").unwrap();
+    let mut h = Harness::new(true, true, 1600., 860., vec![Message::User("First".into())]);
+    h.update(|app, window, cx| {
+        app.sessions.push(Session::new(
+            String::new(),
+            "Other",
+            "CodexMark",
+            vec![Message::User("Other".into())],
+        ));
+        app.open_session_in_split(1, false, window, cx);
+        app.composer.set_value("Other draft".into(), window, cx);
+    });
+    h.draw();
+    let left = point(px(540.), px(200.));
+    let right = bounds("composer-send-btn").unwrap().center();
+    let enter = |position| FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths([file.clone()].into_iter().collect()),
+    };
+    h.window.simulate_event(enter(right));
+    h.draw();
+    assert!(bounds("file-drop-overlay").unwrap().contains(&right));
+    h.window
+        .simulate_event(FileDropEvent::Pending { position: left });
+    h.draw();
+    let overlay = bounds("file-drop-overlay").unwrap();
+    assert!(overlay.contains(&left) && !overlay.contains(&right));
+    h.read(|app, _| assert_eq!(app.active, 1));
+    h.window
+        .simulate_event(FileDropEvent::Submit { position: left });
+    h.draw();
+    h.read(|app, _| {
+        assert_eq!(app.active, 0);
+        assert_eq!(app.draft_attachment_names(0), ["report.txt"]);
+        assert!(app.draft_attachment_names(1).is_empty());
+        assert_eq!(app.sessions[1].draft, "Other draft");
+    });
+    let composer = bounds("composer-send-btn").unwrap().center();
+    h.window.simulate_event(enter(composer));
+    h.window
+        .simulate_event(FileDropEvent::Submit { position: composer });
+    h.draw();
+    h.read(|app, _| assert_eq!(app.draft_attachment_names(0), ["report.txt", "report.txt"]));
+}
 
 #[test]
 fn cache_notice_keeps_both_actions_inline_and_distinguishes_dismiss_from_disable() {

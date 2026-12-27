@@ -4,18 +4,8 @@
 // `@shared/mention-menu`, releases unconsumed workspace file/folder records on
 // success, and rolls back every newly staged attachment on failure.
 import { Buffer } from 'node:buffer'
-import { lstat, realpath } from 'node:fs/promises'
-import path from 'node:path'
 import { platform } from 'node:process'
-import type { HostParams } from '@shared/agent-host'
-import {
-  ATTACHMENT_BYTES,
-  ATTACHMENT_LIMIT,
-  EMBED_BYTES,
-  IMAGE_BYTES,
-  PROMPT_BYTES,
-  promptShare,
-} from '@shared/attachments'
+import { ATTACHMENT_LIMIT, PROMPT_BYTES } from '@shared/attachments'
 import {
   buildBotHandoffRequest,
   executeBotHandoff,
@@ -24,24 +14,22 @@ import {
 } from '@shared/bot-handoff'
 import { hostOfScopedBotId, rawBotIdFromKey } from '@shared/bot-sidebar-dedupe'
 import type { HostRequester } from './replica'
-import { redactLogText } from '@shared/log/process-log'
 import { formatBotHandoffResources } from '@shared/mention-menu'
 import type { Platform } from '@shared/platform'
 import { PortRequestError } from '@shared/port-rpc'
 import type { Attachment } from '@shared/thread'
-import { modelImageType, textOf, toArrayBuffer } from '../../../src/agent-host/attachments'
-import { isInside, samePath } from '../../../src/agent-host/paths'
-import { parseAttachments } from './live-attachments'
+import {
+  parseAttachments,
+  stageAttachments,
+  releaseAttachments,
+  type SendLiveMessageOptions,
+} from './live-attachments'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
-import { workingPath } from './working'
 
 const MAX_CONTEXT_SUMMARY_CHARS = 8_000
 const MAX_ID_CHARS = 128
 const ARTIFACT_ID_RE = /^art_[0-9A-HJKMNP-TV-Z]{26}$/
-const SENSITIVE_PATH =
-  /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh|\.aws|\.gnupg|id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|[^/]+\.(?:pem|key|p12|pfx))(?:\/|$)/i
-
 const HANDOFF_KEYS = new Set([
   'action',
   'botId',
@@ -52,17 +40,8 @@ const HANDOFF_KEYS = new Set([
   'artifacts',
 ])
 
-type Selection = ReturnType<typeof parseAttachments>[number]
-type AttachmentSource = HostParams<'attachments.add'>['source']
-
-export interface BotMentionsServiceOptions {
+export interface BotMentionsServiceOptions extends SendLiveMessageOptions {
   targetPort?: (hostId: string, botId: string) => HostRequester
-  /**
-   * True when the desktop window talks to a remote host whose filesystem differs from local disk.
-   * Local `lstat`/`realpath` checks are skipped and the remote host's `attachments.add` validates
-   * canonical containment, file kind, and size.
-   */
-  remote?: boolean
 }
 
 export interface BotMentionHandoffResult {
@@ -107,111 +86,6 @@ function safeId(value: unknown): string {
     throw new PreviewError('invalid_request')
   }
   return value
-}
-
-function safeName(value: string): void {
-  if (
-    !workingPath(value) ||
-    /[\\\u202a-\u202e\u2066-\u2069]/u.test(value) ||
-    SENSITIVE_PATH.test(value)
-  ) {
-    throw new PreviewError('operation_restricted')
-  }
-}
-
-function safeRemoteProjectPath(projectPath: string): void {
-  if (
-    typeof projectPath !== 'string' ||
-    projectPath.length === 0 ||
-    projectPath.length > 4_096 ||
-    /[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(projectPath) ||
-    projectPath.startsWith('//') ||
-    projectPath.startsWith('\\\\') ||
-    projectPath.startsWith('\\??\\')
-  ) {
-    throw new PreviewError('operation_restricted')
-  }
-  const isPosixAbs = projectPath.startsWith('/')
-  const isWinAbs = /^[a-z]:[\\/]/i.test(projectPath)
-  if (!isPosixAbs && !isWinAbs) throw new PreviewError('operation_restricted')
-}
-
-function copiedSource(item: Extract<Selection, { data: string }>): AttachmentSource {
-  safeName(item.name)
-  const data = Buffer.from(item.data, 'base64')
-  if (data.toString('base64') !== item.data) throw new PreviewError('invalid_request')
-  let mimeType = modelImageType(data)
-  if (item.kind === 'picture' && !mimeType) throw new PreviewError('invalid_request')
-  if (!mimeType && data.length <= EMBED_BYTES) {
-    const text = textOf(data)
-    if (text !== null) {
-      if (redactLogText(text) !== text) throw new PreviewError('operation_restricted')
-      mimeType = 'text/plain'
-    }
-  }
-  return {
-    name: item.name,
-    mimeType: mimeType ?? 'application/octet-stream',
-    bytes: toArrayBuffer(data),
-  }
-}
-
-async function projectSource(
-  item: Extract<Selection, { path: string }>,
-  projectPath: string,
-  remote: boolean,
-): Promise<AttachmentSource> {
-  safeName(item.path)
-  if (remote) {
-    safeRemoteProjectPath(projectPath)
-    return { projectPath, path: item.path }
-  }
-  if (item.kind !== 'folder' && (item.size === undefined || item.modified === undefined)) {
-    throw new PreviewError('invalid_request')
-  }
-  if (
-    !path.isAbsolute(projectPath) ||
-    (platform === 'win32' && !/^[a-z]:[\\/]/i.test(projectPath))
-  ) {
-    throw new PreviewError('operation_restricted')
-  }
-  const target = path.resolve(projectPath, item.path)
-  if (!isInside(target, projectPath, platform)) throw new PreviewError('operation_restricted')
-  try {
-    const canonicalProject = await realpath(projectPath)
-    let current = projectPath
-    let info = await lstat(current)
-    const device = info.dev
-    for (const part of item.path.split('/')) {
-      if (!info.isDirectory() || info.isSymbolicLink()) {
-        throw new PreviewError('operation_restricted')
-      }
-      current = path.join(current, part)
-      info = await lstat(current)
-      if (info.isSymbolicLink() || info.dev !== device) {
-        throw new PreviewError('operation_restricted')
-      }
-    }
-    const canonical = await realpath(target)
-    const expectedTarget = path.resolve(canonicalProject, item.path)
-    if (
-      !samePath(canonical, expectedTarget, platform) ||
-      !isInside(canonical, canonicalProject, platform)
-    ) {
-      throw new PreviewError('operation_restricted')
-    }
-    const valid =
-      item.kind === 'folder'
-        ? info.isDirectory()
-        : info.isFile() &&
-          info.nlink === 1 &&
-          info.size === item.size &&
-          Math.abs(info.mtimeMs - item.modified!) <= 1
-    if (!valid) throw new PreviewError('invalid_path')
-  } catch (error) {
-    throw error instanceof PreviewError ? error : new PreviewError('invalid_path')
-  }
-  return { projectPath, path: item.path }
 }
 
 /** Validates deduplicated artifact IDs (`art_` + 26 Crockford Base32 chars). */
@@ -360,99 +234,23 @@ export class BotMentionsService {
       }
     }
 
-    // Validate the whole selection batch before staging anything on the host so a rejected
-    // second selection never registers the first one.
-    let copies = 0
-    let total = 0
-    const prepared: Array<{
-      source: AttachmentSource
-      item: Selection
-      name: string
-      size: number
-    }> = []
-    for (const item of selections) {
-      const source =
-        'path' in item
-          ? await projectSource(item, workspaceFolder ?? '', this.remote)
-          : copiedSource(item)
-      const size =
-        'bytes' in source ? source.bytes.byteLength : 'size' in item ? (item.size ?? 0) : 0
-      if ('bytes' in source) copies += size
-      total += size
-      if (
-        copies > IMAGE_BYTES ||
-        total > ATTACHMENT_BYTES ||
-        (item.kind === 'image' && size > IMAGE_BYTES)
-      ) {
-        throw new PreviewError('text_too_long')
-      }
-      const name = 'path' in item ? path.posix.basename(item.path) : item.name
-      prepared.push({ source, item, name, size })
-    }
-
-    let promptBytes = Buffer.byteLength(body, 'utf8')
-    let actualTotal = 0
-    const createdIds: string[] = []
-    const stagedDrafts: HandoffDraftAttachment[] = []
+    let staged: Attachment[] = []
     let accepted = false
     let releaseAfterSuccess: readonly { attachment: Attachment }[] = []
-
     try {
-      for (const { source, item, name, size } of prepared) {
-        const attachment = await this.ctx.port.request('attachments.add', {
-          source,
-          thumb: null,
-        })
-        if (
-          typeof attachment.id !== 'string' ||
-          !attachment.id ||
-          createdIds.includes(attachment.id)
-        ) {
-          throw new PreviewError('invalid_request')
-        }
-        createdIds.push(attachment.id)
-
-        const isRemotePath = this.remote && 'path' in item
-        const sizeValid =
-          item.kind === 'folder'
-            ? attachment.size === null
-            : isRemotePath
-              ? typeof attachment.size === 'number' &&
-                Number.isSafeInteger(attachment.size) &&
-                attachment.size >= 0 &&
-                (item.size === undefined || item.size === 0 || attachment.size === item.size)
-              : attachment.size === size
-        const typeValid =
-          (item.kind === 'folder' && attachment.type === 'folder') ||
-          (item.kind === 'file' &&
-            (attachment.type === 'file' || (isRemotePath && attachment.type === 'image'))) ||
-          ((item.kind === 'image' || item.kind === 'picture') && attachment.type === 'image') ||
-          (item.kind === 'copy' &&
-            (attachment.type === 'file' ||
-              attachment.type === 'text' ||
-              attachment.type === 'image'))
-        if (attachment.name !== name || attachment.sent !== null || !sizeValid || !typeValid) {
-          throw new PreviewError('invalid_path')
-        }
-        const resolvedSize = attachment.size ?? 0
-        actualTotal += resolvedSize
-        if (
-          actualTotal > ATTACHMENT_BYTES ||
-          ((item.kind === 'image' || (isRemotePath && attachment.type === 'image')) &&
-            resolvedSize > IMAGE_BYTES)
-        ) {
-          throw new PreviewError('text_too_long')
-        }
-        promptBytes += promptShare(attachment)
-        if (promptBytes > PROMPT_BYTES) throw new PreviewError('text_too_long')
-
-        stagedDrafts.push({
-          name,
-          attachment,
-          hostId: null,
-          platform: inferAttachmentPlatform(attachment.uri, workspaceFolder, this.remote),
-        })
-      }
+      staged = await stageAttachments(
+        this.ctx.port,
+        selections,
+        () => workspaceFolder ?? '',
+        { ...this.options, crossHost: botHostId !== null },
+        Buffer.byteLength(body, 'utf8'),
+      )
+      const stagedDrafts: HandoffDraftAttachment[] = staged.map((attachment) => ({
+        name: attachment.name,
+        attachment,
+        hostId: null,
+        platform: inferAttachmentPlatform(attachment.uri, workspaceFolder, this.remote),
+      }))
 
       const plan = planBotHandoffAttachments({
         attachments: stagedDrafts,
@@ -505,14 +303,7 @@ export class BotMentionsService {
         entryId: res.entryId,
       }
     } catch (error) {
-      if (!accepted && createdIds.length > 0) {
-        const cleanup = await Promise.allSettled(
-          createdIds.map((attId) => this.ctx.port.request('attachments.remove', { id: attId })),
-        )
-        if (cleanup.some((result) => result.status === 'rejected')) {
-          throw new PreviewError('cleanup_failed')
-        }
-      }
+      if (!accepted) await releaseAttachments(this.ctx.port, staged)
       throw new PreviewError(classifyHandoffError(error, 'prompt_failed'))
     } finally {
       if (accepted && releaseAfterSuccess.length > 0) {

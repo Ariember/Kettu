@@ -15,7 +15,7 @@ import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { HostSettingsPart } from '@shared/remote/host-admin'
 import type { SettingsPatch } from '@shared/settings'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
-import { sendLiveMessage } from './live-attachments'
+import { sendLiveMessage, type SendLiveMessageOptions } from './live-attachments'
 import { readThreadMedia, type LiveMediaGrantStore } from './live-thread-media'
 import { ProjectDirectory, sameProjectPath } from './live-projects'
 import {
@@ -146,6 +146,7 @@ export class LiveClient {
   private readonly services: LiveServices
   private readonly mediaGrants?: LiveMediaGrantStore
   private readonly projects: ProjectDirectory
+  private readonly attachmentOptions: SendLiveMessageOptions
   private readonly sessions = new SessionDirectory(
     (id) =>
       this.pending.has(id) ||
@@ -181,6 +182,9 @@ export class LiveClient {
     avatarSource?: { targetHostId: string; localPort: import('./live-bot-avatar').BotAvatarPort },
   ) {
     this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
+    this.attachmentOptions = this.remote
+      ? { remote: true }
+      : { grantUploadPath: runtime?.grantUploadPath }
     this.mediaGrants = (runtime as { mediaGrants?: LiveMediaGrantStore } | undefined)?.mediaGrants
     if (!this.remote && runtime?.settings) {
       this.settingsRef = runtime.settings
@@ -923,7 +927,7 @@ export class LiveClient {
               ),
             )
           },
-          { remote: this.remote },
+          this.attachmentOptions,
         )
         let session: SessionSummary
         try {
@@ -1008,7 +1012,7 @@ export class LiveClient {
               throw new PreviewError('session_closed')
             return this.port.request('sessions.prompt', { sessionId, content })
           },
-          { remote: this.remote },
+          this.attachmentOptions,
         )
         this.emit({ v: 1, op: 'accepted', id })
         return
@@ -1042,7 +1046,7 @@ export class LiveClient {
               throw new PreviewError('session_closed')
             return this.port.request('sessions.queue', { sessionId, content })
           },
-          { remote: this.remote },
+          this.attachmentOptions,
         )
         this.emit({
           v: 1,

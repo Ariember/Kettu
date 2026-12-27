@@ -1,13 +1,14 @@
 //! Only explicit native selections reach this module. Project entries keep
-//! their relative path. External files and pasted images are bounded copies.
+//! their relative path. External paths can be granted only on this computer.
 use super::super::{ATTACHMENT_LIMIT, normalize_canonical_path, same_canonical_path};
+use super::preview::ImagePreview;
 use crate::files_live;
 use serde::{Serialize, Serializer};
 use std::{
     fmt,
     fs::{self, Metadata, OpenOptions},
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     sync::{Arc, Weak},
     time::UNIX_EPOCH,
 };
@@ -35,9 +36,37 @@ impl Serialize for Bytes {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct LocalPath(String);
+
+impl LocalPath {
+    fn new(path: &str) -> Result<Self, Problem> {
+        // The live adapter limits localPath to 4096 JavaScript string units.
+        if path.encode_utf16().count() > 4096 {
+            return Err(Problem::Restricted);
+        }
+        Ok(Self(path.to_owned()))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Source {
+    Local {
+        #[serde(rename = "localPath")]
+        local_path: LocalPath,
+        size: Option<u64>,
+        modified: i64,
+    },
+    #[serde(rename = "localImage")]
+    LocalImage {
+        #[serde(rename = "localPath")]
+        local_path: LocalPath,
+        size: u64,
+        modified: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thumb: Option<String>,
+    },
     File {
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,7 +98,7 @@ enum Source {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(in crate::composer) struct Selection {
     // Never let changing a draft's project retarget an existing selection.
     #[serde(skip)]
@@ -78,17 +107,40 @@ pub(in crate::composer) struct Selection {
     source: Source,
 }
 
+impl fmt::Debug for Selection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Selection")
+            .field("folder", &self.folder())
+            .field("image", &self.image())
+            .field("size", &self.size())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Selection {
+    pub(in crate::composer) fn needs_project(&self) -> bool {
+        self.project.is_some()
+    }
+
     pub(in crate::composer) fn folder(&self) -> bool {
-        matches!(self.source, Source::Folder { .. })
+        matches!(
+            self.source,
+            Source::Folder { .. } | Source::Local { size: None, .. }
+        )
     }
 
     pub(in crate::composer) fn image(&self) -> bool {
-        matches!(self.source, Source::Image { .. } | Source::Picture { .. })
+        matches!(
+            self.source,
+            Source::Image { .. } | Source::LocalImage { .. } | Source::Picture { .. }
+        )
     }
 
     pub(in crate::composer) fn location(&self) -> &str {
         match &self.source {
+            Source::Local { local_path, .. } | Source::LocalImage { local_path, .. } => {
+                local_path.0.rsplit(['/', '\\']).next().unwrap_or_default()
+            }
             Source::File { path, .. } | Source::Image { path, .. } | Source::Folder { path } => {
                 path
             }
@@ -108,9 +160,37 @@ impl Selection {
         }
     }
 
+    // Thumbnails share the wire's base64 allowance with copies. Drop optional
+    // previews only from the outgoing batch, leaving the editable draft intact.
+    pub(in crate::composer) fn fit_wire_thumbnails(items: &mut [Self]) {
+        let encoded: usize = items
+            .iter()
+            .filter_map(Self::copy)
+            .map(|data| data.len().div_ceil(3) * 4)
+            .sum();
+        let mut left = ((COPY_BYTES as usize).div_ceil(3) * 4).saturating_sub(encoded);
+        for item in items {
+            let thumb = match &mut item.source {
+                Source::LocalImage { thumb, .. }
+                | Source::Image { thumb, .. }
+                | Source::Picture { thumb, .. } => thumb,
+                _ => continue,
+            };
+            let len = thumb.as_ref().map_or(0, String::len);
+            if len > left {
+                *thumb = None;
+            } else {
+                left -= len;
+            }
+        }
+    }
+
     pub(super) fn size(&self) -> u64 {
         match &self.source {
-            Source::Image { size, .. } | Source::File { size, .. } => size.unwrap_or(0),
+            Source::Image { size, .. } | Source::File { size, .. } | Source::Local { size, .. } => {
+                size.unwrap_or(0)
+            }
+            Source::LocalImage { size, .. } => *size,
             Source::Folder { .. } => 0,
             Source::Copy { data, .. } | Source::Picture { data, .. } => data.0.len() as u64,
         }
@@ -245,6 +325,10 @@ pub(super) fn check<'a>(
         if item.project.as_deref().is_some_and(|root| root != project) {
             return Err(Problem::Project);
         }
+        // Ordinary disk files are references. Only images and copies carry payloads.
+        if !item.image() && item.copy().is_none() {
+            continue;
+        }
         let size = item.size();
         if item.copy().is_some() {
             copied += size;
@@ -355,7 +439,7 @@ fn linked(info: &Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn verify_copy_handle(file: &fs::File, path: &Path) -> Result<(), Problem> {
+fn verify_file_handle(file: &fs::File, path: &Path) -> Result<(), Problem> {
     use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, GetFileInformationByHandle,
@@ -387,10 +471,7 @@ fn verify_copy_handle(file: &fs::File, path: &Path) -> Result<(), Problem> {
     Ok(())
 }
 
-fn read_copy(path: &Path, before: &Metadata, remaining: u64) -> Result<Vec<u8>, Problem> {
-    if before.len() > remaining {
-        return Err(Problem::CopySize);
-    }
+fn checked_file(path: &Path, before: &Metadata) -> Result<fs::File, Problem> {
     let mut open = OpenOptions::new();
     open.read(true);
     #[cfg(windows)]
@@ -401,7 +482,7 @@ fn read_copy(path: &Path, before: &Metadata, remaining: u64) -> Result<Vec<u8>, 
     }
     let file = open.open(path)?;
     #[cfg(windows)]
-    verify_copy_handle(&file, path)?;
+    verify_file_handle(&file, path)?;
     let info = file.metadata()?;
     if !info.is_file()
         || linked(&info)
@@ -417,6 +498,14 @@ fn read_copy(path: &Path, before: &Metadata, remaining: u64) -> Result<Vec<u8>, 
             return Err(Problem::Restricted);
         }
     }
+    Ok(file)
+}
+
+fn read_copy(path: &Path, info: &Metadata, remaining: u64) -> Result<Vec<u8>, Problem> {
+    if info.len() > remaining {
+        return Err(Problem::CopySize);
+    }
+    let file = checked_file(path, info)?;
     let mut data = Vec::with_capacity(info.len() as usize);
     (&file).take(info.len() + 1).read_to_end(&mut data)?;
     if data.len() as u64 != info.len() || file.metadata()?.modified()? != info.modified()? {
@@ -425,8 +514,13 @@ fn read_copy(path: &Path, before: &Metadata, remaining: u64) -> Result<Vec<u8>, 
     Ok(data)
 }
 
-pub(super) fn selected(path: PathBuf, project: &str, remaining: u64) -> Result<Selection, Problem> {
-    if !safe_path(&path) {
+/// None means the session is remote. A local, projectless draft uses Some("").
+pub(super) fn selected(
+    path: &Path,
+    local_project: Option<&str>,
+    remaining: u64,
+) -> Result<(Selection, Option<ImagePreview>), Problem> {
+    if !safe_path(path) {
         return Err(Problem::Restricted);
     }
     // Inspect parents from the drive down. Resolving the whole path first
@@ -438,12 +532,12 @@ pub(super) fn selected(path: PathBuf, project: &str, remaining: u64) -> Result<S
             return Err(Problem::Restricted);
         }
     }
-    let info = fs::symlink_metadata(&path)?;
+    let info = fs::symlink_metadata(path)?;
     if linked(&info) || (!info.is_file() && !info.is_dir()) {
         return Err(Problem::Restricted);
     }
-    let canonical = normalize_canonical_path(fs::canonicalize(&path)?);
-    if !same_canonical_path(&path, &canonical) || !safe_path(&canonical) {
+    let canonical = normalize_canonical_path(fs::canonicalize(path)?);
+    if !same_canonical_path(path, &canonical) || !safe_path(&canonical) {
         return Err(Problem::Restricted);
     }
     let absolute = canonical.to_str().ok_or(Problem::Restricted)?;
@@ -451,110 +545,147 @@ pub(super) fn selected(path: PathBuf, project: &str, remaining: u64) -> Result<S
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or(Problem::Restricted)?;
-    let image = matches!(
-        canonical
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
-    );
-    let relative = (!project.is_empty())
-        .then(|| files_live::relative_path(project, absolute))
-        .flatten();
-    let Some(path) = relative else {
-        if info.is_dir() {
-            return Err(Problem::Folder);
+    let root = local_project.filter(|project| !project.is_empty());
+    let relative = root.and_then(|project| files_live::relative_path(project, absolute));
+    if relative.is_none()
+        && root.is_some_and(|project| {
+            canonical.starts_with(project) && canonical.as_path() != Path::new(project)
+        })
+    {
+        return Err(Problem::Restricted);
+    }
+    let project = relative.as_ref().and(root).map(str::to_owned);
+    let modified = info
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Problem::Unavailable)?
+        .as_millis() as i64;
+    let size = info.len();
+    let image = info.is_file()
+        && matches!(
+            canonical
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+        );
+    if image && size > MAX_BYTES {
+        return Err(Problem::Size);
+    }
+    let mut preview = None;
+    let source = if image {
+        let data = read_copy(&canonical, &info, MAX_BYTES)?;
+        if !model_image(&data) {
+            return Err(Problem::Image);
         }
-        if !project.is_empty() && canonical.starts_with(project) {
-            return Err(Problem::Restricted);
+        let limit = if local_project.is_some() {
+            COPY_BYTES
+        } else {
+            remaining
+        };
+        let needs_scale = size > limit
+            || super::preview::parse_image_dimensions(&data).is_some_and(|(w, h)| {
+                w > super::host_sync::IMAGE_SIDE || h > super::host_sync::IMAGE_SIDE
+            });
+        if needs_scale
+            && let Some(scaled) =
+                super::host_sync::scale_image_for_attachment(&data, remaining as usize)
+        {
+            let renamed = Selection::replace_filename_ext(name, scaled.extension);
+            let selection =
+                Selection::from_image_bytes(renamed, scaled.bytes, scaled.thumb_data_url)?;
+            let preview = selection.copy().cloned().and_then(ImagePreview::from_bytes);
+            return Ok((selection, preview));
         }
-        if image {
-            // Read up to MAX_BYTES so oversized external images can be downscaled to fit
-            // IMAGE_SIDE (2000px) and `remaining` (<= 3.75 MiB), matching upstream `prepareImage`.
-            let data = read_copy(&canonical, &info, MAX_BYTES)?;
-            if !model_image(&data) {
-                return Err(Problem::Image);
-            }
-            let needs_scale = data.len() as u64 > remaining
-                || super::preview::parse_image_dimensions(&data).is_some_and(|(w, h)| {
-                    w > super::host_sync::IMAGE_SIDE || h > super::host_sync::IMAGE_SIDE
-                });
-            if needs_scale
-                && let Some(scaled) =
-                    super::host_sync::scale_image_for_attachment(&data, remaining as usize)
-            {
-                let renamed = Selection::replace_filename_ext(name, scaled.extension);
-                return Selection::from_image_bytes(renamed, scaled.bytes, scaled.thumb_data_url);
-            }
-            if data.len() as u64 > remaining {
-                return Err(Problem::CopySize);
-            }
-            let thumb = super::host_sync::build_image_thumb_data_url(&data);
-            return Selection::from_image_bytes(name.to_owned(), data, thumb);
+        // Unscaled local images do not consume the shared copy budget.
+        // A failed conversion must not bypass it for an oversized image.
+        if needs_scale && size > remaining {
+            return Err(Problem::CopySize);
         }
-        let data = read_copy(&canonical, &info, remaining)?;
-        return Selection::from_bytes(name.to_owned(), data, false);
-    };
-    let source = if info.is_dir() {
-        Source::Folder { path }
-    } else {
-        let size = info.len();
-        if size > MAX_BYTES {
-            return Err(Problem::Size);
+        let thumb = if relative.is_none() {
+            super::host_sync::build_image_thumb_data_url(&data)
+        } else {
+            None
+        };
+        if local_project.is_none() {
+            let selection = Selection::from_image_bytes(name.to_owned(), data, thumb)?;
+            let preview = selection.copy().cloned().and_then(ImagePreview::from_bytes);
+            return Ok((selection, preview));
         }
-        let modified = info
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Problem::Unavailable)?
-            .as_millis() as i64;
-        if image {
-            // Downscale oversized in-project static images (> 2000px or > remaining) into a
-            // bounded picture copy so 4K/HiDPI project screenshots do not fail CopySize.
-            let should_probe_scale = size > remaining
-                || super::preview::ImagePreview::from_path(&canonical, COPY_BYTES)
-                    .and_then(|p| p.dimensions())
-                    .is_some_and(|(w, h)| {
-                        w > super::host_sync::IMAGE_SIDE || h > super::host_sync::IMAGE_SIDE
-                    });
-            if should_probe_scale {
-                let data = read_copy(&canonical, &info, MAX_BYTES)?;
-                if model_image(&data)
-                    && let Some(scaled) =
-                        super::host_sync::scale_image_for_attachment(&data, remaining as usize)
-                {
-                    let renamed = Selection::replace_filename_ext(name, scaled.extension);
-                    return Selection::from_image_bytes(
-                        renamed,
-                        scaled.bytes,
-                        scaled.thumb_data_url,
-                    );
-                }
-            }
+        preview = ImagePreview::from_bytes(data.into());
+        if let Some(path) = relative {
             Source::Image {
                 path,
                 size: Some(size),
                 modified: Some(modified),
-                thumb: None,
+                thumb,
             }
         } else {
+            Source::LocalImage {
+                local_path: LocalPath::new(absolute)?,
+                size,
+                modified,
+                thumb,
+            }
+        }
+    } else if let Some(path) = relative {
+        if info.is_dir() {
+            Source::Folder { path }
+        } else {
+            checked_file(&canonical, &info)?;
             Source::File {
                 path,
                 size: Some(size),
                 modified: Some(modified),
             }
         }
+    } else if local_project.is_some() {
+        if info.is_file() {
+            checked_file(&canonical, &info)?;
+        }
+        Source::Local {
+            local_path: LocalPath::new(absolute)?,
+            size: info.is_file().then_some(size),
+            modified,
+        }
+    } else {
+        if info.is_dir() {
+            return Err(Problem::Folder);
+        }
+        let data = read_copy(&canonical, &info, remaining)?;
+        return Ok((Selection::from_bytes(name.to_owned(), data, false)?, None));
     };
-    Ok(Selection {
-        project: Some(project.to_owned()),
-        source,
-    })
+    Ok((Selection { project, source }, preview))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, to_value};
+
+    #[test]
+    fn mixed_batch_keeps_all_selections_and_only_thumbnails_that_fit() {
+        let image = Selection {
+            project: None,
+            source: Source::LocalImage {
+                local_path: LocalPath::new("C:\\photos\\pic.png").unwrap(),
+                size: 100,
+                modified: 10,
+                thumb: Some("data:image/png;base64,AAAA".into()),
+            },
+        };
+        let copy =
+            Selection::from_bytes("clip.bin".into(), vec![0; COPY_BYTES as usize - 24], false)
+                .unwrap();
+        let mut batch = [image.clone(), image.clone(), copy];
+        Selection::fit_wire_thumbnails(&mut batch);
+        assert_eq!(batch[0], image);
+        let second = to_value(&batch[1]).unwrap();
+        assert_eq!(second["localPath"], "C:\\photos\\pic.png");
+        assert!(second.get("thumb").is_none());
+        assert_eq!(batch[2].size(), COPY_BYTES - 24);
+    }
 
     #[test]
     fn copies_have_only_a_basename_and_canonical_base64() {
@@ -651,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_and_project_limits_apply_to_the_combined_draft() {
+    fn combined_draft_limits_count_images_and_copies_but_not_disk_references() {
         let make_file = |size| Selection {
             project: Some("project".into()),
             source: Source::File {
@@ -660,11 +791,21 @@ mod tests {
                 modified: Some(10),
             },
         };
-        let big = make_file(MAX_BYTES);
+        let big = make_file(MAX_BYTES + 1);
         let one = make_file(1);
         assert_eq!(check("project", 1, [&big].into_iter()), Ok(()));
+        assert_eq!(check("project", 2, [&big, &one].into_iter()), Ok(()));
+        let image = Selection {
+            project: Some("project".into()),
+            source: Source::Image {
+                path: "photo.png".into(),
+                size: Some(COPY_BYTES),
+                modified: Some(10),
+                thumb: None,
+            },
+        };
         assert_eq!(
-            check("project", 2, [&big, &one].into_iter()),
+            check("project", 6, [&image; 6].into_iter()),
             Err(Problem::Size)
         );
         let copy =
@@ -686,6 +827,12 @@ mod tests {
 
     #[test]
     fn unsafe_names_are_blocked_before_opening_the_selection() {
+        let max_path = "📁".repeat(2048);
+        assert!(LocalPath::new(&max_path).is_ok());
+        assert!(matches!(
+            LocalPath::new(&format!("{max_path}x")),
+            Err(Problem::Restricted)
+        ));
         for name in [
             "..",
             "file:stream",

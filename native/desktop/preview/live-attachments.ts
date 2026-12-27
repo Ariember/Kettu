@@ -1,7 +1,7 @@
 // The pipe accepts a selection, never a host attachment id, a URI or an arbitrary
 // content block. Only the host can turn a selection into a reference for an agent.
 import { Buffer } from 'node:buffer'
-import { lstat, realpath } from 'node:fs/promises'
+import { lstat, open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { platform } from 'node:process'
 import type { HostParams } from '@shared/agent-host'
@@ -20,15 +20,21 @@ import { redactLogText } from '@shared/log/process-log'
 import { REDACTED } from '@shared/log/redact'
 import { PLUGIN_REF_ID, PLUGIN_REF_LIMITS, type PluginMentionRef } from '@shared/plugin-refs'
 import { PLUGIN_ID } from '@shared/plugins'
-import type { UserContent } from '@shared/thread'
+import type { Attachment, UserContent } from '@shared/thread'
 import { modelImageType, textOf, toArrayBuffer } from '../../../src/agent-host/attachments'
 import { isInside, samePath } from '../../../src/agent-host/paths'
+import type { UploadPathGranter } from './live-files'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 import { workingPath } from './working'
 
+type LocalSelection =
+  | { kind: 'local'; localPath: string; size: number | null; modified: number }
+  | { kind: 'localImage'; localPath: string; size: number; modified: number; thumb?: string }
+
 type Selection =
+  | LocalSelection
   | { kind: 'file'; path: string; size?: number; modified?: number }
   | { kind: 'image'; path: string; size?: number; modified?: number; thumb?: string }
   | { kind: 'folder'; path: string }
@@ -54,6 +60,7 @@ export interface SendLiveMessageOptions {
    * `attachments.add` validates canonical containment, file kind, and authoritative byte size.
    */
   remote?: boolean
+  grantUploadPath?: UploadPathGranter
 }
 
 function check(ok: unknown): asserts ok {
@@ -71,6 +78,21 @@ function selection(value: unknown): Selection {
   const item = value as Record<string, unknown>
   const { kind, name, data, path, size, modified, thumb } = item
   switch (kind) {
+    case 'local':
+    case 'localImage': {
+      const { localPath } = item
+      const hasThumb = kind === 'localImage' && Object.hasOwn(item, 'thumb')
+      fields(item, 'kind', 'localPath', 'size', 'modified', ...(hasThumb ? ['thumb'] : []))
+      check(typeof localPath === 'string' && localPath.length > 0 && localPath.length <= 4096)
+      check(typeof modified === 'number' && Number.isSafeInteger(modified) && modified >= 0)
+      if (kind === 'local' && size === null) return { kind, localPath, size, modified }
+      check(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0)
+      if (hasThumb) {
+        check(isValidThumbDataUrl(thumb))
+        return { kind, localPath, size, modified, thumb }
+      }
+      return { kind, localPath, size, modified }
+    }
     case 'copy':
       fields(item, 'kind', 'name', 'data')
       check(typeof name === 'string' && name.length <= 255 && !/[\\/]/u.test(name))
@@ -215,8 +237,12 @@ function copied(item: Extract<Selection, { data: string }>): Source {
   safeName(item.name)
   const data = Buffer.from(item.data, 'base64')
   if (data.toString('base64') !== item.data) throw new PreviewError('invalid_request')
+  return byteSource(item.name, data, item.kind === 'picture')
+}
+
+function byteSource(name: string, data: Buffer, picture: boolean): Source {
   let mimeType = modelImageType(data)
-  if (item.kind === 'picture' && !mimeType) throw new PreviewError('invalid_request')
+  if (picture && !mimeType) throw new PreviewError('invalid_request')
   if (!mimeType && data.length <= EMBED_BYTES) {
     const text = textOf(data)
     if (text !== null) {
@@ -225,7 +251,7 @@ function copied(item: Extract<Selection, { data: string }>): Source {
     }
   }
   return {
-    name: item.name,
+    name,
     mimeType: mimeType ?? 'application/octet-stream',
     bytes: toArrayBuffer(data),
   }
@@ -261,18 +287,28 @@ async function projectSource(
     safeRemoteProjectPath(projectPath)
     return { projectPath, path: item.path }
   }
-  if (item.kind !== 'folder' && (item.size === undefined || item.modified === undefined)) {
-    throw new PreviewError('invalid_request')
-  }
+  const size = item.kind === 'folder' ? null : item.size
+  const modified = item.kind === 'folder' ? undefined : item.modified
+  check(size !== undefined && (size === null || modified !== undefined))
   if (!path.isAbsolute(projectPath) || (platform === 'win32' && !/^[a-z]:[\\/]/i.test(projectPath)))
     throw new PreviewError('operation_restricted')
-  const target = path.resolve(projectPath, item.path)
-  if (!isInside(target, projectPath, platform)) throw new PreviewError('operation_restricted')
+  await checkDiskPath(projectPath, item.path, size, modified)
+  return { projectPath, path: item.path }
+}
+
+async function checkDiskPath(
+  root: string,
+  relative: string,
+  size: number | null,
+  modified?: number,
+): Promise<void> {
+  const target = path.resolve(root, relative)
+  if (!isInside(target, root, platform)) throw new PreviewError('operation_restricted')
   try {
-    let current = projectPath
+    let current = root
     let info = await lstat(current)
     const device = info.dev
-    for (const part of item.path.split('/')) {
+    for (const part of relative.split('/')) {
       if (!info.isDirectory() || info.isSymbolicLink())
         throw new PreviewError('operation_restricted')
       current = path.join(current, part)
@@ -281,22 +317,87 @@ async function projectSource(
         throw new PreviewError('operation_restricted')
     }
     const canonical = await realpath(target)
-    if (!samePath(canonical, target, platform) || !isInside(canonical, projectPath, platform))
+    if (!samePath(canonical, target, platform) || !isInside(canonical, root, platform))
       throw new PreviewError('operation_restricted')
     const valid =
-      item.kind === 'folder'
-        ? info.isDirectory()
-        : info.isFile() &&
-          info.nlink === 1 &&
-          info.size === item.size &&
-          Math.abs(info.mtimeMs - item.modified!) <= 1
-    if (!valid) throw new PreviewError('invalid_path')
+      size === null ? info.isDirectory() : info.isFile() && info.nlink === 1 && info.size === size
+    if (!valid || (modified !== undefined && Math.abs(info.mtimeMs - modified) > 1))
+      throw new PreviewError('invalid_path')
   } catch (error) {
     throw error instanceof PreviewError ? error : new PreviewError('invalid_path')
   }
-  // Use the same host containment check as project mentions, even after the
-  // local check. A folder is a single reference and is never walked here.
-  return { projectPath, path: item.path }
+}
+
+// Keep the same content checks as pasted copies for small, embeddable text.
+// Cross-host bot handoffs also need a bounded copy instead of a local file URI.
+async function readSelection(item: LocalSelection, size: number): Promise<Buffer> {
+  try {
+    const file = await open(item.localPath, 'r')
+    try {
+      const data = Buffer.alloc(size + 1)
+      let offset = 0
+      while (offset < data.length) {
+        const { bytesRead } = await file.read(data.subarray(offset))
+        if (!bytesRead) break
+        offset += bytesRead
+      }
+      const info = await file.stat()
+      if (
+        offset !== size ||
+        !info.isFile() ||
+        info.nlink !== 1 ||
+        info.size !== size ||
+        Math.abs(info.mtimeMs - item.modified) > 1
+      )
+        throw new PreviewError('invalid_path')
+      return data.subarray(0, size)
+    } finally {
+      await file.close()
+    }
+  } catch {
+    throw new PreviewError('invalid_path')
+  }
+}
+
+async function localSource(
+  item: LocalSelection,
+  options: SendLiveMessageOptions,
+  crossHost: boolean,
+): Promise<Source | (() => Promise<Source>)> {
+  const { grantUploadPath } = options
+  if (options.remote || !grantUploadPath) throw new PreviewError('operation_restricted')
+  const { localPath, size, modified } = item
+  const root = path.parse(localPath).root
+  if (
+    platform === 'win32'
+      ? !/^[a-z]:[\\/]$/i.test(root)
+      : root !== '/' || /^\/(dev|proc|sys)(\/|$)/.test(localPath)
+  )
+    throw new PreviewError('operation_restricted')
+  const relative = localPath.slice(root.length).split(path.sep).join('/')
+  safeName(relative)
+  await checkDiskPath(root, relative, size, modified)
+  if (crossHost) {
+    if (size === null) throw new PreviewError('operation_restricted')
+    if (size > IMAGE_BYTES) throw new PreviewError('text_too_long')
+    return byteSource(
+      path.basename(localPath),
+      await readSelection(item, size),
+      item.kind === 'localImage',
+    )
+  }
+  if (size !== null && size <= EMBED_BYTES && item.kind === 'local') {
+    const text = textOf(await readSelection(item, size))
+    if (text !== null && redactLogText(text) !== text)
+      throw new PreviewError('operation_restricted')
+  }
+  // Defer the one-shot grant until the whole batch has passed preflight.
+  return async () => {
+    const grant = await grantUploadPath(localPath, { size, modified })
+    if (!grant.grantId || grant.isDirectory !== (size === null) || grant.size !== (size ?? 0))
+      throw new PreviewError('invalid_path')
+    return { grantId: grant.grantId }
+  }
 }
 
 export async function sendLiveMessage<T>(
@@ -306,7 +407,6 @@ export async function sendLiveMessage<T>(
   send: (content: UserContent[]) => Promise<T>,
   options: SendLiveMessageOptions = {},
 ): Promise<T> {
-  const remote = options.remote === true
   const content: UserContent[] = message.text ? [{ type: 'text', text: message.text }] : []
   if (message.pluginMentions) {
     for (const ref of message.pluginMentions) {
@@ -336,7 +436,52 @@ export async function sendLiveMessage<T>(
     }
   }
   if (!message.attachments) return send(content)
-  const items = message.attachments
+  const attachments = await stageAttachments(
+    port,
+    message.attachments,
+    project,
+    options,
+    Buffer.byteLength(message.text),
+  )
+  try {
+    for (const attachment of attachments) {
+      content.push({ type: 'ref', ref: { kind: 'attachment', attachment } })
+    }
+    return await send(content)
+  } catch (error) {
+    // After acceptance, the asynchronous turn or queue owns the records.
+    await releaseAttachments(port, attachments)
+    throw error
+  }
+}
+
+export async function releaseAttachments(
+  port: HostRequester,
+  attachments: readonly Attachment[],
+): Promise<void> {
+  const cleanup = await Promise.allSettled(
+    attachments.map(({ id }) => port.request('attachments.remove', { id })),
+  )
+  if (cleanup.some((result) => result.status === 'rejected'))
+    throw new PreviewError('cleanup_failed')
+}
+
+function attachmentKind(item: Selection, crossHost: boolean) {
+  if (item.kind === 'localImage') return 'image'
+  if (item.kind !== 'local') return item.kind
+  if (item.size === null) return 'folder'
+  return crossHost ? 'copy' : 'file'
+}
+
+export async function stageAttachments(
+  port: HostRequester,
+  items: Selection[],
+  project: () => string,
+  options: SendLiveMessageOptions & { crossHost?: boolean },
+  prompt = 0,
+): Promise<Attachment[]> {
+  const remote = options.remote === true
+  const crossHost = options.crossHost === true
   const root = items.some((item) => 'path' in item) ? project() : ''
   let copies = 0
   let total = 0
@@ -344,32 +489,46 @@ export async function sendLiveMessage<T>(
   // Validate the whole batch before registering anything. A rejected second
   // selection must not make the first attachment reach the host.
   for (const item of items) {
-    const source = 'path' in item ? await projectSource(item, root, remote) : copied(item)
+    const source =
+      'localPath' in item
+        ? await localSource(item, options, crossHost)
+        : 'path' in item
+          ? await projectSource(item, root, remote)
+          : copied(item)
     const size = 'bytes' in source ? source.bytes.byteLength : 'size' in item ? (item.size ?? 0) : 0
     if ('bytes' in source) copies += size
-    total += size
+    const kind = attachmentKind(item, crossHost)
+    const diskReference = kind === 'file' && !remote
+    if (!diskReference) total += size
     if (
       copies > IMAGE_BYTES ||
       total > ATTACHMENT_BYTES ||
-      (item.kind === 'image' && size > IMAGE_BYTES)
+      (kind === 'image' && size > IMAGE_BYTES)
     )
       throw new PreviewError('text_too_long')
-    const name = 'path' in item ? path.posix.basename(item.path) : item.name
-    selections.push({ source, item, name, size })
+    const name =
+      'localPath' in item
+        ? path.basename(item.localPath)
+        : 'path' in item
+          ? path.posix.basename(item.path)
+          : item.name
+    selections.push({ source, item, name, size, kind, diskReference })
   }
-  let prompt = Buffer.byteLength(message.text)
   let actualTotal = 0
-  const ids: string[] = []
+  const attachments: Attachment[] = []
   try {
-    for (const { source, item, name, size } of selections) {
+    for (const { source, item, name, size, kind, diskReference } of selections) {
       const thumb = 'thumb' in item && item.thumb ? item.thumb : null
-      const attachment = await port.request('attachments.add', { source, thumb })
-      if (typeof attachment.id !== 'string' || !attachment.id || ids.includes(attachment.id))
+      const attachment = await port.request('attachments.add', {
+        source: typeof source === 'function' ? await source() : source,
+        thumb,
+      })
+      if (!isValidAttachmentId(attachment.id) || attachments.some(({ id }) => id === attachment.id))
         throw new PreviewError('invalid_request')
-      ids.push(attachment.id)
-      const isRemotePath = remote && 'path' in item
+      attachments.push(attachment)
+      const isRemotePath = remote && 'path' in item && item.kind !== 'folder'
       const sizeValid =
-        item.kind === 'folder'
+        kind === 'folder'
           ? attachment.size === null
           : isRemotePath
             ? typeof attachment.size === 'number' &&
@@ -378,40 +537,31 @@ export async function sendLiveMessage<T>(
               (item.size === undefined || item.size === 0 || attachment.size === item.size)
             : attachment.size === size
       const typeValid =
-        (item.kind === 'folder' && attachment.type === 'folder') ||
-        (item.kind === 'file' &&
+        (kind === 'folder' && attachment.type === 'folder') ||
+        (kind === 'file' &&
           (attachment.type === 'file' || (isRemotePath && attachment.type === 'image'))) ||
-        ((item.kind === 'image' || item.kind === 'picture') && attachment.type === 'image') ||
-        (item.kind === 'copy' &&
+        ((kind === 'image' || kind === 'picture') && attachment.type === 'image') ||
+        (kind === 'copy' &&
           (attachment.type === 'file' || attachment.type === 'text' || attachment.type === 'image'))
       if (attachment.name !== name || attachment.sent !== null || !sizeValid || !typeValid)
         throw new PreviewError('invalid_path')
       const resolvedSize = attachment.size ?? 0
-      actualTotal += resolvedSize
+      if (!diskReference) actualTotal += resolvedSize
       const animated = attachment.animated === true
       if (
         actualTotal > ATTACHMENT_BYTES ||
         (!animated &&
-          (item.kind === 'image' || (isRemotePath && attachment.type === 'image')) &&
+          (kind === 'image' || (isRemotePath && attachment.type === 'image')) &&
           resolvedSize > IMAGE_BYTES)
       ) {
         throw new PreviewError('text_too_long')
       }
       prompt += promptShare(attachment)
       if (prompt > PROMPT_BYTES) throw new PreviewError('text_too_long')
-      // sessions.resolveAttachments owns model capabilities and delivery as
-      // an image, embedded context, inline text or a resource link.
-      content.push({ type: 'ref', ref: { kind: 'attachment', attachment } })
     }
-    return await send(content)
+    return attachments
   } catch (error) {
-    // No cleanup after acceptance: an asynchronous turn or the queue owns the
-    // records then, including when a subsequent open or sendNow fails.
-    const cleanup = await Promise.allSettled(
-      ids.map((id) => port.request('attachments.remove', { id })),
-    )
-    if (cleanup.some((result) => result.status === 'rejected'))
-      throw new PreviewError('cleanup_failed')
+    await releaseAttachments(port, attachments)
     throw error
   }
 }
@@ -555,58 +705,13 @@ export async function handleAttachmentStage(
   resolveProject: () => string,
   options: SendLiveMessageOptions = {},
 ) {
-  const remote = options.remote === true
-  const item = selection(rawSelection)
-  const root = 'path' in item ? resolveProject() : ''
-  const source = 'path' in item ? await projectSource(item, root, remote) : copied(item)
-  const size = 'bytes' in source ? source.bytes.byteLength : 'size' in item ? (item.size ?? 0) : 0
-  if (
-    ('bytes' in source && size > IMAGE_BYTES) ||
-    size > ATTACHMENT_BYTES ||
-    (item.kind === 'image' && size > IMAGE_BYTES)
-  ) {
-    throw new PreviewError('text_too_long')
-  }
-  const name = 'path' in item ? path.posix.basename(item.path) : item.name
-  const thumb = 'thumb' in item && item.thumb ? item.thumb : null
-  const attachment = await port.request('attachments.add', { source, thumb })
-  if (typeof attachment.id !== 'string' || !isValidAttachmentId(attachment.id)) {
-    throw new PreviewError('invalid_request')
-  }
-  const isRemotePath = remote && 'path' in item
-  const sizeValid =
-    item.kind === 'folder'
-      ? attachment.size === null
-      : isRemotePath
-        ? typeof attachment.size === 'number' &&
-          Number.isSafeInteger(attachment.size) &&
-          attachment.size >= 0 &&
-          (item.size === undefined || item.size === 0 || attachment.size === item.size)
-        : attachment.size === size
-  const typeValid =
-    (item.kind === 'folder' && attachment.type === 'folder') ||
-    (item.kind === 'file' &&
-      (attachment.type === 'file' || (isRemotePath && attachment.type === 'image'))) ||
-    ((item.kind === 'image' || item.kind === 'picture') && attachment.type === 'image') ||
-    (item.kind === 'copy' &&
-      (attachment.type === 'file' || attachment.type === 'text' || attachment.type === 'image'))
-  const resolvedSize = attachment.size ?? 0
+  const [attachment] = await stageAttachments(
+    port,
+    [selection(rawSelection)],
+    resolveProject,
+    options,
+  )
   const animated = attachment.animated === true
-  const tooLarge =
-    resolvedSize > ATTACHMENT_BYTES ||
-    (!animated &&
-      (item.kind === 'image' || (isRemotePath && attachment.type === 'image')) &&
-      resolvedSize > IMAGE_BYTES)
-  if (
-    attachment.name !== name ||
-    attachment.sent !== null ||
-    !sizeValid ||
-    !typeValid ||
-    tooLarge
-  ) {
-    await port.request('attachments.remove', { id: attachment.id }).catch(() => {})
-    throw new PreviewError(tooLarge ? 'text_too_long' : 'invalid_path')
-  }
   return {
     id: attachment.id,
     type: attachment.type,
@@ -624,10 +729,10 @@ export async function handleAttachmentRemove(port: HostRequester, rawId: unknown
   return { id: rawId, removed: true as const }
 }
 
-export type AttachmentsServiceContext = Pick<ServiceContext, 'port'> & {
-  workspace?: ServiceContext['workspace']
-  remote?: boolean
-}
+export type AttachmentsServiceContext = Pick<ServiceContext, 'port'> &
+  SendLiveMessageOptions & {
+    workspace?: ServiceContext['workspace']
+  }
 
 export class AttachmentsService {
   private closed = false
@@ -682,9 +787,7 @@ export class AttachmentsService {
             this.ctx.port,
             body.selection,
             resolveProject,
-            {
-              remote: this.ctx.remote === true,
-            },
+            this.ctx,
           )
           if (this.closed) {
             await this.ctx.port.request('attachments.remove', { id: staged.id }).catch(() => {})

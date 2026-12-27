@@ -14,7 +14,9 @@ use gpui_component::tooltip::Tooltip;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Attachment, AttachmentKind, LaunchMode, artifact_picker, attachments::Submission, mentions,
+    Attachment, AttachmentKind, LaunchMode, artifact_picker,
+    attachments::{Selection, Submission},
+    mentions,
 };
 use crate::{
     Page, Workbench,
@@ -294,16 +296,8 @@ pub(super) fn build_handoff_wire_payload(
                 }
             }
             AttachmentKind::Selected(selection) => {
-                if selection.copy().is_none() {
-                    needs_project = true;
-                }
-                let encoded = serde_json::to_value(selection).map_err(|_| {
-                    t.tr(
-                        "Could not encode an attachment for Bot handoff. Your draft was kept.",
-                        "无法编码待转交的附件，草稿已保留。",
-                    )
-                })?;
-                selections.push(encoded);
+                needs_project |= selection.needs_project();
+                selections.push(selection.clone());
             }
             AttachmentKind::LiveArtifact(art) => {
                 if !artifact_picker::is_valid_artifact_id(&art.id) {
@@ -353,7 +347,14 @@ pub(super) fn build_handoff_wire_payload(
         payload.insert("project".into(), json!(folder));
     }
     if !selections.is_empty() {
-        payload.insert("attachments".into(), Value::Array(selections));
+        Selection::fit_wire_thumbnails(&mut selections);
+        let encoded = serde_json::to_value(selections).map_err(|_| {
+            t.tr(
+                "Could not encode an attachment for Bot handoff. Your draft was kept.",
+                "无法编码待转交的附件，草稿已保留。",
+            )
+        })?;
+        payload.insert("attachments".into(), encoded);
     }
     if !artifact_ids.is_empty() {
         payload.insert("artifacts".into(), json!(artifact_ids));

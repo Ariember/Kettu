@@ -187,7 +187,10 @@ export interface UploadPathGrant {
   isDirectory: boolean
 }
 
-export type UploadPathGranter = (localPath: string) => Promise<UploadPathGrant>
+export type UploadPathGranter = (
+  localPath: string,
+  expected?: { size: number | null; modified: number },
+) => Promise<UploadPathGrant>
 
 // Use the same narrow path vocabulary as the changes pane. Never translate an
 // ambiguous name from a listing into a different writable path.

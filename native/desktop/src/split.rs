@@ -1157,7 +1157,8 @@ impl Workbench {
                                 }),
                             ),
                     )
-                });
+                })
+                .children(self.session_file_drop(index, cx));
             let sheet = if top_row {
                 crate::shell::headed_sheet(t, header, body, active && is_split)
             } else {

@@ -784,6 +784,7 @@ export interface WireAgentOptions {
 }
 
 export interface BotsServiceOptions {
+  grantUploadPath?: import('./live-files').UploadPathGranter
   mentionHub?: Pick<RemoteHub, 'list' | 'subscribe' | 'workspacePort' | 'settingsGeneration'>
   remote?: boolean
   /** Optional local host port in remote workspaces for cross-host avatar pack bundle transfer. */
@@ -3624,6 +3625,7 @@ export class BotsService {
     this.space = new BotSpaceService(ctx)
     this.mentions = new BotMentionsService(ctx, {
       remote: !!options.remote,
+      grantUploadPath: options.grantUploadPath,
       targetPort: (hostId, botId) => {
         const target = options.mentionHub?.workspacePort(hostId)
         const current = this.remoteMentions.get(hostId)

@@ -49,14 +49,31 @@ export async function verifyLiveAttachments(LiveClient) {
     title: 'Test',
     status: 'running',
   }
+  const scratch = {
+    ...session,
+    id: 'scratch',
+    scratch: true,
+    projectPath: path.join(root, 'scratch'),
+  }
   const calls = []
   const frames = []
+  const grants = []
   const privateText = 'local-selection-test-only'
   const paramsFor = (op) => calls.filter(([name]) => op === name).map(([, params]) => params)
   let fail
   let failAdd = 0
   let failCleanup = false
   let queueId = 'accepted-item'
+  async function grantUploadPath(localPath) {
+    if (fail === 'grant') throw new Error(privateText)
+    const info = await stat(localPath)
+    const isDirectory = info.isDirectory()
+    const grantId = `grant-${grants.length}`
+    const grant = { grantId, path: localPath, kind: isDirectory ? 'folder' : 'file' }
+    grants.push(grant)
+    store.grant([grant])
+    return { grantId, size: isDirectory ? 0 : info.size, isDirectory }
+  }
   const port = {
     async request(method, params) {
       calls.push([method, params])
@@ -79,21 +96,24 @@ export async function verifyLiveAttachments(LiveClient) {
         case 'sessions.sendNow':
           return
         case 'sessions.create':
-          return session
-        case 'sessions.open':
+          return params.projectPath === null ? scratch : session
+        case 'sessions.open': {
+          const opened = params.sessionId === scratch.id ? scratch : session
           return {
-            session: { ...session, config: [], queue: [], queuePaused: false, usage: null },
+            session: { ...opened, config: [], queue: [], queuePaused: false, usage: null },
             entries: [],
             older: null,
             plan: null,
             seq: 1,
           }
+        }
         case 'sessions.queue':
           return { itemId: queueId }
         case 'sessions.unqueue':
           return
         case 'attachments.add': {
           const { source, thumb } = params
+          if ('grantId' in source) return store.add(source, thumb)
           assert.equal(thumb, null)
           if ('bytes' in source) return store.add(source, thumb)
           assert.equal(source.projectPath, project)
@@ -118,11 +138,15 @@ export async function verifyLiveAttachments(LiveClient) {
       }
     },
   }
-  const client = new LiveClient(port, (frame) => {
-    const wire = JSON.stringify(frame)
-    assert(!wire.includes(privateText) && !wire.includes(png.toString('base64')))
-    frames.push(frame)
-  })
+  const client = new LiveClient(
+    port,
+    (frame) => {
+      const wire = JSON.stringify(frame)
+      assert(!wire.includes(privateText) && !wire.includes(png.toString('base64')))
+      frames.push(frame)
+    },
+    { grantUploadPath },
+  )
   async function invoke(data) {
     client.processLine(JSON.stringify({ v: 1, id: 0, ...data }))
     await client.drain()
@@ -132,6 +156,11 @@ export async function verifyLiveAttachments(LiveClient) {
     const info = await stat(path.join(project, name))
     return { kind, path: name, size: info.size, modified: Math.floor(info.mtimeMs) }
   }
+  async function dropped(localPath, kind = 'local') {
+    const info = await stat(localPath)
+    const size = info.isDirectory() ? null : info.size
+    return { kind, localPath, size, modified: Math.floor(info.mtimeMs) }
+  }
   try {
     await mkdir(path.join(project, 'docs'), { recursive: true })
     await writeFile(path.join(project, 'read me.txt'), privateText)
@@ -139,7 +168,7 @@ export async function verifyLiveAttachments(LiveClient) {
     await writeFile(path.join(project, 'fake.png'), 'not an image')
     const large = path.join(project, 'large.bin')
     await writeFile(large, '')
-    await truncate(large, 20 * 1024 * 1024)
+    await truncate(large, 20 * 1024 * 1024 + 1)
     await writeFile(path.join(project, 'docs', 'unselected.txt'), 'leave alone')
     await writeFile(path.join(project, '.env'), 'leave alone')
     const other = path.join(root, 'other')
@@ -224,11 +253,12 @@ export async function verifyLiveAttachments(LiveClient) {
     assert.equal(paramsFor('attachments.add').length, 0)
     assert.equal(paramsFor('sessions.create').length, 0)
     const largeFile = await selected('large.bin')
-    for (const attachments of [[file, largeFile], [{ ...largeFile, kind: 'image' }]]) {
-      const [rejected] = await invoke({ ...create, attachments })
-      assert.equal(rejected.action, 'create')
-      assert.equal(rejected.error, 'text_too_long')
-    }
+    const [oversizeImage] = await invoke({
+      ...create,
+      attachments: [{ ...largeFile, kind: 'image' }],
+    })
+    assert.equal(oversizeImage.action, 'create')
+    assert.equal(oversizeImage.error, 'text_too_long')
     const [badBatch] = await invoke({ ...create, attachments: [file, await selected('.env')] })
     assert.equal(badBatch.error, 'operation_restricted')
     assert.equal(paramsFor('attachments.add').length, 0)
@@ -446,9 +476,126 @@ export async function verifyLiveAttachments(LiveClient) {
     })
     await service.close()
 
+    // Relative disk references do not count against the inline payload budget either.
+    assert.equal((await invoke({ ...prompt, attachments: [file, largeFile] }))[0].op, 'accepted')
+    const projectRecords = paramsFor('sessions.prompt').at(-1).content.slice(1)
+    assert.deepEqual(
+      projectRecords.map(({ ref }) => ref.attachment.size),
+      [file.size, largeFile.size],
+    )
+    assert.equal(grants.length, 0)
+
+    // External drops use single-use grants even without a project. The host owns the
+    // path, and only the opaque grant crosses attachments.add for each selection.
+    const { sendLiveMessage, parseAttachments } = attachMod
+    const clip = path.join(other, 'clip.mp4')
+    const big = path.join(other, 'archive.bin')
+    const privateFile = path.join(other, 'private.txt')
+    await writeFile(privateFile, secretText)
+    await writeFile(clip, '')
+    await truncate(clip, 5_100_000)
+    await writeFile(big, '')
+    await truncate(big, 21 * 1024 * 1024)
+    const video = await dropped(clip)
+    const archive = await dropped(big)
+    const directory = await dropped(other)
+    const photo = {
+      ...(await dropped(path.join(project, 'photo.png'), 'localImage')),
+      thumb: thumbUrl,
+    }
+    const beforeDrops = paramsFor('attachments.add').length
+    assert.throws(() => parseAttachments([{ ...video, grantId: 'guessed' }]), {
+      code: 'invalid_request',
+    })
+    for (const opts of [{}, { remote: true, grantUploadPath }]) {
+      await assert.rejects(
+        sendLiveMessage(
+          port,
+          { text: '', attachments: parseAttachments([video]) },
+          () => assert.fail('no project'),
+          () => assert.fail('unauthorized drop'),
+          opts,
+        ),
+        { code: 'operation_restricted' },
+      )
+    }
+    for (const invalid of [
+      { ...archive, modified: archive.modified - 100 },
+      { ...archive, size: archive.size + 1 },
+      { ...video, localPath: 'clip.mp4' },
+      { ...directory, localPath: path.parse(clip).root },
+      await dropped(privateFile),
+      await dropped(path.join(project, 'alias', 'clip.mp4')),
+      await dropped(path.join(project, 'hardlink')),
+      await dropped(path.join(project, '.env')),
+    ]) {
+      assert.equal((await invoke({ ...prompt, attachments: [video, invalid] }))[0].op, 'failure')
+    }
+    assert.equal(grants.length, 0)
+    fail = 'grant'
+    assert.equal((await invoke({ ...prompt, attachments: [video] }))[0].op, 'failure')
+    fail = undefined
+    assert.equal(paramsFor('attachments.add').length, beforeDrops)
+
+    await invoke({ op: 'checkagent', id: 1, agent: agent.id, project: '', token: 4 })
+    const drops = [video, archive, directory, photo]
+    const [started] = await invoke({ ...create, id: 1, project: '', attachments: drops })
+    assert.equal(started.op, 'created')
+    const createdDrop = paramsFor('sessions.create').at(-1)
+    assert.equal(createdDrop.projectPath, null)
+    assert.deepEqual(
+      grants.map((g) => g.path),
+      drops.map((d) => d.localPath),
+    )
+    assert.deepEqual(
+      paramsFor('attachments.add').slice(beforeDrops),
+      grants.map(({ grantId }, index) => ({
+        source: { grantId },
+        thumb: drops[index].thumb ?? null,
+      })),
+    )
+    for (const { grantId } of grants) assert.throws(() => store.takeGrant(grantId))
+    const droppedRecords = createdDrop.prompt.map((item) => store.get(item.ref.attachment.id))
+    assert.deepEqual(
+      droppedRecords.map((r) => r.type),
+      ['file', 'file', 'folder', 'image'],
+    )
+    for (const record of droppedRecords.slice(0, 3)) {
+      assert.equal((await deliver(record, { embeddedContext: true })).block.type, 'resource_link')
+    }
+    assert.equal((await deliver(droppedRecords[3], { image: true })).block.data, picture.data)
+    const followUp = { ...prompt, id: 1, attachments: [video] }
+    assert.equal((await invoke(followUp))[0].op, 'accepted')
+    assert.equal((await invoke({ ...queue, id: 1, attachments: [archive] }))[0].op, 'queued')
+    assert.equal(paramsFor('sessions.queue').at(-1).content[0].ref.attachment.size, archive.size)
+    fail = 'sessions.prompt'
+    assert.equal((await invoke(followUp))[0].op, 'failure')
+    fail = undefined
+    const failedDrop = paramsFor('sessions.prompt').at(-1).content[1].ref.attachment
+    assert.equal(paramsFor('attachments.remove').at(-1).id, failedDrop.id)
+
+    const request = { id: 1, op: 'service', service: 'attachments' }
+    const [staged] = await invoke({
+      ...request,
+      token: 9,
+      data: { action: 'stage', selection: archive },
+    })
+    assert.equal(staged.op, 'service')
+    const stagedDrop = staged.data
+    assert.equal(stagedDrop.name, 'archive.bin')
+    assert.equal(stagedDrop.size, archive.size)
+    assert.equal('uri' in stagedDrop, false)
+    const [removed] = await invoke({
+      ...request,
+      token: 10,
+      data: { action: 'remove', id: stagedDrop.id },
+    })
+    assert.deepEqual(removed.data, { id: stagedDrop.id, removed: true })
+    assert.equal(paramsFor('attachments.remove').at(-1).id, stagedDrop.id)
+    assert.deepEqual(store.held([stagedDrop.id]), [])
+
     // Remote projectSource alignment: never touches local disk for remote POSIX/Windows paths,
     // delegates containment/size validation to the remote host, and enforces batch limits on reply.
-    const { sendLiveMessage, parseAttachments } = attachMod
     const remoteAdds = []
     const remoteRemovals = []
     let nextRemoteId = 1
@@ -562,20 +709,22 @@ export async function verifyLiveAttachments(LiveClient) {
     // Authoritative remote size exceeding limits triggers text_too_long and rolls back via remove.
     oversizedRemoteSize = true
     const removalsBefore = remoteRemovals.length
-    await assert.rejects(
-      sendLiveMessage(
-        remotePort,
-        {
-          text: '',
-          attachments: parseAttachments([{ kind: 'image', path: 'assets/huge.png' }]),
-        },
-        () => '/nonexistent/remote-linux-host/repo',
-        async (content) => content,
-        { remote: true },
-      ),
-      { code: 'text_too_long' },
-    )
-    assert.equal(remoteRemovals.length, removalsBefore + 1)
+    for (const item of [
+      { kind: 'image', path: 'assets/huge.png' },
+      { kind: 'file', path: 'large.bin' },
+    ]) {
+      await assert.rejects(
+        sendLiveMessage(
+          remotePort,
+          { text: '', attachments: parseAttachments([item]) },
+          () => '/nonexistent/remote-linux-host/repo',
+          async (content) => content,
+          { remote: true },
+        ),
+        { code: 'text_too_long' },
+      )
+    }
+    assert.equal(remoteRemovals.length, removalsBefore + 2)
 
     // Optional validated thumb on picture / image passes through to attachments.add;
     // invalid thumb URLs and client-supplied id fields are rejected.

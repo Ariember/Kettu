@@ -82,7 +82,9 @@ The default profile is `Kettu GPUI Dev` inside the platform application data dir
 
 Only one process can write to a profile at a time. After the last window closes, the desktop waits for its local host to stop the agents and release the profile. This can take a few seconds during startup. When switching builds, wait for the previous process to exit before connecting again.
 
-Attachments are limited to 20 items and 20 MiB total per message, with a 3.75 MiB budget for images and copied files. Folders must stay inside the project. A queued message with attachments needs its original draft for editing, though you can still send or remove it after a restart. Simple text messages remain editable.
+Drag up to 20 items into a conversation or choose them from the composer. Local sessions reference ordinary files and folders by path, including items outside the project and in sessions without a project. External paths use one-time host grants. Keep the originals available until the agent has read them.
+
+Images and file copies have a 20 MiB combined limit. Each processed image must fit in 3.75 MiB. Pasted or resized images and local files copied to a remote session share a 3.75 MiB transfer budget. Local folders cannot be copied to a remote session. A queued message with attachments needs its original draft for editing, though you can still send or remove it after a restart. Simple text messages remain editable.
 
 Plain-text drafts and manual stashes for established sessions follow the **Restore last session** preference. When enabled, ordinary composer text is stored in plain text inside the isolated GPUI profile and never sent automatically. Detected sensitive content, slash commands and attachments are skipped, though detection cannot catch every secret, so avoid typing keys or tokens into drafts. Turning that preference off clears only those saved draft and stash copies on disk. Unsent new-session drafts, attachments and side questions stay in memory, and quitting with a draft prompts for confirmation.
 

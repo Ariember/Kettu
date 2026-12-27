@@ -611,6 +611,7 @@ export class LiveServices {
           port: context.port,
           workspace: context.workspace,
           remote: this.remote,
+          grantUploadPath: runtime?.grantUploadPath,
         })
       case 'routines':
         return new RoutinesService(context)
@@ -627,6 +628,7 @@ export class LiveServices {
       case 'bots':
         return new BotsService(context, this.remote || !!runtime, {
           remote: this.remote,
+          grantUploadPath: runtime?.grantUploadPath,
           mentionHub: runtime?.remoteHub,
           ...(this.remote ? this.bindings.avatarSource : undefined),
         })
