@@ -478,6 +478,9 @@ impl Workbench {
             && !self.sidebar.has_popup()
             && !self.sidebar.peek.visible()
         {
+            if self.page == Page::Chat && self.queue_key(event, window, cx) {
+                return;
+            }
             if self.page == Page::Chat && self.handle_message_edit_key(event, window, cx) {
                 return;
             }

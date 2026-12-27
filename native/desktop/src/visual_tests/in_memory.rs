@@ -2,6 +2,7 @@
 mod artifact_gallery;
 mod artifacts;
 mod composer;
+mod composer_parity;
 mod header;
 mod layout;
 mod onboarding;

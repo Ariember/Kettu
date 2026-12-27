@@ -909,6 +909,7 @@ pub(crate) struct Composer {
     editor_rows: usize,
     resize: resize::State,
     send_press: send::SendPress,
+    pub(crate) queue_fan: crate::queue::Fan,
     wf_search: Entity<InputState>,
     project_search: Entity<InputState>,
     project_search_reset: bool,
@@ -1046,6 +1047,7 @@ impl Composer {
             editor_rows: 8,
             resize: resize::State::default(),
             send_press: send::SendPress::default(),
+            queue_fan: crate::queue::Fan::new(window, cx),
             wf_search,
             project_search,
             project_search_reset: false,
@@ -1287,6 +1289,7 @@ impl Composer {
     pub(crate) fn switch_session(&mut self, from: usize, to: usize) {
         if from != to {
             self.resize.cancel_drag();
+            self.queue_fan.reset();
         }
         self.open_menu = None;
         self.send_press = send::SendPress::default();
@@ -4572,6 +4575,7 @@ impl Workbench {
                 }
             });
         let bot_handoff_pending = self.composer.bot_handoff.is_pending_for(index);
+        let stack = self.queue_stack(index, width, window, cx);
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -4683,7 +4687,7 @@ impl Workbench {
             self.stash_tray(index, !has_content, cx),
             self.inter_session_queue_tray(index, width, cx)
                 .map(|tray| div().w_full().child(tray)),
-            self.queue_tray(index, width, cx),
+            self.queue_feedback(index, width, cx),
         ];
         let has_top = trays.iter().any(Option::is_some);
         let line_h = t.prose * 1.55;
@@ -4701,12 +4705,11 @@ impl Workbench {
             scale: t.ui_scale(),
         };
         let sizing = panes::ComposerLayout::fit(
-            height,
+            (height - session.queue.collapsed_height(metrics.scale)).max(1.),
             metrics,
             is_new,
             if has_top {
-                (session.queue.collapsed_height() + session.inter_session_queue.collapsed_height())
-                    .max(40.)
+                session.inter_session_queue.collapsed_height().max(40.)
             } else {
                 0.
             },
@@ -5714,7 +5717,7 @@ impl Workbench {
                         {
                             return;
                         }
-                        if this.has_escape_popup() {
+                        if this.has_escape_popup() || this.composer.queue_fan.is_open() {
                             cx.propagate();
                         } else if this.close_more_models(window, cx) {
                             cx.stop_propagation();
@@ -6174,6 +6177,17 @@ impl Workbench {
             )
             .when(sizing.show_footer, |d| d.child(bottom_tray));
 
+        // Keep the stack outside the scrolling trays so it can fan over the transcript.
+        let composer_card = match stack {
+            Some(stack) => col()
+                .w_full()
+                .min_w_0()
+                .child(stack)
+                .child(composer_card)
+                .into_any_element(),
+            None => composer_card.into_any_element(),
+        };
+
         if focused && in_workflow {
             div()
                 .id("composer-workflow-scroll")
@@ -6201,7 +6215,7 @@ impl Workbench {
                 .child(note)
                 .into_any_element()
         } else {
-            composer_card.into_any_element()
+            composer_card
         }
     }
 }

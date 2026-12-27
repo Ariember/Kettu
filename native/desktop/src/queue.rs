@@ -1,5 +1,8 @@
 //! The host owns the queue in both hosted modes. Keep unacknowledged input
 //! separately so a rejected operation can be returned to the correct draft.
+mod stack;
+pub(crate) use stack::Fan;
+
 use crate::{
     Workbench,
     composer::Submission,
@@ -7,7 +10,7 @@ use crate::{
     queueundo_live::{ImmediateMode, QueueSendAction},
     ui::{col, icon, row},
 };
-use gpui::{BoxShadow, Context, Div, FontWeight, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,19 +37,6 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    // The first item is the visible card. At most two edges peek out below it.
-    fn depth(&self) -> usize {
-        self.items.len().saturating_sub(1).min(2)
-    }
-
-    pub(crate) fn collapsed_height(&self) -> f32 {
-        if self.items.is_empty() {
-            return 0.;
-        }
-        // 4px stack padding, a 2px top gap and a 36px card, plus its exposed edges.
-        8. + 2. + 36. + 6. * self.depth() as f32
-    }
-
     pub fn has_messages(&self) -> bool {
         !self.items.is_empty() || !self.pending.is_empty() || !self.editing.is_empty()
     }
@@ -508,7 +498,7 @@ impl Workbench {
                     "queue-expand",
                     t.tr("Hide", "收起"),
                     session,
-                    move |this, _, _| this.sessions[session].queue.expanded = false,
+                    Self::close_queue_fan,
                     cx,
                 )
                 .aria_expanded(true)
@@ -521,7 +511,8 @@ impl Workbench {
         let target = &self.sessions[session];
         let queue = &target.queue;
         let item = &queue.items[index];
-        let mut actions = row().gap(px(1.)).flex_shrink_0();
+        let mut actions = row().gap(px(2.)).flex_shrink_0();
+        let side = px(26. * t.ui_scale());
         let focused = self.active == session;
         let busy = queue.editing.contains_key(&item.entry)
             || self.is_queue_entry_busy_live(session, &item.entry);
@@ -537,10 +528,13 @@ impl Workbench {
                     actions = actions.child(
                         row()
                             .id(("queue-action", index * 3))
-                            .size(px(26.))
+                            .size(side)
                             .rounded(px(7.))
                             .justify_center()
                             .opacity(0.55)
+                            .when(queue.items.len() > 1, |d| {
+                                d.opacity(0.).group_hover("queue-row", |s| s.opacity(0.55))
+                            })
                             .text_size(px(13.))
                             .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                             .child("…"),
@@ -557,7 +551,7 @@ impl Workbench {
                     };
                     let button = row()
                         .id(("queue-action", index * 3))
-                        .size(px(26.))
+                        .size(side)
                         .rounded(px(7.))
                         .justify_center()
                         .when(queue.items.len() > 1 && !this_entry, |d| {
@@ -601,7 +595,7 @@ impl Workbench {
                     let entry = item.entry.clone();
                     let button = row()
                         .id(("queue-action", index * 3))
-                        .size(px(26.))
+                        .size(side)
                         .rounded(px(7.))
                         .justify_center()
                         .when(queue.items.len() > 1 && !busy, |d| {
@@ -638,7 +632,7 @@ impl Workbench {
             let label = t.tr("Send now", "立即发送");
             let button = row()
                 .id(("queue-action", index * 3))
-                .size(px(26.))
+                .size(side)
                 .rounded(px(7.))
                 .justify_center()
                 .when(queue.items.len() > 1 && !busy, |d| {
@@ -678,12 +672,25 @@ impl Workbench {
         .enumerate()
         {
             let action = action + 1;
+            if action == 1
+                && self.live.is_some()
+                && !item.editable
+                && !queue.confirmed.contains_key(&item.entry)
+            {
+                continue;
+            }
             let entry = item.entry.clone();
-            let button = row()
+            let button = row();
+            #[cfg(feature = "visual-tests")]
+            let button = button.when(focused, |d| {
+                crate::ui::test_target(d, &format!("queue-action-{index}-{action}"))
+            });
+            let button = button
                 .id(("queue-action", index * 3 + action))
-                .size(px(26.))
+                .size(side)
                 .rounded(px(7.))
                 .justify_center()
+                .when(busy, |d| d.opacity(0.4))
                 .when(queue.items.len() > 1 && !busy, |d| {
                     d.opacity(0.)
                         .group_hover("queue-row", |s| s.opacity(1.))
@@ -718,190 +725,15 @@ impl Workbench {
         actions
     }
 
-    pub(crate) fn queue_tray(
+    pub(crate) fn queue_feedback(
         &self,
         session: usize,
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         self.schedule_queue_capabilities(session, cx);
-        let queue = &self.sessions[session].queue;
-        let count = queue.items.len();
-        let status_bars = self.queue_status_bars(session, width, cx);
-        let t = self.theme;
-        let depth = queue.depth();
-        let tray = col()
-            .p(px(4.))
-            .gap(px(2.))
-            .min_w_0()
-            .text_size(px(t.ui))
-            .line_height(px(20.))
-            .text_color(t.c("composer-muted"));
-        let Some(first) = queue.items.first() else {
-            return (!status_bars.is_empty()).then(|| tray.children(status_bars));
-        };
-        let shadow = || {
-            vec![
-                BoxShadow::new(px(0.), px(0.), t.c("composer-line-strong")).spread_radius(px(0.5)),
-                BoxShadow::new(
-                    px(0.),
-                    px(1.),
-                    t.c("canvas-ink").opacity(if t.dark { 0.4 } else { 0.05 }),
-                )
-                .blur_radius(px(1.)),
-            ]
-        };
-        let number = |i: usize, size: f32| {
-            row()
-                .size(px(size))
-                .flex_shrink_0()
-                .rounded_full()
-                .justify_center()
-                .text_size(px(if size < 20. { 10.5 } else { 11. }))
-                .font_weight(FontWeight::MEDIUM)
-                .when(i == 0, |d| {
-                    d.bg(t.c("composer-ink")).text_color(t.c("composer-bg"))
-                })
-                .when(i > 0, |d| {
-                    d.border_1().border_color(t.c("composer-line-strong"))
-                })
-                .child((i + 1).to_string())
-        };
-        if !queue.expanded || count == 1 {
-            let mut stack = col().relative().mt(px(2.)).mb(px(6. * depth as f32));
-            for edge in (1..=depth).rev() {
-                let inset = px(if edge == 1 { 8. } else { 17. });
-                stack = stack.child(
-                    div()
-                        .absolute()
-                        .left(inset)
-                        .right(inset)
-                        .bottom(px(-6. * edge as f32))
-                        .h(px(14.))
-                        .rounded_b(px(9.))
-                        .bg(t
-                            .c("composer-bg")
-                            .opacity(if edge == 1 { 0.88 } else { 0.55 }))
-                        .shadow(shadow()),
-                );
-            }
-            let more = if t.zh {
-                format!("还有 {} 条", count - 1)
-            } else {
-                format!("{} more", count - 1)
-            };
-            let open = move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
-                this.sessions[session].queue.expanded = true;
-            };
-            let card = row()
-                .id("queue-card")
-                .group("queue-row")
-                .min_w_0()
-                .h(px(36.))
-                .rounded(px(10.))
-                .pl(px(9.))
-                .pr(px(5.))
-                .gap(px(8.))
-                .bg(t.c("composer-bg"))
-                .shadow(shadow())
-                .when(count > 1 && self.active == session, |d| {
-                    d.cursor_pointer()
-                        .role(gpui::Role::Button)
-                        .aria_label(format!("{} · {more}", first.text))
-                        .aria_expanded(false)
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.active == session {
-                                open(this, window, cx);
-                                cx.notify();
-                            }
-                        }))
-                })
-                .child(number(0, 18.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_color(t.c("composer-ink"))
-                        .child(first.text.clone()),
-                )
-                .when(
-                    count == 1 || width >= if queue.paused { 420. } else { 305. },
-                    |d| d.child(self.queue_actions(session, 0, cx)),
-                )
-                .when(queue.paused && width >= 380., |d| {
-                    d.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("composer-muted"))
-                            .child(t.tr("Paused", "已暂停")),
-                    )
-                })
-                .when(queue.paused, |d| d.child(self.queue_resume(session, cx)))
-                .when(count > 1, |d| {
-                    d.child(
-                        self.queue_control("queue-expand", more, session, open, cx)
-                            .h(px(22.))
-                            .rounded(px(6.))
-                            .aria_expanded(false)
-                            .bg(t.c("bg-selected"))
-                            .text_color(t.c("composer-ink"))
-                            .child(icon("ArrowUp01Icon", 12., t.c("composer-ink"))),
-                    )
-                });
-            return Some(tray.child(stack.child(card)).children(status_bars));
-        }
-
-        let compact = count > 5;
-        let mut rows = col()
-            .id("queue-rows")
-            .max_h(px(8. * 32.))
-            .overflow_y_scroll();
-        for (index, item) in queue.items.iter().enumerate() {
-            let card = row()
-                .id(("queued", index))
-                .group("queue-row")
-                .min_w_0()
-                .flex_shrink_0()
-                .py(px(if compact { 6. } else { 8. }))
-                .pl(px(8.))
-                .pr(px(6.))
-                .gap(px(10.))
-                .rounded(px(9.))
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .when(!compact, |d| d.items_start())
-                .child(number(index, 20.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_color(t.c("composer-ink"))
-                        .when(compact, |d| d.truncate())
-                        .when(!compact, |d| d.whitespace_normal().line_clamp(2))
-                        .child(item.text.clone()),
-                )
-                .child(
-                    row()
-                        .h(px(20.))
-                        .child(self.queue_actions(session, index, cx)),
-                );
-            rows = rows.child(card);
-        }
-        Some(
-            tray.child(self.queue_header(session, width, cx))
-                .child(
-                    col()
-                        .p(px(4.))
-                        .rounded(px(12.))
-                        .bg(t.c("composer-bg"))
-                        .shadow(shadow())
-                        .child(rows),
-                )
-                .children(status_bars),
-        )
+        let bars = self.queue_status_bars(session, width, cx);
+        (!bars.is_empty()).then(|| col().p(px(4.)).gap(px(2.)).min_w_0().children(bars))
     }
 }
 
@@ -951,14 +783,15 @@ mod tests {
     #[test]
     fn collapsed_stack_stops_growing_after_two_exposed_edges() {
         let mut queue = Queue::default();
-        assert_eq!(queue.collapsed_height(), 0.);
-        for (id, height) in [46., 52., 58., 58.].into_iter().enumerate() {
+        assert_eq!(queue.collapsed_height(1.), 0.);
+        for (id, height) in [32., 38., 44., 44.].into_iter().enumerate() {
             queue.items.push(Item {
                 entry: id.to_string(),
                 text: id.to_string(),
                 editable: true,
             });
-            assert_eq!(queue.collapsed_height(), height);
+            assert_eq!(queue.collapsed_height(1.), height);
+            assert_eq!(queue.collapsed_height(1.25), height + 8.);
         }
     }
 
