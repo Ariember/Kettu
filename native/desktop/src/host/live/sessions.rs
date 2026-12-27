@@ -1,5 +1,5 @@
 //! Saved rows retain their indices, drafts and panels across archive and restore.
-//! Only the host's catalog, summary events and verified write replies change them.
+//! Pending deletes hide rows until a host event or a verified reply settles their state.
 pub(crate) mod archive_undo;
 pub(crate) mod delete;
 
@@ -7,7 +7,7 @@ use super::{Slot, Status, Summary};
 use crate::{
     Page, Session, Theme, Workbench,
     sidebar::selection::{
-        PinScope, archive_waves_for_alone, descendant_indices, root_session_indices,
+        PinScope, archive_waves_for_alone, delete_trees, descendant_indices, root_session_indices,
         unselected_listed_subsession_count,
     },
 };
@@ -117,6 +117,7 @@ enum Change {
     },
     Delete {
         remove_worktree: DeleteWorktreeChoice,
+        descendants: Vec<usize>,
         batch: Rc<RefCell<BatchDeleteTracker>>,
     },
 }
@@ -270,9 +271,11 @@ impl Slot {
     }
 
     pub(crate) fn deleting(&self) -> bool {
-        self.change
-            .as_ref()
-            .is_some_and(|p| matches!(p.change, Change::Delete { .. }))
+        self.delete_token.is_some()
+            || self
+                .change
+                .as_ref()
+                .is_some_and(|p| matches!(p.change, Change::Delete { .. }))
     }
 
     pub(crate) fn changing(&self) -> bool {
@@ -367,7 +370,7 @@ impl Session {
     }
 
     pub(crate) fn session_available(&self) -> bool {
-        !self.archived && !self.live.unlisted
+        !self.archived && !self.live.unlisted && self.live.delete_token.is_none()
     }
 
     fn archive_busy(&self) -> bool {
@@ -408,7 +411,9 @@ impl Session {
                         self.host_info.status,
                         Some(Status::Starting | Status::Running | Status::AwaitingPermission)
                     )));
-        if !running && self.live.is_summary_busy() {
+        // The replica can finish a turn before the next summary arrives. Only
+        // the background flag describes work not covered by the live status.
+        if !running && self.live.summary_background {
             return Some(t.tr(
                 "Stop background work before deleting.",
                 "请先停止后台工作再删除。",
@@ -1059,9 +1064,9 @@ impl Workbench {
         }
         let roots = root_session_indices(&unique, &self.sessions);
         let primary_title = self.sessions[unique[0]].title.clone();
-        let descendant_count = roots
+        let descendant_count = delete_trees(&roots, &self.sessions)
             .iter()
-            .map(|&r| descendant_indices(r, &self.sessions).len())
+            .map(|(_, descendants)| descendants.len())
             .sum();
         let can_archive = unique.iter().all(|&id| {
             let row = &self.sessions[id];
@@ -1158,7 +1163,7 @@ impl Workbench {
             }
             return;
         }
-        self.execute_delete_roots(dialog.roots, dialog.worktree_choice, cx);
+        self.execute_delete_roots(dialog.roots, dialog.worktree_choice, window, cx);
     }
 
     pub(crate) fn archive_instead_of_delete(
@@ -1181,6 +1186,7 @@ impl Workbench {
         &mut self,
         roots: Vec<usize>,
         remove_worktree: DeleteWorktreeChoice,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if roots.is_empty() {
@@ -1189,7 +1195,8 @@ impl Workbench {
         }
         // Each request keeps its own batch alive, even when the next selection is confirmed.
         let batch = Rc::new(RefCell::new(BatchDeleteTracker::start(roots.len())));
-        for id in roots {
+        let mut visible = Vec::new();
+        for (id, descendants) in delete_trees(&roots, &self.sessions) {
             let sending = self.host.as_ref().is_some_and(|host| host.sending(id));
             let blocked = match self.sessions.get(id) {
                 Some(row) => self
@@ -1203,13 +1210,31 @@ impl Workbench {
             }
             let change = Change::Delete {
                 remove_worktree,
+                descendants: descendants.clone(),
                 batch: batch.clone(),
             };
             let failed = change.failed(self.theme);
             if !self.change_session(id, change, cx) {
                 batch.borrow_mut().record(Some(failed));
+                continue;
+            }
+            // Hide only dispatched trees. A summary may still update the underlying row.
+            let token = self.sessions[id].live.change.as_ref().unwrap().token;
+            for index in std::iter::once(id).chain(descendants) {
+                let row = &mut self.sessions[index];
+                row.live.delete_token = Some(token);
+                self.sidebar.scatter_deleted_row(index, row, self.theme, cx);
+                if self.active == index || self.split.contains(index) {
+                    visible.push(index);
+                }
             }
         }
+        let drawer = self.layout.drawer;
+        visible.sort_by_key(|&index| index == self.active);
+        for index in visible {
+            self.navigate_from_removed_session(index, window, cx);
+        }
+        self.layout.drawer = drawer;
         let batch = batch.borrow();
         if batch.completed == batch.total {
             self.notice(batch.summary_message(self.theme), cx);
@@ -1748,6 +1773,7 @@ impl Workbench {
         }
         for row in &mut self.sessions {
             row.live.change = None;
+            row.live.delete_token = None;
             row.live.handle = None;
         }
     }
@@ -1884,7 +1910,9 @@ impl Workbench {
         row.live.parent_id = None;
         // A session.removed push can precede the write reply. Only the tokened reply
         // settles this request and its batch, including any subsequent cleanup failure.
-        if !row.live.deleting() {
+        if let Some(pending) = &row.live.change
+            && !matches!(pending.change, Change::Delete { .. })
+        {
             row.live.change = None;
         }
         row.live.permissions = 0;
@@ -2114,7 +2142,7 @@ impl Workbench {
         if id == 0
             && let Some(request) = live.archives.delete_flow.take_inspection(token)
         {
-            self.receive_delete_inspect(request, result, cx);
+            self.receive_delete_inspect(request, result, window, cx);
             return;
         }
         if id == 0 && live.archives.pending == Some(token) {
@@ -2144,8 +2172,24 @@ impl Workbench {
         let Some(change) = self.sessions[target_row].live.take_change(token) else {
             return;
         };
-        if let Change::Delete { batch, .. } = change {
+        if let Change::Delete {
+            batch, descendants, ..
+        } = change
+        {
             self.receive_delete_result(target_row, batch, result, window, cx);
+            // Only release the rows hidden by this request. A removal push may
+            // have already cleared the parent links or permanently unlisted them.
+            let mut restored = false;
+            for index in std::iter::once(target_row).chain(descendants) {
+                let row = &mut self.sessions[index];
+                if row.live.delete_token == Some(token) {
+                    row.live.delete_token = None;
+                    restored |= row.session_available();
+                }
+            }
+            if restored {
+                self.sync_live_sessions(cx);
+            }
             return;
         }
         let id = target_row;
@@ -2365,6 +2409,7 @@ impl Workbench {
         &mut self,
         request: DeleteRequest,
         result: Result<Value, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut dialog = request.dialog;
@@ -2386,7 +2431,7 @@ impl Workbench {
 
         if request.quick && parsed.as_ref().is_some_and(can_delete_at_once) {
             self.clear_session_selection(cx);
-            self.execute_delete_roots(dialog.roots, DeleteWorktreeChoice::None, cx);
+            self.execute_delete_roots(dialog.roots, DeleteWorktreeChoice::None, window, cx);
             return;
         }
         if let Some(reply) = parsed {
@@ -2411,8 +2456,10 @@ impl Workbench {
         ids.dedup();
         ids.sort_by_key(|&id| id == self.active);
         for &id in &ids {
-            self.sidebar
-                .scatter_deleted_row(id, &self.sessions[id], self.theme, cx);
+            if self.sessions[id].live.delete_token.is_none() {
+                self.sidebar
+                    .scatter_deleted_row(id, &self.sessions[id], self.theme, cx);
+            }
             self.mark_session_missing(id);
         }
         // Restoring a draft for the active chat normally closes the narrow drawer.
@@ -2462,6 +2509,9 @@ impl Workbench {
                     );
                 }
                 self.remove_deleted_rows(affected, window, cx);
+                if reply.already_gone {
+                    batch.borrow_mut().already_gone += 1;
+                }
                 None
             }
             Err(_) if self.sessions[id].live.is_unlisted() => Some(t.tr(
@@ -2486,7 +2536,6 @@ impl Workbench {
                     ),
                     _ => t.tr("Could not delete the session.", "未能删除会话。"),
                 };
-                self.sync_live_sessions(cx);
                 Some(message)
             }
         };
@@ -3017,6 +3066,16 @@ mod tests {
         row.apply_summary(summary(json!({"status": "running"})), "Untitled");
         assert!(row.delete_blocker(false, en).is_some());
 
+        // The current thread has stopped, but its last summary still says running.
+        row.live.synced = true;
+        row.running = false;
+        row.host_info.status = Some(Status::Ready);
+        assert!(row.live.is_summary_busy());
+        assert_eq!(row.delete_blocker(false, en), None);
+        row.apply_summary(summary(json!({"background":true})), "Untitled");
+        assert!(row.delete_blocker(false, en).is_some());
+        row.live.synced = false;
+
         row.apply_summary(
             summary(json!({"status": "closed", "archivedAt": 10})),
             "Untitled",
@@ -3028,6 +3087,7 @@ mod tests {
         assert!(row.session_available());
         let del_plain = Change::Delete {
             remove_worktree: DeleteWorktreeChoice::None,
+            descendants: Vec::new(),
             batch: Default::default(),
         };
         assert_eq!(
@@ -3036,6 +3096,7 @@ mod tests {
         );
         let del_wt = Change::Delete {
             remove_worktree: DeleteWorktreeChoice::DeleteBranch,
+            descendants: Vec::new(),
             batch: Default::default(),
         };
         assert_eq!(

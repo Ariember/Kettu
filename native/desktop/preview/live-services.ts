@@ -882,7 +882,10 @@ export class LiveServices {
     const providerBridgeInstall =
       service === 'providerBridge' && (ownAction === 'install' || ownAction === 'ensure')
     const hostingPresence = service === 'hosting' && ownAction === 'presence'
+    // A deletion can wait for the agent to close a thread. Keep writes ordered,
+    // but allow the next read-only confirmation to open while it finishes.
     const key =
+      (service === 'sessions' && ownAction === 'inspectDelete') ||
       archiveCancel ||
       decisionAnswer ||
       pluginEvent ||

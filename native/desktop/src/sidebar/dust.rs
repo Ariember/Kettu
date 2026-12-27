@@ -1,4 +1,4 @@
-//! Keep only paint data for a confirmed removal. The host row is already unavailable.
+//! Keep only paint data while a pending or confirmed deletion hides a row.
 use super::{Metrics, SidebarState, Theme};
 use crate::Session;
 use gpui::{
@@ -75,7 +75,7 @@ impl Dust {
                 || burst.age(now) >= END_MS
                 || !sessions
                     .get(burst.id)
-                    .is_some_and(|row| row.live.is_unlisted())
+                    .is_some_and(|row| row.live.is_unlisted() || row.live.deleting())
             {
                 return false;
             }

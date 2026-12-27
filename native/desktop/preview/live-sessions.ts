@@ -1030,13 +1030,21 @@ export class SessionsService {
     return { action: 'list', page, sessions, more: result.nextCursor !== null }
   }
 
-  private async read(entry: Entry, allowArchivedParent = false): Promise<SessionSummary> {
+  private async read(entry: Entry): Promise<SessionSummary> {
+    const summary = await this.lookup(entry, false)
+    if (!summary) throw new PreviewError('not_found')
+    return summary
+  }
+
+  private async lookup(entry: Entry, allowArchivedParent: boolean): Promise<SessionSummary | null> {
     const known = entry.summary
     const { summary, related } = await this.ctx.port.request('sessions.summary', {
       sessionId: known.id,
     })
-    if (!summary || this.ctx.sessionDirectory.get(known.id)?.handle !== known.handle)
+    if (this.ctx.sessionDirectory.get(known.id)?.handle !== known.handle)
       throw new PreviewError('not_found')
+    if (summary === null) return null
+    if (!summary) throw new PreviewError('request_failed')
     if (
       !sameSessionAgent(entry, summary) ||
       (!allowArchivedParent && related?.some((parent) => parent.archivedAt != null))
@@ -1254,16 +1262,25 @@ export class SessionsService {
     }
   }
 
-  private async deleteSession(
-    entry: Entry,
-    removeWorktree: DeleteWorktreeChoice = 'none',
-  ): Promise<{ action: 'delete'; key: string; deleted: string[]; worktreeRemoved: boolean }> {
-    const before = await this.read(entry, true)
-    const sessionId = before.id
+  private async deleteSession(entry: Entry, removeWorktree: DeleteWorktreeChoice = 'none') {
+    const sessionId = entry.summary.id
+    let worktreeRemoved = false
+    const alreadyGone = () => {
+      // Missing only on this host. It said nothing about the cached children.
+      this.ctx.sessionDirectory.remove(sessionId)
+      return {
+        action: 'delete' as const,
+        key: sessionId,
+        deleted: [sessionId],
+        worktreeRemoved,
+        alreadyGone: true,
+      }
+    }
+    const before = await this.lookup(entry, true)
+    if (!before) return alreadyGone()
     if (before.archivedAt == null && busy(liveSummary(before))) {
       throw new PreviewError('session_busy')
     }
-    let worktreeRemoved = false
     if (
       (removeWorktree === 'keep_branch' || removeWorktree === 'delete_branch') &&
       before.parentId === null &&
@@ -1294,7 +1311,16 @@ export class SessionsService {
       }
     }
     const affected = [sessionId, ...this.ctx.sessionDirectory.descendantIds(sessionId, true)]
-    await this.ctx.port.request('sessions.delete', { sessionId })
+    try {
+      await this.ctx.port.request('sessions.delete', { sessionId })
+    } catch (error) {
+      // A missing resource (for instance an agent thread) need not mean the
+      // session itself is gone. Verify the same handle with its owning host.
+      if (portErrorCode(error) === 'not_found' && !(await this.lookup(entry, true))) {
+        return alreadyGone()
+      }
+      throw error
+    }
     for (const key of affected) {
       this.ctx.sessionDirectory.remove(key)
     }

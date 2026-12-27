@@ -120,7 +120,19 @@ pub(crate) fn descendant_indices(root: usize, sessions: &[Session]) -> Vec<usize
     if !root_row.session_available() || root_row.live.is_unlisted() {
         return Vec::new();
     }
+    descendants_in(root, &build_children_index(sessions))
+}
+
+/// Build the hierarchy once for a batch of disjoint deletion roots.
+pub(crate) fn delete_trees(roots: &[usize], sessions: &[Session]) -> Vec<(usize, Vec<usize>)> {
     let children = build_children_index(sessions);
+    roots
+        .iter()
+        .map(|&root| (root, descendants_in(root, &children)))
+        .collect()
+}
+
+fn descendants_in(root: usize, children: &HashMap<usize, Vec<usize>>) -> Vec<usize> {
     let mut seen = HashSet::from([root]);
     let mut queue = VecDeque::from([root]);
     let mut out = Vec::new();

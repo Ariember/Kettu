@@ -112,6 +112,8 @@ pub(crate) struct DeleteReply {
     pub key: String,
     #[serde(default)]
     pub deleted: Vec<String>,
+    #[serde(default)]
+    pub already_gone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,11 +204,13 @@ pub(crate) fn validate_delete_reply(reply: &DeleteReply, expected_key: &str) -> 
     reply.action == "delete"
         && !expected_key.is_empty()
         && reply.key == expected_key
+        && (!reply.already_gone || reply.deleted == [expected_key])
         && (reply.deleted.is_empty() || reply.deleted.iter().any(|k| k == expected_key))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BatchDeleteTracker {
+    pub already_gone: usize,
     pub total: usize,
     pub completed: usize,
     pub succeeded: usize,
@@ -217,6 +221,7 @@ pub(crate) struct BatchDeleteTracker {
 impl BatchDeleteTracker {
     pub(crate) fn start(total: usize) -> Self {
         Self {
+            already_gone: 0,
             total,
             completed: 0,
             succeeded: 0,
@@ -237,6 +242,27 @@ impl BatchDeleteTracker {
     }
 
     pub(crate) fn summary_message(&self, t: Theme) -> String {
+        if self.already_gone > 0 {
+            if self.total == 1 {
+                return t
+                    .tr("Session was already gone.", "该会话已不存在。")
+                    .to_owned();
+            }
+            let deleted = self.succeeded - self.already_gone;
+            let mut message = if t.zh {
+                format!(
+                    "已删除 {deleted} 个会话，另有 {} 个已不存在。",
+                    self.already_gone
+                )
+            } else {
+                format!("{deleted} deleted, {} already gone.", self.already_gone)
+            };
+            if let Some(reason) = self.last_error {
+                message.push(' ');
+                message.push_str(reason);
+            }
+            return message;
+        }
         if self.failed == 0 {
             if self.succeeded <= 1 {
                 t.tr("Session deleted.", "已删除会话。").to_owned()
@@ -509,6 +535,16 @@ mod tests {
         assert_eq!(partial.summary_message(en), "Deleted 2 of 3 sessions: Busy");
         assert_eq!(partial.summary_message(zh), "已删除 2/3 个会话：Busy");
 
+        let mut mixed = BatchDeleteTracker::start(2);
+        mixed.already_gone = 1;
+        assert!(!mixed.record(None));
+        assert!(mixed.record(None));
+        assert_eq!(mixed.summary_message(en), "1 deleted, 1 already gone.");
+        assert_eq!(
+            mixed.summary_message(zh),
+            "已删除 1 个会话，另有 1 个已不存在。"
+        );
+
         let mut restored = BatchRestoreTracker::start(2);
         assert!(!restored.record(None));
         assert!(restored.record(None));
@@ -534,6 +570,7 @@ mod tests {
             action: "delete".into(),
             key: "sess-1".into(),
             deleted: vec!["sess-1".into(), "child-1".into()],
+            already_gone: false,
         };
         assert!(validate_delete_reply(&ok, "sess-1"));
         assert!(!validate_delete_reply(&ok, "sess-2"));
@@ -544,5 +581,13 @@ mod tests {
             ..ok.clone()
         };
         assert!(!validate_delete_reply(&wrong_action, "sess-1"));
+
+        let mut gone = DeleteReply {
+            already_gone: true,
+            ..ok
+        };
+        assert!(!validate_delete_reply(&gone, "sess-1"));
+        gone.deleted.pop();
+        assert!(validate_delete_reply(&gone, "sess-1"));
     }
 }

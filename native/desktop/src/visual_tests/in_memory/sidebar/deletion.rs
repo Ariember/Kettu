@@ -106,23 +106,6 @@ fn delete_from_menu_waits_for_inspection_and_plays_once_after_confirmation() {
         h.window.simulate_keystroke("enter");
         inspect(&mut h, &commands);
         h.read(|app, _| assert!(!app.session_delete_dialog().unwrap().inspecting));
-        let confirm = bounds("delete-dialog-confirm").unwrap().center();
-        h.window.simulate_mouse_move(confirm);
-        h.window.simulate_click(confirm, MouseButton::Left);
-        h.draw();
-        let (row_id, token, data) = request(&commands, "delete");
-        assert_eq!(row_id, id);
-        assert_eq!(data, json!({"action":"delete","handle":"first"}));
-        h.read(|app, _| {
-            assert!(app.sessions[id].session_available());
-            assert!(app.sessions[id].live.deleting());
-            assert!(!app.layout.narrow || app.layout.drawer);
-        });
-        assert!(
-            bounds(&target).is_ok(),
-            "waiting for removal at {width}, zh={zh}, dark={dark}"
-        );
-        assert!(bounds(&dust).is_err());
         let motion = zh == dark;
         if motion {
             h.update(|app, _, cx| {
@@ -134,6 +117,27 @@ fn delete_from_menu_waits_for_inspection_and_plays_once_after_confirmation() {
             });
             h.draw();
         }
+        let confirm = bounds("delete-dialog-confirm").unwrap().center();
+        h.window.simulate_mouse_move(confirm);
+        h.window.simulate_click(confirm, MouseButton::Left);
+        h.draw();
+        let (row_id, token, data) = request(&commands, "delete");
+        assert_eq!(row_id, id);
+        assert_eq!(data, json!({"action":"delete","handle":"first"}));
+        h.read(|app, _| {
+            assert!(!app.sessions[id].session_available());
+            assert!(app.sessions[id].live.deleting());
+            assert!(!app.sessions[id].live.is_unlisted());
+            assert_eq!(app.sessions[id].live.live_handle(), Some("first"));
+            assert_ne!(app.active, id);
+            assert!(!app.layout.narrow || app.layout.drawer);
+        });
+        assert!(
+            bounds(&target).is_err(),
+            "still visible before host confirmation at {width}, zh={zh}, dark={dark}"
+        );
+        assert_eq!(bounds(&dust).is_ok(), motion);
+        h.app.advance_clock(Duration::from_millis(200));
         removed(&mut h, "first");
         assert!(bounds(&target).is_err());
         assert_eq!(bounds(&dust).is_ok(), motion);
@@ -158,11 +162,83 @@ fn delete_from_menu_waits_for_inspection_and_plays_once_after_confirmation() {
             );
         });
         removed(&mut h, "first");
-        h.app.advance_clock(Duration::from_millis(530));
+        h.app.advance_clock(Duration::from_millis(330));
         h.update(|_, _, cx| cx.notify());
         h.draw();
         assert!(bounds(&dust).is_err() && bounds(&target).is_err());
     }
+}
+
+#[test]
+fn pending_tree_keeps_drafts_and_only_restores_rows_still_on_the_host() {
+    let (mut h, commands, [parent, child, other]) = setup(false, true, 1280., 840.);
+    h.update(|app, window, cx| {
+        app.sessions[child]
+            .live
+            .bind_test_hierarchy("second", Some("first"), false);
+        app.sessions[child].draft = "keep me".into();
+        app.request_delete_sessions(vec![parent], false, window, cx);
+    });
+    let (id, token, data) = request(&commands, "inspectDelete");
+    reply(
+        &mut h,
+        id,
+        token,
+        json!({"action":"inspectDelete","handles":data["handles"],"rootHandles":data["handles"],
+            "descendantCount":1,"folders":[],"runningWork":{"items":[]},"worktrees":[]}),
+    );
+    h.update(|app, window, cx| app.confirm_session_delete(window, cx));
+    let (_, token, _) = request(&commands, "delete");
+    h.update(|app, window, cx| {
+        assert!(!app.sessions[parent].session_available());
+        assert!(!app.sessions[child].session_available());
+        assert_eq!(app.sessions[child].live.parent_key(), Some("first"));
+        app.open_session(other, window, cx);
+    });
+    reply(
+        &mut h,
+        parent,
+        token,
+        json!({"action":"delete","key":"first","deleted":["first"],"alreadyGone":true}),
+    );
+    h.read(|app, _| {
+        assert!(app.sessions[parent].live.is_unlisted());
+        assert!(app.sessions[child].session_available());
+        assert_eq!(app.sessions[child].live.parent_key(), None);
+        assert_eq!(app.sessions[child].draft, "keep me");
+        assert_eq!(app.active, other);
+        assert_eq!(app.toasts.message(), Some("Session was already gone."));
+    });
+}
+
+#[test]
+fn pending_delete_rolls_back_on_disconnect_but_never_revives_a_confirmed_removal() {
+    let (mut h, commands, [a, b, ..]) = setup(false, false, 1280., 840.);
+    h.update(|app, window, cx| app.request_delete_sessions(vec![a, b], true, window, cx));
+    inspect(&mut h, &commands);
+    let (_, ta, _) = request(&commands, "delete");
+    let (_, tb, _) = request(&commands, "delete");
+    removed(&mut h, "first");
+    h.update(|app, window, cx| {
+        app.fixture_update(
+            json!({"op":"service","service":"sessions","id":a,"token":ta,"error":"request_failed"}),
+            window,
+            cx,
+        );
+        assert!(app.sessions[a].live.is_unlisted());
+        assert!(!app.sessions[b].session_available());
+        app.disconnect_sessions();
+        assert!(!app.sessions[a].session_available());
+        assert!(app.sessions[b].session_available());
+        assert!(!app.sessions[b].live.deleting());
+    });
+    reply(
+        &mut h,
+        b,
+        tb,
+        json!({"action":"delete","key":"second","deleted":["second"]}),
+    );
+    h.read(|app, _| assert!(app.sessions[b].session_available()));
 }
 
 #[test]
@@ -208,6 +284,11 @@ fn delete_batches_report_independently_and_keep_the_failed_row_for_retry() {
     let (_, tb, _) = request(&commands, "delete");
     launch(&mut h, vec![c]);
     let (_, tc, _) = request(&commands, "delete");
+    h.read(|app, _| {
+        for id in [a, b, c] {
+            assert!(!app.sessions[id].session_available());
+        }
+    });
     removed(&mut h, "first");
     reply(
         &mut h,
@@ -221,7 +302,10 @@ fn delete_batches_report_independently_and_keep_the_failed_row_for_retry() {
         tc,
         json!({"action":"delete","key":"third","deleted":["third"]}),
     );
-    h.read(|app, _| assert_eq!(app.toasts.message(), Some("Session deleted.")));
+    h.read(|app, _| {
+        assert_eq!(app.toasts.message(), Some("Session deleted."));
+        assert!(!app.sessions[b].session_available());
+    });
     h.update(|app, window, cx| {
         app.fixture_update(
             json!({"op":"service","service":"sessions","id":b,
@@ -236,6 +320,8 @@ fn delete_batches_report_independently_and_keep_the_failed_row_for_retry() {
             Some("Deleted 1 of 2 sessions: Stop the running session before deleting.")
         );
     });
+    h.draw();
+    assert!(bounds(&format!("sidebar-session-{b}")).is_ok());
     launch(&mut h, vec![b]);
     let (_, retry, _) = request(&commands, "delete");
     reply(

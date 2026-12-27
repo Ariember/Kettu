@@ -73,6 +73,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   let worktreeInspectHandler
   let worktreeRemoveHandler
   let deleteError
+  let beforeDelete
   let beforeOpen
   const port = {
     async request(method, data) {
@@ -132,6 +133,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
             worktree: record.worktree ? { ...record.worktree, state: 'removed' } : undefined,
           }
         case 'sessions.delete': {
+          await beforeDelete?.()
           if (deleteError) throw deleteError
           const toDelete = new Set([data.sessionId])
           let grew = true
@@ -1197,6 +1199,8 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     pinnedAt: null,
     worktree: undefined,
   }
+  const stale = { ...delClean, id: 'stale' }
+  const staleChild = { ...delClean, id: 'stale-child', parentId: stale.id }
   const delArchived = {
     ...saved,
     id: 'del-archived',
@@ -1208,6 +1212,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     worktree: undefined,
   }
   records.splice(0, records.length, delParent, delChild, delClean, delBusy, delArchived)
+  records.push(stale, staleChild)
   projects = [project]
   archivedPage = undefined
   work = []
@@ -1408,10 +1413,52 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   // Archived sessions can be deleted directly using handle from archived page (id = 0).
   const archivedList = (await invoke({ action: 'list', page: 0 }, 0)).data
   const archivedHandle = archivedList.sessions.find((s) => s.id === 'del-archived').handle
-  const deletedArch = (await invoke({ action: 'delete', handle: archivedHandle }, 0)).data
+  // A slow deletion must not block another session's read-only checks.
+  beforeDelete = () => new Promise((resolve) => (release = resolve))
+  service({ action: 'delete', handle: archivedHandle }, 0)
+  const archiveToken = token
+  await setImmediate()
+  service({ action: 'inspectDelete', handles: [handleOf(stale.id)] }, 0)
+  await setImmediate()
+  const inspection = frames.find((frame) => frame.token === token)
+  release()
+  await client.drain()
+  beforeDelete = undefined
+  assert.equal(inspection?.data?.action, 'inspectDelete')
+  const deletedArch = frames.find((frame) => frame.token === archiveToken).data
   assert.equal(deletedArch.key, 'del-archived')
   assert.deepEqual(deletedArch.deleted, ['del-archived'])
   assert.equal((await invoke({ action: 'restore', handle: archivedHandle }, 0)).error, 'not_found')
+
+  // A missing resource is not necessarily a missing session.
+  const staleRequest = { action: 'delete', handle: handleOf(stale.id) }
+  deleteError = makePortError(PortError, 'not_found', hidden)
+  assert.equal((await invoke(staleRequest, 15)).error, 'not_found')
+  deleteError = undefined
+  const writes = params('sessions.delete').length
+  lookup = {}
+  assert.ok((await invoke(staleRequest, 15)).error)
+  lookup = { summary: null }
+  const gone = (await invoke(staleRequest, 15)).data
+  assert.deepEqual(gone.deleted, [stale.id])
+  assert.equal(gone.alreadyGone, true)
+  assert.equal(params('sessions.delete').length, writes)
+  lookup = undefined
+  assert.equal((await invoke(staleRequest, 15)).error, 'not_found')
+  const surviving = await invoke({ action: 'inspectDelete', handles: [handleOf(staleChild.id)] }, 0)
+  assert.equal(surviving.data.descendantCount, 0)
+
+  // Another device can remove the session between the lookup and the write.
+  beforeDelete = () => {
+    lookup = { summary: null }
+  }
+  deleteError = makePortError(PortError, 'not_found', hidden)
+  const raced = await invoke({ action: 'delete', handle: handleOf(staleChild.id) }, 16)
+  assert.equal(raced.data.alreadyGone, true)
+  assert.deepEqual(raced.data.deleted, [staleChild.id])
+  beforeDelete = undefined
+  deleteError = undefined
+  lookup = undefined
 
   await client.close()
 

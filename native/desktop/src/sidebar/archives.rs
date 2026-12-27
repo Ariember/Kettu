@@ -275,7 +275,13 @@ impl Workbench {
                     )
                 }),
         );
-        if pending || failed || archives.ids.is_empty() {
+        let mut visible = archives
+            .ids
+            .iter()
+            .copied()
+            .filter(|&id| !self.sessions[id].live.deleting())
+            .peekable();
+        if pending || failed || visible.peek().is_none() {
             let message = if pending {
                 t.tr("Loading archived sessions…", "正在载入已归档会话…")
             } else if failed {
@@ -319,16 +325,13 @@ impl Workbench {
         }
 
         let can_mutate = self.services_ready();
-        for &id in &archives.ids {
+        for id in visible {
             let session = &self.sessions[id];
             let title = session.title.clone();
             let project = project_display_name(live.project_name(&session.project), t).to_owned();
-            let deleting = session.live.deleting();
             let saving = session.live.changing();
             let disabled = saving || !can_mutate;
-            let action = if deleting {
-                t.tr("Deleting…", "正在删除…")
-            } else if saving {
+            let action = if saving {
                 t.tr("Restoring…", "正在恢复…")
             } else {
                 t.tr("Restore and open", "恢复并打开")
@@ -404,11 +407,7 @@ impl Workbench {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(11.5))
-                                    .text_color(t.c(if deleting {
-                                        "danger"
-                                    } else {
-                                        "shell-accent"
-                                    }))
+                                    .text_color(t.c("shell-accent"))
                                     .child(if saving {
                                         action
                                     } else {

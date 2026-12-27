@@ -294,7 +294,10 @@ pub(crate) struct Slot {
     child: bool,
     parent_id: Option<String>,
     summary_busy: bool,
+    summary_background: bool,
     unlisted: bool,
+    // Visibility only. Keep the handle, draft and parent links until the host confirms.
+    delete_token: Option<u32>,
     summary_cache: crate::session::SummaryCache,
     prs: Vec<crate::sidebar::rows::SessionPullRequest>,
     change: Option<sessions::Pending>,
@@ -392,6 +395,7 @@ impl Slot {
         self.error = None;
         self.handle = None;
         self.change = None;
+        self.delete_token = None;
     }
 
     pub(super) fn accept(&mut self, epoch: Option<u32>, from: usize) -> Result<bool, &'static str> {
@@ -448,6 +452,7 @@ impl Session {
             parent_id
         };
         self.live.child = summary.child || self.live.parent_id.is_some();
+        self.live.summary_background = summary.background;
         self.live.summary_busy = summary.background
             || summary.permission_count > 0
             || matches!(
@@ -514,6 +519,9 @@ impl Session {
     }
 
     pub(crate) fn live_blocker(&self) -> Option<&str> {
+        if self.live.delete_token.is_some() && !self.live.unlisted {
+            return Some("deleting");
+        }
         if !self.session_available() {
             return Some("not_found");
         }

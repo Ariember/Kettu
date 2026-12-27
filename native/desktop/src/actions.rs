@@ -808,15 +808,31 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let place = self.place();
-        let fallback_project = self.leave_project_for(index);
-        let was_active = self.active == index;
         self.session_controls.drop_session(index);
         self.session_browser.drop_row(index);
         self.thread_insights.drop_session(index);
         self.composer.clear_session_quotes(self.active, index);
         self.dismiss_unapplied_turn_undo_for(index, cx);
         self.cancel_live_review_html_for_row(index, cx);
+        self.navigate_from_removed_session(index, window, cx);
+        self.history.remove_session(index);
+        self.history.reset_cursor();
+        self.sync_live_sessions(cx);
+        self.sync_session_browser_focus(cx);
+        self.schedule_live_draft_load(self.active, cx);
+        cx.notify();
+    }
+
+    // A pending delete can move the view, but only a confirmed removal may drop its state.
+    pub(crate) fn navigate_from_removed_session(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = self.place();
+        let fallback_project = self.leave_project_for(index);
+        let was_active = self.active == index;
         if self.split.contains(index) {
             // Removing a pane is not a new visit. Keep the forward stack and
             // the page the user navigated to while the host was working.
@@ -860,12 +876,6 @@ impl Workbench {
         {
             self.dismiss(window, cx);
         }
-        self.history.remove_session(index);
-        self.history.reset_cursor();
-        self.sync_live_sessions(cx);
-        self.sync_session_browser_focus(cx);
-        self.schedule_live_draft_load(self.active, cx);
-        cx.notify();
     }
 
     pub(crate) fn submit(
