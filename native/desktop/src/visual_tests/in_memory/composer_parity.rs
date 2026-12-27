@@ -1,7 +1,48 @@
 use super::{CASES, Harness, bounds};
-use crate::{Message, queue::Item};
+use crate::{Message, Session, queue::Item};
 use gpui::{MouseButton, ScrollDelta, ScrollEvent, point, px};
 use std::time::Duration;
+
+#[test]
+fn project_search_wraps_from_recent_to_the_first_sidebar_pin() {
+    let mut h = Harness::new(true, false, 720., 660., vec![]);
+    h.update(|app, window, cx| {
+        for id in 0..12 {
+            app.sessions.push(Session::new(
+                format!("fixture-{id}"),
+                "Review",
+                "CodexMark",
+                vec![Message::User("Review".into())],
+            ));
+        }
+        app.sidebar.pinned_projects = vec!["fixture-5".into(), "fixture-2".into()];
+        app.composer.set_value("Draft".into(), window, cx);
+        app.composer.focus(window, cx);
+        cx.notify();
+    });
+    h.draw();
+    let trigger = bounds("composer-tray-project-new").unwrap().center();
+    h.window.simulate_mouse_move(trigger);
+    h.window.simulate_click(trigger, MouseButton::Left);
+    h.draw();
+    h.window.simulate_input("fixture");
+    h.draw();
+    let pin = bounds("composer-project-highlight").unwrap();
+    h.window.simulate_keystroke("up");
+    h.draw();
+    h.draw();
+    assert!(bounds("composer-project-highlight").unwrap().top() > pin.bottom());
+    h.window.simulate_keystroke("down");
+    h.draw();
+    assert_eq!(bounds("composer-project-highlight").unwrap(), pin);
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    h.update(|app, window, cx| {
+        assert_eq!(app.sessions[0].project, "fixture-5");
+        assert_eq!(app.composer.value(cx), "Draft");
+        assert!(app.composer.editor_focused(window, cx));
+    });
+}
 
 fn queued_session(zh: bool, dark: bool, width: f32, height: f32) -> Harness {
     let mut h = Harness::new(

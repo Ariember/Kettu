@@ -23,6 +23,7 @@ mod motion;
 mod panes;
 mod place;
 pub(crate) mod plugin_actions;
+mod projects;
 mod resize;
 mod send;
 pub(crate) mod stash;
@@ -400,6 +401,7 @@ struct ProjectChoice {
     key: String,
     label: String,
     git: bool,
+    pinned_at: Option<u64>,
 }
 
 fn project_folder_mark(git: bool, t: Theme) -> Div {
@@ -914,6 +916,7 @@ pub(crate) struct Composer {
     project_search: Entity<InputState>,
     project_search_reset: bool,
     project_highlight: Option<String>,
+    pinned_project_scroll: gpui::UniformListScrollHandle,
     project_scroll: gpui::UniformListScrollHandle,
     artifact_search: Entity<InputState>,
     artifact_search_reset: bool,
@@ -1015,6 +1018,9 @@ impl Composer {
                 InputEvent::Change if this.composer.open_menu == Some(ComposerMenu::Project) => {
                     this.composer.project_highlight = None;
                     this.composer
+                        .pinned_project_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    this.composer
                         .project_scroll
                         .scroll_to_item(0, gpui::ScrollStrategy::Top);
                     cx.notify();
@@ -1052,6 +1058,7 @@ impl Composer {
             project_search,
             project_search_reset: false,
             project_highlight: None,
+            pinned_project_scroll: gpui::UniformListScrollHandle::new(),
             project_scroll: gpui::UniformListScrollHandle::new(),
             artifact_search,
             artifact_search_reset: false,
@@ -1418,18 +1425,25 @@ impl Workbench {
 
     fn project_choices(&self) -> Vec<ProjectChoice> {
         if let Some(live) = &self.live {
-            return live
+            let mut projects: Vec<_> = live
                 .projects
                 .iter()
-                .filter(|p| !p.missing)
+                .filter(|p| !p.missing && !p.path.trim().is_empty())
                 .map(|p| ProjectChoice {
                     key: p.path.clone(),
                     label: p.name.clone(),
                     git: p.git,
+                    pinned_at: p.pinned_at(),
                 })
                 .collect();
+            projects::order(
+                &mut projects,
+                &self.sidebar.projects.meta.no_project.pinned_project_order,
+            );
+            return projects;
         }
         let mut out: Vec<ProjectChoice> = Vec::new();
+        let pins = &self.sidebar.pinned_projects;
         for session in &self.sessions {
             if !session.project.is_empty() && !out.iter().any(|p| p.key == session.project) {
                 let git = self
@@ -1442,6 +1456,10 @@ impl Workbench {
                     key: session.project.clone(),
                     label: session.project.clone(),
                     git,
+                    pinned_at: pins
+                        .iter()
+                        .position(|key| key == &session.project)
+                        .map(|i| i as u64),
                 });
             }
         }
@@ -1451,9 +1469,14 @@ impl Workbench {
                     key: local.name.clone(),
                     label: local.name.clone(),
                     git: local.git,
+                    pinned_at: pins
+                        .iter()
+                        .position(|key| key == &local.name)
+                        .map(|i| i as u64),
                 });
             }
         }
+        projects::order(&mut out, pins);
         out
     }
 
@@ -1482,6 +1505,7 @@ impl Workbench {
         }
         self.composer.project_search_reset = false;
         self.composer.project_highlight = None;
+        self.composer.pinned_project_scroll = gpui::UniformListScrollHandle::new();
         self.composer.project_scroll = gpui::UniformListScrollHandle::new();
         let placeholder = self.theme.tr("Search projects…", "搜索项目…");
         self.composer.project_search.update(cx, |state, cx| {
@@ -1555,9 +1579,16 @@ impl Workbench {
             _ => projects.len() - 1,
         };
         self.composer.project_highlight = Some(projects[next].key.clone());
-        self.composer
-            .project_scroll
-            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        let pinned = projects.partition_point(|project| project.pinned_at.is_some());
+        if next < pinned {
+            self.composer
+                .pinned_project_scroll
+                .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        } else {
+            self.composer
+                .project_scroll
+                .scroll_to_item(next - pinned, gpui::ScrollStrategy::Nearest);
+        }
         cx.notify();
         true
     }
@@ -3569,7 +3600,9 @@ impl Workbench {
             .map_or("", |s| s.project.as_str())
             .to_owned();
         let query = self.composer.project_search.read(cx).text().to_string();
-        let projects = filter_project_choices(self.project_choices(), &query);
+        let all = self.project_choices();
+        let hints = std::rc::Rc::new(projects::name_hints(&all));
+        let mut projects = filter_project_choices(all, &query);
         let pop_w = (width - 16.).clamp(240., 296.);
         let no_project_selected = current.is_empty();
         let open_shortcut = self.settings.shortcuts.label("openProject");
@@ -3656,78 +3689,140 @@ impl Workbench {
             );
         } else {
             let row_height = 32. * t.ui_scale() + 2.;
-            let height = (projects.len() as f32 * row_height).min(280.);
             let highlighted = self
                 .composer
                 .project_highlight
                 .as_ref()
                 .or_else(|| (!query.trim().is_empty()).then(|| &projects[0].key))
-                .and_then(|key| projects.iter().position(|project| &project.key == key));
-            let list = gpui::uniform_list(
-                "composer-projects",
-                projects.len(),
-                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .map(|idx| {
-                            let project = &projects[idx];
-                            let selected = project.key == current;
-                            let chosen = project.key.clone();
-                            let tip = project.key.clone();
-                            let active = highlighted == Some(idx);
-                            let item = row()
-                                .when(active, |d| test_target(d, "composer-project-highlight"))
-                                .id(("composer-proj-item", idx))
-                                .h(px(row_height - 2.))
-                                .w_full()
-                                .px(px(8.))
-                                .gap(px(10.))
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .role(Role::Button)
-                                .aria_label(project.label.clone())
-                                .aria_selected(selected)
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
-                                })
-                                .when(selected, |d| d.bg(t.c("bg-selected")))
-                                .when(active, |d| d.bg(t.c("bg-hover")))
-                                .hover(|s| s.bg(t.c("bg-hover")))
-                                .active(|s| s.bg(t.c("bg-selected")))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_project_choice(Some(chosen.clone()), window, cx);
-                                }))
-                                .child(project_folder_mark(project.git, t))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(t.ui))
-                                        .when(selected, |d| {
-                                            d.font_weight(crate::ui::text_medium(&project.label))
-                                        })
-                                        .text_color(t.c(if selected || active {
-                                            "text-primary"
-                                        } else {
-                                            "text-secondary"
-                                        }))
-                                        .truncate()
-                                        .child(project.label.clone()),
-                                )
-                                .when(selected, |d| {
-                                    d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-                                });
-                            div().w_full().h(px(row_height)).child(item)
-                        })
-                        .collect()
-                }),
-            )
-            .track_scroll(&self.composer.project_scroll)
-            .h(px(height))
-            .w_full();
-            items = items.child(list);
+                .cloned();
+            let split = projects.partition_point(|project| project.pinned_at.is_some());
+            let recent = projects.split_off(split);
+            let mixed = !projects.is_empty() && !recent.is_empty();
+            let available = if mixed { 252. } else { 280. };
+            let pinned_height = (projects.len() as f32 * row_height).min(if mixed {
+                available * 0.4
+            } else {
+                available
+            });
+            let recent_height = (recent.len() as f32 * row_height).min(available - pinned_height);
+            for (id, title, projects, height, scroll) in [
+                (
+                    "composer-pinned-projects",
+                    t.tr("Pinned", "置顶"),
+                    projects,
+                    pinned_height,
+                    &self.composer.pinned_project_scroll,
+                ),
+                (
+                    "composer-projects",
+                    t.tr("Recent", "最近"),
+                    recent,
+                    recent_height,
+                    &self.composer.project_scroll,
+                ),
+            ] {
+                if projects.is_empty() {
+                    continue;
+                }
+                let hints = hints.clone();
+                let current = current.clone();
+                let highlighted = highlighted.clone();
+                let list = gpui::uniform_list(
+                    id,
+                    projects.len(),
+                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|idx| {
+                                let project = &projects[idx];
+                                let selected = project.key == current;
+                                let chosen = project.key.clone();
+                                let tip = project.key.clone();
+                                let hint = hints.get(&project.key);
+                                let active = highlighted.as_ref() == Some(&project.key);
+                                let item = row()
+                                    .when(active, |d| test_target(d, "composer-project-highlight"))
+                                    .id(("composer-proj-item", idx))
+                                    .h(px(row_height - 2.))
+                                    .w_full()
+                                    .px(px(8.))
+                                    .gap(px(10.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .role(Role::Button)
+                                    .aria_label(match hint {
+                                        Some(hint) => format!("{}, {hint}", project.label),
+                                        None => project.label.clone(),
+                                    })
+                                    .aria_selected(selected)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(|s| {
+                                        s.shadow(inset_ring(t.c("focus-ring-color")))
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .when(selected, |d| d.bg(t.c("bg-selected")))
+                                    .when(active, |d| d.bg(t.c("bg-hover")))
+                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .active(|s| s.bg(t.c("bg-selected")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_project_choice(Some(chosen.clone()), window, cx);
+                                    }))
+                                    .child(project_folder_mark(project.git, t))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(t.ui))
+                                            .when(selected, |d| {
+                                                d.font_weight(crate::ui::text_medium(
+                                                    &project.label,
+                                                ))
+                                            })
+                                            .text_color(t.c(if selected || active {
+                                                "text-primary"
+                                            } else {
+                                                "text-secondary"
+                                            }))
+                                            .truncate()
+                                            .child(project.label.clone()),
+                                    )
+                                    .when_some(hint, |d, hint| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .max_w(px(pop_w * 0.42))
+                                                .text_size(px(12. * t.ui_scale()))
+                                                .text_color(t.c("text-tertiary"))
+                                                .truncate()
+                                                .child(hint.clone()),
+                                        )
+                                    })
+                                    .when(selected, |d| {
+                                        d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                                    });
+                                div().w_full().h(px(row_height)).child(item)
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(scroll)
+                .h(px(height))
+                .w_full();
+                items = items
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .pt(px(8.))
+                            .pb(px(4.))
+                            .text_size(px(12. * t.ui_scale()))
+                            .font_weight(crate::ui::ui_medium(t))
+                            .text_color(t.c("text-tertiary"))
+                            .child(title),
+                    )
+                    .child(list);
+            }
         }
 
         let open_row = div().p(px(6.)).child(
@@ -3777,16 +3872,6 @@ impl Workbench {
             .child(div().h(px(1.)).w_full().bg(t.c("border-subtle")))
             .child(no_project_row)
             .child(div().mx(px(10.)).h(px(1.)).bg(t.c("border-subtle")))
-            .child(
-                div()
-                    .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(4.))
-                    .text_size(px(12.))
-                    .font_weight(crate::ui::ui_medium(t))
-                    .text_color(t.c("text-tertiary"))
-                    .child(t.tr("Recent", "最近")),
-            )
             .child(items)
             .child(div().h(px(1.)).w_full().bg(t.c("border-subtle")))
             .child(open_row);
@@ -6565,11 +6650,13 @@ mod tests {
                 key: "/code/Kettu".into(),
                 label: "Kettu".into(),
                 git: true,
+                pinned_at: None,
             },
             ProjectChoice {
                 key: "/code/random_signal".into(),
                 label: "random_signal".into(),
                 git: false,
+                pinned_at: None,
             },
         ];
         assert_eq!(filter_project_choices(choices.clone(), "").len(), 2);
