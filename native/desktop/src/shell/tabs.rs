@@ -15,7 +15,7 @@ use gpui::{
     WindowControlArea, anchored, deferred, div, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
-use std::{cell::Cell, time::Instant};
+use std::cell::Cell;
 
 #[derive(Default)]
 pub(crate) struct TabStrip {
@@ -95,6 +95,7 @@ fn close_opacity(
     tab: Pane,
     active: bool,
     revealed: bool,
+    panel_moving: bool,
     t: Theme,
     window: &mut Window,
     cx: &mut Context<Workbench>,
@@ -106,7 +107,7 @@ fn close_opacity(
     } else {
         0.
     };
-    let now = Instant::now();
+    let now = cx.background_executor().now();
     let state = window.use_keyed_state(("tab-close-fade", tab as usize), cx, |_, _| {
         Cell::new(motion::Tween::new([alpha], now))
     });
@@ -119,7 +120,7 @@ fn close_opacity(
         t.reduce_motion,
     );
     state.read(cx).set(fade);
-    if moving {
+    if moving && !panel_moving {
         window.request_animation_frame();
     }
     value
@@ -771,7 +772,10 @@ impl Workbench {
                 .on_hover(cx.listener(move |app, &over: &bool, _, cx| {
                     if app.active == owner && over != (app.tab_strip.hovered == Some(tab)) {
                         app.tab_strip.hovered = over.then_some(tab);
-                        cx.notify();
+                        // The moving strip can cross the pointer on its own.
+                        if !app.glide.moving() {
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_key_down(cx.listener(move |app, event, window, cx| {
@@ -866,7 +870,15 @@ impl Workbench {
                         .top(px((tab_height - 18.) * 0.5))
                         .size(px(18.))
                         .flex_none()
-                        .opacity(close_opacity(tab, on, reveal_close, t, window, cx))
+                        .opacity(close_opacity(
+                            tab,
+                            on,
+                            reveal_close,
+                            self.glide.moving(),
+                            t,
+                            window,
+                            cx,
+                        ))
                         .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
                         .rounded(px(5.))
                         .hover(|s| s.bg(t.c("pane-tab-x-hover")).opacity(1.))
@@ -888,7 +900,13 @@ impl Workbench {
                     .inset_0(),
                 )
             });
-            tabs = if t.reduce_motion {
+            // Tabs mounted with a sliding panel already inherit its fade.
+            // Remember this at mount so settling does not start another fade.
+            let with_panel =
+                window.use_keyed_state(("tab-with-panel", tab as usize), cx, |_, _| {
+                    self.glide.moving()
+                });
+            tabs = if t.reduce_motion || *with_panel.read(cx) {
                 tabs.child(item)
             } else {
                 tabs.child(item.with_animation(

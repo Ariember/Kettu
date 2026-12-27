@@ -262,7 +262,8 @@ impl Render for Workbench {
             } else {
                 f
             };
-            let now = std::time::Instant::now();
+            let frame_start = cx.background_executor().now();
+            let now = self.panel_frames.sample(frame_start, cx);
             let surface = self.glide.update(
                 (self.page == Page::Chat).then_some(self.active),
                 pane,
@@ -293,13 +294,21 @@ impl Render for Workbench {
                 t.reduce_motion,
                 now,
             );
-            if surface.moving
+            let can_float = self.page == Page::Chat && self.board_uses_floating(self.active);
+            self.panel_frames.board = self.floating_board_glide.update_board(
+                can_float.then_some(self.active),
+                can_float
+                    && self.sessions[self.active].panel.floating_board_open
+                    && pane != Some(Pane::Board),
+                t.reduce_motion || f.content == 0.,
+                now,
+            );
+            let moving = surface.moving
                 || sidebar_surface.moving
                 || drawer_surface.moving
                 || dock_surface.moving
-            {
-                window.request_animation_frame();
-            }
+                || self.panel_frames.board.moving;
+            self.panel_frames.schedule(moving, frame_start, window, cx);
             let sidebar_w = self.layout.expanded_sidebar_width(w);
             let collapsed_left =
                 sidebar::activity_bar::collapsed_left_inset(self.settings.activity_sidebar, GAP);
@@ -324,21 +333,34 @@ impl Render for Workbench {
                         .top_0()
                         .bottom_0()
                         .left_0()
-                        .w(px(visible_left))
+                        .w(px(sidebar_w))
                         .when(!sidebar_surface.closing, |d| {
                             d.track_focus(&sidebar_focus).tab_stop(false)
                         })
+                        .child(
+                            self.panel_frames
+                                .sidebar(moving, sidebar_surface.moving, cx),
+                        )
+                        // Keep the sidebar's paint bounds and mask stable. Cover the
+                        // unrevealed rows so they cannot receive pointer events.
                         .when(sidebar_surface.moving, |d| {
-                            d.overflow_hidden().opacity(sidebar_surface.opacity)
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(t.c("bg-sidebar").opacity(1. - sidebar_surface.opacity)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .left(px(visible_left))
+                                    .bg(t.c("bg-sidebar"))
+                                    .occlude(),
+                            )
                         })
-                        .child(div().w(px(sidebar_w)).h_full().child(
-                            self.render_sidebar_with_chrome(
-                                false,
-                                sidebar_surface.moving,
-                                window,
-                                cx,
-                            ),
-                        ))
                         .when(sidebar_surface.closing, |d| {
                             d.child(div().absolute().inset_0().occlude())
                         }),
@@ -354,7 +376,10 @@ impl Render for Workbench {
                         .child(self.render_collapsed_activity_bar(TITLE_ROW, window, cx)),
                 );
             }
-            if f.content > 0. {
+            // Keep the chat behind a covering panel until its fade-in is complete.
+            let covered = f.content == 0. && surface.moving && surface.opacity < 1.;
+            let main_width = if covered { held.panel } else { f.content };
+            if main_width > 0. {
                 let sidebar_delta = visible_left - f.left;
                 let radius = crate::settings::themes::radius("radius-card", 12.);
                 let right_wing = surface.wing;
@@ -373,8 +398,8 @@ impl Render for Workbench {
                             .rounded(px(radius)),
                     );
                 }
-                let main = self.main_sheet(f.content, f.height, dock_surface, window, cx);
-                let main_clip_w = (f.content - sidebar_delta - surface.clip).max(0.);
+                let main = self.main_sheet(main_width, f.height, dock_surface, window, cx);
+                let main_clip_w = (main_width - sidebar_delta - surface.clip).max(0.);
                 // Anchor the sheets at their final right edge. Only the mask and
                 // the narrow strip beyond their left corners follow the sidebar.
                 root = root.child(
@@ -406,9 +431,10 @@ impl Render for Workbench {
                                 .absolute()
                                 .top_0()
                                 .left(px(-sidebar_delta))
-                                .w(px(f.content))
+                                .w(px(main_width))
                                 .h_full()
-                                .child(main),
+                                .child(main)
+                                .when(covered, |d| d.child(div().absolute().inset_0().occlude())),
                         )
                         .when(sidebar_delta < 0., |clip| {
                             clip.child(
@@ -1480,21 +1506,8 @@ impl Workbench {
         let t = self.theme;
         let focused = self.active == index;
         let empty = self.sessions[index].is_draft();
-        let can_float = focused && self.board_uses_floating(index);
-        let show_floating_board = can_float
-            && self.sessions[index].panel.floating_board_open
-            && self.pane != Some(Pane::Board);
         let float_surface = if focused {
-            let s = self.floating_board_glide.update_board(
-                can_float.then_some(index),
-                show_floating_board,
-                t.reduce_motion,
-                std::time::Instant::now(),
-            );
-            if s.moving {
-                window.request_animation_frame();
-            }
-            s
+            self.panel_frames.board
         } else {
             glide::RevealSurface::default()
         };

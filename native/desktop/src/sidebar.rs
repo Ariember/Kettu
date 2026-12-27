@@ -1471,6 +1471,8 @@ impl Workbench {
         );
         let remote_workspace = self.is_remote_workspace();
 
+        // Cached frames reuse the previous sidebar, including its preview.
+        self.sidebar.session_card.rendered.set(false);
         self.schedule_live_reminders_initial_load(window, cx);
         let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
         let now = plan_ring::now_ms();
@@ -1932,7 +1934,6 @@ impl Workbench {
             self.close_sidebar_popups(cx);
         }
         self.sidebar.panel_was_visible = visible;
-        self.sidebar.session_card.rendered.set(false);
         hidden
     }
 

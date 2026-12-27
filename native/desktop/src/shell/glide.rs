@@ -1,8 +1,127 @@
-//! Match side-panel-glide.ts and the kp-glide keyframes in affect.css.
-//! Only clipping, placement and opacity change between frames. Text, editors
-//! and virtual lists get their final width once, even when reversing a glide.
-use crate::{Pane, layout::GAP};
-use std::time::Instant;
+//! Shared timing and geometry for workbench panel transitions.
+use crate::{Pane, Workbench, layout::GAP};
+use gpui::{AnyElement, Context, Entity, Render, StyleRefinement, WeakEntity, Window, prelude::*};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+// Keep the travel visible while the panel fades in, even on the first few frames.
+const PANEL_EASE: [f32; 4] = [0.28, 0.42, 0.30, 1.];
+
+#[derive(Default)]
+struct FrameClock {
+    pending: Cell<bool>,
+    delay: Cell<Duration>,
+}
+
+impl FrameClock {
+    fn sample(&self, now: Instant) -> Instant {
+        now - self.delay.get()
+    }
+
+    fn finish_draw(&self, start: Instant, end: Instant, refresh: Duration) {
+        // Count up to two refresh intervals per draw. A slow initial layout
+        // must not consume most of the slide before the next frame can paint.
+        let elapsed = end.saturating_duration_since(start);
+        self.delay
+            .set(self.delay.get() + elapsed.saturating_sub(refresh * 2));
+    }
+}
+
+pub(crate) struct PanelFrames {
+    clock: Entity<FrameClock>,
+    sidebar: Entity<SidebarView>,
+    pub(super) board: RevealSurface,
+}
+
+impl PanelFrames {
+    pub(crate) fn new(cx: &mut Context<Workbench>) -> Self {
+        let owner = cx.entity();
+        Self {
+            clock: cx.new(|_| FrameClock::default()),
+            sidebar: cx.new(|cx| {
+                cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                SidebarView {
+                    owner: owner.downgrade(),
+                    moving: Cell::new(false),
+                    hide_corner: Cell::new(false),
+                }
+            }),
+            board: RevealSurface::default(),
+        }
+    }
+
+    pub(super) fn sample(&self, now: Instant, cx: &gpui::App) -> Instant {
+        self.clock.read(cx).sample(now)
+    }
+
+    pub(super) fn schedule(
+        &self,
+        moving: bool,
+        start: Instant,
+        window: &Window,
+        cx: &mut gpui::App,
+    ) {
+        if !moving {
+            self.clock.read(cx).delay.set(Duration::ZERO);
+            return;
+        }
+        // Use the 60 Hz frame budget until the platform reports a display.
+        let refresh = window
+            .refresh_interval(cx)
+            .unwrap_or(Duration::from_secs_f64(1. / 60.));
+        let clock = self.clock.clone();
+        cx.defer(move |cx| {
+            clock
+                .read(cx)
+                .finish_draw(start, cx.background_executor().now(), refresh);
+        });
+
+        // Invalidate the window without notifying observers of workbench data.
+        // Input or host updates can render again before the next refresh.
+        if !self.clock.read(cx).pending.replace(true) {
+            let clock = self.clock.clone();
+            window.on_next_frame(move |_, cx| {
+                clock.read(cx).pending.set(false);
+                cx.notify(clock.entity_id());
+            });
+        }
+    }
+
+    pub(super) fn sidebar(&self, moving: bool, hide_corner: bool, cx: &gpui::App) -> AnyElement {
+        // Reuse the sidebar through the final frame too, unless the title
+        // controls need to move back inside it.
+        let view = self.sidebar.read(cx);
+        let was_moving = view.moving.replace(moving);
+        let same_header = view.hide_corner.replace(hide_corner) == hide_corner;
+        if (moving || was_moving) && same_header {
+            self.sidebar
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        } else {
+            self.sidebar.clone().into_any_element()
+        }
+    }
+}
+
+struct SidebarView {
+    owner: WeakEntity<Workbench>,
+    moving: Cell<bool>,
+    hide_corner: Cell<bool>,
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |app, cx| {
+                app.render_sidebar_with_chrome(false, self.hide_corner.get(), window, cx)
+                    .into_any_element()
+            })
+            .expect("sidebar belongs to a mounted workbench")
+    }
+}
 
 const SPLIT_MS: f32 = 420.;
 const OVERLAY_MS: f32 = 260.;
@@ -65,7 +184,7 @@ impl Tween {
         } else {
             260.
         };
-        let position = bezier(ms / duration, [0.22, 1., 0.36, 1.]);
+        let position = bezier(ms / duration, PANEL_EASE);
         let alpha = bezier(ms / fade, [0.25, 0.1, 0.25, 1.]);
         let end = if self.open { 0. } else { 1. };
         (
@@ -77,6 +196,10 @@ impl Tween {
 }
 
 impl Glide {
+    pub(super) fn moving(&self) -> bool {
+        self.tween.is_some()
+    }
+
     pub(crate) fn held(&self) -> Option<Pane> {
         self.held
     }
@@ -158,7 +281,6 @@ impl Glide {
 
 #[derive(Clone, Copy)]
 struct RevealTween {
-    ease: [f32; 4],
     start: Instant,
     open: bool,
     from: f32,
@@ -170,7 +292,7 @@ struct RevealTween {
 impl RevealTween {
     fn sample(self, now: Instant) -> (f32, f32, bool) {
         let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
-        let progress_ease = bezier(ms / self.duration, self.ease);
+        let progress_ease = bezier(ms / self.duration, PANEL_EASE);
         let alpha_ease = bezier(ms / self.fade, [0.25, 0.1, 0.25, 1.]);
         let end = if self.open { 1. } else { 0. };
         (
@@ -242,7 +364,6 @@ impl SidebarGlide {
                 (1., 1., false)
             });
             self.tween = Some(RevealTween {
-                ease: [0.22, 1., 0.36, 1.],
                 start: now,
                 open,
                 from,
@@ -302,7 +423,6 @@ impl DrawerGlide {
                     (1., 1., false)
                 });
             self.tween = Some(RevealTween {
-                ease: [0.22, 1., 0.36, 1.],
                 start: now,
                 open: target,
                 from,
@@ -380,11 +500,6 @@ impl SessionRevealGlide {
                 (1., 1., false)
             });
             self.tween = Some(RevealTween {
-                ease: if board && !open {
-                    [0.32, 0., 0.24, 1.]
-                } else {
-                    [0.22, 1., 0.36, 1.]
-                },
                 start: now,
                 open,
                 from,
@@ -426,7 +541,41 @@ impl SessionRevealGlide {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn slow_layout_does_not_skip_the_start_of_a_slide() {
+        let start = Instant::now();
+        let clock = FrameClock::default();
+        let at = |ms| start + Duration::from_millis(ms);
+        let refresh = Duration::from_millis(16);
+        clock.finish_draw(start, at(112), refresh);
+        assert_eq!(clock.sample(at(112)), at(32));
+        clock.finish_draw(at(112), at(120), refresh);
+        assert_eq!(clock.sample(at(128)), at(48));
+    }
+
+    #[test]
+    fn panels_share_a_gradual_start_at_both_refresh_rates() {
+        for hz in [60, 120] {
+            let start = Instant::now();
+            let mut board = SessionRevealGlide::default();
+            let mut side = Glide::default();
+            board.update_board(Some(0), false, false, start);
+            side.update(Some(0), None, 0., false, false, start);
+            let mut last = 0.;
+            for frame in 0..=hz / 3 {
+                let now = start + Duration::from_secs_f32(frame as f32 / hz as f32);
+                let pose = board.update_board(Some(0), true, false, now);
+                let panel = side.update(Some(0), Some(Pane::Board), 480., false, false, now);
+                assert!((pose.progress - (1. - panel.offset / 488.)).abs() < 0.001);
+                // No single frame should consume more than a tenth of the travel at 60 Hz.
+                assert!((0.0..=6. / hz as f32).contains(&(pose.progress - last)));
+                last = pose.progress;
+            }
+            assert!(last > 0.9 && last < 1.);
+        }
+    }
+
     #[test]
     fn reverses_without_a_jump_and_releases_the_hidden_pane() {
         let mut g = Glide::default();
