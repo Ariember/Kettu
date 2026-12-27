@@ -27,7 +27,7 @@ fn capture_artifact_library_and_viewer() {
 fn open_capture(finished: std::rc::Rc<std::cell::Cell<bool>>, cx: &mut App) {
     cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
     ui::register_fonts(cx).unwrap();
-    gpui_component::init(cx);
+    crate::init_components(cx);
     let options = Options::parse(
         ["--demo", "--zh", "--light", "--reduce-motion"]
             .into_iter()

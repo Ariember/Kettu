@@ -1565,6 +1565,7 @@ impl Workbench {
         let mut alert = themes::secure_dialog(|| self.settings_alert(cx));
         let dialog = row()
             .id("kettu-settings-dialog")
+            .key_context("SettingsDialog")
             .track_focus(&dialog_focus)
             .role(gpui::Role::Dialog)
             .aria_label(t.tr("Settings", "设置"))
@@ -1739,6 +1740,7 @@ impl Workbench {
         };
         // The graph spans the workbench. A disconnect confirmation still belongs above it.
         div()
+            .key_context("SettingsDialog")
             .absolute()
             .inset_0()
             .font(self.settings.ui_font())

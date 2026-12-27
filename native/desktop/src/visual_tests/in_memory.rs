@@ -70,7 +70,7 @@ impl Harness {
         );
         app.update(|cx| {
             assert!(cx.is_test());
-            gpui_component::init(cx);
+            crate::init_components(cx);
             theme.install(&Settings::default(), cx);
         });
         let window = app.open_window_with_options(

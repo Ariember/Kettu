@@ -657,6 +657,34 @@ impl Workbench {
     }
 }
 
+fn init_components(cx: &mut App) {
+    gpui_component::init(cx);
+    // While a review owns an empty composer, let raw key events
+    // (including the OS repeat flag) reach the workbench first.
+    let confirm = if cx.platform_info().is_mac() {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    cx.bind_keys(
+        ["enter", confirm, "escape"].map(|key| {
+            gpui::KeyBinding::new(key, gpui::NoAction {}, Some("WaitingComposer > Input"))
+        }),
+    );
+    // The window owns focus for the lifetime of the confirmation.
+    // Keep Tab out of the workbench's normal focus traversal.
+    cx.bind_keys(
+        ["tab", "shift-tab", "enter", "space", "escape"]
+            .map(|key| gpui::KeyBinding::new(key, gpui::NoAction {}, Some("LinkConfirmation"))),
+    );
+    // Settings handles traversal and scrolling together. Keep the root Tab
+    // action out of its way while preserving multiline editors' own bindings.
+    cx.bind_keys(
+        ["tab", "shift-tab"]
+            .map(|key| gpui::KeyBinding::new(key, gpui::NoAction {}, Some("SettingsDialog"))),
+    );
+}
+
 fn main() -> ExitCode {
     #[cfg(all(windows, not(debug_assertions), not(feature = "visual-tests")))]
     {
@@ -793,23 +821,7 @@ fn main() -> ExitCode {
             cx.quit();
             return;
         }
-        gpui_component::init(cx);
-        // While a review owns an empty composer, let raw key events
-        // (including the OS repeat flag) reach the workbench first.
-        let confirm = if cx.platform_info().is_mac() {
-            "cmd-enter"
-        } else {
-            "ctrl-enter"
-        };
-        cx.bind_keys(["enter", confirm, "escape"].map(|key| {
-            gpui::KeyBinding::new(key, gpui::NoAction {}, Some("WaitingComposer > Input"))
-        }));
-        // The window owns focus for the lifetime of the confirmation.
-        // Keep Tab out of the workbench's normal focus traversal.
-        cx.bind_keys(
-            ["tab", "shift-tab", "enter", "space", "escape"]
-                .map(|key| gpui::KeyBinding::new(key, gpui::NoAction {}, Some("LinkConfirmation"))),
-        );
+        init_components(cx);
         let mut theme = Theme::system(cx);
         theme.dark = options.dark.unwrap_or(theme.dark);
         theme.zh = options.zh.unwrap_or(theme.zh);
