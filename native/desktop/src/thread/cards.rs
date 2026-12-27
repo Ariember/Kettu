@@ -2344,6 +2344,9 @@ pub(super) fn render_tool_message(
         metrics.header
     };
     let rail_center = metrics.step * 0.5;
+    let closing = card
+        .entrance
+        .is_some_and(|frame| frame.closing(super::motion::Part::StepDetails, msg_ix));
     let enter = |body: Div| {
         super::motion::Frame::reveal(
             card.entrance,
@@ -2590,7 +2593,7 @@ pub(super) fn render_tool_message(
                             .id(("tool-row", msg_ix as u64))
                             .role(gpui::Role::Button)
                             .aria_label(meta.verb.clone())
-                            .aria_expanded(true)
+                            .aria_expanded(!closing)
                             .when(card.focused, |d| d.focusable().tab_stop(true))
                             .focus_visible(|s| s.bg(t.c("thread-hover")))
                             .flex_1()
@@ -2609,7 +2612,7 @@ pub(super) fn render_tool_message(
                             .when(!opts.on_rail, |d| {
                                 d.child(crate::ui::chevron(
                                     ("tool-row-chev", msg_ix as u64),
-                                    true,
+                                    !closing,
                                     16.,
                                     t.c("thread-muted"),
                                     t,
@@ -2642,7 +2645,11 @@ pub(super) fn render_tool_message(
                             })
                             .when(opts.on_rail, |d| {
                                 d.child(div().flex_1()).child(icon(
-                                    "ArrowUp01Icon",
+                                    if closing {
+                                        "ArrowDown01Icon"
+                                    } else {
+                                        "ArrowUp01Icon"
+                                    },
                                     12.,
                                     t.c("thread-faint"),
                                 ))
@@ -2871,7 +2878,7 @@ pub(super) fn render_tool_message(
                     row()
                         .id(("tool-row", msg_ix as u64))
                         .role(gpui::Role::Button)
-                        .aria_expanded(true)
+                        .aria_expanded(!closing)
                         .aria_label(title.to_owned())
                         .when(card.focused, |d| d.focusable().tab_stop(true))
                         .focus_visible(|s| s.bg(t.c("thread-hover")))
@@ -2888,7 +2895,7 @@ pub(super) fn render_tool_message(
                         .when(!opts.on_rail, |d| {
                             d.child(div().flex_none().mr(px(2.)).child(crate::ui::chevron(
                                 ("tool-row-chev", msg_ix as u64),
-                                true,
+                                !closing,
                                 16.,
                                 t.c("thread-muted"),
                                 t,
@@ -2927,7 +2934,15 @@ pub(super) fn render_tool_message(
                         .when_some(diff_badge, |d, badge| d.child(badge))
                         .when_some(status_badge, |d, badge| d.child(badge))
                         .when(opts.on_rail, |d| {
-                            d.child(icon("ArrowUp01Icon", 12., t.c("thread-faint")))
+                            d.child(icon(
+                                if closing {
+                                    "ArrowDown01Icon"
+                                } else {
+                                    "ArrowUp01Icon"
+                                },
+                                12.,
+                                t.c("thread-faint"),
+                            ))
                         }),
                 )
                 .when(meta.has_real_body, |d| {

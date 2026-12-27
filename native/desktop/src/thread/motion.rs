@@ -7,8 +7,8 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, Bounds, Entity, FocusHandle, IntoElement, Pixels, RenderOnce, Transformation,
-    Window, div, point, prelude::*, px, size,
+    AnyElement, App, Bounds, Entity, FocusHandle, IntoElement, ListState, Pixels, RenderOnce,
+    Transformation, Window, div, point, prelude::*, px, size,
 };
 use std::{cell::Cell, time::Instant};
 
@@ -58,6 +58,7 @@ pub(super) enum Entrance {
         first: usize,
         last: usize,
         start: Instant,
+        large: Option<bool>,
     },
 }
 
@@ -65,6 +66,14 @@ pub(super) enum Entrance {
 pub(super) struct Frame {
     range: Option<(usize, usize)>,
     ms: f32,
+    style: Style,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Rise,
+    Fade,
+    Fold,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,24 +89,48 @@ impl Entrance {
             first,
             last,
             start: Instant::now(),
+            large: None,
         }
     }
 
     pub(super) fn frame(
         active: &mut Option<Self>,
         reduced: bool,
+        list: &ListState,
+        metrics: super::cards::ToolMetrics,
         window: &Window,
     ) -> Option<Frame> {
         let now = Instant::now();
+        let mut style = Style::Rise;
         let (range, start, duration) = match active.as_mut()? {
             Self::Session(start) => (None, *start.get_or_insert(now), 160.),
-            Self::Tools { first, last, start } => {
+            Self::Tools {
+                first,
+                last,
+                start,
+                large,
+            } => {
+                // The first layout after opening supplies the new row bounds.
+                if large.is_none() {
+                    *large = large_disclosure(list, *first, *last, metrics);
+                }
+                if *large == Some(true) {
+                    style = Style::Fade;
+                }
                 let stagger = if first == last {
                     40.
                 } else {
                     delay(*last - *first)
                 };
-                (Some((*first, *last)), *start, 320. + stagger)
+                (
+                    Some((*first, *last)),
+                    *start,
+                    if style == Style::Fade {
+                        150.
+                    } else {
+                        320. + stagger
+                    },
+                )
             }
         };
         let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.;
@@ -106,7 +139,7 @@ impl Entrance {
             return None;
         }
         window.request_animation_frame();
-        Some(Frame { range, ms })
+        Some(Frame { range, ms, style })
     }
 }
 
@@ -114,7 +147,177 @@ fn delay(index: usize) -> f32 {
     index.min(8) as f32 * 20.
 }
 
+fn height_limit(viewport: f32) -> f32 {
+    if viewport.is_finite() && viewport > 0. {
+        (viewport * 0.85).round().clamp(480., 960.)
+    } else {
+        640.
+    }
+}
+
+fn large_disclosure(
+    list: &ListState,
+    first: usize,
+    last: usize,
+    metrics: super::cards::ToolMetrics,
+) -> Option<bool> {
+    let limit = height_limit(list.viewport_bounds().size.height.as_f32());
+    if first != last && (last - first + 1) as f32 * metrics.step >= limit {
+        return Some(true);
+    }
+    let first_row = list.bounds_for_item(first)?;
+    let Some(last_row) = list.bounds_for_item(last) else {
+        // A run extending beyond the measured window never needs per-step motion.
+        return Some(true);
+    };
+    let mut content = (last_row.bottom() - first_row.top()).as_f32() - metrics.header;
+    if last + 1 == list.item_count() {
+        content -= super::THREAD_END_PADDING;
+    }
+    if first == 0 {
+        content -= 32.;
+    }
+    if first != last {
+        content -= metrics.footer();
+    }
+    Some(content >= limit)
+}
+
+// Only retain the presentation of a short, measured disclosure. The logical
+// open state changes on click and no message text or host data is duplicated.
+pub(super) struct Closing {
+    first: usize,
+    rows: Vec<super::ToolRowPlan>,
+    start: Option<Instant>,
+    interrupted: bool,
+}
+
+impl Closing {
+    pub(super) fn capture(
+        list: &ListState,
+        first: usize,
+        last: usize,
+        metrics: super::cards::ToolMetrics,
+        plan: impl FnMut(usize) -> super::ToolRowPlan,
+    ) -> Option<Self> {
+        if large_disclosure(list, first, last, metrics) != Some(false) {
+            return None;
+        }
+        Some(Self {
+            first,
+            rows: (first..=last).map(plan).collect(),
+            start: None,
+            interrupted: false,
+        })
+    }
+
+    pub(super) fn plan(&self, ix: usize) -> Option<super::ToolRowPlan> {
+        self.rows.get(ix.checked_sub(self.first)?).copied()
+    }
+
+    pub(super) fn changed(&mut self, from: usize, prepended: usize) {
+        if from <= self.first + self.rows.len() {
+            self.interrupted = true;
+            self.first += prepended;
+        }
+    }
+
+    fn invalidate(&self, list: &ListState) {
+        let end = (self.first + self.rows.len()).min(list.item_count());
+        if self.first < end {
+            list.remeasure_items(self.first..end);
+        }
+    }
+
+    pub(super) fn finish(active: &mut Option<Self>, list: &ListState) {
+        if let Some(previous) = active.take() {
+            previous.invalidate(list);
+        }
+    }
+
+    pub(super) fn frame(
+        active: &mut Option<Self>,
+        list: &ListState,
+        interrupted: bool,
+        now: Instant,
+        window: &Window,
+    ) -> Option<Frame> {
+        let fold = active.as_mut()?;
+        let ms = now
+            .saturating_duration_since(*fold.start.get_or_insert(now))
+            .as_secs_f32()
+            * 1000.;
+        if interrupted || fold.interrupted || ms >= 300. {
+            Self::finish(active, list);
+            return None;
+        }
+        fold.invalidate(list);
+        window.request_animation_frame();
+        Some(Frame {
+            range: Some((fold.first, fold.first + fold.rows.len() - 1)),
+            ms,
+            style: Style::Fold,
+        })
+    }
+}
+
+fn fold_values(ms: f32) -> (f32, f32) {
+    let height = 1. - bezier((ms - 40.) / 260., [0.22, 1., 0.36, 1.]);
+    let alpha = 1. - bezier(ms / 120., [0.25, 0.1, 0.25, 1.]);
+    (height, alpha)
+}
+
+#[derive(IntoElement)]
+struct ClosingBody {
+    index: usize,
+    ms: f32,
+    child: AnyElement,
+}
+
+impl RenderOnce for ClosingBody {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(("tool-fold", self.index), cx, |_, _| {
+            Cell::<Option<Pixels>>::new(None)
+        });
+        let (height, alpha) = fold_values(self.ms);
+        // Measure the unclipped child in normal layout on the first frame.
+        let natural = if self.ms == 0. {
+            None
+        } else {
+            state.read(cx).get()
+        };
+        let clip = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .when_some(natural, |d, h| d.h((h * height).round()));
+        if alpha == 0. && natural.is_some() {
+            return clip;
+        }
+        clip.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .opacity(alpha)
+                .child(self.child),
+        )
+        .on_children_prepainted(move |bounds, _, cx| {
+            state.read(cx).set(Some(bounds[0].size.height));
+        })
+        .child(div().absolute().inset_0().block_mouse_except_scroll())
+    }
+}
+
 impl Frame {
+    pub(super) fn closing(self, part: Part, index: usize) -> bool {
+        self.style == Style::Fold
+            && self.part() == part
+            && self
+                .range
+                .is_some_and(|(first, last)| (first..=last).contains(&index))
+    }
+
     fn part(self) -> Part {
         match self.range {
             None => Part::Session,
@@ -126,6 +329,9 @@ impl Frame {
     fn values(&self, index: usize) -> Option<(f32, f32)> {
         let (time, distance, fade) = match self.range {
             Some((first, last)) if (first..=last).contains(&index) => {
+                if self.style == Style::Fade {
+                    return Some((0., bezier(self.ms / 150., [0.25, 0.1, 0.25, 1.])));
+                }
                 let stagger = if first == last {
                     40.
                 } else {
@@ -148,6 +354,14 @@ impl Frame {
         child: impl IntoElement,
     ) -> AnyElement {
         let child = child.into_any_element();
+        if let Some(fold) = frame.filter(|f| f.closing(part, index)) {
+            return ClosingBody {
+                index,
+                ms: fold.ms,
+                child,
+            }
+            .into_any_element();
+        }
         let Some((dy, alpha)) = frame
             .filter(|f| f.part() == part)
             .and_then(|f| f.values(index))
@@ -509,12 +723,21 @@ mod tests {
 
     #[test]
     fn entry_keeps_text_visible_and_tool_stagger_stays_local() {
-        let session = |ms| Frame { range: None, ms }.values(50).unwrap();
+        let session = |ms| {
+            Frame {
+                range: None,
+                ms,
+                style: Style::Rise,
+            }
+            .values(50)
+            .unwrap()
+        };
         assert_eq!(session(0.), (3., 0.85));
         assert_eq!(session(160.), (0., 1.));
         let tools = Frame {
             range: Some((10, 40)),
             ms: 120.,
+            style: Style::Rise,
         };
         assert!(tools.values(9).is_none());
         assert!(tools.values(41).is_none());
@@ -525,11 +748,37 @@ mod tests {
         let details = |ms| Frame {
             range: Some((10, 10)),
             ms,
+            style: Style::Rise,
         };
         assert!(details(0.).part() == Part::StepDetails);
         assert_eq!(details(40.).values(10), Some((4., 0.)));
         assert_eq!(details(360.).values(10), Some((0., 1.)));
         assert_eq!(details(150.).values(11), None);
+    }
+
+    #[test]
+    fn closing_fades_before_folding_and_tall_tools_open_without_stagger() {
+        assert_eq!(fold_values(0.), (1., 1.));
+        let (height, opacity) = fold_values(40.);
+        assert_eq!(height, 1.);
+        assert!(opacity > 0. && opacity < 1.);
+        let (height, opacity) = fold_values(120.);
+        assert!(height > 0. && height < 1.);
+        assert_eq!(opacity, 0.);
+        assert_eq!(fold_values(300.), (0., 0.));
+        assert_eq!(height_limit(0.), 640.);
+        assert_eq!(height_limit(320.), 480.);
+        assert_eq!(height_limit(800.), 680.);
+        assert_eq!(height_limit(1440.), 960.);
+        let tall = Frame {
+            range: Some((10, 40)),
+            ms: 80.,
+            style: Style::Fade,
+        };
+        assert_eq!(tall.values(10), tall.values(40));
+        let (dy, alpha) = tall.values(10).unwrap();
+        assert_eq!(dy, 0.);
+        assert!(alpha > 0. && alpha < 1.);
     }
 
     #[test]

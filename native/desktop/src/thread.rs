@@ -202,6 +202,7 @@ impl ToolRows {
 #[derive(Default)]
 struct SessionTrack {
     reveal: Option<usize>,
+    closing: Option<motion::Closing>,
     subagent_highlight: Option<(String, gpui::Task<()>)>,
     activity: turn::Activity,
     secondary_selection: Option<Rc<RefCell<SelectionState>>>,
@@ -322,6 +323,9 @@ impl ThreadState {
         }
         let track = &mut self.sessions[session_ix];
 
+        if let Some(closing) = &mut track.closing {
+            closing.changed(from, prepended);
+        }
         self.changes.changed(session_ix, from, prepended);
         // A page can complete a turn whose first tool used to be off the loaded page.
         track.changes_by_reply.retain(|&reply, _| reply < from);
@@ -667,6 +671,44 @@ impl ThreadState {
                 AutoExpandTools::None => false,
             }
         }
+    }
+
+    fn animate_tool_toggle(
+        &mut self,
+        session_ix: usize,
+        session: &crate::Session,
+        range: RangeInclusive<usize>,
+        opening: bool,
+        settings: &Settings,
+        t: crate::ui::Theme,
+    ) {
+        let Some(track) = self.sessions.get_mut(session_ix) else {
+            return;
+        };
+        motion::Closing::finish(&mut track.closing, &session.list);
+        let (first, last) = range.into_inner();
+        self.entrance = (opening && !t.reduce_motion).then(|| motion::Entrance::tools(first, last));
+        if opening || t.reduce_motion {
+            return;
+        }
+        let rows = ToolRows::default();
+        let closing = motion::Closing::capture(
+            &session.list,
+            first,
+            last,
+            cards::ToolMetrics::new(t.ui_scale()),
+            |ix| {
+                self.resolve_tool_row_in_pass(
+                    session_ix,
+                    &session.messages,
+                    ix,
+                    session.running,
+                    settings,
+                    &rows,
+                )
+            },
+        );
+        self.sessions[session_ix].closing = closing;
     }
 
     fn resolve_tool_row(
@@ -1222,7 +1264,8 @@ impl Workbench {
         if focused {
             self.thread.waiting.clear();
         }
-        if focused && self.thread.last_active != Some(session_ix) {
+        let switched = focused && self.thread.last_active != Some(session_ix);
+        if switched {
             self.thread.last_active = Some(session_ix);
             self.thread.entrance = Some(motion::Entrance::Session(None));
             self.thread.clear_selection();
@@ -1511,6 +1554,18 @@ impl Workbench {
         let old_len = track.last_len;
         let user_sent = msg_count > old_len && old_len > 0 && tail_is_user;
         let status_changed = track.was_running != running || track.was_waiting != waiting;
+        let closing = motion::Closing::frame(
+            &mut track.closing,
+            &list_state,
+            !focused
+                || switched
+                || t.reduce_motion
+                || metrics_changed
+                || status_changed
+                || reveal.is_some(),
+            cx.background_executor().now(),
+            window,
+        );
 
         let mut anchor_finished_from = None;
         if !metrics_changed {
@@ -1671,7 +1726,15 @@ impl Workbench {
             .filter(|(height, _, _)| *height > px(0.));
         let tool_rows = ToolRows::default();
         let entrance = if focused {
-            motion::Entrance::frame(&mut self.thread.entrance, t.reduce_motion, window)
+            closing.or_else(|| {
+                motion::Entrance::frame(
+                    &mut self.thread.entrance,
+                    t.reduce_motion,
+                    &list_state,
+                    cards::ToolMetrics::new(t.ui_scale()),
+                    window,
+                )
+            })
         } else {
             None
         };
@@ -1843,15 +1906,23 @@ impl Workbench {
         let focused = self.active == session_ix;
         let deck_open = focused && self.pane == Some(Pane::Deck);
 
+        let closing_group =
+            entrance.is_some_and(|frame| frame.closing(motion::Part::GroupItem, msg_ix));
         let tool_plan = (matches!(msg, Message::Tool { .. }) && !is_review_tool(msg)).then(|| {
-            self.thread.resolve_tool_row_in_pass(
-                session_ix,
-                &session.messages,
-                msg_ix,
-                running,
-                &self.settings,
-                tool_rows,
-            )
+            self.thread.sessions[session_ix]
+                .closing
+                .as_ref()
+                .and_then(|fold| fold.plan(msg_ix))
+                .unwrap_or_else(|| {
+                    self.thread.resolve_tool_row_in_pass(
+                        session_ix,
+                        &session.messages,
+                        msg_ix,
+                        running,
+                        &self.settings,
+                        tool_rows,
+                    )
+                })
         });
 
         if matches!(tool_plan, Some(ToolRowPlan::FoldedGroupHidden)) {
@@ -2301,10 +2372,22 @@ impl Workbench {
                                     on_rail: true,
                                     show_all,
                                 },
-                                card,
+                                cards::CardContext {
+                                    focused: card.focused && !closing_group,
+                                    ..card
+                                },
                                 tool_slots.as_ref(),
                                 cx,
                             );
+                            let item = if closing_group && msg_ix == run_end {
+                                col().w_full().min_w_0().child(item).child(
+                                    cards::render_tool_group_close(
+                                        run_start, run_end, false, t, cx,
+                                    ),
+                                )
+                            } else {
+                                item
+                            };
                             let item = motion::Frame::reveal(
                                 entrance,
                                 motion::Part::GroupItem,
@@ -2316,10 +2399,14 @@ impl Workbench {
                                 col()
                                     .w_full()
                                     .min_w_0()
-                                    .child(render_tool_group_open_header(rs, re, summary, card, cx))
+                                    .child(if closing_group {
+                                        render_tool_group_summary(rs, re, summary, card, cx)
+                                    } else {
+                                        render_tool_group_open_header(rs, re, summary, card, cx)
+                                    })
                                     .child(item)
                                     .into_any_element()
-                            } else if msg_ix == run_end {
+                            } else if msg_ix == run_end && !closing_group {
                                 col()
                                     .w_full()
                                     .min_w_0()
@@ -2427,6 +2514,7 @@ impl Workbench {
 
         let row = div().w_full().min_w_0().child(row_box);
         if focused
+            && !closing_group
             && let Some(ToolRowPlan::UnfoldedGroupItem {
                 run_start, run_end, ..
             }) = tool_plan
@@ -2897,6 +2985,14 @@ impl Workbench {
         if cur {
             self.anchor_before_collapse(msg_ix);
         }
+        self.thread.animate_tool_toggle(
+            session_ix,
+            &self.sessions[session_ix],
+            msg_ix..=msg_ix,
+            next,
+            &self.settings,
+            self.theme,
+        );
         if let Some(session) = self.sessions.get_mut(session_ix)
             && let Some(Message::Tool { expanded, info, .. }) = session.messages.get_mut(msg_ix)
         {
@@ -2904,7 +3000,6 @@ impl Workbench {
                 return;
             }
             *expanded = next;
-            self.thread.entrance = next.then(|| motion::Entrance::tools(msg_ix, msg_ix));
             self.thread.manual_tools.insert((session_ix, msg_ix), next);
             if msg_ix < session.list.item_count() {
                 session.list.remeasure_items(msg_ix..(msg_ix + 1));
@@ -2948,7 +3043,14 @@ impl Workbench {
         // The button being activated disappears when its group changes.
         // Keep keyboard events routed to the thread after either transition.
         window.focus(self.thread.focus_handle.as_ref().unwrap_or(&self.focus), cx);
-        self.thread.entrance = (!collapsing).then(|| motion::Entrance::tools(run_start, run_end));
+        self.thread.animate_tool_toggle(
+            session_ix,
+            session,
+            run_start..=run_end,
+            !collapsing,
+            &self.settings,
+            self.theme,
+        );
         if collapsing {
             self.anchor_range_before_collapse(run_start, run_end);
             // A later step can trigger auto-expansion after the user closed the run.

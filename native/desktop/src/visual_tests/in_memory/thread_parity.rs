@@ -1,6 +1,59 @@
 //! Sent-message controls through the live thread and native pointer dispatch.
-use super::{CASES, Harness, MouseButton, bounds, host::Request, thread_images::connect};
+use super::{CASES, Harness, Message, MouseButton, bounds, host::Request, thread_images::connect};
 use serde_json::json;
+use std::time::Duration;
+
+#[test]
+fn tool_group_releases_its_rows_after_the_header_closes() {
+    let tool = |file| Message::Tool {
+        title: format!("Read {file}"),
+        body: "Source".into(),
+        info: None,
+        expanded: false,
+    };
+    let mut h = Harness::new(
+        false,
+        false,
+        1000.,
+        740.,
+        vec![
+            Message::User("Review".into()),
+            tool("a.rs"),
+            tool("b.rs"),
+            Message::Assistant("Done".into()),
+        ],
+    );
+    let list = h.update(|app, _, cx| {
+        app.settings.set_system_motion(false);
+        app.settings.always_reduce_motion = false;
+        app.settings.background_motion = true;
+        app.settings.collapse_after_turn = true;
+        cx.set_reduce_motion(false);
+        cx.notify();
+        app.sessions[0].list.clone()
+    });
+    h.draw();
+    let height = || list.bounds_for_item(1).unwrap().size.height;
+    let folded = height();
+    let header = bounds("tool-group-summary").unwrap();
+    h.window.simulate_click(header.center(), MouseButton::Left);
+    h.draw();
+    let opened = height();
+    assert!(opened > folded);
+    h.window.simulate_click(
+        bounds("tool-group-open").unwrap().center(),
+        MouseButton::Left,
+    );
+    h.draw();
+    assert!(bounds("tool-group-summary").is_ok());
+    h.app.advance_clock(Duration::from_millis(90));
+    h.draw();
+    assert!(height() > folded && height() < opened);
+    h.app.advance_clock(Duration::from_millis(220));
+    h.draw();
+    assert_eq!(height(), folded);
+    assert_eq!(bounds("tool-group-summary").unwrap(), header);
+}
 
 #[test]
 fn cancelled_edit_follows_the_last_turn_and_steering_keeps_the_original_target() {
