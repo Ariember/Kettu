@@ -34,6 +34,9 @@ pub(super) fn hover_index(
 
 pub(super) struct Picker {
     pub(super) input: Entity<InputState>,
+    pub(super) rail_focus: gpui::FocusHandle,
+    pub(super) rail_scroll: ScrollHandle,
+    pub(super) list_focus: gpui::FocusHandle,
     _change: Subscription,
     pub(super) words: Vec<String>,
     pub(super) highlighted: Option<usize>,
@@ -75,6 +78,9 @@ impl Picker {
         });
         Self {
             input,
+            rail_focus: cx.focus_handle().tab_stop(true),
+            rail_scroll: ScrollHandle::default(),
+            list_focus: cx.focus_handle(),
             _change: change,
             words: Vec::new(),
             highlighted: None,
@@ -149,6 +155,10 @@ impl Workbench {
     }
 
     fn session_models(&self) -> Option<(u32, &Group)> {
+        // A pending preview has no model list yet. Never expose the draft's options in its place.
+        if self.sessions[self.active].is_draft() {
+            return None;
+        }
         let state = self.sessions[self.active].option_state()?;
         let Phase::Ready(menu) = &state.phase else {
             return None;
@@ -208,19 +218,114 @@ impl Workbench {
         }
         let picker = &mut self.composer.model_picker;
         picker.reset = false;
-        if let Some(selected) = rows.iter().position(|(_, selected)| *selected) {
-            picker.scroll.scroll_to_item(selected);
-        }
         let placeholder = self.theme.tr("Search models…", "搜索模型…");
         picker.input.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
             if state.text().len() > 0 {
                 state.set_value("", window, cx);
             }
-            if custom || super::live::show_model_filter(rows.len()) {
-                state.focus(window, cx);
-            }
         });
+        // A background check completing during keyboard preview must not take the rail's focus.
+        if !picker.rail_focus.is_focused(window) {
+            self.focus_model_list(window, cx);
+        }
+    }
+
+    fn model_count(&self) -> usize {
+        self.sessions[self.active].live.picker_agent().map_or_else(
+            || {
+                self.session_models()
+                    .map_or(0, |(_, group)| group.choices.len())
+            },
+            |agent| agent.models.len(),
+        )
+    }
+
+    fn focus_model_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.model_rows();
+        let search =
+            self.custom_models_enabled() || super::live::show_model_filter(self.model_count());
+        let picker = &mut self.composer.model_picker;
+        let selected = rows.iter().position(|(_, selected)| *selected).unwrap_or(0);
+        picker.highlighted = rows.get(selected).map(|row| row.0);
+        picker.hovered_model = None;
+        picker.scroll.scroll_to_item(selected);
+        if search {
+            picker.input.update(cx, |state, cx| state.focus(window, cx));
+        } else if !rows.is_empty() {
+            picker.list_focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn move_model_column(
+        &mut self,
+        right: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.model_open() || self.model_composing(cx) || self.composer.is_composing(cx) {
+            return false;
+        }
+        let picker = &self.composer.model_picker;
+        if picker.rail_focus.is_focused(window) {
+            if right {
+                self.focus_model_list(window, cx);
+            }
+        } else if picker.input.read(cx).focus_handle(cx).is_focused(window)
+            && picker.input.read(cx).text().len() > 0
+        {
+            // Leave caret navigation in a live search field to the native input.
+            return false;
+        } else if picker.more_open {
+            if !right {
+                self.close_more_models(window, cx);
+            }
+        } else if right {
+            if self.model_count() > picker.main_cap.get() {
+                self.toggle_more_models(window, cx);
+            }
+        } else {
+            self.focus_agent_rail(None, window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    // Non-text rows have no input keymap. Route the same keys as the search input.
+    pub(super) fn model_row_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.model_open()
+            || event.keystroke.modifiers != gpui::Modifiers::default()
+            || crate::keys::is_ime_preedit(&event.keystroke)
+            || self.model_composing(cx)
+            || self.composer.is_composing(cx)
+        {
+            return false;
+        }
+        let picker = &self.composer.model_picker;
+        let rail = picker.rail_focus.is_focused(window);
+        if !rail && !picker.list_focus.is_focused(window) {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        match key {
+            "up" | "down" => self.step_model(key == "down", window, cx),
+            "left" | "right" => self.move_model_column(key == "right", window, cx),
+            "enter" => event.is_held || self.accept_model(window, cx),
+            "escape" => {
+                if !event.is_held && !self.close_more_models(window, cx) {
+                    self.composer.open_menu = None;
+                    self.composer.focus(window, cx);
+                    cx.notify();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn model_filter_bar(&self) -> Div {
@@ -322,6 +427,9 @@ impl Workbench {
                 state.focus(window, cx);
             }
         });
+        if !focus_search {
+            self.focus_model_list(window, cx);
+        }
         cx.notify();
     }
 
@@ -345,6 +453,7 @@ impl Workbench {
                 state.set_value("", window, cx);
             }
         });
+        self.focus_model_list(window, cx);
         cx.notify();
         true
     }
@@ -367,11 +476,20 @@ impl Workbench {
         self.composer.model_picker.highlighted == Some(index)
     }
 
-    pub(super) fn step_model(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+    pub(super) fn step_model(
+        &mut self,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.model_open() || self.model_composing(cx) || self.composer.is_composing(cx) {
             return false;
         }
         cx.stop_propagation();
+        if self.composer.model_picker.rail_focus.is_focused(window) {
+            self.focus_agent_rail(Some(down), window, cx);
+            return true;
+        }
         let rows = self.model_rows();
         if !rows.is_empty() {
             let picker = &mut self.composer.model_picker;
@@ -401,6 +519,9 @@ impl Workbench {
     pub(super) fn accept_model(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.model_open() || self.model_composing(cx) || self.composer.is_composing(cx) {
             return false;
+        }
+        if self.composer.model_picker.rail_focus.is_focused(window) {
+            return self.move_model_column(true, window, cx);
         }
         let rows = self.model_rows();
         let Some(&(index, _)) = rows

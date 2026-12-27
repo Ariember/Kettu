@@ -441,6 +441,56 @@ impl<'a> FlyoutItems<'a> {
 }
 
 impl Workbench {
+    fn model_picker_snapshot<'a>(&'a self, live: &'a Live) -> SessionSnapshot<'a> {
+        let session = &self.sessions[self.active];
+        let mut snap = SessionSnapshot::from_live(session, live, self.live_reason(self.active));
+        if let Some(preview) = &session.live.preview {
+            snap.agent_id = &preview.id;
+            snap.checked = preview.checked.as_deref();
+            snap.slot_error = preview.error.as_deref();
+            snap.checking = snap.checked.is_none() && snap.slot_error.is_none();
+            snap.options = OptionsView::from_state(session.picker_option_state());
+        }
+        snap
+    }
+
+    pub(in crate::composer) fn focus_agent_rail(
+        &mut self,
+        step_down: Option<bool>,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = &self.live else { return };
+        let rail = build_rail(&self.model_picker_snapshot(live), self.theme);
+        let enabled: Vec<_> = rail
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.disabled)
+            .collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = enabled
+            .iter()
+            .position(|(_, item)| item.selected)
+            .unwrap_or(0);
+        let next = match step_down {
+            Some(true) => (current + 1) % enabled.len(),
+            Some(false) => (current + enabled.len() - 1) % enabled.len(),
+            None => current,
+        };
+        let (index, entry) = enabled[next];
+        if step_down.is_some() && !entry.selected && self.sessions[self.active].is_draft() {
+            self.preview_agent(entry.id.clone(), cx);
+        }
+        let picker = &mut self.composer.model_picker;
+        picker.hovered_agent = None;
+        picker.rail_focus.focus(window, cx);
+        // The selected and hovered fills occupy the first two scroll children.
+        picker.rail_scroll.scroll_to_item(index + 2);
+        cx.notify();
+    }
+
     pub(super) fn render_live_model_popover(
         &self,
         live: &Live,
@@ -464,14 +514,7 @@ impl Workbench {
             trigger,
         });
         let layout = placement.layout;
-        let mut snap = SessionSnapshot::from_live(session, live, self.live_reason(id));
-        if let Some(preview) = &session.live.preview {
-            snap.agent_id = &preview.id;
-            snap.checked = preview.checked.as_deref();
-            snap.slot_error = preview.error.as_deref();
-            snap.checking = snap.checked.is_none() && snap.slot_error.is_none();
-            snap.options = OptionsView::from_state(session.picker_option_state());
-        }
+        let snap = self.model_picker_snapshot(live);
 
         // Load options lazily when a checked draft or active session has not fetched them yet.
         let needs_options = matches!(snap.options, OptionsView::Missing)
@@ -622,6 +665,10 @@ impl Workbench {
         let t = self.theme;
         let selected = GlideFill::default();
         let hover = GlideFill::default();
+        let rail_stop = items
+            .iter()
+            .position(|entry| entry.selected)
+            .or_else(|| items.iter().position(|entry| !entry.disabled));
         let mut list = col()
             .id("live-agent-rail")
             .flex_1()
@@ -630,6 +677,7 @@ impl Workbench {
             .py(px(6.))
             .gap(px(3.))
             .overflow_y_scroll()
+            .track_scroll(&self.composer.model_picker.rail_scroll)
             .child(selected.layer(Fill::SelectedAgent, t))
             .child(hover.layer(Fill::Rail, t));
 
@@ -675,7 +723,10 @@ impl Workbench {
                         d.role(gpui::Role::Tab)
                             .cursor_pointer()
                             .focusable()
-                            .tab_stop(true)
+                            .tab_stop(rail_stop == Some(n))
+                            .when(rail_stop == Some(n), |d| {
+                                d.track_focus(&self.composer.model_picker.rail_focus)
+                            })
                             .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                             .when(
                                 !entry.selected
@@ -1234,6 +1285,7 @@ impl Workbench {
 
         let mut list = col()
             .id("live-model-list")
+            .track_focus(&picker.list_focus)
             .flex_initial()
             .min_h_0()
             .w_full()
@@ -1437,6 +1489,7 @@ impl Workbench {
 
         let mut list = col()
             .id("live-model-list")
+            .track_focus(&picker.list_focus)
             .flex_initial()
             .min_h_0()
             .w_full()

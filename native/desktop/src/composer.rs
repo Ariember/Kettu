@@ -5573,6 +5573,11 @@ impl Workbench {
             .when(focused, |d| {
                 d.capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if this.active == index && this.model_row_key(event, window, cx) {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            return;
+                        }
                         if this.mode_menu_open()
                             && this.active == index
                             && !event.is_held
@@ -5665,7 +5670,7 @@ impl Workbench {
                 .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
                     if this.step_project_search(true, window, cx)
                         || this.step_mode_menu(true, cx)
-                        || this.step_model(true, cx)
+                        || this.step_model(true, window, cx)
                     {
                         return;
                     }
@@ -5680,7 +5685,7 @@ impl Workbench {
                 .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
                     if this.step_project_search(false, window, cx)
                         || this.step_mode_menu(false, cx)
-                        || this.step_model(false, cx)
+                        || this.step_model(false, window, cx)
                     {
                         return;
                     }
@@ -5693,12 +5698,16 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveRight, window, cx| {
-                    if this.step_mention_folder(true, window, cx) {
+                    if this.move_model_column(true, window, cx)
+                        || this.step_mention_folder(true, window, cx)
+                    {
                         cx.stop_propagation();
                     }
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveLeft, window, cx| {
-                    if this.step_mention_folder(false, window, cx) {
+                    if this.move_model_column(false, window, cx)
+                        || this.step_mention_folder(false, window, cx)
+                    {
                         cx.stop_propagation();
                     }
                 }))

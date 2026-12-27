@@ -1,7 +1,82 @@
 use super::{CASES, Harness, bounds};
-use crate::{Message, Session, queue::Item};
+use crate::{Message, Session, composer::ComposerMenu, queue::Item};
 use gpui::{MouseButton, ScrollDelta, ScrollEvent, point, px};
 use std::time::Duration;
+
+#[test]
+fn model_rail_previews_until_a_model_is_confirmed_and_escape_restores_the_draft() {
+    use super::host::{Host, Request};
+    use serde_json::json;
+
+    for commit in [false, true] {
+        let mut h = Harness::new(commit, !commit, 960., 700., vec![]);
+        let (mut fixture, requests) = Host::fixture();
+        fixture.ready = true;
+        let agent = |id: &str| {
+            json!({
+                "id": id, "name": id, "state":"available", "modes":[],
+                "model":"first", "models":[{"id":"first","name":"First"},{"id":"next","name":"Next"}]
+            })
+        };
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.live.as_mut().unwrap().agents = Some(
+                serde_json::from_value(json!([agent("codex"), agent("claude-code")])).unwrap(),
+            );
+            app.sessions[0].live.agent_id = "codex".into();
+            app.sessions[0].live.checked = Some(serde_json::from_value(agent("codex")).unwrap());
+            app.composer.set_value("Draft".into(), window, cx);
+            app.composer.focus(window, cx);
+            app.toggle_composer_menu(ComposerMenu::Model, Default::default(), cx);
+        });
+        h.draw();
+        h.window.simulate_keystroke("left");
+        h.draw();
+        h.window.simulate_keystroke("down");
+        h.draw();
+        h.update(|app, _, cx| {
+            let slot = &mut app.sessions[0].live;
+            assert_eq!(slot.agent_id, "codex");
+            let preview = slot.preview.as_mut().unwrap();
+            assert_eq!(preview.id, "claude-code");
+            preview.checked = Some(serde_json::from_value(agent("claude-code")).unwrap());
+            cx.notify();
+        });
+        h.draw();
+        h.window
+            .simulate_keystroke(if commit { "enter" } else { "right" });
+        h.draw();
+        h.window.simulate_keystroke("down");
+        h.draw();
+        h.read(|app, _| {
+            assert_eq!(app.composer.open_menu, Some(ComposerMenu::Model));
+            assert_eq!(app.sessions[0].live.agent_id, "codex");
+        });
+        h.window
+            .simulate_keystroke(if commit { "enter" } else { "escape" });
+        h.draw();
+        h.update(|app, window, cx| {
+            let slot = &app.sessions[0].live;
+            assert_eq!(slot.agent_id, if commit { "claude-code" } else { "codex" });
+            assert!(slot.preview.is_none());
+            assert_eq!(app.composer.open_menu, None);
+            assert_eq!(app.composer.value(cx), "Draft");
+            assert!(app.composer.editor_focused(window, cx));
+        });
+        let confirmed =
+            std::iter::from_fn(|| requests.try_recv().ok()).find_map(|line| match line.request {
+                Request::CheckAgent {
+                    accept: Some(_),
+                    model,
+                    ..
+                } => model,
+                _ => None,
+            });
+        assert_eq!(confirmed.as_deref(), commit.then_some("next"));
+    }
+}
 
 #[test]
 fn project_search_wraps_from_recent_to_the_first_sidebar_pin() {
