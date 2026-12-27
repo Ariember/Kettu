@@ -468,6 +468,9 @@ impl Workbench {
         if self.tab_menu_key(event, window, cx) || self.surface_key(event, window, cx) {
             return;
         }
+        if self.sidebar_pin_key(event, window, cx) {
+            return;
+        }
         // Hover leaves focus in Find or the composer. Reserve Escape for the
         // visible popover before a focused input can stop a turn or reject a review.
         let popup_escape = matches_binding(&event.keystroke, "Esc") && self.has_escape_popup();

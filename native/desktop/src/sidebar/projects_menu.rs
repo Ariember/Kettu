@@ -28,6 +28,14 @@ enum Action {
     Archives,
 }
 
+#[derive(Default)]
+struct FoldScope {
+    projects: HashSet<String>,
+    groups: HashSet<String>,
+    pinned: bool,
+    any_open: bool,
+}
+
 impl Workbench {
     pub(super) fn projects_tools(&self, m: Metrics, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -109,24 +117,84 @@ impl Workbench {
             })
     }
 
-    fn project_folder_keys(&self) -> impl Iterator<Item = &str> {
-        std::iter::once("")
-            .chain(
-                self.live
-                    .iter()
-                    .flat_map(|host| host.projects.iter().map(|p| p.path.as_str())),
-            )
-            .chain(
-                self.sessions
-                    .iter()
-                    .filter(|s| {
-                        s.session_available()
-                            && !s.is_draft()
-                            && s.live.source.listed()
-                            && !rows::globally_pinned(s)
-                    })
-                    .map(|s| s.project.as_str()),
-            )
+    fn project_fold_scope(&self) -> FoldScope {
+        let (ids, _, _) = rows::visible_rows(&self.sessions);
+        let tasks = if self.live.is_some() && !self.is_remote_workspace() {
+            self.live_tasks.sidebar_tasks()
+        } else {
+            Vec::new()
+        };
+        let hierarchy = self.sidebar.hierarchy.borrow();
+        let mut projects = rows::project_rows(
+            self.live.as_ref(),
+            &self.sidebar.pinned_projects,
+            &self.sessions,
+            &ids,
+            &hierarchy,
+            &tasks,
+        );
+        let filters = &self.sidebar.project_filters;
+        projects.filter(filters, &self.sessions, &hierarchy);
+        let pinned = !projects.pinned_projects.is_empty()
+            || !projects.pinned_sessions.is_empty()
+            || tasks
+                .iter()
+                .any(|task| task.pinned && rows::matches_task(task, filters));
+        let mut scope = FoldScope {
+            pinned,
+            any_open: pinned && !self.sidebar.pinned_collapsed,
+            ..Default::default()
+        };
+        scope
+            .projects
+            .extend(projects.folders.keys().map(|&path| path.to_owned()));
+        let meta = &self.sidebar.projects.meta;
+        let partitioned = rows::partition_projects_by_group(
+            &projects.unpinned_projects,
+            &meta.groups,
+            &meta.by_path,
+        );
+        // A group hidden by the current filter must keep its fold state. Nested
+        // folders under closed sections do not count as visible open headings.
+        for section in partitioned.grouped {
+            if filters.is_empty() || !section.projects.is_empty() {
+                scope.any_open |= !self
+                    .sidebar
+                    .projects
+                    .collapsed_groups
+                    .contains(&section.group.id);
+                scope.groups.insert(section.group.id.clone());
+            }
+        }
+        scope.any_open |= partitioned
+            .ungrouped
+            .into_iter()
+            .chain(partitioned.no_project)
+            .any(|key| !self.sidebar.collapsed_projects.contains(key));
+        scope
+    }
+
+    fn fold_visible_projects(&mut self, collapse: bool) {
+        let scope = self.project_fold_scope();
+        if scope.pinned {
+            self.sidebar.pinned_collapsed = collapse;
+        }
+        if collapse {
+            self.sidebar
+                .expanded_all_rows
+                .retain(|key| !scope.projects.contains(key));
+            self.sidebar.collapsed_projects.extend(scope.projects);
+            self.sidebar.projects.collapsed_groups.extend(scope.groups);
+        } else {
+            self.sidebar
+                .collapsed_projects
+                .retain(|key| !scope.projects.contains(key));
+            self.sidebar
+                .projects
+                .collapsed_groups
+                .retain(|key| !scope.groups.contains(key));
+            self.sidebar.activity_projects_collapsed = false;
+        }
     }
 
     fn set_projects_submenu(
@@ -173,15 +241,7 @@ impl Workbench {
                 self.sidebar.activity_projects_collapsed = false;
             }
             Action::Clear => self.sidebar.project_filters.clear(),
-            Action::Fold(collapse) => {
-                if collapse {
-                    let keys: HashSet<_> = self.project_folder_keys().collect();
-                    self.sidebar.collapsed_projects = keys.into_iter().map(str::to_owned).collect();
-                } else {
-                    self.sidebar.collapsed_projects.clear();
-                    self.sidebar.activity_projects_collapsed = false;
-                }
-            }
+            Action::Fold(collapse) => self.fold_visible_projects(collapse),
             Action::NewGroup => {
                 self.sidebar.activity_projects_collapsed = false;
                 self.open_create_group_editor(None, window, cx);
@@ -251,11 +311,9 @@ impl Workbench {
         let locate = self.page == Page::Chat
             && self
                 .sessions
-                .get(self.active)
+                .get(self.sidebar_session_index(self.active))
                 .is_some_and(|s| s.session_available() && !s.is_draft() && s.live.source.listed());
-        let collapse = self
-            .project_folder_keys()
-            .any(|key| !self.sidebar.collapsed_projects.contains(key));
+        let collapse = self.project_fold_scope().any_open;
         let active = menu.submenu.map(|(branch, _)| branch);
         let panel = |id, width| popup_card(id, width * t.ui_scale().max(1.), t).role(Role::Menu);
         let item = |id: &'static str,

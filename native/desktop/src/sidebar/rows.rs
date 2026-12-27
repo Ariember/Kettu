@@ -26,8 +26,9 @@ use crate::{
     ui::{Theme, icon, row},
 };
 
-// src/shared/sidebar-reveal.ts::SIDEBAR_ROWS_SHOWN
-pub(super) const ROWS_SHOWN: usize = 5;
+// Replacing one session with a "Show 1 more" row would save no space.
+const ROWS_SHOWN: usize = 5;
+const MIN_HIDDEN: usize = 2;
 
 pub(super) struct ProjectRows<'a> {
     pub pinned_projects: Vec<&'a str>,
@@ -108,6 +109,15 @@ impl ProjectRows<'_> {
         self.folders.retain(|_, folder| {
             folder.sessions.retain(keep);
             folder.tasks.retain(|task| matches_task(task, filters));
+            folder.stats = FolderStats::default();
+            for &id in &folder.sessions {
+                folder
+                    .stats
+                    .record_tree(&sessions[id], hierarchy.stats_of(id));
+            }
+            for task in &folder.tasks {
+                folder.stats.record_task(task);
+            }
             !folder.sessions.is_empty() || !folder.tasks.is_empty()
         });
         self.pinned_projects
@@ -496,28 +506,58 @@ pub(super) fn sort_activity(ids: &mut [usize], sessions: &[Session], demo: bool)
     }
 }
 
+pub(super) fn in_tail(ids: &[usize], id: usize) -> bool {
+    ids.get(ROWS_SHOWN..).is_some_and(|tail| tail.contains(&id))
+}
+
+pub(super) fn prioritize_drafts(
+    ids: &mut [usize],
+    sessions: &[Session],
+    hierarchy: &SessionHierarchy,
+    mode: SessionSortMode,
+) {
+    if mode == SessionSortMode::Custom {
+        return;
+    }
+    // Project pins stay first. Preserve the user's sort within each group.
+    let drafted =
+        |id: usize| !sessions[id].draft.trim().is_empty() || hierarchy.stats_of(id).has_draft;
+    if ids.iter().any(|&id| drafted(id)) {
+        ids.sort_by_key(|&id| {
+            if sessions[id].live.project_pinned_at.is_some() {
+                0
+            } else if drafted(id) {
+                1
+            } else {
+                2
+            }
+        });
+    }
+}
+
+/// Returns whether the folder needs a Show more / Show less button.
 pub(super) fn limit_project_rows(
     ids: &mut Vec<usize>,
     sessions: &[Session],
     active: Option<usize>,
     hierarchy: &SessionHierarchy,
-) {
-    if ids.len() <= ROWS_SHOWN {
-        return;
-    }
-    limit_rows_keeping(ids, sessions, active, |id| {
+    all_shown: bool,
+) -> bool {
+    // Opening a row at the end of an expanded list must not hide "Show less".
+    let active = active.filter(|_| !all_shown);
+    limit_rows_keeping(ids, sessions, active, all_shown, |id| {
         let stats = hierarchy.stats_of(id);
         stats.has_active()
             || stats.has_draft
             || active.is_some_and(|selected| {
                 stats.total_children > 0 && hierarchy.contains_descendant(id, selected)
             })
-    });
+    })
 }
 
 #[cfg(test)]
 fn limit_rows(ids: &mut Vec<usize>, sessions: &[Session], active: Option<usize>) {
-    limit_rows_keeping(ids, sessions, active, |_| false);
+    limit_rows_keeping(ids, sessions, active, false, |_| false);
 }
 
 /// Match sidebar-drafts.ts::limitSidebarRows / keepInSight. Limiting a
@@ -526,19 +566,35 @@ fn limit_rows_keeping(
     ids: &mut Vec<usize>,
     sessions: &[Session],
     active: Option<usize>,
+    all_shown: bool,
     keep: impl Fn(usize) -> bool,
-) {
-    let mut position = 0;
-    ids.retain(|&id| {
+) -> bool {
+    let must_show = |id: usize| {
         let session = &sessions[id];
-        position += 1;
-        position <= ROWS_SHOWN
-            || Some(id) == active
+        Some(id) == active
+            || session.live.project_pinned_at.is_some()
             || session.waiting
             || session_is_running(session)
             || !session.draft.trim().is_empty()
             || keep(id)
-    });
+    };
+    if ids.len() < ROWS_SHOWN + MIN_HIDDEN
+        || ids[ROWS_SHOWN..]
+            .iter()
+            .filter(|&&id| !must_show(id))
+            .nth(MIN_HIDDEN - 1)
+            .is_none()
+    {
+        return false;
+    }
+    if !all_shown {
+        let mut position = 0;
+        ids.retain(|&id| {
+            position += 1;
+            position <= ROWS_SHOWN || must_show(id)
+        });
+    }
+    true
 }
 
 // Maximum PR entries listed inside a multi-PR badge tooltip, mirroring upstream `pr-badge.tsx`.
@@ -1190,7 +1246,7 @@ mod tests {
         assert_eq!(ids, [0, 1, 2, 3, 4, 6, 7, 8, 10]);
 
         let mut kept: Vec<_> = (0..sessions.len()).collect();
-        limit_rows_keeping(&mut kept, &sessions, None, |id| id == 9);
+        limit_rows_keeping(&mut kept, &sessions, None, false, |id| id == 9);
         assert_eq!(kept, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
     }
 
@@ -1209,8 +1265,56 @@ mod tests {
         let tree = SessionHierarchy::build(&sessions, &ids);
         let rows = project_rows(None, &[], &sessions, &ids, &tree, &[]);
         let mut roots = rows.folders[""].sessions.clone();
-        limit_project_rows(&mut roots, &sessions, Some(9), &tree);
+        assert!(!limit_project_rows(
+            &mut roots,
+            &sessions,
+            Some(9),
+            &tree,
+            false
+        ));
+        assert_eq!(roots, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        sessions.push(chat("Another idle row", 12, None));
+        roots.push(12);
+        assert!(limit_project_rows(
+            &mut roots,
+            &sessions,
+            Some(9),
+            &tree,
+            false
+        ));
         assert_eq!(roots, [0, 1, 2, 3, 4, 6, 7, 8]);
+    }
+
+    #[test]
+    fn project_pins_and_drafts_stay_visible_without_replacing_custom_order() {
+        let mut sessions: Vec<_> = (0..10).map(|id| chat("test", id, None)).collect();
+        sessions[1].live.project_pinned_at = Some(1);
+        sessions[6].draft = "unsent".into();
+        sessions[8].draft = "another".into();
+        let tree = SessionHierarchy::default();
+        let mut ids = vec![1, 0, 2, 3, 4, 5, 6, 7, 8, 9];
+        prioritize_drafts(&mut ids, &sessions, &tree, SessionSortMode::Custom);
+        assert_eq!(ids, [1, 0, 2, 3, 4, 5, 6, 7, 8, 9]);
+        prioritize_drafts(&mut ids, &sessions, &tree, SessionSortMode::Activity);
+        assert_eq!(ids, [1, 6, 8, 0, 2, 3, 4, 5, 7, 9]);
+        sessions[5].live.project_pinned_at = Some(2);
+        assert!(limit_project_rows(
+            &mut ids,
+            &sessions,
+            Some(9),
+            &tree,
+            false
+        ));
+        assert_eq!(ids, [1, 6, 8, 0, 2, 5, 9]);
+        ids.push(7);
+        assert!(limit_project_rows(
+            &mut ids,
+            &sessions,
+            Some(9),
+            &tree,
+            true
+        ));
+        assert_eq!(ids, [1, 6, 8, 0, 2, 5, 9, 7]);
     }
 
     #[test]
@@ -1275,13 +1379,11 @@ mod tests {
         order_activity_projects(&mut activity, &meta, |path| match path {
             "/a" => FolderStats {
                 waiting: 1,
-                running: 0,
-                unread: 0,
+                ..Default::default()
             },
             "/b" => FolderStats {
-                waiting: 0,
                 running: 1,
-                unread: 0,
+                ..Default::default()
             },
             _ => FolderStats::default(),
         });

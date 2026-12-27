@@ -244,7 +244,9 @@ impl Workbench {
             .sessions
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| (s.session_available() && !s.is_draft()).then_some(i))
+            .filter_map(|(i, s)| {
+                (s.session_available() && !s.is_draft() && s.live.source.listed()).then_some(i)
+            })
             .collect();
         if real_indices.is_empty() {
             return Vec::new();
@@ -304,6 +306,12 @@ impl Workbench {
                     mode,
                     self.custom_session_order_for_project(project_key),
                     self.demo,
+                );
+                rows::prioritize_drafts(
+                    &mut real_indices,
+                    &self.sessions,
+                    &self.sidebar.hierarchy.borrow(),
+                    mode,
                 );
                 real_indices
                     .into_iter()

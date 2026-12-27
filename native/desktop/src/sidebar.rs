@@ -7,6 +7,7 @@ pub(crate) mod completed_archive;
 mod folder_reorder;
 mod navigation;
 mod peek;
+mod pin;
 pub(crate) mod plan_ring;
 pub(crate) mod plugins;
 pub(crate) mod projects;
@@ -222,6 +223,7 @@ enum SidebarPopup {
         pos: Point<Pixels>,
     },
     Projects(projects_menu::Menu),
+    Pin(pin::Menu),
     PinnedSort {
         pos: Point<Pixels>,
     },
@@ -244,19 +246,44 @@ struct FolderStats {
     waiting: usize,
     running: usize,
     unread: usize,
+    failed: bool,
+    starting: bool,
+    interrupted: bool,
+    has_draft: bool,
 }
 
 impl FolderStats {
     fn is_empty(self) -> bool {
-        self.waiting == 0 && self.running == 0 && self.unread == 0
+        !self.has_draft && self.signal().is_none()
+    }
+
+    fn signal(self) -> Option<RowSignal> {
+        if self.waiting > 0 {
+            Some(RowSignal::Waiting)
+        } else if self.failed {
+            Some(RowSignal::Failed)
+        } else if self.running > 0 {
+            Some(RowSignal::Running)
+        } else if self.starting {
+            Some(RowSignal::Starting)
+        } else if self.interrupted {
+            Some(RowSignal::Interrupted)
+        } else {
+            (self.unread > 0).then_some(RowSignal::Unread)
+        }
     }
 
     fn record(&mut self, s: &Session) {
+        use crate::host::live::Status;
         // A host reports an approval pause as an unfinished turn. It does
         // not imply a second session is still working in the same folder.
         self.waiting += usize::from(s.waiting);
         self.running += usize::from(!s.waiting && session_is_running(s));
         self.unread += usize::from(s.unread);
+        self.failed |= s.host_info.status == Some(Status::Failed);
+        self.starting |= !s.waiting && s.host_info.status == Some(Status::Starting);
+        self.interrupted |= s.host_info.interruption.is_some();
+        self.has_draft |= !s.draft.trim().is_empty();
     }
 
     fn record_tree(&mut self, root: &Session, descendants: children::DescendantStats) {
@@ -264,6 +291,10 @@ impl FolderStats {
         self.waiting += descendants.waiting;
         self.running += descendants.running;
         self.unread += descendants.unread;
+        self.failed |= descendants.failed;
+        self.starting |= descendants.starting;
+        self.interrupted |= descendants.interrupted;
+        self.has_draft |= descendants.has_draft;
     }
 
     fn record_task(&mut self, task: &crate::tasks_live::SidebarTask<'_>) {
@@ -277,6 +308,10 @@ impl FolderStats {
         self.waiting += other.waiting;
         self.running += other.running;
         self.unread += other.unread;
+        self.failed |= other.failed;
+        self.starting |= other.starting;
+        self.interrupted |= other.interrupted;
+        self.has_draft |= other.has_draft;
     }
 }
 
@@ -330,7 +365,7 @@ impl RowSignal {
             Some(Self::Running)
         } else if session.host_info.interruption.is_some() || rolled.interrupted {
             Some(Self::Interrupted)
-        } else if session.host_info.status == Some(Status::Starting) {
+        } else if session.host_info.status == Some(Status::Starting) || rolled.starting {
             Some(Self::Starting)
         } else if let Some((expiry, estimate)) = cache {
             Some(Self::Cache(expiry, estimate))
@@ -349,6 +384,32 @@ impl RowSignal {
             Self::Unread => t.tr("Unread", "未读"),
             Self::Cache(..) => return None,
         })
+    }
+
+    fn render(self, id: impl Into<ElementId>, t: Theme) -> AnyElement {
+        let slot = row().size(px(16.)).justify_center().flex_shrink_0();
+        match self {
+            Self::Waiting => slot.child(render_waiting_dot(t)).into_any_element(),
+            Self::Failed => slot
+                .child(icon("Alert02Icon", 14., t.c("danger")))
+                .into_any_element(),
+            Self::Running => render_turn_dots(id, t),
+            Self::Interrupted => slot
+                .child(icon("AlertCircleIcon", 14., t.c("warning")))
+                .into_any_element(),
+            Self::Starting => slot
+                .child(crate::thread::render_thinking_dots(
+                    id,
+                    t,
+                    12.,
+                    t.c("thread-fox"),
+                ))
+                .into_any_element(),
+            Self::Cache(expiry, estimate) => {
+                render_cache_ring(id, expiry, estimate, plan_ring::now_ms(), t).into_any_element()
+            }
+            Self::Unread => render_unread_dot(t).into_any_element(),
+        }
     }
 }
 
@@ -378,7 +439,8 @@ pub(crate) struct SidebarState {
     pub(crate) collapsed_projects: HashSet<String>,
     pub(crate) pinned_projects: Vec<String>,
     pub(crate) expanded_all_rows: HashSet<String>,
-    pub(crate) expanded_parents: HashMap<String, bool>,
+    collapsed_over: Option<usize>,
+    expanded_parents: RefCell<HashMap<String, bool>>,
     pub(crate) title_sorted_projects: HashSet<String>,
     pub(crate) projects: projects::SidebarProjectsState,
     pub(crate) host_name: String,
@@ -389,6 +451,7 @@ pub(crate) struct SidebarState {
     folder_drag: std::rc::Weak<folder_reorder::FolderDrag>,
     hovered: Option<HoveredItem>,
     session_card: session_card::State,
+    pin: pin::State,
     subagents: RefCell<HashMap<usize, subagents::Group>>,
     show_finished_subagents: bool,
     panel_was_visible: bool,
@@ -442,7 +505,8 @@ impl Default for SidebarState {
             collapsed_projects: HashSet::new(),
             pinned_projects: Vec::new(),
             expanded_all_rows: HashSet::new(),
-            expanded_parents: HashMap::new(),
+            collapsed_over: None,
+            expanded_parents: RefCell::default(),
             title_sorted_projects: HashSet::new(),
             projects: projects::SidebarProjectsState::default(),
             host_name,
@@ -453,6 +517,7 @@ impl Default for SidebarState {
             folder_drag: Default::default(),
             hovered: None,
             session_card: Default::default(),
+            pin: Default::default(),
             subagents: Default::default(),
             show_finished_subagents: false,
             panel_was_visible: false,
@@ -500,6 +565,7 @@ impl SidebarState {
 
     pub(crate) fn close_popups(&mut self) -> bool {
         let closed_preview = self.session_card.dismiss();
+        self.pin = Default::default();
         self.plan_hover = Default::default();
         self.plan_ring_hovered = false;
         self.plugins.project_menu_expanded = false;
@@ -508,6 +574,7 @@ impl SidebarState {
 
     pub(crate) fn disconnect_projects(&mut self) {
         self.session_card.dismiss();
+        self.pin = Default::default();
         self.projects.disconnect();
         self.project_filters.clear();
         self.cache_wakeup.borrow_mut().take();
@@ -515,6 +582,7 @@ impl SidebarState {
             self.popup,
             Some(
                 SidebarPopup::Projects(_)
+                    | SidebarPopup::Pin(_)
                     | SidebarPopup::Project { .. }
                     | SidebarPopup::ProjectGroup { .. }
                     | SidebarPopup::PinnedSort { .. }
@@ -550,11 +618,13 @@ impl SidebarState {
     fn toggle_project_collapsed(&mut self, project: &str) {
         if !self.collapsed_projects.remove(project) {
             self.collapsed_projects.insert(project.to_string());
+            self.expanded_all_rows.remove(project);
         }
     }
 
     fn toggle_parent_expanded(&mut self, session_key: &str, currently_expanded: bool) {
         self.expanded_parents
+            .get_mut()
             .insert(session_key.to_owned(), !currently_expanded);
     }
 
@@ -1048,6 +1118,30 @@ fn render_unread_dot(t: Theme) -> Div {
         .justify_center()
         .flex_shrink_0()
         .child(div().size(px(6.)).rounded_full().bg(t.c("shell-accent")))
+}
+
+fn draft_tag(t: Theme, active: bool, compact: bool) -> Div {
+    let scale = t.ui_scale();
+    let label = t.tr("Draft", "草稿");
+    row()
+        .h(px(17. * scale))
+        .px(px(if compact { 3. } else { 5. }))
+        .rounded(px(5.))
+        .bg(t.c(if active { "bg-surface" } else { "bg-subtle" }))
+        .text_size(px(11. * scale))
+        .line_height(px(11. * scale))
+        .text_color(t.c("text-secondary"))
+        .when(!compact, |el| el.child(label))
+        .when(compact, |el| {
+            el.child(
+                row()
+                    .id("draft-tag")
+                    .role(Role::Status)
+                    .aria_label(label)
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .child(icon("PencilEdit02Icon", 11., t.c("text-secondary"))),
+            )
+        })
 }
 
 fn render_cache_ring(
@@ -1558,8 +1652,8 @@ impl Workbench {
                 .sessions
                 .get(self.active)
                 .is_none_or(|s| !s.session_available() || s.is_draft());
-        let active_real_chat_idx =
-            (self.page == Page::Chat && !active_is_empty_chat).then_some(self.active);
+        let active_real_chat_idx = (self.page == Page::Chat && !active_is_empty_chat)
+            .then(|| self.sidebar_session_index(self.active));
         if self.page == Page::Chat
             && self.split.is_split()
             && self.overlay != Some(Overlay::Settings)
@@ -1939,6 +2033,10 @@ impl Workbench {
     }
 
     pub(crate) fn sync_sidebar_visibility(&mut self, cx: &mut Context<Self>) -> bool {
+        self.dismiss_stale_pin();
+        if self.page != Page::Chat || self.sidebar.collapsed_over != Some(self.active) {
+            self.sidebar.collapsed_over = None;
+        }
         // A resized window can hide the panel without a toggle. The standalone
         // activity bar can still open its own menus after the panel disappears.
         let visible = self.layout.drawer
@@ -1946,6 +2044,16 @@ impl Workbench {
         let hidden = self.sidebar.panel_was_visible && !visible;
         if hidden {
             self.close_sidebar_popups(cx);
+        }
+        if visible && !self.sidebar.selection.is_empty() {
+            if !self.workspace_includes_local()
+                || self.live.as_ref().is_some_and(|live| live.archives.visible)
+            {
+                self.sidebar.selection.clear();
+            } else {
+                let shown = self.visible_sidebar_sessions();
+                self.sidebar.selection.retain_visible(shown);
+            }
         }
         self.sidebar.panel_was_visible = visible;
         hidden
@@ -2381,6 +2489,9 @@ impl Workbench {
                     .child(
                         row()
                             .id("section-pinned-toggle")
+                            .role(Role::Button)
+                            .aria_label(t.tr("Pinned", "已置顶"))
+                            .aria_expanded(pinned_open)
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -2403,6 +2514,18 @@ impl Workbench {
                                         t.c("shell-faint")
                                     })
                                     .child(t.tr("Pinned", "已置顶")),
+                            )
+                            .child(
+                                div()
+                                    .ml(m.snap(4.))
+                                    .text_size(m.text(12.))
+                                    .text_color(t.c("shell-faint"))
+                                    .child(
+                                        (pinned_projects.len()
+                                            + pinned_sessions.len()
+                                            + pinned_tasks.len())
+                                        .to_string(),
+                                    ),
                             )
                             .when(!pinned_open || pinned_hovered, |el| {
                                 el.child(crate::ui::chevron(
@@ -2694,10 +2817,19 @@ impl Workbench {
         let stats = hierarchy.stats_of(idx);
         let child_selected =
             active_real_chat_idx.is_some_and(|active| hierarchy.contains_descendant(idx, active));
-        let user_expanded = self.sessions[idx]
-            .live
-            .session_key()
-            .and_then(|key| self.sidebar.expanded_parents.get(key).copied());
+        let parent_key = self.sessions[idx].live.session_key();
+        let user_expanded =
+            parent_key.and_then(|key| self.sidebar.expanded_parents.borrow().get(key).copied());
+        // A worker finishing between two turns must not collapse its siblings.
+        if user_expanded.is_none()
+            && stats.has_active()
+            && let Some(key) = parent_key
+        {
+            self.sidebar
+                .expanded_parents
+                .borrow_mut()
+                .insert(key.to_owned(), true);
+        }
         let expanded = children::resolve_parent_expansion(
             has_children,
             user_expanded,
@@ -2903,6 +3035,12 @@ impl Workbench {
                             )))
                         }),
                 )
+                .when(m.compact_tools && !open && !stats.is_empty(), |el| {
+                    el.child(self.render_collapsed_stats_indicator(
+                        SharedString::from(format!("folder-dots:{project_key}")),
+                        stats,
+                    ))
+                })
                 .when(show_tools, |el| {
                     el.child(
                         row()
@@ -2965,7 +3103,7 @@ impl Workbench {
                     )
                 })
                 .when(!show_tools, |el| {
-                    el.child(row().w(m.sec_h * 2. + px(2.)).mr(m.snap(-2.)).flex_shrink_0()
+                    el.child(row().min_w(m.sec_h * 2. + px(2.)).mr(m.snap(-2.)).flex_shrink_0()
                         .when(!open && !stats.is_empty(), |end| {
                             end.child(self.render_collapsed_stats_indicator(
                                 SharedString::from(format!("folder-dots:{project_key}")),
@@ -3024,19 +3162,29 @@ impl Workbench {
                             self.custom_session_order_for_project(project_key),
                             self.demo,
                         );
+                        rows::prioritize_drafts(
+                            &mut folder_sessions,
+                            &self.sessions,
+                            &hierarchy,
+                            mode,
+                        );
                         let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
                         let total = folder_sessions.len();
-                        let filtering = !self.sidebar.project_filters.is_empty();
-                        if !all_shown && !filtering {
-                            rows::limit_project_rows(
+                        let active = active_real_chat_idx
+                            .filter(|&id| self.sidebar.collapsed_over != Some(id));
+                        let collapsible = self.sidebar.project_filters.is_empty()
+                            && rows::limit_project_rows(
                                 &mut folder_sessions,
                                 &self.sessions,
-                                active_real_chat_idx,
+                                active,
                                 &hierarchy,
+                                all_shown,
                             );
-                        }
                         let hidden = total - folder_sessions.len();
 
+                        let shown_tail = active_real_chat_idx.filter(|&id| {
+                            all_shown && rows::in_tail(&folder_sessions, hierarchy.root_of(id))
+                        });
                         for idx in folder_sessions {
                             inner = self.append_session_tree(
                                 inner,
@@ -3055,7 +3203,7 @@ impl Workbench {
                             );
                         }
 
-                        if !filtering && (hidden > 0 || (all_shown && total > rows::ROWS_SHOWN)) {
+                        if collapsible {
                             let more = HoveredItem::More(proj.clone());
                             let more_label = if all_shown {
                                 t.tr("Show less", "收起").to_string()
@@ -3064,11 +3212,13 @@ impl Workbench {
                             } else {
                                 format!("Show {hidden} more")
                             };
+                            let more_id = format!("folder-show-more:{project_key}");
                             inner = inner.child(
-                                row()
-                                    .id(SharedString::from(format!(
-                                        "folder-show-more:{project_key}"
-                                    )))
+                                crate::ui::test_target(row(), &more_id)
+                                    .id(SharedString::from(more_id))
+                                    .role(Role::Button)
+                                    .aria_expanded(all_shown)
+                                    .aria_label(more_label.clone())
                                     .w_full()
                                     .h(m.row_h)
                                     .mt(m.nav_gap)
@@ -3092,8 +3242,13 @@ impl Workbench {
                                         this.set_hovered(more.clone(), over, cx)
                                     }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.sidebar.expanded_all_rows.remove(&proj) {
+                                        if this.sidebar.expanded_all_rows.remove(&proj) {
+                                            if shown_tail.is_some() {
+                                                this.sidebar.collapsed_over = shown_tail;
+                                            }
+                                        } else {
                                             this.sidebar.expanded_all_rows.insert(proj.clone());
+                                            this.sidebar.collapsed_over = None;
                                         }
                                         cx.notify();
                                     }))
@@ -3208,7 +3363,8 @@ impl Workbench {
             .flatten();
         let picked = self.is_session_selected(index);
         let active = active || picked || completed_picked;
-        let menu_open = matches!(self.overlay, Some(Overlay::Session(id, _)) if id == index)
+        let menu_open = self.pin_open((index, scope))
+            || matches!(self.overlay, Some(Overlay::Session(id, _)) if id == index)
             || matches!(self.sidebar.popup, Some(SidebarPopup::Reminder { session_index, .. }) if session_index == index);
         let disabled = completed_selecting && tree.completed_pick == Some(false);
         let hovered =
@@ -3229,18 +3385,20 @@ impl Workbench {
             && self.session_card_allowed(badge_id, cx);
         let card_visible =
             self.sidebar.session_card.visible(card_id) && self.session_card_allowed(card_id, cx);
-        let in_view = menu_open
-            || self.sidebar.visible_split.borrow().contains(&index)
-            || card_visible
-            || badge_open;
+        let in_split = !active && self.sidebar.visible_split.borrow().contains(&index);
+        let in_view = menu_open || in_split || card_visible || badge_open;
         let show_tools = !completed_selecting && (hovered || menu_open || m.compact_tools);
         let hide_end = show_tools && !m.compact_tools;
-        let row_fg = if active || hovered || in_view {
+        let remote_away = self.is_remote_workspace()
+            && self.remote_connection_status()
+                != crate::host::remote::RemoteConnectionStatus::Online;
+        let row_fg = if remote_away {
+            t.c("shell-faint")
+        } else if active || hovered || in_view {
             t.c("shell-ink")
         } else {
             t.c("shell-row")
         };
-        let is_pinned = sess.pinned;
         let is_running = session_is_running(sess);
         let session_prs = sess.live.prs();
         let session_reminder = sess
@@ -3252,14 +3410,21 @@ impl Workbench {
         let has_branch = sess.branch && !has_pr_badge;
         let progress = sess.progress.filter(|&(_, total)| total > 0);
         let agent = sess.agent;
-        let title = if sess.title.trim().is_empty() {
+        let regenerating = sess.live.regenerating();
+        let title = if regenerating {
+            t.tr("Regenerating title…", "正在重新生成标题…").to_owned()
+        } else if sess.title.trim().is_empty() {
             t.tr("Untitled session", "未命名会话").to_string()
         } else {
             sess.title.clone()
         };
 
         let now = plan_ring::now_ms();
-        let cache_state = sidebar_cache_state(sess, now);
+        let cache_state = if remote_away {
+            SidebarCacheState::Unknown
+        } else {
+            sidebar_cache_state(sess, now)
+        };
         let cache_gone = cache_state.is_gone();
         let cache_ending = match cache_state {
             SidebarCacheState::Ending {
@@ -3284,34 +3449,14 @@ impl Workbench {
         };
 
         let rolled = tree.rolled_up.unwrap_or_default();
-        let signal = RowSignal::for_session(sess, rolled, cache_ending);
-        let description = signal.map_or(cache_gone_label, |signal| signal.label(t));
+        let signal = RowSignal::for_session(sess, rolled, cache_ending).filter(|_| !remote_away);
+        let description = signal
+            .map_or(cache_gone_label, |signal| signal.label(t))
+            .or_else(|| in_split.then(|| t.tr("In split view", "已在分屏中打开")));
         let show_indicator = !hide_end || subagents.is_some();
         let indicator = signal.filter(|_| show_indicator).map(|signal| {
-            let slot = row().size(px(16.)).justify_center().flex_shrink_0();
             let id = SharedString::from(format!("sess-status:{scope}:{index}"));
-            match signal {
-                RowSignal::Waiting => slot.child(render_waiting_dot(t)).into_any_element(),
-                RowSignal::Failed => slot
-                    .child(icon("Alert02Icon", 14., t.c("danger")))
-                    .into_any_element(),
-                RowSignal::Running => render_turn_dots(id, t),
-                RowSignal::Interrupted => slot
-                    .child(icon("AlertCircleIcon", 14., t.c("warning")))
-                    .into_any_element(),
-                RowSignal::Starting => slot
-                    .child(crate::thread::render_thinking_dots(
-                        id,
-                        t,
-                        12.,
-                        t.c("thread-fox"),
-                    ))
-                    .into_any_element(),
-                RowSignal::Cache(expiry, estimate) => {
-                    render_cache_ring(id, expiry, estimate, now, t).into_any_element()
-                }
-                RowSignal::Unread => render_unread_dot(t).into_any_element(),
-            }
+            signal.render(id, t)
         });
 
         // Keep the badge and status in place when hover tools replace the row end.
@@ -3357,9 +3502,6 @@ impl Workbench {
             .flatten();
         let abnormal_wt = worktree_badge.as_ref().filter(|b| b.is_abnormal());
         let ready_wt = worktree_badge.as_ref().filter(|b| !b.is_abnormal());
-        let remote_away = self.is_remote_workspace()
-            && self.remote_connection_status()
-                != crate::host::remote::RemoteConnectionStatus::Online;
         let updated_at_ms = activity_time::session_activity_timestamp_ms(sess);
         let activity_time_text = activity_time::should_show_session_row_time(
             self.settings.sidebar_activity_time && session_reminder.is_none(),
@@ -3377,7 +3519,13 @@ impl Workbench {
 
         let has_sub = subtitle.is_some();
         let has_draft = !sess.draft.trim().is_empty() || rolled.has_draft;
-        let project_pin = sess.live.project_pinned_at.is_some();
+        let project_pin =
+            indent && tree.depth == 0 && !has_sub && sess.live.project_pinned_at.is_some();
+        let compact_draft = (has_pr_badge
+            || worktree_badge.is_some()
+            || subagents.is_some()
+            || session_reminder.is_some())
+            && self.layout.sidebar - 18. <= 17.5 * t.ui;
         let has_end = progress.is_some()
             || has_draft
             || project_pin
@@ -3387,20 +3535,22 @@ impl Workbench {
             || indicator.is_some()
             || activity_time_text.is_some();
 
-        let reorder_group = (tree.depth == 0 && !renaming)
-            .then(|| match scope {
-                "pinned" => Some(reorder::ReorderGroup::Pinned),
-                "project" => Some(reorder::ReorderGroup::Project(sess.project.clone())),
-                _ => None,
-            })
-            .flatten();
+        let reorder_group =
+            (tree.depth == 0 && !renaming && self.sidebar.project_filters.is_empty())
+                .then(|| match scope {
+                    "pinned" => Some(reorder::ReorderGroup::Pinned),
+                    "project" => Some(reorder::ReorderGroup::Project(sess.project.clone())),
+                    _ => None,
+                })
+                .flatten();
         let drop_indicator = reorder_group
             .as_ref()
             .and_then(|group| self.sidebar.reorder.drop_indicator_for(group, index));
         let is_drag_source = reorder_group
             .as_ref()
             .is_some_and(|group| self.sidebar.reorder.is_dragging(group, index));
-        let can_preview = !renaming && !completed_selecting && !is_drag_source && !menu_open;
+        let can_preview =
+            !renaming && !completed_selecting && !is_drag_source && !menu_open && !remote_away;
 
         row()
             .id(SharedString::from(format!("sess-row:{scope}:{index}")))
@@ -3688,6 +3838,20 @@ impl Workbench {
                             )
                             .child(if renaming {
                                 self.session_title_field(false, cx)
+                            } else if regenerating {
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(m.snap(6.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(crate::thread::render_working_dots(
+                                        SharedString::from(format!("sess-rename:{scope}:{index}")),
+                                        t,
+                                        12.,
+                                        t.c("thread-fox"),
+                                    ))
+                                    .child(div().min_w_0().truncate().child(title))
+                                    .into_any_element()
                             } else {
                                 div()
                                     .flex_1()
@@ -3803,17 +3967,7 @@ impl Workbench {
                         .gap(m.snap(6.0))
                         .flex_shrink_0()
                         .when(has_draft, |end| {
-                            end.child(
-                                row()
-                                    .h(m.text(17.))
-                                    .px(px(5.))
-                                    .rounded(px(5.))
-                                    .bg(t.c(if active { "bg-surface" } else { "bg-subtle" }))
-                                    .text_size(m.text(11.))
-                                    .line_height(m.text(11.))
-                                    .text_color(t.c("text-secondary"))
-                                    .child(t.tr("Draft", "草稿")),
-                            )
+                            end.child(draft_tag(t, active, compact_draft))
                         })
                         .when(project_pin, |end| {
                             end.child(row().size(px(14.)).justify_center().child(icon(
@@ -3867,11 +4021,6 @@ impl Workbench {
                 )
             })
             .when(show_tools && !renaming, |el| {
-                let (pin_glyph, pin_label) = if is_pinned {
-                    ("PinOffIcon", t.tr("Unpin", "取消置顶"))
-                } else {
-                    ("PinIcon", t.tr("Pin", "置顶"))
-                };
                 let shortcuts = !remote_away && !m.compact_tools;
                 let tool = |name: &str, glyph, size, label| {
                     icon_btn(
@@ -3908,7 +4057,9 @@ impl Workbench {
                     .flex_shrink_0()
                     .child(
                         tool("more", "MoreHorizontalIcon", 15., t.tr("More", "更多"))
-                            .when(menu_open, |button| button.bg(chip))
+                            .when(menu_open && !self.pin_open((index, scope)), |button| {
+                                button.bg(chip)
+                            })
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.close_sidebar_popups(cx);
@@ -3916,13 +4067,7 @@ impl Workbench {
                             })),
                     )
                     .when(shortcuts && sess.live.can_pin() && can_rename, |actions| {
-                        actions.child(tool("pin", pin_glyph, 14., pin_label).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_sidebar_popups(cx);
-                                this.toggle_session_pin(index, cx);
-                            },
-                        )))
+                        actions.child(self.session_pin_button((index, scope), m, cx))
                     })
                     .when(can_archive, |actions| {
                         let button = tool("archive", "Archive03Icon", 14., t.tr("Archive", "归档"))
@@ -4361,29 +4506,49 @@ impl Workbench {
         stats: FolderStats,
     ) -> Div {
         let t = self.theme;
-        if stats.waiting > 0 && stats.running > 0 {
-            return row()
-                .ml_auto()
-                .gap(px(6.))
-                .flex_shrink_0()
-                .child(render_waiting_dot(t))
-                .child(render_turn_dots(dots_id, t));
-        }
-        if stats.waiting > 0 {
-            return row()
-                .ml_auto()
-                .size(px(16.))
-                .justify_center()
-                .flex_shrink_0()
-                .child(render_waiting_dot(t));
-        }
-        if stats.running > 0 {
-            return div()
-                .ml_auto()
-                .flex_shrink_0()
-                .child(render_turn_dots(dots_id, t));
-        }
-        div().ml_auto().flex_shrink_0().child(render_unread_dot(t))
+        let away = self.is_remote_workspace()
+            && self.remote_connection_status()
+                != crate::host::remote::RemoteConnectionStatus::Online;
+        let signal = stats.signal().filter(|_| !away);
+        let concurrent = if stats.waiting > 0 && !away {
+            if stats.running > 0 {
+                Some(RowSignal::Running)
+            } else {
+                stats.starting.then_some(RowSignal::Starting)
+            }
+        } else {
+            None
+        };
+        let id = dots_id.into();
+        let compact = signal.is_some() && self.layout.sidebar - 18. <= 17.5 * t.ui;
+        row()
+            .ml_auto()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .when(stats.has_draft, |end| {
+                end.child(draft_tag(t, false, compact))
+            })
+            .when_some(signal, |end, signal| {
+                let label = match concurrent {
+                    Some(RowSignal::Running) => {
+                        t.tr("Waiting for you and running", "等待你处理，另有会话运行中")
+                    }
+                    Some(_) => t.tr("Waiting for you and starting", "等待你处理，另有会话启动中"),
+                    None => signal.label(t).expect("folder statuses have labels"),
+                };
+                end.child(
+                    row()
+                        .id(id)
+                        .role(Role::Status)
+                        .aria_label(label)
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .gap(px(6.))
+                        .child(signal.render("primary", t))
+                        .when_some(concurrent, |r, other| {
+                            r.child(other.render("concurrent", t))
+                        }),
+                )
+            })
     }
 
     fn account_name(&self, signed_in: bool) -> String {
@@ -4598,6 +4763,7 @@ impl Workbench {
 
         let menu_elem = match popup {
             SidebarPopup::Projects(menu) => self.render_projects_menu(menu, cx),
+            SidebarPopup::Pin(menu) => self.render_pin_menu(menu, cx),
             SidebarPopup::Toolbar { pos } => {
                 let layout = self.resolve_folded_toolbar(
                     self.layout.sidebar,
@@ -5394,7 +5560,8 @@ impl Workbench {
         }
         let (real_indices, _, _) = rows::visible_rows(&self.sessions);
         let hierarchy = children::SessionHierarchy::build(&self.sessions, &real_indices);
-        let root = hierarchy.root_of(self.active);
+        let shown = self.sidebar_session_index(self.active);
+        let root = hierarchy.root_of(shown);
         if !rows::matches_tree(
             &self.sessions[root],
             hierarchy.stats_of(root),
@@ -5404,14 +5571,19 @@ impl Workbench {
         }
         let proj = self.sessions[root].project.clone();
         let mut unfolding = self.sidebar.activity_projects_collapsed;
-        for ancestor in hierarchy.ancestors_of(self.active) {
+        for ancestor in hierarchy.ancestors_of(shown) {
             if let Some(key) = self.sessions[ancestor].live.session_key() {
-                unfolding |=
-                    self.sidebar.expanded_parents.insert(key.to_owned(), true) == Some(false);
+                unfolding |= self
+                    .sidebar
+                    .expanded_parents
+                    .get_mut()
+                    .insert(key.to_owned(), true)
+                    == Some(false);
             }
         }
         self.hide_archives();
         self.sidebar.activity_view = false;
+        self.sidebar.collapsed_over = None;
         self.sidebar.activity_projects_collapsed = false;
         if rows::globally_pinned(&self.sessions[root]) || self.project_is_pinned(&proj) {
             unfolding |= self.sidebar.pinned_collapsed;
@@ -5432,7 +5604,7 @@ impl Workbench {
             .set(self.active_sidebar_task_id().is_some());
         self.sidebar
             .reveal
-            .start(self.active, unfolding, self.theme.reduce_motion, cx);
+            .start(shown, unfolding, self.theme.reduce_motion, cx);
         cx.notify();
     }
 }

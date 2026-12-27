@@ -250,9 +250,14 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.ids.is_empty()
+    }
+
+    pub(super) fn retain_visible(&mut self, rows: Vec<usize>) {
+        let visible: HashSet<_> = rows.into_iter().collect();
+        self.ids.retain(|id| visible.contains(id));
+        self.anchor = self.anchor.filter(|id| visible.contains(id));
     }
 
     #[cfg(test)]

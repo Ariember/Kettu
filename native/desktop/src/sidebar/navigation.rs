@@ -95,12 +95,14 @@ fn append_folder_order(
             .map_or(&[] as &[String], |meta| meta.session_order.as_slice())
     };
     rows::sort_rows_with_order(&mut folder_sessions, ctx.sessions, mode, custom, ctx.demo);
+    rows::prioritize_drafts(&mut folder_sessions, ctx.sessions, hierarchy, mode);
     if ctx.filters.is_empty() && !ctx.expanded_all_rows.contains(project_key) {
         rows::limit_project_rows(
             &mut folder_sessions,
             ctx.sessions,
             ctx.active_real_chat_idx,
             hierarchy,
+            false,
         );
     }
     for idx in folder_sessions {
@@ -252,6 +254,23 @@ pub(crate) fn step_in_order(
 }
 
 impl Workbench {
+    // A native subagent has a badge, not its own row. Its nearest listed
+    // parent remains marked while the user is reading that subagent.
+    pub(super) fn sidebar_session_index(&self, index: usize) -> usize {
+        let mut row = index;
+        while self
+            .sessions
+            .get(row)
+            .is_some_and(|session| session.live.source.origin.as_deref() == Some("subagent"))
+        {
+            let Some(parent) = self.parent_session(row) else {
+                return index;
+            };
+            row = parent;
+        }
+        row
+    }
+
     pub(crate) fn visible_sidebar_sessions(&self) -> Vec<usize> {
         let archives_open = self.live.as_ref().is_some_and(|live| live.archives.visible);
         let activity_view = !archives_open && self.sidebar.activity_view;
@@ -260,8 +279,8 @@ impl Workbench {
                 .sessions
                 .get(self.active)
                 .is_none_or(|s| !s.session_available() || s.is_draft());
-        let active_real_chat_idx =
-            (self.page == Page::Chat && !active_is_empty_chat).then_some(self.active);
+        let active_real_chat_idx = (self.page == Page::Chat && !active_is_empty_chat)
+            .then(|| self.sidebar_session_index(self.active));
 
         let live_tasks = if self.live.is_some()
             && !activity_view
@@ -275,7 +294,8 @@ impl Workbench {
             sessions: &self.sessions,
             live: self.live.as_ref(),
             demo: self.demo,
-            active_real_chat_idx,
+            active_real_chat_idx: active_real_chat_idx
+                .filter(|&id| self.sidebar.collapsed_over != Some(id)),
             activity_view,
             projects_collapsed: self.settings.activity_sidebar
                 && self.sidebar.activity_projects_collapsed,
@@ -286,7 +306,7 @@ impl Workbench {
             pinned_projects: &self.sidebar.pinned_projects,
             collapsed_projects: &self.sidebar.collapsed_projects,
             expanded_all_rows: &self.sidebar.expanded_all_rows,
-            expanded_parents: &self.sidebar.expanded_parents,
+            expanded_parents: &self.sidebar.expanded_parents.borrow(),
             title_sorted_projects: &self.sidebar.title_sorted_projects,
             collapsed_groups: &self.sidebar.projects.collapsed_groups,
             projects_meta: &self.sidebar.projects.meta,

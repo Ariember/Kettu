@@ -1349,6 +1349,7 @@ impl Workbench {
                             .id(SharedString::from(format!("group-toggle:{}", group.id)))
                             .role(Role::Button)
                             .aria_label(group.name.clone())
+                            .aria_expanded(open)
                             .flex_1()
                             .min_w_0()
                             .h_full()

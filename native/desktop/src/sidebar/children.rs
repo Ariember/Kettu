@@ -67,6 +67,7 @@ pub(super) struct DescendantStats {
     pub unread: usize,
     pub failed: bool,
     pub interrupted: bool,
+    pub starting: bool,
     pub has_draft: bool,
 }
 
@@ -217,6 +218,7 @@ impl SessionHierarchy {
             stats.running += usize::from(child_running);
             stats.unread += usize::from(child.unread);
             stats.failed |= child.host_info.status == Some(crate::host::live::Status::Failed);
+            stats.starting |= child.host_info.status == Some(crate::host::live::Status::Starting);
             stats.interrupted |= child.host_info.interruption.is_some();
             stats.has_draft |= !child.draft.trim().is_empty();
 
@@ -226,6 +228,7 @@ impl SessionHierarchy {
             stats.running += sub.running;
             stats.unread += sub.unread;
             stats.failed |= sub.failed;
+            stats.starting |= sub.starting;
             stats.interrupted |= sub.interrupted;
             stats.has_draft |= sub.has_draft;
         }

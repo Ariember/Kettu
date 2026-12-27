@@ -12,6 +12,7 @@ mod panel_tabs;
 mod routines;
 mod settings;
 mod sidebar;
+mod sidebar_parity;
 mod thread;
 mod thread_images;
 mod thread_parity;
