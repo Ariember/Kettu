@@ -1,6 +1,7 @@
 // The pipe accepts a selection, never a host attachment id, a URI or an arbitrary
 // content block. Only the host can turn a selection into a reference for an agent.
 import { Buffer } from 'node:buffer'
+import { constants as fsConstants, type Stats } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { platform } from 'node:process'
@@ -21,8 +22,14 @@ import { REDACTED } from '@shared/log/redact'
 import { PLUGIN_REF_ID, PLUGIN_REF_LIMITS, type PluginMentionRef } from '@shared/plugin-refs'
 import { PLUGIN_ID } from '@shared/plugins'
 import type { Attachment, UserContent } from '@shared/thread'
-import { modelImageType, textOf, toArrayBuffer } from '../../../src/agent-host/attachments'
+import {
+  binaryAttachmentMime,
+  modelImageType,
+  textOf,
+  toArrayBuffer,
+} from '../../../src/agent-host/attachments'
 import { isInside, samePath } from '../../../src/agent-host/paths'
+import { validateLocalActionPath } from './live-file-actions'
 import type { UploadPathGranter } from './live-files'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
@@ -247,12 +254,12 @@ function byteSource(name: string, data: Buffer, picture: boolean): Source {
     const text = textOf(data)
     if (text !== null) {
       if (redactLogText(text) !== text) throw new PreviewError('operation_restricted')
-      mimeType = 'text/plain'
+      mimeType = binaryAttachmentMime(name) ?? 'text/plain'
     }
   }
   return {
     name,
-    mimeType: mimeType ?? 'application/octet-stream',
+    mimeType: mimeType ?? binaryAttachmentMime(name) ?? 'application/octet-stream',
     bytes: toArrayBuffer(data),
   }
 }
@@ -328,34 +335,68 @@ async function checkDiskPath(
   }
 }
 
-// Keep the same content checks as pasted copies for small, embeddable text.
-// Cross-host bot handoffs also need a bounded copy instead of a local file URI.
-async function readSelection(item: LocalSelection, size: number): Promise<Buffer> {
+export async function readLocalUploadBytes(
+  localPath: string,
+  limit: number,
+  snapshot?: { size: number; modified: number },
+): Promise<Buffer> {
+  const validPath = validateLocalActionPath(localPath, platform)
+  if (!validPath) throw new PreviewError('invalid_path')
+  let info: Stats
   try {
-    const file = await open(item.localPath, 'r')
-    try {
-      const data = Buffer.alloc(size + 1)
-      let offset = 0
-      while (offset < data.length) {
-        const { bytesRead } = await file.read(data.subarray(offset))
-        if (!bytesRead) break
-        offset += bytesRead
-      }
-      const info = await file.stat()
-      if (
-        offset !== size ||
-        !info.isFile() ||
-        info.nlink !== 1 ||
-        info.size !== size ||
-        Math.abs(info.mtimeMs - item.modified) > 1
-      )
-        throw new PreviewError('invalid_path')
-      return data.subarray(0, size)
-    } finally {
-      await file.close()
+    info = await lstat(validPath)
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+    )
+      throw new PreviewError('not_found')
+    throw error
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new PreviewError('operation_restricted')
+  }
+  if (info.size > limit) {
+    throw new PreviewError('text_too_long')
+  }
+  const flags =
+    fsConstants.O_RDONLY |
+    (platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
+      ? fsConstants.O_NOFOLLOW
+      : 0)
+  const handle = await open(validPath, flags)
+  try {
+    const fdInfo = await handle.stat()
+    if (!fdInfo.isFile() || fdInfo.dev !== info.dev) {
+      throw new PreviewError('operation_restricted')
     }
-  } catch {
-    throw new PreviewError('invalid_path')
+    if (info.ino !== 0 && fdInfo.ino !== info.ino) {
+      throw new PreviewError('conflict')
+    }
+    if (
+      snapshot &&
+      (fdInfo.nlink !== 1 ||
+        fdInfo.size !== snapshot.size ||
+        Math.abs(fdInfo.mtimeMs - snapshot.modified) > 1)
+    )
+      throw new PreviewError('invalid_path')
+    if (fdInfo.size > limit) {
+      throw new PreviewError('text_too_long')
+    }
+    const buf = Buffer.allocUnsafe(Math.min(fdInfo.size + 1, limit + 1))
+    let offset = 0
+    while (offset < buf.length) {
+      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset > limit) throw new PreviewError('text_too_long')
+    if (snapshot && (offset !== snapshot.size || (await handle.stat()).mtimeMs !== fdInfo.mtimeMs))
+      throw new PreviewError('invalid_path')
+    return buf.subarray(0, offset)
+  } finally {
+    await handle.close()
   }
 }
 
@@ -382,12 +423,12 @@ async function localSource(
     if (size > IMAGE_BYTES) throw new PreviewError('text_too_long')
     return byteSource(
       path.basename(localPath),
-      await readSelection(item, size),
+      await readLocalUploadBytes(localPath, IMAGE_BYTES, { size, modified }),
       item.kind === 'localImage',
     )
   }
   if (size !== null && size <= EMBED_BYTES && item.kind === 'local') {
-    const text = textOf(await readSelection(item, size))
+    const text = textOf(await readLocalUploadBytes(localPath, EMBED_BYTES, { size, modified }))
     if (text !== null && redactLogText(text) !== text)
       throw new PreviewError('operation_restricted')
   }

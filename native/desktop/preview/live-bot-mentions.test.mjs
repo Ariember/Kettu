@@ -275,6 +275,41 @@ export async function verifyLiveBotMentions({ BotMentionsService }) {
       assert.equal(h.added.size, 0)
     }
 
+    // Large local media is copied for another host without exposing the selected path.
+    {
+      const h = createHarness({ workspaceRoot: tempRoot })
+      const dest = createHarness()
+      const local = h.ctx.port.request.bind(h.ctx.port)
+      const filePath = path.join(tempRoot, 'clip.mp4')
+      const bytes = Buffer.alloc(300 * 1024, 4)
+      await writeFile(filePath, bytes)
+      const modified = Math.floor((await stat(filePath)).mtimeMs)
+      h.ctx.port.request = async (method, params) => {
+        if (method === 'attachments.read') {
+          const source = h.calls.find((call) => call.method === 'attachments.add').params.source
+          assert.deepEqual(Buffer.from(source.bytes), bytes)
+          return { bytes: source.bytes, mimeType: source.mimeType }
+        }
+        return local(method, params)
+      }
+      const service = new BotMentionsService(h.ctx, {
+        grantUploadPath: () => assert.fail('cross-host handoffs must not grant a local path'),
+        targetPort: () => dest.ctx.port,
+      })
+      await service.handle(0, 231, {
+        action: 'mention.handoff',
+        botId: 'kettu-host:studio:bot_auditor',
+        body: 'Review',
+        attachments: [{ kind: 'local', localPath: filePath, modified, size: bytes.length }],
+      })
+      assert.equal(h.added.size, 0)
+      assert.equal(dest.handoffs[0].text, 'Review')
+      assert.equal(dest.handoffs[0].content[1].ref.attachment.mimeType, 'video/mp4')
+      const sent = dest.calls.find((call) => call.method === 'attachments.add').params.source
+      assert.deepEqual(Object.keys(sent).sort(), ['bytes', 'mimeType', 'name'])
+      assert.deepEqual(Buffer.from(sent.bytes), bytes)
+    }
+
     // 3. Mixed attachments (workspace file, folder, disk image, pasted text copy, clipboard PNG)
     //    + deduplicated live artifacts:
     //    - file & folder become `Referenced workspace resources:` and their unconsumed records

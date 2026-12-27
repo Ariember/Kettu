@@ -8,7 +8,7 @@ use std::{
     fmt,
     fs::{self, Metadata, OpenOptions},
     io::Read,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Weak},
     time::UNIX_EPOCH,
 };
@@ -514,12 +514,7 @@ fn read_copy(path: &Path, info: &Metadata, remaining: u64) -> Result<Vec<u8>, Pr
     Ok(data)
 }
 
-/// None means the session is remote. A local, projectless draft uses Some("").
-pub(super) fn selected(
-    path: &Path,
-    local_project: Option<&str>,
-    remaining: u64,
-) -> Result<(Selection, Option<ImagePreview>), Problem> {
+fn inspect_path(path: &Path) -> Result<(PathBuf, Metadata), Problem> {
     if !safe_path(path) {
         return Err(Problem::Restricted);
     }
@@ -540,6 +535,26 @@ pub(super) fn selected(
     if !same_canonical_path(path, &canonical) || !safe_path(&canonical) {
         return Err(Problem::Restricted);
     }
+    Ok((canonical, info))
+}
+
+pub(crate) fn local_file_link(path: &Path) -> Option<(String, u64)> {
+    let (canonical, info) = inspect_path(path).ok()?;
+    if !info.is_file() {
+        return None;
+    }
+    checked_file(&canonical, &info).ok()?;
+    let uri = url::Url::from_file_path(canonical).ok()?;
+    Some((uri.into(), info.len()))
+}
+
+/// None means the session is remote. A local, projectless draft uses Some("").
+pub(super) fn selected(
+    path: &Path,
+    local_project: Option<&str>,
+    remaining: u64,
+) -> Result<(Selection, Option<ImagePreview>), Problem> {
+    let (canonical, info) = inspect_path(path)?;
     let absolute = canonical.to_str().ok_or(Problem::Restricted)?;
     let name = canonical
         .file_name()

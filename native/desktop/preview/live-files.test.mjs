@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -2715,6 +2715,14 @@ export async function verifyLiveFiles(FilesService) {
       assert.equal(attLocal.mimeType, 'application/pdf')
       assert.equal(attLocal.embedMode, 'inline-media')
       assert.equal(attLocal.withinLimit, true)
+
+      const movie = path.join(canonicalRich, 'media', 'long.mp4')
+      await writeFile(movie, '')
+      await truncate(movie, 32 * 1024 * 1024)
+      const movieMeta = await richSend('attachmentMeta', { path: 'media/long.mp4' })
+      assert.equal(movieMeta.withinLimit, true)
+      assert.equal(movieMeta.embedMode, 'link')
+      assert.equal(movieMeta.mimeType, 'video/mp4')
 
       const attOutside = await richSend('attachmentMeta', { path: outsideNote, outside: true })
       assert.equal(attOutside.path, outsideNote)

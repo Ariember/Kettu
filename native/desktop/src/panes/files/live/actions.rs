@@ -929,20 +929,14 @@ pub(super) fn receive_extended(
                 if !meta.within_limit {
                     this.notice(
                         this.theme.tr(
-                            "This file exceeds the 20 MB attachment limit.",
-                            "文件超过 20 MB 附件大小上限。",
+                            "This image exceeds the 20 MiB processing limit.",
+                            "图片超过 20 MiB 处理上限。",
                         ),
                         cx,
                     );
                 } else if let Some(abs) = meta.absolute_path {
                     let active = this.active;
                     this.attach_paths(active, vec![PathBuf::from(abs)], cx);
-                    let msg = if this.theme.zh {
-                        format!("已附加 {} 到聊天", meta.name)
-                    } else {
-                        format!("Attached {} to chat", meta.name)
-                    };
-                    this.notice(msg, cx);
                 } else if !outside && !parse_root_file_tab_id(&project, &req_path).is_external {
                     // Remote workspace: attach validated project-relative selection directly
                     // without touching local disk; the remote host verifies containment on send.

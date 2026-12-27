@@ -187,11 +187,30 @@ const OTHER_TYPES: Record<string, string> = {
   '.ogg': 'audio/ogg',
   '.aac': 'audio/aac',
   '.flac': 'audio/flac',
+  '.opus': 'audio/ogg',
+  '.oga': 'audio/ogg',
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
   '.mov': 'video/quicktime',
   '.webm': 'video/webm',
   '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.wmv': 'video/x-ms-wmv',
+  '.mpg': 'video/mpeg',
+  '.mpeg': 'video/mpeg',
+  '.ogv': 'video/ogg',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.7z': 'application/x-7z-compressed',
+  '.rar': 'application/vnd.rar',
   '.wasm': 'application/wasm',
+}
+
+/** A copy can use the same file type as a path, but image bytes must pass modelImageType. */
+export function binaryAttachmentMime(name: string): string | null {
+  const type = OTHER_TYPES[path.extname(name).toLowerCase()]
+  return type && !MODEL_IMAGE_TYPES.includes(type) ? type : null
 }
 
 const INLINE_AUDIO_TYPES: ReadonlySet<string> = new Set([

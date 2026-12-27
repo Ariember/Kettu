@@ -594,6 +594,64 @@ export async function verifyLiveAttachments(LiveClient) {
     assert.equal(paramsFor('attachments.remove').at(-1).id, stagedDrop.id)
     assert.deepEqual(store.held([stagedDrop.id]), [])
 
+    // Large files stay on disk, both inside the project and in a native selection outside it.
+    const filePath = path.join(other, 'screen recording.MP4')
+    await writeFile(filePath, '')
+    await truncate(filePath, 32 * 1024 * 1024)
+    const movie = await dropped(filePath)
+    const addsBeforeMovie = paramsFor('attachments.add').length
+    for (const invalid of [
+      { ...movie, localPath: 'relative.mp4' },
+      { ...movie, localPath: path.join(project, 'alias', 'screen recording.MP4') },
+      { ...movie, localPath: path.join(other, '.env') },
+      { ...movie, size: movie.size + 1 },
+      { ...movie, modified: movie.modified - 100 },
+    ]) {
+      const [frame] = await invoke({ ...prompt, attachments: [file, invalid] })
+      assert.equal(frame.op, 'failure')
+      assert(['invalid_path', 'operation_restricted'].includes(frame.error))
+    }
+    assert.equal(paramsFor('attachments.add').length, addsBeforeMovie)
+    const files = [file, largeFile, movie, picture]
+    assert.equal((await invoke({ ...queue, attachments: files }))[0].op, 'queued')
+    const queuedFiles = paramsFor('sessions.queue')
+      .at(-1)
+      .content.map((c) => c.ref.attachment)
+    assert.deepEqual(
+      queuedFiles.map((a) => a.name),
+      ['read me.txt', 'large.bin', 'screen recording.MP4', picture.name],
+    )
+    const movieRecord = store.get(queuedFiles[2].id)
+    assert.equal(movieRecord.hash, null)
+    assert.equal(movieRecord.mimeType, 'video/mp4')
+    assert.equal(grants.at(-1).path, filePath)
+    assert.deepEqual(paramsFor('attachments.add').at(-2).source, { grantId: grants.at(-1).grantId })
+    const linked = await deliver(movieRecord, { embeddedContext: true, embeddedMedia: true })
+    assert.equal(linked.block.type, 'resource_link')
+    assert.match(linked.block.uri, /screen%20recording\.MP4$/)
+    const bin = Buffer.from([0, 255, 7]).toString('base64')
+    const copies = ['a.webm', 'b.wav', 'c.pdf', 'd.zip', 'raw'].map((name) => ({
+      kind: 'copy',
+      name,
+      data: bin,
+    }))
+    assert.equal((await invoke({ ...prompt, attachments: copies }))[0].op, 'accepted')
+    const uploaded = paramsFor('sessions.prompt')
+      .at(-1)
+      .content.slice(1)
+      .map((c) => c.ref.attachment)
+    assert.deepEqual(
+      uploaded.map((a) => a.mimeType),
+      ['video/webm', 'audio/wav', 'application/pdf', 'application/zip', 'application/octet-stream'],
+    )
+    const embedded = await deliver(store.get(uploaded[0].id), {
+      embeddedContext: true,
+      embeddedMedia: true,
+    })
+    assert.equal(embedded.block.resource.blob, bin)
+    const unsupported = await deliver(store.get(uploaded[0].id), { embeddedContext: true })
+    assert.equal(unsupported.block.type, 'resource_link')
+
     // Remote projectSource alignment: never touches local disk for remote POSIX/Windows paths,
     // delegates containment/size validation to the remote host, and enforces batch limits on reply.
     const remoteAdds = []

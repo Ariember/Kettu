@@ -82,7 +82,7 @@ The default profile is `Kettu GPUI Dev` inside the platform application data dir
 
 Only one process can write to a profile at a time. After the last window closes, the desktop waits for its local host to stop the agents and release the profile. This can take a few seconds during startup. When switching builds, wait for the previous process to exit before connecting again.
 
-Drag up to 20 items into a conversation or choose them from the composer. Local sessions reference ordinary files and folders by path, including items outside the project and in sessions without a project. External paths use one-time host grants. Keep the originals available until the agent has read them.
+Attach up to 20 items by dropping them into a conversation, choosing them from the composer or pasting them from the clipboard. Local sessions reference ordinary files and folders by path, including items outside the project and in sessions without a project. External paths use one-time host grants. Keep the originals available until the agent has read them. The agent receives embedded media when supported and a file link otherwise. Local side chat accepts up to 10 items and sends non-image files as file links in the question.
 
 Images and file copies have a 20 MiB combined limit. Each processed image must fit in 3.75 MiB. Pasted or resized images and local files copied to a remote session share a 3.75 MiB transfer budget. Local folders cannot be copied to a remote session. A queued message with attachments needs its original draft for editing, though you can still send or remove it after a restart. Simple text messages remain editable.
 

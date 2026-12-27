@@ -18,8 +18,25 @@ pub(crate) use host_sync::{
 pub(super) use input::{Input, Prepared, decode_clipboard_image};
 pub(crate) use preview::{ImagePreview, display_image_title};
 use selection::Problem;
+pub(crate) use selection::local_file_link;
 pub(super) use selection::{COPY_BYTES, Selection};
 use serde::Serialize;
+
+pub(crate) fn attachment_file_icon(name: &str, t: Theme) -> crate::ui::Glyph {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    let glyph = match extension.as_deref() {
+        Some("mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "mpg" | "mpeg" | "ogv") => {
+            "PlayIcon"
+        }
+        Some("mp3" | "wav" | "m4a" | "ogg" | "oga" | "opus" | "aac" | "flac") => "VolumeHighIcon",
+        Some("zip" | "rar" | "7z" | "gz" | "tar") => "Archive01Icon",
+        Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "json" | "html" | "css") => "CodeIcon",
+        _ => "File02Icon",
+    };
+    crate::ui::icon(glyph, 15., t.c("text-secondary")).for_path(name, false, false)
+}
 
 #[derive(Clone)]
 pub(super) struct ReturnedDraft {
@@ -682,6 +699,12 @@ impl Workbench {
                 format!("{w} × {h} · {}", format_bytes(item.size()))
             } else if item.copy().is_some() {
                 format!("{} · {}", t.tr("Copy", "副本"), format_bytes(item.size()))
+            } else if !item.needs_project() {
+                format!(
+                    "{} · {}",
+                    t.tr("Local file", "本地文件"),
+                    format_bytes(item.size())
+                )
             } else if item.is_remote_project() {
                 if item.image() {
                     t.tr("Remote image", "远端图片").to_owned()

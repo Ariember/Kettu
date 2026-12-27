@@ -5,7 +5,12 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import nodePath from 'node:path'
 import { platform, stderr } from 'node:process'
 import type { HostEvent, Project } from '@shared/agent-host'
-import { ATTACHMENT_BYTES, EMBED_BYTES, MEDIA_EMBED_BYTES } from '@shared/attachments'
+import {
+  ATTACHMENT_BYTES,
+  EMBED_BYTES,
+  MEDIA_EMBED_BYTES,
+  MODEL_IMAGE_TYPES,
+} from '@shared/attachments'
 import {
   FILE_MATCH_CHARS,
   FILE_READ_LIMIT,
@@ -54,6 +59,7 @@ import {
   handleAttachmentHeld,
   handleAttachmentRead,
   handleAttachmentUpdate,
+  readLocalUploadBytes,
 } from './live-attachments'
 import {
   AUDIO_PREVIEW_LIMIT,
@@ -558,53 +564,6 @@ function projectChanges(raw: unknown) {
     files.push({ path: rec.path, oldPath, status: rec.status, insertions, deletions })
   }
   return { files, truncated }
-}
-
-async function readLocalUploadBytes(localPath: string, limit: number): Promise<Buffer> {
-  const validPath = validateLocalActionPath(localPath, platform)
-  if (!validPath) throw new PreviewError('invalid_path')
-  let info: Stats
-  try {
-    info = await lstat(validPath)
-  } catch (error) {
-    if (isFsErrorCode(error, 'ENOENT', 'ENOTDIR')) throw new PreviewError('not_found')
-    throw error
-  }
-  if (info.isSymbolicLink() || !info.isFile()) {
-    throw new PreviewError('operation_restricted')
-  }
-  if (info.size > limit) {
-    throw new PreviewError('text_too_long')
-  }
-  const flags =
-    fsConstants.O_RDONLY |
-    (platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
-      ? fsConstants.O_NOFOLLOW
-      : 0)
-  const handle = await open(validPath, flags)
-  try {
-    const fdInfo = await handle.stat()
-    if (!fdInfo.isFile() || fdInfo.dev !== info.dev) {
-      throw new PreviewError('operation_restricted')
-    }
-    if (info.ino !== 0 && fdInfo.ino !== info.ino) {
-      throw new PreviewError('conflict')
-    }
-    if (fdInfo.size > limit) {
-      throw new PreviewError('text_too_long')
-    }
-    const buf = Buffer.allocUnsafe(Math.min(fdInfo.size + 1, limit + 1))
-    let offset = 0
-    while (offset < buf.length) {
-      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset)
-      if (bytesRead === 0) break
-      offset += bytesRead
-    }
-    if (offset > limit) throw new PreviewError('text_too_long')
-    return buf.subarray(0, offset)
-  } finally {
-    await handle.close()
-  }
 }
 
 function checkedSearchQuery(value: unknown): string {
@@ -3406,7 +3365,8 @@ export class FilesService {
               isDirectory,
               mimeType,
               embedMode: attachmentEmbedMode(isDirectory, mimeType, size),
-              withinLimit: isDirectory || size <= ATTACHMENT_BYTES,
+              withinLimit:
+                !mimeType || !MODEL_IMAGE_TYPES.includes(mimeType) || size <= ATTACHMENT_BYTES,
               localOpenable: this.allowLocalFileActions,
             }
           }
@@ -3428,7 +3388,8 @@ export class FilesService {
               isDirectory: resolved.isDirectory,
               mimeType,
               embedMode: attachmentEmbedMode(resolved.isDirectory, mimeType, size),
-              withinLimit: resolved.isDirectory || size <= ATTACHMENT_BYTES,
+              withinLimit:
+                !mimeType || !MODEL_IMAGE_TYPES.includes(mimeType) || size <= ATTACHMENT_BYTES,
               localOpenable: true,
             }
           }

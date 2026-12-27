@@ -553,7 +553,10 @@ impl Workbench {
             return;
         };
         let draft = side.input.read(cx).value().to_string();
-        if draft.trim().is_empty() && side.quote.is_none() && !side.live.images.has_images() {
+        if draft.trim().is_empty()
+            && side.quote.is_none()
+            && !side.live.attachments.has_attachments()
+        {
             return;
         }
         self.channels.open_menu = None;
@@ -669,7 +672,7 @@ impl Workbench {
         };
         let has_anything = !side.input.read(cx).value().trim().is_empty()
             || side.quote.is_some()
-            || side.live.images.has_images()
+            || side.live.attachments.has_attachments()
             || side.banner.is_some()
             || side.override_cfg.is_overridden();
         if !has_anything {
@@ -677,7 +680,7 @@ impl Workbench {
         }
         let input = side.input.clone();
         side.quote = None;
-        side.live.images.clear_drafts();
+        side.live.attachments.clear_drafts();
         side.banner = None;
         side.override_cfg = SideOverride::default();
         self.channels.open_menu = None;
@@ -741,8 +744,8 @@ impl Workbench {
             .get(&session_idx)
             .expect("side session initialized");
         let quote = side_snapshot.quote.clone();
-        let draft_images = side_snapshot.live.images.drafts.clone();
-        let at_image_limit = side_snapshot.live.images.at_limit();
+        let draft_attachments = side_snapshot.live.attachments.drafts.clone();
+        let at_attachment_limit = side_snapshot.live.attachments.at_limit();
         let override_cfg = side_snapshot.override_cfg;
         let picked_fallback = side_snapshot.picked_fallback;
         let changing_fallback = side_snapshot.changing_fallback;
@@ -752,8 +755,8 @@ impl Workbench {
         let draft_text = input.read(cx).value().to_string();
         let has_text = !draft_text.trim().is_empty();
         let has_quote = quote.is_some();
-        let has_images = !draft_images.is_empty();
-        let has_payload = has_text || has_quote || has_images;
+        let has_attachments = !draft_attachments.is_empty();
+        let has_payload = has_text || has_quote || has_attachments;
         let can_clear = has_payload || banner.is_some() || override_cfg.is_overridden();
         let can_quote_latest =
             has_any_messages && latest_passage.is_some() && quote != latest_passage;
@@ -873,7 +876,7 @@ impl Workbench {
             override_cfg,
             open_menu,
             has_payload,
-            at_image_limit,
+            at_attachment_limit,
             t,
             cx,
         );
@@ -935,7 +938,7 @@ impl Workbench {
             );
         }
 
-        if let Some(tray) = side::render_draft_images_tray(session_idx, &draft_images, t, cx) {
+        if let Some(tray) = side::render_attachment_tray(session_idx, &draft_attachments, t, cx) {
             box_card = box_card.child(tray);
         }
 
@@ -1003,7 +1006,7 @@ impl Workbench {
             .overflow_hidden()
             .bg(t.c("bg-app"))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                this.attach_side_image_paths(session_idx, paths.paths().to_vec(), cx);
+                this.attach_side_paths(session_idx, paths.paths().to_vec(), cx);
             }))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
@@ -1478,7 +1481,7 @@ impl Workbench {
         override_cfg: SideOverride,
         open_menu: Option<SideMenu>,
         has_payload: bool,
-        at_image_limit: bool,
+        at_attachment_limit: bool,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1503,8 +1506,7 @@ impl Workbench {
             .map_or_else(|| SideEffort::High.label(t), |e| e.label(t));
         let compact_controls = pane_w < 355.0;
 
-        let attach_btn =
-            side::render_attach_image_button(session_idx, at_image_limit, false, t, cx);
+        let attach_btn = side::render_attach_button(session_idx, at_attachment_limit, false, t, cx);
 
         let model_tip = if !model_overridden && is_own_agent {
             if t.zh {

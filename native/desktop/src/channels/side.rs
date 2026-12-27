@@ -26,7 +26,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 
-pub(super) use images::{render_attach_image_button, render_draft_images_tray};
+pub(super) use images::{render_attach_button, render_attachment_tray};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Restored {
@@ -60,7 +60,7 @@ pub(super) struct Live {
     effort_picker_open: bool,
     model_picker_open: bool,
     local_overrides: SideOverrides,
-    pub(super) images: images::SideImageStore,
+    pub(super) attachments: images::SideAttachmentStore,
 }
 
 impl Live {
@@ -73,7 +73,7 @@ impl Live {
     }
 
     fn has_pending_draft(&self) -> bool {
-        self.images.has_images()
+        self.attachments.has_attachments()
             || self.editing.as_ref().is_some_and(queued_has_content)
             || self
                 .restored
@@ -88,8 +88,8 @@ impl Live {
             self.submitted = false;
             changed = true;
         }
-        if !state.pending() && !self.images.submitted_keys.is_empty() {
-            self.images.submitted_keys.clear();
+        if !state.pending() && !self.attachments.submitted_keys.is_empty() {
+            self.attachments.submitted_keys.clear();
             changed = true;
         }
         if let Some(editing) = self.editing.as_ref()
@@ -271,7 +271,7 @@ fn can_suggest(
         && !composing
         && text.len() == 0
         && live.can_edit_queue()
-        && !live.images.has_images()
+        && !live.attachments.has_attachments()
 }
 
 fn has_question_text(text: &Rope) -> bool {
@@ -1349,29 +1349,25 @@ fn composer(
 ) -> Div {
     let input_state = side.input.read(cx);
     let draft_text = input_state.text();
-    let images_store = &side.live.images;
-    let adding_images = images_store.is_adding();
-    let image_notice = images::render_draft_images_block_notice(
-        images_store,
-        draft_text.len(),
-        side.quote.as_deref(),
-        t,
-    );
+    let attachments = &side.live.attachments;
+    let adding_attachments = attachments.is_adding();
+    let attachment_notice =
+        images::render_attachment_notice(attachments, draft_text.len(), side.quote.as_deref(), t);
     let can_send = can_ask
         && !input_state.is_composing()
-        && !adding_images
-        && image_notice.is_none()
-        && (images_store.has_images() || has_question_text(draft_text));
+        && !adding_attachments
+        && attachment_notice.is_none()
+        && (attachments.has_attachments() || has_question_text(draft_text));
     let label = if pending {
         t.tr("Waiting for the host", "等待主机确认")
-    } else if adding_images {
-        t.tr("Preparing images…", "正在处理图片…")
+    } else if adding_attachments {
+        t.tr("Preparing attachments…", "正在准备附件…")
     } else if answering {
         t.tr("Queue follow-up", "排队追问")
     } else {
         t.tr("Ask", "问")
     };
-    let glyph = if pending || adding_images {
+    let glyph = if pending || adding_attachments {
         "Loading03Icon"
     } else if answering && can_send {
         "LeftToRightListNumberIcon"
@@ -1649,7 +1645,7 @@ fn composer(
     });
 
     let attach_btn =
-        images::render_attach_image_button(id, images_store.at_limit(), pending || !can_ask, t, cx);
+        images::render_attach_button(id, attachments.at_limit(), pending || !can_ask, t, cx);
     let controls = row()
         .w_full()
         .min_w_0()
@@ -1698,10 +1694,10 @@ fn composer(
                 ),
         );
     }
-    if let Some(tray) = images::render_draft_images_tray(id, &images_store.drafts, t, cx) {
+    if let Some(tray) = images::render_attachment_tray(id, &attachments.drafts, t, cx) {
         card = card.child(tray);
     }
-    if let Some(notice) = image_notice {
+    if let Some(notice) = attachment_notice {
         card = card.child(notice);
     }
     card.child(input(id, &side.input, height, t, cx))
@@ -1712,7 +1708,7 @@ fn composer(
 fn queue(
     id: usize,
     items: &[Queued],
-    image_store: &mut images::SideImageStore,
+    image_store: &mut images::SideAttachmentStore,
     enabled: bool,
     can_edit: bool,
     live_mode: bool,
@@ -2038,7 +2034,7 @@ fn entry_row(
     id: usize,
     index: usize,
     entry: &Entry,
-    image_store: &mut images::SideImageStore,
+    image_store: &mut images::SideAttachmentStore,
     sideagents: Option<&SideAgentsRow>,
     enabled: bool,
     answering: bool,
@@ -2804,25 +2800,22 @@ impl Workbench {
         };
         let input = side.input.read(cx);
         let question = input.text();
-        let has_text = has_question_text(question);
-        let has_images = side.live.images.has_images();
+        let attachments = &side.live.attachments;
         if input.is_composing()
-            || (!has_text && !has_images)
-            || side.live.images.is_adding()
-            || side.live.images.has_failed()
-            || side
-                .live
-                .images
-                .exceeds_wire_limit(question.len(), side.quote.as_deref())
+            || (!has_question_text(question) && !attachments.has_attachments())
+            || attachments.is_adding()
+            || attachments.has_failed()
+            || attachments.exceeds_wire_limit(question.len(), side.quote.as_deref())
         {
             return;
         }
-        let (images, submitted_image_keys) = side.live.images.capture_inputs();
-        if !has_text && images.is_empty() {
+        let Some((images, submitted_keys)) = attachments.capture_inputs(self.can_link_side_files())
+        else {
+            self.notice(images::local_files_only(self.theme), cx);
             return;
-        }
+        };
         let command = Command::Ask {
-            question: question.to_string(),
+            question: attachments.question_with_links(question.to_string()),
             quote: side.quote.clone(),
             images,
             agent,
@@ -2835,8 +2828,8 @@ impl Workbench {
         let submitted = self.send_side(id, command, cx);
         if let Some(side) = self.channels.side_sessions.get_mut(&id) {
             side.live.submitted = submitted;
-            side.live.images.submitted_keys = if submitted {
-                submitted_image_keys
+            side.live.attachments.submitted_keys = if submitted {
+                submitted_keys
             } else {
                 Vec::new()
             };
@@ -2855,22 +2848,25 @@ impl Workbench {
             return;
         };
         let submitted = std::mem::take(&mut side.live.submitted);
-        let cleared_images = side.live.images.clear_submitted();
         let input = side.input.read(cx);
-        if !input.is_composing()
+        let clear_text = !input.is_composing()
             && can_clear_draft(
                 submitted,
-                &input.value(),
+                &side
+                    .live
+                    .attachments
+                    .question_with_links(input.value().to_string()),
                 side.quote.as_deref(),
                 question,
                 quote,
-            )
-        {
+            );
+        let cleared_attachments = side.live.attachments.clear_submitted();
+        if clear_text {
             side.quote = None;
             side.input
                 .update(cx, |state, cx| state.set_value("", window, cx));
             cx.notify();
-        } else if cleared_images {
+        } else if cleared_attachments {
             cx.notify();
         }
     }
@@ -2956,7 +2952,10 @@ impl Workbench {
         };
         let (text, quote) = restore_question(&restored.item, &input.value(), side.quote.as_deref());
         side.quote = quote;
-        let (_, dropped_images) = side.live.images.restore_from_queued(&restored.item.images);
+        let (_, dropped_images) = side
+            .live
+            .attachments
+            .restore_from_queued(&restored.item.images);
         side.live.edited();
         let focus = id == self.active
             && self.page == Page::Chat
@@ -2971,12 +2970,12 @@ impl Workbench {
         if dropped_images > 0 {
             let msg = if self.theme.zh {
                 format!(
-                    "已按上限（{} 张）恢复部分图片。",
+                    "已按 {} 个附件的上限恢复部分图片。",
                     sidechat::SIDE_IMAGE_LIMIT
                 )
             } else {
                 format!(
-                    "Restored images up to the {}-image limit.",
+                    "Restored images up to the {}-attachment limit.",
                     sidechat::SIDE_IMAGE_LIMIT
                 )
             };
@@ -3150,7 +3149,7 @@ impl Workbench {
                     id,
                     index,
                     entry,
-                    &mut side.live.images,
+                    &mut side.live.attachments,
                     sideagents.as_ref(),
                     enabled,
                     answering,
@@ -3288,7 +3287,7 @@ impl Workbench {
             foot = foot.child(queue(
                 id,
                 &chat.queue,
-                &mut side.live.images,
+                &mut side.live.attachments,
                 enabled,
                 can_edit,
                 live_mode,
@@ -3462,7 +3461,7 @@ impl Workbench {
             .overflow_hidden()
             .bg(t.c("bg-app"))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                this.attach_side_image_paths(id, paths.paths().to_vec(), cx);
+                this.attach_side_paths(id, paths.paths().to_vec(), cx);
             }))
             .child(header)
             .child(body)

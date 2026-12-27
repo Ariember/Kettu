@@ -562,12 +562,15 @@ fn middle_truncate(text: &str, max_chars: usize) -> String {
 pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
     if bytes < 1024 {
         format!("{bytes} B")
     } else if (bytes as f64) < MB {
         format!("{:.1} KB", bytes as f64 / KB)
-    } else {
+    } else if (bytes as f64) < GB {
         format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.1} GB", bytes as f64 / GB)
     }
 }
 
@@ -3068,7 +3071,7 @@ impl Workbench {
                 menu_item(
                     "composer-add-files",
                     "Attachment01Icon",
-                    t.tr("Add files or photos…", "添加文件或照片…"),
+                    t.tr("Add files and media…", "添加文件、图片或视频…"),
                     Some(mod_u),
                     !full,
                     t,
@@ -4097,9 +4100,6 @@ impl Workbench {
                         {
                             icon("Image01Icon", 15., t.c("text-secondary"))
                         }
-                        AttachmentKind::HostHeld(_) => {
-                            icon("File02Icon", 15., t.c("text-secondary"))
-                        }
                         AttachmentKind::Folder => {
                             icon("FolderMark", 16., t.c("project-folder-body"))
                         }
@@ -4110,8 +4110,9 @@ impl Workbench {
                         }
                         AttachmentKind::File
                         | AttachmentKind::Selected(_)
+                        | AttachmentKind::HostHeld(_)
                         | AttachmentKind::Text { .. } => {
-                            icon("File02Icon", 15., t.c("text-secondary"))
+                            attachments::attachment_file_icon(&att.name, t)
                         }
                     };
                     let is_text = matches!(att.kind, AttachmentKind::Text { .. });
@@ -4126,7 +4127,7 @@ impl Workbench {
                         _ => None,
                     };
 
-                    row()
+                    test_target(row(), &format!("composer-att-file-{id}"))
                         .id(("composer-att-tile", id))
                         .h(px(40.))
                         .max_w(px(228.))
@@ -4244,8 +4245,9 @@ impl Workbench {
                                 ),
                         )
                         .child(
-                            row()
+                            test_target(row(), &format!("composer-att-rm-{id}"))
                                 .id(("composer-att-rm", id))
+                                .aria_label(t.tr("Remove attachment", "移除附件"))
                                 .size(px(20.))
                                 .justify_center()
                                 .rounded(px(5.))

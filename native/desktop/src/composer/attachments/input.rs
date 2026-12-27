@@ -459,6 +459,65 @@ mod tests {
     }
 
     #[test]
+    fn mixed_paths_keep_local_media_on_disk_and_never_send_local_paths_to_remote_hosts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_canonical_path(temp.path().canonicalize().unwrap());
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let external = root.join("movie #1.MP4");
+        let internal = project.join("recording.webm");
+        let unknown = project.join("payload");
+        for file in [&internal, &external, &unknown] {
+            fs::File::create(file)
+                .unwrap()
+                .set_len(MAX_BYTES + 1)
+                .unwrap();
+        }
+        let project = project.to_str().unwrap();
+        let items = Input::Paths(vec![external.clone(), internal, unknown])
+            .prepare(Some(project), 1, &[], false)
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.preview.is_none() && item.selection.copy().is_none())
+        );
+        let local = &items[0].selection;
+        assert_eq!(local.name(), "movie #1.MP4");
+        assert!(!local.needs_project());
+        assert_eq!(local.size(), MAX_BYTES + 1);
+        let wire = serde_json::to_value(local).unwrap();
+        assert_eq!(wire["kind"], "local");
+        assert_eq!(wire["localPath"], external.to_str().unwrap());
+        assert!(wire["modified"].is_u64());
+        assert!(wire.get("data").is_none());
+        assert_eq!(items[1].selection.location(), "recording.webm");
+        assert_eq!(items[2].selection.location(), "payload");
+        assert!(items[1].selection.needs_project());
+        assert_eq!(
+            selected(&external, None, COPY_BYTES),
+            Err(Problem::CopySize)
+        );
+
+        let small = root.join("document.pdf");
+        fs::write(&small, b"%PDF").unwrap();
+        let (copy, _) = selected(&small, None, COPY_BYTES).unwrap();
+        assert_eq!(
+            serde_json::to_value(copy).unwrap(),
+            serde_json::json!({
+                "kind": "copy", "name": "document.pdf", "data": "JVBERg=="
+            })
+        );
+        let alias = root.join("alias.mp4");
+        fs::hard_link(&external, &alias).unwrap();
+        assert_eq!(
+            selected(&alias, Some(project), COPY_BYTES),
+            Err(Problem::Restricted)
+        );
+    }
+
+    #[test]
     fn invalid_clipboard_images_cannot_become_placeholder_prompts() {
         let image = Image::from_bytes(ImageFormat::Png, b"text".to_vec());
         assert!(matches!(

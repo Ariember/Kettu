@@ -1,6 +1,4 @@
-//! Side-chat image attachments: off-UI-thread decoding/scaling/thumbnailing,
-//! native file picker, clipboard paste, drag-and-drop, draft tray, and
-//! clickable lightbox thumbnails for sent, steered, and queued side questions.
+//! Side chat sends images as image blocks and local files as links in the question.
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -19,108 +17,75 @@ use crate::{
     base64::encode_base64,
     composer::{
         attachments::{
-            ImagePreview,
+            ImagePreview, attachment_file_icon,
             host_sync::{
                 IMAGE_SIDE, build_image_thumb_data_url, decode_thumb_data_url_preview,
                 is_animated_gif, scale_dynamic_image_for_attachment, scale_image_for_attachment,
             },
+            local_file_link,
         },
         format_bytes,
     },
     sidechat::{
         MAX_SIDE_ASK_WIRE_BYTES, MAX_SIDE_IMAGE_BYTES, SIDE_IMAGE_LIMIT, SideImage, SideImageInput,
     },
-    ui::{Theme, icon, row, test_target},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 const MAX_READ_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_THUMB_CACHE_ENTRIES: usize = 64;
 const TARGET_INLINE_BYTES: usize = 1_500_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::channels) enum SideDraftImageStatus {
+#[derive(Clone)]
+enum DraftContent {
     Adding,
-    Ready,
-    Failed(String),
+    Image(SideImageInput),
+    FileLink(String),
+    Failed(&'static str),
 }
 
 #[derive(Clone)]
-pub(in crate::channels) struct SideDraftImage {
-    pub key: u64,
-    pub name: String,
-    pub status: SideDraftImageStatus,
-    pub mime_type: Option<String>,
-    pub size: Option<u64>,
-    pub thumb: Option<String>,
-    /// Base64 image bytes (without data URL prefix) when uploaded from local file/clipboard.
-    pub data: Option<String>,
-    /// Session blob SHA-256 hash when restored from a queued side question.
-    pub blob: Option<String>,
-    pub preview: Option<ImagePreview>,
+pub(in crate::channels) struct SideDraftAttachment {
+    key: u64,
+    name: String,
+    content: DraftContent,
+    size: Option<u64>,
+    preview: Option<ImagePreview>,
 }
 
-impl SideDraftImage {
-    fn to_input(&self) -> Option<SideImageInput> {
-        if self.status != SideDraftImageStatus::Ready {
-            return None;
-        }
-        let mime_type = self.mime_type.clone()?;
-        let name = (!self.name.trim().is_empty()).then(|| self.name.clone());
-        if let Some(data) = &self.data {
-            Some(SideImageInput {
-                mime_type,
-                data: Some(data.clone()),
-                blob: None,
-                name,
-                thumb: self.thumb.clone(),
-            })
-        } else {
-            self.blob.as_ref().map(|blob| SideImageInput {
-                mime_type,
-                data: None,
-                blob: Some(blob.clone()),
-                name,
-                thumb: self.thumb.clone(),
-            })
-        }
-    }
-
-    fn wire_bytes(&self) -> usize {
-        self.data.as_ref().map_or(0, String::len)
-            + self.thumb.as_ref().map_or(0, String::len)
-            + self.name.len()
-            + 128
-    }
+enum PreparedAttachment {
+    Image(PreparedSideImage),
+    FileLink { uri: String, size: u64 },
 }
 
 #[derive(Default)]
-pub(in crate::channels) struct SideImageStore {
-    pub drafts: Vec<SideDraftImage>,
+pub(in crate::channels) struct SideAttachmentStore {
+    pub drafts: Vec<SideDraftAttachment>,
     next_key: u64,
     pub submitted_keys: Vec<u64>,
     thumb_cache: HashMap<String, Option<ImagePreview>>,
 }
 
-impl SideImageStore {
+impl SideAttachmentStore {
     fn alloc_key(&mut self) -> u64 {
         self.next_key = self.next_key.wrapping_add(1).max(1);
         self.next_key
     }
 
-    pub(in crate::channels) fn has_images(&self) -> bool {
+    pub(in crate::channels) fn has_attachments(&self) -> bool {
         !self.drafts.is_empty()
     }
 
     pub(in crate::channels) fn is_adding(&self) -> bool {
         self.drafts
             .iter()
-            .any(|img| img.status == SideDraftImageStatus::Adding)
+            .any(|item| matches!(item.content, DraftContent::Adding))
     }
 
     pub(in crate::channels) fn has_failed(&self) -> bool {
         self.drafts
             .iter()
-            .any(|img| matches!(img.status, SideDraftImageStatus::Failed(_)))
+            .any(|item| matches!(item.content, DraftContent::Failed(_)))
     }
 
     pub(in crate::channels) fn at_limit(&self) -> bool {
@@ -131,8 +96,15 @@ impl SideImageStore {
         SIDE_IMAGE_LIMIT.saturating_sub(self.drafts.len())
     }
 
-    pub(in crate::channels) fn wire_bytes(&self) -> usize {
-        self.drafts.iter().map(SideDraftImage::wire_bytes).sum()
+    fn wire_bytes(&self) -> usize {
+        self.drafts
+            .iter()
+            .map(|item| match &item.content {
+                DraftContent::Image(image) => image.wire_bytes(),
+                DraftContent::FileLink(uri) => uri.len() + 1,
+                _ => 0,
+            })
+            .sum()
     }
 
     pub(in crate::channels) fn exceeds_wire_limit(
@@ -143,20 +115,33 @@ impl SideImageStore {
         question_bytes + quote.map_or(0, str::len) + self.wire_bytes() > MAX_SIDE_ASK_WIRE_BYTES
     }
 
-    pub(in crate::channels) fn capture_inputs(&self) -> (Vec<SideImageInput>, Vec<u64>) {
-        let mut inputs = Vec::new();
-        let mut keys = Vec::new();
-        for img in &self.drafts {
-            if let Some(input) = img.to_input() {
-                inputs.push(input);
-                keys.push(img.key);
+    pub(super) fn question_with_links(&self, mut question: String) -> String {
+        for item in &self.drafts {
+            if let DraftContent::FileLink(uri) = &item.content {
+                if !question.is_empty() {
+                    question.push('\n');
+                }
+                question.push_str(uri);
             }
         }
-        (inputs, keys)
+        question
     }
 
-    /// Removes only the image keys that were part of the accepted ask, keeping any
-    /// new images attached while the request was in flight.
+    pub(super) fn capture_inputs(&self, local: bool) -> Option<(Vec<SideImageInput>, Vec<u64>)> {
+        let mut inputs = Vec::new();
+        let mut keys = Vec::new();
+        for item in &self.drafts {
+            match &item.content {
+                DraftContent::Image(image) => inputs.push(image.clone()),
+                DraftContent::FileLink(_) if local => {}
+                _ => return None,
+            }
+            keys.push(item.key);
+        }
+        Some((inputs, keys))
+    }
+
+    /// Keep attachments added while the request was in flight.
     pub(in crate::channels) fn clear_submitted(&mut self) -> bool {
         let keys = std::mem::take(&mut self.submitted_keys);
         if keys.is_empty() {
@@ -182,40 +167,42 @@ impl SideImageStore {
     /// Stages a placeholder card immediately on the UI thread; returns its key.
     fn push_adding(&mut self, name: String) -> u64 {
         let key = self.alloc_key();
-        self.drafts.push(SideDraftImage {
+        self.drafts.push(SideDraftAttachment {
             key,
             name,
-            status: SideDraftImageStatus::Adding,
-            mime_type: None,
+            content: DraftContent::Adding,
             size: None,
-            thumb: None,
-            data: None,
-            blob: None,
             preview: None,
         });
         key
     }
 
-    fn finish_adding(&mut self, key: u64, result: Result<PreparedSideImage, &'static str>) -> bool {
+    fn finish_adding(
+        &mut self,
+        key: u64,
+        result: Result<PreparedAttachment, &'static str>,
+    ) -> bool {
         let Some(slot) = self.drafts.iter_mut().find(|img| img.key == key) else {
             return false;
         };
         match result {
-            Ok(prepared) => {
+            Ok(PreparedAttachment::Image(prepared)) => {
                 slot.name = prepared.name;
-                slot.status = SideDraftImageStatus::Ready;
-                slot.mime_type = Some(prepared.mime_type.to_owned());
+                slot.content = DraftContent::Image(SideImageInput {
+                    mime_type: prepared.mime_type.to_owned(),
+                    name: Some(slot.name.clone()),
+                    thumb: prepared.thumb,
+                    data: Some(prepared.data),
+                    blob: None,
+                });
                 slot.size = Some(prepared.size);
-                slot.thumb = prepared.thumb;
-                slot.data = Some(prepared.data);
-                slot.blob = None;
                 slot.preview = prepared.preview;
             }
-            Err(code) => {
-                slot.status = SideDraftImageStatus::Failed(code.to_owned());
-                slot.data = None;
-                slot.preview = None;
+            Ok(PreparedAttachment::FileLink { uri, size }) => {
+                slot.content = DraftContent::FileLink(uri);
+                slot.size = Some(size);
             }
+            Err(code) => slot.content = DraftContent::Failed(code),
         }
         true
     }
@@ -235,15 +222,11 @@ impl SideImageStore {
             }
             let preview = self.cached_preview(img);
             let key = self.alloc_key();
-            self.drafts.push(SideDraftImage {
+            self.drafts.push(SideDraftAttachment {
                 key,
                 name: img.name.clone(),
-                status: SideDraftImageStatus::Ready,
-                mime_type: Some(img.mime_type.clone()),
+                content: DraftContent::Image(SideImageInput::from_stored(img)),
                 size: Some(img.size),
-                thumb: img.thumb.clone(),
-                data: None,
-                blob: Some(img.blob.clone()),
                 preview,
             });
             restored += 1;
@@ -363,7 +346,11 @@ fn prepare_raw_image_bytes(
     })
 }
 
-fn prepare_image_file(path: &Path) -> Result<PreparedSideImage, &'static str> {
+fn prepare_file(path: &Path) -> Result<PreparedAttachment, &'static str> {
+    if !is_supported_image_extension(path) {
+        let (uri, size) = local_file_link(path).ok_or("invalid_path")?;
+        return Ok(PreparedAttachment::FileLink { uri, size });
+    }
     let meta = std::fs::metadata(path).map_err(|_| "cannot_read")?;
     if !meta.is_file() {
         return Err("not_image");
@@ -379,7 +366,7 @@ fn prepare_image_file(path: &Path) -> Result<PreparedSideImage, &'static str> {
         .filter(|s| !s.is_empty())
         .unwrap_or("Image")
         .to_owned();
-    prepare_raw_image_bytes(name, bytes)
+    prepare_raw_image_bytes(name, bytes).map(PreparedAttachment::Image)
 }
 
 fn prepare_clipboard_image(
@@ -430,17 +417,33 @@ fn prepare_clipboard_image(
     }
 }
 
-pub(in crate::channels) fn image_error_label(code: &str, t: Theme) -> &'static str {
+pub(in crate::channels) fn attachment_error_label(code: &str, t: Theme) -> &'static str {
     match code {
-        "not_image" => t.tr(
-            "Only image files can be attached here.",
-            "这里只能添加图片文件。",
+        "not_image" => t.tr("Invalid image file.", "图片文件无效。"),
+        "invalid_path" => t.tr(
+            "Choose a readable local file. Links and sensitive paths are blocked.",
+            "请选择可读取的本机文件，不能添加链接或敏感路径。",
         ),
         "too_large" => t.tr(
             "Image is too large to send in side chat.",
             "图片过大，无法在侧聊中发送。",
         ),
         _ => t.tr("Couldn’t read image.", "无法读取该图片。"),
+    }
+}
+
+pub(super) fn local_files_only(t: Theme) -> &'static str {
+    t.tr(
+        "Local file links are only available in a live session on this computer.",
+        "仅连接本机服务的会话可以添加本地文件链接。",
+    )
+}
+
+fn attachment_limit(t: Theme) -> String {
+    if t.zh {
+        format!("侧聊每次最多添加 {SIDE_IMAGE_LIMIT} 个附件。")
+    } else {
+        format!("Side chat accepts up to {SIDE_IMAGE_LIMIT} attachments.")
     }
 }
 
@@ -459,30 +462,26 @@ pub(in crate::channels) fn stored_image_inputs(images: &[SideImage]) -> Vec<Side
 }
 
 impl Workbench {
-    /// Opens the native multi-file picker for side-chat image attachments and prepares
-    /// chosen images off the UI thread.
-    pub(crate) fn pick_side_images(
-        &mut self,
-        id: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn can_link_side_files(&self) -> bool {
+        self.live.is_some() && !self.is_remote_workspace()
+    }
+
+    fn pick_side_files(&mut self, id: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let t = self.theme;
         let remaining = self
             .channels
             .side_sessions
             .get(&id)
-            .map_or(SIDE_IMAGE_LIMIT, |s| s.live.images.remaining_slots());
+            .map_or(SIDE_IMAGE_LIMIT, |s| s.live.attachments.remaining_slots());
         if remaining == 0 {
-            let msg = if t.zh {
-                format!("侧聊每次最多附加 {SIDE_IMAGE_LIMIT} 张图片。")
-            } else {
-                format!("Side chat accepts at most {SIDE_IMAGE_LIMIT} images.")
-            };
-            self.notice(msg, cx);
+            self.notice(attachment_limit(t), cx);
             return;
         }
-        let prompt = t.tr("Choose images for side chat", "选择要添加到侧聊的图片");
+        let prompt = if self.can_link_side_files() {
+            t.tr("Choose files for side chat", "选择要添加到侧聊的文件")
+        } else {
+            t.tr("Choose images for side chat", "选择要添加到侧聊的图片")
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -490,56 +489,45 @@ impl Workbench {
             prompt: Some(SharedString::from(prompt)),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.attach_side_image_paths(id, paths, cx);
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => this.attach_side_paths(id, paths, cx),
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => this.notice(
+                    t.tr(
+                        "Could not open the attachment picker.",
+                        "无法打开附件选择器。",
+                    ),
+                    cx,
+                ),
             });
         })
         .detach();
     }
 
-    /// Attaches local image file paths (from file picker, drag-and-drop, or clipboard file paste)
-    /// into a session's side-chat draft, encoding and thumbnailing off the UI thread.
-    pub(crate) fn attach_side_image_paths(
+    pub(in crate::channels) fn attach_side_paths(
         &mut self,
         id: usize,
-        paths: Vec<PathBuf>,
+        mut paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let t = self.theme;
+        if !self.can_link_side_files() {
+            let count = paths.len();
+            paths.retain(|path| is_supported_image_extension(path));
+            if paths.len() != count {
+                self.notice(local_files_only(t), cx);
+            }
+        }
         if paths.is_empty() {
             return;
         }
-        let t = self.theme;
         let Some(side) = self.channels.side_sessions.get_mut(&id) else {
             return;
         };
-        let mut image_paths = Vec::new();
-        let mut skipped_non_images = 0usize;
-        for path in paths {
-            if is_supported_image_extension(&path) {
-                image_paths.push(path);
-            } else {
-                skipped_non_images += 1;
-            }
-        }
-        if image_paths.is_empty() {
-            if skipped_non_images > 0 {
-                self.notice(
-                    t.tr(
-                        "Only image files (PNG, JPEG, GIF, WebP) can be attached to side chat.",
-                        "侧聊仅支持添加图片文件（PNG、JPEG、GIF、WebP）。",
-                    ),
-                    cx,
-                );
-            }
-            return;
-        }
-
-        let room = side.live.images.remaining_slots();
-        let overflow = image_paths.len().saturating_sub(room);
-        let to_stage: Vec<(u64, PathBuf)> = image_paths
+        let room = side.live.attachments.remaining_slots();
+        let overflow = paths.len().saturating_sub(room);
+        let to_stage: Vec<(u64, PathBuf)> = paths
             .into_iter()
             .take(room)
             .map(|path| {
@@ -548,9 +536,9 @@ impl Workbench {
                     .and_then(|s| s.to_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Image")
+                    .unwrap_or(t.tr("File", "文件"))
                     .to_owned();
-                let key = side.live.images.push_adding(name);
+                let key = side.live.attachments.push_adding(name);
                 (key, path)
             })
             .collect();
@@ -558,20 +546,7 @@ impl Workbench {
         cx.notify();
 
         if overflow > 0 {
-            let msg = if t.zh {
-                format!("侧聊每次最多附加 {SIDE_IMAGE_LIMIT} 张图片。")
-            } else {
-                format!("Side chat accepts at most {SIDE_IMAGE_LIMIT} images.")
-            };
-            self.notice(msg, cx);
-        } else if skipped_non_images > 0 {
-            self.notice(
-                t.tr(
-                    "Ignored non-image files; side chat accepts images only.",
-                    "已跳过非图片文件，侧聊仅支持添加图片。",
-                ),
-                cx,
-            );
+            self.notice(attachment_limit(t), cx);
         }
 
         if to_stage.is_empty() {
@@ -579,18 +554,18 @@ impl Workbench {
         }
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let prepared: Vec<(u64, Result<PreparedSideImage, &'static str>)> = bg
+            let prepared: Vec<_> = bg
                 .spawn(async move {
                     to_stage
                         .into_iter()
-                        .map(|(key, path)| (key, prepare_image_file(&path)))
+                        .map(|(key, path)| (key, prepare_file(&path)))
                         .collect()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(side) = this.channels.side_sessions.get_mut(&id) {
                     for (key, res) in prepared {
-                        side.live.images.finish_adding(key, res);
+                        side.live.attachments.finish_adding(key, res);
                     }
                     cx.notify();
                 }
@@ -599,8 +574,7 @@ impl Workbench {
         .detach();
     }
 
-    /// Intercepts image clipboard pastes inside the side-chat input; returns `false`
-    /// for plain text pastes so normal text insertion continues unaffected.
+    /// Leave plain text to the editor and prefer actual files over clipboard previews.
     pub(in crate::channels) fn paste_side_clipboard(
         &mut self,
         id: usize,
@@ -621,13 +595,8 @@ impl Workbench {
             }
         }
         if !external_paths.is_empty() {
-            let any_image = external_paths
-                .iter()
-                .any(|p| is_supported_image_extension(p));
-            if any_image {
-                self.attach_side_image_paths(id, external_paths, cx);
-                return true;
-            }
+            self.attach_side_paths(id, external_paths, cx);
+            return true;
         }
         // If clipboard carries plain text alongside a synthetic bitmap (e.g. from editors/Excel),
         // prefer normal text paste unless no text is present.
@@ -641,16 +610,16 @@ impl Workbench {
         let Some(side) = self.channels.side_sessions.get_mut(&id) else {
             return false;
         };
-        let room = side.live.images.remaining_slots();
+        let room = side.live.attachments.remaining_slots();
         let overflow = images.len().saturating_sub(room);
-        let base_index = side.live.images.drafts.len() + 1;
+        let base_index = side.live.attachments.drafts.len() + 1;
         let to_stage: Vec<(u64, usize, GpuiImage)> = images
             .into_iter()
             .take(room)
             .enumerate()
             .map(|(offset, image)| {
                 let idx = base_index + offset;
-                let key = side.live.images.push_adding(format!("Image {idx}"));
+                let key = side.live.attachments.push_adding(format!("Image {idx}"));
                 (key, idx, image)
             })
             .collect();
@@ -658,30 +627,30 @@ impl Workbench {
         cx.notify();
 
         if overflow > 0 {
-            let msg = if t.zh {
-                format!("侧聊每次最多附加 {SIDE_IMAGE_LIMIT} 张图片。")
-            } else {
-                format!("Side chat accepts at most {SIDE_IMAGE_LIMIT} images.")
-            };
-            self.notice(msg, cx);
+            self.notice(attachment_limit(t), cx);
         }
         if to_stage.is_empty() {
             return true;
         }
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let prepared: Vec<(u64, Result<PreparedSideImage, &'static str>)> = bg
+            let prepared: Vec<_> = bg
                 .spawn(async move {
                     to_stage
                         .into_iter()
-                        .map(|(key, idx, image)| (key, prepare_clipboard_image(image, idx)))
+                        .map(|(key, idx, image)| {
+                            (
+                                key,
+                                prepare_clipboard_image(image, idx).map(PreparedAttachment::Image),
+                            )
+                        })
                         .collect()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(side) = this.channels.side_sessions.get_mut(&id) {
                     for (key, res) in prepared {
-                        side.live.images.finish_adding(key, res);
+                        side.live.attachments.finish_adding(key, res);
                     }
                     cx.notify();
                 }
@@ -691,14 +660,14 @@ impl Workbench {
         true
     }
 
-    pub(in crate::channels) fn remove_side_draft_image(
+    pub(in crate::channels) fn remove_side_attachment(
         &mut self,
         id: usize,
         key: u64,
         cx: &mut Context<Self>,
     ) {
         if let Some(side) = self.channels.side_sessions.get_mut(&id)
-            && side.live.images.remove(key)
+            && side.live.attachments.remove(key)
         {
             side.live.edited();
             cx.notify();
@@ -706,7 +675,7 @@ impl Workbench {
     }
 }
 
-pub(in crate::channels) fn render_attach_image_button(
+pub(in crate::channels) fn render_attach_button(
     id: usize,
     at_limit: bool,
     disabled: bool,
@@ -714,13 +683,9 @@ pub(in crate::channels) fn render_attach_image_button(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let tip = if at_limit {
-        if t.zh {
-            format!("最多附加 {SIDE_IMAGE_LIMIT} 张图片")
-        } else {
-            format!("At most {SIDE_IMAGE_LIMIT} images")
-        }
+        attachment_limit(t)
     } else {
-        t.tr("Add image", "添加图片").to_owned()
+        t.tr("Add files", "添加文件").to_owned()
     };
     let usable = !disabled && !at_limit;
     let tip_aria = tip.clone();
@@ -742,42 +707,50 @@ pub(in crate::channels) fn render_attach_image_button(
                     .active(|s| s.bg(t.c("bg-selected")))
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick_side_images(id, window, cx);
+                        this.pick_side_files(id, window, cx);
                     }))
             })
             .when(!usable, |b| b.opacity(0.42))
-            .child(icon("Image01Icon", 15., t.c("text-tertiary"))),
+            .child(icon("Attachment01Icon", 15., t.c("text-tertiary"))),
     )
 }
 
-pub(in crate::channels) fn render_draft_images_tray(
+pub(in crate::channels) fn render_attachment_tray(
     id: usize,
-    images: &[SideDraftImage],
+    items: &[SideDraftAttachment],
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
-    if images.is_empty() {
+    if items.is_empty() {
         return None;
     }
-    let mut strip = row().w_full().flex_wrap().gap(px(6.)).px(px(2.)).pt(px(2.));
-    for item in images {
+    let mut strip = row().w_full().flex_wrap().gap(px(6.)).px(px(5.)).py(px(5.));
+    for item in items {
         let key = item.key;
         let name = item.name.clone();
-        let failed_code = match &item.status {
-            SideDraftImageStatus::Failed(code) => Some(code.clone()),
+        let failed_code = match item.content {
+            DraftContent::Failed(code) => Some(code),
             _ => None,
         };
-        let is_adding = item.status == SideDraftImageStatus::Adding;
+        let is_adding = matches!(item.content, DraftContent::Adding);
+        let is_link = matches!(item.content, DraftContent::FileLink(_));
         let preview = item.preview.clone();
         let mut tip_parts = vec![item.name.clone()];
+        if let DraftContent::FileLink(uri) = &item.content {
+            tip_parts.push(
+                t.tr("Send as a local file link", "以本地文件链接发送")
+                    .to_owned(),
+            );
+            tip_parts.push(uri.clone());
+        }
         if let Some(size) = item.size {
             tip_parts.push(format_bytes(size));
         }
         if let Some(dims) = item.preview.as_ref().and_then(ImagePreview::dimensions) {
             tip_parts.push(format!("{} × {}", dims.0, dims.1));
         }
-        let tip = if let Some(code) = failed_code.as_deref() {
-            format!("{} · {}", item.name, image_error_label(code, t))
+        let tip = if let Some(code) = failed_code {
+            format!("{} · {}", item.name, attachment_error_label(code, t))
         } else if is_adding {
             format!("{} · {}", item.name, t.tr("Preparing…", "正在处理…"))
         } else {
@@ -791,9 +764,9 @@ pub(in crate::channels) fn render_draft_images_tray(
 
         let tile = row()
             .id(("side-draft-img", key as usize))
-            .role(Role::Button)
-            .aria_label(item.name.clone())
-            .size(px(48.))
+            .when(preview.is_some(), |el| el.role(Role::Button))
+            .aria_label(tip.clone())
+            .size_full()
             .rounded(px(8.))
             .overflow_hidden()
             .justify_center()
@@ -825,8 +798,32 @@ pub(in crate::channels) fn render_draft_images_tray(
             .when(preview.is_none() && is_adding, |el| {
                 el.child(icon("Loading03Icon", 15., t.c("text-tertiary")))
             })
+            .when(is_link, |el| {
+                el.px(px(8.))
+                    .gap(px(6.))
+                    .child(attachment_file_icon(&name, t))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-primary"))
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr("Local file link", "本地文件链接")),
+                            ),
+                    )
+            })
             .when(
-                preview.is_none() && failed_code.is_none() && !is_adding,
+                preview.is_none() && matches!(item.content, DraftContent::Image(_)),
                 |el| el.child(icon("Image01Icon", 16., t.c("text-tertiary"))),
             );
 
@@ -834,6 +831,8 @@ pub(in crate::channels) fn render_draft_images_tray(
             .id(("side-draft-img-rm", key as usize))
             .role(Role::Button)
             .aria_label(rm_label.clone())
+            .focusable()
+            .tab_stop(true)
             .absolute()
             .top(px(-4.))
             .right(px(-4.))
@@ -845,21 +844,39 @@ pub(in crate::channels) fn render_draft_images_tray(
             .border_color(t.c("border-default"))
             .cursor_pointer()
             .hover(|s| s.bg(t.c("bg-hover")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .focus_visible(|s| s.border_color(t.c("focus")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.remove_side_draft_image(id, key, cx);
+                this.remove_side_attachment(id, key, cx);
             }))
             .tooltip(move |window, cx| Tooltip::new(rm_label.clone()).build(window, cx))
             .child(icon("Cancel01Icon", 9., t.c("text-secondary")));
 
-        strip = strip.child(div().relative().size(px(48.)).child(tile).child(remove_btn));
+        strip = strip.child(
+            div()
+                .relative()
+                .h(px(48.))
+                .w(px(if is_link { 152. } else { 48. }))
+                .max_w_full()
+                .child(tile)
+                .child(remove_btn),
+        );
     }
-    Some(strip)
+    Some(
+        div().w_full().child(
+            div()
+                .id(("side-attachments", id))
+                .max_h(px(112.))
+                .overflow_y_scroll()
+                .child(strip),
+        ),
+    )
 }
 
 pub(in crate::channels) fn render_sent_images(
     images: &[SideImage],
-    store: &mut SideImageStore,
+    store: &mut SideAttachmentStore,
     id_prefix: &'static str,
     entry_idx: usize,
     t: Theme,
@@ -911,7 +928,7 @@ pub(in crate::channels) fn render_sent_images(
 
 pub(in crate::channels) fn render_queued_mini_thumbs(
     images: &[SideImage],
-    store: &mut SideImageStore,
+    store: &mut SideAttachmentStore,
     t: Theme,
 ) -> Option<Div> {
     if images.is_empty() {
@@ -948,21 +965,21 @@ pub(in crate::channels) fn render_queued_mini_thumbs(
     Some(strip)
 }
 
-pub(in crate::channels) fn render_draft_images_block_notice(
-    store: &SideImageStore,
+pub(in crate::channels) fn render_attachment_notice(
+    store: &SideAttachmentStore,
     question_bytes: usize,
     quote: Option<&str>,
     t: Theme,
 ) -> Option<Div> {
     let msg = if store.has_failed() {
         Some(t.tr(
-            "Remove failed images before sending.",
-            "发送前请先移除加载失败的图片。",
+            "Remove failed attachments before sending.",
+            "发送前请先移除加载失败的附件。",
         ))
     } else if store.exceeds_wire_limit(question_bytes, quote) {
         Some(t.tr(
-            "Attached images exceed the side-chat size limit. Remove some images before sending.",
-            "附加图片总大小超出侧聊限制，请移除部分图片后再发送。",
+            "This side question is too large. Remove some attachments before sending.",
+            "侧聊问题超出大小限制，请移除部分附件后再发送。",
         ))
     } else {
         None
@@ -1018,9 +1035,70 @@ mod tests {
     }
 
     #[test]
+    fn side_files_use_escaped_local_links_and_keep_image_blocks_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("clip #1.mp4");
+        std::fs::File::create(&video)
+            .unwrap()
+            .set_len(MAX_READ_FILE_BYTES + 1)
+            .unwrap();
+        let mut store = SideAttachmentStore::default();
+        let key = store.push_adding("clip #1.mp4".into());
+        assert!(store.finish_adding(key, prepare_file(&video)));
+        assert_eq!(store.drafts[0].size, Some(MAX_READ_FILE_BYTES + 1));
+        assert!(store.capture_inputs(false).is_none());
+        let (images, keys) = store.capture_inputs(true).unwrap();
+        assert!(images.is_empty());
+        assert_eq!(keys, vec![key]);
+        let link = store.question_with_links(String::new());
+        assert!(link.starts_with("file:///"));
+        assert!(link.ends_with("clip%20%231.mp4"));
+
+        let image = dir.path().join("preview.png");
+        std::fs::write(&image, tiny_png()).unwrap();
+        let preview = store.push_adding("preview.png".into());
+        assert!(store.finish_adding(preview, prepare_file(&image)));
+        let (images, keys) = store.capture_inputs(true).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].name.as_deref(), Some("preview.png"));
+        assert_eq!(keys, vec![key, preview]);
+        assert_eq!(
+            store.question_with_links("Review".into()),
+            format!("Review\n{link}")
+        );
+        assert_eq!(store.wire_bytes(), images[0].wire_bytes() + link.len() + 1);
+
+        store.submitted_keys = keys;
+        let later = store.push_adding("later.zip".into());
+        assert!(store.clear_submitted());
+        assert_eq!(store.drafts.len(), 1);
+        assert_eq!(store.drafts[0].key, later);
+        assert_eq!(store.question_with_links(String::new()), "");
+    }
+
+    #[test]
+    fn failed_file_links_block_the_question_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join(".env");
+        std::fs::write(&blocked, b"").unwrap();
+        let mut store = SideAttachmentStore::default();
+        for path in [dir.path(), &blocked] {
+            let key = store.push_adding("blocked".into());
+            assert!(store.finish_adding(key, prepare_file(path)));
+            assert!(store.has_failed());
+            assert!(store.capture_inputs(true).is_none());
+            assert_eq!(store.question_with_links("Keep".into()), "Keep");
+            assert!(store.remove(key));
+        }
+        assert!(!store.has_attachments());
+    }
+
+    #[test]
     fn wire_limit_includes_image_question_and_quote_bytes() {
-        let mut store = SideImageStore::default();
-        store.push_adding("图.png".into());
+        let mut store = SideAttachmentStore::default();
+        let key = store.push_adding("图.png".into());
+        let png = prepare_raw_image_bytes("图.png".into(), tiny_png()).unwrap();
+        assert!(store.finish_adding(key, Ok(PreparedAttachment::Image(png))));
         let quote = "引用";
         let remaining = MAX_SIDE_ASK_WIRE_BYTES - store.wire_bytes() - quote.len();
         assert!(!store.exceeds_wire_limit(remaining, Some(quote)));
@@ -1030,17 +1108,23 @@ mod tests {
 
     #[test]
     fn selective_clear_keeps_images_added_while_ask_was_in_flight() {
-        let mut store = SideImageStore::default();
+        let mut store = SideAttachmentStore::default();
         let k1 = store.push_adding("a.png".into());
-        assert!(store.finish_adding(k1, prepare_raw_image_bytes("a.png".into(), tiny_png())));
-        let (inputs, keys) = store.capture_inputs();
+        assert!(store.finish_adding(
+            k1,
+            prepare_raw_image_bytes("a.png".into(), tiny_png()).map(PreparedAttachment::Image)
+        ));
+        let (inputs, keys) = store.capture_inputs(true).unwrap();
         assert_eq!(inputs.len(), 1);
         assert_eq!(keys, vec![k1]);
         store.submitted_keys = keys;
 
         // User attaches a second image before side_ack arrives.
         let k2 = store.push_adding("b.png".into());
-        assert!(store.finish_adding(k2, prepare_raw_image_bytes("b.png".into(), tiny_png())));
+        assert!(store.finish_adding(
+            k2,
+            prepare_raw_image_bytes("b.png".into(), tiny_png()).map(PreparedAttachment::Image)
+        ));
         assert_eq!(store.drafts.len(), 2);
 
         assert!(store.clear_submitted());
@@ -1050,7 +1134,7 @@ mod tests {
 
     #[test]
     fn restore_from_queued_rehydrates_blobs_and_respects_limit() {
-        let mut store = SideImageStore::default();
+        let mut store = SideAttachmentStore::default();
         let blob = "b".repeat(64);
         let queued: Vec<SideImage> = (0..(SIDE_IMAGE_LIMIT + 2))
             .map(|i| SideImage {
@@ -1066,7 +1150,7 @@ mod tests {
         assert_eq!(restored, SIDE_IMAGE_LIMIT);
         assert_eq!(dropped, 2);
         assert!(store.at_limit());
-        let (inputs, _) = store.capture_inputs();
+        let (inputs, _) = store.capture_inputs(false).unwrap();
         assert_eq!(inputs.len(), SIDE_IMAGE_LIMIT);
         assert!(
             inputs

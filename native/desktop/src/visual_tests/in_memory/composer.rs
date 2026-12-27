@@ -189,6 +189,155 @@ fn file_drop_targets_only_the_hovered_split_even_before_the_next_frame() {
     h.read(|app, _| assert_eq!(app.draft_attachment_names(0), ["report.txt", "report.txt"]));
 }
 
+fn connect_attachment_fixture(
+    h: &mut Harness,
+) -> async_channel::Receiver<super::host::CommandLine> {
+    let (mut fixture, requests) = super::host::Host::fixture();
+    fixture.ready = true;
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.settings.usage_local_scan = false;
+        app.sessions[0]
+            .live
+            .bind_test_hierarchy("files", None, false);
+        app.sync_live_sessions(cx);
+        let epoch = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                super::host::Request::Open { epoch, .. } => Some(epoch),
+                _ => None,
+            })
+            .expect("open session");
+        app.fixture_update(
+            serde_json::json!({
+                "op": "thread", "id": 0, "epoch": epoch, "from": 0,
+                "messages": [{"kind":"user", "text":"Test"}],
+                "info": {"status":"ready","model":"Codex"},
+                "running": false, "more": false, "queue": [], "paused": false
+            }),
+            window,
+            cx,
+        );
+        assert!(app.sessions[0].live.current());
+    });
+    requests
+}
+
+#[test]
+fn dropping_mixed_attachments_keeps_large_video_and_allows_individual_removal() {
+    use std::fs;
+
+    let project = tempfile::tempdir().unwrap();
+    let video = project.path().join("screen recording.MP4");
+    let other = project.path().join("payload");
+    fs::File::create(&video)
+        .unwrap()
+        .set_len(21 * 1024 * 1024)
+        .unwrap();
+    fs::write(&other, [0, 255, 1]).unwrap();
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        h.update(|app, _, _| app.sessions[0].project = project.path().to_str().unwrap().into());
+        let _requests = connect_attachment_fixture(&mut h);
+        h.update(|app, window, cx| {
+            app.composer.set_value("draft".into(), window, cx);
+            app.composer.focus(window, cx);
+            cx.notify();
+        });
+        h.draw();
+        let position = bounds("composer-plus-btn").unwrap().center();
+        h.window.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths([video.clone(), other.clone()].into_iter().collect()),
+        });
+        h.draw();
+        h.window.simulate_event(FileDropEvent::Submit { position });
+        h.draw();
+        h.draw();
+        h.read(|app, _| {
+            assert!(app.composer.has_selected_file("screen recording.MP4"));
+            assert!(app.composer.has_selected_file("payload"));
+        });
+        // The selection operation reserves the first ID before the two tiles.
+        let first = bounds("composer-att-file-2").unwrap();
+        let second = bounds("composer-att-file-3").unwrap();
+        let remove = bounds("composer-att-rm-2").unwrap().center();
+        assert!(first.right() < remove.x && first.top() <= remove.y && remove.y <= first.bottom());
+        assert!(first.right() <= second.left() || first.bottom() <= second.top());
+        h.window.simulate_mouse_move(remove);
+        h.window.simulate_click(remove, MouseButton::Left);
+        h.draw();
+        assert!(bounds("composer-att-file-2").is_err());
+        assert!(bounds("composer-att-file-3").is_ok());
+        h.read(|app, cx| {
+            assert!(!app.composer.has_selected_file("screen recording.MP4"));
+            assert!(app.composer.has_selected_file("payload"));
+            assert_eq!(app.composer.value(cx), "draft");
+        });
+    }
+}
+
+#[test]
+fn side_attachment_paste_sends_a_local_file_link_and_clears_on_acceptance() {
+    use crate::{Pane, host::Request, sidechat::Route};
+    use gpui::{ClipboardEntry, ClipboardItem};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo #2.mp4");
+    std::fs::write(&path, [0, 1, 2]).unwrap();
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let requests = connect_attachment_fixture(&mut h);
+        let input = h.update(|app, window, cx| {
+            app.sessions[0].side_chat.chat.route = Route::Hidden;
+            app.show_pane(Some(Pane::SideChat), cx);
+            let input = app.ensure_side_session(0, window, cx);
+            input.update(cx, |editor, cx| {
+                editor.set_value("Review", window, cx);
+                editor.focus(window, cx);
+            });
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [path.clone()].into_iter().collect(),
+                ))],
+            });
+            input
+        });
+        h.draw();
+        h.window.simulate_keystroke("ctrl-v");
+        h.draw();
+        h.draw();
+        let send = bounds("side-send").unwrap().center();
+        h.window.simulate_mouse_move(send);
+        h.window.simulate_click(send, MouseButton::Left);
+        h.draw();
+        let token = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::SideAsk {
+                    token,
+                    question,
+                    images,
+                    ..
+                } => {
+                    assert!(images.is_empty());
+                    assert!(question.starts_with("Review\nfile:///"), "{question}");
+                    assert!(question.ends_with("/demo%20%232.mp4"));
+                    Some(token)
+                }
+                _ => None,
+            })
+            .expect("side question");
+        h.update(|app, window, cx| {
+            assert_eq!(input.read(cx).text().to_string(), "Review");
+            app.side_ack(0, token, true, window, cx);
+            assert_eq!(input.read(cx).text().len(), 0);
+        });
+        h.draw();
+        assert!(bounds("side-suggestion-0").is_ok());
+    }
+}
+
 #[test]
 fn cache_notice_keeps_both_actions_inline_and_distinguishes_dismiss_from_disable() {
     use crate::session::PromptCacheExpiry;
