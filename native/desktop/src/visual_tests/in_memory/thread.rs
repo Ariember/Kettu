@@ -2,6 +2,58 @@
 use super::{CASES, Harness, Message, MouseButton, bounds, px, size};
 
 #[test]
+fn typing_keeps_the_visible_reply_and_paused_scroll_position() {
+    for (zh, dark, width, height) in CASES {
+        let reply: String = (0..60)
+            .map(|ix| format!("## Section {ix:03}\n\nRead **item {ix}** and `inline code`.\n\n"))
+            .collect();
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::Assistant(reply)]);
+        let list = h.update(|app, window, cx| {
+            app.composer.focus(window, cx);
+            let list = app.sessions[0].list.clone();
+            list.pause_following_tail();
+            list.scroll_to(gpui::ListOffset::default());
+            cx.notify();
+            list
+        });
+        h.draw();
+        let anchor = list.logical_scroll_top();
+        let draft = "nativeinputduringstream";
+        for (ix, key) in draft.chars().enumerate() {
+            crate::visual_tests::timing::key(ix + 1);
+            h.window.simulate_keystroke(&key.to_string());
+            h.app.run_until_parked();
+            assert!(crate::visual_tests::timing::complete());
+            assert_eq!(list.logical_scroll_top(), anchor);
+            h.read(|app, cx| {
+                assert_eq!(app.composer.value(cx), &draft[..=ix]);
+                assert!(app.thread.painted_in_thread("Section 000"));
+            });
+        }
+        eprintln!(
+            "Typing {width} {zh} {dark} {}",
+            crate::visual_tests::timing::take()
+        );
+
+        // A scroll and an edit can invalidate the same frame in either order.
+        h.update(|app, _, cx| {
+            list.scroll_to_end();
+            app.redraw_chat(cx);
+            app.redraw_composer(cx);
+        });
+        h.read(|app, _| assert!(app.thread.painted_in_thread("Section 059")));
+        h.window.simulate_input("abc");
+        h.update(|app, _, cx| {
+            list.pause_following_tail();
+            list.scroll_to(anchor);
+            app.redraw_composer(cx);
+            app.redraw_chat(cx);
+        });
+        h.read(|app, _| assert!(app.thread.painted_in_thread("Section 000")));
+    }
+}
+
+#[test]
 fn long_markdown_scroll_preserves_height_and_visible_text() {
     let mut reply = String::new();
     for ix in 0..100 {

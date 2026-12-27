@@ -1634,7 +1634,13 @@ impl Workbench {
                 })
                 .children(self.settings.theme_background("thread", t, 0.))
                 .when(focused, |el| el.child(self.wheel_zoom_capture_layer(cx)))
-                .child(self.render_thread(index, column, window, cx));
+                .child(if focused && !window.is_a11y_active() {
+                    self.panel_frames
+                        .typing_transcript(index, column, cx)
+                        .unwrap_or_else(|| self.render_thread(index, column, window, cx))
+                } else {
+                    self.render_thread(index, column, window, cx)
+                });
             if focused {
                 let rail = self.render_outline_rail(index, available, column, window, cx);
                 if available > 480. {

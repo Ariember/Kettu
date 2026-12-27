@@ -12,7 +12,7 @@ const PANEL_EASE: [f32; 4] = [0.28, 0.42, 0.30, 1.];
 #[derive(Default)]
 struct FrameClock {
     pending: Cell<bool>,
-    content_changed: Cell<bool>,
+    chat_change: Cell<Option<ChatChange>>,
     delay: Cell<Duration>,
 }
 
@@ -30,17 +30,33 @@ impl FrameClock {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ChatChange {
+    Draft,
+    Thread,
+}
+
 pub(crate) struct PanelFrames {
     clock: Entity<FrameClock>,
+    chat_change: Option<ChatChange>,
     sidebar: Entity<SidebarView>,
+    transcript: Entity<TranscriptView>,
     pub(super) board: RevealSurface,
 }
 
 impl Workbench {
+    pub(crate) fn redraw_composer(&self, cx: &mut Context<Self>) {
+        self.redraw_content(ChatChange::Draft, cx);
+    }
+
+    pub(crate) fn redraw_chat(&self, cx: &mut Context<Self>) {
+        self.redraw_content(ChatChange::Thread, cx);
+    }
+
     // The workbench reads the clock on every regular frame. Invalidate that
     // frame without also rebuilding every project and session in the sidebar.
     // A concurrent workbench notification still dirties the sidebar view.
-    pub(crate) fn redraw_chat(&self, cx: &mut Context<Self>) {
+    fn redraw_content(&self, change: ChatChange, cx: &mut Context<Self>) {
         if self.page != crate::Page::Chat
             || self.overlay.is_some()
             || self.onboarding.is_some()
@@ -55,7 +71,11 @@ impl Workbench {
             return;
         }
         let clock = &self.panel_frames.clock;
-        clock.read(cx).content_changed.set(true);
+        // A stream delta or scroll in the same frame always wins over typing.
+        let pending = &clock.read(cx).chat_change;
+        if pending.get() != Some(ChatChange::Thread) {
+            pending.set(Some(change));
+        }
         gpui::App::notify(cx, clock.entity_id());
     }
 }
@@ -65,6 +85,14 @@ impl PanelFrames {
         let owner = cx.entity();
         Self {
             clock: cx.new(|_| FrameClock::default()),
+            chat_change: None,
+            transcript: cx.new(|cx| {
+                cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                TranscriptView {
+                    owner: owner.downgrade(),
+                    target: Cell::new(None),
+                }
+            }),
             sidebar: cx.new(|cx| {
                 cx.observe(&owner, |_, _, cx| cx.notify()).detach();
                 SidebarView {
@@ -77,8 +105,32 @@ impl PanelFrames {
         }
     }
 
-    pub(super) fn sample(&self, now: Instant, cx: &gpui::App) -> Instant {
-        self.clock.read(cx).sample(now)
+    pub(super) fn sample(&mut self, now: Instant, cx: &gpui::App) -> Instant {
+        let clock = self.clock.read(cx);
+        self.chat_change = clock.chat_change.take();
+        clock.sample(now)
+    }
+
+    pub(super) fn typing_transcript(
+        &self,
+        index: usize,
+        column: f32,
+        cx: &gpui::App,
+    ) -> Option<AnyElement> {
+        // Track the target on regular frames so the first edit can populate
+        // the cache, even when switching sessions between bursts of typing.
+        let target = Some((index, column));
+        let previous = self.transcript.read(cx).target.replace(target);
+        if self.chat_change != Some(ChatChange::Draft) || previous != target {
+            return None;
+        }
+        // GPUI also checks the bounds and clip, including composer auto-growth.
+        Some(
+            self.transcript
+                .clone()
+                .cached(StyleRefinement::default().absolute().inset_0().size_full())
+                .into_any_element(),
+        )
     }
 
     pub(super) fn schedule(
@@ -120,8 +172,7 @@ impl PanelFrames {
         let view = self.sidebar.read(cx);
         let was_moving = view.moving.replace(moving);
         let same_header = view.hide_corner.replace(hide_corner) == hide_corner;
-        let content_changed = self.clock.read(cx).content_changed.replace(false);
-        if (moving || was_moving || content_changed) && same_header {
+        if (moving || was_moving || self.chat_change.is_some()) && same_header {
             self.sidebar
                 .clone()
                 .cached(StyleRefinement::default().size_full())
@@ -129,6 +180,25 @@ impl PanelFrames {
         } else {
             self.sidebar.clone().into_any_element()
         }
+    }
+}
+
+struct TranscriptView {
+    owner: WeakEntity<Workbench>,
+    target: Cell<Option<(usize, f32)>>,
+}
+
+impl Render for TranscriptView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (index, column) = self.target.get().expect("mounted transcript has a target");
+        self.owner
+            .update(cx, |app, cx| {
+                gpui::div()
+                    .relative()
+                    .size_full()
+                    .child(app.render_thread(index, column, window, cx))
+            })
+            .expect("transcript belongs to a mounted workbench")
     }
 }
 
