@@ -445,9 +445,20 @@ fn global_search_enter_follows_a_reordered_result_and_skips_a_lost_one_once() {
 
 #[test]
 fn repeated_ctrl_f_in_the_search_dialog_selects_the_current_query() {
+    use gpui::AppContext as _;
     use gpui_component::WindowExt as _;
 
     let mut h = Harness::new(true, true, 680., 640., vec![Message::User("查找".into())]);
+    // focused_input reads Root, which Harness::update already holds mutably.
+    let focused_query = |h: &mut Harness| {
+        let handle = h.window.handle().into();
+        h.app.update(|cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.focused_input(cx).unwrap().value(cx)
+            })
+            .unwrap()
+        })
+    };
     h.update(|app, window, cx| app.begin_search(Mode::Global, window, cx));
     h.draw();
     h.window.simulate_keystroke("ctrl-f");
@@ -456,15 +467,11 @@ fn repeated_ctrl_f_in_the_search_dialog_selects_the_current_query() {
     h.draw();
     h.window.simulate_keystroke("ctrl-f");
     h.draw();
+    assert_eq!(focused_query(&mut h).as_str(), "first");
     h.window.simulate_input("second");
     h.draw();
-    h.update(|app, window, cx| {
-        assert_eq!(app.overlay, Some(Overlay::Find(Mode::Find)));
-        assert_eq!(
-            window.focused_input(cx).unwrap().value(cx).as_str(),
-            "second"
-        );
-    });
+    h.read(|app, _| assert_eq!(app.overlay, Some(Overlay::Find(Mode::Find))));
+    assert_eq!(focused_query(&mut h).as_str(), "second");
 }
 
 #[test]

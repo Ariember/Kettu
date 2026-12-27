@@ -78,6 +78,8 @@ fn market_starts_discovery_and_local_data_before_native_agent_detection() {
 fn market_grid_scrolls_to_the_last_skill_and_opens_the_visible_row() {
     use crate::{catalog::MarketKindFilter, market_live::LiveDetailTarget};
     use gpui::{point, px};
+    const SKILL_COUNT: usize = 101;
+
     for (zh, dark, width, height) in CASES.into_iter().chain([(true, false, 480., 640.)]) {
         let mut h = Harness::new(
             zh,
@@ -86,7 +88,7 @@ fn market_grid_scrolls_to_the_last_skill_and_opens_the_visible_row() {
             height,
             vec![Message::User("Review".into())],
         );
-        let items: Vec<_> = (0..101)
+        let items: Vec<_> = (0..SKILL_COUNT)
             .map(|i| {
                 serde_json::json!({
                     "id":i.to_string(),"name":"review","title":format!("Review {i}"),
@@ -129,12 +131,15 @@ fn market_grid_scrolls_to_the_last_skill_and_opens_the_visible_row() {
         h.window.simulate_mouse_move(first.center());
         h.draw();
         assert_eq!(bounds("live-kind-skill-0").unwrap(), first);
+        // Include the row gaps in the pixel delta. GPUI clamps the offset in prepaint.
+        let rows = SKILL_COUNT.div_ceil(columns);
+        let travel = (below.top() - first.top()) * rows as f32;
         h.window
-            .simulate_scroll(first.center(), point(px(0.), px(-10000.)));
+            .simulate_scroll(first.center(), point(px(0.), -travel));
         h.draw();
         assert!(bounds("live-kind-skill-0").is_err());
         let last = bounds("live-kind-skill-100").unwrap();
-        assert!(last.bottom() <= px(height));
+        assert!(last.top() >= px(0.) && last.bottom() <= px(height));
         h.window.simulate_mouse_move(last.center());
         h.draw();
         h.window.simulate_click(last.center(), MouseButton::Left);
