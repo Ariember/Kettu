@@ -198,6 +198,50 @@ fn find_highlights_matches_in_a_quote_and_the_following_text_of_one_message() {
 }
 
 #[test]
+fn streaming_reply_keeps_the_status_below_plain_unmarked_text() {
+    for (zh, dark, width, height) in CASES {
+        let reply = if zh { "第一行。" } else { "First line." };
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![
+                Message::User("Review".into()),
+                Message::Assistant(String::new()),
+            ],
+        );
+        for text in ["", reply] {
+            h.update(|app, _, cx| {
+                let session = &mut app.sessions[0];
+                session.running = true;
+                session.messages[1] = Message::Assistant(text.into());
+                cx.notify();
+            });
+            h.draw();
+            let status = bounds("writing-label").unwrap();
+            let fox = h.read(|app, _| {
+                if !text.is_empty() {
+                    assert!(app.thread.painted_in_thread(text));
+                }
+                gpui::Background::from(app.theme.c("thread-fox"))
+            });
+            h.window.update(|_, window, _| {
+                let scale = window.scale_factor();
+                assert!(
+                    !window.painted_quads().iter().any(|quad| {
+                        quad.background == fox
+                            && quad.bounds.size == size(px(6.), px(6.)).scale(scale)
+                            && quad.bounds.bottom() <= status.top().scale(scale)
+                    }),
+                    "unexpected streaming caret after {text:?}"
+                );
+            });
+        }
+    }
+}
+
+#[test]
 fn one_turn_mark_follows_thinking_streaming_waiting_and_completion() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(

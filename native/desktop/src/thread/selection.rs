@@ -698,7 +698,6 @@ pub(super) struct SelectableText {
     link_hover_line_color: Hsla,
     link_icon_color: Hsla,
     link_local_icon_color: Hsla,
-    caret: Option<Hsla>,
     clip_height: Option<Pixels>,
     selection_color: Hsla,
     selection: Rc<RefCell<SelectionState>>,
@@ -734,16 +733,10 @@ impl SelectableText {
             link_hover_line_color: gpui::transparent_black(),
             link_icon_color: gpui::transparent_black(),
             link_local_icon_color: gpui::transparent_black(),
-            caret: None,
             clip_height: None,
             selection_color,
             selection,
         }
-    }
-
-    pub fn with_caret(mut self, color: Hsla) -> Self {
-        self.caret = Some(color);
-        self
     }
 
     pub fn with_clip_height(mut self, height: Pixels) -> Self {
@@ -992,15 +985,6 @@ impl Element for SelectableText {
         }
 
         layout.paint_foreground(window, cx);
-
-        // Paint after the shaped last glyph without adding a selectable character or a row.
-        if let Some(color) = self.caret
-            && let Some(end) = layout.position_for_index(self.raw_text.len())
-        {
-            let origin = end + point(px(4.), layout.line_height() * 0.6 - px(6.));
-            let rect = Bounds::new(origin, size(px(6.), px(6.)));
-            window.paint_quad(fill(rect, color).corner_radii(Corners::all(px(1.5))));
-        }
 
         for (link_ix, link) in self.links.iter().enumerate() {
             if let Some(icon_range) = &link.icon_range {

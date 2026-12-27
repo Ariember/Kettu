@@ -369,7 +369,6 @@ mod tests {
                 reduce_transparency: false,
             },
             is_streaming_tail: true,
-            writing: true,
             started_live: true,
             tail_layout: Some((px(470.), px(50.))),
             scroll_offset: None,

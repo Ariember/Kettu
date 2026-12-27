@@ -2081,7 +2081,6 @@ impl Workbench {
                     theme: t,
                     settings: &self.settings,
                     is_streaming_tail,
-                    writing,
                     started_live: is_streaming_tail || live_streamed,
                     tail_layout: viewport.map(|(height, _, _)| (px(width), height)),
                     scroll_offset: viewport.and_then(|(_, top, following)| {

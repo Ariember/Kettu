@@ -280,52 +280,48 @@ impl Phase {
     }
 }
 
-// Status text is short and localized. Sample on the dot beat rather than
-// scheduling a separate continuous shimmer for the entire workbench.
 pub(super) fn glint(label: SharedString, t: Theme) -> AnyElement {
-    shimmer(label, "thread-status-shimmer", 1620, 27, t)
+    shimmer(label, "thread-status-shimmer", 1620, t)
 }
 
 pub(super) fn tool_label(label: SharedString, running: bool, index: usize, t: Theme) -> AnyElement {
     // A tool may supply a long command as its name. Keep glints to short labels.
-    if !running || t.reduce_motion || label.len() > 96 {
+    if !running || t.reduce_motion || label.is_empty() || label.len() > 96 {
         return label.into_any_element();
     }
-    shimmer(label, ("tool-glint", index), 1400, 28, t)
+    shimmer(label, ("tool-glint", index), 1400, t)
 }
 
-fn shimmer(
-    label: SharedString,
-    id: impl Into<gpui::ElementId>,
-    ms: u64,
-    steps: usize,
-    t: Theme,
-) -> AnyElement {
-    let base = t.c("thread-muted");
+fn shimmer_opacity(index: usize, count: usize, progress: f32) -> f32 {
+    // Let the band just clear the first and last characters at the loop seam.
+    let radius = 0.4 * count as f32;
+    let centre = progress * (count as f32 - 1. + 2. * radius) - radius;
+    let weight = (1. - (index as f32 - centre).abs() / radius).max(0.);
+    // Smooth both the peak and the edges. Keep some ink even on dark themes.
+    0.8 * weight * weight * (3. - 2. * weight)
+}
+
+fn shimmer(label: SharedString, id: impl Into<gpui::ElementId>, ms: u64, t: Theme) -> AnyElement {
     let shine = t.c("thread-shimmer");
-    let count = label.chars().count().max(1) as f32;
+    let count = label.chars().count();
     div()
         .min_w_0()
         .truncate()
         .with_animation(
             id,
-            Animation::new(Duration::from_millis(ms))
-                .repeat_synced()
-                .with_steps(steps),
+            Animation::new(Duration::from_millis(ms)).repeat_synced(),
             move |el, progress| {
-                let centre = 2. * progress - 0.5;
                 let highlights =
                     label
                         .char_indices()
                         .enumerate()
                         .filter_map(|(i, (offset, ch))| {
-                            let distance = ((i as f32 + 0.5) / count - centre).abs();
-                            let alpha = 1. - distance / 0.36;
+                            let alpha = shimmer_opacity(i, count, progress);
                             (alpha > 0.).then(|| {
                                 (
                                     offset..offset + ch.len_utf8(),
                                     gpui::HighlightStyle {
-                                        color: Some(crate::pages::kit::mix(base, shine, alpha)),
+                                        color: Some(shine.opacity(alpha)),
                                         ..Default::default()
                                     },
                                 )
@@ -358,6 +354,27 @@ pub(crate) fn render_thinking_dots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shimmer_crosses_short_labels_smoothly_and_clears_the_loop_seam() {
+        for count in [1, 4, 7, 24] {
+            let mut previous_peak = 0;
+            for i in 0..count {
+                let sample = |frame: usize| shimmer_opacity(i, count, frame as f32 / 84.);
+                assert!(sample(0) < 0.001 && sample(84) < 0.001);
+                let mut peak = 0;
+                // A 1400 ms tool glint spans 84 frames at 60 Hz.
+                for frame in 1..=84 {
+                    assert!((sample(frame) - sample(frame - 1)).abs() < 0.07);
+                    if sample(frame) > sample(peak) {
+                        peak = frame;
+                    }
+                }
+                assert!(peak > previous_peak && (0.7..0.9).contains(&sample(peak)));
+                previous_peak = peak;
+            }
+        }
+    }
 
     #[test]
     fn writing_timeout_tracks_prose_growth_not_redraws_or_older_pages() {

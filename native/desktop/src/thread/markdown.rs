@@ -1,10 +1,9 @@
-use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Div, FontStyle, FontWeight,
-    HighlightStyle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, TextAlign,
-    WhiteSpace, div, prelude::FluentBuilder as _, px,
+    ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled as _, TextAlign, WhiteSpace, div, prelude::FluentBuilder as _, px,
 };
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd,
@@ -1548,7 +1547,6 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub theme: Theme,
     pub settings: &'a crate::settings::Settings,
     pub is_streaming_tail: bool,
-    pub writing: bool,
     pub started_live: bool,
     pub tail_layout: Option<(gpui::Pixels, gpui::Pixels)>,
     pub scroll_offset: Option<gpui::Pixels>,
@@ -1687,10 +1685,6 @@ pub(super) fn render_markdown_doc_with_slots(
         .line_height(px(prose * 1.65))
         .text_color(t.c("message-agent-fg"));
 
-    if doc.blocks.is_empty() && rctx.writing {
-        return container.child(streaming_caret(rctx.msg_ix, t));
-    }
-
     if prefix.blocks > 0 {
         container = container.child(div().flex_none().h(prefix.height));
     }
@@ -1738,11 +1732,10 @@ fn render_block_kind(
                 seg_ix: *seg_ix,
             };
             *seg_ix += 1;
-            let text = rich.render("md-p", node, rctx, None);
             div()
                 .w_full()
                 .min_w_0()
-                .child(reply_text(text, rctx, is_last_block))
+                .child(rich.render("md-p", node, rctx, None))
         }
         MdBlockKind::Heading { level, text } => {
             let node = SelectableId {
@@ -1764,7 +1757,7 @@ fn render_block_kind(
                 } else {
                     "foreground"
                 }))
-                .child(reply_text(text, rctx, is_last_block))
+                .child(text)
         }
         MdBlockKind::Code(code) => {
             let node = SelectableId {
@@ -2544,46 +2537,6 @@ fn render_table(table: &TableBlockData, rctx: &MarkdownRenderCtx<'_>, seg_ix: &m
         .w_full()
         .min_w_0()
         .child(div().id(id).max_w_full().overflow_x_scroll().child(body))
-}
-
-fn caret_animation() -> Animation {
-    Animation::new(Duration::from_secs(1))
-        .repeat_synced()
-        .with_steps(10)
-}
-
-fn caret_opacity(progress: f32) -> f32 {
-    0.3 + 0.7 * (2. * progress - 1.).abs()
-}
-
-fn reply_text(text: SelectableText, ctx: &MarkdownRenderCtx<'_>, last: bool) -> AnyElement {
-    if !ctx.writing || !last {
-        return text.into_any_element();
-    }
-    let color = ctx.theme.c("thread-fox");
-    if ctx.theme.reduce_motion {
-        return text.with_caret(color).into_any_element();
-    }
-    text.with_animation(
-        ("stream-caret", ctx.msg_ix as u64),
-        caret_animation(),
-        move |text, progress| text.with_caret(color.opacity(caret_opacity(progress))),
-    )
-    .into_any_element()
-}
-
-fn streaming_caret(msg_ix: usize, t: Theme) -> AnyElement {
-    let caret = div().size(px(6.)).rounded(px(1.5)).bg(t.c("thread-fox"));
-    if t.reduce_motion {
-        return caret.into_any_element();
-    }
-    caret
-        .with_animation(
-            ("stream-caret", msg_ix as u64),
-            caret_animation(),
-            |el, progress| el.opacity(caret_opacity(progress)),
-        )
-        .into_any_element()
 }
 
 fn image_fallback_label(raw: &str) -> String {
