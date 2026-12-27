@@ -74,6 +74,8 @@ export class ConfigWatch {
   /** Agents whose stale options are read once their turn comes. */
   private readonly staleSlots = new Set<Slot>()
   private staleReads = 0
+  private staleScan: Promise<void> | null = null
+  private scanRequested = false
   private listTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(private readonly host: ConfigWatchHost) {
@@ -420,8 +422,25 @@ export class ConfigWatch {
    * Triggers non-blocking option refreshes for slots with changed external configs or stale cached
    * model lists. Agents that have to start for it take turns, a few at a time.
    */
-  async refreshStaleConfigOptions(): Promise<void> {
-    if (this.host.stopped()) return
+  refreshStaleConfigOptions(): Promise<void> {
+    if (this.host.stopped()) return Promise.resolve()
+    // List, options and version replies can arrive together. Share one pass,
+    // but revisit slots already inspected if another request arrives during I/O.
+    this.scanRequested = true
+    this.staleScan ??= Promise.resolve().then(async () => {
+      try {
+        while (this.scanRequested && !this.host.stopped()) {
+          this.scanRequested = false
+          await this.scanStaleConfigOptions()
+        }
+      } finally {
+        this.staleScan = null
+      }
+    })
+    return this.staleScan
+  }
+
+  private async scanStaleConfigOptions(): Promise<void> {
     for (const slot of this.host.slots.values()) {
       if (!this.host.has(slot.id)) continue
       if (slot.optionsRun || slot.firstOptionsRun || this.staleSlots.has(slot)) continue
@@ -433,6 +452,8 @@ export class ConfigWatch {
         if (busyCount > 0) continue
       }
       if (!(await this.hasStaleConfigOptions(slot.id))) continue
+      if (this.host.stopped()) return
+      if (this.host.slots.get(slot.id) !== slot || slot.optionsRun || slot.firstOptionsRun) continue
       if (isGeneric || !slot.runtime) {
         this.staleSlots.add(slot)
         this.readStaleSlots()

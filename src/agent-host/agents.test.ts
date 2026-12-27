@@ -169,7 +169,6 @@ async function createManager(options: {
     remember: (file) => rememberedSnapshots.push(file),
     status: (status) => emitted.push(status),
     processes: () => {},
-    authCommands: () => {},
     ...(options.isOfficialDisabled ? { isOfficialDisabled: options.isOfficialDisabled } : {}),
     ...(options.hasUsableBoundProvider
       ? { hasUsableBoundProvider: options.hasUsableBoundProvider }
@@ -3817,6 +3816,7 @@ describe('Pre-init Claude Code terminal authMethods fallback (#6100)', () => {
       }
       await agents.redetect()
       expect(agents.status('claude-code').authMethods).toEqual([])
+      expect(recordedAuthCommands.at(-1)).toEqual([])
     } finally {
       await agents.stopAll()
     }
@@ -5979,6 +5979,26 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
     expect(agents.limitsOf('codex')).toEqual([])
     expect(agents.cachedUsageLimits()).toEqual([])
     expect(rememberedSnapshots.at(-1)?.agents.codex?.limits).toEqual([])
+  })
+
+  it('keeps sign-in methods local to the updated agent without a terminal subscriber', async () => {
+    const hasUsableBoundProvider = vi.fn((id: AgentId) => id === 'gemini')
+    const { agents, emitted } = await createManager({
+      catalog: [GEMINI, PI],
+      settings: () => makeSettings({ agents: { gemini: { enabled: true } } }),
+      detect: async () => {
+        throw new Error('A provider refresh should not start detection')
+      },
+      hasUsableBoundProvider,
+    })
+
+    agents.refreshProviderStates('gemini')
+    expect(emitted.map((status) => status.id)).toEqual(['gemini'])
+    expect(emitted[0].hasUsableProvider).toBe(true)
+    expect(emitted[0].authMethods).toContainEqual(
+      expect.objectContaining({ type: 'terminal', command: expect.any(String) }),
+    )
+    expect(hasUsableBoundProvider.mock.calls).toEqual([['gemini']])
   })
 
   it('tracks hasUsableProvider on AgentStatus and refreshes status on provider changes (#6793)', async () => {

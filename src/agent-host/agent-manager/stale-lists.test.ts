@@ -239,6 +239,26 @@ afterEach(async () => {
 })
 
 describe('a model list kept for days', () => {
+  it('shares concurrent inspections and checks again after a change during a scan', async () => {
+    const { agents, seen, store, kept } = await setup('kimi', { age: MINUTE })
+    await agents.detectAll()
+    const meta = vi.spyOn(agents.hooks, 'optionsMeta')
+    await Promise.all(Array.from({ length: 8 }, () => agents.refreshStaleConfigOptions()))
+    expect(meta).toHaveBeenCalledTimes(1)
+    expect(seen.launches).toBe(0)
+
+    meta.mockClear()
+    const scanning = agents.refreshStaleConfigOptions()
+    await Promise.resolve()
+    expect(meta).toHaveBeenCalledTimes(1)
+    const current = store.get('kimi')
+    if (!current) throw new Error('Expected cached options')
+    current.observedAt = Date.now() - DAY
+    await Promise.all([scanning, agents.refreshStaleConfigOptions()])
+    await vi.waitFor(() => expect(kept()).toEqual(['auto', 'lite', 'kmodel']))
+    expect(seen.launches).toBe(1)
+  })
+
   it.each(['qoder', 'kimi'] as const)(
     'of %s is read again in the background, in memory and on disk',
     async (id) => {

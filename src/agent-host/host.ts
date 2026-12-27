@@ -3235,7 +3235,7 @@ export class AgentHost {
       removed: (agentId) => this.hub.broadcast({ type: 'agent.removed', agentId }),
       processes: (processes) => this.reportProcesses(processes),
       trees: this.trees,
-      authCommands: (commands) => options.send({ type: 'host:auth-commands', commands }),
+      authCommands: options.authCommands,
       remember: (file) => this.remembered.save(file),
       rememberUpdates: (file) => this.updates.save(file),
       rememberRegistry: (file) => this.registryListing.save(file),
@@ -10889,7 +10889,7 @@ export class AgentHost {
       'agents.options': () => {
         void agents.refreshStaleConfigOptions()
         const kept = this.agentOptions.list().map((entry) => entry.agentId)
-        const ids = new Set([...kept, ...this.agents.statuses().map((status) => status.id)])
+        const ids = new Set([...kept, ...agents.ids(true)])
         return [...ids].flatMap((agentId) => this.optionsShown(agentId) ?? [])
       },
       'agents.pinModel': ({ agentId, model, pinned }) =>

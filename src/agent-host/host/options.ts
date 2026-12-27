@@ -65,6 +65,8 @@ export interface HostOptions {
   settings: HostSettings
   baseEnv: Env
   send(message: HostToMain): void
+  /** Subscribe when terminal sign-in commands are forwarded to a separate process. */
+  authCommands?: AgentManagerDeps['authCommands']
   /** Ends this process once `shutdown` settled; the parent starts another after `host:renewing`. */
   exit?(): void
   /** The git service, or how to make one with the host's log; without it every `git.*` fails. */

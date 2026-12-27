@@ -112,6 +112,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         ? { liveActivityEnabled: message.liveActivityEnabled }
         : {}),
       send,
+      authCommands: (commands) => send({ type: 'host:auth-commands', commands }),
       exit: () => setImmediate(() => process.exit(0)),
       onCreated: (created) => {
         createdHost = created

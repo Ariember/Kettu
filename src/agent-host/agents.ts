@@ -5920,7 +5920,7 @@ export class AgentManager {
     const targets = agentId !== undefined ? [this.slots.get(agentId)] : [...this.slots.values()]
     for (const slot of targets) {
       if (!slot) continue
-      if (JSON.stringify(this.status(slot.id)) !== slot.lastStatus) {
+      if (!slot.lastStatus || JSON.stringify(this.status(slot.id)) !== slot.lastStatus) {
         this.emit(slot)
       }
     }
@@ -9061,13 +9061,14 @@ export class AgentManager {
   }
 
   /** The configuration folder `env` gives the agent; null for an agent whose folder is fixed. */
-  private configIn(slot: Slot, env: Env): RunningConfig | null {
+  private configIn(slot: Slot, env?: Env): RunningConfig | null {
     if (!carriesAgents(slot.def)) return null
+    const environment = env ?? this.deps.env.agentEnv(slot.id)
     const { platform } = this.deps
     const chosen = this.chosenFolder(slot)
     const locations = configLocations(
       slot.def.id,
-      (name) => getEnv(env, name, platform),
+      (name) => getEnv(environment, name, platform),
       os.homedir(),
       platform,
       chosen,
@@ -9234,7 +9235,7 @@ export class AgentManager {
     const platform = this.deps.platform
     const display = this.display(slot)
     const init = slot.init
-    const config = this.configIn(slot, this.deps.env.agentEnv(agentId))
+    const config = this.configIn(slot)
     const active = this.running(slot) ? slot.launchConfig : null
     // The sign-in runs in a terminal without the folder, so its command carries the one in use.
     const signInFolder = (active ?? config)?.chosen
@@ -10123,6 +10124,8 @@ export class AgentManager {
       h.rememberedUpdate = update
       this.rememberUpdates()
     }
+    // Collecting commands rebuilds every agent's status on each harness update.
+    if (!this.deps.authCommands) return
     const commands = [
       ...new Set(
         this.statuses().flatMap((s) => [

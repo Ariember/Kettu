@@ -324,7 +324,8 @@ export interface AgentManagerDeps extends DriverOverrides {
   processes(processes: AgentProcess[]): void
   /** Notes each launch, and stops what an agent's process leaves behind once it exits. */
   trees?: AgentTrees
-  authCommands(commands: string[]): void
+  /** The separate terminal host needs the full list. Embedded terminals resolve sign-in on demand. */
+  authCommands?(commands: string[]): void
   /** Keeps what the agents last reported about their accounts and plans, for the next run. */
   remember?(file: AgentsFile): void
   /** Keeps what the last update check found, for the next run. */
