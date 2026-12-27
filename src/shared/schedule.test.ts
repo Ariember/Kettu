@@ -136,6 +136,25 @@ describe('schedule time zones (#5979)', () => {
   })
 })
 
+it('counts only cron times in the open-closed interval across local midnight', () => {
+  const schedule: Schedule = {
+    kind: 'cron',
+    expression: '*/15 * * * *',
+    timeZone: 'Asia/Kathmandu',
+  }
+  const start = Date.parse('2026-12-25T18:00:00Z')
+  const end = Date.parse('2026-12-25T18:45:00Z')
+  const first = { at: start + 15 * 60_000, shift: null }
+  const last = { at: end, shift: null }
+  expect(occurrencesBetween(schedule, start, first.at - 1)).toBeNull()
+  expect(occurrencesBetween(schedule, start, end)).toEqual({ first, last, count: 3 })
+  expect(nextRuns(schedule, start, { count: 4, until: end })).toEqual([
+    first,
+    { at: start + 30 * 60_000, shift: null },
+    last,
+  ])
+})
+
 describe('cron schedules across DST transitions (#7524)', () => {
   it('validates and deduplicates hourly cron across America/New_York spring-forward', () => {
     const hourly: Schedule = {

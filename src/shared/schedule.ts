@@ -431,14 +431,23 @@ function dayMatches(cron: Cron, civil: Civil, day: number): boolean {
   return cron.domStar || cron.dowStar ? dom && dow : dom || dow
 }
 
-function candidateRuns(cron: Cron, civil: Civil, timeZone: string): ScheduledRun[] {
-  const runs: ScheduledRun[] = []
+function* candidateRuns(
+  cron: Cron,
+  civil: Civil,
+  timeZone: string,
+  offset: number | null,
+  afterWall = Number.NEGATIVE_INFINITY,
+): Generator<ScheduledRun> {
   for (const hour of cron.hours) {
     for (const minute of cron.minutes) {
-      runs.push(resolveCivil(timeZone, { ...civil, hour, minute }))
+      const nominal = Date.UTC(civil.year, civil.month - 1, civil.day, hour, minute)
+      // Near a clock change, a nominal time in the past may still be ahead.
+      if (nominal < afterWall - 3 * 60 * MINUTE) continue
+      yield offset === null
+        ? resolveCivil(timeZone, { ...civil, hour, minute })
+        : { at: nominal - offset, shift: null }
     }
   }
-  return runs
 }
 
 function nextOnce(at: string, after: number, until: number, timeZone: string): ScheduledRun[] {
@@ -510,18 +519,13 @@ function nextCron(
   for (let day = start; day <= end && runs.length < count; day++) {
     const civil = civilOfDay(day)
     if (!dayMatches(cron, civil, day)) continue
-    for (const hour of cron.hours) {
-      for (const minute of cron.minutes) {
-        const nominal = Date.UTC(civil.year, civil.month - 1, civil.day, hour, minute)
-        // A clock change moves a time by at most a couple of hours; anything earlier is past.
-        if (nominal < afterWall - 3 * 60 * MINUTE) continue
-        const run = resolveCivil(timeZone, { ...civil, hour, minute })
-        if (run.at <= after || run.at <= lastAt) continue
-        if (run.at > until) return runs
-        runs.push(run)
-        lastAt = run.at
-        if (runs.length >= count) return runs
-      }
+    const offset = constantDayOffset(timeZone, day)
+    for (const run of candidateRuns(cron, civil, timeZone, offset, afterWall)) {
+      if (run.at <= after || run.at <= lastAt) continue
+      if (run.at > until) return runs
+      runs.push(run)
+      lastAt = run.at
+      if (runs.length >= count) return runs
     }
   }
   return runs
@@ -599,9 +603,9 @@ function cronOccurrences(
   for (let day = start; day <= end; day++) {
     const civil = civilOfDay(day)
     if (!dayMatches(cron, civil, day)) continue
-    const offset = day === start || day === end ? null : constantDayOffset(timeZone, day)
-    if (offset === null) {
-      for (const run of candidateRuns(cron, civil, timeZone)) {
+    const offset = constantDayOffset(timeZone, day)
+    if (day === start || day === end || offset === null) {
+      for (const run of candidateRuns(cron, civil, timeZone, offset)) {
         if (run.at <= floor || run.at > until || run.at <= lastAt) continue
         first ??= run
         last = run
