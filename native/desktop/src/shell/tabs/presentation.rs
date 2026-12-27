@@ -87,8 +87,10 @@ impl Workbench {
                 };
                 let mut work = HashSet::new();
                 for child in &self.sessions {
-                    if child.subagent_running()
-                        && child.live.parent_key() == Some(owner)
+                    if child.live.parent_key() == Some(owner)
+                        && child.subagent_running()
+                        && child.project == session.project
+                        && child.live.is_scratch() == session.live.is_scratch()
                         && child.session_available()
                         && !child.is_draft()
                         && matches!(
@@ -124,7 +126,7 @@ impl Workbench {
                     .filter(|key| matches!(key, Work::Child(_, true)))
                     .count();
                 let news = baseline.is_some_and(|(_, before)| !work.is_subset(before));
-                if selected || baseline.is_none() {
+                if baseline.is_none_or(|(_, before)| selected && *before != work) {
                     seen.insert(self.active, (owner.to_owned(), work));
                 }
                 if !selected && needs > 0 {

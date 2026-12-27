@@ -925,10 +925,13 @@ impl Workbench {
             let tight = compact && !on;
             let icon_and_close = on && room < TITLED_TAB_MIN;
             // An explicitly tracked GPUI focus handle owns its Tab stop.
-            let focus = self
-                .tab_strip
-                .handle(tab, cx)
-                .tab_stop(on || (selected.is_none() && i == 0));
+            let focus = self.tab_strip.handle(tab, cx);
+            let tab_stop = on || (selected.is_none() && i == 0);
+            let focus = if focus.tab_stop != tab_stop {
+                focus.tab_stop(tab_stop)
+            } else {
+                focus
+            };
             let hovered = self.tab_strip.hovered == Some(tab);
             let reveal_close =
                 hovered || (focus.is_focused(window) && window.last_input_was_keyboard());
