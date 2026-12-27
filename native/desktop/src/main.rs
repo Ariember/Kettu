@@ -552,7 +552,7 @@ impl Workbench {
             overlay: None,
             query,
             focus,
-            toasts: shell::toasts::Stack::new(window, cx),
+            toasts: shell::toasts::Stack::new(cx),
             host: None,
             shutdown,
             live: matches!(options.scene, Scene::Live | Scene::Local)

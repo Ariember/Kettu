@@ -135,19 +135,7 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
-        let focus = cx.focus_handle();
-        cx.on_focus_in(&focus, window, |app, _, cx| {
-            app.toasts.focused = true;
-            app.toasts.sync_pause(cx);
-        })
-        .detach();
-        cx.on_focus_out(&focus, window, |app, _, _, cx| {
-            app.toasts.focused = false;
-            app.toasts.return_to = None;
-            app.toasts.sync_pause(cx);
-        })
-        .detach();
+    pub(crate) fn new(cx: &mut Context<Workbench>) -> Self {
         Self {
             entries: VecDeque::new(),
             next: 0,
@@ -156,7 +144,7 @@ impl Stack {
             slide: None,
             timer: None,
             frame: cx.new(|_| Cell::new(false)),
-            focus,
+            focus: cx.focus_handle(),
             return_to: None,
             hovered: false,
             focused: false,
@@ -466,6 +454,8 @@ impl Workbench {
                 return false;
             };
             entry.focus.focus(window, cx);
+            self.toasts.focused = true;
+            self.toasts.sync_pause(cx);
         } else if focused && key.key == "escape" {
             if !event.is_held
                 && let Some(id) = self
@@ -537,7 +527,16 @@ impl Workbench {
                 return None;
             }
         }
-        let expanded = self.toasts.hovered || self.toasts.focused || self.toasts.drag.is_some();
+        // A window losing activation does not move keyboard focus out of a notification.
+        let focused = !visible.is_empty() && self.toasts.focus.contains_focused(window, cx);
+        if self.toasts.focused != focused {
+            self.toasts.focused = focused;
+            if !focused {
+                self.toasts.return_to = None;
+            }
+            self.toasts.sync_pause(cx);
+        }
+        let expanded = self.toasts.hovered || focused || self.toasts.drag.is_some();
         let behind = if expanded {
             0
         } else {
@@ -555,6 +554,7 @@ impl Workbench {
             .pb(px(behind as f32 * 10.))
             .track_focus(&self.toasts.focus)
             .tab_stop(false)
+            .occlude()
             .role(Role::Group)
             .aria_label(t.tr("Notifications", "通知"))
             .aria_keyshortcuts("F8")
@@ -706,7 +706,6 @@ impl Workbench {
             .role(Role::Alert)
             .aria_label(card.title)
             .when_some(card.detail, |d, detail| d.aria_description(detail))
-            .occlude()
             .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
             .on_mouse_down(
                 MouseButton::Left,
