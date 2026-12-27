@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{
     ActionOp, ConflictState, ExpectedReminder, MAX_AHEAD_MS, PendingAction, ReminderModalState,
     ReminderStatus, SessionReminder, available_presets, format_reminder_time, format_short_clock,
-    local_offset, now_millis, parse_wall_time, split_wall, wall_of,
+    local_offset_at, now_millis, parse_wall_time, split_wall, wall_of,
 };
 use crate::{
     Workbench,
@@ -33,7 +33,7 @@ impl Workbench {
         }
         let t = self.theme;
         let now_ms = now_millis();
-        let offset = local_offset();
+        let offset = local_offset_at;
         let existing = self.live_reminders.open_for_session(&session_id).cloned();
         let default_at = existing
             .as_ref()
@@ -84,7 +84,10 @@ impl Workbench {
         });
 
         let expected = existing.as_ref().map(ExpectedReminder::from_reminder);
-        let editing_id = existing.as_ref().map(|r| r.id.clone());
+        let editing = existing
+            .as_ref()
+            .filter(|r| r.status == ReminderStatus::Pending)
+            .map(SessionReminder::revision);
         let kept_at = existing
             .as_ref()
             .filter(|r| r.status == ReminderStatus::Pending)
@@ -97,7 +100,7 @@ impl Workbench {
         self.live_reminders.modal = Some(ReminderModalState {
             session_id,
             session_title,
-            editing_id,
+            editing,
             from_due_id,
             expected,
             kept_at,
@@ -126,7 +129,7 @@ impl Workbench {
         let Some(modal) = self.live_reminders.modal.as_mut() else {
             return;
         };
-        let offset = local_offset();
+        let offset = local_offset_at;
         let user_date = modal.date_input.read(cx).value().to_string();
         let user_time = modal.time_input.read(cx).value().to_string();
         let user_note = modal.note_input.read(cx).value().to_string();
@@ -146,7 +149,7 @@ impl Workbench {
             inp.set_value(remote.note.clone().unwrap_or_default(), window, cx);
         });
         modal.expected = Some(ExpectedReminder::from_reminder(&remote));
-        modal.editing_id = Some(remote.id.clone());
+        modal.editing = (remote.status == ReminderStatus::Pending).then(|| remote.revision());
         modal.kept_at = Some(remote.at);
         modal.kept_wall = remote.wall.clone();
         modal.validation_error = None;
@@ -164,7 +167,7 @@ impl Workbench {
         let Some(modal) = self.live_reminders.modal.as_mut() else {
             return;
         };
-        let wall = wall_of(at, local_offset());
+        let wall = wall_of(at, local_offset_at);
         if let Some((d, tm)) = split_wall(&wall) {
             modal.date_input.update(cx, |inp, cx| {
                 inp.set_value(d, window, cx);
@@ -210,7 +213,7 @@ impl Workbench {
         }
         let t = self.theme;
         let now_ms = now_millis();
-        let offset = local_offset();
+        let offset = local_offset_at;
         let Some(modal) = self.live_reminders.modal.as_mut() else {
             return;
         };
@@ -301,14 +304,10 @@ impl Workbench {
         let modal = self.live_reminders.modal.as_ref()?;
         let t = self.theme;
         let now_ms = now_millis();
-        let offset = local_offset();
+        let offset = local_offset_at;
         let presets = available_presets(now_ms, offset);
         let busy = self.live_reminders.busy();
-        let has_pending = self
-            .live_reminders
-            .open_for_session(&modal.session_id)
-            .is_some_and(|r| r.status == ReminderStatus::Pending);
-        let cancel_sid = modal.session_id.clone();
+        let cancel = modal.editing.clone();
         let vp = window.viewport_size();
 
         let conflict_banner = modal.conflict.as_ref().map(|c| {
@@ -587,23 +586,28 @@ impl Workbench {
                     .py(px(12.))
                     .border_t_1()
                     .border_color(t.c("border-subtle"))
-                    .child(row().when(has_pending, |r| {
-                        r.child(
-                            action_btn(
-                                "rem-modal-cancel-existing",
-                                None,
-                                t.tr("Cancel reminder", "取消提醒"),
-                                false,
-                                t,
-                            )
-                            .when(busy, |b| b.opacity(0.5))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.cancel_session_reminder(cancel_sid.clone(), cx);
-                                },
-                            )),
-                        )
-                    }))
+                    .child(
+                        crate::ui::test_target(row(), "rem-modal-cancel-existing").when_some(
+                            cancel,
+                            |r, revision| {
+                                r.child(
+                                    action_btn(
+                                        "rem-modal-cancel-existing",
+                                        None,
+                                        t.tr("Cancel reminder", "取消提醒"),
+                                        false,
+                                        t,
+                                    )
+                                    .when(busy, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.cancel_session_reminder(revision.clone(), cx);
+                                        },
+                                    )),
+                                )
+                            },
+                        ),
+                    )
                     .child(
                         row()
                             .gap(px(8.))

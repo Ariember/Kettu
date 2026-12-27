@@ -74,17 +74,18 @@ export class ReminderService {
     this.store.stop()
   }
 
-  list(deviceId: string | null): HostResult<'reminders.list'> {
+  list(deviceId: string | null, cursor?: string | null): HostResult<'reminders.list'> {
     if (deviceId !== null) this.aware.add(deviceId)
-    return { reminders: this.store.list() }
+    if (cursor === undefined) return { reminders: this.store.list() }
+    return { ...this.store.page(cursor), versionedCancel: true }
   }
 
   set(params: HostParams<'reminders.set'>): HostResult<'reminders.set'> {
     return { reminder: this.store.set(params) }
   }
 
-  cancel({ sessionId }: HostParams<'reminders.cancel'>): HostResult<'reminders.cancel'> {
-    return { cancelled: this.store.cancel(sessionId) }
+  cancel(params: HostParams<'reminders.cancel'>): HostResult<'reminders.cancel'> {
+    return { cancelled: this.store.cancel(params.sessionId, params) }
   }
 
   complete({ sessionId, id, how }: HostParams<'reminders.complete'>): {

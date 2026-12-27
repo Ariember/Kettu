@@ -91,7 +91,6 @@ const MAX_DIFF_LINES = 2_000
 const MAX_DIFF_BYTES = 512 * 1024
 const DIFF_CONTEXT_LINES = 3
 const MAX_CHANGES_ENTRIES = 5_000
-const EMPTY_FILE_VERSION = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/
 const DIGEST_RE = /^[A-Za-z0-9._:-]{1,128}$/
 const GIT_REF_RE = /^[a-f0-9]{4,64}$/i
@@ -2440,7 +2439,9 @@ export class FilesService {
           const folder = slash < 0 ? '' : path.slice(0, slash)
           const baseName = slash < 0 ? path : path.slice(slash + 1)
           const targetPlatform = inferTargetPlatform(targetRoot, this.allowLocalFileActions)
-          let created: string | null = null
+          const bytes = new TextEncoder().encode(text)
+          const size = bytes.byteLength
+          const version = createHash('sha256').update(bytes).digest('hex')
           for (let n = 1; n <= MAX_SAVE_COPY_ATTEMPTS; n += 1) {
             const copyName = copyFileName(baseName, n, false, targetPlatform)
             if (copyName === null) throw new PreviewError('invalid_path')
@@ -2453,26 +2454,20 @@ export class FilesService {
               throw new PreviewError('operation_restricted')
             }
             try {
-              await port.request('files.create', {
+              // The upload path creates exclusively and removes a partial file on write failure.
+              await port.request('files.upload', {
                 projectPath: targetRoot,
                 path: candidate,
-                kind: 'file',
+                source: { bytes: bytes.buffer },
+                replace: false,
               })
-              created = candidate
-              break
+              return { path: candidate, size, version }
             } catch (error) {
               if (portErrorCode(error) === 'conflict') continue
               throw error
             }
           }
-          if (created === null) throw new PreviewError('conflict')
-          const saved = await port.request('files.write', {
-            projectPath: targetRoot,
-            path: created,
-            version: EMPTY_FILE_VERSION,
-            text,
-          })
-          return { path: created, size: saved.size, version: saved.version }
+          throw new PreviewError('conflict')
         }
         case 'create': {
           optionalFields(body, ['path', 'kind'], ['root'])
@@ -2524,16 +2519,14 @@ export class FilesService {
             return { paths: moved }
           } catch (error) {
             if (portErrorCode(error) !== 'unknown_method') throw error
-            // Older paired hosts predate atomic files.move; fall back to validated sequential renames.
-            const moved: string[] = []
-            for (const from of paths) {
-              const name = from.slice(from.lastIndexOf('/') + 1)
-              const to = folder === '' ? name : `${folder}/${name}`
-              if (to === from) continue
-              await port.request('files.rename', { projectPath: targetRoot, from, to })
-              moved.push(to)
-            }
-            return { paths: moved }
+            // Sequential renames on an older host could strand part of a batch.
+            if (paths.length !== 1) throw new PreviewError('unsupported_version')
+            const from = paths[0]
+            const name = from.slice(from.lastIndexOf('/') + 1)
+            const to = folder === '' ? name : `${folder}/${name}`
+            if (to === from) return { paths: [] }
+            await port.request('files.rename', { projectPath: targetRoot, from, to })
+            return { paths: [to] }
           }
         }
         case 'copy': {

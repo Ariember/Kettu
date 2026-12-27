@@ -7,9 +7,9 @@ use crate::files_live::{
     UploadStep, Uploaded, WorkspaceRoot, find_duplicate_batch_move_target,
     find_self_contained_batch_target, is_audio_preview_sequence_active, is_html_path,
     outermost_paths, parse_diff, parse_file_history, parse_link_target, parse_outside_stat,
-    parse_root_file_tab_id, remap_moved_path, resolve_moved_pairs, should_restore_cut_clipboard,
-    slice_preview_text, start_audio_preview_playback, stop_audio_preview_playback,
-    validate_html_preview_url,
+    parse_root_file_tab_id, remap_moved_path, resolve_moved_pairs, root_file_display_path,
+    root_file_tab_id, should_restore_cut_clipboard, slice_preview_text,
+    start_audio_preview_playback, stop_audio_preview_playback, validate_html_preview_url,
 };
 use gpui::PathPromptOptions;
 use serde::Deserialize;
@@ -66,9 +66,7 @@ pub(super) fn open_tab_at_line(
         ws.error = None;
         ws.preview_menu_open = false;
         ui.tree_edit = None;
-        if !parsed.is_external {
-            ui.expanded_folders.extend(ancestor_folders(parsed.path));
-        } else {
+        if parsed.is_external {
             ws.multi_root.expanded_roots.insert(parsed.root.to_owned());
             ws.multi_root
                 .secondary_expanded
@@ -624,31 +622,62 @@ pub(super) fn receive_extended(
             }
         }
         ExtendedAction::SaveCopy { source_path } => {
-            if let Ok(saved) = serde_json::from_value::<SavedCopy>(data) {
+            if let Ok(saved) = serde_json::from_value::<SavedCopy>(data)
+                && relative_path("", &saved.path).as_deref() == Some(saved.path.as_str())
+            {
                 let ws = this.live_files.projects.entry(index).or_default();
                 if let Some(conflict) = ws.conflicts.get_mut(&source_path) {
                     conflict.saving_copy = false;
                 }
+                let source = parse_root_file_tab_id(&project, &source_path);
+                let tab = root_file_tab_id(&project, source.root, &saved.path);
                 let ui = &mut this.panes.files.per_project[index];
-                ui.expanded_folders.extend(ancestor_folders(&saved.path));
-                ui.selected_path = Some(saved.path.clone());
-                select_tab(ui, &saved.path, true, false);
-                ws.reset_tree();
-                ws.changes_loaded = false;
-                let msg = if this.theme.zh {
-                    format!("已另存副本 {}", saved.path)
+                select_tab(ui, &tab, true, false);
+                if source.is_external {
+                    ws.invalidate_secondary_tree(source.root);
+                    ws.multi_root.expanded_roots.insert(source.root.to_owned());
+                    ws.multi_root
+                        .secondary_expanded
+                        .entry(source.root.to_owned())
+                        .or_default()
+                        .extend(ancestor_folders(&saved.path));
                 } else {
-                    format!("Saved copy to {}", saved.path)
+                    ws.reset_tree();
+                    ws.changes_loaded = false;
+                }
+                let display = root_file_display_path(&project, &tab);
+                let msg = if this.theme.zh {
+                    format!("已另存副本 {display}")
+                } else {
+                    format!("Saved copy to {display}")
                 };
                 this.notice(msg, cx);
+            } else {
+                handle_ext_failure(
+                    this,
+                    index,
+                    ExtendedAction::SaveCopy { source_path },
+                    Failure::Failed,
+                    cx,
+                );
             }
         }
         ExtendedAction::SetEncoding { path, .. } => {
             let ws = this.live_files.projects.entry(index).or_default();
             ws.stage_menu_open = false;
             ws.encoding_menu_open = false;
-            ws.forget(&path);
-            this.notice(this.theme.tr("Encoding updated", "已切换文件编码"), cx);
+            if ws.saving(&path) || has_local_edits(ws, &path, cx) {
+                this.notice(
+                    this.theme.tr(
+                        "Encoding updated. Your edits were kept without reloading.",
+                        "已切换编码。为保留你的修改，文件未重新加载。",
+                    ),
+                    cx,
+                );
+            } else {
+                ws.forget(&path);
+                this.notice(this.theme.tr("Encoding updated", "已切换文件编码"), cx);
+            }
         }
         ExtendedAction::LinkTarget(_) => match parse_link_target(data) {
             Ok(Some(target @ ProjectLinkTarget::Outside { .. })) => {
@@ -1553,6 +1582,11 @@ pub(super) fn open_diff_for_file(
     cx.notify();
 }
 
+fn has_local_edits(ws: &Workspace, path: &str, cx: &gpui::App) -> bool {
+    matches!(ws.documents.get(path), Some(Document::Text(text))
+        if text.dirty || text.editor.read(cx).is_composing() || text.editor.read(cx).value() != text.baseline)
+}
+
 pub(super) fn set_file_encoding(
     this: &mut Workbench,
     index: usize,
@@ -1562,6 +1596,11 @@ pub(super) fn set_file_encoding(
     cx: &mut Context<Workbench>,
 ) {
     if this.file_project_index() != Some(index) {
+        return;
+    }
+    if let Some(ws) = this.live_files.projects.get(&index)
+        && (ws.saving(&path) || ws.changing_encoding(&path) || has_local_edits(ws, &path, cx))
+    {
         return;
     }
     let primary = this

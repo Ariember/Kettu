@@ -24,8 +24,14 @@ import {
 import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import type { SessionSnapshot } from '@shared/thread'
-import { remoteHostSupportsArchivedSessionsLazy } from './bot-remote-dispatch'
+import {
+  REMOTE_HOST_DISCOVERY_TIMEOUT_MS,
+  remoteHostSupportsArchivedSessionsLazy,
+  settleWithinTimeout,
+} from './bot-remote-dispatch'
 import { botMessageNeedsUpdate, messageNeedsUpdate } from './outdated-host'
+
+export { REMOTE_HOST_DISCOVERY_TIMEOUT_MS }
 
 /** 将 AgentStatus 映射为统一跨机目标视图里的可用状态。 */
 function bridgeAgentStatus(status: AgentStatus): HostTargetAgent['status'] | null {
@@ -65,68 +71,6 @@ function isOfflineError(error: unknown): boolean {
   }
   const message = formatPortErrorMessage(error)
   return /offline|closed|disconnect|unavailable|not open/i.test(message)
-}
-
-/**
- * Per-host probe timeout for remote target discovery (well under the 10s bridge timeout) so one
- * hung or reconnecting peer degrades only itself without dropping healthy paired hosts.
- */
-export const REMOTE_HOST_DISCOVERY_TIMEOUT_MS = 3_500
-
-function settleWithinTimeout<T extends readonly unknown[]>(
-  tasks: { [K in keyof T]: () => Promise<T[K]> },
-  timeoutMs: number,
-): Promise<{ [K in keyof T]: PromiseSettledResult<T[K]> }> {
-  const count = tasks.length
-  if (count === 0) {
-    return Promise.resolve([] as unknown as { [K in keyof T]: PromiseSettledResult<T[K]> })
-  }
-  const effectiveTimeoutMs =
-    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : REMOTE_HOST_DISCOVERY_TIMEOUT_MS
-  return new Promise((resolve) => {
-    const timeoutError = new Error(`Remote host discovery timed out after ${effectiveTimeoutMs} ms`)
-    const results: PromiseSettledResult<unknown>[] = Array.from({ length: count }, () => ({
-      status: 'rejected' as const,
-      reason: timeoutError,
-    }))
-    let remaining = count
-    let finished = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const finish = (): void => {
-      if (finished) return
-      finished = true
-      if (timer !== null) {
-        clearTimeout(timer)
-        timer = null
-      }
-      resolve(results as { [K in keyof T]: PromiseSettledResult<T[K]> })
-    }
-    timer = setTimeout(finish, effectiveTimeoutMs)
-    timer.unref?.()
-
-    for (let i = 0; i < count; i++) {
-      let promise: Promise<unknown>
-      try {
-        promise = Promise.resolve(tasks[i]!())
-      } catch (error) {
-        promise = Promise.reject(error)
-      }
-      promise.then(
-        (value) => {
-          if (finished) return
-          results[i] = { status: 'fulfilled', value }
-          remaining -= 1
-          if (remaining === 0) finish()
-        },
-        (reason: unknown) => {
-          if (finished) return
-          results[i] = { status: 'rejected', reason }
-          remaining -= 1
-          if (remaining === 0) finish()
-        },
-      )
-    }
-  })
 }
 
 function pairedHosts(hosts: readonly HostStatus[]): HostStatus[] {

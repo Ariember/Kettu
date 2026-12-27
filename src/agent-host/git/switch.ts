@@ -1,6 +1,7 @@
 // Host-side branch switching, remote-tracking checkout, stash-and-switch recovery, overwrite file
 // extraction, and new-worktree branch creation.
 
+import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { MAX_BRANCH_LENGTH } from '@shared/branch-name'
 import { MAX_BRANCH_NAME_LENGTH, type ChangedFile } from '@shared/git'
@@ -17,7 +18,7 @@ import { t } from '../i18n'
 import { canonicalizePath } from '../paths'
 import { failureText, GIT_TIMEOUT_MS, type Exec } from './exec'
 import { logOf, SWITCH_TIMEOUT_MS } from './operations'
-import { stashApply, stashDrop, stashPush } from './stash'
+import { checkStashOid, readStashes, stashApply, stashDrop, stashPush } from './stash'
 
 const PLATFORM = process.platform as Platform
 
@@ -417,20 +418,34 @@ export async function createBranchInWorktree(
     throw invalidParams(t('git.branchAlreadyExists', { branch: params.branch }))
   }
 
-  let stashed = false
-  let stashRef: string | null = null
-  let stashOid: string | null = null
+  let transfer: { ref: string; oid: string } | undefined
   const logs: string[] = []
 
   if (params.bringChanges && params.hasChanges) {
-    const pushed = await stashPush(exec, root, {
-      ...(params.stashMessage !== undefined ? { message: params.stashMessage } : {}),
-      ...(params.hasUntracked ? { includeUntracked: true } : {}),
-    })
+    const marker = `[Kettu worktree ${randomUUID()}]`
+    const pushed = await stashPush(
+      exec,
+      root,
+      {
+        ...(params.stashMessage !== undefined ? { message: params.stashMessage } : {}),
+        ...(params.hasUntracked ? { includeUntracked: true } : {}),
+      },
+      marker,
+    )
     if (pushed) logs.push(pushed)
-    stashed = true
-    stashRef = 'stash@{0}'
-    stashOid = await readTopStashOid(exec, root)
+    try {
+      // refs/stash is shared by every linked worktree and may already have moved.
+      const matches = (await readStashes(exec, root)).filter((entry) =>
+        entry.message.includes(marker),
+      )
+      const [entry] = matches
+      if (!entry || matches.length !== 1)
+        throw new Error(t('git.temporaryStashUnknown', { marker }))
+      transfer = { ref: entry.ref, oid: checkStashOid(entry.oid) }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw stashedThenFailedError(params.branch, null, null, detail)
+    }
   }
 
   let created: { path: string; branch: string }
@@ -438,26 +453,32 @@ export async function createBranchInWorktree(
     created = await params.createWorktree(params.branch)
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    if (stashed) {
-      throw stashedThenFailedError(params.branch, stashRef, stashOid, detail)
+    if (transfer) {
+      throw stashedThenFailedError(params.branch, transfer.ref, transfer.oid, detail)
     }
     throw error
   }
 
-  if (stashed && stashRef !== null) {
+  if (transfer) {
+    const { ref, oid } = transfer
     try {
-      const applied = await stashApply(exec, created.path, stashRef, stashOid ?? undefined)
+      const applied = await stashApply(exec, created.path, ref, oid)
       if (applied) logs.push(applied)
-      // Drop the temporary stash only after it applied cleanly to the new worktree.
-      await stashDrop(exec, created.path, stashRef, stashOid ?? undefined).catch(() => {})
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       return {
         worktree: created,
         log: logs.join('\n'),
         stashApplyFailed: detail,
-        stashRef,
+        stashRef: ref,
       }
+    }
+    try {
+      // Resolve the ref again by OID after applying. A cleanup error must not invite a second apply.
+      await stashDrop(exec, created.path, ref, oid)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      logs.push(t('git.temporaryStashCleanup', { oid, detail }))
     }
   }
 

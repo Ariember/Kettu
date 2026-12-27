@@ -452,6 +452,7 @@ const WAIT_WORDS: Record<RoutineWaitReason, string> = {
   overlap: 'its last run to end',
   bot_slots: 'a free slot of its Bot',
   bot_daily: "its Bot's daily limit to start over",
+  storage: 'the scheduled time to be saved',
 }
 
 const LEVEL_WORDS: Record<PermissionScope['level'], string> = {

@@ -4938,11 +4938,15 @@ export interface HostContract
     result: AgentInboxArchiveReportsResult
   }
   // Reminders beside sessions, on hosts of `SESSION_REMINDERS_SINCE`: one open for each session.
-  'reminders.list': { params: Record<string, never>; result: { reminders: SessionReminder[] } }
+  // A null cursor starts a paged snapshot. Older clients omit it to request the full list.
+  'reminders.list': {
+    params: { cursor?: string | null }
+    result: { reminders: SessionReminder[]; nextCursor?: string | null; versionedCancel?: true }
+  }
   'reminders.set': { params: SetReminderParams; result: { reminder: SessionReminder } }
   // Answers what `reminders.undo` takes; null when none waited.
   'reminders.cancel': {
-    params: { sessionId: string }
+    params: { sessionId: string; id: string; updatedAt: number }
     result: { cancelled: { id: string; updatedAt: number } | null }
   }
   // The first to handle a due one counts; everyone after is answered what it is by then.
@@ -6309,7 +6313,12 @@ export type HostEvent =
       removedId?: string
       allRead?: boolean
     }
-  | { type: 'reminder.changed'; reminder?: SessionReminder; removedId?: string }
+  | {
+      type: 'reminder.changed'
+      reminder?: SessionReminder
+      removedId?: string
+      storageWarning?: true
+    }
 
 /** 后台任务完整运行日志的分段读取结果（供居中日志弹窗按需向前分页加载与实时跟随）。 */
 export interface TaskLogResult {

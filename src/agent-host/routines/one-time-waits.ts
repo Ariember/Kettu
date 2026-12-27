@@ -22,8 +22,6 @@ export interface OneTimeWaitsHost {
   botLimit(botId: string): Promise<RoutineWaitReason | null>
   /** Stores the routine and shows it. */
   store(routine: Routine): void
-  /** Resolves once what was stored is on the disk. */
-  flush(): Promise<void>
   start(routine: Routine, wait: RoutineWait): void
 }
 
@@ -57,14 +55,13 @@ export class OneTimeWaits {
 
   /**
    * A run is about to start its session. `owed` is the time of the run the routine owed when this
-   * one was launched: the run takes its place, on the disk first, so no restart runs it again.
-   * False when that was given up or done meanwhile.
+   * one was launched. The manager commits this change together with the scheduled time before
+   * creating a session. False when the run was given up or done meanwhile.
    */
-  async take(routineId: string, owed: number): Promise<boolean> {
+  take(routineId: string, owed: number): boolean {
     const routine = this.owing(routineId)
     if (routine?.waiting?.at !== owed) return false
     this.host.store(withoutWait(routine))
-    await this.host.flush()
     return true
   }
 

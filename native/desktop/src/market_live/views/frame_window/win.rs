@@ -815,7 +815,7 @@ fn run_with_hwnd(
     // SAFETY: `controller` is a valid STA-bound COM pointer.
     let webview = unsafe { controller.CoreWebView2() }.map_err(|_| ERR_OPERATION_RESTRICTED)?;
     *state.webview.borrow_mut() = Some(webview.clone());
-    harden_settings(&webview)?;
+    crate::preview_webview::harden_settings(&webview).map_err(|_| ERR_OPERATION_RESTRICTED)?;
 
     let initial_load_done = Rc::new(Cell::new(false));
     let initial_load_ok = Rc::new(Cell::new(false));
@@ -1008,66 +1008,6 @@ fn harden_controller(controller: &ICoreWebView2Controller, hwnd: HWND) -> Result
         controller
             .SetIsVisible(true)
             .map_err(|_| ERR_REQUEST_FAILED)?;
-    }
-    Ok(())
-}
-
-fn harden_settings(webview: &ICoreWebView2) -> Result<(), &'static str> {
-    // SAFETY: STA COM configuration before any content loads.
-    unsafe {
-        let settings = webview.Settings().map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetIsScriptEnabled(true)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetIsWebMessageEnabled(true)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetAreDefaultScriptDialogsEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetIsStatusBarEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetAreDevToolsEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetAreDefaultContextMenusEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetAreHostObjectsAllowed(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetIsZoomControlEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings
-            .SetIsBuiltInErrorPageEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-
-        let settings3: ICoreWebView2Settings3 =
-            settings.cast().map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings3
-            .SetAreBrowserAcceleratorKeysEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-
-        let settings4: ICoreWebView2Settings4 =
-            settings.cast().map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings4
-            .SetIsPasswordAutosaveEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-        settings4
-            .SetIsGeneralAutofillEnabled(false)
-            .map_err(|_| ERR_OPERATION_RESTRICTED)?;
-
-        if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
-            let _ = settings5.SetIsPinchZoomEnabled(false);
-        }
-        if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
-            let _ = settings6.SetIsSwipeNavigationEnabled(false);
-        }
-        if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
-            let _ = settings8.SetIsReputationCheckingRequired(false);
-        }
     }
     Ok(())
 }

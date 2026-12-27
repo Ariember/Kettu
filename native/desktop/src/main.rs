@@ -41,6 +41,8 @@ mod migration_live;
 mod onboarding;
 mod pages;
 mod panes;
+#[cfg(windows)]
+mod preview_webview;
 mod providers_live;
 mod queue;
 mod queueundo_live;

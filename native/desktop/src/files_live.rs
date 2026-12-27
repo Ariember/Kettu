@@ -361,6 +361,7 @@ pub(crate) enum Failure {
     Invalid,
     Restricted,
     Unavailable,
+    HostUpdateRequired,
     Missing,
     Large,
     Disconnected,
@@ -381,6 +382,7 @@ impl Failure {
             "invalid_path" | "invalid_request" => Self::Invalid,
             "operation_restricted" => Self::Restricted,
             "unavailable" => Self::Unavailable,
+            "unsupported_version" => Self::HostUpdateRequired,
             "not_found" => Self::Missing,
             "text_too_long" => Self::Large,
             "session_closed" | "project_unavailable" => Self::Disconnected,
@@ -624,6 +626,12 @@ impl Workspace {
         Some(nonce)
     }
 
+    pub fn changing_encoding(&self, path: &str) -> bool {
+        self.ext_pending.values().any(|p| {
+            matches!(&p.action, ExtendedAction::SetEncoding { path: target, .. } if target == path)
+        })
+    }
+
     pub fn saving(&self, path: &str) -> bool {
         self.pending
             .values()
@@ -773,15 +781,30 @@ impl Workspace {
         self.watch_session.is_some_and(|id| !owner_current(id))
     }
 
-    pub fn mark_changed(&mut self, active_path: Option<&str>) {
-        self.refresh = true;
-        self.changes_loaded = false;
-        self.diffs.clear();
+    pub fn invalidate_secondary_tree(&mut self, root: &str) {
+        self.multi_root.secondary_trees.remove(root);
+        self.multi_root.secondary_errors.remove(root);
+        self.multi_root.secondary_folder_errors.remove(root);
+        self.ext_pending.retain(|_, p| {
+            !matches!(&p.action, ExtendedAction::RootList(r) | ExtendedAction::RootFolder { root: r, .. } if r == root)
+        });
+    }
+
+    pub fn mark_changed(&mut self, active_path: Option<&str>, secondary_root: Option<&str>) {
         self.hover.invalidate_cache();
-        if matches!(self.confirm, Some(Confirm::Delete { .. })) || self.preparing_delete() {
-            self.cancel_delete();
-            self.error = Some(Failure::Changed);
+        if let Some(root) = secondary_root {
+            self.invalidate_secondary_tree(root);
+        } else {
+            self.refresh = true;
+            self.changes_loaded = false;
+            self.diffs.clear();
+            if matches!(self.confirm, Some(Confirm::Delete { .. })) || self.preparing_delete() {
+                self.cancel_delete();
+                self.error = Some(Failure::Changed);
+            }
         }
+        let affected = |path: &str| path.split_once('\0').map(|(root, _)| root) == secondary_root;
+        let active_path = active_path.filter(|path| affected(path));
         let saving_paths: BTreeSet<String> = self
             .pending
             .values()
@@ -790,33 +813,39 @@ impl Workspace {
                 _ => None,
             })
             .collect();
-        self.documents.retain(|path, doc| {
-            doc.dirty()
-                || saving_paths.contains(path)
-                || active_path.is_some_and(|active| active == path)
-        });
-        let keep_active = active_path
-            .filter(|active| self.documents.contains_key(*active) || self.reading(active));
-        self.stale_docs
-            .retain(|path| keep_active.is_some_and(|active| active == path));
+        self.stale_docs.retain(|path| !affected(path));
         self.stale_probes
             .retain(|path| self.documents.get(path).is_some_and(Document::dirty));
-        if let Some(active) = active_path
-            && !saving_paths.contains(active)
-        {
-            if let Some(Document::Text(text)) = self.documents.get(active)
-                && text.dirty
-            {
-                self.stale_probes.insert(active.to_owned());
-            } else {
-                let can_refresh_loaded = self.documents.get(active).is_some_and(|doc| {
-                    !doc.dirty()
-                        && !matches!(doc, Document::Text(text) if text.error == Some(Failure::Conflict))
-                });
-                if can_refresh_loaded || self.reading(active) {
-                    self.stale_docs.insert(active.to_owned());
-                }
+        self.documents.retain(|path, doc| {
+            if !affected(path) || saving_paths.contains(path) {
+                return true;
             }
+            if doc.dirty() {
+                self.stale_probes.insert(path.clone());
+                return true;
+            }
+            if active_path != Some(path.as_str()) {
+                return false;
+            }
+            if !matches!(doc, Document::Text(text) if text.error == Some(Failure::Conflict)) {
+                self.stale_docs.insert(path.clone());
+            }
+            true
+        });
+        // A read started before the notification may still return the previous contents.
+        for p in self.pending.values() {
+            if let Action::Read(path) | Action::Preview(path) = &p.action
+                && affected(path)
+                && !saving_paths.contains(path)
+            {
+                self.stale_docs.insert(path.clone());
+            }
+        }
+        if let Some(path) = active_path
+            && self.reading(path)
+            && !saving_paths.contains(path)
+        {
+            self.stale_docs.insert(path.to_owned());
         }
     }
 
@@ -1435,7 +1464,7 @@ mod tests {
             generation: 0,
         });
 
-        ws.mark_changed(Some("active.bin"));
+        ws.mark_changed(Some("active.bin"), None);
         assert!(ws.refresh);
         assert!(ws.confirm.is_none());
         assert_eq!(ws.error, Some(Failure::Changed));
@@ -1454,7 +1483,7 @@ mod tests {
             path: "saving.bin".into(),
             close: false,
         });
-        ws.mark_changed(Some("saving.bin"));
+        ws.mark_changed(Some("saving.bin"), None);
         assert!(!ws.stale_docs.contains("saving.bin"));
         assert!(matches!(
             ws.confirm,
@@ -1596,7 +1625,7 @@ mod tests {
                 },
             },
         );
-        ws.mark_changed(None);
+        ws.mark_changed(None, None);
         assert_eq!(ws.error, Some(Failure::Changed));
         assert!(!ws.preparing_delete());
         assert!(ws.claim(1, "repo", 11).is_none());

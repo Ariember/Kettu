@@ -35,7 +35,7 @@ use crate::{
     },
     reminders_live::{
         LastReplyState, ReminderHow, SessionReminder, available_presets, format_relative_ago,
-        format_reminder_time, format_short_clock, local_offset,
+        format_reminder_time, format_short_clock, local_offset_at,
     },
     session::Message,
     sidebar::agent_mark_color,
@@ -2437,7 +2437,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let offset = local_offset();
+        let offset = local_offset_at;
         let ready = self.services_ready();
         let busy = self.live_reminders.busy();
         let sess = self
@@ -4334,7 +4334,7 @@ impl Workbench {
 
         let upcoming_reminders_section = (!pending_reminders.is_empty()).then(|| {
             let now_ms = now_millis();
-            let offset = local_offset();
+            let offset = local_offset_at;
             let ready = self.services_ready();
             let busy = self.live_reminders.busy();
             let count_lbl = if t.zh {
@@ -4357,7 +4357,7 @@ impl Workbench {
                     _ => when_lbl,
                 };
                 let change_sid = rem.session_id.clone();
-                let cancel_sid = rem.session_id.clone();
+                let revision = rem.revision();
                 let open_sid = rem.session_id.clone();
                 card = card.child(
                     row()
@@ -4441,7 +4441,7 @@ impl Workbench {
                                     .when(!ready || busy, |b| b.opacity(0.5))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.cancel_session_reminder(cancel_sid.clone(), cx);
+                                            this.cancel_session_reminder(revision.clone(), cx);
                                         },
                                     )),
                                 ),

@@ -125,7 +125,7 @@ async function readJson(file: string): Promise<{ value: unknown; text: string } 
   try {
     return { value: JSON.parse(text) as unknown, text }
   } catch {
-    throw new Error(`${path.basename(file)} cannot be read`)
+    throw new SyntaxError(`${path.basename(file)} cannot be read`)
   }
 }
 
@@ -726,10 +726,22 @@ export async function resumeMove(
 
   const journal = { step: options.step, last: databasesStep(userDataPath, options) }
   const { outcome, id: whose } = await recoverJournal(work, journal)
-  const read = await readJson(file).catch(() => null)
-  const request = requestOf(read?.value)
+  let request: MoveRequest | null
+  try {
+    const read = await readJson(file)
+    if (read === null) return null
+    request = requestOf(read.value)
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw new StuckError(file, error, 'request')
+    request = null
+  }
   if (!request) {
-    await rm(file, { force: true })
+    const backup = corruptName(file, Date.now())
+    await rename(file, backup)
+    options.log?.(
+      'error',
+      `Invalid project folder change request saved as ${path.basename(backup)}`,
+    )
     return null
   }
   // What an earlier change left behind says nothing about this one.
@@ -787,6 +799,8 @@ function reasonOf(error: unknown): string {
 /** The same for one that keeps the host from starting until the change can be ended. */
 export function stuckMessage(error: StuckError): string {
   const { file, state } = error
+  if (state === 'request')
+    return t('project.folderRequestUnreadable', { file, reason: causeOf(error) })
   if (state === 'damaged') return t('project.folderDamaged', { file })
   if (isDiskFullError(error)) return t('project.folderStuckFull')
   const key = state === 'forward' ? 'project.folderHalf' : 'project.folderStuck'

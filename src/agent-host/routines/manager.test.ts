@@ -221,6 +221,7 @@ function setup(overrides?: {
       }),
       save: (data: RoutinesFile) => saved.push(structuredClone(data)),
       flush: async () => {},
+      flushWritten: async () => true,
     } as unknown as JsonFile<RoutinesFile>)
   // What a client shows, fed by the events alone.
   const shown = new Map<string, RoutineView>()

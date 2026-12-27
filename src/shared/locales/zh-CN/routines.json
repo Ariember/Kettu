@@ -144,6 +144,10 @@
     "notice": "{{use}}{{resume}}"
   },
   "owed": {
+    "storage": {
+      "title": "等待保存计划时间",
+      "then": "保存成功后补跑一次。"
+    },
     "plan_limit": {
       "title": "等待套餐额度",
       "then": "额度恢复后补跑一次。"

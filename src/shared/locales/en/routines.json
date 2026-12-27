@@ -148,6 +148,10 @@
     "notice": "{{use}} {{resume}}"
   },
   "owed": {
+    "storage": {
+      "title": "Waiting for storage",
+      "then": "Runs once when Kettu can save the scheduled time."
+    },
     "plan_limit": {
       "title": "Waiting for limit",
       "then": "Runs once when the plan has room again."

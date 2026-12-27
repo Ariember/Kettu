@@ -7671,7 +7671,13 @@ describe('static model provider requests', () => {
     for (const expected of [5, {}, { at: '4' }, { at: 4, note: 1 }, { at: 4, wall: 'noon' }]) {
       rejects(() => posix['reminders.set']({ ...set, expected }))
     }
+    expect(posix['reminders.list']({ cursor: null })).toEqual({ cursor: null })
+    rejects(() => posix['reminders.list']({ cursor: 42 }))
+    const cancel = { sessionId: 's1', id: 'r1', updatedAt: 5 }
+    expect(posix['reminders.cancel'](cancel)).toEqual(cancel)
     rejects(() => posix['reminders.cancel']({}))
+    rejects(() => posix['reminders.cancel']({ sessionId: 's1' }))
+    rejects(() => posix['reminders.cancel']({ ...cancel, updatedAt: 0 }))
     rejects(() => posix['reminders.complete']({ sessionId: 's1', id: 'r1', how: 'seen' }))
     rejects(() => posix['reminders.undo']({ sessionId: 's1', id: 'r1' }))
   })

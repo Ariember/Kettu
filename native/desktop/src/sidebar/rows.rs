@@ -20,7 +20,7 @@ use crate::{
         projects::{Project, compare_path_key},
     },
     reminders_live::{
-        ReminderStatus, SessionReminder, format_reminder_time, local_offset, now_millis,
+        ReminderStatus, SessionReminder, format_reminder_time, local_offset_at, now_millis,
     },
     tasks_live::SidebarTask,
     ui::{Theme, icon, row},
@@ -887,7 +887,7 @@ pub(crate) fn render_session_pr_badge(
 pub(crate) fn reminder_badge_tooltip(
     reminder: &SessionReminder,
     now_ms: i64,
-    offset: time::UtcOffset,
+    offset: crate::reminders_live::OffsetAt,
     t: Theme,
 ) -> String {
     let when = format_reminder_time(reminder.at, now_ms, offset, t.zh);
@@ -905,7 +905,7 @@ pub(crate) fn reminder_badge_tooltip(
 pub(crate) fn reminder_badge_aria_label(
     reminder: &SessionReminder,
     now_ms: i64,
-    offset: time::UtcOffset,
+    offset: crate::reminders_live::OffsetAt,
     t: Theme,
 ) -> String {
     let when = format_reminder_time(reminder.at, now_ms, offset, t.zh);
@@ -926,7 +926,7 @@ pub(crate) fn render_session_reminder_badge(
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
     let now_ms = now_millis();
-    let offset = local_offset();
+    let offset = local_offset_at;
     let is_due = reminder.status == ReminderStatus::Due;
     let color = if is_due {
         t.c("attention-dot")
@@ -1642,7 +1642,7 @@ mod tests {
 
     #[test]
     fn session_reminder_badge_copy_supports_pending_and_due_in_both_languages() {
-        let utc = time::UtcOffset::UTC;
+        let utc: crate::reminders_live::OffsetAt = |_| time::UtcOffset::UTC;
         let now = crate::reminders_live::parse_wall_time("2026-06-15T10:00", utc).unwrap();
         let at = crate::reminders_live::parse_wall_time("2026-06-15T12:30", utc).unwrap();
         let en = Theme {

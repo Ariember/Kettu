@@ -80,6 +80,9 @@ class Computer {
   readonly started: string[] = []
   /** Whether the file still said that the run was owed when its session started. */
   readonly owedAtStart: boolean[] = []
+  readonly checkedAtStart: number[] = []
+  writable = true
+  beforeWrite: (() => Promise<void>) | undefined
   readonly shown = new Map<string, RoutineView>()
   readonly runs = new Map<string, RoutineRun>()
   manager!: RoutinesManager
@@ -91,8 +94,14 @@ class Computer {
 
   async boot(routines?: Routine[]): Promise<this> {
     const file = routinesFile(dir, () => {})
-    const flush = file.flush.bind(file)
-    file.flush = () => this.onDisk(flush())
+    const flushWritten = file.flushWritten.bind(file)
+    file.flushWritten = () =>
+      this.onDisk(
+        (async () => {
+          await this.beforeWrite?.()
+          return this.writable && flushWritten()
+        })(),
+      )
     this.file = file
     if (routines) {
       this.file.save({ version: 1, routines })
@@ -126,6 +135,7 @@ class Computer {
           const saved = JSON.parse(await this.onDisk(readFile(file.file, 'utf8'))) as RoutinesFile
           const owing = saved.routines.find((each) => each.id === routine.routineId)
           this.owedAtStart.push(owing?.waiting !== undefined)
+          this.checkedAtStart.push(owing!.checkedThrough)
           this.started.push(routine.routineId)
           const id = `s-${this.started.length}`
           this.live.set(routine.routineId, id)
@@ -255,6 +265,72 @@ const held = async (routines: Routine[] = [ONCE]): Promise<Computer> => {
 }
 
 describe('a one-time routine that could not run at its time (#10187)', () => {
+  it('commits the occurrence before starting an ordinary one-time session', async () => {
+    const c = await new Computer().boot([ONCE])
+    await c.at(DUE)
+    expect(c.started).toEqual([ID])
+    expect(c.checkedAtStart).toEqual([DUE])
+    await c.manager.shutdown()
+  })
+
+  it.each([false, true])(
+    'keeps the same occurrence when the write fails (held %s)',
+    async (wait) => {
+      const c = wait ? await held() : await new Computer().boot([ONCE])
+      c.writable = false
+      if (wait) await c.report([])
+      else await c.at(DUE)
+      expect(c.started).toEqual([])
+      expect(c.shown.get(ID)).toMatchObject({
+        enabled: true,
+        waiting: { for: 'storage', at: DUE },
+        activeRun: null,
+        lastRun: { status: 'failed', error: { message: expect.any(String) } },
+      })
+      await c.at(DUE + MINUTE)
+      expect(c.started).toEqual([])
+      c.writable = true
+      await c.restart()
+      expect(c.started).toEqual([ID])
+      expect(c.owedAtStart).toEqual([false])
+      expect(c.checkedAtStart).toEqual([DUE])
+      await c.restart()
+      expect(c.started).toEqual([ID])
+      await c.manager.shutdown()
+    },
+  )
+
+  it.each([false, true])(
+    'does not consume an unstarted occurrence if the host stops during the write (held %s)',
+    async (wait) => {
+      const c = wait ? await held() : await new Computer().boot([ONCE])
+      c.beforeWrite = async () => {
+        c.beforeWrite = undefined
+        await c.manager.shutdown()
+      }
+      if (wait) await c.report([])
+      else await c.at(DUE)
+      expect(c.started).toEqual([])
+      await c.boot()
+      expect(c.started).toEqual([ID])
+      await c.restart()
+      expect(c.started).toEqual([ID])
+      await c.manager.shutdown()
+    },
+  )
+
+  it('does not start or restore a run disabled while committing its occurrence', async () => {
+    const c = await new Computer().boot([ONCE])
+    c.beforeWrite = async () => {
+      c.beforeWrite = undefined
+      await c.manager.update(ID, { enabled: false })
+    }
+    await c.at(DUE)
+    expect(c.started).toEqual([])
+    expect(c.shown.get(ID)?.enabled).toBe(false)
+    expect(c.shown.get(ID)?.waiting).toBeUndefined()
+    await c.manager.shutdown()
+  })
   it('stays on at a plan limit and runs once when the limit allows it', async () => {
     const c = await held()
     expect(c.shown.get(ID)).toMatchObject({

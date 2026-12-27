@@ -11084,7 +11084,7 @@ export class AgentHost {
       'agentInbox.later': ({ id, until }) => ({ item: this.agentInbox.later(id, until) }),
       'agentInbox.reopen': ({ id }) => ({ item: this.agentInbox.reopen(id) }),
       'agentInbox.archive': ({ id }) => ({ item: this.agentInbox.archive(id) }),
-      'reminders.list': (_, { device }) => this.reminders.list(device?.id ?? null),
+      'reminders.list': ({ cursor }, { device }) => this.reminders.list(device?.id ?? null, cursor),
       'reminders.set': (params) => this.reminders.set(params),
       'reminders.cancel': (params) => this.reminders.cancel(params),
       'reminders.complete': (params) => this.reminders.complete(params),

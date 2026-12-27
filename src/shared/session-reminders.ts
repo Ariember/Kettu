@@ -14,6 +14,7 @@ export const REMINDER_LIMITS = {
   maxAheadMs: 5 * 366 * 24 * 60 * 60_000,
   /** Handled reminders kept for the overview's history. */
   maxDone: 100,
+  pageSize: 500,
 } as const
 
 /** `pending` before its time, `due` once told and until handled, then `done`. */

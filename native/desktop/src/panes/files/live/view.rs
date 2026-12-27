@@ -26,6 +26,10 @@ impl Failure {
             ),
             Self::Restricted => t.tr("This operation is restricted.", "此操作受限。"),
             Self::Unavailable => t.tr("This action is unavailable here.", "当前环境不支持此操作。"),
+            Self::HostUpdateRequired => t.tr(
+                "Update the paired host to move multiple files.",
+                "请更新配对宿主后再移动多个文件。",
+            ),
             Self::Missing => t.tr("This item no longer exists.", "此项目已不存在。"),
             Self::Large => t.tr(
                 "Input or file exceeds the size limit.",
@@ -408,6 +412,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     let doc = ws.documents.get(path);
     let dirty = doc.is_some_and(Document::dirty);
     let saving = ws.saving(path);
+    let changing_encoding = ws.changing_encoding(path);
     let text = if let Some(Document::Text(doc)) = doc {
         Some(doc)
     } else {
@@ -1132,7 +1137,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             path.clone(),
             project_root.clone(),
             local_actions && valid_ref_path,
-            dirty || saving,
+            dirty || saving || changing_encoding,
             current_enc,
             encoding_open,
             false,
@@ -1900,7 +1905,11 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     .when_some(ui.editor_focus.clone(), |d, handle| d.track_focus(&handle))
                     .child(
                         Editor::new(&text.editor)
-                            .readonly(text.version.is_none() || (ws.busy() && !saving))
+                            .readonly(
+                                text.version.is_none()
+                                    || changing_encoding
+                                    || (ws.busy() && !saving),
+                            )
                             .gutter_style(gutter)
                             .with_size(Size::Small)
                             .appearance(false)

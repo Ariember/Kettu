@@ -5306,15 +5306,16 @@ impl Workbench {
                 let session_key = sess.live.session_key().map(str::to_owned)?;
                 let existing = self.live_reminders.open_for_session(&session_key).cloned();
                 let now_ms = crate::reminders_live::now_millis();
-                let offset = crate::reminders_live::local_offset();
+                let offset = crate::reminders_live::local_offset_at;
                 let presets = crate::reminders_live::available_presets(now_ms, offset);
                 let due_id = existing
                     .as_ref()
                     .filter(|r| r.status == crate::reminders_live::ReminderStatus::Due)
                     .map(|r| r.id.clone());
-                let is_pending = existing
+                let cancel = existing
                     .as_ref()
-                    .is_some_and(|r| r.status == crate::reminders_live::ReminderStatus::Pending);
+                    .filter(|r| r.status == crate::reminders_live::ReminderStatus::Pending)
+                    .map(|r| r.revision());
 
                 let mut menu = card_shell("popup-reminder-menu", 232.0, cx).child(
                     col()
@@ -5422,8 +5423,7 @@ impl Workbench {
                                 );
                             }),
                         ));
-                } else if is_pending {
-                    let cancel_sid = session_key;
+                } else if let Some(revision) = cancel {
                     menu = menu.child(menu_divider(t)).child(self.render_popup_item(
                         "rem-menu-cancel",
                         "Cancel01Icon",
@@ -5431,7 +5431,7 @@ impl Workbench {
                         None,
                         cx.listener(move |this, _, _, cx| {
                             this.sidebar.close_popups();
-                            this.cancel_session_reminder(cancel_sid.clone(), cx);
+                            this.cancel_session_reminder(revision.clone(), cx);
                         }),
                     ));
                 }

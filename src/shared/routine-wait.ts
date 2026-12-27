@@ -4,9 +4,9 @@ import type { Routine } from './routines'
 
 /**
  * What the run waits for: room in its plan, the end of the routine's run before it, a free slot
- * of its Bot, or the Bot's next day.
+ * of its Bot, the Bot's next day, or a successful write of the scheduled time.
  */
-export const ROUTINE_WAITS = ['plan_limit', 'overlap', 'bot_slots', 'bot_daily'] as const
+export const ROUTINE_WAITS = ['plan_limit', 'overlap', 'bot_slots', 'bot_daily', 'storage'] as const
 export type RoutineWaitReason = (typeof ROUTINE_WAITS)[number]
 
 export interface RoutineWait {

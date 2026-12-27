@@ -9,6 +9,7 @@ import {
   REMINDER_HANDLED,
   REMINDER_LIMITS,
   parseSessionReminder,
+  pickedMoment,
   wallTime,
   type ExpectedReminder,
   type SessionReminder,
@@ -21,20 +22,17 @@ import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 const MAX_NOTE_INPUT_CHARS = 1_000
 const MAX_LAST_REPLY_CHARS = 2_000
-const MAX_LIST_REMINDERS = 500
-
-const LIST_KEYS = new Set(['action'])
+const LIST_KEYS = new Set(['action', 'cursor'])
 const SET_KEYS = new Set(['action', 'sessionId', 'at', 'wall', 'note', 'id', 'expected'])
 const EXPECTED_KEYS = new Set(['at', 'wall', 'note'])
-const CANCEL_KEYS = new Set(['action', 'sessionId'])
 const COMPLETE_KEYS = new Set(['action', 'sessionId', 'id', 'how'])
 const LAST_REPLY_KEYS = new Set(['action', 'sessionId'])
 const UNDO_KEYS = new Set(['action', 'sessionId', 'id', 'updatedAt'])
 
 type ParsedRequest =
-  | { action: 'list' }
+  | { action: 'list'; cursor: string | null }
   | ({ action: 'set' } & SetReminderParams)
-  | { action: 'cancel'; sessionId: string }
+  | { action: 'cancel'; sessionId: string; id: string; updatedAt: number }
   | { action: 'complete'; sessionId: string; id: string; how: SessionReminderHow }
   | { action: 'lastReply'; sessionId: string }
   | { action: 'undo'; sessionId: string; id: string; updatedAt: number }
@@ -46,6 +44,7 @@ export interface WireRemindersListResult {
   action: 'list'
   supported: boolean
   reminders: SessionReminder[]
+  nextCursor?: string | null
 }
 
 export interface WireRemindersSetResult {
@@ -208,6 +207,10 @@ function mapHostError(error: unknown, fallback: SafeErrorCode): SafeErrorCode {
 export class RemindersService {
   private closing = false
   private unsupported = false
+  private versionedCancel = false
+  private listGeneration = 0
+  private nextCursor: string | null = null
+  private legacyList: { items: unknown[]; offset: number } | null = null
 
   constructor(private readonly ctx: ServiceContext) {}
 
@@ -218,7 +221,7 @@ export class RemindersService {
     switch (data.action) {
       case 'list':
         checkAllowedKeys(data, LIST_KEYS)
-        return { action: 'list' }
+        return { action: 'list', cursor: data.cursor === undefined ? null : parseId(data.cursor) }
       case 'set': {
         checkAllowedKeys(data, SET_KEYS)
         const sessionId = parseId(data.sessionId)
@@ -237,9 +240,6 @@ export class RemindersService {
           ...(expected !== undefined ? { expected } : {}),
         }
       }
-      case 'cancel':
-        checkAllowedKeys(data, CANCEL_KEYS)
-        return { action: 'cancel', sessionId: parseId(data.sessionId) }
       case 'complete': {
         checkAllowedKeys(data, COMPLETE_KEYS)
         const sessionId = parseId(data.sessionId)
@@ -252,10 +252,11 @@ export class RemindersService {
       case 'lastReply':
         checkAllowedKeys(data, LAST_REPLY_KEYS)
         return { action: 'lastReply', sessionId: parseId(data.sessionId) }
+      case 'cancel':
       case 'undo':
         checkAllowedKeys(data, UNDO_KEYS)
         return {
-          action: 'undo',
+          action: data.action,
           sessionId: parseId(data.sessionId),
           id: parseId(data.id),
           updatedAt: parsePositiveTime(data.updatedAt),
@@ -263,6 +264,58 @@ export class RemindersService {
       default:
         throw new PreviewError('unsupported_op')
     }
+  }
+
+  private async list(cursor: string | null): Promise<WireRemindersListResult> {
+    if (cursor !== null && cursor !== this.nextCursor) throw new PreviewError('invalid_request')
+    const generation = ++this.listGeneration
+    this.nextCursor = null
+    if (cursor === null) this.legacyList = null
+    let raw: unknown[]
+    if (!this.legacyList) {
+      const result = await this.ctx.port
+        .request('reminders.list', { cursor })
+        .catch((error: unknown) => {
+          // Older hosts take no parameters and return one full snapshot.
+          if (cursor !== null || portErrorCode(error) !== 'invalid_params') throw error
+          return this.ctx.port.request('reminders.list', {})
+        })
+      if (this.closing || generation !== this.listGeneration || !Array.isArray(result?.reminders)) {
+        throw new PreviewError('request_failed')
+      }
+      this.versionedCancel = result.versionedCancel === true
+      raw = result.reminders
+      if (result.nextCursor === undefined) {
+        this.legacyList = { items: raw, offset: 0 }
+      } else {
+        if (
+          raw.length > REMINDER_LIMITS.pageSize ||
+          (result.nextCursor !== null && (result.nextCursor === cursor || !raw.length))
+        )
+          throw new PreviewError('request_failed')
+        this.nextCursor = result.nextCursor === null ? null : parseId(result.nextCursor)
+      }
+    } else {
+      raw = this.legacyList.items
+    }
+    if (this.legacyList) {
+      const page = this.legacyList
+      const end = page.offset + REMINDER_LIMITS.pageSize
+      raw = page.items.slice(page.offset, end)
+      if (end < page.items.length) {
+        page.offset = end
+        this.nextCursor = `legacy-${generation}`
+      } else this.legacyList = null
+    }
+    const reminders: SessionReminder[] = []
+    const seen = new Set<string>()
+    for (const entry of raw) {
+      const item = projectReminder(entry)
+      if (!item || seen.has(item.id)) continue
+      seen.add(item.id)
+      reminders.push(item)
+    }
+    return { action: 'list', supported: true, reminders, nextCursor: this.nextCursor }
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
@@ -275,31 +328,20 @@ export class RemindersService {
 
     try {
       switch (req.action) {
-        case 'list': {
-          const result = await this.ctx.port.request('reminders.list', {})
-          const rawList = Array.isArray(result?.reminders) ? result.reminders : null
-          if (!rawList) throw new PreviewError('request_failed')
-          const reminders: SessionReminder[] = []
-          const seen = new Set<string>()
-          for (const raw of rawList.slice(0, MAX_LIST_REMINDERS)) {
-            const item = projectReminder(raw)
-            if (!item || seen.has(item.id)) continue
-            seen.add(item.id)
-            reminders.push(item)
-          }
-          const response: WireRemindersListResult = {
-            action: 'list',
-            supported: true,
-            reminders,
-          }
-          return response
-        }
+        case 'list':
+          return await this.list(req.cursor)
 
         case 'set': {
+          // Only a local workspace shares the picker's time zone with this adapter.
+          const moment =
+            req.wall && !this.ctx.remoteWorkspace
+              ? pickedMoment(req.wall, req.expected ?? undefined)
+              : req
+          if (!moment) throw new PreviewError('invalid_request')
           const params: SetReminderParams = {
             sessionId: req.sessionId,
-            at: req.at,
-            ...(req.wall !== undefined ? { wall: req.wall } : {}),
+            at: moment.at,
+            ...(moment.wall !== undefined ? { wall: moment.wall } : {}),
             ...(req.note !== undefined ? { note: req.note } : {}),
             ...(req.id !== undefined ? { id: req.id } : {}),
             ...(req.expected !== undefined ? { expected: req.expected } : {}),
@@ -316,14 +358,21 @@ export class RemindersService {
         }
 
         case 'cancel': {
+          if (this.ctx.remoteWorkspace && !this.versionedCancel) {
+            throw new PreviewError('unsupported_version')
+          }
           const result = await this.ctx.port.request('reminders.cancel', {
             sessionId: req.sessionId,
+            id: req.id,
+            updatedAt: req.updatedAt,
           })
           let cancelled: { id: string; updatedAt: number } | null = null
-          if (result?.cancelled !== null && result?.cancelled !== undefined) {
+          if (result?.cancelled !== null) {
             if (!isRecord(result.cancelled)) throw new PreviewError('request_failed')
             const id = parseId(result.cancelled.id)
             const updatedAt = parsePositiveTime(result.cancelled.updatedAt)
+            if (id !== req.id || updatedAt <= req.updatedAt)
+              throw new PreviewError('request_failed')
             cancelled = { id, updatedAt }
           }
           const response: WireRemindersCancelResult = {
@@ -468,6 +517,10 @@ export class RemindersService {
 
   receive(event: HostEvent): void {
     if (this.closing || event.type !== 'reminder.changed') return
+    if (event.storageWarning === true) {
+      this.ctx.emit(0, { event: 'storageWarning' })
+      return
+    }
     const reminder =
       event.reminder !== undefined ? (projectReminder(event.reminder) ?? undefined) : undefined
     let removedId: string | undefined
@@ -492,5 +545,7 @@ export class RemindersService {
 
   async close(): Promise<void> {
     this.closing = true
+    this.legacyList = null
+    this.nextCursor = null
   }
 }

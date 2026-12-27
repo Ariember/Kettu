@@ -122,8 +122,10 @@ export async function stashPush(
   exec: Exec,
   cwd: string,
   options: StashPushOptions = {},
+  marker?: string,
 ): Promise<string> {
-  const message = checkStashMessage(options.message)
+  const custom = checkStashMessage(options.message)
+  const message = marker ? [marker, custom].filter(Boolean).join(' ') : custom
   const paths =
     options.paths && options.paths.length > 0
       ? [...new Set(options.paths.map((file) => (insideRoot(cwd, file), file)))]
@@ -194,7 +196,8 @@ export async function stashApply(
   oid?: string,
 ): Promise<string> {
   const target = await resolveStashTarget(exec, cwd, ref, oid)
-  return runStashWrite(exec, cwd, ['stash', 'apply', '--', target])
+  // Another worktree can push between the lookup and the apply.
+  return runStashWrite(exec, cwd, ['stash', 'apply', '--', oid ?? target])
 }
 
 /** Applies a stash entry and removes it from the stack when it applies cleanly. */

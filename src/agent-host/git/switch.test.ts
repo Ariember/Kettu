@@ -446,6 +446,80 @@ describe('createBranchInWorktree', () => {
     expect(await readStashes(fixture.exec, fixture.repo)).toEqual([])
   })
 
+  it('moves only the temporary stash even if another worktree pushes before lookup and apply', async () => {
+    const fixture = await createRepoFixture()
+    cleanups.push(() => fixture.cleanup())
+    const { root, repo } = fixture
+    const sibling = path.join(root, 'sibling')
+    gitSync(repo, 'worktree', 'add', '-q', '--detach', sibling, 'HEAD')
+    await writeFile(path.join(repo, 'draft.txt'), 'mine\n')
+    const externalPush = async (name: string) => {
+      await writeFile(path.join(sibling, 'other.txt'), name)
+      gitSync(sibling, 'stash', 'push', '-u', '-m', name)
+    }
+    let oid = ''
+    const interleaved: Exec = async (file, args, opts) => {
+      if (args[1] === 'apply') await externalPush('before apply')
+      const result = await fixture.exec(file, args, opts)
+      if (args[1] === 'push') {
+        oid = gitSync(repo, 'rev-parse', 'refs/stash')
+        await externalPush('before lookup')
+      }
+      return result
+    }
+    const target = path.join(root, 'moved')
+    const result = await createBranchInWorktree(interleaved, repo, {
+      branch: 'feat/interleaved',
+      bringChanges: true,
+      hasChanges: true,
+      hasUntracked: true,
+      unborn: false,
+      stashMessage: 'x'.repeat(500),
+      createWorktree: async (branch) => {
+        gitSync(repo, 'worktree', 'add', '-q', '-b', branch, target, 'HEAD')
+        return { path: target, branch }
+      },
+    })
+    expect(result.stashApplyFailed).toBeUndefined()
+    expect(fixture.calls.find(({ args }) => args[1] === 'apply')?.args.at(-1)).toBe(oid)
+    expect(await readFile(path.join(target, 'draft.txt'), 'utf8')).toBe('mine\n')
+    expect(gitSync(target, 'status', '--short')).toBe('?? draft.txt')
+    expect((await readStashes(fixture.exec, repo)).map((entry) => entry.message)).toEqual([
+      'before apply',
+      'before lookup',
+    ])
+  })
+
+  it('stops before creating a worktree if the temporary stash cannot be identified', async () => {
+    const fixture = await createRepoFixture()
+    cleanups.push(() => fixture.cleanup())
+    await writeFile(path.join(fixture.repo, 'draft.txt'), 'mine\n')
+    const noIdentity: Exec = async (file, args, opts) => {
+      const result = await fixture.exec(file, args, opts)
+      return args.includes('refs/stash') || args[1] === 'list' ? { ...result, stdout: '' } : result
+    }
+    let created = false
+    await expect(
+      createBranchInWorktree(noIdentity, fixture.repo, {
+        branch: 'feat/missing',
+        bringChanges: true,
+        hasChanges: true,
+        hasUntracked: true,
+        unborn: false,
+        createWorktree: async (branch) => {
+          created = true
+          return { path: fixture.repo, branch }
+        },
+      }),
+    ).rejects.toMatchObject({
+      data: { reason: 'stashedThenFailed', stashRef: null, stashOid: null },
+    })
+    expect(created).toBe(false)
+    expect(fixture.calls.some(({ args }) => ['apply', 'drop'].includes(args[1] ?? ''))).toBe(false)
+    expect(await readStashes(fixture.exec, fixture.repo)).toHaveLength(1)
+    expect(gitSync(fixture.repo, 'show', 'stash@{0}^3:draft.txt')).toBe('mine')
+  })
+
   it('reports stashedThenFailed when worktree creation fails after stashing, and keeps stash intact on apply failure', async () => {
     const fixture = await createRepoFixture()
     cleanups.push(() => fixture.cleanup())

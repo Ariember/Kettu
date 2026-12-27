@@ -63,7 +63,7 @@ export type BotCheckFolderRemoteCall = Extract<BotRemoteCall, { kind: 'check_fol
  */
 export const REMOTE_HOST_DISCOVERY_TIMEOUT_MS = 3_500
 
-function settleWithinTimeout<T extends readonly unknown[]>(
+export function settleWithinTimeout<T extends readonly unknown[]>(
   tasks: { [K in keyof T]: () => Promise<T[K]> },
   timeoutMs: number,
 ): Promise<{ [K in keyof T]: PromiseSettledResult<T[K]> }> {

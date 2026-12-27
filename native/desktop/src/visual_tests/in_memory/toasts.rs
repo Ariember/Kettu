@@ -3,6 +3,91 @@ use gpui::{MouseMoveEvent, point};
 use std::time::Duration;
 
 #[test]
+fn reminder_cancel_uses_the_revision_shown_when_the_dialog_opened() {
+    use host::{Host, Request};
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (mut host, commands) = Host::fixture();
+        host.ready = true;
+        let next = |action: &str| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .find_map(|cmd| match cmd.request {
+                    Request::Service {
+                        service: "reminders",
+                        token,
+                        data,
+                    } if data["action"] == action => Some((cmd.id, token, data)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        h.update(|app, _, cx| {
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            // Overview owns the dialog even when a narrow window has no sidebar.
+            app.page = crate::Page::Overview;
+            app.refresh_live_reminders(cx);
+        });
+        let (id, token, _) = next("list");
+        let mut item = json!({"sessionId":"s","id":"r","at":1900000000000i64,
+            "setAt":1,"updatedAt":2,"note":"original","status":"pending"});
+        h.update(|app, window, cx| {
+            app.receive_reminders(
+                id,
+                token,
+                Ok(json!({"supported":true,"reminders":[item]})),
+                window,
+                cx,
+            );
+            app.open_reminder_modal("s".into(), None, window, cx);
+        });
+        h.draw();
+        item["updatedAt"] = json!(3);
+        item["note"] = json!("revised");
+        h.update(|app, window, cx| {
+            app.receive_reminders(
+                0,
+                0,
+                Ok(json!({"event":"changed","reminder":item})),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        let at = bounds("rem-modal-cancel-existing")
+            .unwrap_or_else(|error| panic!("{width}x{height}, zh={zh}, dark={dark}: {error}"))
+            .center();
+        h.window.simulate_click(at, MouseButton::Left);
+        h.draw();
+        let (id, token, data) = next("cancel");
+        assert_eq!(
+            data,
+            json!({"action":"cancel","sessionId":"s","id":"r","updatedAt":2})
+        );
+        h.update(|app, window, cx| {
+            app.receive_reminders(id, token, Err("conflict".into()), window, cx);
+        });
+        let (id, token, _) = next("list");
+        h.update(|app, window, cx| {
+            app.receive_reminders(
+                id,
+                token,
+                Ok(json!({"supported":true,"reminders":[item]})),
+                window,
+                cx,
+            );
+            assert_eq!(app.live_reminders.reminder("r").unwrap().updated_at, 3);
+            let dialog = app.live_reminders.modal.as_ref().unwrap();
+            assert_eq!(dialog.note_input.read(cx).value().as_ref(), "revised");
+            assert_eq!(dialog.conflict.as_ref().unwrap().user_note, "original");
+        });
+        h.draw();
+    }
+}
+
+#[test]
 fn task_undo_survives_a_busy_action_and_a_full_host_queue() {
     use host::{Host, Request};
     use serde_json::json;

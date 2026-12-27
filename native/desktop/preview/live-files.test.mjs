@@ -181,6 +181,7 @@ export async function verifyLiveFiles(FilesService) {
             case 'files.unwatch':
             case 'files.rename':
             case 'files.create':
+            case 'files.upload':
             case 'files.delete':
               return
             default:
@@ -349,8 +350,20 @@ export async function verifyLiveFiles(FilesService) {
   await assert.rejects(send('write', { ...tab, version: next, text: edited }), { code: 'conflict' })
   await send('write', { ...tab, version, text: edited })
   assert.equal(writes().at(-1)[1].text, edited)
+  const copyStart = calls.length
+  await assert.rejects(send('saveCopy', { ...tab, text: 'bad\0text' }), invalid)
   await send('saveCopy', { ...tab, text: edited })
-  assert.equal(writes().at(-1)[1].text, edited)
+  assert.deepEqual(calls.slice(copyStart), [
+    [
+      'files.upload',
+      {
+        projectPath: project,
+        path: 'src/live-settings copy.ts',
+        source: { bytes: new TextEncoder().encode(edited).buffer },
+        replace: false,
+      },
+    ],
+  ])
   read.editable = false
   const readonly = await send('read', tab)
   assert.equal(readonly.text, source)
@@ -1676,8 +1689,7 @@ export async function verifyLiveFiles(FilesService) {
       let statOutsideUnknown = false
       let linkTargetMode = 'outside'
       let deleteUnavailable = false
-      let uploadConflicts = new Set(['docs/existing.txt'])
-      let existingCopies = new Set(['src/a copy.ts'])
+      const uploadConflicts = new Set(['docs/existing.txt', 'src/a copy.ts'])
       let readPayload = {
         kind: 'text',
         size: 5,
@@ -1764,11 +1776,6 @@ export async function verifyLiveFiles(FilesService) {
                   return { path: params.path, ...readPayload }
                 case 'files.write':
                   return { size: Buffer.byteLength(params.text, 'utf8'), version: next }
-                case 'files.create':
-                  if (existingCopies.has(params.path)) {
-                    throw Object.assign(new Error('exists'), { code: 'conflict' })
-                  }
-                  return
                 case 'files.move':
                   if (moveMode === 'unknown') {
                     throw Object.assign(new Error('unknown'), { code: 'unknown_method' })
@@ -1780,6 +1787,7 @@ export async function verifyLiveFiles(FilesService) {
                 case 'files.rename':
                   return
                 case 'files.upload':
+                  if (params.path === 'src/fail copy.ts') throw new Error('disk full')
                   if (!params.replace && uploadConflicts.has(params.path)) {
                     throw Object.assign(new Error('exists'), { code: 'conflict' })
                   }
@@ -1913,10 +1921,22 @@ export async function verifyLiveFiles(FilesService) {
         { size: 9, version: next },
       )
 
-      // 5. saveCopy increments past existing copy and writes with EMPTY_FILE_VERSION.
-      const copySaved = await extSend('saveCopy', { path: 'src/a.ts', text: 'my edits' })
-      assert.equal(copySaved.path, 'src/a copy 2.ts')
-      assert.equal(copySaved.version, next)
+      // 5. A copy is created with its full contents and never replaces an existing file.
+      const text = 'my edits \u2713'
+      const copySaved = await extSend('saveCopy', { path: 'src/a.ts', text })
+      assert.deepEqual(copySaved, {
+        path: 'src/a copy 2.ts',
+        size: Buffer.byteLength(text),
+        version: createHash('sha256').update(text).digest('hex'),
+      })
+      const beforeFailure = extCalls.length
+      await assert.rejects(extSend('saveCopy', { path: 'src/fail.ts', text }), {
+        code: 'request_failed',
+      })
+      assert.deepEqual(
+        extCalls.slice(beforeFailure).map(([method]) => method),
+        ['files.upload'],
+      )
       await assert.rejects(extSend('saveCopy', { path: '.env.local', text: 'x' }), blocked)
 
       // 6. Batch move (atomic files.move + legacy files.rename fallback + validation).
@@ -1934,6 +1954,14 @@ export async function verifyLiveFiles(FilesService) {
       moveMode = 'unknown'
       const movedLegacy = await extSend('move', { paths: ['x/one.ts'], folder: 'y' })
       assert.deepEqual(movedLegacy, { paths: ['y/one.ts'] })
+      const beforeBatch = extCalls.length
+      await assert.rejects(extSend('move', { paths: ['x/a.ts', 'x/b.ts'], folder: 'y' }), {
+        code: 'unsupported_version',
+      })
+      assert.deepEqual(
+        extCalls.slice(beforeBatch).map(([method]) => method),
+        ['files.move'],
+      )
 
       // 7. Upload via base64 bytes and localPath, preserving conflict until replace: true.
       await assert.rejects(

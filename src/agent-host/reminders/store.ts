@@ -31,9 +31,12 @@ export interface RemindersFile {
 export const REMINDER_TICK_MS = 60_000
 /** How late one is told before it says when it was meant for. */
 export const REMINDER_LATE_MS = 2 * 60_000
+// Matches the desktop's undo toast. The timer also reclaims cancelled entries with no open item.
+const UNDO_MS = 8_000
+type DueBatch = Map<string, { pending: SessionReminder; due: SessionReminder }>
 
 export interface RemindersDeps {
-  file: Pick<JsonFile<RemindersFile>, 'load' | 'save' | 'flush'>
+  file: Pick<JsonFile<RemindersFile>, 'load' | 'save' | 'flush' | 'flushWritten' | 'readOnly'>
   sessions: {
     has(sessionId: string): boolean
     /** Whether the session may be one of the list on disk that did not read. */
@@ -65,8 +68,20 @@ export function remindersFile(userDataPath: string, log: LogFn): JsonFile<Remind
 
 export class SessionReminders {
   private readonly items = new Map<string, SessionReminder>()
-  /** What an undo puts back, by reminder: how it was before its last change; null when new. */
-  private readonly undos = new Map<string, { after: number; before: SessionReminder | null }>()
+  /** Only the latest change in each session can still be undone. */
+  private readonly undos = new Map<
+    string,
+    {
+      id: string
+      after: number
+      before: SessionReminder | null
+      expiresAt: number
+    }
+  >()
+  private snapshot: { key: string; reminders: SessionReminder[] } | null = null
+  private committing: DueBatch | null = null
+  private announcing: Promise<void> | null = null
+  private warned = false
   /** Those of archived sessions, which clients were told are gone. */
   private readonly hidden = new Set<string>()
   private readonly now: () => number
@@ -81,7 +96,10 @@ export class SessionReminders {
   async load(): Promise<void> {
     const { sessions } = this.deps
     const { reminders } = await this.deps.file.load()
+    this.snapshot = null
     this.items.clear()
+    this.undos.clear()
+    this.hidden.clear()
     for (const item of reminders) {
       if (sessions.has(item.sessionId) || sessions.unreadable(item.sessionId)) {
         this.items.set(item.id, item)
@@ -103,8 +121,9 @@ export class SessionReminders {
     this.timer = null
   }
 
-  flush(): Promise<void> {
-    return this.deps.file.flush()
+  async flush(): Promise<void> {
+    await this.announcing
+    await this.deps.file.flush()
   }
 
   /** The computer woke. */
@@ -114,6 +133,30 @@ export class SessionReminders {
 
   list(): SessionReminder[] {
     return [...this.items.values()].filter((item) => this.shown(item)).map((item) => ({ ...item }))
+  }
+
+  /** A cursor names one snapshot, so a deletion between pages can never skip the next row. */
+  page(cursor: string | null): { reminders: SessionReminder[]; nextCursor: string | null } {
+    if (cursor === null && !this.snapshot) {
+      this.snapshot = { key: randomUUID(), reminders: this.list() }
+    }
+    const snapshot = this.snapshot
+    const offset = cursor === null ? 0 : Number(cursor.split('.')[1])
+    if (
+      !snapshot ||
+      (cursor !== null &&
+        (cursor !== `${snapshot.key}.${offset}` ||
+          !Number.isSafeInteger(offset) ||
+          offset <= 0 ||
+          offset >= snapshot.reminders.length ||
+          offset % REMINDER_LIMITS.pageSize !== 0))
+    )
+      throw new HostError('conflict', t('reminders.changed'))
+    const end = offset + REMINDER_LIMITS.pageSize
+    return {
+      reminders: snapshot.reminders.slice(offset, end),
+      nextCursor: end < snapshot.reminders.length ? `${snapshot.key}.${end}` : null,
+    }
   }
 
   /** Sets the session's one reminder, or changes the one it has. */
@@ -150,11 +193,21 @@ export class SessionReminders {
   }
 
   /** Takes back one that has not come due; answers what an undo names. */
-  cancel(sessionId: string): { id: string; updatedAt: number } | null {
+  cancel(
+    sessionId: string,
+    expected: Pick<SessionReminder, 'id' | 'updatedAt'>,
+  ): { id: string; updatedAt: number } | null {
     const item = this.openOf(sessionId)
+    if (item && (item.id !== expected.id || item.updatedAt !== expected.updatedAt))
+      throw changed(item)
     if (item?.status !== 'pending') return null
     const updatedAt = this.stamp(item)
-    this.undos.set(item.id, { after: updatedAt, before: item })
+    this.undos.set(sessionId, {
+      id: item.id,
+      after: updatedAt,
+      before: item,
+      expiresAt: this.now() + UNDO_MS,
+    })
     this.remove(item.id)
     this.check()
     return { id: item.id, updatedAt }
@@ -175,6 +228,7 @@ export class SessionReminders {
     this.put(next, item)
     this.trim()
     this.deps.settled(sessionId)
+    this.check()
     return { ...next }
   }
 
@@ -189,13 +243,15 @@ export class SessionReminders {
    * back hidden, and the answer is null, as for one that is gone: clients show what is answered.
    */
   undo(sessionId: string, id: string, updatedAt: number): SessionReminder | null {
-    const entry = this.undos.get(id)
+    const entry = this.undos.get(sessionId)
     const current = this.items.get(id)
     const owner = current ?? entry?.before
     if (owner && owner.sessionId !== sessionId) throw notFound(t('reminders.notFound'))
     const open = this.openOf(sessionId)
     if (
       !entry ||
+      entry.id !== id ||
+      entry.expiresAt <= this.now() ||
       entry.after !== updatedAt ||
       (current !== undefined && current.updatedAt !== updatedAt) ||
       (open !== null && open.id !== id) ||
@@ -203,13 +259,13 @@ export class SessionReminders {
     ) {
       throw handled()
     }
-    this.undos.delete(id)
+    this.undos.delete(sessionId)
     if (!entry.before) {
       this.remove(id)
       this.check()
       return null
     }
-    const back = { ...entry.before, updatedAt: this.stamp(current ?? entry.before) }
+    const back = { ...entry.before, updatedAt: Math.max(this.now(), entry.after + 1) }
     this.items.set(id, back)
     // The session may have been archived, or restored, while the item was away.
     if (this.deps.sessions.archived(sessionId)) this.hidden.add(id)
@@ -230,6 +286,7 @@ export class SessionReminders {
     for (const item of this.items.values()) {
       const hide = this.deps.sessions.archived(item.sessionId)
       if (hide === this.hidden.has(item.id)) continue
+      this.snapshot = null
       if (hide) {
         this.hidden.add(item.id)
         this.deps.changed({ type: 'reminder.changed', removedId: item.id })
@@ -244,11 +301,9 @@ export class SessionReminders {
 
   /** The session was deleted, and its reminders with it. */
   sessionRemoved(sessionId: string): void {
+    this.undos.delete(sessionId)
     const gone = [...this.items.values()].filter((item) => item.sessionId === sessionId)
-    for (const { id } of gone) {
-      this.remove(id)
-      this.undos.delete(id)
-    }
+    for (const { id } of gone) this.remove(id)
   }
 
   private shown(item: SessionReminder): boolean {
@@ -267,7 +322,12 @@ export class SessionReminders {
   }
 
   private put(next: SessionReminder, before: SessionReminder | null): void {
-    this.undos.set(next.id, { after: next.updatedAt, before })
+    this.undos.set(next.sessionId, {
+      id: next.id,
+      after: next.updatedAt,
+      before,
+      expiresAt: this.now() + UNDO_MS,
+    })
     this.items.set(next.id, next)
     this.save()
     this.tell(next)
@@ -281,6 +341,7 @@ export class SessionReminders {
   }
 
   private tell(item: SessionReminder): void {
+    this.snapshot = null
     if (this.shown(item)) this.deps.changed({ type: 'reminder.changed', reminder: { ...item } })
   }
 
@@ -288,31 +349,47 @@ export class SessionReminders {
     const done = [...this.items.values()]
       .filter((item) => item.status === 'done')
       .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0))
-    for (const { id } of done.slice(REMINDER_LIMITS.maxDone)) {
+    for (const { id, sessionId } of done.slice(REMINDER_LIMITS.maxDone)) {
       this.remove(id)
-      this.undos.delete(id)
+      if (this.undos.get(sessionId)?.id === id) this.undos.delete(sessionId)
     }
   }
 
   private save(): void {
-    this.deps.file.save({ version: 1, reminders: [...this.items.values()] })
+    this.snapshot = null
+    // Concurrent saves must include the pending transition, but never overwrite a newer edit.
+    const reminders = Array.from(this.items.values(), (item) => {
+      const entry = this.committing?.get(item.id)
+      return entry?.pending === item ? entry.due : item
+    })
+    this.deps.file.save({ version: 1, reminders })
   }
 
   /** Tells what is due, then waits for the next. */
   private check(): void {
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
-    if (!this.running) return
+    if (!this.running || this.committing) return
     redetectTimeZone()
     const now = this.now()
     let next = Infinity
-    for (const item of [...this.items.values()]) {
+    for (const [sessionId, entry] of this.undos) {
+      if (entry.expiresAt <= now) this.undos.delete(sessionId)
+      else next = Math.min(next, entry.expiresAt)
+    }
+    const batch: DueBatch = new Map()
+    const moved: SessionReminder[] = []
+    for (const item of this.items.values()) {
       if (item.status !== 'pending' || !this.shown(item)) continue
       // In a new time zone the same clock time is another moment.
       const at = item.wall === undefined ? item.at : (wallTime(item.wall) ?? item.at)
       if (at > now) {
         next = Math.min(next, at)
-        if (at !== item.at) this.move(item, at)
+        if (at !== item.at) {
+          const adjusted = { ...item, at, updatedAt: this.stamp(item) }
+          moved.push(adjusted)
+          this.items.set(item.id, adjusted)
+        }
         continue
       }
       const due: SessionReminder = {
@@ -322,28 +399,53 @@ export class SessionReminders {
         dueAt: now,
         updatedAt: this.stamp(item),
       }
-      this.undos.delete(item.id)
-      this.items.set(item.id, due)
-      this.save()
-      this.tell(due)
-      void this.announce(due, now - at >= REMINDER_LATE_MS)
+      batch.set(item.id, { pending: item, due })
     }
-    if (next === Infinity) return
-    this.timer = setTimeout(() => this.check(), Math.min(REMINDER_TICK_MS, next - now))
+    if (batch.size) this.committing = batch
+    if (moved.length || batch.size) this.save()
+    for (const item of moved) this.tell(item)
+    if (batch.size) this.announcing = this.announce(batch, now, next)
+    else if (next !== Infinity) this.arm(next - now)
+  }
+
+  private arm(delay: number): void {
+    this.timer = setTimeout(() => this.check(), Math.min(REMINDER_TICK_MS, delay))
     this.timer.unref?.()
   }
 
-  /** Tells the user once the disk knows it was told, unless it was handled in that moment. */
-  private async announce(due: SessionReminder, late: boolean): Promise<void> {
-    await this.deps.file.flush().catch(() => {})
-    if (this.items.get(due.id) === due && this.shown(due)) this.deps.due({ ...due }, late)
-  }
-
-  private move(item: SessionReminder, at: number): void {
-    const moved = { ...item, at }
-    this.items.set(item.id, moved)
-    this.save()
-    this.tell(moved)
+  /** Keep the public state pending until the batch is durable. */
+  private async announce(batch: DueBatch, now: number, next: number): Promise<void> {
+    const written =
+      !this.deps.file.readOnly && (await this.deps.file.flushWritten().catch(() => false))
+    if (!written || !this.running) {
+      this.committing = null
+      // Replace JsonFile's queued retry of the unannounced due snapshot with the pending items.
+      this.save()
+      if (this.running) {
+        this.arm(next - now)
+        if (!this.warned) this.deps.changed({ type: 'reminder.changed', storageWarning: true })
+        this.warned = true
+      }
+      return
+    }
+    this.warned = false
+    let hidden = false
+    for (const { pending, due } of batch.values()) {
+      if (this.items.get(due.id) !== pending) continue
+      if (!this.shown(due)) {
+        hidden = true
+        continue
+      }
+      this.undos.delete(due.sessionId)
+      this.items.set(due.id, due)
+      this.tell(due)
+      if (this.items.get(due.id) === due && this.shown(due)) {
+        this.deps.due({ ...due }, now - due.at >= REMINDER_LATE_MS)
+      }
+    }
+    this.committing = null
+    if (hidden) this.save()
+    this.check()
   }
 }
 

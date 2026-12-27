@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   REMINDER_CHANGED,
   REMINDER_HANDLED,
@@ -30,26 +30,35 @@ afterEach(async () => {
 })
 
 /** A store on the folder's file, as one run of the host has it. */
-async function run(sessions = { all: new Set(['s1', 's2']), archived: new Set<string>() }) {
+async function run(
+  sessions = { all: new Set(['s1', 's2']), archived: new Set<string>() },
+  file = remindersFile(path.join(folder), () => {}),
+) {
   const due: { reminder: SessionReminder; late: boolean }[] = []
   const events: string[] = []
   const settled: string[] = []
   const store = new SessionReminders({
-    file: remindersFile(path.join(folder), () => {}),
     sessions: {
       has: (id) => sessions.all.has(id),
       unreadable: () => false,
       archived: (id) => sessions.archived.has(id),
     },
-    changed: ({ reminder, removedId }) =>
-      events.push(reminder ? `${reminder.sessionId} ${reminder.status}` : `gone ${removedId}`),
+    file,
+    changed: ({ reminder, removedId, storageWarning }) =>
+      events.push(
+        storageWarning
+          ? 'storage'
+          : reminder
+            ? `${reminder.sessionId} ${reminder.status}`
+            : `gone ${removedId}`,
+      ),
     due: (reminder, late) => due.push({ reminder, late }),
     settled: (sessionId) => settled.push(sessionId),
     now: () => now,
   })
   await store.load()
   open.push(store)
-  return { store, due, events, settled, sessions }
+  return { store, due, events, settled, sessions, file }
 }
 
 /** The clock moves and the timer's next look comes. */
@@ -114,6 +123,125 @@ it('tells of one missed while Kettu was closed or asleep once, and says it is la
   expect(third.store.list()).toMatchObject([{ status: 'due' }])
 })
 
+it('commits all 500 reminders due at wake in one write before telling anyone', async () => {
+  const ids = Array.from({ length: 500 }, (_, n) => `s${n}`)
+  const file = remindersFile(folder, () => {})
+  file.save({
+    version: 1,
+    reminders: ids.map((sessionId) => ({
+      id: `rem-${sessionId}`,
+      sessionId,
+      at: START + HOUR,
+      setAt: START,
+      updatedAt: START,
+      status: 'pending' as const,
+    })),
+  })
+  await file.flush()
+  const { store, due, events } = await run({ all: new Set(ids), archived: new Set() }, file)
+  const saved = vi.spyOn(file, 'save')
+  const flushed = vi.spyOn(file, 'flushWritten')
+  now += HOUR
+  store.start()
+  expect(saved).toHaveBeenCalledTimes(1)
+  expect(flushed).toHaveBeenCalledTimes(1)
+  expect(due).toEqual([])
+  expect(events).toEqual([])
+  store.woke()
+  await store.flush()
+  expect(due.map(({ reminder }) => reminder.sessionId)).toEqual(ids)
+  expect(events).toHaveLength(500)
+  store.stop()
+  const restart = await run({ all: new Set(ids), archived: new Set() })
+  restart.store.start()
+  await later(restart.store, 0)
+  expect(restart.due).toEqual([])
+})
+
+it('keeps reminders pending and warns once until the disk accepts the batch', async () => {
+  const { store, due, events, file } = await run()
+  const a = store.set({ sessionId: 's1', at: now + HOUR })
+  const b = store.set({ sessionId: 's2', at: now + HOUR })
+  await store.flush()
+  events.length = 0
+  const flush = vi.spyOn(file, 'flushWritten').mockResolvedValue(false)
+  now += HOUR
+  store.start()
+  await later(store, MINUTE)
+  await later(store, MINUTE)
+  expect(due).toEqual([])
+  expect(events).toEqual(['storage'])
+  expect(store.list()).toEqual([a, b])
+  store.cancel('s1', a)
+  await store.flush()
+  flush.mockRestore()
+  await later(store, MINUTE)
+  expect(due).toMatchObject([{ reminder: { id: b.id }, late: true }])
+  expect(events).toEqual(['storage', `gone ${a.id}`, 's2 due'])
+})
+
+it('does not announce an entry replaced or removed while the batch is writing', async () => {
+  const { store, due, file, sessions } = await run()
+  store.set({ sessionId: 's1', at: now + HOUR })
+  store.set({ sessionId: 's2', at: now + HOUR })
+  await file.flush()
+  now += HOUR
+  store.start()
+  const replacement = store.set({ sessionId: 's1', at: now + HOUR })
+  sessions.all.delete('s2')
+  store.sessionRemoved('s2')
+  await store.flush()
+  expect(due).toEqual([])
+  expect(store.list()).toEqual([replacement])
+  await later(store, HOUR)
+  expect(due).toMatchObject([{ reminder: { id: replacement.id, at: replacement.at } }])
+})
+
+it('pages a stable list and refuses a cursor made before the list changed', async () => {
+  const ids = Array.from({ length: 501 }, (_, n) => `s${n}`)
+  const { store } = await run({ all: new Set(ids), archived: new Set() })
+  for (const sessionId of ids) store.set({ sessionId, at: now + HOUR })
+  const first = store.page(null)
+  expect(first.reminders).toHaveLength(500)
+  expect(first.nextCursor).toBeTruthy()
+  const last = store.page(first.nextCursor!)
+  expect(last.reminders.map((item) => item.sessionId)).toEqual(['s500'])
+  expect(last.nextCursor).toBeNull()
+  store.cancel('s0', first.reminders[0]!)
+  expect(() => store.page(first.nextCursor!)).toThrow()
+  expect(store.page(null).reminders[0]?.sessionId).toBe('s1')
+})
+
+it('rejects stale cancellations after edits and replacements', async () => {
+  const { store } = await run()
+  const first = store.set({ sessionId: 's1', at: now + HOUR })
+  const changed = store.set({ sessionId: 's1', at: now + 2 * HOUR })
+  expect(refusal(() => store.cancel('s1', first))).toBe(REMINDER_CHANGED)
+  expect(store.list()).toEqual([changed])
+  store.cancel('s1', changed)
+  const replacement = store.set({ sessionId: 's1', at: now + 3 * HOUR })
+  expect(refusal(() => store.cancel('s1', first))).toBe(REMINDER_CHANGED)
+  expect(store.list()).toEqual([replacement])
+})
+
+it('retires cancellation undo on replacement, deletion and expiry', async () => {
+  const { store } = await run()
+  store.start()
+  const cancel = () => {
+    const item = store.set({ sessionId: 's1', at: now + HOUR })
+    return store.cancel('s1', item)!
+  }
+  const replaced = cancel()
+  const gone = cancel()
+  expect(refusal(() => store.undo('s1', replaced.id, replaced.updatedAt))).toBe(REMINDER_HANDLED)
+  store.sessionRemoved('s1')
+  expect(refusal(() => store.undo('s1', gone.id, gone.updatedAt))).toBe(REMINDER_HANDLED)
+  const expired = cancel()
+  await later(store, 8_001)
+  expect(refusal(() => store.undo('s1', expired.id, expired.updatedAt))).toBe(REMINDER_HANDLED)
+  expect(store.list()).toEqual([])
+})
+
 it('counts a reminder handled in several places once', async () => {
   const { store, events, settled } = await run()
   store.start()
@@ -139,7 +267,7 @@ it('takes back a change, and refuses once something changed it since', async () 
   expect(store.undo('s1', set.id, again.updatedAt)).toMatchObject({ status: 'due' })
 
   const fresh = store.set({ sessionId: 's2', at: now + HOUR })
-  const cancelled = store.cancel('s2')!
+  const cancelled = store.cancel('s2', fresh)!
   expect(store.undo('s2', cancelled.id, cancelled.updatedAt)).toMatchObject({ at: fresh.at })
 })
 
@@ -172,8 +300,9 @@ it('goes with an archived session, comes back with it, and is deleted with it', 
 it('hides one an undo brings back beside an archived session, and tells of it once restored', async () => {
   const { store, due, events, sessions } = await run()
   store.start()
-  const { id } = store.set({ sessionId: 's1', at: START + HOUR / 2 })
-  const cancelled = store.cancel('s1')!
+  const item = store.set({ sessionId: 's1', at: START + HOUR / 2 })
+  const { id } = item
+  const cancelled = store.cancel('s1', item)!
   sessions.archived.add('s1')
   store.sessionsChanged()
   events.length = 0

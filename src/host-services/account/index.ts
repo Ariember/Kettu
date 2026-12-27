@@ -47,6 +47,7 @@ import {
   type TokenSet,
 } from './service'
 import {
+  AccountRefreshLockError,
   openToken,
   peekAccount,
   readAccount,
@@ -1613,6 +1614,11 @@ export class Account {
     const run = this.runPendingPersistFlush(options.retries)
       .then((stillPending) => {
         reschedule = stillPending
+      })
+      .catch((error: unknown) => {
+        if (!(error instanceof AccountRefreshLockError)) throw error
+        this.options.log.warn(error.message)
+        reschedule = this.hasPendingPersist()
       })
       .finally(() => {
         if (this.flushingPendingPersist === run) this.flushingPendingPersist = null

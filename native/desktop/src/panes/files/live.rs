@@ -355,21 +355,14 @@ impl Workbench {
                 && let Some(index) = self.panes.projects.iter().position(|p| p.key == project)
                 && let Some(ws) = self.live_files.projects.get_mut(&index)
             {
-                if let Some(changed_root) = value["root"].as_str()
-                    && !changed_root.is_empty()
-                    && changed_root != project
-                {
-                    ws.multi_root.secondary_trees.remove(changed_root);
-                    ws.multi_root.secondary_errors.remove(changed_root);
-                    ws.hover.invalidate_cache();
-                    cx.notify();
-                    return;
-                }
+                let secondary = value["root"]
+                    .as_str()
+                    .filter(|root| !root.is_empty() && *root != project);
                 let active_path = self.panes.files.per_project[index]
                     .active_tab
                     .and_then(|i| self.panes.files.per_project[index].tabs.get(i))
                     .map(|tab| tab.path.clone());
-                ws.mark_changed(active_path.as_deref());
+                ws.mark_changed(active_path.as_deref(), secondary);
                 cx.notify();
             }
             return;
@@ -1490,7 +1483,6 @@ fn make_editor(
             .soft_wrap(wrap)
             .default_value(baseline.clone())
     });
-    let path = path.to_owned();
     let subscription = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
         if !matches!(event, InputEvent::Change) {
             return;
@@ -1498,10 +1490,16 @@ fn make_editor(
         let Some(ws) = this.live_files.projects.get_mut(&index) else {
             return;
         };
-        let Some(Document::Text(text)) = ws.documents.get_mut(&path) else {
+        // A move preserves the editor but changes the key of its document.
+        let Some((path, text)) = ws.documents.iter_mut().find_map(|(path, doc)| match doc {
+            Document::Text(text) if text.editor.entity_id() == editor.entity_id() => {
+                Some((path, text))
+            }
+            _ => None,
+        }) else {
             return;
         };
-        if text.editor.entity_id() != editor.entity_id() || text.version.is_none() {
+        if text.version.is_none() {
             return;
         }
         let rope = editor.read(cx).text();
@@ -1516,7 +1514,7 @@ fn make_editor(
             && let Some(tab) = this.panes.files.per_project[index]
                 .tabs
                 .iter_mut()
-                .find(|t| t.path == path)
+                .find(|t| t.path == *path)
         {
             tab.preview = false;
         }

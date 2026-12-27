@@ -3,7 +3,7 @@
 mod modal;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -109,16 +109,26 @@ pub(crate) enum LastReplyState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UndoToken {
+pub(crate) struct ReminderRevision {
     pub(crate) session_id: String,
     pub(crate) id: String,
     pub(crate) updated_at: i64,
 }
 
+impl SessionReminder {
+    pub(crate) fn revision(&self) -> ReminderRevision {
+        ReminderRevision {
+            session_id: self.session_id.clone(),
+            id: self.id.clone(),
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 pub(crate) struct UndoToast {
     pub(crate) serial: u64,
     pub(crate) message: String,
-    pub(crate) undo: Option<UndoToken>,
+    pub(crate) undo: Option<ReminderRevision>,
     _timer: Option<Task<()>>,
 }
 
@@ -134,7 +144,7 @@ pub(crate) struct ConflictState {
 pub(crate) struct ReminderModalState {
     pub(crate) session_id: String,
     pub(crate) session_title: String,
-    pub(crate) editing_id: Option<String>,
+    pub(crate) editing: Option<ReminderRevision>,
     pub(crate) from_due_id: Option<String>,
     pub(crate) expected: Option<ExpectedReminder>,
     pub(crate) kept_at: Option<i64>,
@@ -147,10 +157,13 @@ pub(crate) struct ReminderModalState {
     pub(crate) handled_notice: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default)]
 struct PendingList {
     id: usize,
     token: u32,
+    items: BTreeMap<String, SessionReminder>,
+    cursors: BTreeSet<String>,
+    invalidated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +173,7 @@ enum ActionOp {
         from_modal: bool,
     },
     Cancel {
-        session_id: String,
+        revision: ReminderRevision,
     },
     Complete {
         session_id: String,
@@ -201,8 +214,8 @@ struct WireChangedEvent {
 #[serde(rename_all = "camelCase")]
 struct WireListResponse {
     supported: bool,
-    #[serde(default)]
     reminders: Vec<SessionReminder>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -265,8 +278,9 @@ struct WireUndoResponse {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ApplyOutcome {
     Ignored,
+    NextPage(String),
     Updated {
-        toast: Option<(String, Option<UndoToken>)>,
+        toast: Option<(String, Option<ReminderRevision>)>,
         close_modal: bool,
         conflict: Option<SessionReminder>,
         handled_in_modal: bool,
@@ -408,7 +422,7 @@ impl State {
         result: Result<Value, String>,
         zh: bool,
         now_ms: i64,
-        offset: UtcOffset,
+        offset: OffsetAt,
     ) -> ApplyOutcome {
         if token == 0 {
             let Ok(data) = result else {
@@ -417,6 +431,20 @@ impl State {
             let Ok(event) = serde_json::from_value::<WireChangedEvent>(data) else {
                 return ApplyOutcome::Ignored;
             };
+            if event.event == "storageWarning" {
+                let message = if zh {
+                    "未能保存提醒状态，稍后会自动重试。"
+                } else {
+                    "Could not save reminders. Will retry shortly."
+                };
+                return ApplyOutcome::Updated {
+                    toast: Some((message.to_owned(), None)),
+                    close_modal: false,
+                    conflict: None,
+                    handled_in_modal: false,
+                    reload: false,
+                };
+            }
             if event.event != "changed" {
                 return ApplyOutcome::Ignored;
             }
@@ -430,6 +458,9 @@ impl State {
                 changed = true;
             }
             return if changed {
+                if let Some(pending) = &mut self.list_in_flight {
+                    pending.invalidated = true;
+                }
                 ApplyOutcome::Updated {
                     toast: None,
                     close_modal: false,
@@ -446,32 +477,64 @@ impl State {
             && pending.id == id
             && pending.token == token
         {
-            self.list_in_flight = None;
-            match result {
-                Ok(data) => match serde_json::from_value::<WireListResponse>(data) {
-                    Ok(resp) => {
-                        self.loaded = true;
-                        self.supported = resp.supported;
-                        self.error = None;
-                        self.items.clear();
+            let mut pending = self.list_in_flight.take().unwrap();
+            // A push or action can overtake an older snapshot, even on its last page.
+            let reload = pending.invalidated
+                || (!pending.cursors.is_empty()
+                    && matches!(&result, Err(code) if code == "conflict"));
+            let mut conflict = None;
+            let mut handled_in_modal = false;
+            if !reload {
+                let page = result.and_then(|data| {
+                    serde_json::from_value::<WireListResponse>(data)
+                        .map_err(|_| "request_failed".to_owned())
+                });
+                match page {
+                    Ok(resp)
+                        if resp.reminders.len() <= 500
+                            && (resp.supported
+                                || pending.cursors.is_empty() && resp.next_cursor.is_none()) =>
+                    {
                         for item in resp.reminders {
-                            self.items.insert(item.id.clone(), item);
+                            pending.items.insert(item.id.clone(), item);
+                        }
+                        if let Some(cursor) = resp.next_cursor {
+                            if !cursor.is_empty() && pending.cursors.insert(cursor.clone()) {
+                                self.list_in_flight = Some(pending);
+                                return ApplyOutcome::NextPage(cursor);
+                            }
+                            self.error = Some("request_failed".to_owned());
+                        } else {
+                            self.loaded = true;
+                            self.supported = resp.supported;
+                            self.error = None;
+                            self.items = pending.items;
+                            // A stale cancellation reloads the list. Show the latest revision
+                            // without losing what the user entered in the still-open dialog.
+                            if let Some(revision) =
+                                self.modal.as_ref().and_then(|m| m.editing.as_ref())
+                            {
+                                match self.open_for_session(&revision.session_id) {
+                                    Some(current) if current.status == ReminderStatus::Pending => {
+                                        if current.revision() != *revision {
+                                            conflict = Some(current.clone());
+                                        }
+                                    }
+                                    _ => handled_in_modal = true,
+                                }
+                            }
                         }
                     }
-                    Err(_) => {
-                        self.error = Some("request_failed".to_owned());
-                    }
-                },
-                Err(code) => {
-                    self.error = Some(code);
+                    Ok(_) => self.error = Some("request_failed".to_owned()),
+                    Err(code) => self.error = Some(code),
                 }
             }
             return ApplyOutcome::Updated {
                 toast: None,
                 close_modal: false,
-                conflict: None,
-                handled_in_modal: false,
-                reload: false,
+                conflict,
+                handled_in_modal,
+                reload,
             };
         }
 
@@ -514,6 +577,9 @@ impl State {
             && pending.token == token
         {
             let pending = self.action_in_flight.take().unwrap();
+            if let Some(list) = &mut self.list_in_flight {
+                list.invalidated = true;
+            }
             return self.apply_action_result(pending.op, result, zh, now_ms, offset);
         }
 
@@ -526,7 +592,7 @@ impl State {
         result: Result<Value, String>,
         zh: bool,
         now_ms: i64,
-        offset: UtcOffset,
+        offset: OffsetAt,
     ) -> ApplyOutcome {
         match op {
             ActionOp::Set {
@@ -542,11 +608,7 @@ impl State {
                             } else {
                                 format!("Reminder set for {when}")
                             };
-                            let undo = UndoToken {
-                                session_id: reminder.session_id.clone(),
-                                id: reminder.id.clone(),
-                                updated_at: reminder.updated_at,
-                            };
+                            let undo = reminder.revision();
                             self.insert_reminder(reminder);
                             ApplyOutcome::Updated {
                                 toast: Some((msg, Some(undo))),
@@ -652,33 +714,37 @@ impl State {
                     }
                 }
             },
-            ActionOp::Cancel { session_id } => match result {
+            ActionOp::Cancel { revision } => match result {
                 Ok(data) => match serde_json::from_value::<WireCancelResponse>(data) {
-                    Ok(resp) if resp.ok => {
-                        let undo = resp.cancelled.map(|c| {
-                            self.items.remove(&c.id);
-                            UndoToken {
-                                session_id: session_id.clone(),
-                                id: c.id,
-                                updated_at: c.updated_at,
-                            }
-                        });
-                        if undo.is_none() {
-                            self.items.retain(|_, v| {
-                                v.session_id != session_id || v.status != ReminderStatus::Pending
-                            });
+                    Ok(WireCancelResponse {
+                        ok: true,
+                        cancelled: Some(cancelled),
+                        ..
+                    }) if cancelled.id == revision.id
+                        && cancelled.updated_at > revision.updated_at =>
+                    {
+                        if self.items.get(&revision.id).is_some_and(|item| {
+                            item.session_id == revision.session_id
+                                && item.updated_at == revision.updated_at
+                        }) {
+                            self.items.remove(&revision.id);
                         }
+                        let close_modal = self
+                            .modal
+                            .as_ref()
+                            .is_some_and(|m| m.editing.as_ref() == Some(&revision));
+                        let undo = ReminderRevision {
+                            updated_at: cancelled.updated_at,
+                            ..revision
+                        };
                         let msg = if zh {
                             "已取消提醒".to_owned()
                         } else {
                             "Reminder canceled".to_owned()
                         };
                         ApplyOutcome::Updated {
-                            toast: Some((msg, undo)),
-                            close_modal: self
-                                .modal
-                                .as_ref()
-                                .is_some_and(|m| m.session_id == session_id),
+                            toast: Some((msg, Some(undo))),
+                            close_modal,
                             conflict: None,
                             handled_in_modal: false,
                             reload: false,
@@ -707,18 +773,14 @@ impl State {
                     close_modal: false,
                     conflict: None,
                     handled_in_modal: false,
-                    reload: false,
+                    reload: matches!(code.as_str(), "conflict" | "not_found"),
                 },
             },
             ActionOp::Complete { how, .. } => match result {
                 Ok(data) => match serde_json::from_value::<WireCompleteResponse>(data) {
                     Ok(resp) if resp.ok => {
                         if let Some(reminder) = resp.reminder {
-                            let undo = (how == ReminderHow::Done).then(|| UndoToken {
-                                session_id: reminder.session_id.clone(),
-                                id: reminder.id.clone(),
-                                updated_at: reminder.updated_at,
-                            });
+                            let undo = (how == ReminderHow::Done).then(|| reminder.revision());
                             self.insert_reminder(reminder);
                             let toast = (how == ReminderHow::Done).then(|| {
                                 let msg = if zh {
@@ -840,15 +902,37 @@ pub(crate) fn now_millis() -> i64 {
         .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
 }
 
-pub(crate) fn local_offset() -> UtcOffset {
-    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
+pub(crate) type OffsetAt = fn(OffsetDateTime) -> UtcOffset;
+
+pub(crate) fn local_offset_at(utc: OffsetDateTime) -> UtcOffset {
+    UtcOffset::local_offset_at(utc)
+        .or_else(|_| UtcOffset::current_local_offset())
+        .unwrap_or(UtcOffset::UTC)
 }
 
-pub(crate) fn wall_of(ms: i64, offset: UtcOffset) -> String {
+// Use the pre-transition offset for the earlier occurrence of a repeated minute. A missing
+// minute advances by the gap, as in the host's wallTime.
+fn local_moment(wall: PrimitiveDateTime, offset: OffsetAt) -> OffsetDateTime {
+    let utc = wall.assume_utc();
+    let before = offset(utc.saturating_sub(time::Duration::DAY));
+    let first = wall.assume_offset(before);
+    let actual = offset(first);
+    if actual == before {
+        return first;
+    }
+    let adjusted = wall.assume_offset(actual);
+    if offset(adjusted) == actual {
+        adjusted
+    } else {
+        first.to_offset(actual)
+    }
+}
+
+pub(crate) fn wall_of(ms: i64, offset: OffsetAt) -> String {
     let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
         return String::new();
     };
-    let local = utc.to_offset(offset);
+    let local = utc.to_offset(offset(utc));
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}",
         local.year(),
@@ -867,7 +951,7 @@ pub(crate) fn split_wall(wall: &str) -> Option<(String, String)> {
     Some((date.to_owned(), time.to_owned()))
 }
 
-pub(crate) fn parse_wall_time(wall: &str, offset: UtcOffset) -> Option<i64> {
+pub(crate) fn parse_wall_time(wall: &str, offset: OffsetAt) -> Option<i64> {
     let (date_str, time_str) = wall.split_once('T')?;
     let mut d = date_str.split('-');
     let year: i32 = d.next()?.parse().ok()?;
@@ -885,14 +969,14 @@ pub(crate) fn parse_wall_time(wall: &str, offset: UtcOffset) -> Option<i64> {
     let month = Month::try_from(month_num).ok()?;
     let date = Date::from_calendar_date(year, month, day).ok()?;
     let time = Time::from_hms(hour, minute, 0).ok()?;
-    let dt = PrimitiveDateTime::new(date, time).assume_offset(offset);
+    let dt = local_moment(PrimitiveDateTime::new(date, time), offset);
     Some(dt.unix_timestamp() * 1_000)
 }
 
 pub(crate) fn preset_target(
     preset: ReminderPreset,
     now_ms: i64,
-    offset: UtcOffset,
+    offset: OffsetAt,
 ) -> Option<PresetTarget> {
     match preset {
         ReminderPreset::Soon => Some(PresetTarget {
@@ -908,9 +992,9 @@ pub(crate) fn preset_target(
         ReminderPreset::Tonight => {
             let utc =
                 OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).ok()?;
-            let local = utc.to_offset(offset);
+            let local = utc.to_offset(offset(utc));
             let tonight_time = Time::from_hms(20, 0, 0).ok()?;
-            let dt = PrimitiveDateTime::new(local.date(), tonight_time).assume_offset(offset);
+            let dt = local_moment(PrimitiveDateTime::new(local.date(), tonight_time), offset);
             let at = dt.unix_timestamp() * 1_000;
             // Only offer "Tonight" when 20:00 is at least 15 minutes ahead.
             if at <= now_ms.saturating_add(15 * 60 * 1_000) {
@@ -925,10 +1009,10 @@ pub(crate) fn preset_target(
         ReminderPreset::Tomorrow => {
             let utc =
                 OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).ok()?;
-            let local = utc.to_offset(offset);
+            let local = utc.to_offset(offset(utc));
             let tomorrow_date = local.date().next_day()?;
             let morning_time = Time::from_hms(9, 0, 0).ok()?;
-            let dt = PrimitiveDateTime::new(tomorrow_date, morning_time).assume_offset(offset);
+            let dt = local_moment(PrimitiveDateTime::new(tomorrow_date, morning_time), offset);
             let at = dt.unix_timestamp() * 1_000;
             Some(PresetTarget {
                 preset,
@@ -939,7 +1023,7 @@ pub(crate) fn preset_target(
     }
 }
 
-pub(crate) fn available_presets(now_ms: i64, offset: UtcOffset) -> Vec<PresetTarget> {
+pub(crate) fn available_presets(now_ms: i64, offset: OffsetAt) -> Vec<PresetTarget> {
     [
         ReminderPreset::Soon,
         ReminderPreset::Hours,
@@ -951,15 +1035,15 @@ pub(crate) fn available_presets(now_ms: i64, offset: UtcOffset) -> Vec<PresetTar
     .collect()
 }
 
-pub(crate) fn format_short_clock(ms: i64, offset: UtcOffset) -> String {
+pub(crate) fn format_short_clock(ms: i64, offset: OffsetAt) -> String {
     let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
         return String::new();
     };
-    let local = utc.to_offset(offset);
+    let local = utc.to_offset(offset(utc));
     format!("{:02}:{:02}", local.hour(), local.minute())
 }
 
-pub(crate) fn format_reminder_time(ms: i64, now_ms: i64, offset: UtcOffset, zh: bool) -> String {
+pub(crate) fn format_reminder_time(ms: i64, now_ms: i64, offset: OffsetAt, zh: bool) -> String {
     let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
         return String::new();
     };
@@ -967,8 +1051,8 @@ pub(crate) fn format_reminder_time(ms: i64, now_ms: i64, offset: UtcOffset, zh: 
     else {
         return String::new();
     };
-    let local = utc.to_offset(offset);
-    let now_local = now_utc.to_offset(offset);
+    let local = utc.to_offset(offset(utc));
+    let now_local = now_utc.to_offset(offset(now_utc));
     let clock = format!("{:02}:{:02}", local.hour(), local.minute());
     let target_date = local.date();
     let today = now_local.date();
@@ -1046,6 +1130,8 @@ pub(crate) fn error_label(code: &str, zh: bool) -> &'static str {
         ("not_found", true) => "这条提醒已经没了。",
         ("conflict", false) => "This reminder was changed on another device.",
         ("conflict", true) => "这条提醒在别的设备上改过。",
+        ("unsupported_version", false) => "Update the paired host to cancel this reminder.",
+        ("unsupported_version", true) => "请更新配对主机后再取消这条提醒。",
         ("invalid_request", false) => "Please choose a valid future time.",
         ("invalid_request", true) => "请选择有效的未来时间。",
         ("operation_restricted", false) => "Reminders are not available in this workspace.",
@@ -1096,11 +1182,23 @@ impl Workbench {
     }
 
     fn request_live_reminders_list(&mut self, cx: &mut Context<Self>) {
+        self.live_reminders.list_in_flight = Some(PendingList::default());
+        self.request_live_reminders_page(None, cx);
+    }
+
+    fn request_live_reminders_page(&mut self, cursor: Option<String>, cx: &mut Context<Self>) {
         let id = self.active;
-        let payload = json!({ "action": "list" });
+        let mut payload = json!({ "action": "list" });
+        if let Some(cursor) = cursor {
+            payload["cursor"] = Value::String(cursor);
+        }
         if let Some(token) = self.send_service("reminders", id, payload, cx) {
-            self.live_reminders.list_in_flight = Some(PendingList { id, token });
+            if let Some(list) = &mut self.live_reminders.list_in_flight {
+                list.id = id;
+                list.token = token;
+            }
         } else {
+            self.live_reminders.list_in_flight = None;
             self.live_reminders.error = Some("request_failed".to_owned());
         }
         cx.notify();
@@ -1121,7 +1219,7 @@ impl Workbench {
             return;
         }
         let now_ms = now_millis();
-        let offset = local_offset();
+        let offset = local_offset_at;
         let Some(target) = preset_target(preset, now_ms, offset) else {
             return;
         };
@@ -1160,7 +1258,11 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn cancel_session_reminder(&mut self, session_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_session_reminder(
+        &mut self,
+        revision: ReminderRevision,
+        cx: &mut Context<Self>,
+    ) {
         if self.live.is_none()
             || !self.services_ready()
             || !self.live_reminders.supported()
@@ -1171,13 +1273,15 @@ impl Workbench {
         let id = self.active;
         let payload = json!({
             "action": "cancel",
-            "sessionId": session_id,
+            "sessionId": revision.session_id,
+            "id": revision.id,
+            "updatedAt": revision.updated_at,
         });
         if let Some(token) = self.send_service("reminders", id, payload, cx) {
             self.live_reminders.action_in_flight = Some(PendingAction {
                 id,
                 token,
-                op: ActionOp::Cancel { session_id },
+                op: ActionOp::Cancel { revision },
             });
             cx.notify();
         }
@@ -1285,7 +1389,7 @@ impl Workbench {
     pub(crate) fn show_reminder_toast(
         &mut self,
         message: String,
-        undo: Option<UndoToken>,
+        undo: Option<ReminderRevision>,
         cx: &mut Context<Self>,
     ) {
         let serial = NEXT_UNDO_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -1344,10 +1448,14 @@ impl Workbench {
     ) {
         let zh = self.theme.zh;
         let now_ms = now_millis();
-        let offset = local_offset();
+        let offset = local_offset_at;
         let outcome = self
             .live_reminders
             .apply_response(id, token, result, zh, now_ms, offset);
+        if let ApplyOutcome::NextPage(cursor) = outcome {
+            self.request_live_reminders_page(Some(cursor), cx);
+            return;
+        }
         let ApplyOutcome::Updated {
             toast,
             close_modal,
@@ -1364,6 +1472,7 @@ impl Workbench {
         }
         if handled_in_modal && let Some(modal) = self.live_reminders.modal.as_mut() {
             modal.handled_notice = true;
+            modal.editing = None;
             modal.conflict = None;
         }
         if let Some(remote) = conflict {
@@ -1401,7 +1510,7 @@ mod tests {
 
     #[test]
     fn wall_time_roundtrip_and_invalid_calendar_rejection() {
-        let utc = UtcOffset::UTC;
+        let utc: OffsetAt = |_| UtcOffset::UTC;
         let ms = parse_wall_time("2026-06-15T14:35", utc).expect("valid date");
         assert_eq!(wall_of(ms, utc), "2026-06-15T14:35");
         assert_eq!(
@@ -1417,8 +1526,43 @@ mod tests {
     }
 
     #[test]
+    fn calendar_targets_and_labels_use_the_offset_at_the_target() {
+        fn new_york(utc: OffsetDateTime) -> UtcOffset {
+            let daylight = (1_772_953_200..1_793_512_800).contains(&utc.unix_timestamp());
+            UtcOffset::from_hms(if daylight { -4 } else { -5 }, 0, 0).unwrap()
+        }
+        for (today, wall, expected) in [
+            ("2026-03-07T12:00", "2026-03-08T09:00", "2026-03-08T13:00"),
+            ("2026-10-31T12:00", "2026-11-01T09:00", "2026-11-01T14:00"),
+        ] {
+            let now = parse_wall_time(today, new_york).unwrap();
+            let target = preset_target(ReminderPreset::Tomorrow, now, new_york).unwrap();
+            assert_eq!(target.wall.as_deref(), Some(wall));
+            assert_eq!(
+                target.at,
+                parse_wall_time(expected, |_| UtcOffset::UTC).unwrap()
+            );
+            assert_eq!(target.at, parse_wall_time(wall, new_york).unwrap());
+            assert_eq!(
+                format_reminder_time(target.at, now, new_york, false),
+                "tomorrow, 09:00"
+            );
+            assert_eq!(format_short_clock(target.at, new_york), "09:00");
+        }
+        for (wall, expected) in [
+            ("2026-03-08T02:30", "2026-03-08T07:30"),
+            ("2026-11-01T01:30", "2026-11-01T05:30"),
+        ] {
+            assert_eq!(
+                parse_wall_time(wall, new_york),
+                parse_wall_time(expected, |_| UtcOffset::UTC)
+            );
+        }
+    }
+
+    #[test]
     fn presets_compute_relative_and_wall_targets_and_skip_past_tonight() {
-        let utc = UtcOffset::UTC;
+        let utc: OffsetAt = |_| UtcOffset::UTC;
         // 10:00 UTC -> Tonight (20:00) is available.
         let morning = parse_wall_time("2026-06-15T10:00", utc).unwrap();
         let morning_presets = available_presets(morning, utc);
@@ -1445,13 +1589,117 @@ mod tests {
     }
 
     #[test]
+    fn list_commits_all_pages_together_and_keeps_pushes_during_reload() {
+        let utc: OffsetAt = |_| UtcOffset::UTC;
+        let mut state = State::default();
+        let previous = sample_reminder("old", "s", ReminderStatus::Pending);
+        state.insert_reminder(previous.clone());
+        let page: Vec<_> = (0..500)
+            .map(|n| sample_reminder(&format!("r{n}"), &format!("s{n}"), ReminderStatus::Pending))
+            .collect();
+        let first = json!({"supported":true,"reminders":page,"nextCursor":"more"});
+        let last = json!({"supported":true,"reminders":[sample_reminder("r500", "s500", ReminderStatus::Pending)]});
+        let start = |state: &mut State| {
+            state.list_in_flight = Some(PendingList {
+                token: 1,
+                ..Default::default()
+            });
+            assert_eq!(
+                state.apply_response(0, 1, Ok(first.clone()), false, 0, utc),
+                ApplyOutcome::NextPage("more".into())
+            );
+            assert_eq!(state.items.len(), 1);
+            assert!(state.reminder("old").is_some());
+            state.list_in_flight.as_mut().unwrap().token = 2;
+        };
+        start(&mut state);
+        state.apply_response(0, 2, Err("request_failed".into()), false, 0, utc);
+        assert_eq!(state.reminder("old"), Some(&previous));
+        assert!(!state.loaded());
+        start(&mut state);
+        let updated = SessionReminder {
+            note: Some("new".into()),
+            ..previous
+        };
+        state.apply_response(
+            0,
+            0,
+            Ok(json!({"event":"changed","reminder":updated})),
+            false,
+            0,
+            utc,
+        );
+        assert!(matches!(
+            state.apply_response(0, 2, Ok(last.clone()), false, 0, utc),
+            ApplyOutcome::Updated { reload: true, .. }
+        ));
+        assert_eq!(state.reminder("old"), Some(&updated));
+        start(&mut state);
+        state.apply_response(0, 2, Ok(last), false, 0, utc);
+        assert!(state.loaded());
+        assert_eq!(state.pending_reminders().len(), 501);
+        assert!(state.reminder("old").is_none());
+        assert!(state.reminder("r500").is_some());
+    }
+
+    #[test]
+    fn stale_cancel_reloads_without_removing_the_newer_revision() {
+        let utc: OffsetAt = |_| UtcOffset::UTC;
+        let old = sample_reminder("r", "s", ReminderStatus::Pending);
+        let current = SessionReminder {
+            updated_at: old.updated_at + 2,
+            ..old.clone()
+        };
+        let mut state = State::default();
+        state.insert_reminder(current.clone());
+        let cancel = PendingAction {
+            id: 0,
+            token: 1,
+            op: ActionOp::Cancel {
+                revision: old.revision(),
+            },
+        };
+        state.action_in_flight = Some(cancel.clone());
+        assert!(matches!(
+            state.apply_response(0, 1, Err("conflict".into()), true, 0, utc),
+            ApplyOutcome::Updated {
+                reload: true,
+                toast: Some((_, None)),
+                ..
+            }
+        ));
+        assert_eq!(state.reminder("r"), Some(&current));
+        state.action_in_flight = Some(cancel);
+        state.apply_response(
+            0,
+            1,
+            Ok(json!({"ok":true,"cancelled":{"id":"r","updatedAt":old.updated_at+1}})),
+            false,
+            0,
+            utc,
+        );
+        assert_eq!(state.reminder("r"), Some(&current));
+        assert!(matches!(
+            state.apply_response(0, 0, Ok(json!({"event":"storageWarning"})), false, 0, utc),
+            ApplyOutcome::Updated {
+                toast: Some((_, None)),
+                ..
+            }
+        ));
+        assert_eq!(state.reminder("r"), Some(&current));
+    }
+
+    #[test]
     fn list_push_events_and_unsupported_degradation_update_state() {
-        let utc = UtcOffset::UTC;
+        let utc: OffsetAt = |_| UtcOffset::UTC;
         let now = parse_wall_time("2026-06-15T10:00", utc).unwrap();
         let mut state = State::default();
         assert!(state.needs_initial_load());
 
-        state.list_in_flight = Some(PendingList { id: 0, token: 1 });
+        state.list_in_flight = Some(PendingList {
+            token: 1,
+            ..Default::default()
+        });
         let outcome = state.apply_response(
             0,
             1,
@@ -1505,7 +1753,10 @@ mod tests {
 
         // Older remote host reporting supported: false disables reminder UI cleanly.
         let mut old_state = State {
-            list_in_flight: Some(PendingList { id: 0, token: 2 }),
+            list_in_flight: Some(PendingList {
+                token: 2,
+                ..Default::default()
+            }),
             ..State::default()
         };
         old_state.apply_response(
@@ -1523,9 +1774,9 @@ mod tests {
 
     #[test]
     fn set_conflicts_cancel_and_undo_transitions() {
-        let utc = UtcOffset::UTC;
+        let utc: OffsetAt = |_| UtcOffset::UTC;
         let now = parse_wall_time("2026-06-15T10:00", utc).unwrap();
-        // 1. Set succeeds and yields an UndoToken.
+        // 1. Set succeeds and yields an undo token.
         let mut state = State {
             action_in_flight: Some(PendingAction {
                 id: 0,
@@ -1549,7 +1800,7 @@ mod tests {
         assert!(matches!(
             outcome,
             ApplyOutcome::Updated {
-                toast: Some((_, Some(UndoToken { ref id, updated_at: 1_800_000_000_000, .. }))),
+                toast: Some((_, Some(ReminderRevision { ref id, updated_at: 1_800_000_000_000, .. }))),
                 close_modal: true,
                 conflict: None,
                 ..
@@ -1627,7 +1878,7 @@ mod tests {
             id: 0,
             token: 13,
             op: ActionOp::Cancel {
-                session_id: "s1".into(),
+                revision: remote.revision(),
             },
         });
         let cancel_out = state.apply_response(
@@ -1646,7 +1897,7 @@ mod tests {
         assert!(matches!(
             cancel_out,
             ApplyOutcome::Updated {
-                toast: Some((_, Some(UndoToken { ref id, updated_at: 1_800_000_060_000, .. }))),
+                toast: Some((_, Some(ReminderRevision { ref id, updated_at: 1_800_000_060_000, .. }))),
                 ..
             } if id == "r1"
         ));
@@ -1703,7 +1954,7 @@ mod tests {
 
     #[test]
     fn last_reply_cache_and_relative_formatting() {
-        let utc = UtcOffset::UTC;
+        let utc: OffsetAt = |_| UtcOffset::UTC;
         let now = parse_wall_time("2026-06-15T14:00", utc).unwrap();
         assert_eq!(
             format_reminder_time(now + 60 * 60 * 1_000, now, utc, false),

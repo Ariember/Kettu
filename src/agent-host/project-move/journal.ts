@@ -65,9 +65,9 @@ export class FileError extends Error {
 
 /**
  * Why a change could not end: a file cannot go `back`, or a part made in place has to go `forward`,
- * and the next start tries again; or the journal itself is `damaged`, and nothing says what to do.
+ * and the next start tries again. The journal can be `damaged`, or the `request` unreadable.
  */
-export type StuckState = 'back' | 'forward' | 'damaged'
+export type StuckState = 'back' | 'forward' | 'damaged' | 'request'
 
 /** The change has not ended either way, so nothing may be opened. */
 export class StuckError extends FileError {

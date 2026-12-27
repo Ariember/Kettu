@@ -32,8 +32,12 @@ function expected(value: unknown): ExpectedReminder | null {
 
 export const remindersValidators: ValidatorsOf<'reminders'> = {
   'reminders.list': (params) => {
-    none(params)
-    return {}
+    if (params == null || !('cursor' in fields(params))) {
+      none(params)
+      return {}
+    }
+    const o = fields(params)
+    return { cursor: o.cursor === null ? null : string(o, 'cursor', 80) }
   },
   'reminders.set': (params) => {
     const o = fields(params)
@@ -45,15 +49,17 @@ export const remindersValidators: ValidatorsOf<'reminders'> = {
       ...(o.expected !== undefined ? { expected: expected(o.expected) } : {}),
     }
   },
-  'reminders.cancel': (params) => ({ sessionId: id(fields(params), 'sessionId') }),
+  'reminders.cancel': revision,
   'reminders.lastReply': (params) => ({ sessionId: id(fields(params), 'sessionId') }),
   'reminders.complete': (params) => {
     const o = fields(params)
     if (o.how !== 'opened' && o.how !== 'done') throw invalidParams('how must be opened or done')
     return { sessionId: id(o, 'sessionId'), id: id(o, 'id'), how: o.how }
   },
-  'reminders.undo': (params) => {
-    const o = fields(params)
-    return { sessionId: id(o, 'sessionId'), id: id(o, 'id'), updatedAt: time(o, 'updatedAt') }
-  },
+  'reminders.undo': revision,
+}
+
+function revision(params: unknown) {
+  const o = fields(params)
+  return { sessionId: id(o, 'sessionId'), id: id(o, 'id'), updatedAt: time(o, 'updatedAt') }
 }

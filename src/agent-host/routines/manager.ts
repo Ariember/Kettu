@@ -229,6 +229,8 @@ interface LiveRun {
   owed: number | null
   /** It took that run over, so the routine is done once it ends. */
   tookOwed?: boolean
+  /** A one-time occurrence still waiting for its durable write before session creation. */
+  pendingOnce?: number
   /** Which limit of its Bot kept it from starting. */
   botLimit?: RoutineWaitReason
   /** Aborted when the run is cancelled, timed out, or discarded before its first prompt runs. */
@@ -257,6 +259,7 @@ interface LiveRun {
 }
 
 type RunEnd = {
+  retryAt?: number
   reason?: RoutineRun['reason']
   stopReason?: RoutineRun['stopReason']
   error?: RoutineRun['error']
@@ -348,7 +351,6 @@ export class RoutinesManager {
         this.save()
         void this.publish(routine.id)
       },
-      flush: () => this.deps.file.flush(),
       start: (routine, wait) => void this.launch(routine, 'catch-up', wait.at, 1),
     })
   }
@@ -1484,6 +1486,20 @@ export class RoutinesManager {
     for (const live of this.runs.values()) {
       live.abort?.abort()
       this.stopClock(live)
+      const routine = this.routines.get(live.run.routineId)
+      if (
+        live.pendingOnce !== undefined &&
+        live.intent === null &&
+        routine?.enabled &&
+        !this.deleting.has(routine.id) &&
+        live.scheduleGeneration === this.scheduleGenerationOf(routine.id)
+      ) {
+        // No session has started. Include the owed run in the final shutdown snapshot.
+        this.routines.set(routine.id, {
+          ...routine,
+          waiting: { for: 'storage', at: live.pendingOnce },
+        })
+      }
       const next: RoutineRun = {
         ...live.run,
         status: 'interrupted',
@@ -1633,10 +1649,40 @@ export class RoutinesManager {
         // bypass Bot grants via routine-level readRoots.
         const effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
         if (live.owed !== null) {
-          live.tookOwed = await this.waits.take(routine.id, live.owed)
+          live.tookOwed = this.waits.take(routine.id, live.owed)
           // Given up while this run was queued: a new time, or turned off. Run now still runs.
           if (!live.tookOwed && scheduled) live.intent ??= 'cancelled'
           if (this.settleIfStoppedBeforeStart(live, routine.id)) return
+        }
+        // A restart must see both checkedThrough and the removal of any owed run.
+        const onceAt = live.tookOwed
+          ? live.owed
+          : scheduled && live.schedule?.kind === 'once'
+            ? live.run.scheduledFor
+            : null
+        if (onceAt !== null) {
+          live.pendingOnce = onceAt
+          const written =
+            !this.deps.file.readOnly && (await this.deps.file.flushWritten().catch(() => false))
+          delete live.pendingOnce
+          if (this.settleIfStoppedBeforeStart(live, routine.id)) return
+          const current = this.routines.get(routine.id)
+          if (
+            !current?.enabled ||
+            live.scheduleGeneration !== this.scheduleGenerationOf(routine.id)
+          ) {
+            if (scheduled) {
+              this.finish(live, 'cancelled', {})
+              return
+            }
+          } else if (!written) {
+            this.deps.log('warn', 'Could not save the one-time routine. Deferring its run.')
+            this.finish(live, 'failed', {
+              retryAt: onceAt,
+              error: { message: t('routines.storage') },
+            })
+            return
+          }
         }
         summary = await this.deps.sessions.createRun({
           agentId: effectiveAgent,
@@ -1868,6 +1914,13 @@ export class RoutinesManager {
     this.setWorking()
     this.notify(run, result.output ?? null)
     const finishedRoutine = this.routines.get(run.routineId)
+    if (result.retryAt !== undefined && finishedRoutine) {
+      // The scheduler reviews waits on its next tick. Do not retry in a tight loop or deliver
+      // a result for a session that never started.
+      this.waits.hold(finishedRoutine, result.retryAt, 'storage')
+      this.startNext()
+      return
+    }
     if (finishedRoutine?.botId && this.deps.bots) {
       void this.deps.bots
         .notifyRunEnded(finishedRoutine.botId, finishedRoutine, run)

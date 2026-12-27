@@ -48,6 +48,18 @@ it('keeps a reminder beside its session over a restart, an archive and until its
   await other.until(() => changes(other).some((event) => event.reminder?.id === reminder.id))
   expect(await page.request('reminders.list', {})).toEqual({ reminders: [reminder] })
 
+  const firstPage = await page.request('reminders.list', { cursor: null })
+  expect(firstPage).toEqual({ reminders: [reminder], nextCursor: null, versionedCancel: true })
+  const { reminder: edited } = await other.request('reminders.set', { sessionId, at: at + 60_000 })
+  await expect(
+    page.request('reminders.cancel', {
+      sessionId,
+      id: reminder.id,
+      updatedAt: reminder.updatedAt,
+    }),
+  ).rejects.toMatchObject({ code: 'conflict' })
+  expect(await page.request('reminders.list', {})).toEqual({ reminders: [edited] })
+
   await page.request('sessions.delete', { sessionId })
   expect(await page.request('reminders.list', {})).toEqual({ reminders: [] })
 })

@@ -541,8 +541,8 @@ pub(super) fn open_file_at(
 }
 
 fn select_tab(ui: &mut ProjectFilesUi, path: &str, pin: bool, show_diff: bool) {
-    for ancestor in ancestor_folders(path) {
-        ui.expanded_folders.insert(ancestor);
+    if !path.contains('\0') {
+        ui.expanded_folders.extend(ancestor_folders(path));
     }
     ui.selected_path = Some(path.to_string());
 

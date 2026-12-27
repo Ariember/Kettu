@@ -1,4 +1,6 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,7 +10,13 @@ import { detectUnsupportedSocksProxyAuth } from '../proxy'
 import type { IdentityCipher } from '../remote-identity'
 import { Account, DEFAULT_FLUSH_TIMEOUT_MS, NotSignedIn } from './index'
 import { AccountApi, REFRESH_TIMEOUT_MS, type AccountFetch } from './service'
-import { accountFile, readAccount, writeAccount, type StoredAccount } from './store'
+import {
+  accountFile,
+  readAccount,
+  withAccountRefreshLock,
+  writeAccount,
+  type StoredAccount,
+} from './store'
 
 let writeHook: ((path: string, stored: StoredAccount) => Promise<void>) | null = null
 
@@ -696,6 +704,70 @@ describe('Account refresh locking, retry, persistence, and error handling', () =
     expect(result?.token).toBe('access-3')
     expect(sentTokens).toEqual(['refresh-1', 'refresh-2'])
     expect((await readAccount(file, () => {}))?.token).toBe('refresh-3')
+  })
+
+  it('keeps a live process in exclusive control after the refresh wait expires', async () => {
+    const lock = `${file}.refresh.lock`
+    const holder = spawn(
+      process.execPath,
+      [
+        '-e',
+        `
+      require('node:fs').writeFileSync(process.argv[1], JSON.stringify({
+        pid: process.pid, owner: 'holder', createdAt: Date.now()
+      }), {flag: 'wx'})
+      process.stdout.write('ready')
+      process.stdin.resume()
+    `,
+        lock,
+      ],
+      { windowsHide: true },
+    )
+    const closed = once(holder, 'close')
+    const work = vi.fn(async () => 'acquired')
+    try {
+      await Promise.race([
+        once(holder.stdout, 'data'),
+        closed.then(() => {
+          throw new Error('lock holder exited')
+        }),
+      ])
+      const probe = vi.spyOn(process, 'kill')
+      const start = Date.now()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+      const pending = withAccountRefreshLock(file, work)
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledWith(holder.pid, 0))
+      clock.mockReturnValue(start + 35_000)
+      await expect(pending).rejects.toMatchObject({ code: 'EBUSY' })
+      // Even a wall clock jump past the corrupt-lock grace period cannot evict a live owner.
+      clock.mockReturnValue(start + 200_000)
+      probe.mockClear()
+      const retry = withAccountRefreshLock(file, work)
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledWith(holder.pid, 0))
+      clock.mockReturnValue(start + 235_000)
+      await expect(retry).rejects.toMatchObject({ code: 'EBUSY' })
+      expect(work).not.toHaveBeenCalled()
+      expect(JSON.parse(await readFile(lock, 'utf8'))).toMatchObject({
+        pid: holder.pid,
+        owner: 'holder',
+      })
+    } finally {
+      vi.restoreAllMocks()
+      holder.stdin.end()
+      await closed
+    }
+    // A dead holder can be reclaimed without waiting for the stale timeout.
+    await expect(withAccountRefreshLock(file, work)).resolves.toBe('acquired')
+    expect(work).toHaveBeenCalledOnce()
+  })
+
+  it('surfaces lock directory errors without entering the refresh callback', async () => {
+    const work = vi.fn(async () => 'unexpected')
+    await expect(
+      withAccountRefreshLock(join(file, 'child', 'account.json'), work),
+    ).rejects.toHaveProperty('code')
+    expect(work).not.toHaveBeenCalled()
+    await expect(withAccountRefreshLock(file, async () => 'later')).resolves.toBe('later')
   })
 
   it('serializes concurrent refreshes across two Account instances sharing the same file without reusing a token (#6041)', async () => {

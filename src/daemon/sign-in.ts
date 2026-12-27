@@ -13,6 +13,7 @@ import {
   type ReportUpload,
 } from '../host-services/account/service'
 import {
+  AccountRefreshLockError,
   openToken,
   peekAccount,
   readAccount,
@@ -150,7 +151,12 @@ export class DaemonSignIn {
           if (cancelled) break
         }
         if (!this.pendingPersist) return true
-        await this.flushPendingPersist(false)
+        try {
+          await this.flushPendingPersist(false)
+        } catch (error) {
+          if (!(error instanceof AccountRefreshLockError)) throw error
+          this.warn(error.message)
+        }
         if (!this.pendingPersist) return true
         if (cancelled || !hasTimeout || delays.length === 0) break
         const delay = delays[Math.min(attempt, delays.length - 1)]!

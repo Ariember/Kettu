@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'n
 import { DatabaseSync } from 'node:sqlite'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Platform } from '@shared/platform'
 import { t } from '../i18n'
 import { canonicalPath } from '../paths'
@@ -19,6 +19,22 @@ import {
   stuckMessage,
   workFolder,
 } from './move'
+
+const fault = vi.hoisted(() => ({ file: '' }))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readFile: (...args: Parameters<typeof actual.readFile>) => {
+      if (args[0] === fault.file) {
+        fault.file = ''
+        return Promise.reject(Object.assign(new Error('read failed'), { code: 'EIO' }))
+      }
+      return actual.readFile(...args)
+    },
+  }
+})
 
 const platform = process.platform as Platform
 let root: string
@@ -184,6 +200,36 @@ describe('resumeMove', () => {
     expect(await resumeMove(data, { platform })).toBeNull()
     expect(await snapshot()).toEqual(before)
   })
+
+  it('keeps a pending request after a transient read error and runs it on retry', async () => {
+    await request()
+    const file = state('project-move-request.json')
+    const before = await readFile(file, 'utf8')
+    fault.file = file
+    const error = await resumeMove(data, { platform }).catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(StuckError)
+    expect(stuckMessage(error as StuckError)).toContain('EIO')
+    expect(await readFile(file, 'utf8')).toBe(before)
+    expect(await resumeMove(data, { platform })).toMatchObject({ id: 'move-1', ok: true })
+  })
+
+  it.each(['{ broken', '{"id":"missing-fields"}'])(
+    'reports and preserves a malformed request (%s)',
+    async (text) => {
+      const file = state('project-move-request.json')
+      await writeFile(file, text)
+      const log = vi.fn()
+      expect(await resumeMove(data, { platform, log })).toBeNull()
+      const backup = (await readdir(state(''))).find((name) =>
+        name.startsWith('project-move-request.json.corrupt-'),
+      )
+      expect(backup).toBeDefined()
+      expect(await readFile(state(backup!), 'utf8')).toBe(text)
+      expect(log).toHaveBeenCalledWith('error', expect.stringContaining(backup!))
+      expect(await resumeMove(data, { platform, log })).toBeNull()
+      expect(log).toHaveBeenCalledOnce()
+    },
+  )
 
   it('moves everything stored by the path, and nothing else', async () => {
     await request()

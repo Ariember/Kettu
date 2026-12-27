@@ -200,34 +200,44 @@ function refreshLockKey(path: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-function isPidRunning(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
+export class AccountRefreshLockError extends Error {
+  constructor(readonly code: string) {
+    super(
+      code === 'EBUSY'
+        ? 'Account refresh is busy. Try again shortly.'
+        : `Could not lock the account for refresh (${code}).`,
+    )
   }
 }
 
 async function isStaleRefreshLock(lockPath: string): Promise<boolean> {
   try {
     const raw = await readFile(lockPath, 'utf8')
-    const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown }
-    if (typeof parsed.pid === 'number' && parsed.pid !== process.pid && !isPidRunning(parsed.pid)) {
-      return true
+    let record: { pid?: unknown } | null
+    try {
+      record = JSON.parse(raw)
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      record = null
     }
-    if (
-      typeof parsed.createdAt === 'number' &&
-      Date.now() - parsed.createdAt >= REFRESH_LOCK_STALE_MS
-    ) {
-      return true
+    const pid = record?.pid
+    if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) {
+      // A live holder may be retrying a refresh, even after a wall clock jump.
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'EPERM') return false
+        if (code === 'ESRCH') return true
+        throw error
+      }
     }
-    return false
-  } catch {
-    const info = await stat(lockPath).catch(() => null)
-    if (!info) return true
-    return Date.now() - info.mtimeMs >= REFRESH_LOCK_STALE_MS
+    // Allow the holder to finish writing a newly created lock file.
+    return Date.now() - (await stat(lockPath)).mtimeMs >= REFRESH_LOCK_STALE_MS
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
   }
 }
 
@@ -238,16 +248,34 @@ function sleepUnref(ms: number): Promise<void> {
   })
 }
 
-async function acquireRefreshLockFile(lockPath: string, owner: string): Promise<boolean> {
-  const deadline = Date.now() + REFRESH_LOCK_WAIT_MS
-  try {
-    await mkdir(dirname(lockPath), { recursive: true })
-  } catch {
-    return false
-  }
+async function acquireRefreshLockFile(
+  lockPath: string,
+  owner: string,
+  deadline: number,
+): Promise<void> {
   for (;;) {
+    let handle
     try {
-      const handle = await open(lockPath, 'wx', FILE_MODE)
+      handle = await open(lockPath, 'wx', FILE_MODE)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (Date.now() >= deadline) throw new AccountRefreshLockError('EBUSY')
+      if (await isStaleRefreshLock(lockPath)) {
+        // Serialize reclaimers and recheck under the guard so a second waiter cannot
+        // unlink the first waiter's newly acquired lock. A crashed reclaimer is a lock too.
+        const guard = `${lockPath}.reclaim`
+        await acquireRefreshLockFile(guard, owner, deadline)
+        try {
+          if (await isStaleRefreshLock(lockPath)) await rm(lockPath, { force: true })
+        } finally {
+          await releaseRefreshLockFile(guard, owner)
+        }
+      } else {
+        await sleepUnref(REFRESH_LOCK_RETRY_MS)
+      }
+      continue
+    }
+    try {
       try {
         await handle.writeFile(
           JSON.stringify({ pid: process.pid, owner, createdAt: Date.now() }),
@@ -256,29 +284,18 @@ async function acquireRefreshLockFile(lockPath: string, owner: string): Promise<
       } finally {
         await handle.close()
       }
-      return true
+      return
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'EEXIST') return false
-      if (await isStaleRefreshLock(lockPath)) {
-        await rm(lockPath, { force: true }).catch(() => undefined)
-        continue
-      }
-      if (Date.now() >= deadline) return false
-      await sleepUnref(REFRESH_LOCK_RETRY_MS)
+      await rm(lockPath, { force: true })
+      throw error
     }
   }
 }
 
 async function releaseRefreshLockFile(lockPath: string, owner: string): Promise<void> {
-  try {
-    const raw = await readFile(lockPath, 'utf8')
-    const parsed = JSON.parse(raw) as { owner?: unknown }
-    if (parsed.owner !== owner) return
-  } catch {
-    return
-  }
-  await rm(lockPath, { force: true }).catch(() => undefined)
+  const raw = await readFile(lockPath, 'utf8')
+  const parsed = JSON.parse(raw) as { owner?: unknown }
+  if (parsed.owner === owner) await rm(lockPath, { force: true })
 }
 
 /**
@@ -297,12 +314,19 @@ export async function withAccountRefreshLock<T>(path: string, work: () => Promis
   await previous
   const lockPath = `${path}.refresh.lock`
   const owner = randomUUID()
-  let acquiredFile = false
   try {
-    acquiredFile = await acquireRefreshLockFile(lockPath, owner)
-    return await work()
+    try {
+      await mkdir(dirname(lockPath), { recursive: true })
+      await acquireRefreshLockFile(lockPath, owner, Date.now() + REFRESH_LOCK_WAIT_MS)
+    } catch (error) {
+      throw new AccountRefreshLockError((error as NodeJS.ErrnoException).code ?? 'EIO')
+    }
+    try {
+      return await work()
+    } finally {
+      await releaseRefreshLockFile(lockPath, owner)
+    }
   } finally {
-    if (acquiredFile) await releaseRefreshLockFile(lockPath, owner)
     release()
     if (inProcessRefreshLocks.get(key) === queued) inProcessRefreshLocks.delete(key)
   }

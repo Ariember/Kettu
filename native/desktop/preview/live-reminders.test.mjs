@@ -72,6 +72,8 @@ export async function verifyLiveReminders(
           case 'reminders.list': {
             if (failList) throw new Error(`db leak: ${SECRET}`)
             return {
+              versionedCancel: true,
+              nextCursor: null,
               reminders: [
                 ...store.values(),
                 // Malformed reminder must be filtered out safely.
@@ -102,6 +104,13 @@ export async function verifyLiveReminders(
               (item) => item.sessionId === params.sessionId && item.status === 'pending',
             )
             if (!existing) return { cancelled: null }
+            if (params.id !== existing.id || params.updatedAt !== existing.updatedAt) {
+              throw makePortError(PortRequestError, {
+                code: 'conflict',
+                message: 'Changed',
+                data: { reason: 'reminder_changed', reminder: existing },
+              })
+            }
             store.delete(existing.id)
             return { cancelled: { id: existing.id, updatedAt: existing.updatedAt + 1 } }
           }
@@ -159,7 +168,56 @@ export async function verifyLiveReminders(
   assert.equal(listed.action, 'list')
   assert.equal(listed.supported, true)
   assert.equal(listed.reminders.length, 3)
-  assert.deepEqual(calls.at(-1), ['reminders.list', {}])
+  assert.deepEqual(calls.at(-1), ['reminders.list', { cursor: null }])
+  const many = Array.from({ length: 501 }, (_, i) =>
+    makeReminder({
+      id: `r-${i}`,
+      sessionId: `s-${i}`,
+    }),
+  )
+  const pages = new RemindersService({
+    port: {
+      async request(method, { cursor }) {
+        assert.equal(method, 'reminders.list')
+        if (cursor === null) return { reminders: many.slice(0, 500), nextCursor: 'page2' }
+        assert.equal(cursor, 'page2')
+        return { reminders: many.slice(500), nextCursor: null }
+      },
+    },
+  })
+  const readPages = async (reader) => {
+    const first = await reader.handle(0, 1, { action: 'list' })
+    assert.equal(first.reminders.length, 500)
+    assert.ok(first.nextCursor)
+    const second = await reader.handle(0, 2, { action: 'list', cursor: first.nextCursor })
+    assert.deepEqual(second.reminders, many.slice(500))
+    assert.equal(second.nextCursor, null)
+    await assert.rejects(reader.handle(0, 3, { action: 'list', cursor: first.nextCursor }), {
+      code: 'invalid_request',
+    })
+  }
+  await readPages(pages)
+  const legacy = new RemindersService({
+    remoteWorkspace: true,
+    port: {
+      async request(method, params) {
+        assert.equal(method, 'reminders.list')
+        if ('cursor' in params)
+          throw makePortError(PortRequestError, {
+            code: 'invalid_params',
+            message: 'no parameters',
+          })
+        return { reminders: many }
+      },
+    },
+  })
+  await readPages(legacy)
+  await assert.rejects(
+    legacy.handle(0, 4, { action: 'cancel', sessionId: 's-1', id: 'r-1', updatedAt: 5 }),
+    {
+      code: 'unsupported_version',
+    },
+  )
 
   // 2. set validates inputs, forwards expected/id/wall/note, and returns projected reminder.
   const setRes = await service.handle(0, 2, {
@@ -240,11 +298,22 @@ export async function verifyLiveReminders(
   assert.equal(changedRes.reminder.at, 1_900_000_500_000)
 
   // 4. cancel, complete, lastReply, undo (including undo reminder_handled conflict).
-  const cancelled = await service.handle(0, 6, { action: 'cancel', sessionId: 'sess-alpha' })
+  const cancel = {
+    action: 'cancel',
+    sessionId: 'sess-alpha',
+    id: 'rem-1',
+    updatedAt: makeReminder().updatedAt,
+  }
+  await assert.rejects(service.handle(0, 6, { action: 'cancel', sessionId: 'sess-alpha' }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(service.handle(0, 6, { ...cancel, updatedAt: 1 }), { code: 'conflict' })
+  assert.ok(store.has('rem-1'))
+  const cancelled = await service.handle(0, 6, cancel)
   assert.equal(cancelled.ok, true)
   assert.ok(cancelled.cancelled)
 
-  const cancelledNone = await service.handle(0, 7, { action: 'cancel', sessionId: 'sess-missing' })
+  const cancelledNone = await service.handle(0, 7, { ...cancel, sessionId: 'sess-missing' })
   assert.deepEqual(cancelledNone, { action: 'cancel', ok: true, cancelled: null })
 
   const completed = await service.handle(0, 8, {
@@ -345,6 +414,46 @@ export async function verifyLiveReminders(
   assert.equal(emitted[0].data.reminder.id, 'rem-push')
   assert.equal(emitted[0].data.reminder.status, 'due')
   assert.deepEqual(emitted[1].data, { event: 'changed', removedId: 'rem-push' })
+  service.receive({ type: 'reminder.changed', storageWarning: true })
+  assert.deepEqual(emitted[2].data, { event: 'storageWarning' })
+
+  const zone = process.env.TZ
+  try {
+    process.env.TZ = 'America/New_York'
+    for (const [wall, utc] of [
+      ['2026-03-08T09:00', '2026-03-08T13:00Z'],
+      ['2026-11-01T09:00', '2026-11-01T14:00Z'],
+    ]) {
+      await service.handle(0, 17, {
+        action: 'set',
+        sessionId: 's-dst',
+        at: Date.parse(utc) + 3600000,
+        wall,
+      })
+      assert.equal(calls.at(-1)[1].at, Date.parse(utc))
+    }
+    const kept = Date.parse('2026-11-01T06:30Z')
+    await service.handle(0, 17, {
+      action: 'set',
+      sessionId: 's-dst',
+      at: kept,
+      wall: '2026-11-01T01:30',
+      expected: { at: kept },
+    })
+    assert.equal(calls.at(-1)[1].at, kept)
+    assert.equal(calls.at(-1)[1].wall, undefined)
+    const remote = new RemindersService({ ...ctx, remoteWorkspace: true })
+    await remote.handle(0, 17, {
+      action: 'set',
+      sessionId: 's-dst',
+      at: kept,
+      wall: '2026-11-01T01:30',
+    })
+    assert.equal(calls.at(-1)[1].at, kept)
+  } finally {
+    if (zone === undefined) delete process.env.TZ
+    else process.env.TZ = zone
+  }
 
   await service.close()
   emitted.length = 0
