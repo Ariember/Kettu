@@ -5,7 +5,10 @@ use crate::{
     host::live::options::{Group, Kind, Phase, Pick},
     ui::{icon, row},
 };
-use gpui::{App, Context, Div, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, Entity, Focusable as _, ScrollHandle, Subscription, Window, div, prelude::*,
+    px,
+};
 use gpui_component::{
     Sizable as _,
     input::{Input, InputEvent, InputState},

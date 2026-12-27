@@ -850,7 +850,7 @@ fn card_surface(card: &Card, t: Theme, max_width: f32) -> Div {
         .child(
             col()
                 .min_w_0()
-                .flex_grow()
+                .flex_grow(1.)
                 .overflow_hidden()
                 .gap(px(3.))
                 .child(div().min_w_0().line_clamp(2).child(card.title.clone()))
