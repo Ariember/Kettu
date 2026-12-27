@@ -1071,9 +1071,7 @@ impl Workbench {
                 ),
             );
         #[cfg(target_os = "macos")]
-        {
-            page = page.child(system(self, cx));
-        }
+        let page = page.child(system(self, cx));
         page.child(retry(self, cx))
             .child(computer(self, cx))
             .child(group_head(
