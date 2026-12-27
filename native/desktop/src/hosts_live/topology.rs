@@ -1,12 +1,14 @@
 //! Interactive network topology state, overlay lifecycle, and host/device actions.
 pub(crate) mod graph;
 pub(crate) mod inspector;
+mod layout;
 pub(crate) mod model;
 pub(crate) mod overlay;
 
 use std::collections::HashMap;
 
-use gpui::{Context, Div, FocusHandle, Window};
+use gpui::{AppContext as _, Context, Div, Entity, FocusHandle, Subscription, Window};
+use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -121,6 +123,11 @@ pub(crate) struct PathToast {
     pub(crate) text: Option<String>,
 }
 
+struct RelaySearch {
+    input: Entity<InputState>,
+    _change: Subscription,
+}
+
 pub(crate) struct State {
     pub(crate) open: bool,
     pub(crate) scope: Scope,
@@ -132,6 +139,7 @@ pub(crate) struct State {
     pub(crate) unfolded_right: bool,
     pub(crate) show_all_links: bool,
     pub(crate) show_all_relays: bool,
+    relay_search: Option<RelaySearch>,
     pub(crate) dropped_devices: HashMap<String, i64>,
     pub(crate) last_topology: Option<Topology>,
     pub(crate) toast: Option<PathToast>,
@@ -154,6 +162,7 @@ impl Default for State {
             unfolded_right: false,
             show_all_links: false,
             show_all_relays: false,
+            relay_search: None,
             dropped_devices: HashMap::new(),
             last_topology: None,
             toast: None,
@@ -169,10 +178,17 @@ impl State {
     pub(crate) fn select(&mut self, id: Option<String>, center: Option<&str>) {
         self.selected = id.filter(|entry| Some(entry.as_str()) != center);
         self.show_all_relays = false;
+        self.relay_search = None;
     }
 
     pub(crate) fn side_open(&self) -> bool {
         self.details || self.selected.is_some()
+    }
+
+    pub(crate) fn search_composing(&self, cx: &gpui::App) -> bool {
+        self.relay_search
+            .as_ref()
+            .is_some_and(|search| search.input.read(cx).is_composing())
     }
 
     pub(crate) fn zoom_by(&mut self, delta: f32) {
@@ -323,7 +339,7 @@ impl Workbench {
             return false;
         }
         self.live_hosts.topology.open = false;
-        self.live_hosts.topology.selected = None;
+        self.live_hosts.topology.select(None, None);
         self.live_hosts.topology.details = false;
         self.live_hosts.topology.toast = None;
         self.live_hosts.topology.last_topology = None;
@@ -384,6 +400,27 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let state = &mut self.live_hosts.topology;
+        if state.open
+            && state.relay_search.is_none()
+            && state
+                .selected
+                .as_deref()
+                .and_then(model::RelayPool::from_node_id)
+                .is_some()
+        {
+            let placeholder = self.theme.setting("remote.topology.inspector.find");
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let change = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            state.relay_search = Some(RelaySearch {
+                input,
+                _change: change,
+            });
+        }
         self.render_topology_overlay(window, cx)
     }
 

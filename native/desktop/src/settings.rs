@@ -1279,7 +1279,8 @@ struct SidebarSearch<'a> {
 
 impl Workbench {
     pub(crate) fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.confirmation.is_some()
+        if self.live_hosts.topology.open
+            || self.settings.confirmation.is_some()
             || self.live_settings.agents_extra.google.is_some()
             || self.settings.agent_key.is_some()
             || self.settings.agent_dialog.is_some()
@@ -1533,6 +1534,8 @@ impl Workbench {
                     ),
             );
 
+        let topology = self.topology_overlay(window, cx);
+        let mut alert = themes::secure_dialog(|| self.settings_alert(cx));
         let dialog = row()
             .id("kettu-settings-dialog")
             .track_focus(&dialog_focus)
@@ -1654,11 +1657,10 @@ impl Workbench {
                     .border(px(0.5))
                     .border_color(t.c("shell-line-strong")),
             )
-            .children(themes::secure_dialog(|| self.settings_alert(cx)))
+            .when(topology.is_none(), |el| el.children(alert.take()))
             .children(themes::secure_dialog(|| self.sync_dialog(cx)))
             .children(self.add_computer_dialog(window, cx))
             .children(self.host_route_dialog(cx))
-            .children(self.topology_overlay(window, cx))
             .children(self.workspace_dialog(cx))
             .children(self.computer_files_dialog(window, cx))
             .when(
@@ -1688,11 +1690,46 @@ impl Workbench {
                 self.report_dialog(layout.width, layout.height, cx)
             }))
             .into_any_element();
-        crate::ui::motion::Translate {
+        let dialog = crate::ui::motion::Translate {
             offset: gpui::point(px(0.), px(-6. * (1. - dialog_in))),
             child: dialog,
         }
-        .into_any_element()
+        .into_any_element();
+        let Some(topology) = topology else {
+            return dialog;
+        };
+        // The graph spans the workbench. A disconnect confirmation still belongs above it.
+        div()
+            .absolute()
+            .inset_0()
+            .font(self.settings.ui_font())
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let key = &ev.keystroke;
+                if key.key != "tab"
+                    || crate::keys::is_ime_preedit(key)
+                    || this.live_hosts.topology.search_composing(cx)
+                {
+                    return;
+                }
+                if !this.settings.cycle_confirmation(window, cx)
+                    && let Some(scope) = this.live_hosts.topology.focus.as_ref()
+                {
+                    if key.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    if !scope.contains_focused(window, cx) {
+                        scope.focus(window, cx);
+                    }
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
+            .child(dialog)
+            .child(topology)
+            .children(alert)
+            .into_any_element()
     }
 
     fn ensure_settings_inputs(

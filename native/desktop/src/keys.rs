@@ -590,7 +590,8 @@ impl Workbench {
                             .thread_find_input()
                             .is_some_and(|input| input.read(cx).is_composing())))
                 || (self.overlay == Some(Overlay::Settings)
-                    && self.settings.is_composing(window, cx))
+                    && (self.settings.is_composing(window, cx)
+                        || self.live_hosts.topology.search_composing(cx)))
             {
                 return;
             }
@@ -651,6 +652,8 @@ impl Workbench {
                     || self.close_sync_dialog(window, cx)
                     || self.close_workspace_dialogs(window, cx)
                     || self.cancel_workspace_rename(window, cx)
+                    || (self.live_hosts.topology.open
+                        && self.settings.close_confirmation(window, cx))
                     || self.close_topology_overlay(window, cx)
                     || self.close_add_computer(window, cx)
                     || self.escape_relay_editor(window, cx)

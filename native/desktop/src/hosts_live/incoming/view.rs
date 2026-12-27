@@ -899,7 +899,7 @@ impl Workbench {
             .map_or(0, |hosts| hosts.hosts.len());
         let mut section = col().w_full().min_w_0();
         if should_show_topology_card(s.enabled, s.devices.len(), outbound_hosts) {
-            section = section.child(self.render_topology_card(s, cx));
+            section = section.child(self.render_topology_card(window, cx));
         }
         section = section.child(render_identity(self, s, cx));
         if let Some(code) = &state.last_error {

@@ -1,16 +1,19 @@
 //! Topology details sidebar mirroring upstream `topology-inspector.tsx` and
 //! `topology-disconnect.tsx`: Overview, EndInspector, PoolInspector, RelayInspector.
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, uniform_list};
 
 use crate::{
     Workbench,
+    catalog::widgets::kettu_input,
     hosts_live::{
         incoming::{device_platform_icon, now_unix_ms},
         platform_icon,
-        view::{PillTone, button, danger_btn, ghost_btn, secondary_btn, status_pill},
+        view::{
+            PillTone, activate_button, button, danger_btn, ghost_btn, secondary_btn, status_pill,
+        },
     },
     settings::controls::switch_btn,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 use super::{
@@ -25,24 +28,16 @@ use super::{
 
 const LINKS_SHOWN: usize = 8;
 const RELAYS_SHOWN: usize = 10;
+const RELAY_VIEWPORT_ROWS: usize = 12;
 
 fn swatch(t: Theme, kind: PathKind, dashed: bool) -> Div {
-    if dashed {
-        div()
-            .w(px(12.))
-            .h(px(2.))
-            .flex_shrink_0()
-            .border_t(px(2.))
-            .border_dashed()
-            .border_color(t.c(kind.token()))
-    } else {
-        div()
-            .w(px(12.))
-            .h(px(3.))
-            .flex_shrink_0()
-            .rounded(px(2.))
-            .bg(t.c(kind.token()))
-    }
+    let stroke = || div().h(px(2.5)).rounded_full().bg(t.c(kind.token()));
+    row()
+        .w(px(18.))
+        .flex_shrink_0()
+        .justify_between()
+        .when(dashed, |d| d.children((0..3).map(|_| stroke().w(px(4.)))))
+        .when(!dashed, |d| d.child(stroke().w_full()))
 }
 
 fn note(t: Theme, text: impl Into<SharedString>) -> Div {
@@ -96,7 +91,11 @@ fn idle_pool_text(t: Theme, relays: &[&TopoRelay]) -> String {
     if relays.iter().all(|r| r.state == RelayState::Down) {
         return t.setting("remote.topology.relayState.down").to_owned();
     }
-    let fastest = relays.iter().filter_map(|r| r.rtt).min();
+    let fastest = relays
+        .iter()
+        .filter(|r| r.state != RelayState::Down)
+        .filter_map(|r| r.rtt)
+        .min();
     let standby = t.setting("remote.topology.relayState.standby");
     match fastest {
         None => standby.to_owned(),
@@ -110,6 +109,76 @@ fn idle_pool_text(t: Theme, relays: &[&TopoRelay]) -> String {
             format!("{standby} · {suffix}")
         }
     }
+}
+
+fn filter_relays(relays: &mut Vec<&TopoRelay>, query: &str) {
+    let query = query.trim().to_lowercase();
+    if !query.is_empty() {
+        relays.retain(|relay| relay.name.to_lowercase().contains(&query));
+    }
+    relays.sort_by_key(|r| (r.state == RelayState::Down, r.rtt.is_none(), r.rtt, &r.name));
+}
+
+fn relay_rows(t: Theme, relays: &[&TopoRelay], in_use: bool, cx: &mut Context<Workbench>) -> Div {
+    let prefix = if in_use {
+        "topo-pool-used"
+    } else {
+        "topo-pool-idle"
+    };
+    let height = (t.ui + 13.).max(26.);
+    let render = move |idx: usize, relay: &TopoRelay, cx: &mut Context<Workbench>| {
+        let id = relay.id.clone();
+        let action = activate_button(t, (prefix, idx), &relay.name, cx, move |app, _, cx| {
+            app.live_hosts.topology.select(Some(id.clone()), None);
+            cx.notify();
+        })
+        .w_full()
+        .h(px(height))
+        .px(px(8.))
+        .gap(px(8.))
+        .rounded(px(7.))
+        .hover(|d| d.bg(t.c("shell-hover")))
+        .child(swatch(t, relay.pool.path_kind(), !in_use))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(t.ui - 0.5))
+                .text_color(t.c("shell-ink"))
+                .child(SharedString::from(relay.name.clone())),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(t.ui - 1.5))
+                .text_color(if relay.state == RelayState::Down {
+                    t.c("topo-fail")
+                } else {
+                    t.c("shell-muted")
+                })
+                .child(SharedString::from(relay_state_text(t, relay))),
+        );
+        test_target(row().w_full(), &format!("{prefix}-{idx}")).child(action)
+    };
+    let rows = col().mx(px(-8.));
+    if relays.len() <= RELAY_VIEWPORT_ROWS {
+        return rows.children(relays.iter().enumerate().map(|(i, r)| render(i, r, cx)));
+    }
+    let entries: Vec<_> = relays.iter().copied().cloned().collect();
+    rows.child(
+        uniform_list(
+            prefix,
+            entries.len(),
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|idx| render(idx, &entries[idx], cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .h(px(height * RELAY_VIEWPORT_ROWS as f32))
+        .w_full(),
+    )
 }
 
 fn direction_label(t: Theme, topology: &Topology, link: &TopoLink) -> String {
@@ -280,8 +349,12 @@ impl Workbench {
             t.setting("remote.topology.inspector.relaySettings"),
             cx,
             |app, window, cx| app.open_topology_relay_settings(window, cx),
-        );
-        let mut relays_sec = col().gap(px(6.)).child(section_head(
+        )
+        .px_0()
+        .h(px(20.))
+        .text_size(px(t.ui - 1.5))
+        .text_color(t.c("control-on"));
+        let mut relays_sec = col().gap(px(3.)).child(section_head(
             t,
             t.setting("remote.topology.inspector.relays"),
             Some(relay_settings_btn.into_any_element()),
@@ -310,46 +383,54 @@ impl Workbench {
                 .setting(count_key)
                 .replace("{{count}}", &pool_relays.len().to_string());
             let pool_id = pool.node_id().to_owned();
-            relays_sec = relays_sec.child(
-                button(t, ("topo-insp-pool", idx), pool.title(t))
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(7.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .hover(|d| d.bg(t.c("shell-hover")))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.live_hosts.topology.select(Some(pool_id.clone()), None);
-                        cx.notify();
-                    }))
-                    .child(swatch(t, pool.path_kind(), active_node.is_none()))
+            let pool_button = activate_button(
+                t,
+                ("topo-insp-pool", idx),
+                pool.title(t),
+                cx,
+                move |app, _, cx| {
+                    app.live_hosts.topology.select(Some(pool_id.clone()), None);
+                    cx.notify();
+                },
+            )
+            .w_full()
+            .px(px(8.))
+            .py(px(3.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .hover(|d| d.bg(t.c("shell-hover")))
+            .child(swatch(t, pool.path_kind(), active_node.is_none()))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(t.ui - 0.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-strong"))
-                                    .child(pool.title(t)),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(t.ui - 2.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(SharedString::from(sub)),
-                            ),
+                        div()
+                            .truncate()
+                            .text_size(px(t.ui - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-strong"))
+                            .child(pool.title(t)),
                     )
                     .child(
                         div()
-                            .text_size(px(t.ui - 1.5))
+                            .truncate()
+                            .text_size(px(t.ui - 2.))
                             .text_color(t.c("shell-muted"))
-                            .child(SharedString::from(count_str)),
-                    )
-                    .child(icon("ArrowRight01Icon", 14., t.c("shell-faint"))),
+                            .child(SharedString::from(sub)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(count_str)),
+            )
+            .child(icon("ArrowRight01Icon", 12., t.c("shell-muted")));
+            relays_sec = relays_sec.child(
+                test_target(row(), &format!("topo-insp-pool-{idx}"))
+                    .mx(px(-8.))
+                    .child(pool_button),
             );
         }
         if !any_pool {
@@ -363,9 +444,7 @@ impl Workbench {
         let standby_row = row()
             .w_full()
             .justify_between()
-            .py(px(6.))
-            .border_t(px(0.5))
-            .border_color(t.c("border-subtle"))
+            .py(px(3.))
             .child(
                 div()
                     .text_size(px(t.ui - 0.5))
@@ -373,18 +452,20 @@ impl Workbench {
                     .child(t.setting("remote.topology.showStandby")),
             )
             .child(
-                switch_btn(
-                    t,
-                    "topo-show-standby",
-                    standby_on,
-                    false,
-                    cx,
-                    move |app, _, cx| {
-                        app.live_hosts.topology.show_standby = !standby_on;
-                        cx.notify();
-                    },
-                )
-                .aria_label(t.setting("remote.topology.showStandby")),
+                test_target(row(), "topo-show-standby").child(
+                    switch_btn(
+                        t,
+                        "topo-show-standby",
+                        standby_on,
+                        false,
+                        cx,
+                        move |app, _, cx| {
+                            app.live_hosts.topology.show_standby = !standby_on;
+                            cx.notify();
+                        },
+                    )
+                    .aria_label(t.setting("remote.topology.showStandby")),
+                ),
             );
 
         let test_btn = secondary_btn(
@@ -397,7 +478,7 @@ impl Workbench {
         );
 
         col()
-            .gap(px(14.))
+            .gap(px(16.))
             .child(links_sec)
             .child(relays_sec)
             .child(standby_row)
@@ -418,7 +499,7 @@ impl Workbench {
             t.setting("remote.topology.allDetails"),
             cx,
             |app, _, cx| {
-                app.live_hosts.topology.selected = None;
+                app.live_hosts.topology.select(None, None);
                 app.live_hosts.topology.details = true;
                 cx.notify();
             },
@@ -972,75 +1053,60 @@ impl Workbench {
         let state = &self.live_hosts.topology;
         let mut relays: Vec<&TopoRelay> =
             topology.relays.iter().filter(|r| r.pool == pool).collect();
-        relays.sort_by(|a, b| {
-            a.rtt
-                .unwrap_or(u32::MAX)
-                .cmp(&b.rtt.unwrap_or(u32::MAX))
-                .then_with(|| a.name.cmp(&b.name))
+        let total = relays.len();
+        let search = state.relay_search.as_ref().map(|search| &search.input);
+        let query = search
+            .map(|input| input.read(cx).value())
+            .unwrap_or_default();
+        let filtering = !query.trim().is_empty();
+        filter_relays(&mut relays, &query);
+        let matched = relays.len();
+        let (used, idle): (Vec<_>, Vec<_>) = relays.into_iter().partition(|r| {
+            topology
+                .links
+                .iter()
+                .any(|link| link.relay_id.as_deref() == Some(r.id.as_str()))
         });
-        let used: Vec<&TopoRelay> = relays
-            .iter()
-            .copied()
-            .filter(|r| {
-                topology
-                    .links
-                    .iter()
-                    .any(|l| l.relay_id.as_deref() == Some(r.id.as_str()))
-            })
-            .collect();
-        let idle: Vec<&TopoRelay> = relays
-            .iter()
-            .copied()
-            .filter(|r| {
-                !topology
-                    .links
-                    .iter()
-                    .any(|l| l.relay_id.as_deref() == Some(r.id.as_str()))
-            })
-            .collect();
-        let shown_idle = if state.show_all_relays {
-            &idle[..]
-        } else {
-            &idle[..idle.len().min(RELAYS_SHOWN)]
-        };
 
-        let back = ghost_btn(
-            t,
-            "topo-insp-back-pool",
-            t.setting("remote.topology.allDetails"),
-            cx,
-            |app, _, cx| {
-                app.live_hosts.topology.selected = None;
-                app.live_hosts.topology.details = true;
-                cx.notify();
-            },
-        );
-        let count_key = if !t.zh && relays.len() == 1 {
+        let back_label = t.setting("remote.topology.allDetails");
+        let back = activate_button(t, "topo-insp-back-pool", back_label, cx, |app, _, cx| {
+            app.live_hosts.topology.select(None, None);
+            app.live_hosts.topology.details = true;
+            cx.notify();
+        })
+        .h(px(20.))
+        .gap(px(4.))
+        .text_size(px(t.ui - 1.))
+        .text_color(t.c("shell-muted"))
+        .hover(|d| d.text_color(t.c("shell-strong")))
+        .child(icon("ArrowLeft01Icon", 12., t.c("shell-muted")))
+        .child(back_label);
+        let count_key = if !t.zh && total == 1 {
             "remote.topology.meta.relays_one"
         } else {
             "remote.topology.meta.relays_other"
         };
         let count_sub = t
             .setting(count_key)
-            .replace("{{count}}", &relays.len().to_string());
+            .replace("{{count}}", &total.to_string());
         let icon_name = if pool == RelayPool::Own {
             "ServerStack01Icon"
         } else {
             "CloudServerIcon"
         };
         let mut out = col()
-            .gap(px(12.))
-            .child(row().child(back))
+            .gap(px(16.))
+            .child(test_target(row(), "topo-insp-back-pool").child(back))
             .child(
                 row()
                     .gap(px(10.))
                     .child(
                         row()
-                            .size(px(32.))
+                            .size(px(38.))
                             .justify_center()
-                            .rounded(px(8.))
-                            .bg(t.c(pool.path_kind().token()).opacity(0.14))
-                            .child(icon(icon_name, 17., t.c(pool.path_kind().token()))),
+                            .rounded(px(10.))
+                            .bg(t.c(pool.path_kind().token()).opacity(0.12))
+                            .child(icon(icon_name, 19., t.c(pool.path_kind().token()))),
                     )
                     .child(
                         col()
@@ -1049,14 +1115,14 @@ impl Workbench {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(t.ui + 0.5))
+                                    .text_size(px(t.ui + 2.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.c("shell-strong"))
                                     .child(pool.title(t)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(t.ui - 1.5))
+                                    .text_size(px(t.ui - 1.))
                                     .text_color(t.c("shell-muted"))
                                     .child(SharedString::from(count_sub)),
                             ),
@@ -1064,90 +1130,89 @@ impl Workbench {
             )
             .child(note(t, pool.rule(t)));
 
-        let relay_row = |idx: usize,
-                         prefix: &'static str,
-                         r: &TopoRelay,
-                         in_use: bool,
-                         cx: &mut Context<Self>| {
-            let rid = r.id.clone();
-            let state_text = relay_state_text(t, r);
-            button(t, (prefix, idx), &r.name)
-                .w_full()
-                .px(px(8.))
-                .py(px(6.))
-                .gap(px(8.))
-                .rounded(px(7.))
-                .hover(|d| d.bg(t.c("shell-hover")))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.live_hosts.topology.select(Some(rid.clone()), None);
-                    cx.notify();
-                }))
-                .child(swatch(t, pool.path_kind(), !in_use))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(t.ui - 0.5))
-                        .text_color(t.c("shell-strong"))
-                        .child(SharedString::from(r.name.clone())),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.ui - 1.5))
-                        .text_color(if r.state == RelayState::Down {
-                            t.c("topo-fail")
-                        } else {
-                            t.c("shell-muted")
-                        })
-                        .child(SharedString::from(state_text)),
-                )
-        };
+        if let Some(input) = search
+            && (total > RELAYS_SHOWN || !query.is_empty())
+        {
+            out = out.child(
+                test_target(div(), "topo-pool-search").child(
+                    kettu_input(input, Some("Search01Icon"), true, 30., t)
+                        .id("topo-pool-search")
+                        .w_full()
+                        .in_focus(|d| d.border_color(t.c("focus-ring-color"))),
+                ),
+            );
+        }
+
+        if filtering {
+            if matched == 0 {
+                out = out.child(
+                    test_target(div(), "topo-pool-none-found")
+                        .child(note(t, t.setting("remote.topology.inspector.noneFound"))),
+                );
+            } else {
+                let key = if !t.zh && matched == 1 {
+                    "remote.topology.inspector.found_one"
+                } else {
+                    "remote.topology.inspector.found_other"
+                };
+                let label = t.setting(key).replace("{{count}}", &matched.to_string());
+                out = out.child(note(t, label));
+            }
+        }
 
         if !used.is_empty() {
-            let mut sec = col().gap(px(4.)).child(section_head(
-                t,
-                t.setting("remote.topology.inspector.inUse"),
-                None,
-            ));
-            for (idx, r) in used.iter().enumerate() {
-                sec = sec.child(relay_row(idx, "topo-pool-used", r, true, cx));
-            }
-            out = out.child(sec);
+            out = out.child(
+                col()
+                    .gap(px(4.))
+                    .child(section_head(
+                        t,
+                        t.setting("remote.topology.inspector.inUse"),
+                        None,
+                    ))
+                    .child(relay_rows(t, &used, true, cx)),
+            );
         }
         if !idle.is_empty() {
-            let title = if shown_idle.len() < idle.len() {
-                let key = if !t.zh && shown_idle.len() == 1 {
-                    "remote.topology.inspector.fastestOnes_one"
-                } else {
-                    "remote.topology.inspector.fastestOnes_other"
-                };
-                t.setting(key)
-                    .replace("{{count}}", &shown_idle.len().to_string())
+            let collapsed = !filtering && !state.show_all_relays && idle.len() > RELAYS_SHOWN;
+            let (title, shown) = if collapsed {
+                (
+                    t.setting("remote.topology.inspector.fastestOnes_other")
+                        .replace("{{count}}", &RELAYS_SHOWN.to_string()),
+                    &idle[..RELAYS_SHOWN],
+                )
             } else {
-                t.setting("remote.topology.inspector.standby").to_owned()
+                (
+                    t.setting("remote.topology.inspector.standby").to_owned(),
+                    idle.as_slice(),
+                )
             };
-            let mut sec = col().gap(px(4.)).child(section_head(t, &title, None));
-            for (idx, r) in shown_idle.iter().enumerate() {
-                sec = sec.child(relay_row(idx, "topo-pool-idle", r, false, cx));
-            }
-            if shown_idle.len() < idle.len() {
-                let key = if !t.zh && idle.len() == 1 {
-                    "remote.topology.inspector.allRelays_one"
-                } else {
-                    "remote.topology.inspector.allRelays_other"
-                };
-                let label = t.setting(key).replace("{{count}}", &idle.len().to_string());
-                sec = sec.child(ghost_btn(
-                    t,
-                    "topo-pool-all-relays",
-                    &label,
-                    cx,
-                    |app, _, cx| {
+            let mut sec = col()
+                .gap(px(4.))
+                .child(section_head(t, &title, None))
+                .child(relay_rows(t, shown, false, cx));
+            if collapsed {
+                let label = t
+                    .setting("remote.topology.inspector.allRelays_other")
+                    .replace("{{count}}", &idle.len().to_string());
+                let show_all =
+                    activate_button(t, "topo-pool-all-relays", &label, cx, |app, _, cx| {
                         app.live_hosts.topology.show_all_relays = true;
                         cx.notify();
-                    },
-                ));
+                    })
+                    .w_full()
+                    .h(px(30.))
+                    .justify_center()
+                    .rounded(px(7.))
+                    .bg(t.c("bg-subtle"))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-ink"))
+                    .hover(|d| d.bg(t.c("shell-hover")))
+                    .child(SharedString::from(label));
+                sec = sec.child(
+                    test_target(row(), "topo-pool-all-relays")
+                        .mx(px(-8.))
+                        .child(show_all),
+                );
             }
             out = out.child(sec);
         }
@@ -1416,5 +1481,34 @@ impl Workbench {
                         |app, window, cx| app.open_topology_relay_settings(window, cx),
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_search_filters_by_name_and_ranks_available_measurements_first() {
+        let relay = |name: &str, rtt, state| TopoRelay {
+            id: name.into(),
+            name: name.into(),
+            pool: RelayPool::Official,
+            rtt,
+            state,
+            signed_in: Vec::new(),
+        };
+        let pool = [
+            relay("East 1", Some(2), RelayState::Down),
+            relay("East 2", None, RelayState::Connecting),
+            relay("East 3", Some(60), RelayState::Standby),
+            relay("east 4", Some(25), RelayState::Standby),
+            relay("West 1", Some(12), RelayState::Standby),
+        ];
+        let mut matches = pool.iter().collect();
+        filter_relays(&mut matches, "  EASt ");
+        assert_eq!(matches, [&pool[3], &pool[2], &pool[1], &pool[0]]);
+        filter_relays(&mut matches, "West");
+        assert!(matches.is_empty());
     }
 }

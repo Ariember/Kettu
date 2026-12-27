@@ -19,6 +19,87 @@ fn settings(zh: bool, dark: bool, width: f32, height: f32, section: SectionId) -
 }
 
 #[test]
+fn topology_expands_to_the_window_and_keeps_controls_reachable() {
+    use serde_json::json;
+    let click = |h: &mut Harness, id: &str| {
+        let rect = bounds(id).unwrap();
+        h.window.simulate_click(rect.center(), MouseButton::Left);
+        h.draw();
+    };
+    for (zh, dark, width, height) in CASES {
+        let mut h = settings(zh, dark, width, height, SectionId::Remote);
+        h.update(|app, window, cx| {
+            let mut data = crate::visual_tests::remote::hosting_snapshot();
+            data["revision"] = json!(2);
+            data["enabled"] = json!(true);
+            data["state"] = json!("listening");
+            data["devices"] = json!([{"id":"phone", "name":"Phone", "kind":"ios", "platform":"iOS", "online":false}]);
+            data["relay"]["pools"][0]["nodes"] = json!(
+                (1..=16)
+                    .map(|i| json!({"name":format!("Relay {i}"),"state":"standby","rtt":i*4}))
+                    .collect::<Vec<_>>()
+            );
+            app.receive_hosting(0, 0, Ok(data), window, cx);
+            app.flash_setting("remote-topology", cx);
+        });
+        h.draw();
+        h.window
+            .update(|_, window, cx| window.simulate_next_frame(cx));
+        h.draw();
+        let preview = bounds("topo-card-center").unwrap();
+        assert!(bounds("topo-card-left-more").unwrap().right() < preview.left());
+        click(&mut h, "topo-expand");
+        let center = bounds("topo-full-center").unwrap();
+        assert!(bounds("topo-close").unwrap().right() > px(width - 80.));
+        h.read(|app, _| {
+            let state = &app.live_hosts.topology;
+            assert!(state.open && !state.side_open() && !state.unfolded_left);
+        });
+        click(&mut h, "topo-full-left-more");
+        assert!(h.read(|app, _| app.live_hosts.topology.unfolded_left));
+        click(&mut h, "topo-full-left-more");
+        assert!(!h.read(|app, _| app.live_hosts.topology.unfolded_left));
+        click(&mut h, "topo-plus");
+        assert_eq!(h.read(|app, _| app.live_hosts.topology.zoom), 1.1);
+        click(&mut h, "topo-reset");
+        assert_eq!(bounds("topo-full-center").unwrap(), center);
+        click(&mut h, "topo-details");
+        assert!(h.read(|app, _| app.live_hosts.topology.details));
+        let shifted = bounds("topo-full-center").unwrap();
+        let zoom = bounds("topo-reset").unwrap();
+        assert!(bounds("topo-insp-pool-1").unwrap().left() > zoom.right());
+        assert!(shifted.bottom() < zoom.top());
+        if width > 1000. {
+            assert_eq!(center.center().x - shifted.center().x, px(170.));
+            assert_eq!(center.center().y, shifted.center().y);
+        }
+        click(&mut h, "topo-insp-pool-1");
+        assert!(bounds("topo-pool-all-relays").is_ok());
+        if width > 1000. {
+            click(&mut h, "topo-pool-all-relays");
+            assert!(bounds("topo-pool-idle-10").is_ok());
+        }
+        click(&mut h, "topo-pool-search");
+        h.window.simulate_input("missing");
+        h.draw();
+        assert!(bounds("topo-pool-none-found").is_ok());
+        click(&mut h, "topo-insp-back-pool");
+        assert!(h.read(|app, _| app.live_hosts.topology.selected.is_none()));
+        click(&mut h, "topo-show-standby");
+        assert!(h.read(|app, _| app.live_hosts.topology.show_standby));
+        click(&mut h, "topo-details");
+        assert_eq!(bounds("topo-full-center").unwrap(), center);
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        h.read(|app, _| {
+            assert!(!app.live_hosts.topology.open);
+            assert_eq!(app.overlay, Some(Overlay::Settings));
+        });
+        assert_eq!(bounds("topo-card-center").unwrap(), preview);
+    }
+}
+
+#[test]
 fn default_agent_can_be_restored_after_asking_each_time() {
     for (zh, dark, width, height) in CASES {
         let mut h = settings(zh, dark, width, height, SectionId::Agents);

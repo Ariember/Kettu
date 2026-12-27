@@ -511,6 +511,7 @@ impl Workbench {
             self.settings.cancel_recording();
             self.leave_settings_host(window, cx);
             self.settings.close_confirmation(window, cx);
+            self.close_topology_overlay(window, cx);
             self.close_catalog_editors(None, window, cx);
             self.live_ssh.close_page();
             self.leave_settings_archives(cx);

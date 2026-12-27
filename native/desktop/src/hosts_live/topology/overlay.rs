@@ -7,12 +7,12 @@ use crate::{
     Workbench,
     hosts_live::view::{button, secondary_btn},
     settings::controls::segmented,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 use super::{
     Scope,
-    graph::render_topology_legend,
+    graph::{live_badge, render_topology_legend},
     model::{EndKind, Topology},
 };
 
@@ -83,7 +83,7 @@ fn summary_text(t: Theme, topology: &Topology, scope: Scope) -> String {
 impl Workbench {
     pub(super) fn render_topology_overlay(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let state = &self.live_hosts.topology;
@@ -92,7 +92,14 @@ impl Workbench {
         }
         let focus = state.focus.as_ref()?;
         let t = self.theme;
-        let narrow = self.settings.narrow_page;
+        let viewport = window.viewport_size();
+        let width = viewport.width.as_f32();
+        let height = viewport.height.as_f32();
+        let narrow = width < 840.;
+        let margin = if narrow { 10. } else { 24. };
+        let top = crate::layout::TITLE_ROW + 8.;
+        let sheet_w = width - 2. * margin - 2.;
+        let sheet_h = height - top - margin - 2.;
         let topology = self.current_topology(state.scope);
         let side_open = state.side_open();
         let has_others = self
@@ -121,7 +128,7 @@ impl Workbench {
                     } else {
                         Scope::Local
                     };
-                    app.live_hosts.topology.selected = None;
+                    app.live_hosts.topology.select(None, None);
                     app.live_hosts.topology.last_topology = None;
                     app.sync_fleet_topology(cx);
                     cx.notify();
@@ -141,7 +148,7 @@ impl Workbench {
             cx,
             move |app, _, cx| {
                 app.live_hosts.topology.details = !side_open;
-                app.live_hosts.topology.selected = None;
+                app.live_hosts.topology.select(None, None);
                 cx.notify();
             },
         );
@@ -157,60 +164,65 @@ impl Workbench {
             .child(icon("Cancel01Icon", 16., t.c("shell-muted")));
 
         let summary = summary_text(t, &topology, state.scope);
+        let stack_header = sheet_w < 610. && scope_control.is_some();
+        let header_h = if stack_header { 90. } else { 58. };
+        let footer_h = 46.;
+        let side_w = if side_open {
+            (sheet_w - 340.).clamp(284., 340.)
+        } else {
+            0.
+        };
         let header = row()
             .w_full()
+            .flex_shrink_0()
             .min_w_0()
-            .flex_wrap()
-            .gap(px(10.))
-            .px(px(16.))
-            .py(px(12.))
+            .h(px(header_h))
+            .px(px(if narrow { 12. } else { 22. }))
+            .gap(px(12.))
             .border_b(px(0.5))
             .border_color(t.c("border-subtle"))
             .child(
-                col()
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(t.ui + 3.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("shell-strong"))
+                    .child(t.setting("remote.topology.title")),
+            )
+            .child(
+                row()
                     .flex_1()
-                    .min_w(px(180.))
-                    .gap(px(2.))
+                    .min_w_0()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .child(live_badge(t))
                     .child(
                         div()
-                            .text_size(px(t.ui + 2.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("shell-strong"))
-                            .child(t.setting("remote.topology.title")),
-                    )
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(div().size(px(6.)).rounded_full().bg(t.c("topo-direct")))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(t.ui - 1.5))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(SharedString::from(format!(
-                                        "{} · {}",
-                                        t.setting("remote.topology.live"),
-                                        summary
-                                    ))),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(format!("· {summary}")),
                     ),
             )
             .child(
                 row()
                     .gap(px(8.))
-                    .flex_wrap()
-                    .when_some(scope_control, |el, ctrl| el.child(ctrl))
-                    .child(details_btn)
-                    .child(close_btn),
+                    .when(stack_header, |r| r.flex_col())
+                    .when_some(scope_control, |r, ctrl| r.child(ctrl))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(test_target(div(), "topo-details").child(details_btn))
+                            .child(test_target(div(), "topo-close").child(close_btn)),
+                    ),
             );
 
         let graph = self.render_topology_graph(
             &topology,
-            false,
-            state.zoom,
-            state.show_standby,
-            state.selected.as_deref(),
-            narrow,
+            Some((sheet_w - side_w, sheet_h - header_h - footer_h)),
+            window,
             cx,
         );
         let mut graph_wrap = div()
@@ -221,12 +233,8 @@ impl Workbench {
             .min_h_0()
             .overflow_scroll()
             .bg(t.c("topo-canvas"))
-            .p(px(12.))
-            .flex()
-            .items_center()
-            .justify_center()
             .on_click(cx.listener(|app, _, _, cx| {
-                app.live_hosts.topology.selected = None;
+                app.live_hosts.topology.select(None, None);
                 cx.notify();
             }))
             .child(graph);
@@ -294,52 +302,12 @@ impl Workbench {
             );
         }
 
-        let main_body = if side_open {
-            let inspector = col()
-                .id("topo-overlay-inspector")
-                .overflow_y_scroll()
-                .p(px(14.))
-                .bg(t.c("shell-card"))
-                .when(narrow, |d| {
-                    d.w_full()
-                        .max_h(px(280.))
-                        .border_t(px(0.5))
-                        .border_color(t.c("border-subtle"))
-                })
-                .when(!narrow, |d| {
-                    d.w(px(340.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .border_l(px(0.5))
-                        .border_color(t.c("border-subtle"))
-                })
-                .child(self.render_topology_inspector(&topology, cx));
-            if narrow {
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(graph_wrap)
-                    .child(inspector)
-            } else {
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .items_stretch()
-                    .child(graph_wrap)
-                    .child(inspector)
-            }
-        } else {
-            col().flex_1().min_h_0().w_full().child(graph_wrap)
-        };
-
         let zoom_pct = format!("{}%", (state.zoom * 100.0).round() as i32);
         let zoom_controls = row()
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(8.))
-            .bg(t.c("bg-subtle"))
+            .bg(t.c("shell-card"))
             .border_1()
             .border_color(t.c("border-subtle"))
             .child(
@@ -354,7 +322,7 @@ impl Workbench {
                         app.live_hosts.topology.zoom_by(-0.1);
                         cx.notify();
                     }))
-                    .child("−"),
+                    .child(test_target(div(), "topo-minus").child("−")),
             )
             .child(
                 button(t, "topo-zoom-reset", &zoom_pct)
@@ -369,7 +337,7 @@ impl Workbench {
                         app.live_hosts.topology.reset_zoom();
                         cx.notify();
                     }))
-                    .child(SharedString::from(zoom_pct)),
+                    .child(test_target(div(), "topo-reset").child(SharedString::from(zoom_pct))),
             )
             .child(
                 button(t, "topo-zoom-in", t.setting("remote.topology.zoomIn"))
@@ -383,19 +351,22 @@ impl Workbench {
                         app.live_hosts.topology.zoom_by(0.1);
                         cx.notify();
                     }))
-                    .child("+"),
+                    .child(test_target(div(), "topo-plus").child("+")),
             );
 
         let footer = row()
             .w_full()
             .min_w_0()
-            .flex_wrap()
+            .flex_shrink_0()
+            .min_h(px(footer_h))
             .gap(px(10.))
             .px(px(16.))
-            .py(px(10.))
+            .py(px(8.))
             .justify_between()
             .border_t(px(0.5))
             .border_color(t.c("border-subtle"))
+            .rounded_bl(px(16.))
+            .when(!side_open, |d| d.rounded_br(px(16.)))
             .bg(t.c("shell-card"))
             .child(div().flex_1().min_w_0().child(render_topology_legend(
                 t,
@@ -404,6 +375,42 @@ impl Workbench {
             )))
             .child(zoom_controls);
 
+        let canvas_pane = col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(graph_wrap)
+            .child(footer);
+        let main_body = if side_open {
+            let inspector = col()
+                .id(SharedString::from(format!(
+                    "topo-inspector-{}",
+                    state.selected.as_deref().unwrap_or_default()
+                )))
+                .overflow_y_scroll()
+                .p(px(16.))
+                .bg(t.c("shell-card"))
+                .w(px(side_w))
+                .h_full()
+                .flex_shrink_0()
+                .rounded_br(px(16.))
+                .border_l(px(0.5))
+                .border_color(t.c("border-subtle"))
+                .child(
+                    self.render_topology_inspector(&topology, cx)
+                        .flex_shrink_0(),
+                );
+            row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_stretch()
+                .child(canvas_pane)
+                .child(inspector)
+        } else {
+            canvas_pane
+        };
+
         let sheet = col()
             .id("settings-topology-overlay")
             .role(Role::Dialog)
@@ -411,8 +418,8 @@ impl Workbench {
             .track_focus(focus)
             .w_full()
             .h_full()
-            .max_w(px(1240.))
-            .max_h(px(860.))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .rounded(px(16.))
             .bg(t.c("popover"))
             .border_1()
@@ -420,18 +427,19 @@ impl Workbench {
             .shadow(crate::ui::dialog_shadow(t))
             .overflow_hidden()
             .child(header)
-            .child(main_body)
-            .child(footer);
+            .child(main_body);
 
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .p(px(if narrow { 10. } else { 24. }))
+                .pt(px(top))
+                .px(px(margin))
+                .pb(px(margin))
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(gpui::black().opacity(if t.dark { 0.52 } else { 0.28 }))
+                .bg(gpui::black().opacity(if t.dark { 0.38 } else { 0.12 }))
                 .child(
                     div()
                         .id("settings-topology-scrim")
