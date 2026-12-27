@@ -12,7 +12,13 @@ fn files(
     width: f32,
     height: f32,
 ) -> (Harness, async_channel::Receiver<CommandLine>) {
-    let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Review".into())]);
+    let mut h = Harness::new(
+        zh,
+        dark,
+        width,
+        height,
+        vec![Message::User("Review".into())],
+    );
     let (mut host, requests) = Host::fixture();
     host.ready = true;
     h.update(|app, window, cx| {
@@ -25,7 +31,9 @@ fn files(
         );
         app.focus_file_search(window, cx);
         let index = app.file_project_index().unwrap();
-        let mut paths = (0..40).map(|i| format!("doc-{i:02}.txt")).collect::<Vec<_>>();
+        let mut paths = (0..40)
+            .map(|i| format!("doc-{i:02}.txt"))
+            .collect::<Vec<_>>();
         paths.push("sample-dir/inside.txt".into());
         app.live_files.projects.entry(index).or_default().tree = Some(
             Tree::parse(
@@ -98,6 +106,10 @@ fn tree_selection_extends_from_anchor_across_virtual_rows_without_opening_them()
         let all = selected(&h);
         assert_eq!(all.len(), 42);
         assert!(!all.contains("outside") && !all.contains("hidden.txt"));
+        key(&mut h, "shift-up");
+        let range = selected(&h);
+        assert_eq!(range.len(), 2);
+        assert!(range.contains("doc-38.txt") && range.contains("doc-39.txt"));
         assert_eq!(h.read(|app, _| app.file_tab_state().0), before);
         key(&mut h, "home");
         key(&mut h, "left");

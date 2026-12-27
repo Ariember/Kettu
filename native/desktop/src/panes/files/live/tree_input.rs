@@ -179,21 +179,22 @@ pub(super) fn key_down(
     let at = current.filter(|&i| selectable(&rows[i])).unwrap_or(first);
     let row = &rows[at];
     if all {
+        choose(ui, ws, &rows, at, false, false);
         ws.operations.selection = rows
             .iter()
             .filter(|row| selectable(row))
             .map(|row| row.entry.path.to_string())
             .collect();
-        ui.selected_path = Some(row.entry.path.to_string());
-        ws.hover.dismiss();
         return true;
     }
     let page = || {
         let state = ws.scroll.0.borrow();
         let height = state.base_handle.bounds().size.height;
-        let item = state.last_item_size.map_or(px(ROW_HEIGHT * this.theme.ui_scale()), |size| {
-            size.item.height
-        });
+        let item = state
+            .last_item_size
+            .map_or(px(ROW_HEIGHT * this.theme.ui_scale()), |size| {
+                size.item.height
+            });
         (height / item.max(px(1.))).floor().max(1.) as usize
     };
     let key = stroke.key.as_str();
@@ -206,13 +207,19 @@ pub(super) fn key_down(
                 Some(_) => at + 1,
                 None => first,
             };
+            // PageDown can land on an external link at the end of the tree.
+            // In that case stop at the last selectable file instead of stalling.
             (start..rows.len())
                 .find(|&i| selectable(&rows[i]))
+                .or_else(|| (at + 1..start).rev().find(|&i| selectable(&rows[i])))
                 .unwrap_or(at)
         }
         "up" | "pageup" => {
             let end = at.saturating_sub(if key == "pageup" { page() } else { 1 });
-            (0..=end).rev().find(|&i| selectable(&rows[i])).unwrap_or(at)
+            (0..=end)
+                .rev()
+                .find(|&i| selectable(&rows[i]))
+                .unwrap_or(at)
         }
         "left" if !row.expanded => {
             position(&rows, Some(parent_folder(&row.entry.path))).unwrap_or(at)
