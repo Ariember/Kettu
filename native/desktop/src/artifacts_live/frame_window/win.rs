@@ -1759,7 +1759,7 @@ fn pump_until_exit(
             break;
         }
         if let Some(worker) = worker.as_mut() {
-            worker.sync(state.controller.borrow().as_ref())?;
+            worker.sync_embedded(state.controller.borrow().as_ref())?;
         }
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, 200, QS_ALLINPUT);
