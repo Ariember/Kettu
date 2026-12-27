@@ -14,13 +14,13 @@ use crate::{
 use archive_undo::ArchivedUndoItem;
 use delete::{
     BatchArchiveWaves, BatchDeleteTracker, BatchRestoreTracker, DeleteDialogState, DeleteFlow,
-    DeleteReply, DeleteWorktreeChoice, InspectDeleteReply, PendingInspect, can_delete_at_once,
+    DeleteReply, DeleteRequest, DeleteWorktreeChoice, InspectDeleteReply, can_delete_at_once,
     validate_delete_reply,
 };
 use gpui::{Context, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
 #[derive(Default)]
 pub(crate) struct Archives {
@@ -117,8 +117,7 @@ enum Change {
     },
     Delete {
         remove_worktree: DeleteWorktreeChoice,
-        was_archived: bool,
-        batch: bool,
+        batch: Rc<RefCell<BatchDeleteTracker>>,
     },
 }
 
@@ -409,6 +408,12 @@ impl Session {
                         self.host_info.status,
                         Some(Status::Starting | Status::Running | Status::AwaitingPermission)
                     )));
+        if !running && self.live.is_summary_busy() {
+            return Some(t.tr(
+                "Stop background work before deleting.",
+                "请先停止后台工作再删除。",
+            ));
+        }
         running.then(|| {
             t.tr(
                 "Stop the running session before deleting.",
@@ -536,7 +541,7 @@ impl Workbench {
         } else if row.live.forking() {
             Some(t.tr("Forking session…", "正在复制会话…"))
         } else if row.live.deleting() {
-            Some(t.tr("Deleting session…", "正在删除会话…"))
+            Some(super::label("deleting", t))
         } else if row.live.changing() {
             Some(t.tr("Saving session changes…", "正在保存会话更改…"))
         } else {
@@ -559,13 +564,7 @@ impl Workbench {
             self.notice(super::label("not_found", self.theme), cx);
             return false;
         }
-        let target_id = if matches!(
-            change,
-            Change::Delete {
-                was_archived: true,
-                ..
-            }
-        ) {
+        let target_id = if row.archived && matches!(change, Change::Delete { .. }) {
             0
         } else {
             id
@@ -931,14 +930,10 @@ impl Workbench {
                 this.composer.set_value(String::new(), window, cx);
             });
             self.live_drafts.drop_row(id);
-            if self.split.contains(id) {
-                self.close_split(id, window, cx);
-            } else {
-                self.dismiss(window, cx);
-            }
-        } else if self.split.contains(id) {
+        }
+        if self.split.contains(id) {
             self.close_split(id, window, cx);
-        } else {
+        } else if self.session_delete_dialog().is_none() {
             self.dismiss(window, cx);
         }
         self.notice(self.theme.tr("Draft cleared.", "已清除草稿。"), cx);
@@ -960,10 +955,18 @@ impl Workbench {
                 unique.push(id);
             }
         }
-        if unique.is_empty() {
+        if unique.is_empty() || self.session_delete_dialog().is_some() {
             return;
         }
         let t = self.theme;
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.archives.delete_flow.checking(&unique))
+        {
+            self.notice(t.tr("Checking this deletion…", "正在检查这次删除…"), cx);
+            return;
+        }
         // Single unsaved draft: clear immediately if empty, otherwise ask before discarding text.
         if unique.len() == 1 && self.sessions[unique[0]].is_draft() {
             let id = unique[0];
@@ -978,21 +981,23 @@ impl Workbench {
             }
             self.dismiss(window, cx);
             if let Some(live) = &mut self.live {
-                live.archives.delete_flow.pending_inspect = None;
-                live.archives.delete_flow.dialog = Some(DeleteDialogState {
-                    targets: vec![id],
-                    roots: vec![id],
-                    primary_title: self.sessions[id].title.clone(),
-                    is_draft: true,
-                    inspecting: false,
-                    descendant_count: 0,
-                    folders: Vec::new(),
-                    running_work: Default::default(),
-                    worktrees: Vec::new(),
-                    worktree_choice: DeleteWorktreeChoice::None,
-                    can_archive: false,
-                    inspect_failed: false,
-                });
+                live.archives.delete_flow.show(
+                    DeleteDialogState {
+                        targets: vec![id],
+                        roots: vec![id],
+                        primary_title: self.sessions[id].title.clone(),
+                        is_draft: true,
+                        inspecting: false,
+                        descendant_count: 0,
+                        folders: Vec::new(),
+                        running_work: Default::default(),
+                        worktrees: Vec::new(),
+                        worktree_choice: DeleteWorktreeChoice::None,
+                        can_archive: false,
+                        inspect_failed: false,
+                    },
+                    false,
+                );
                 cx.notify();
             } else {
                 self.delete_draft_session(id, window, cx);
@@ -1064,7 +1069,10 @@ impl Workbench {
             !row.archived && row.archive_blocker(sending, t).is_none()
         });
 
+        // Dismiss the menu but keep the original list visible behind the confirmation.
+        let drawer = self.layout.drawer;
         self.dismiss(window, cx);
+        self.layout.drawer = drawer;
         let token = self.send_service(
             "sessions",
             0,
@@ -1072,57 +1080,35 @@ impl Workbench {
             cx,
         );
         let Some(live) = &mut self.live else { return };
-        if let Some(token) = token {
-            live.archives.delete_flow.pending_inspect = Some(PendingInspect {
-                token,
-                targets: unique.clone(),
-                roots: roots.clone(),
-                quick,
-            });
-            if !quick {
-                live.archives.delete_flow.dialog = Some(DeleteDialogState {
-                    targets: unique,
-                    roots,
-                    primary_title,
-                    is_draft: false,
-                    inspecting: true,
-                    descendant_count,
-                    folders: Vec::new(),
-                    running_work: Default::default(),
-                    worktrees: Vec::new(),
-                    worktree_choice: DeleteWorktreeChoice::None,
-                    can_archive,
-                    inspect_failed: false,
-                });
-            }
-        } else {
-            // Fail closed: open confirmation dialog with unverified notice when inspect could not send.
-            live.archives.delete_flow.pending_inspect = None;
-            live.archives.delete_flow.dialog = Some(DeleteDialogState {
-                targets: unique,
-                roots,
-                primary_title,
-                is_draft: false,
-                inspecting: false,
-                descendant_count,
-                folders: Vec::new(),
-                running_work: delete::RunningWorkSummary {
-                    items: Vec::new(),
-                    unverified: true,
-                },
-                worktrees: Vec::new(),
-                worktree_choice: DeleteWorktreeChoice::None,
-                can_archive,
-                inspect_failed: true,
-            });
+        let mut dialog = DeleteDialogState {
+            targets: unique,
+            roots,
+            primary_title,
+            is_draft: false,
+            inspecting: true,
+            descendant_count,
+            folders: Vec::new(),
+            running_work: Default::default(),
+            worktrees: Vec::new(),
+            worktree_choice: DeleteWorktreeChoice::None,
+            can_archive,
+            inspect_failed: false,
+        };
+        if token.is_none() {
+            dialog.apply_inspect_failure();
         }
+        live.archives.delete_flow.start(DeleteRequest {
+            token,
+            quick: quick && token.is_some(),
+            dialog,
+        });
         cx.notify();
     }
 
     pub(crate) fn session_delete_dialog(&self) -> Option<&DeleteDialogState> {
         self.live
             .as_ref()
-            .and_then(|live| live.archives.delete_flow.dialog.as_ref())
+            .and_then(|live| live.archives.delete_flow.dialog())
     }
 
     pub(crate) fn set_delete_worktree_choice(
@@ -1133,7 +1119,7 @@ impl Workbench {
         if let Some(dialog) = self
             .live
             .as_mut()
-            .and_then(|live| live.archives.delete_flow.dialog.as_mut())
+            .and_then(|live| live.archives.delete_flow.dialog_mut())
         {
             dialog.worktree_choice = choice;
             cx.notify();
@@ -1144,7 +1130,7 @@ impl Workbench {
         let dismissed = self
             .live
             .as_mut()
-            .is_some_and(|live| live.archives.delete_flow.dismiss_dialog());
+            .is_some_and(|live| live.archives.delete_flow.take_dialog().is_some());
         if dismissed {
             cx.notify();
         }
@@ -1152,10 +1138,17 @@ impl Workbench {
     }
 
     pub(crate) fn confirm_session_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.live.as_mut().and_then(|live| {
-            live.archives.delete_flow.pending_inspect = None;
-            live.archives.delete_flow.dialog.take()
-        }) else {
+        if self
+            .session_delete_dialog()
+            .is_none_or(|dialog| dialog.inspecting)
+        {
+            return;
+        }
+        let Some(dialog) = self
+            .live
+            .as_mut()
+            .and_then(|live| live.archives.delete_flow.take_dialog())
+        else {
             return;
         };
         self.clear_session_selection(cx);
@@ -1173,10 +1166,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(dialog) = self.live.as_mut().and_then(|live| {
-            live.archives.delete_flow.pending_inspect = None;
-            live.archives.delete_flow.dialog.take()
-        }) else {
+        let Some(dialog) = self
+            .live
+            .as_mut()
+            .and_then(|live| live.archives.delete_flow.take_dialog())
+        else {
             return;
         };
         self.clear_session_selection(cx);
@@ -1189,37 +1183,36 @@ impl Workbench {
         remove_worktree: DeleteWorktreeChoice,
         cx: &mut Context<Self>,
     ) {
-        let valid_roots: Vec<usize> = roots
-            .into_iter()
-            .filter(|&id| {
-                self.sessions
-                    .get(id)
-                    .is_some_and(|row| !row.live.is_unlisted() && row.live.handle.is_some())
-            })
-            .collect();
-        if valid_roots.is_empty() {
+        if roots.is_empty() {
+            self.notice(super::label("not_found", self.theme), cx);
             return;
         }
-        let batch = valid_roots.len() > 1;
-        let mut launched = 0usize;
-        for &id in &valid_roots {
-            let was_archived = self.sessions[id].archived;
-            if self.change_session(
-                id,
-                Change::Delete {
-                    remove_worktree,
-                    was_archived,
-                    batch,
-                },
-                cx,
-            ) {
-                launched += 1;
+        // Each request keeps its own batch alive, even when the next selection is confirmed.
+        let batch = Rc::new(RefCell::new(BatchDeleteTracker::start(roots.len())));
+        for id in roots {
+            let sending = self.host.as_ref().is_some_and(|host| host.sending(id));
+            let blocked = match self.sessions.get(id) {
+                Some(row) => self
+                    .session_change_blocker(id)
+                    .or_else(|| row.delete_blocker(sending, self.theme)),
+                None => Some(super::label("not_found", self.theme)),
+            };
+            if let Some(reason) = blocked {
+                batch.borrow_mut().record(Some(reason));
+                continue;
+            }
+            let change = Change::Delete {
+                remove_worktree,
+                batch: batch.clone(),
+            };
+            let failed = change.failed(self.theme);
+            if !self.change_session(id, change, cx) {
+                batch.borrow_mut().record(Some(failed));
             }
         }
-        if launched > 0
-            && let Some(live) = &mut self.live
-        {
-            live.archives.delete_flow.batch_delete = Some(BatchDeleteTracker::start(launched));
+        let batch = batch.borrow();
+        if batch.completed == batch.total {
+            self.notice(batch.summary_message(self.theme), cx);
         }
         cx.notify();
     }
@@ -1310,7 +1303,9 @@ impl Workbench {
             return;
         }
         self.clear_session_selection(cx);
-        self.dismiss(window, cx);
+        if self.session_delete_dialog().is_none() {
+            self.dismiss(window, cx);
+        }
         if self.live.is_none() {
             let roots = if sub_sessions {
                 root_session_indices(&targets, &self.sessions)
@@ -1741,6 +1736,7 @@ impl Workbench {
     }
 
     pub(crate) fn disconnect_sessions(&mut self) {
+        self.sidebar.clear_delete_motion();
         self.sidebar.selection.archive_undo.clear();
         if let Some(live) = &mut self.live {
             live.archives.delete_flow.clear_on_disconnect();
@@ -1886,7 +1882,11 @@ impl Workbench {
         row.live.error = Some("not_found".into());
         row.live.handle = None;
         row.live.parent_id = None;
-        row.live.change = None;
+        // A session.removed push can precede the write reply. Only the tokened reply
+        // settles this request and its batch, including any subsequent cleanup failure.
+        if !row.live.deleting() {
+            row.live.change = None;
+        }
         row.live.permissions = 0;
         row.running = false;
         row.waiting = false;
@@ -2074,7 +2074,7 @@ impl Workbench {
         if token != 0 && self.receive_settings_archives(id, token, &result, cx) {
             return;
         }
-        let Some(live) = &self.live else { return };
+        let Some(live) = &mut self.live else { return };
         if token == 0 {
             if id == 0
                 && let Ok(data) = result
@@ -2083,8 +2083,7 @@ impl Workbench {
                     && let Some(key) = data["key"].as_str()
                     && let Some(&index) = live.rows.get(key)
                 {
-                    self.mark_session_missing(index);
-                    self.leave_removed_session(index, window, cx);
+                    self.remove_deleted_rows(vec![index], window, cx);
                 } else if data["event"] == "children"
                     && let Ok(summaries) =
                         serde_json::from_value::<Vec<Summary>>(data["sessions"].clone())
@@ -2113,14 +2112,9 @@ impl Workbench {
             return;
         }
         if id == 0
-            && live
-                .archives
-                .delete_flow
-                .pending_inspect
-                .as_ref()
-                .is_some_and(|pending| pending.token == token)
+            && let Some(request) = live.archives.delete_flow.take_inspection(token)
         {
-            self.receive_delete_inspect(result, window, cx);
+            self.receive_delete_inspect(request, result, cx);
             return;
         }
         if id == 0 && live.archives.pending == Some(token) {
@@ -2369,87 +2363,70 @@ impl Workbench {
 
     fn receive_delete_inspect(
         &mut self,
+        request: DeleteRequest,
         result: Result<Value, String>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self
-            .live
-            .as_mut()
-            .and_then(|live| live.archives.delete_flow.pending_inspect.take())
-        else {
-            return;
+        let mut dialog = request.dialog;
+        let handles_match = |ids: &[usize], handles: &[String]| {
+            ids.len() == handles.len()
+                && ids.iter().zip(handles).all(|(&id, handle)| {
+                    self.sessions.get(id).and_then(|row| row.live.live_handle())
+                        == Some(handle.as_str())
+                })
         };
         let parsed = result
             .ok()
             .and_then(|data| serde_json::from_value::<InspectDeleteReply>(data).ok())
-            .filter(|reply| reply.action == "inspectDelete");
-
-        if pending.quick {
-            if let Some(reply) = parsed.as_ref()
-                && can_delete_at_once(reply)
-            {
-                self.clear_session_selection(cx);
-                self.execute_delete_roots(pending.roots, DeleteWorktreeChoice::None, cx);
-                return;
-            }
-            // Quick delete cannot proceed safely: open confirmation dialog with findings (or failure).
-            let primary_title = pending
-                .targets
-                .first()
-                .and_then(|&id| self.sessions.get(id))
-                .map(|s| s.title.clone())
-                .unwrap_or_default();
-            let can_archive = pending.targets.iter().all(|&id| {
-                self.sessions.get(id).is_some_and(|row| {
-                    let sending = self.host.as_ref().is_some_and(|h| h.sending(id));
-                    !row.archived && row.archive_blocker(sending, self.theme).is_none()
-                })
+            .filter(|reply| {
+                reply.action == "inspectDelete"
+                    && handles_match(&dialog.targets, &reply.handles)
+                    && handles_match(&dialog.roots, &reply.root_handles)
             });
-            let mut dialog = DeleteDialogState {
-                targets: pending.targets,
-                roots: pending.roots,
-                primary_title,
-                is_draft: false,
-                inspecting: false,
-                descendant_count: 0,
-                folders: Vec::new(),
-                running_work: Default::default(),
-                worktrees: Vec::new(),
-                worktree_choice: DeleteWorktreeChoice::None,
-                can_archive,
-                inspect_failed: false,
-            };
-            if let Some(reply) = parsed {
-                dialog.apply_inspection(reply);
-            } else {
-                dialog.apply_inspect_failure();
-            }
-            if let Some(live) = &mut self.live {
-                live.archives.delete_flow.dialog = Some(dialog);
-            }
-            cx.notify();
+
+        if request.quick && parsed.as_ref().is_some_and(can_delete_at_once) {
+            self.clear_session_selection(cx);
+            self.execute_delete_roots(dialog.roots, DeleteWorktreeChoice::None, cx);
             return;
         }
-
-        if let Some(dialog) = self
-            .live
-            .as_mut()
-            .and_then(|live| live.archives.delete_flow.dialog.as_mut())
-        {
-            if let Some(reply) = parsed {
-                dialog.apply_inspection(reply);
-            } else {
-                dialog.apply_inspect_failure();
-            }
-            cx.notify();
+        if let Some(reply) = parsed {
+            dialog.apply_inspection(reply);
+        } else {
+            dialog.apply_inspect_failure();
         }
+        if let Some(live) = &mut self.live {
+            live.archives.delete_flow.show(dialog, request.quick);
+        }
+        cx.notify();
+    }
+
+    fn remove_deleted_rows(
+        &mut self,
+        mut ids: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        ids.retain(|&id| !self.sessions[id].live.is_unlisted());
+        ids.sort_unstable();
+        ids.dedup();
+        ids.sort_by_key(|&id| id == self.active);
+        for &id in &ids {
+            self.sidebar
+                .scatter_deleted_row(id, &self.sessions[id], self.theme, cx);
+            self.mark_session_missing(id);
+        }
+        // Restoring a draft for the active chat normally closes the narrow drawer.
+        let drawer = self.layout.drawer;
+        for id in ids {
+            self.leave_removed_session(id, window, cx);
+        }
+        self.layout.drawer = drawer;
     }
 
     fn receive_delete_result(
         &mut self,
         id: usize,
-        batch: bool,
+        batch: Rc<RefCell<BatchDeleteTracker>>,
         result: Result<Value, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2473,46 +2450,24 @@ impl Workbench {
                 }
             });
 
-        match confirmed {
+        let failure = match confirmed {
             Ok(reply) => {
                 let mut affected = vec![id];
                 if let Some(live) = &self.live {
-                    for key in &reply.deleted {
-                        if let Some(&idx) = live.rows.get(key)
-                            && !affected.contains(&idx)
-                        {
-                            affected.push(idx);
-                        }
-                    }
+                    affected.extend(
+                        reply
+                            .deleted
+                            .iter()
+                            .filter_map(|key| live.rows.get(key).copied()),
+                    );
                 }
-                affected.sort_by_key(|&idx| idx == self.active);
-                for &idx in &affected {
-                    self.mark_session_missing(idx);
-                }
-                for idx in affected {
-                    self.leave_removed_session(idx, window, cx);
-                }
-                self.prune_session_selection();
-                let finish_msg = self
-                    .live
-                    .as_mut()
-                    .and_then(|live| {
-                        let tracker = live.archives.delete_flow.batch_delete.as_mut()?;
-                        if tracker.record(None) {
-                            let msg = tracker.summary_message(t);
-                            live.archives.delete_flow.batch_delete = None;
-                            Some(msg)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        (!batch).then(|| t.tr("Session deleted.", "已删除会话。").to_owned())
-                    });
-                if let Some(msg) = finish_msg {
-                    self.notice(msg, cx);
-                }
+                self.remove_deleted_rows(affected, window, cx);
+                None
             }
+            Err(_) if self.sessions[id].live.is_unlisted() => Some(t.tr(
+                "The session was removed, but the host could not confirm completion.",
+                "会话已移除，但宿主未能确认操作完成。",
+            )),
             Err(error) => {
                 // Error recovery: keep the row intact and surface the exact localized reason.
                 let message = match error.as_str() {
@@ -2524,8 +2479,7 @@ impl Workbench {
                         "This session cannot be deleted right now.",
                         "当前无法删除此会话。",
                     ),
-                    "not_found" => super::label("not_found", t),
-                    "auth_required" => super::label("auth_required", t),
+                    "not_found" | "auth_required" | "agent_unavailable" => super::label(&error, t),
                     "invalid_session_id" | "conflict" => t.tr(
                         "Could not confirm session deletion. Reconnect to check the session.",
                         "未能确认删除结果，请重新连接并核对会话。",
@@ -2533,24 +2487,12 @@ impl Workbench {
                     _ => t.tr("Could not delete the session.", "未能删除会话。"),
                 };
                 self.sync_live_sessions(cx);
-                let finish_msg = self
-                    .live
-                    .as_mut()
-                    .and_then(|live| {
-                        let tracker = live.archives.delete_flow.batch_delete.as_mut()?;
-                        if tracker.record(Some(message)) {
-                            let msg = tracker.summary_message(t);
-                            live.archives.delete_flow.batch_delete = None;
-                            Some(msg)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| (!batch).then(|| message.to_owned()));
-                if let Some(msg) = finish_msg {
-                    self.notice(msg, cx);
-                }
+                Some(message)
             }
+        };
+        let mut batch = batch.borrow_mut();
+        if batch.record(failure) {
+            self.notice(batch.summary_message(t), cx);
         }
         cx.notify();
     }
@@ -3063,6 +3005,15 @@ mod tests {
         assert_eq!(row.delete_blocker(false, en), None);
         assert!(row.delete_blocker(true, en).is_some());
 
+        row.apply_summary(
+            summary(json!({"status": "closed", "background": true})),
+            "Untitled",
+        );
+        assert_eq!(
+            row.delete_blocker(false, en),
+            Some("Stop background work before deleting.")
+        );
+
         row.apply_summary(summary(json!({"status": "running"})), "Untitled");
         assert!(row.delete_blocker(false, en).is_some());
 
@@ -3077,8 +3028,7 @@ mod tests {
         assert!(row.session_available());
         let del_plain = Change::Delete {
             remove_worktree: DeleteWorktreeChoice::None,
-            was_archived: false,
-            batch: false,
+            batch: Default::default(),
         };
         assert_eq!(
             del_plain.request("h1"),
@@ -3086,8 +3036,7 @@ mod tests {
         );
         let del_wt = Change::Delete {
             remove_worktree: DeleteWorktreeChoice::DeleteBranch,
-            was_archived: false,
-            batch: false,
+            batch: Default::default(),
         };
         assert_eq!(
             del_wt.request("h1"),
@@ -3099,7 +3048,7 @@ mod tests {
         });
         assert!(row.live.deleting());
         assert!(row.live.archiving());
-        assert_eq!(row.live_blocker(), Some("archiving"));
+        assert_eq!(row.live_blocker(), Some("deleting"));
 
         let pin_proj = Change::Pin {
             pinned: true,

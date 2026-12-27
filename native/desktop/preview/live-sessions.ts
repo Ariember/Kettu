@@ -175,7 +175,7 @@ export class SessionDirectory {
   private prepared?: PreparedCreateSource
 
   constructor(
-    private readonly pending: (id: number) => boolean,
+    private readonly pending: (id: number) => boolean | Promise<void>,
     private readonly resolveForkReply?: (
       id: number,
       sessionId: string,
@@ -689,12 +689,24 @@ export class SessionDirectory {
     if (entry.archiving && op !== 'cancel') throw new PreviewError('session_busy')
   }
 
-  manage(id: number, handle: string, action: Change['action']): Entry {
+  async manage(id: number, handle: string, action: Change['action']): Promise<Entry> {
     const entry = this.handles.get(handle)
     if (!entry) throw new PreviewError('not_found')
     if (action !== 'delete' && (entry.summary.archivedAt != null) !== (action === 'restore'))
       throw new PreviewError('operation_restricted')
-    if ((id !== 0 && this.pending(id)) || entry.archiving) throw new PreviewError('session_busy')
+    // Archived deletes use the service row (0). A previously opened session may still be bound.
+    const row = id !== 0 ? id : action === 'delete' ? entry.row : undefined
+    if (row !== undefined) {
+      // Navigation can queue a detach behind an open. Stop waiting immediately on any write.
+      let pending = this.pending(row)
+      while (action === 'delete' && typeof pending !== 'boolean') {
+        await pending
+        if (this.handles.get(handle) !== entry) throw new PreviewError('not_found')
+        pending = this.pending(row)
+      }
+      if (pending) throw new PreviewError('session_busy')
+    }
+    if (entry.archiving) throw new PreviewError('session_busy')
     if (id !== 0 || action !== 'delete') this.bind(id, entry.summary.id)
     entry.archiving = action === 'archive' || action === 'delete'
     return entry
@@ -1123,11 +1135,12 @@ export class SessionsService {
     const entries = handles
       .map((handle) => this.ctx.sessionDirectory.entryByHandle(handle))
       .filter((entry): entry is Entry => entry !== undefined)
-    if (entries.length === 0) throw new PreviewError('not_found')
+    if (entries.length !== handles.length || entries.length === 0)
+      throw new PreviewError('not_found')
     const roots = this.ctx.sessionDirectory.rootEntries(entries)
     const descendantSet = new Set<string>()
     for (const root of roots) {
-      for (const childId of this.ctx.sessionDirectory.descendantIds(root.summary.id)) {
+      for (const childId of this.ctx.sessionDirectory.descendantIds(root.summary.id, true)) {
         descendantSet.add(childId)
       }
     }
@@ -1469,7 +1482,7 @@ export class SessionsService {
       if (req.action === 'list') return await this.list(req.page)
       if (req.action === 'inspectDelete') return await this.inspectDelete(req.handles)
       if (req.action === 'inspectArchive') return await this.inspectArchive(req.handles)
-      const entry = this.ctx.sessionDirectory.manage(id, req.handle, req.action)
+      const entry = await this.ctx.sessionDirectory.manage(id, req.handle, req.action)
       try {
         return await this.change(id, entry, req)
       } finally {

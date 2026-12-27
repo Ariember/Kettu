@@ -93,13 +93,11 @@ impl DeleteWorktreeStake {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InspectDeleteReply {
     pub action: String,
-    #[serde(default)]
+    pub handles: Vec<String>,
+    pub root_handles: Vec<String>,
     pub descendant_count: usize,
-    #[serde(default)]
     pub folders: Vec<DeleteFolderStake>,
-    #[serde(default)]
     pub running_work: RunningWorkSummary,
-    #[serde(default)]
     pub worktrees: Vec<DeleteWorktreeStake>,
     #[serde(default)]
     pub can_delete_at_once: bool,
@@ -117,11 +115,10 @@ pub(crate) struct DeleteReply {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingInspect {
-    pub token: u32,
-    pub targets: Vec<usize>,
-    pub roots: Vec<usize>,
+pub(crate) struct DeleteRequest {
+    pub token: Option<u32>,
     pub quick: bool,
+    pub dialog: DeleteDialogState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -356,27 +353,61 @@ impl BatchRestoreTracker {
 
 #[derive(Default)]
 pub(crate) struct DeleteFlow {
-    pub pending_inspect: Option<PendingInspect>,
-    pub dialog: Option<DeleteDialogState>,
-    pub batch_delete: Option<BatchDeleteTracker>,
+    requests: Vec<DeleteRequest>,
     pub batch_archive: BatchArchiveWaves,
     pub batch_restore: Option<BatchRestoreTracker>,
 }
 
 impl DeleteFlow {
     pub(crate) fn clear_on_disconnect(&mut self) {
-        self.pending_inspect = None;
-        self.dialog = None;
-        self.batch_delete = None;
+        self.requests.clear();
         self.batch_archive.reset();
         self.batch_restore = None;
     }
 
-    pub(crate) fn dismiss_dialog(&mut self) -> bool {
-        let had = self.dialog.is_some() || self.pending_inspect.is_some();
-        self.dialog = None;
-        self.pending_inspect = None;
-        had
+    pub(super) fn checking(&self, targets: &[usize]) -> bool {
+        self.requests
+            .iter()
+            .any(|request| request.dialog.targets.iter().any(|id| targets.contains(id)))
+    }
+
+    pub(super) fn start(&mut self, request: DeleteRequest) {
+        self.requests.push(request);
+    }
+
+    pub(super) fn take_inspection(&mut self, token: u32) -> Option<DeleteRequest> {
+        let index = self.requests.iter().position(|r| r.token == Some(token))?;
+        Some(self.requests.remove(index))
+    }
+
+    pub(super) fn show(&mut self, dialog: DeleteDialogState, was_quick: bool) {
+        // Completing a quick check must never replace the prompt under the pointer.
+        let request = DeleteRequest {
+            token: None,
+            quick: false,
+            dialog,
+        };
+        if was_quick {
+            self.requests.push(request);
+        } else {
+            self.requests.insert(0, request);
+        }
+    }
+
+    pub(super) fn dialog(&self) -> Option<&DeleteDialogState> {
+        self.requests.iter().find(|r| !r.quick).map(|r| &r.dialog)
+    }
+
+    pub(super) fn dialog_mut(&mut self) -> Option<&mut DeleteDialogState> {
+        self.requests
+            .iter_mut()
+            .find(|r| !r.quick)
+            .map(|r| &mut r.dialog)
+    }
+
+    pub(super) fn take_dialog(&mut self) -> Option<DeleteDialogState> {
+        let index = self.requests.iter().position(|r| !r.quick)?;
+        Some(self.requests.remove(index).dialog)
     }
 }
 
@@ -398,6 +429,8 @@ mod tests {
     fn clean_reply() -> InspectDeleteReply {
         InspectDeleteReply {
             action: "inspectDelete".into(),
+            handles: vec!["current".into()],
+            root_handles: vec!["current".into()],
             descendant_count: 0,
             folders: vec![DeleteFolderStake {
                 folder_name: "repo".into(),

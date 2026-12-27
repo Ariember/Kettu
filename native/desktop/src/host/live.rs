@@ -518,7 +518,11 @@ impl Session {
             return Some("not_found");
         }
         if self.live.archiving() {
-            return Some("archiving");
+            return Some(if self.live.deleting() {
+                "deleting"
+            } else {
+                "archiving"
+            });
         }
         if let Some(error) = self.live.error.as_deref() {
             return Some(error);
@@ -1241,6 +1245,7 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
         "checking" => t.tr("Checking agent and models…", "正在检查智能体和模型…"),
         "opening" => t.tr("Loading conversation…", "正在载入会话…"),
         "archiving" => t.tr("Archiving session…", "正在归档会话…"),
+        "deleting" => t.tr("Deleting session…", "正在删除会话…"),
         "archive_busy" => t.tr(
             "Finish active work, answer requests and clear the queue before archiving.",
             "请先结束运行中的任务、处理审批并清空队列再归档。",

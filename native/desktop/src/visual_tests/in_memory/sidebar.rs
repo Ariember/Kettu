@@ -1,3 +1,5 @@
+mod deletion;
+
 use super::{CASES, Harness, bounds};
 use crate::{Message, Session, actions::Overlay};
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};

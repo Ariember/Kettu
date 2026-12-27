@@ -4,6 +4,7 @@ mod archives;
 mod bots;
 mod children;
 pub(crate) mod completed_archive;
+mod dust;
 mod folder_reorder;
 mod navigation;
 mod peek;
@@ -463,6 +464,7 @@ pub(crate) struct SidebarState {
     popup: Option<SidebarPopup>,
     pending_scroll_active: Cell<bool>,
     reveal: reveal::Reveal,
+    dust: dust::Dust,
     row_focus: row_focus::RowFocus,
     toolbar_fold_count: Cell<Option<usize>>,
     hierarchy: RefCell<children::SessionHierarchy>,
@@ -530,6 +532,7 @@ impl Default for SidebarState {
             popup: None,
             pending_scroll_active: Cell::new(false),
             reveal: Default::default(),
+            dust: Default::default(),
             row_focus: Default::default(),
             toolbar_fold_count: Cell::new(None),
             hierarchy: RefCell::new(children::SessionHierarchy::default()),
@@ -1281,6 +1284,11 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .child(scroller)
+            .children(
+                self.sidebar
+                    .dust
+                    .layer(self.theme, self.sidebar.scroll_handle.clone()),
+            )
             .child(crate::ui::scrollbar(
                 "sidebar-scrollbar",
                 &self.sidebar.scroll_handle,
@@ -1501,7 +1509,7 @@ impl Workbench {
         );
         self.sidebar.session_card.rendered.set(false);
         self.schedule_live_reminders_initial_load(window, cx);
-        let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
+        let (mut real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
         let now = plan_ring::now_ms();
         let remote_away = remote_workspace
             && self.remote_connection_status()
@@ -1600,6 +1608,9 @@ impl Workbench {
         let archives =
             !remote_workspace && self.live.as_ref().is_some_and(|live| live.archives.visible);
 
+        self.sidebar
+            .dust
+            .begin(&self.sessions, &mut real_indices, t, cx);
         let sidebar_data = SidebarData {
             real_indices: &real_indices,
             active_real_chat_idx,
@@ -1973,6 +1984,7 @@ impl Workbench {
             || (!self.layout.narrow && (!self.layout.collapsed || self.sidebar.peek.visible()));
         let hidden = self.sidebar.panel_was_visible && !visible;
         if hidden {
+            self.sidebar.clear_delete_motion();
             self.close_sidebar_popups(cx);
         }
         if visible && !self.sidebar.selection.is_empty() {
@@ -3292,6 +3304,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
+        if let Some(gap) = self.sidebar.dust.gap(index, t, cx) {
+            return gap.into_any_element();
+        }
         let chip = t.c("shell-chip");
         let sess = &self.sessions[index];
         let completed_selecting =
@@ -3336,7 +3351,9 @@ impl Workbench {
             self.sidebar.session_card.visible(card_id) && self.session_card_allowed(card_id, cx);
         let in_split = !active && self.sidebar.visible_split.borrow().contains(&index);
         let in_view = menu_open || in_split || card_visible || badge_open;
-        let show_tools = !completed_selecting && (hovered || menu_open || m.compact_tools);
+        let deleting = sess.live.deleting();
+        let show_tools =
+            !deleting && !completed_selecting && (hovered || menu_open || m.compact_tools);
         let hide_end = show_tools && !m.compact_tools;
         let remote_away = self.is_remote_workspace()
             && self.remote_connection_status()
@@ -3384,14 +3401,14 @@ impl Workbench {
         };
         let cache_gone_label = cache_state.gone_label(t);
 
+        let mark_color = if cache_gone {
+            row_fg
+        } else {
+            agent_mark_color(agent, t)
+        };
         let left_mark: AnyElement = if let Some((done, total)) = progress {
             render_task_progress_ring(done, total, sess.waiting, is_running, t).into_any_element()
         } else {
-            let mark_color = if cache_gone {
-                row_fg
-            } else {
-                agent_mark_color(agent, t)
-            };
             icon(agent, 14., mark_color)
                 .when(cache_gone, |mark| mark.grayscale().opacity(0.4))
                 .into_any_element()
@@ -3399,9 +3416,13 @@ impl Workbench {
 
         let rolled = tree.rolled_up.unwrap_or_default();
         let signal = RowSignal::for_session(sess, rolled, cache_ending).filter(|_| !remote_away);
-        let description = signal
-            .map_or(cache_gone_label, |signal| signal.label(t))
-            .or_else(|| in_split.then(|| t.tr("In split view", "已在分屏中打开")));
+        let description = deleting
+            .then(|| t.tr("Deleting session…", "正在删除会话…"))
+            .or_else(|| {
+                signal
+                    .map_or(cache_gone_label, |signal| signal.label(t))
+                    .or_else(|| in_split.then(|| t.tr("In split view", "已在分屏中打开")))
+            });
         let show_indicator = !hide_end || subagents.is_some();
         let indicator = signal.filter(|_| show_indicator).map(|signal| {
             let id = SharedString::from(format!("sess-status:{scope}:{index}"));
@@ -3498,8 +3519,18 @@ impl Workbench {
         let is_drag_source = reorder_group
             .as_ref()
             .is_some_and(|group| self.sidebar.reorder.is_dragging(group, index));
-        let can_preview =
-            !renaming && !completed_selecting && !is_drag_source && !menu_open && !remote_away;
+        let can_preview = !deleting
+            && !renaming
+            && !completed_selecting
+            && !is_drag_source
+            && !menu_open
+            && !remote_away;
+        let positions = (!t.reduce_motion).then(|| self.sidebar.dust.rows.clone());
+        let deleting_label = deleting.then(|| SharedString::from(t.tr("Deleting…", "正在删除…")));
+        let activity_time_text = activity_time_text.map(SharedString::from);
+        let trailing = deleting_label
+            .clone()
+            .or_else(|| activity_time_text.clone().filter(|_| !hide_end));
 
         row()
             .id(SharedString::from(format!("sess-row:{scope}:{index}")))
@@ -3578,7 +3609,7 @@ impl Workbench {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    if completed_selecting {
+                    if completed_selecting || deleting {
                         return;
                     }
                     this.sidebar.close_popups();
@@ -3647,9 +3678,28 @@ impl Workbench {
             })
             .child(
                 col()
-                    .on_children_prepainted(move |bounds, _, _| {
+                    .on_children_prepainted(move |bounds, window, _| {
                         if let Some(rect) = bounds.first() {
                             anchor.set(Some(point(rect.right(), rect.top())));
+                            if let Some(positions) = &positions
+                                && rect.intersects(&window.content_mask().bounds)
+                            {
+                                positions.borrow_mut().insert(
+                                    index,
+                                    dust::Row {
+                                        bounds: *rect,
+                                        ink: row_fg,
+                                        mark: if cache_gone {
+                                            mark_color.opacity(0.4)
+                                        } else {
+                                            mark_color
+                                        },
+                                        trailing: trailing.clone(),
+                                        pitch: if has_sub { m.text(44.) } else { m.row_h }
+                                            + m.nav_gap,
+                                    },
+                                );
+                            }
                             #[cfg(feature = "visual-tests")]
                             {
                                 crate::visual_tests::split::record_row(index, *rect);
@@ -3673,7 +3723,7 @@ impl Workbench {
                             .aria_selected(active)
                             .when(has_children, |el| el.aria_expanded(tree.expanded))
                             .when_some(description, |el, label| el.aria_description(label))
-                            .when(!completed_selecting, |el| {
+                            .when(!completed_selecting && !deleting, |el| {
                                 el.on_drag(
                                     crate::split::SessionDrag(index),
                                     self.session_drag(index),
@@ -3681,7 +3731,7 @@ impl Workbench {
                             })
                             .on_key_down(cx.listener(
                                 move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                    if ev.is_held || completed_selecting {
+                                    if ev.is_held || completed_selecting || deleting {
                                         return;
                                     }
                                     if can_rename
@@ -3743,7 +3793,7 @@ impl Workbench {
                     .cursor_pointer()
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if !renaming {
+                        if !renaming && !deleting {
                             this.sidebar.close_popups();
                             if let Some(pickable) = tree.completed_pick {
                                 let key = pickable
@@ -3912,7 +3962,17 @@ impl Workbench {
                         .child(self.render_worktree_badge(index, scope, badge, cx)),
                 )
             })
-            .when(!hide_end && !renaming && has_end, |el| {
+            .when_some(deleting_label, |el, label| {
+                el.child(
+                    div()
+                        .ml(m.snap(6.))
+                        .flex_shrink_0()
+                        .text_size(m.text(11.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(label),
+                )
+            })
+            .when(!deleting && !hide_end && !renaming && has_end, |el| {
                 el.child(
                     row()
                         .ml(m.snap(6.0))
@@ -4052,6 +4112,7 @@ impl Workbench {
             .when(can_preview && card_visible, |el| {
                 el.child(self.render_session_card(card_id, rolled, m, cx))
             })
+            .into_any_element()
     }
 
     fn append_activity_view(

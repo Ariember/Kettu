@@ -422,7 +422,7 @@ impl Workbench {
         } else {
             t.tr("Delete", "删除")
         };
-        let confirm_btn = row()
+        let confirm_btn = crate::ui::test_target(row(), "delete-dialog-confirm")
             .id("delete-dialog-confirm")
             .role(Role::Button)
             .h(px(30.))

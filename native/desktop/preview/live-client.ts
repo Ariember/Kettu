@@ -147,11 +147,17 @@ export class LiveClient {
   private readonly projects: ProjectDirectory
   private readonly attachmentOptions: SendLiveMessageOptions
   private readonly sessions = new SessionDirectory(
-    (id) =>
-      this.pending.has(id) ||
-      this.drafts.has(id) ||
-      this.activeDraftChecks.has(id) ||
-      this.preview?.req.id === id,
+    (id) => {
+      if (
+        this.closing ||
+        this.drafts.has(id) ||
+        this.activeDraftChecks.has(id) ||
+        this.preview?.req.id === id
+      )
+        return true
+      const task = this.pending.get(id)
+      return task && this.reads.has(task) ? task : !!task
+    },
     (id, sessionId, anchor) =>
       !this.closing && this.epochs.has(id) && this.bindings.get(id) === sessionId
         ? this.replicas.forkReplyEntry(id, sessionId, anchor)
@@ -166,6 +172,7 @@ export class LiveClient {
   private readonly bindings = new Map<number, string>()
   private readonly epochs = new Map<number, number>()
   private readonly pending = new Map<number, Promise<void>>()
+  private readonly reads = new WeakSet<Promise<void>>()
   private readonly panels = new Set<Promise<void>>()
   private catalogSent = false
   private closing = false
@@ -688,8 +695,8 @@ export class LiveClient {
       return
     }
     // Waiting for a model list or a snapshot must not block another row's Stop.
-    const prior = this.pending.get(req.id) ?? Promise.resolve()
-    const task = prior
+    const prior = this.pending.get(req.id)
+    const task = (prior ?? Promise.resolve())
       .then(() => this.dispatch(req))
       .catch((error: unknown) => {
         if (this.closing) return
@@ -710,6 +717,12 @@ export class LiveClient {
       .finally(() => {
         if (this.pending.get(req.id) === task) this.pending.delete(req.id)
       })
+    // Never let a queued read disguise an earlier prompt or other write.
+    if (
+      (!prior || this.reads.has(prior)) &&
+      (req.op === 'open' || req.op === 'detach' || req.op === 'page')
+    )
+      this.reads.add(task)
     this.pending.set(req.id, task)
   }
 

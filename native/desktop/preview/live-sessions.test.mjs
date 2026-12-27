@@ -73,6 +73,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   let worktreeInspectHandler
   let worktreeRemoveHandler
   let deleteError
+  let beforeOpen
   const port = {
     async request(method, data) {
       calls.push([method, data])
@@ -149,6 +150,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
           return
         }
         case 'sessions.open':
+          if (beforeOpen) await beforeOpen()
           return {
             session: {
               ...record,
@@ -1342,9 +1344,39 @@ export async function verifyLiveSessions(LiveClient, PortError) {
       .title,
     'Still alive',
   )
-  const deletedClean = (await invoke({ action: 'delete', handle: cleanHandle }, 11)).data
+  // An outstanding read is not a running turn. Wait for it, then check the fresh summary.
+  beforeOpen = () => new Promise((resolve) => (release = resolve))
+  send({ op: 'open', session: delClean.id, id: 11, epoch: 1 })
+  await setImmediate()
+  service({ action: 'delete', handle: cleanHandle }, 11)
+  await setImmediate()
+  assert.equal(
+    frames.some((f) => f.op === 'service' && f.token === token),
+    false,
+  )
+  assert.equal(params('sessions.delete').length, 1)
+  delClean.status = 'running'
+  release()
+  await client.drain()
+  assert.equal(frames.find((f) => f.op === 'service' && f.token === token).error, 'session_busy')
+  assert.equal(params('sessions.delete').length, 1)
+  delClean.status = 'closed'
+  send({ op: 'open', session: delClean.id, id: 11, epoch: 2 })
+  await setImmediate()
+  service({ action: 'delete', handle: cleanHandle }, 11)
+  await setImmediate()
+  send({ op: 'detach', id: 11, epoch: 2 })
+  release()
+  await client.drain()
+  beforeOpen = undefined
+  const deletedClean = frames.find((f) => f.op === 'service' && f.token === token).data
+  assert.equal(params('sessions.delete').length, 2)
   assert.equal(deletedClean.key, 'del-clean')
   assert.deepEqual(deletedClean.deleted, ['del-clean'])
+  assert.equal(
+    (await invoke({ action: 'inspectDelete', handles: [parentHandle, cleanHandle] }, 0)).error,
+    'not_found',
+  )
   assert.equal(
     (await invoke({ action: 'rename', handle: cleanHandle, title: 'Gone' }, 11)).error,
     'not_found',
