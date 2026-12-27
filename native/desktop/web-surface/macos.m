@@ -448,6 +448,10 @@ static NSData *KettuRenderExactPngData(NSImage *image, uint32_t width, uint32_t 
 
 - (instancetype)initWithConfig:(const KettuSurface *)config;
 - (void)cleanupTempStore;
+- (void)handleHostClose;
+- (void)handleHostFocus;
+- (void)handleHostEval:(const char *)jsUtf8;
+- (void)handleHostReloadWithTitle:(const char *)titleUtf8 document:(const char *)docUtf8;
 
 @end
 
