@@ -2043,15 +2043,16 @@ export class BotStorage {
     const rootReal = await realpath(await this.ensureWorkspace(botId))
     const part = async (folder: string): Promise<BotWorkspaceEntry[]> => {
       const target = path.join(rootReal, folder)
-      let real: string
       try {
-        real = await realpath(target)
-      } catch {
-        return []
+        const real = await realpath(target)
+        // A part replaced by a link out of the space lists nothing.
+        if (!withinWorkspaceRoot(real, rootReal, platform)) return []
+        return await listWorkspaceDir(real, folder, rootReal, platform)
+      } catch (error) {
+        // Cleanup can remove a part between realpath and readdir.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+        throw error
       }
-      // A part replaced by a link out of the space lists nothing.
-      if (!withinWorkspaceRoot(real, rootReal, platform)) return []
-      return listWorkspaceDir(real, folder, rootReal, platform)
     }
     const folders = new Set(Object.values(BOT_SPACE_FOLDERS))
     const [root, notes, inbox, temp, totalBytes] = await Promise.all([

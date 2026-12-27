@@ -81,6 +81,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/agent-host/migration/migration.test.ts',
   'src/agent-host/sqlite.test.ts',
   'src/agent-host/bots/bot-chats.test.ts',
+  'src/agent-host/bots/bot-space.test.ts',
   'src/agent-host/bots/bots.test.ts',
   'src/agent-host/bots/webhooks.test.ts',
   'src/agent-host/claude/claude-root-sandbox.test.ts',

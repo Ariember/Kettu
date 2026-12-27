@@ -3,7 +3,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BOT_SPACE_ADD_MAX_BYTES, BOT_SPACE_TEMP_KEEP_MS } from '@shared/bots'
 import type { Platform } from '@shared/platform'
 import {
@@ -17,6 +17,29 @@ const BOT = 'bot-space01'
 const DAY_MS = 24 * 60 * 60_000
 const PLATFORM = process.platform as Platform
 
+// Run cleanup at a known point in a real listing, independent of disk speed.
+const duringRead = vi.hoisted(() => ({
+  afterRealpath: undefined as ((target: string) => Promise<void>) | undefined,
+  afterLstat: undefined as ((target: string) => Promise<void>) | undefined,
+}))
+
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return {
+    ...fs,
+    realpath: async (...args: Parameters<typeof fs.realpath>) => {
+      const resolved = await fs.realpath(...args)
+      await duringRead.afterRealpath?.(String(resolved))
+      return resolved
+    },
+    lstat: async (...args: Parameters<typeof fs.lstat>) => {
+      const info = await fs.lstat(...args)
+      await duringRead.afterLstat?.(String(args[0]))
+      return info
+    },
+  }
+})
+
 describe('BotStorage space', () => {
   let tmpDir: string
   let storage: BotStorage
@@ -29,6 +52,8 @@ describe('BotStorage space', () => {
   })
 
   afterEach(async () => {
+    duringRead.afterRealpath = undefined
+    duringRead.afterLstat = undefined
     await storage.close()
     await rm(tmpDir, { recursive: true, force: true })
   })
@@ -323,24 +348,38 @@ describe('BotStorage space', () => {
     expect(afterClean.totalBytes).toBe(0)
   })
 
+  it('lists an empty inbox when cleanup removes it between resolution and listing', async () => {
+    await writeFile(path.join(root, 'notes', 'kept.txt'), 'keep')
+    await writeFile(path.join(root, 'inbox', 'gone.txt'), 'gone')
+    duringRead.afterRealpath = async (target) => {
+      if (path.basename(target) !== 'inbox') return
+      duringRead.afterRealpath = undefined
+      await storage.cleanWorkspace(BOT, 'inbox', PLATFORM)
+    }
+    const space = await storage.listSpace(BOT, PLATFORM)
+    expect(space.inbox).toEqual([])
+    expect(space.notes.map((entry) => entry.name)).toEqual(['kept.txt'])
+  })
+
+  it('reports access errors instead of presenting an unreadable inbox as empty', async () => {
+    duringRead.afterRealpath = async (target) => {
+      if (path.basename(target) === 'inbox') {
+        throw Object.assign(new Error('Access denied'), { code: 'EACCES' })
+      }
+    }
+    await expect(storage.listSpace(BOT, PLATFORM)).rejects.toMatchObject({ code: 'EACCES' })
+  })
+
   it('prevents an invalidated in-flight workspace scan from poisoning subsequent cache reads', async () => {
-    const clock = 50_000
-    const cachedStorage = new BotStorage(tmpDir, () => {}, {
-      workspaceBytesCacheTtlMs: 30_000,
-      now: () => clock,
-    })
-    const batchDir = path.join(root, 'notes', 'batch')
-    await mkdir(batchDir, { recursive: true })
-    await Promise.all(
-      Array.from({ length: 20 }, (_, i) => writeFile(path.join(batchDir, `b-${i}.txt`), '12345')),
-    )
-
-    // 并发发起扫描与清空操作，确保旧扫描结果绝不会覆盖清理后的 0 字节状态。
-    const staleScan = cachedStorage.listSpace(BOT, PLATFORM)
-    await cachedStorage.cleanWorkspace(BOT, undefined, PLATFORM)
-    await staleScan
-
-    const afterClean = await cachedStorage.listSpace(BOT, PLATFORM)
-    expect(afterClean.totalBytes).toBe(0)
+    // Removing a nested file leaves the top-level directory fingerprint unchanged.
+    await mkdir(path.join(root, 'notes', 'batch'))
+    await writeFile(path.join(root, 'notes', 'batch', 'stale.txt'), '12345')
+    duringRead.afterLstat = async (target) => {
+      if (path.basename(target) !== 'stale.txt') return
+      duringRead.afterLstat = undefined
+      await storage.cleanWorkspace(BOT, 'notes/batch/stale.txt', PLATFORM)
+    }
+    expect((await storage.listSpace(BOT, PLATFORM)).totalBytes).toBe(5)
+    expect((await storage.listSpace(BOT, PLATFORM)).totalBytes).toBe(0)
   })
 })
