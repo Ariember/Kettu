@@ -1,7 +1,51 @@
-//! Sent-message controls through the live thread and native pointer dispatch.
+//! Transcript controls through the live thread and native pointer dispatch.
 use super::{CASES, Harness, Message, MouseButton, bounds, host::Request, thread_images::connect};
 use serde_json::json;
 use std::time::Duration;
+
+#[test]
+fn folded_code_keeps_the_full_copy_and_wrap_position() {
+    let code = (1..=21)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut h = Harness::new(
+        false,
+        true,
+        1100.,
+        840.,
+        vec![Message::Assistant(format!(
+            "```rust startLine=99\n{code}\n```"
+        ))],
+    );
+    h.update(|app, _, cx| {
+        app.settings.expand_long_code_blocks = false;
+        app.settings.wrap_code_blocks = false;
+        cx.notify();
+    });
+    h.draw();
+    h.read(|app, _| {
+        assert!(app.thread.painted_in_thread("line_7"));
+        assert!(!app.thread.painted_in_thread("line_8"));
+    });
+    let copy = bounds("code-copy").unwrap();
+    let wrap = bounds("code-wrap").unwrap();
+    h.window.simulate_mouse_move(copy.center());
+    h.draw();
+    h.window.simulate_click(copy.center(), MouseButton::Left);
+    h.draw();
+    h.read(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(code.as_str())
+        );
+    });
+    assert_eq!(bounds("code-wrap").unwrap(), wrap);
+    h.window
+        .simulate_click(bounds("code-fold").unwrap().center(), MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert!(app.thread.painted_in_thread("line_21")));
+}
 
 #[test]
 fn tool_group_releases_its_rows_after_the_header_closes() {

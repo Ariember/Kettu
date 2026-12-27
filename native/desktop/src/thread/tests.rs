@@ -1041,11 +1041,26 @@ fn code_block_fold_threshold_defaults_streaming_and_manual_overrides() {
 
     let over_limit = build_code_block_data("rs", &lines(21));
     assert_eq!(over_limit.line_count, 21);
-    let (_, hidden, _) = over_limit
+    let (head, hidden, _) = over_limit
         .folded_code
         .as_ref()
         .expect("blocks over 20 lines should prepare a folded preview");
-    assert_eq!(*hidden, 5);
+    assert_eq!(head.as_ref(), lines(7));
+    assert_eq!(*hidden, 14);
+    assert_eq!(over_limit.code.as_ref(), lines(21));
+
+    let numbered = build_code_block_data("rust startLine=99", &lines(21));
+    assert_eq!(numbered.start_line, 99);
+    for info in [
+        "rust startLine=0",
+        "rust startLine=-3",
+        "rust startLine=+3",
+        "rust startLine=12px",
+        "rust startLine=4294967296",
+        "rust title=\"the startLine=12 option\"",
+    ] {
+        assert_eq!(build_code_block_data(info, "").start_line, 1, "{info}");
+    }
 
     // Incomplete streaming fences and short blocks never fold.
     assert!(!code_block_is_folded(true, true, false, false, Some(true)));

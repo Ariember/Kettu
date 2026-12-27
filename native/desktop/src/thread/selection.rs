@@ -688,6 +688,47 @@ enum TextBody {
     Inline(InlineText),
 }
 
+struct CodeGutter {
+    first: usize,
+    size: Pixels,
+    color: Hsla,
+}
+
+impl CodeGutter {
+    // Only logical lines get a number. Use the shaped wraps of the source so
+    // toggling wrap never detaches a label from its line or changes selection.
+    fn paint(&self, layout: &gpui::TextLayout, window: &mut Window, cx: &mut App) {
+        let bounds = layout.bounds();
+        let visible = window.content_mask().bounds;
+        let right = bounds.left() - px(14.);
+        if right <= visible.left() || bounds.bottom() <= visible.top() {
+            return;
+        }
+        let height = layout.line_height();
+        let mut top = bounds.top();
+        for (offset, line) in layout.line_layouts().iter().enumerate() {
+            if top >= visible.bottom() {
+                break;
+            }
+            if top + height > visible.top() {
+                let text = (self.first + offset).to_string();
+                let mut run = window.text_style().to_run(text.len());
+                run.color = self.color;
+                let label = window
+                    .text_system()
+                    .shape_line(text.into(), self.size, &[run], None);
+                let origin = point(right - label.width, top);
+                if let Err(err) =
+                    label.paint(origin, height, gpui::TextAlign::Left, None, window, cx)
+                {
+                    eprintln!("Failed to paint code line number: {err}");
+                }
+            }
+            top += line.size(height).height;
+        }
+    }
+}
+
 pub(super) struct SelectableText {
     id: ElementId,
     node: SelectableId,
@@ -700,6 +741,7 @@ pub(super) struct SelectableText {
     link_icon_color: Hsla,
     link_local_icon_color: Hsla,
     image_link_color: Hsla,
+    gutter: Option<CodeGutter>,
     clip_height: Option<Pixels>,
     selection_color: Hsla,
     selection: Rc<RefCell<SelectionState>>,
@@ -736,6 +778,7 @@ impl SelectableText {
             link_icon_color: gpui::transparent_black(),
             link_local_icon_color: gpui::transparent_black(),
             image_link_color: gpui::transparent_black(),
+            gutter: None,
             clip_height: None,
             selection_color,
             selection,
@@ -744,6 +787,11 @@ impl SelectableText {
 
     pub fn with_clip_height(mut self, height: Pixels) -> Self {
         self.clip_height = Some(height);
+        self
+    }
+
+    pub fn with_line_numbers(mut self, first: usize, size: Pixels, color: Hsla) -> Self {
+        self.gutter = Some(CodeGutter { first, size, color });
         self
     }
 
@@ -993,6 +1041,11 @@ impl Element for SelectableText {
         }
 
         layout.paint_foreground(window, cx);
+        if let Some(gutter) = &self.gutter
+            && let Layout::Plain(layout) = layout
+        {
+            gutter.paint(layout, window, cx);
+        }
 
         for (link_ix, link) in self.links.iter().enumerate() {
             if let Some(icon_range) = &link.icon_range {

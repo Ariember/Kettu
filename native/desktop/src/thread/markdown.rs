@@ -3,8 +3,10 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use gpui::{
     ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    StrikethroughStyle, Styled as _, TextAlign, WhiteSpace, div, prelude::FluentBuilder as _, px,
+    StrikethroughStyle, Styled as _, TextAlign, div, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder as _, px,
 };
+use gpui_component::tooltip::Tooltip;
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd,
 };
@@ -12,7 +14,7 @@ use unicode_script::{Script, UnicodeScript as _};
 
 use crate::{
     Workbench,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 use super::{
@@ -31,7 +33,7 @@ mod tail;
 pub(super) use plugin_slot::CodeFenceSlots;
 
 const CODE_FOLD_THRESHOLD: usize = 20;
-const CODE_FOLD_HEAD_LINES: usize = 16;
+const CODE_FOLD_HEAD_LINES: usize = 7;
 
 pub(super) const INLINE_CODE_PAD: char = '\u{00A0}';
 
@@ -223,6 +225,7 @@ pub(super) struct CodeBlockData {
     pub raw_lang: SharedString,
     pub is_fenced: bool,
     pub filename: Option<SharedString>,
+    pub start_line: usize,
     pub code: SharedString,
     pub line_count: usize,
     pub spans: Arc<[(Range<usize>, SynKind)]>,
@@ -1291,11 +1294,35 @@ fn build_code_block_data_with_fence(info: &str, raw: &str, is_fenced: bool) -> C
         raw_lang: raw_lang.into(),
         is_fenced,
         filename: filename.map(Into::into),
+        start_line: fence_start_line(info),
         code: cleaned_owned.into(),
         line_count,
         spans,
         folded_code,
     }
+}
+
+fn fence_start_line(info: &str) -> usize {
+    let mut quote = None;
+    for token in info.split_whitespace().skip(1) {
+        if quote.is_none()
+            && let Some(value) = token.strip_prefix("startLine=")
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(line) = value.parse::<u32>()
+            && line > 0
+        {
+            return line as usize;
+        }
+        // A quoted title or path can contain the same words as a fence option.
+        for ch in token.chars().filter(|&ch| matches!(ch, '"' | '\'')) {
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(ch);
+            }
+        }
+    }
+    1
 }
 
 fn parse_fence_info(info: &str) -> (String, String, Option<String>) {
@@ -2027,6 +2054,51 @@ fn render_block_kind(
     }
 }
 
+#[derive(IntoElement)]
+struct CodeFrame {
+    key: (usize, usize, usize),
+    header: Option<Div>,
+    body: Div,
+    tools: Div,
+    copied: bool,
+    theme: Theme,
+}
+
+impl gpui::RenderOnce for CodeFrame {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let t = self.theme;
+        let actions = super::motion::Actions::new(
+            self.key.0,
+            self.key.1,
+            self.copied || window.viewport_size().width < px(720.),
+            t.reduce_motion,
+            window,
+            cx,
+        );
+        let tools = self
+            .tools
+            .track_focus(&actions.focus)
+            .opacity(actions.opacity);
+        let frame = if let Some(header) = self.header {
+            col()
+                .w_full()
+                .min_w_0()
+                .child(header.child(tools))
+                .child(self.body)
+        } else {
+            self.body.relative().child(
+                tools
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(8.))
+                    .rounded(px(6.))
+                    .bg(t.c("bg-code-block").opacity(0.88)),
+            )
+        };
+        actions.area(frame.into_any_element())
+    }
+}
+
 fn render_code_frame(
     code: &CodeBlockData,
     node: SelectableId,
@@ -2077,16 +2149,11 @@ fn render_code_frame(
             rctx.started_live,
             rctx.code_fold_overrides.get(&key).copied(),
         );
-    let (shown_code, hidden_lines, active_spans, shown_line_count) =
+    let (shown_code, hidden_lines, active_spans) =
         if show_folded && let Some((head, hidden, head_spans)) = &code.folded_code {
-            (
-                head.clone(),
-                *hidden,
-                head_spans.clone(),
-                CODE_FOLD_HEAD_LINES,
-            )
+            (head.clone(), *hidden, head_spans.clone())
         } else {
-            (code.code.clone(), 0, code.spans.clone(), code.line_count)
+            (code.code.clone(), 0, code.spans.clone())
         };
 
     let highlights: Vec<(Range<usize>, HighlightStyle)> = active_spans
@@ -2098,21 +2165,13 @@ fn render_code_frame(
         && matched_fence.is_none()
         && !is_incomplete
         && code.filename.is_none()
-        && code.lang.is_empty()
-        && code.line_count <= 2;
+        && code.line_count <= 3
+        && !code.code.trim().is_empty();
 
-    let digits = shown_line_count.max(1).to_string().len();
+    // A fold only hides content. Keep the gutter at the width of the full block.
+    let digits = (code.start_line + code.line_count - 1).to_string().len();
     let code_size = thread_code_size(t, rctx.settings);
     let gutter_w = (digits as f32 * code_size * 0.6).max(18.) + 14.;
-
-    let mut line_nums = String::with_capacity(shown_line_count * (digits + 1));
-    for n in 1..=shown_line_count {
-        if n > 1 {
-            line_nums.push('\n');
-        }
-        use std::fmt::Write as _;
-        let _ = write!(line_nums, "{n}");
-    }
 
     let copy_raw: SharedString = runnable_command
         .clone()
@@ -2149,59 +2208,53 @@ fn render_code_frame(
                 cx,
             )
         });
-    let copy_btn = row()
-        .id(("code-copy", ((node.msg_ix as u64) << 16) | (code_ix as u64)))
-        .gap(px(4.0))
-        .h(px(24.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .text_size(px(11.5))
-        .text_color(if is_copied {
-            t.c("success")
-        } else {
-            t.c("text-secondary")
-        })
-        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    let button = |id: &'static str, label: &'static str| {
+        test_target(row(), id)
+            .id((id, ((node.msg_ix as u64) << 16) | code_ix as u64))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.bg(t.c("thread-hover")))
+            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .size(px(26. * t.ui_scale()))
+            .flex_none()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("thread-hover")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    };
+    let copy_label = if is_copied {
+        t.tr("Copied", "已复制")
+    } else {
+        t.tr("Copy code", "复制代码")
+    };
+    let copy_btn = button("code-copy", copy_label)
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_raw.to_string()));
             this.thread.mark_copied(CopiedTarget::CodeBlock(key), cx);
         }))
-        .child(icon(
-            if is_copied {
-                "Tick02Icon"
-            } else {
-                "Copy01Icon"
-            },
-            13.0,
-            if is_copied {
-                t.c("success")
-            } else {
-                t.c("text-secondary")
-            },
-        ))
-        .when(is_copied, |d| d.child(t.tr("Copied", "已复制")));
+        .child(super::motion::CopyGlyph {
+            copied: is_copied,
+            t,
+        });
 
-    let wrap_btn = div()
-        .id(("code-wrap", ((node.msg_ix as u64) << 16) | (code_ix as u64)))
-        .w(px(24.0))
-        .h(px(24.0))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
+    let wrap_btn = button("code-wrap", t.tr("Wrap lines", "自动换行"))
+        .aria_toggled(wrap.into())
         .when(wrap, |d| d.bg(t.c("bg-selected")))
-        .hover(|s| s.bg(t.c("bg-hover")))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             if !this.thread.code_wrap.remove(&key) {
                 this.thread.code_wrap.insert(key);
             }
-            this.remeasure_thread_item(key.1);
+            if let Some(session) = this.sessions.get(key.0)
+                && key.1 < session.list.item_count()
+            {
+                session.list.remeasure_items(key.1..key.1 + 1);
+            }
             cx.notify();
         }))
         .child(icon(
@@ -2226,6 +2279,15 @@ fn render_code_frame(
         t.c("selection"),
         rctx.selection.clone(),
     );
+    let code_text = if compact {
+        code_text
+    } else {
+        code_text.with_line_numbers(
+            code.start_line,
+            px(code_size),
+            crate::settings::themes::syntax_color(t, "gutter", "text-disabled"),
+        )
+    };
 
     let body_row = div()
         .id((
@@ -2248,39 +2310,20 @@ fn render_code_frame(
             "text-primary",
         ))
         .when(!wrap, |d| d.overflow_x_scroll())
-        .when(!compact, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .w(px(gutter_w))
-                    .pr(px(14.))
-                    .text_align(TextAlign::Right)
-                    .text_color(crate::settings::themes::syntax_color(
-                        t,
-                        "gutter",
-                        "text-disabled",
-                    ))
-                    .whitespace_nowrap()
-                    .child(line_nums),
-            )
-        })
+        .when(!compact, |d| d.child(div().flex_none().w(px(gutter_w))))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
                 .map(|d| {
                     if wrap {
-                        d.whitespace_normal()
+                        d.flex_1().min_w_0().whitespace_normal()
                     } else {
-                        let mut s = d;
-                        s.style().text.white_space = Some(WhiteSpace::Nowrap);
-                        s
+                        d.flex_none().whitespace_nowrap()
                     }
                 })
                 .child(code_text),
         );
 
-    let mut frame = col()
+    let shell = col()
         .w_full()
         .min_w_0()
         .relative()
@@ -2294,22 +2337,18 @@ fn render_code_frame(
         .border_color(t.c("code-block-border"))
         .overflow_hidden();
 
-    if compact {
-        frame = frame.group("compact-code").child(body_row).child(
-            div()
-                .absolute()
-                .top(px(5.0))
-                .right(px(6.0))
-                .rounded(px(5.0))
-                .bg(t.c("bg-code-block"))
-                .opacity(if is_copied { 1.0 } else { 0.0 })
-                .group_hover("compact-code", |s| s.opacity(1.0))
-                .child(copy_btn),
-        );
-    } else {
-        let header = row()
+    let tools = row()
+        .flex_none()
+        .gap(px(2.))
+        .when(!compact && !is_runnable && !show_fence_preview, |d| {
+            d.child(wrap_btn)
+        })
+        .child(copy_btn);
+    let header = (!compact).then(|| {
+        row()
             .w_full()
-            .h(px(32.))
+            .min_w_0()
+            .h(px(32. * t.ui_scale()))
             .pl(px(14.))
             .pr(px(8.))
             .gap(px(8.))
@@ -2364,6 +2403,9 @@ fn render_code_frame(
             .when(!code.lang.is_empty(), |d| {
                 d.child(
                     div()
+                        .min_w_0()
+                        .truncate()
+                        .font(rctx.settings.code_font())
                         .text_size(px(12.5))
                         .text_color(t.c("code-block-header-fg"))
                         .child(code.lang.clone()),
@@ -2407,69 +2449,86 @@ fn render_code_frame(
                 ))
             })
             .when_some(run_btn, |d, btn| d.child(btn))
-            .when(!is_runnable && !show_fence_preview, |d| d.child(wrap_btn))
-            .child(copy_btn);
-
-        let stage_body = if let Some((entry, matched_lang)) = matched_fence
-            && show_fence_preview
-        {
-            plugin_slot::render_code_fence_stage(key, entry, &matched_lang, &code.code, cx)
-                .into_any_element()
-        } else {
-            body_row.into_any_element()
-        };
-
-        frame = frame.child(header).child(stage_body);
-    }
-
-    if let Some(footer) = reply_footer {
-        frame = frame.child(footer);
-    }
+    });
+    let stage_body = if let Some((entry, matched_lang)) = matched_fence
+        && show_fence_preview
+    {
+        plugin_slot::render_code_fence_stage(key, entry, &matched_lang, &code.code, cx)
+            .into_any_element()
+    } else {
+        body_row.into_any_element()
+    };
+    let mut frame = col()
+        .w_full()
+        .min_w_0()
+        .child(stage_body)
+        .children(reply_footer);
 
     if !show_fence_preview && !is_runnable && !is_incomplete && code.folded_code.is_some() {
         let fold_label = if show_folded {
             if t.zh {
-                format!("展开其余 {hidden_lines} 行")
+                format!("再显示 {hidden_lines} 行")
             } else {
                 format!("Show {hidden_lines} more lines")
             }
         } else {
-            t.tr("Show fewer lines", "收起代码").to_string()
+            t.tr("Show fewer lines", "收起").to_string()
         };
         frame = frame.child(
-            row()
-                .id(("code-fold", ((node.msg_ix as u64) << 16) | (code_ix as u64)))
+            test_target(row(), "code-fold")
                 .w_full()
-                .h(px(28.0))
-                .px(px(12.0))
-                .gap(px(6.0))
                 .justify_center()
-                .cursor_pointer()
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("text-secondary"))
-                .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_code_block_folded(key, cx);
-                }))
-                .child(icon(
-                    if show_folded {
-                        "ArrowDown01Icon"
-                    } else {
-                        "ArrowUp02Icon"
-                    },
-                    13.0,
-                    t.c("text-secondary"),
-                ))
-                .child(fold_label),
+                .pt(px(4.))
+                .pb(px(10.))
+                .when(show_folded, |bar| {
+                    bar.mt(px(-28.)).pt(px(16.)).bg(linear_gradient(
+                        180.,
+                        linear_color_stop(t.c("bg-code-block").opacity(0.), 0.),
+                        linear_color_stop(t.c("bg-code-block"), 0.68),
+                    ))
+                })
+                .child(
+                    row()
+                        .id(("code-fold", ((node.msg_ix as u64) << 16) | (code_ix as u64)))
+                        .role(gpui::Role::Button)
+                        .aria_label(fold_label.clone())
+                        .aria_expanded(!show_folded)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        .h(px(24. * t.ui_scale()))
+                        .px(px(11.))
+                        .rounded_full()
+                        .bg(t.c("bg-app"))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_code_block_folded(key, cx);
+                        }))
+                        .child(fold_label),
+                ),
         );
     }
 
-    frame
+    let scope = ((key.0 as u64) << 48) | ((key.1 as u64) << 16) | key.2 as u64;
+    div()
+        .w_full()
+        .min_w_0()
+        .child(shell.id(("md-code-frame", scope)).child(CodeFrame {
+            key,
+            header,
+            body: frame,
+            tools,
+            copied: is_copied,
+            theme: t,
+        }))
 }
 
 #[derive(Clone, Copy)]
