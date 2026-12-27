@@ -3,7 +3,7 @@
 // `BotManager` with a local in-process fake agent (no real CLI sign-in, no user config, no
 // outbound network, and zero mocked RPC replies).
 
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -132,7 +132,7 @@ describe('BotMentionsService -> real Attachments + SessionManager + BotManager E
   const activeBots: BotManager[] = []
 
   beforeEach(async () => {
-    tmpDir = await mkdtemp(path.join(tmpdir(), 'kettu-bot-mention-e2e-'))
+    tmpDir = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-bot-mention-e2e-')))
     projectDir = path.join(tmpDir, 'workspace')
     await mkdir(path.join(projectDir, 'src'), { recursive: true })
   })

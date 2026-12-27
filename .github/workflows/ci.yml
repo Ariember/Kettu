@@ -202,6 +202,10 @@ jobs:
       # Vitest builds and loads the same Rust kernel as the desktop and daemon.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - name: Run tests
+        # The Windows user profile in TEMP can be an 8.3 alias. Real paths must round-trip.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: pnpm test:${{ matrix.suite }}
 
   gpui:
@@ -219,6 +223,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - run: pnpm test:gpui
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
 
   bridge:
     name: Protocol bridge
