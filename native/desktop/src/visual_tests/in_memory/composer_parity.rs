@@ -314,6 +314,32 @@ fn queue_fans_above_the_editor_and_wheel_and_escape_stay_in_the_queue() {
 }
 
 #[test]
+fn queue_navigation_returns_to_the_editor_when_one_message_remains() {
+    let mut h = queued_session(false, false, 960., 760.);
+    let tab = bounds("queue-card-0").unwrap().center();
+    h.window.simulate_mouse_move(tab);
+    h.window.simulate_click(tab, MouseButton::Left);
+    h.draw();
+    h.window.simulate_keystroke("end");
+    h.draw();
+    assert!(bounds("queue-card-6").is_ok());
+    h.update(|app, window, cx| {
+        assert!(!app.composer.editor_focused(window, cx));
+        let last = app.sessions[0].queue.items.last().unwrap().clone();
+        app.sessions[0].queue.replace(vec![last], false);
+        cx.notify();
+    });
+    h.draw();
+    h.window.simulate_input("!");
+    h.draw();
+    h.update(|app, window, cx| {
+        assert!(app.composer.editor_focused(window, cx));
+        assert_eq!(app.composer.value(cx), "Draft!");
+        assert_eq!(app.sessions[0].queue.items[0].entry, "item-6");
+    });
+}
+
+#[test]
 fn queue_leaves_after_a_delay_and_keyboard_navigation_reaches_the_last_editable_row() {
     let mut h = queued_session(true, true, 720., 660.);
     let tab = bounds("queue-card-0").unwrap();

@@ -341,9 +341,13 @@ impl Workbench {
         let enabled =
             active && count > 1 && self.overlay.is_none() && !self.has_blocking_non_overlay_popup();
         if active && !enabled {
-            if count == 0
-                && self.composer.queue_fan.focus.contains_focused(window, cx)
+            // Arrow navigation focuses the stack itself. A single remaining message
+            // has no stack navigation, but its individual actions are still usable.
+            let focus = &self.composer.queue_fan.focus;
+            if (count == 0 && focus.contains_focused(window, cx)
+                || count == 1 && focus.is_focused(window))
                 && self.overlay.is_none()
+                && !self.has_blocking_non_overlay_popup()
             {
                 self.composer.focus(window, cx);
             }
