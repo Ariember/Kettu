@@ -290,13 +290,16 @@ export async function verifyLiveClient(LiveClient) {
     },
   })
   const blocked = await invoke({ op: 'queue', now: true, text: 'switching', token: 8 })
-  assert.deepEqual(blocked.find((x) => x.op === 'queued'), {
-    v: 1,
-    op: 'queued',
-    id: 0,
-    token: 8,
-    entry: 'q',
-  })
+  assert.deepEqual(
+    blocked.find((x) => x.op === 'queued'),
+    {
+      v: 1,
+      op: 'queued',
+      id: 0,
+      token: 8,
+      entry: 'q',
+    },
+  )
   assert.equal(blocked.find((x) => x.op === 'failure')?.error, 'sendnow_failed')
   assert.equal(paramsFor('sessions.steer').length, 1)
   assert.equal(paramsFor('sessions.sendNow').length, 1)
