@@ -1243,9 +1243,9 @@ impl Workbench {
         self.send_live_task_action(TaskActionRequest::new(action.task_id, kind, payload), cx);
     }
 
-    fn send_live_task_action(&mut self, req: TaskActionRequest, cx: &mut Context<Self>) {
+    fn send_live_task_action(&mut self, req: TaskActionRequest, cx: &mut Context<Self>) -> bool {
         if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
-            return;
+            return false;
         }
         let id = self.active;
         if let Some(token) = self.send_service("tasks", id, req.payload, cx) {
@@ -1261,7 +1261,9 @@ impl Workbench {
                 kind: req.kind,
             });
             cx.notify();
+            return true;
         }
+        false
     }
 
     pub(super) fn submit_live_task_save_workflow(
@@ -1818,7 +1820,7 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn restore_live_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn restore_live_task(&mut self, task_id: String, cx: &mut Context<Self>) -> bool {
         let payload = json!({
             "action": "update",
             "taskId": task_id,
@@ -1827,7 +1829,7 @@ impl Workbench {
         self.send_live_task_action(
             TaskActionRequest::new(task_id, ActionKind::Restore, payload),
             cx,
-        );
+        )
     }
 
     pub(crate) fn show_task_archive_undo_toast(
@@ -1857,13 +1859,39 @@ impl Workbench {
         self.live_tasks.archive_undo.dismiss_serial(serial);
     }
 
-    pub(crate) fn undo_archived_task(&mut self, serial: u64, cx: &mut Context<Self>) {
-        let undo = &mut self.live_tasks.archive_undo;
-        if undo.active().is_some_and(|toast| toast.serial == serial)
-            && let Some(toast) = undo.take()
-        {
-            self.restore_live_task(toast.task_id, cx);
+    pub(crate) fn undo_archived_task(&mut self, serial: u64, cx: &mut Context<Self>) -> bool {
+        let Some(toast) = self
+            .live_tasks
+            .archive_undo
+            .active()
+            .filter(|t| t.serial == serial)
+        else {
+            return false;
+        };
+        if self.live_tasks.action_busy() {
+            self.notice(
+                self.theme.tr(
+                    "Another task action is in progress. Try again shortly.",
+                    "另一项任务操作正在进行，请稍后重试。",
+                ),
+                cx,
+            );
+            return false;
         }
+        if !self.services_ready() || self.active >= self.sessions.len() {
+            self.notice(
+                self.theme.tr(
+                    "Host unavailable. Request was not sent.",
+                    "主机暂时不可用，请求未发送。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if !self.restore_live_task(toast.task_id.clone(), cx) {
+            return false;
+        }
+        self.live_tasks.archive_undo.dismiss_serial(serial)
     }
 
     pub(super) fn open_settings_archived_tasks(

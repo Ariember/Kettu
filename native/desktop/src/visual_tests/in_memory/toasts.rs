@@ -3,6 +3,72 @@ use gpui::{MouseMoveEvent, point};
 use std::time::Duration;
 
 #[test]
+fn task_undo_survives_a_busy_action_and_a_full_host_queue() {
+    use host::{Host, Request};
+    use serde_json::json;
+
+    let mut h = Harness::new(false, true, 1100., 800., vec![]);
+    let (mut host, commands) = Host::fixture();
+    host.ready = true;
+    h.update(|app, _, cx| {
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.show_task_archive_undo_toast("a".into(), "First".into(), cx);
+        app.archive_live_task("b".into(), cx);
+    });
+    let next_update = || {
+        std::iter::from_fn(|| commands.try_recv().ok()).find_map(|cmd| match cmd.request {
+            Request::Service {
+                service: "tasks",
+                token,
+                data,
+            } if data["action"] == "update" => Some((cmd.id, token, data)),
+            _ => None,
+        })
+    };
+    let (id, token, data) = next_update().unwrap();
+    assert_eq!(data["taskId"], "b");
+    let click_undo = |h: &mut Harness| {
+        h.draw();
+        let at = bounds("task-archive-undo-action").unwrap().center();
+        h.window.simulate_click(at, MouseButton::Left);
+        h.draw();
+    };
+    click_undo(&mut h);
+    assert!(next_update().is_none());
+    h.update(|app, window, cx| {
+        assert!(app.toasts.message().is_none());
+        assert!(app.task_archive_title(1).is_some());
+        app.receive_tasks(id, token, Err("request_failed".into()), window, cx);
+        app.toasts.clear_messages(cx);
+        while !commands.is_full() {
+            assert!(
+                app.send_service("tasks", 0, json!({"action":"list"}), cx)
+                    .is_some()
+            );
+        }
+    });
+    click_undo(&mut h);
+    assert!(next_update().is_none());
+    h.update(|app, _, cx| {
+        assert_eq!(
+            app.toasts.message(),
+            Some("Host unavailable. Request was not sent.")
+        );
+        assert!(app.task_archive_title(1).is_some());
+        app.toasts.clear_messages(cx);
+    });
+    click_undo(&mut h);
+    assert_eq!(
+        next_update().unwrap().2,
+        json!({"action":"update","taskId":"a","archived":false})
+    );
+    assert!(next_update().is_none());
+    assert!(bounds("task-archive-undo-action").is_err());
+    h.read(|app, _| assert!(app.task_archive_title(1).is_none()));
+}
+
+#[test]
 fn notifications_center_over_chat_and_give_focus_back_without_stopping_a_turn() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Chat".into())]);

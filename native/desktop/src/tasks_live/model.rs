@@ -823,10 +823,6 @@ impl TaskArchiveUndoState {
         serial
     }
 
-    pub(super) fn take(&mut self) -> Option<TaskArchiveUndoToast> {
-        self.active.take()
-    }
-
     pub(super) fn dismiss_serial(&mut self, serial: u64) -> bool {
         if self.active.as_ref().is_some_and(|t| t.serial == serial) {
             self.active = None;
@@ -1211,7 +1207,7 @@ impl State {
         self.pending_detail.is_some()
     }
 
-    pub(super) fn action_busy(&self) -> bool {
+    pub(crate) fn action_busy(&self) -> bool {
         self.pending_action.is_some()
     }
 

@@ -62,6 +62,11 @@ impl Source {
 
 type Action = Box<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
+enum Activation {
+    Run(Action),
+    UndoTask(u64),
+}
+
 pub(crate) struct Card {
     title: SharedString,
     pub(crate) detail: Option<SharedString>,
@@ -79,14 +84,14 @@ impl Card {
         }
     }
 
-    fn archive(title: String, warning: bool, action: Action) -> Self {
+    fn archive(title: String, warning: bool, action: Option<Action>) -> Self {
         Self {
             icon: Some(if warning {
                 ("Alert02Icon", "toast-warning")
             } else {
                 ("Archive01Icon", "toast-muted")
             }),
-            action: Some(action),
+            action,
             ..Self::new(title)
         }
     }
@@ -300,7 +305,7 @@ impl Workbench {
                 Some(Card::archive(
                     toast.message(self.theme),
                     toast.is_warning(),
-                    Box::new(move |app, _, cx| {
+                    Some(Box::new(move |app, _, cx| {
                         if app
                             .sidebar
                             .selection
@@ -310,14 +315,12 @@ impl Workbench {
                         {
                             app.undo_archived_sessions(cx);
                         }
-                    }),
+                    })),
                 ))
             }
-            Source::Task(serial) => Some(Card::archive(
-                self.task_archive_title(serial)?,
-                false,
-                Box::new(move |app, _, cx| app.undo_archived_task(serial, cx)),
-            )),
+            Source::Task(serial) => {
+                Some(Card::archive(self.task_archive_title(serial)?, false, None))
+            }
         }
     }
 
@@ -366,7 +369,7 @@ impl Workbench {
                 slide,
                 plain: matches!(entry.source, Source::Message(_)),
                 event: matches!(entry.source, Source::Event(_)),
-                has_action: card.action.take().is_some(),
+                has_action: card.action.take().is_some() || matches!(entry.source, Source::Task(_)),
                 card,
                 start: cx.background_executor().now(),
             });
@@ -376,7 +379,7 @@ impl Workbench {
     fn close_toast(
         &mut self,
         id: usize,
-        action: Option<&Action>,
+        action: Option<&Activation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -391,11 +394,18 @@ impl Workbench {
             .return_to
             .as_ref()
             .and_then(WeakFocusHandle::upgrade);
-        if let Some(run) = action
+        if let Some(action) = action
             && self.toasts.entries[index].end > self.toasts.now(cx)
         {
+            if let Activation::UndoTask(serial) = action
+                && !self.undo_archived_task(*serial, cx)
+            {
+                return;
+            }
             self.toasts.entries.remove(index);
-            run(self, window, cx);
+            if let Activation::Run(run) = action {
+                run(self, window, cx);
+            }
         } else {
             self.remove_toast(index, cx);
         }
@@ -711,23 +721,39 @@ impl Workbench {
                     }
                 }),
             );
-        if let Some(action) = card.action {
+        let action = match entry.source {
+            Source::Task(serial) => Some(Activation::UndoTask(serial)),
+            _ => card.action.map(Activation::Run),
+        };
+        if let Some(action) = action {
+            let disabled =
+                matches!(action, Activation::UndoTask(_)) && self.live_tasks.action_busy();
             body = body.child(
                 ui::test_target(action_button(t, is_event), action_id)
                     .id(action_id)
                     .role(Role::Button)
                     .aria_label(label)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.c("toast-foreground").opacity(0.05)))
-                    .active(|s| s.bg(t.c("toast-foreground").opacity(0.1)))
-                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        app.close_toast(serial, Some(&action), window, cx);
-                    })),
+                    .when(disabled, |b| {
+                        b.aria_description(t.tr(
+                            "Another task action is in progress.",
+                            "另一项任务操作正在进行。",
+                        ))
+                        .opacity(0.45)
+                        .cursor(gpui::CursorStyle::OperationNotAllowed)
+                    })
+                    .when(!disabled, |b| {
+                        b.focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("toast-foreground").opacity(0.05)))
+                            .active(|s| s.bg(t.c("toast-foreground").opacity(0.1)))
+                            .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.close_toast(serial, Some(&action), window, cx);
+                            }))
+                    }),
             );
         }
         let button = ui::test_target(close_button(t), close_id)
