@@ -630,7 +630,7 @@ fn popover_shadow(t: Theme) -> Vec<BoxShadow> {
     }]
 }
 
-fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_canonical_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
         if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {

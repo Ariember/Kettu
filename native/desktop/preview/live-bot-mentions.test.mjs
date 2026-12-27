@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import console from 'node:console'
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -131,7 +131,7 @@ function createHarness({
 }
 
 export async function verifyLiveBotMentions({ BotMentionsService }) {
-  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-mentions-'))
+  const tempRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-mentions-')))
   try {
     const srcDir = path.join(tempRoot, 'src')
     await mkdir(srcDir, { recursive: true })

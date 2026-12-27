@@ -1004,6 +1004,7 @@ pub(in crate::channels) fn render_attachment_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::composer::normalize_canonical_path;
 
     fn tiny_png() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 100, 40, 255]));
@@ -1037,7 +1038,9 @@ mod tests {
     #[test]
     fn side_files_use_escaped_local_links_and_keep_image_blocks_separate() {
         let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("clip #1.mp4");
+        // Windows TEMP can contain an 8.3 alias, which the file picker would have expanded.
+        let root = normalize_canonical_path(dir.path().canonicalize().unwrap());
+        let video = root.join("clip #1.mp4");
         std::fs::File::create(&video)
             .unwrap()
             .set_len(MAX_READ_FILE_BYTES + 1)
@@ -1054,7 +1057,7 @@ mod tests {
         assert!(link.starts_with("file:///"));
         assert!(link.ends_with("clip%20%231.mp4"));
 
-        let image = dir.path().join("preview.png");
+        let image = root.join("preview.png");
         std::fs::write(&image, tiny_png()).unwrap();
         let preview = store.push_adding("preview.png".into());
         assert!(store.finish_adding(preview, prepare_file(&image)));
@@ -1079,10 +1082,11 @@ mod tests {
     #[test]
     fn failed_file_links_block_the_question_until_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let blocked = dir.path().join(".env");
+        let root = normalize_canonical_path(dir.path().canonicalize().unwrap());
+        let blocked = root.join(".env");
         std::fs::write(&blocked, b"").unwrap();
         let mut store = SideAttachmentStore::default();
-        for path in [dir.path(), &blocked] {
+        for path in [&root, &blocked] {
             let key = store.push_adding("blocked".into());
             assert!(store.finish_adding(key, prepare_file(path)));
             assert!(store.has_failed());
