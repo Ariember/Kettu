@@ -1,4 +1,5 @@
 //! Session-scoped transcript media. Only the bound host resolves files and blobs.
+mod drawn;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -222,9 +223,14 @@ pub(super) struct ThreadImages {
     clock: Cell<u64>,
     entries: HashMap<Picture, Cached>,
     pending: HashMap<u32, Picture>,
+    drawn: drawn::Galleries,
 }
 
 impl ThreadImages {
+    pub(super) fn changed(&mut self, from: usize, prepended: usize) {
+        self.drawn.changed(from, prepended);
+    }
+
     fn tick(&self) -> u64 {
         let next = self.clock.get().wrapping_add(1);
         self.clock.set(next);

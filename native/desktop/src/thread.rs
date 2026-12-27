@@ -317,6 +317,9 @@ impl ThreadState {
                 .resize_with(session_ix + 1, SessionTrack::default);
         }
         self.find.on_messages_changed(session_ix, from, prepended);
+        if let Some(images) = self.images.get_mut(&session_ix) {
+            images.changed(from, prepended);
+        }
         let track = &mut self.sessions[session_ix];
 
         self.changes.changed(session_ix, from, prepended);

@@ -2329,7 +2329,13 @@ pub(super) fn render_tool_message(
     let gallery = card
         .images
         .filter(|_| !pictures.is_empty() && (generated || opts.expanded))
-        .map(|images| images.gallery(session_ix, msg_ix, 0, pictures, t, cx));
+        .map(|images| {
+            if generated {
+                images.drawn_gallery(card, pictures, cx)
+            } else {
+                images.gallery(session_ix, msg_ix, 0, pictures, t, cx)
+            }
+        });
     let wrap_rail = |el: Div| -> Div {
         let el = el.when_some(gallery, |el, gallery| {
             col().w_full().min_w_0().child(el).child(gallery.mt(px(6.)))

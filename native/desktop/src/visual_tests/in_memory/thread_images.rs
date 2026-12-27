@@ -122,6 +122,46 @@ fn image_only_prompt_and_generated_output_keep_their_own_rows() {
 }
 
 #[test]
+fn generated_gallery_expands_in_place_then_returns_to_two_rows() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let images = (0..12)
+            .map(|i| json!({"source":{"kind":"file","path":format!("generated-{i}.png")}}))
+            .collect::<Vec<_>>();
+        let (_requests, _) = connect(
+            &mut h,
+            json!([
+                {"kind":"tool","title":"Generate image","body":"done",
+                 "info":{"kind":"other","status":"completed","changes":[],
+                         "generatedImages":true,"images":images}}
+            ]),
+        );
+        let first = bounds("thread-image-0-0-0-0").unwrap();
+        let third = bounds("thread-image-0-0-0-2").unwrap();
+        let last = bounds("thread-image-0-0-0-5").unwrap();
+        assert_eq!(first.top(), third.top());
+        assert!(first.bottom() < last.top());
+        assert!(third.right() - first.left() <= px(601.));
+        assert!(bounds("thread-image-0-0-0-6").is_err());
+        let more = bounds("drawn-more").unwrap().center();
+        assert!(last.contains(&more));
+        h.window.simulate_click(more, MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert!(app.overlay.is_none()));
+        assert!(bounds("drawn-more").is_err());
+        h.update(|app, _, cx| app.jump_thread_to_bottom(cx));
+        h.draw();
+        let less = bounds("drawn-less").unwrap().center();
+        assert!(bounds("thread-image-0-0-0-11").unwrap().bottom() < less.y);
+        h.window.simulate_click(less, MouseButton::Left);
+        h.draw();
+        assert!(bounds("drawn-more").is_ok());
+        assert!(bounds("thread-image-0-0-0-6").is_err());
+        assert!(bounds("drawn-less").is_err());
+    }
+}
+
+#[test]
 fn folded_tools_open_the_latest_images_without_toggling_the_group() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);
