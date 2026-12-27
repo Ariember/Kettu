@@ -6,7 +6,13 @@ Use `pnpm dev --zh` for a [local agent session](../../docs/gpui-desktop.md#local
 
 ## Run
 
-Use the repository's Node.js and pnpm environment and install [rustup](https://rustup.rs/). On Windows use the MSVC toolchain with the Visual Studio C++ build tools and Windows SDK. The crate pins Rust in [rust-toolchain.toml](./rust-toolchain.toml). Run from the repository root.
+Use the repository's Node.js and pnpm environment and install [rustup](https://rustup.rs/). The crate pins Rust in [rust-toolchain.toml](./rust-toolchain.toml).
+
+- **Windows** — Use MSVC with the Visual Studio C++ build tools and Windows SDK.
+- **macOS** — Install Xcode with the Metal toolchain. The WebKit helper uses the system frameworks.
+- **Linux** — Install a C/C++ toolchain and the X11, Wayland and WebKitGTK development packages listed in [gpui-linux-deps.sh](../../tools/workflow/gpui-linux-deps.sh). The release workflow runs this script on hosted Ubuntu runners.
+
+Run from the repository root.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -40,15 +46,15 @@ GPUI maps supported CSS variables, colors, text sizes and corner radii to native
 
 ## Package the desktop
 
-Run `pnpm package:gpui` on the target computer. On Windows x64 the first build creates `dist/Kettu-GPUI-win32-x64/Kettu.exe`. The command prints the actual path and uses a fresh name if that directory already exists. Copy the entire directory, including `runtime` and the license notices.
+Run `pnpm package:gpui` on the target computer. The first build creates `dist/Kettu-GPUI-<platform>-<arch>/` with `Kettu.exe` on Windows or `Kettu` on macOS and Linux. The command prints the actual path and uses a fresh name if that directory already exists. Copy the entire directory, including `runtime` and the license notices.
 
-Open **Kettu.exe**, choose the language and select **Connect to this computer** or press Enter. The packaged client defaults to `--local`. It opens the welcome page without starting a service on first launch. Confirming the connection completes onboarding. Future launches reconnect to the configured profile automatically.
+Open **Kettu**, choose the language and select **Connect to this computer** or press Enter. The packaged client defaults to `--local`. It opens the welcome page without starting a service on first launch. Confirming the connection completes onboarding. Future launches reconnect to the configured profile automatically.
 
 Launching directly with `--live` on a fresh, isolated profile shows the two-step welcome and agents setup, which you can continue through or skip. An existing completed profile does not repeat it. A language chosen on the welcome screen is saved in the GPUI profile, while `--en` and `--zh` apply to a single launch. `Kettu.exe --version` reports the app version and build type.
 
 The packaged client starts the adjacent Node runtime, prebuilt local adapter and workers (including `device-worker.cjs`, `agent-device` and verified optional current-platform device helpers from `out/helpers` when present). It runs without a development checkout or a global Node installation. Git, a shell and the selected agent's CLI must be available on the destination computer for their respective features. The test host remains a development feature.
 
-Packaging uses the current standalone Node executable. If its license is missing beside the executable, packaging fetches the matching version's LICENSE from the Node.js repository. Set `KETTU_NODE_LICENSE` to the matching local license file to build offline.
+Packaging uses the current standalone Node executable. If its distribution lacks a license file, packaging fetches the matching version's LICENSE from the Node.js repository. Set `KETTU_NODE_LICENSE` to the matching local license file to build offline.
 
 ### Include the LAN web client
 

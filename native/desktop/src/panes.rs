@@ -292,7 +292,19 @@ impl Workbench {
         let safe_h = height.max(180.0);
 
         match pane {
+            #[cfg(windows)]
             Pane::Browser => self.render_builtin_browser(width, height, window, cx),
+            #[cfg(not(windows))]
+            Pane::Browser => crate::ui::col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(self.theme.c("text-secondary"))
+                .child(self.theme.tr(
+                    "The built-in browser requires Windows.",
+                    "内置浏览器仅支持 Windows。",
+                ))
+                .into_any_element(),
             Pane::Computer => {
                 let t = self.theme;
                 let banner = self.render_computer_session_banner((width - 32.).max(1.), cx);

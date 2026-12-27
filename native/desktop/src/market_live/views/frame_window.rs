@@ -1,4 +1,4 @@
-//! Custom plugin HTML windows use WebView2 on Windows.
+//! Custom plugin HTML windows use WebView2 on Windows and a private WebKit process on macOS and Linux.
 
 pub(super) mod protocol;
 #[cfg(windows)]
@@ -7,8 +7,32 @@ mod win;
 pub(crate) use protocol::FrameWindowEvent;
 
 pub(super) const fn supports_native_frame_window() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
 #[cfg(windows)]
 pub(crate) use win::{WindowGuard, open};
+
+#[cfg(not(windows))]
+pub(crate) use crate::web_surface::WindowGuard;
+
+#[cfg(not(windows))]
+pub(crate) fn open(
+    title: String,
+    document: String,
+    bridge_token: String,
+    _zh: bool,
+) -> Result<(WindowGuard, async_channel::Receiver<FrameWindowEvent>), &'static str> {
+    crate::web_surface::open(
+        title,
+        document,
+        bridge_token,
+        crate::web_surface::Protocol {
+            validate: protocol::validate_open_inputs,
+            parse: protocol::parse_frame_web_message,
+            encode: Some(protocol::encode_host_tell),
+            closed: || FrameWindowEvent::Closed,
+            error: FrameWindowEvent::Error,
+        },
+    )
+}

@@ -1,6 +1,7 @@
 //! Real pseudo-terminal (PTY) sessions for Kettu's native host kernel.
 //!
 //! - Windows: ConPTY with Windows Job Object process-tree cleanup.
+//! - Unix (Linux / macOS): POSIX PTY via `libc` with session/process-group cleanup.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -35,7 +36,12 @@ pub(crate) mod windows_job;
 #[cfg(windows)]
 pub use windows::PtySession;
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::PtySession;
+
+#[cfg(not(any(windows, unix)))]
 mod unsupported {
     use std::collections::BTreeMap;
     use std::io;

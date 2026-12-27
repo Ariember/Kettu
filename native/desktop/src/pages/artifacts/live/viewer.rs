@@ -559,22 +559,24 @@ impl Workbench {
             return pane;
         };
         let is_web = matches!(detail.content, ArtifactContent::Web(_));
+        #[cfg(windows)]
         let is_canvas = matches!(detail.content, ArtifactContent::Canvas(_));
         let embed = viewer.inline(detail) && !self.live_artifacts.frame.is_detached();
         if embed {
-            let (frame_w, zoom) = if is_web {
+            let (_frame_w, zoom) = if is_web {
                 viewer.frame_size(width)
             } else {
                 (width, 100)
             };
             self.ensure_inline_artifact_frame(viewer.mode, zoom, cx);
             let frame = &self.live_artifacts.frame;
+            #[cfg(windows)]
             if let Some(surface) = frame.inline_surface() {
                 pane = pane
-                    .when(frame_w < width, |b| b.bg(t.c("bg-subtle")))
+                    .when(_frame_w < width, |b| b.bg(t.c("bg-subtle")))
                     .child(
                         div()
-                            .w(px(frame_w))
+                            .w(px(_frame_w))
                             .mx_auto()
                             .flex_1()
                             .min_h_0()
@@ -643,10 +645,12 @@ impl Workbench {
         )
     }
 
-    fn artifact_overlay(&self, node: Div, radius: f32, modal: bool) -> Div {
-        node.when_some(self.live_artifacts.frame.inline_surface(), |el, surface| {
-            el.child(surface.overlay(radius, modal))
-        })
+    fn artifact_overlay(&self, node: Div, _radius: f32, _modal: bool) -> Div {
+        #[cfg(windows)]
+        if let Some(surface) = self.live_artifacts.frame.inline_surface() {
+            return node.child(surface.overlay(_radius, _modal));
+        }
+        node
     }
 
     fn artifact_viewer_dock(&self, width: f32, is_web: bool, cx: &mut Context<Self>) -> Div {
@@ -1184,22 +1188,22 @@ impl Workbench {
                     }
                 })),
             );
-            if active {
-                panel = panel.child(
-                    menu_row(
-                        "live-art-detail-open-frame",
-                        "BrowserIcon",
-                        t.tr("Open in separate window", "在独立窗口中打开"),
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_artifacts.viewer.menu = None;
-                        if !this.artifact_navigation_blocked(cx) {
-                            this.open_live_artifact_frame(None, cx);
-                        }
-                    })),
-                );
-            }
+        }
+        if active && d.supports_frame() {
+            panel = panel.child(
+                menu_row(
+                    "live-art-detail-open-frame",
+                    "BrowserIcon",
+                    t.tr("Open in separate window", "在独立窗口中打开"),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_artifacts.viewer.menu = None;
+                    if !this.artifact_navigation_blocked(cx) {
+                        this.open_live_artifact_frame(None, cx);
+                    }
+                })),
+            );
         }
         panel = panel.child(
             menu_row(

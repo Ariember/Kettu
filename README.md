@@ -72,15 +72,17 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 
 ## Download & Install
 
-### Prebuilt Windows Installers
+### Desktop Installers
 
-Desktop builds in this fork target Windows (`win32-x64` and `win32-arm64`), while keeping iOS device support, WSL, and SSH remote hosts. Download the NSIS installer (`Kettu-<version>-<arch>-setup.exe`) for your architecture from [**Releases**](https://github.com/Ariember/Kettu/releases).
+Check [**Releases**](https://github.com/Ariember/Kettu/releases) for the installers included in each release. Choose the file for your system and processor.
 
-1. Run `Kettu-<version>-<arch>-setup.exe` to install Kettu and its bundled `runtime` directory.
-2. Launch Kettu, choose your language, and confirm **Connect to this computer**.
-3. Ensure Git, a shell, and your preferred coding agent CLIs are installed and signed in on your machine.
+- **Windows** — Run `Kettu-<version>-<arch>-setup.exe` for x64 or ARM64.
+- **macOS** — Open `Kettu-<version>-<arch>.dmg` and drag Kettu to Applications. Use `arm64` for Apple silicon or `x64` for Intel.
+- **Linux** — Install `Kettu-<version>-<arch>.deb` on a compatible Debian-based system. Use `amd64` for x64 or `arm64` for ARM64.
 
-_All installers in this fork are independent and unsigned._
+Launch Kettu, choose your language, and confirm **Connect to this computer**. Install Git, a shell, and your preferred coding agent CLIs and sign in to the agents.
+
+_These independent builds have unsigned Windows and Linux installers. The macOS app is ad-hoc signed and has not been notarized by Apple._
 
 ### Build from Source
 

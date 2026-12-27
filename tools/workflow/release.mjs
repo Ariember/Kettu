@@ -44,10 +44,14 @@ export function releasePlan(env) {
   const runners = {
     'win32-x64': env.WINDOWS_RUNNER || 'windows-latest',
     'win32-arm64': 'windows-11-arm',
+    'darwin-arm64': env.MACOS_RUNNER || 'macos-latest',
+    'darwin-x64': env.MACOS_INTEL_RUNNER || 'macos-26-intel',
+    'linux-x64': env.LINUX_RUNNER || 'ubuntu-24.04',
+    'linux-arm64': env.LINUX_ARM_RUNNER || 'ubuntu-24.04-arm',
   }
   const full = TARGET === 'full-signed'
   if (full && env.HAS_SIGNING_KEY !== 'true') {
-    throw new Error('full-signed requires UPDATE_SIGNING_KEY. Choose all for desktop archives.')
+    throw new Error('full-signed requires UPDATE_SIGNING_KEY. Choose all for desktop installers.')
   }
   const include = Object.entries(runners)
     .filter(([target]) => full || TARGET === 'all' || target === TARGET)
@@ -70,6 +74,14 @@ export function installerArtifact(target, version) {
       return `Kettu-${version}-x64-setup.exe`
     case 'win32-arm64':
       return `Kettu-${version}-arm64-setup.exe`
+    case 'darwin-arm64':
+      return `Kettu-${version}-arm64.dmg`
+    case 'darwin-x64':
+      return `Kettu-${version}-x64.dmg`
+    case 'linux-x64':
+      return `Kettu-${version}-amd64.deb`
+    case 'linux-arm64':
+      return `Kettu-${version}-arm64.deb`
     default:
       throw new Error(`Unknown desktop target: ${target}`)
   }
@@ -104,13 +116,16 @@ export function uploadRelease(env, files, run) {
     throw new Error('The draft has other assets. Review it or choose another version.')
   }
   const notes = NOTES?.trim() || 'Install Kettu using the installer for your platform.'
+  const signing = files.some((name) => name.endsWith('.dmg'))
+    ? 'Desktop installers are unsigned. The macOS app is ad-hoc signed and not notarized.'
+    : 'Desktop installers are unsigned.'
   const options = [
     '--target',
     GITHUB_SHA,
     '--title',
     'Kettu ' + VERSION,
     '--notes',
-    `Independent desktop build from ${env.GITHUB_REPOSITORY}. Desktop installers are unsigned.\n\n${notes}`,
+    `Independent desktop build from ${env.GITHUB_REPOSITORY}. ${signing}\n\n${notes}`,
     '--prerelease=' + (CHANNEL === 'beta'),
   ]
   if (previous) {

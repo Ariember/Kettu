@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { runnerImport } from 'vite'
+import { installerArtifact, releasePlan } from '../../../tools/workflow/release.mjs'
 
 const {
   module: {
@@ -50,6 +51,17 @@ const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 assert.equal(desktopInstallerAsset('win32', 'x64', '0.1.1'), 'Kettu-0.1.1-x64-setup.exe')
 assert.equal(desktopInstallerAsset('win32', 'arm64', '0.1.1'), 'Kettu-0.1.1-arm64-setup.exe')
 assert.equal(desktopInstallerAsset('win32', 'ia32', '0.1.1'), null)
+
+const { include } = releasePlan({
+  GITHUB_REF: 'refs/heads/main',
+  TARGET: 'all',
+  CHANNEL: 'stable',
+  PUBLISH: 'false',
+})
+for (const { target } of include) {
+  const [platform, arch] = target.split('-')
+  assert.equal(desktopInstallerAsset(platform, arch, '0.1.1'), installerArtifact(target, '0.1.1'))
+}
 
 const installerBytes = Buffer.from('synthetic-nsis-installer-payload-v0.1.1')
 const installerHash = sha256(installerBytes)

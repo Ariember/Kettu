@@ -1,6 +1,6 @@
 name: Release
 
-# Only full-signed distributes native plugin manifests alongside the Windows desktop installers.
+# Only full-signed distributes native plugin manifests alongside the desktop installers.
 on:
   workflow_dispatch:
     inputs:
@@ -9,11 +9,15 @@ on:
         type: string
         default: ''
       target:
-        description: Windows desktop target (full-signed also requires the release signing key)
+        description: Desktop target (full-signed also requires the release signing key)
         type: choice
         options:
           - win32-x64
           - win32-arm64
+          - darwin-arm64
+          - darwin-x64
+          - linux-x64
+          - linux-arm64
           - all
           - full-signed
         default: win32-x64
@@ -61,6 +65,10 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
           HAS_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
           WINDOWS_RUNNER: ${{ vars.WINDOWS_RUNNER }}
+          MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          MACOS_INTEL_RUNNER: ${{ vars.MACOS_INTEL_RUNNER }}
+          LINUX_RUNNER: ${{ vars.LINUX_RUNNER }}
+          LINUX_ARM_RUNNER: ${{ vars.LINUX_ARM_RUNNER }}
         run: node tools/workflow/release.mjs plan
       - name: Reject existing tags
         if: inputs.version != ''
@@ -91,6 +99,16 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Install GPUI and WebKit build dependencies
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: bash tools/workflow/gpui-linux-deps.sh
+      - name: Check the Metal toolchain for GPUI
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
       - run: pnpm install --frozen-lockfile
       # The desktop and the services read the version from package.json.
       - name: Set the version
@@ -117,6 +135,7 @@ jobs:
       - name: Fetch and build the device helpers
         run: node tools/install/device-helpers.mjs
       - name: Ensure NSIS is installed
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           if (!(Get-Command makensis -ErrorAction SilentlyContinue) -and !(Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and !(Test-Path 'C:\Program Files\NSIS\makensis.exe')) {
@@ -129,11 +148,12 @@ jobs:
       - name: Package the standalone desktop
         run: pnpm package:gpui
       - name: Build and test the desktop installer
+        id: installer
         run: node tools/workflow/installer-gpui.mjs ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: release-gpui-${{ matrix.target }}
-          path: dist/Kettu-*-setup.exe
+          path: ${{ steps.installer.outputs.path }}
           compression-level: 0
           if-no-files-found: error
 

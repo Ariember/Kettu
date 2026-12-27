@@ -90,6 +90,24 @@ fn cache_replays_imports_and_repairs_outputs_without_rewriting_other_files() -> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn generated_web_surface_remains_executable() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let name = "kettu-web-surface";
+    generate(dir.path(), b"helper", &[], |stage, _| {
+        let helper = stage.join(name);
+        fs::write(&helper, b"fixture")?;
+        fs::set_permissions(helper, fs::Permissions::from_mode(0o755))?;
+        Ok(BTreeSet::new())
+    })?;
+    let mode = fs::metadata(dir.path().join(name))?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    Ok(())
+}
+
 #[test]
 fn icon_cache_follows_esm_exports_and_relinked_packages() -> io::Result<()> {
     fn node(args: &[&OsStr]) -> io::Result<String> {

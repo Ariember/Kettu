@@ -16,16 +16,19 @@ export async function verifyCuaPackaging() {
   const runtime = join(root, 'runtime')
   const file = (name) => join(folder, name)
   const hash = (value) => createHash('sha256').update(value).digest('hex')
-  const name = 'cua-driver.exe'
+  const windows = process.platform === 'win32'
+  const name = windows ? 'cua-driver.exe' : 'cua-driver'
   const bytes = 'inert packaging fixture'
   const fixture = async (name, value) => writeFile(file(name), value)
-  const tar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+  const tar = windows
+    ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+    : '/usr/bin/tar'
   try {
     assert.equal(await copyCuaDriver(runtime, { root }), false)
     assert.equal(await verifyInstalledDriver(folder), false)
     await mkdir(folder, { recursive: true })
     await mkdir(runtime)
-    const stamp = '0.0.1 win32-x64\n'
+    const stamp = windows ? '0.0.1 win32-x64\n' : '0.0.1 linux-x64\n'
     const notices = ['LICENSE.md', 'THIRD_PARTY_NOTICES.md'].map((file) => ({
       file,
       sha256: hash(file),
@@ -34,10 +37,13 @@ export async function verifyCuaPackaging() {
     await fixture('version', stamp)
     await fixture(name, bytes)
     await fixture('binary.sha256', hash(bytes) + '\n')
-    const zipPath = file('source-archive.zip')
-    const zip = spawnSync(tar, ['-acf', zipPath, '-C', folder, name], { windowsHide: true })
-    assert.equal(zip.status, 0, zip.stderr?.toString())
-    const archive = await readFile(zipPath)
+    const path = file(windows ? 'source-archive.zip' : 'source-archive.tar.gz')
+    const packed = spawnSync(tar, [windows ? '-acf' : '-czf', path, '-C', folder, name], {
+      windowsHide: true,
+    })
+    if (packed.error) throw packed.error
+    assert.equal(packed.status, 0, packed.stderr.toString())
+    const archive = await readFile(path)
     await fixture('source-archive', archive)
     const release = { archive: hash(archive), notices, stamp, name }
     const files = await verifiedDistribution(folder, release)
@@ -59,6 +65,14 @@ export async function verifyCuaPackaging() {
     await assert.rejects(() => verifiedDistribution(folder, release), /changed/)
     await fixture('binary.sha256', hash('changed') + '\n')
     await assert.rejects(() => verifiedDistribution(folder, release), /differs/)
+
+    // A locally thinned macOS installation must ship the original universal binary.
+    const mac = { ...release, stamp: '0.0.1 darwin-arm64\n' }
+    await fixture('version', mac.stamp)
+    const original = await verifiedDistribution(folder, mac)
+    assert.equal(original.get(name).toString(), bytes)
+    assert.equal(original.get('binary.sha256').toString(), hash(bytes) + '\n')
+    await fixture('version', stamp)
     await link(file(name), file('hardlink'))
     await assert.rejects(() => verifiedDistribution(folder, release), /Invalid/)
   } finally {

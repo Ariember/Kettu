@@ -246,7 +246,10 @@ impl Workbench {
             started: !session.messages.is_empty(),
             live,
             remote,
+            #[cfg(windows)]
             browser: self.builtin_browser_available(self.active),
+            #[cfg(not(windows))]
+            browser: false,
             board_floating: self.board_uses_floating(self.active)
                 || (session.is_draft()
                     && !session.project.trim().is_empty()
@@ -292,6 +295,7 @@ impl Workbench {
                 self.prompt_open_project(window, cx);
             }
             Pane::Requests => self.open_request_panel(window, cx),
+            #[cfg(windows)]
             Pane::Browser => {
                 self.activate_tab(tab, window, cx);
                 self.open_builtin_page(cx);

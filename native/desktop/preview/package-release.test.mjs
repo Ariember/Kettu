@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parse } from 'yaml'
 import {
   checkCi,
   installerArtifact,
@@ -19,15 +22,44 @@ const env = {
 const desktop = releasePlan({ ...env, VERSION: '' })
 assert.deepEqual(desktop.include, [{ target: 'win32-x64', os: 'windows-latest' }])
 const all = releasePlan({ ...env, TARGET: 'all' })
-assert.equal(all.include.length, 2)
+assert.deepEqual(all.include, [
+  { target: 'win32-x64', os: 'windows-latest' },
+  { target: 'win32-arm64', os: 'windows-11-arm' },
+  { target: 'darwin-arm64', os: 'macos-latest' },
+  { target: 'darwin-x64', os: 'macos-26-intel' },
+  { target: 'linux-x64', os: 'ubuntu-24.04' },
+  { target: 'linux-arm64', os: 'ubuntu-24.04-arm' },
+])
+const workflow = parse(
+  readFileSync(resolve(import.meta.dirname, '../../../.github/workflows/release.yml'), 'utf8'),
+)
+const targetInput = workflow.on.workflow_dispatch.inputs.target
+assert.equal(targetInput.default, 'win32-x64')
+assert.deepEqual(targetInput.options, [
+  ...all.include.map(({ target }) => target),
+  'all',
+  'full-signed',
+])
 for (const entry of all.include) {
   assert.deepEqual(releasePlan({ ...env, TARGET: entry.target }).include, [entry])
 }
+const custom = releasePlan({
+  ...env,
+  TARGET: 'all',
+  MACOS_RUNNER: 'mac-arm',
+  MACOS_INTEL_RUNNER: 'mac-intel',
+  LINUX_RUNNER: 'linux-amd',
+  LINUX_ARM_RUNNER: 'linux-arm',
+})
+assert.deepEqual(
+  custom.include.slice(2).map(({ os }) => os),
+  ['mac-arm', 'mac-intel', 'linux-amd', 'linux-arm'],
+)
 assert.throws(() => releasePlan({ ...env, TARGET: 'full-signed' }), /UPDATE_SIGNING_KEY/)
 assert.deepEqual(releasePlan({ ...env, TARGET: 'full-signed', HAS_SIGNING_KEY: 'true' }), all)
 assert.throws(() => releasePlan({ ...env, GITHUB_REF: 'refs/heads/rust' }), /main/)
-assert.throws(() => releasePlan({ ...env, TARGET: 'darwin-arm64' }), /target/)
-assert.throws(() => releasePlan({ ...env, TARGET: 'linux-x64' }), /target/)
+assert.throws(() => releasePlan({ ...env, TARGET: 'darwin-ia32' }), /target/)
+assert.throws(() => releasePlan({ ...env, TARGET: 'linux-arm' }), /target/)
 assert.throws(() => releasePlan({ ...env, TARGET: 'invalid' }), /target/)
 assert.throws(() => releasePlan({ ...env, VERSION: '', PUBLISH: 'true' }), /version/)
 for (const VERSION of ['v1.2.3', '1.2', '01.2.3', '1.2.3\nextra']) {
@@ -87,6 +119,10 @@ assert.deepEqual(
   [
     ['win32-x64', 'Kettu-1.2.3-x64-setup.exe'],
     ['win32-arm64', 'Kettu-1.2.3-arm64-setup.exe'],
+    ['darwin-arm64', 'Kettu-1.2.3-arm64.dmg'],
+    ['darwin-x64', 'Kettu-1.2.3-x64.dmg'],
+    ['linux-x64', 'Kettu-1.2.3-amd64.deb'],
+    ['linux-arm64', 'Kettu-1.2.3-arm64.deb'],
   ],
 )
 assert.throws(() => installerArtifact('invalid', '1.2.3'), /target/)
@@ -108,6 +144,13 @@ assert.deepEqual(
   calls[1].slice(-2),
   files.map((file) => 'release/' + file),
 )
+const installers = all.include.map(({ target }) => installerArtifact(target, env.VERSION))
+uploadRelease(env, [...installers, 'sha256sums.txt'], record())
+assert.deepEqual(
+  calls[1].slice(-7),
+  [...installers, 'sha256sums.txt'].map((file) => 'release/' + file),
+)
+assert(calls[1].some((arg) => arg.includes('not notarized')))
 
 const publish = { ...env, CHANNEL: 'beta', PUBLISH: 'true', NOTES: 'Changes\nMore details' }
 const draft = { draft: true, assets: files }

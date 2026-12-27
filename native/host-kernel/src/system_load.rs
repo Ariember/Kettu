@@ -7,25 +7,31 @@
 
 mod parse;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
 use std::collections::BTreeMap;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 const PLENTY_PERCENT: f64 = 20.0;
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "linux", windows, test))]
 const CRITICAL_PERCENT: f64 = 10.0;
 const MAX_SANE_WATTS: f64 = 2_000.0;
 const MAX_SANE_MILLIWATTS: u32 = 2_000_000;
 const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const MAX_DISK_FOLDERS: usize = 1_024;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_PARENT_WALK: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -491,32 +497,68 @@ fn read_memory_for_platform(platform: &str) -> Result<MemoryReadingOutput, Strin
     if platform != host_platform() {
         return Err("Requested platform does not match native host".to_string());
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_memory()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_memory()
+    }
     #[cfg(windows)]
     {
         windows::read_memory()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Ok(MemoryReadingOutput::unknown(None))
     }
 }
 
-fn read_container_limits(_platform: &str) -> Option<ContainerLimitsOutput> {
-    None
+fn read_container_limits(platform: &str) -> Option<ContainerLimitsOutput> {
+    if platform != "linux" {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::container_limits()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn read_cgroup_memory() -> Option<CgroupMemoryOutput> {
-    None
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_cgroup_memory()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn read_cpu(cgroup_cores: Option<f64>) -> Result<CpuSampleOutput, String> {
-    let _ = cgroup_cores.filter(|cores| cores.is_finite() && *cores > 0.0);
+    let valid_cgroup_cores = cgroup_cores.filter(|cores| cores.is_finite() && *cores > 0.0);
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_cpu(valid_cgroup_cores)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = valid_cgroup_cores;
+        macos::read_cpu()
+    }
     #[cfg(windows)]
     {
+        let _ = valid_cgroup_cores;
         windows::read_cpu()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
+        let _ = valid_cgroup_cores;
         Err("Native CPU sampling is unsupported on this platform".to_string())
     }
 }
@@ -531,11 +573,19 @@ fn read_disk_volumes(
             resolved_mounts: BTreeMap::new(),
         };
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_disk_volumes(folders, cached_mounts)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_disk_volumes(folders, cached_mounts)
+    }
     #[cfg(windows)]
     {
         windows::read_disk_volumes(folders, cached_mounts)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = cached_mounts;
         DiskVolumesOutput {
@@ -545,12 +595,28 @@ fn read_disk_volumes(
     }
 }
 
-fn read_io_counters(_container: bool) -> Result<Option<CountersOutput>, String> {
-    Ok(None)
+fn read_io_counters(container: bool) -> Result<Option<CountersOutput>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_io_counters(container)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = container;
+        Ok(None)
+    }
 }
 
-fn read_network_counters(_container: bool) -> Result<Option<CountersOutput>, String> {
-    Ok(None)
+fn read_network_counters(container: bool) -> Result<Option<CountersOutput>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_network_counters(container)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = container;
+        Ok(None)
+    }
 }
 
 fn validate_linux_root(root: Option<&str>, default: &'static str) -> Result<String, String> {
@@ -566,11 +632,19 @@ fn validate_linux_root(root: Option<&str>, default: &'static str) -> Result<Stri
 }
 
 fn read_rapl(root: Option<&str>) -> Result<RaplProbeOutput, String> {
-    let _ = validate_linux_root(root, "/sys/class/powercap")?;
-    Ok(RaplProbeOutput {
-        available: false,
-        sample: None,
-    })
+    let resolved = validate_linux_root(root, "/sys/class/powercap")?;
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux::read_rapl(&resolved))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = resolved;
+        Ok(RaplProbeOutput {
+            available: false,
+            sample: None,
+        })
+    }
 }
 
 fn read_linux_power(
@@ -578,13 +652,28 @@ fn read_linux_power(
     rapl_from: Option<&RaplSampleData>,
     rapl_to: Option<&RaplSampleData>,
 ) -> Result<LinuxPowerOutput, String> {
-    let _ = validate_linux_root(root, "/sys/class/power_supply")?;
+    let resolved = validate_linux_root(root, "/sys/class/power_supply")?;
     let cpu_watts = parse::rapl_watts(rapl_from, rapl_to);
-    let power = build_host_power_load(None, cpu_watts, None, None);
-    Ok(LinuxPowerOutput {
-        battery: None,
-        power,
-    })
+    #[cfg(target_os = "linux")]
+    {
+        let (battery, battery_power) = linux::read_power_supplies(&resolved);
+        let power = build_host_power_load(
+            None,
+            cpu_watts,
+            battery_power.as_ref().map(|p| p.battery_watts),
+            battery_power.as_ref().map(|p| p.battery_state),
+        );
+        Ok(LinuxPowerOutput { battery, power })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = resolved;
+        let power = build_host_power_load(None, cpu_watts, None, None);
+        Ok(LinuxPowerOutput {
+            battery: None,
+            power,
+        })
+    }
 }
 
 fn read_windows_battery() -> Result<WindowsBatteryOutput, String> {

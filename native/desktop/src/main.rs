@@ -73,6 +73,8 @@ mod ui;
 mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
+#[cfg(not(windows))]
+mod web_surface;
 mod window_bounds;
 mod workflows_live;
 mod worktrees_live;

@@ -10,14 +10,22 @@ Use `main` for all development, commits, pull requests and releases, including R
 
 1. Push the tested commit to `main`. Open [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml), select **Run workflow** and choose `main`.
 2. Enter a new `version` such as `1.2.3`. The workflow sets the version in the build checkout and targets that commit with `v1.2.3`. Leave it empty with `publish` unchecked to test the build and download the run's artifacts.
-3. Choose `target`. The default is `win32-x64`; choose `win32-arm64` for Windows ARM64, `all` for both Windows NSIS installers (`Kettu-<version>-<arch>-setup.exe`), or `full-signed` to also include the protocol bridge and signed `native-plugins-manifest.json`. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
+3. Choose a `target` from the table below. The default is `win32-x64`. Choose `all` for all six installers or `full-signed` to also include the protocol bridge and its signed manifest. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
 4. Run the workflow. By default, review the installers and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Kettu/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
+
+| Desktop | x64 target   | ARM64 target   | Installer                 |
+| ------- | ------------ | -------------- | ------------------------- |
+| Windows | `win32-x64`  | `win32-arm64`  | NSIS `.exe`               |
+| macOS   | `darwin-x64` | `darwin-arm64` | `.dmg` with Kettu.app     |
+| Linux   | `linux-x64`  | `linux-arm64`  | `.deb` for amd64 or arm64 |
+
+Each target builds and checks its installer on a matching runner. To override the runner labels, set the repository variables `MACOS_INTEL_RUNNER` (Intel), `MACOS_RUNNER` (Apple silicon), `LINUX_RUNNER` (x64) or `LINUX_ARM_RUNNER` (ARM64). Self-hosted Linux runners need the packages listed in [gpui-linux-deps.sh](./tools/workflow/gpui-linux-deps.sh).
 
 Before uploading, Release waits for the `main` push CI run on the exact build commit to pass. If that run failed or was cancelled, resolve the failure and rerun CI before retrying the release.
 
 You can rerun a draft with the same targets. A run stops if the tag exists or the draft contains unexpected assets. Use a new version for a published fix.
 
-Windows desktop installers are unsigned and use the workflow's built-in GitHub token. Only `full-signed` adds the protocol bridge and signed `native-plugins-manifest.json` (requiring `UPDATE_SIGNING_KEY` matching the trusted release key). Releases do not build daemon packages or Docker images.
+The workflow uses the built-in GitHub token. Windows and Linux installers are unsigned. The macOS app has an ad-hoc signature and is not notarized. Only `full-signed` adds the protocol bridge and signed `native-plugins-manifest.json` (requiring `UPDATE_SIGNING_KEY` matching the trusted release key). Releases do not build daemon packages or Docker images.
 
 ## Contributing upstream
 

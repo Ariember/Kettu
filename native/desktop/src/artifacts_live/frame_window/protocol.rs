@@ -203,6 +203,28 @@ pub(crate) fn parse_frame_web_message(
     {
         return Err(ERR_OPERATION_RESTRICTED);
     }
+    parse_envelope(raw_message, expected_token)
+}
+
+// The isolated WebKit helper pins its top-level document to about:blank.
+// Keep that origin separate from the WebView2 shell's navigation policy.
+#[cfg(any(not(windows), test))]
+pub(super) fn parse_webkit_message(
+    message_source: &str,
+    webview_source: &str,
+    raw_message: &str,
+    expected_token: &str,
+) -> Result<ArtifactFrameEvent, &'static str> {
+    if message_source != "about:blank" || webview_source != "about:blank" {
+        return Err(ERR_OPERATION_RESTRICTED);
+    }
+    parse_envelope(raw_message, expected_token)
+}
+
+fn parse_envelope(
+    raw_message: &str,
+    expected_token: &str,
+) -> Result<ArtifactFrameEvent, &'static str> {
     if !is_valid_bridge_token(expected_token) {
         return Err(ERR_OPERATION_RESTRICTED);
     }
@@ -499,6 +521,30 @@ mod tests {
     use super::*;
 
     const TOK: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn webkit_requires_its_own_top_level_document_and_bound_token() {
+        let wire = json!({"token":TOK, "data":{"t":"live"}}).to_string();
+        let parse = |source, current, token| parse_webkit_message(source, current, &wire, token);
+        assert_eq!(
+            parse("about:blank", "about:blank", TOK),
+            Ok(ArtifactFrameEvent::Live)
+        );
+        for origin in [SHELL_URL, "about:srcdoc", "https://example.org"] {
+            assert_eq!(
+                parse(origin, "about:blank", TOK),
+                Err(ERR_OPERATION_RESTRICTED)
+            );
+            assert_eq!(
+                parse("about:blank", origin, TOK),
+                Err(ERR_OPERATION_RESTRICTED)
+            );
+        }
+        assert_eq!(
+            parse("about:blank", "about:blank", &"0".repeat(64)),
+            Err(ERR_OPERATION_RESTRICTED)
+        );
+    }
 
     #[test]
     fn positions_only_accept_typed_pages_and_integer_indices() {

@@ -289,7 +289,10 @@ export class LiveServices {
     if (externalBrowser) {
       this.sessionBrowser = new LiveSessionBrowserService(externalBrowser, {
         rowKey: (rowId) => this.bindings.sessionDirectory.rowKey(rowId),
-        rowForSession: (key) => this.bindings.sessionDirectory.browserRow(key),
+        rowForSession:
+          localPlatform === 'win32'
+            ? (key) => this.bindings.sessionDirectory.browserRow(key)
+            : undefined,
         emit: (rowId, data) => {
           if (!this.closing) {
             this.emit({ v: 1, op: 'service', service: 'settings', id: rowId, token: 0, data })

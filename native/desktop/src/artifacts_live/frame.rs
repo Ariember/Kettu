@@ -6,6 +6,8 @@ use gpui::{Context, Task, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+use crate::inline_surface::Surface;
 use crate::{
     Workbench,
     artifacts_live::{
@@ -13,7 +15,6 @@ use crate::{
         artifact_error_label,
         frame_window::{self, ArtifactFrameEvent, WindowGuard, protocol::FramePosition},
     },
-    inline_surface::Surface,
 };
 
 const MAX_PAGE_LOGS: usize = 8;
@@ -39,6 +40,10 @@ impl InlineMode {
 
 impl ArtifactDetail {
     pub(crate) fn supports_inline_frame(&self) -> bool {
+        cfg!(windows) && self.supports_frame()
+    }
+
+    pub(crate) fn supports_frame(&self) -> bool {
         frame_window::supports_native_frame_window()
             && self.summary.supported
             && matches!(
@@ -145,6 +150,7 @@ pub(crate) struct ArtifactFrameState {
     pub(crate) selected_summary: Option<String>,
     pub(crate) logs: Vec<String>,
     pub(crate) last_dark: bool,
+    #[cfg(windows)]
     surface: Option<Surface>,
     mode: InlineMode,
     zoom: u16,
@@ -186,7 +192,7 @@ impl super::State {
     fn inline_position(&self) -> Option<FramePosition> {
         let detail = self.detail.as_ref()?;
         if self.frame.status != FrameStatus::Live
-            || self.frame.surface.is_none()
+            || !self.frame.is_inline()
             || self.selected_id != self.frame.artifact_id
             || !self.frame.matches_target(detail)
             || !self.viewer.inline(detail)
@@ -234,6 +240,18 @@ impl super::State {
 }
 
 impl ArtifactFrameState {
+    fn is_inline(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.surface.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn inline_surface(&self) -> Option<Surface> {
         self.surface
             .clone()
@@ -241,7 +259,7 @@ impl ArtifactFrameState {
     }
 
     pub(crate) fn is_detached(&self) -> bool {
-        self.surface.is_none() && matches!(self.status, FrameStatus::Opening | FrameStatus::Live)
+        !self.is_inline() && matches!(self.status, FrameStatus::Opening | FrameStatus::Live)
     }
 
     pub(crate) fn has_unsaved_draft(&self) -> bool {
@@ -258,10 +276,11 @@ impl ArtifactFrameState {
 
     fn update_controls(&mut self, mode: InlineMode, zoom: u16, force: bool) {
         let zoom = zoom.clamp(25, 500);
-        if self.surface.is_some() && self.status == FrameStatus::Live {
+        if self.is_inline() && self.status == FrameStatus::Live {
             if (force || self.mode != mode) && !self.tell(&mode.message()) {
                 return;
             }
+            #[cfg(windows)]
             if (force || self.zoom != zoom)
                 && !self
                     .guard
@@ -369,7 +388,7 @@ impl Workbench {
     pub(crate) fn reload_live_artifact_frame(&mut self, cx: &mut Context<Self>) {
         let frame = &self.live_artifacts.frame;
         let path = (!frame.path.is_empty()).then(|| frame.path.clone());
-        self.request_artifact_frame(path, frame.surface.is_some(), cx);
+        self.request_artifact_frame(path, frame.is_inline(), cx);
     }
 
     /// Explicitly open a separate window.
@@ -411,7 +430,10 @@ impl Workbench {
         frame.artifact_id = Some(art_id.clone());
         frame.version = version;
         frame.path = path_override.clone().unwrap_or_default();
-        frame.surface = inline.then(Surface::default);
+        #[cfg(windows)]
+        {
+            frame.surface = inline.then(Surface::default);
+        }
         frame.mode = mode;
         frame.zoom = zoom;
         frame.status = FrameStatus::Opening;
@@ -440,7 +462,7 @@ impl Workbench {
         req.insert("version".into(), json!(version));
         req.insert("theme".into(), json!(theme));
         req.insert("locale".into(), json!(locale));
-        if inline {
+        if cfg!(windows) && inline {
             req.insert("inline".into(), json!(true));
         }
         if let Some(p) = path_override.filter(|s| !s.is_empty()) {
@@ -516,7 +538,7 @@ impl Workbench {
             .iter()
             .enumerate()
             .map(|(i, th)| {
-                if self.live_artifacts.frame.surface.is_some() {
+                if self.live_artifacts.frame.is_inline() {
                     return json!({
                         "n": i + 1,
                         "threadId": th.id,
@@ -590,7 +612,7 @@ impl Workbench {
         };
         if let Some(path) = page.filter(|path| !path.is_empty() && *path != frame.path) {
             let path = path.to_owned();
-            let inline = frame.surface.is_some();
+            let inline = frame.is_inline();
             if self.artifact_navigation_blocked(cx) {
                 return;
             }
@@ -647,6 +669,7 @@ impl Workbench {
                         payload.document,
                         payload.bridge_token,
                         self.theme.zh,
+                        #[cfg(windows)]
                         self.live_artifacts.frame.surface.clone(),
                     ) {
                         Ok((guard, rx)) => {
@@ -852,7 +875,7 @@ impl Workbench {
                 };
                 self.live_artifacts.frame.selected_summary = Some(summary);
                 let frame = &self.live_artifacts.frame;
-                if frame.surface.is_some()
+                if frame.is_inline()
                     && frame.mode == InlineMode::Comment
                     && self.live_artifacts.viewer.mode == InlineMode::Comment
                     && let Some(detail) = self.live_artifacts.detail.as_ref()
@@ -870,7 +893,7 @@ impl Workbench {
             }
             ArtifactFrameEvent::Pin { thread_id } => {
                 self.locate_live_artifact_thread(&thread_id, cx);
-                if self.live_artifacts.frame.surface.is_some()
+                if self.live_artifacts.frame.is_inline()
                     && self.live_artifacts.focused_thread_id.as_deref() == Some(&thread_id)
                 {
                     let anchor = gpui::ScrollAnchor::for_handle(
@@ -1055,11 +1078,7 @@ impl Workbench {
                 if self.artifact_navigation_blocked(cx) {
                     return;
                 }
-                self.request_artifact_frame(
-                    Some(path),
-                    self.live_artifacts.frame.surface.is_some(),
-                    cx,
-                );
+                self.request_artifact_frame(Some(path), self.live_artifacts.frame.is_inline(), cx);
             }
             ArtifactFrameEvent::Log { text } => {
                 self.live_artifacts.frame.push_log(text);
@@ -1067,7 +1086,7 @@ impl Workbench {
             }
             ArtifactFrameEvent::Closed => {
                 let frame = &mut self.live_artifacts.frame;
-                if frame.surface.is_some() {
+                if frame.is_inline() {
                     frame.guard = None;
                     frame.draft = false;
                     frame.status = FrameStatus::Error("request_failed".into());
@@ -1115,6 +1134,16 @@ mod tests {
             "versions":[], "comments":[],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn interactive_artifacts_embed_only_with_a_native_child_surface() {
+        let web = detail(json!({
+            "kind":"web", "entryPath":"index.html", "htmlFiles":["index.html"],
+            "fileCount":1, "totalBytes":120,
+        }));
+        assert!(web.supports_frame());
+        assert_eq!(web.supports_inline_frame(), cfg!(windows));
     }
 
     #[test]
@@ -1173,6 +1202,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn inline_pages_follow_restored_and_edited_selection_without_replaying_stale_scroll() {
         use FramePosition::{Sheet, Slide};
@@ -1276,6 +1306,7 @@ mod tests {
         assert!(cell(200_000).is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn inline_controls_wait_for_ready_and_closing_invalidates_the_draft() {
         let mut frame = ArtifactFrameState {

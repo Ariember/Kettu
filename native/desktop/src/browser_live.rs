@@ -1,6 +1,7 @@
 //! Session-level external desktop browser state, Share Tab picker, focused-session sync,
 //! and takeover/handback controls for GPUI (`action: "sessionBrowser"` over local `"settings"`).
 
+#[cfg(windows)]
 mod builtin;
 mod view;
 
@@ -403,6 +404,7 @@ enum ReceiveEffect {
 
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(windows)]
     builtin: builtin::Browser,
     sessions: HashMap<usize, SessionSnapshot>,
     pub(crate) overview: Overview,
@@ -432,6 +434,7 @@ impl State {
     }
 
     pub(crate) fn drop_row(&mut self, row_id: usize) {
+        #[cfg(windows)]
         self.builtin.drop_row(row_id);
         self.sessions.remove(&row_id);
         if self.open_row == Some(row_id) {
@@ -441,7 +444,10 @@ impl State {
     }
 
     pub(crate) fn disconnect(&mut self) {
-        self.builtin = Default::default();
+        #[cfg(windows)]
+        {
+            self.builtin = Default::default();
+        }
         self.sessions.clear();
         self.overview = Overview::default();
         self.overview_requested = false;
@@ -727,6 +733,7 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(windows)]
         if self.receive_builtin_browser(row_id, token, data, _window, cx) {
             return true;
         }

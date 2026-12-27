@@ -72,15 +72,17 @@ _说明：上述数据仅衡量本地界面与服务启动表现，不包含模�
 
 ## 下载与安装
 
-### 下载 Windows 安装包
+### 下载桌面安装包
 
-本仓库桌面端面向 Windows 平台（`win32-x64` 与 `win32-arm64`），同时保留 iOS 设备支持、WSL 与 SSH 远程主机能力。前往 [**Releases**](https://github.com/Ariember/Kettu/releases) 下载对应架构的 NSIS 安装程序（`Kettu-<version>-<arch>-setup.exe`）。
+前往 [**Releases**](https://github.com/Ariember/Kettu/releases) 查看各版本提供的安装包，按系统和处理器架构选择文件。
 
-1. 运行 `Kettu-<version>-<arch>-setup.exe`，安装 Kettu 及其内置的 `runtime` 运行目录。
-2. 启动 Kettu，选择界面语言并确认 **连接到此电脑**。
-3. 确保本机已安装 Git、Shell 以及需要使用的编码 Agent CLI 并完成各自登录。
+- **Windows** — 运行 x64 或 ARM64 对应的 `Kettu-<version>-<arch>-setup.exe`。
+- **macOS** — 打开 `Kettu-<version>-<arch>.dmg`，将 Kettu 拖到「应用程序」。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。
+- **Linux** — 在兼容的 Debian 系发行版上安装 `Kettu-<version>-<arch>.deb`。x64 选 `amd64`，ARM64 选 `arm64`。
 
-_本仓库发布的安装包均为独立构建，未经签名。_
+启动 Kettu，选择界面语言并确认 **连接到此电脑**。确保本机已安装 Git、Shell 和需要使用的编码 Agent CLI，并完成各自登录。
+
+_本仓库独立构建的 Windows 和 Linux 安装包未经签名。macOS 应用使用临时签名，未经 Apple 公证。_
 
 ### 从源码运行与打包
 
