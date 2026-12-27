@@ -133,7 +133,6 @@ impl Workbench {
     pub(super) fn render_live_market_updates(
         &self,
         overview: &MarketOverview,
-        show_rail_toggle: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -239,7 +238,6 @@ impl Workbench {
         let mut page = col().w_full().gap(px(18.)).child(render_market_page_head(
             t.tr("Updates", "更新"),
             Some(SharedString::from(subtitle)),
-            self.rail_toggle_for_head(show_rail_toggle, "live-upd-head-rail", cx),
             Some(head_controls.into_any_element()),
             t,
         ));

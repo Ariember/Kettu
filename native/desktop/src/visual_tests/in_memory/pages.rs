@@ -3,7 +3,7 @@ use crate::Page;
 use gpui::Focusable as _;
 
 #[test]
-fn market_rail_glides_between_rows_and_snaps_with_reduced_motion() {
+fn market_header_glides_between_tabs_and_snaps_with_reduced_motion() {
     use std::time::Duration;
 
     let mut h = page(true, false, 1380., 860., Page::Marketplace);
@@ -17,6 +17,8 @@ fn market_rail_glides_between_rows_and_snaps_with_reduced_motion() {
     h.draw();
     let skills = bounds("market-skills").unwrap().center();
     let installed = bounds("market-installed").unwrap().center();
+    assert!(skills.x < installed.x);
+    assert_eq!(skills.y, installed.y);
     h.window.simulate_mouse_move(skills);
     h.draw();
     assert!(bounds("market-fill").unwrap().contains(&skills));
@@ -26,24 +28,24 @@ fn market_rail_glides_between_rows_and_snaps_with_reduced_motion() {
     assert!(first.contains(&installed));
     h.app.advance_clock(Duration::from_millis(40));
     h.draw();
-    let mid = bounds("market-fill").unwrap().center().y;
-    assert!(mid > skills.y && mid < installed.y);
-    assert!(mid > first.center().y);
+    let mid = bounds("market-fill").unwrap().center().x;
+    assert!(mid > skills.x && mid < installed.x);
+    assert!(mid > first.center().x);
     h.window.simulate_mouse_move(skills);
     h.draw();
     assert!(bounds("market-fill").unwrap().contains(&skills));
     h.window.simulate_mouse_move(installed);
     h.draw();
-    assert!(bounds("market-fill").unwrap().center().y < installed.y);
+    assert!(bounds("market-fill").unwrap().center().x < installed.x);
     h.update(|app, _, cx| {
         app.settings.always_reduce_motion = true;
         cx.notify();
     });
     h.draw();
-    assert_eq!(bounds("market-fill").unwrap().center().y, installed.y);
+    assert_eq!(bounds("market-fill").unwrap().center().x, installed.x);
     h.window.simulate_mouse_move(skills);
     h.draw();
-    assert_eq!(bounds("market-fill").unwrap().center().y, skills.y);
+    assert_eq!(bounds("market-fill").unwrap().center().x, skills.x);
 }
 
 #[test]
@@ -76,7 +78,7 @@ fn market_starts_discovery_and_local_data_before_native_agent_detection() {
 fn market_grid_scrolls_to_the_last_skill_and_opens_the_visible_row() {
     use crate::{catalog::MarketKindFilter, market_live::LiveDetailTarget};
     use gpui::{point, px};
-    for (zh, dark, width, height) in CASES {
+    for (zh, dark, width, height) in CASES.into_iter().chain([(true, false, 480., 640.)]) {
         let mut h = Harness::new(
             zh,
             dark,
@@ -106,8 +108,23 @@ fn market_grid_scrolls_to_the_last_skill_and_opens_the_visible_row() {
         });
         h.draw();
         let first = bounds("live-kind-skill-0").unwrap();
-        let next = bounds("live-kind-skill-1").unwrap();
-        assert_eq!(first.top() == next.top(), width > 1000.);
+        let columns = if width > 1000. {
+            3
+        } else if width > 500. {
+            2
+        } else {
+            1
+        };
+        let mut previous = first;
+        for column in 1..columns {
+            let next = bounds(&format!("live-kind-skill-{column}")).unwrap();
+            assert_eq!(first.top(), next.top());
+            assert!(previous.right() < next.left());
+            previous = next;
+        }
+        let below = bounds(&format!("live-kind-skill-{columns}")).unwrap();
+        assert!(below.top() > first.bottom());
+        assert_eq!(below.left(), first.left());
         assert!(bounds("live-kind-skill-100").is_err());
         h.window.simulate_mouse_move(first.center());
         h.draw();

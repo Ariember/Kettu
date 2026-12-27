@@ -915,10 +915,6 @@ impl Workbench {
                     .child(icon(glyph, 16., t.c("shell-ink")))
                     .child(div().min_w_0().truncate().child(title)),
             )
-            .when(
-                self.page == Page::Marketplace && self.workspace_includes_local(),
-                |el| el.children(self.market_add_button(cx)),
-            )
             .child(
                 div()
                     .flex_1()
@@ -1013,6 +1009,8 @@ impl Workbench {
             && self.live_artifacts.selected_id.is_some()
         {
             self.artifact_viewer_header(width, self.sidebar_glide.title_shift, cx)
+        } else if self.page == Page::Marketplace && self.market_navigation_visible() {
+            self.market_header(width, cornered, self.sidebar_glide.title_shift, window, cx)
         } else {
             self.page_head(cornered, HAS_CAPTION_BUTTONS, cx)
         };

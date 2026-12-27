@@ -78,7 +78,6 @@ impl Workbench {
         let state = &self.live_market.directory;
         let mut chips = row().flex_wrap().gap(px(6.));
         for (tier, label) in [
-            (None, t.tr("All runtimes", "全部类型")),
             (Some(1), t.tr("Declarative", "声明式")),
             (Some(2), t.tr("Sandboxed", "沙盒脚本")),
             (Some(3), t.tr("Native", "原生程序")),
@@ -91,7 +90,8 @@ impl Workbench {
                 state.tier == tier,
                 t,
                 move |this, cx| {
-                    this.live_market.directory.tier = tier;
+                    let current = &mut this.live_market.directory.tier;
+                    *current = if *current == tier { None } else { tier };
                     cx.notify();
                 },
                 cx,
@@ -99,40 +99,23 @@ impl Workbench {
         }
         let mut filters = col().mt(px(12.)).gap(px(7.)).child(chips);
         if !state.categories.is_empty() {
-            let mut categories = row().gap(px(4.)).flex_wrap().child(render_filter_chip(
-                "market-all-categories",
-                t.tr("All categories", "所有类别"),
-                None,
-                None,
-                state.category.is_none(),
-                t,
-                |this, cx| {
-                    this.live_market.directory.category = None;
-                    cx.notify();
-                },
-                cx,
-            ));
+            let mut categories = row().gap(px(6.)).flex_wrap();
             for category in &state.categories {
                 let key = category.clone();
                 let selected = state.category.as_ref() == Some(&key);
-                categories = categories.child(
-                    button_base(
-                        SharedString::from(format!("market-category-{key}")),
-                        key.clone(),
-                        None,
-                        if selected {
-                            BtnVariant::Secondary
-                        } else {
-                            BtnVariant::Ghost
-                        },
-                        BtnSize::Xs,
-                        t,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.live_market.directory.category = Some(key.clone());
+                categories = categories.child(render_filter_chip(
+                    format!("market-category-{key}"),
+                    key.clone(),
+                    None,
+                    None,
+                    selected,
+                    t,
+                    move |this, cx| {
+                        this.live_market.directory.category = (!selected).then(|| key.clone());
                         cx.notify();
-                    })),
-                );
+                    },
+                    cx,
+                ));
             }
             filters = filters.child(categories);
         }
@@ -144,16 +127,13 @@ impl Workbench {
         overview: &MarketOverview,
         handle: &str,
         col_w: f32,
-        show_rail_toggle: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let kind = self.live_market.current_discover_kind();
-        let two_cols = col_w >= 640.;
         let head = render_market_page_head(
             format!("@{handle}"),
             Some(t.tr("Listings by this publisher", "该发布者的作品").into()),
-            self.rail_toggle_for_head(show_rail_toggle, "publisher-rail", cx),
             Some(
                 button_base(
                     "publisher-back",
@@ -173,7 +153,7 @@ impl Workbench {
             t,
         );
         let mut kinds = row().flex_wrap().gap(px(6.));
-        for filter in MarketKindFilter::ALL {
+        for filter in super::super::rail::KIND_FILTERS {
             kinds = kinds.child(render_filter_chip(
                 SharedString::from(format!("publisher-kind-{filter:?}")),
                 filter.label(t),
@@ -182,7 +162,11 @@ impl Workbench {
                 kind == filter,
                 t,
                 move |this, cx| {
-                    this.live_market.discover_kind = Some(filter);
+                    this.live_market.discover_kind = Some(if kind == filter {
+                        MarketKindFilter::All
+                    } else {
+                        filter
+                    });
                     cx.notify();
                 },
                 cx,
@@ -192,7 +176,7 @@ impl Workbench {
         let entries = self.community_entries(overview, kind);
         if entries.is_empty() {
             return if self.live_market.directory.loading() {
-                base.child(render_live_loading_cards(if two_cols { 2 } else { 1 }, t))
+                base.child(render_live_loading_cards(card_columns(col_w, t), t))
             } else if self.live_market.directory.error.is_some() {
                 base
             } else {
@@ -204,10 +188,12 @@ impl Workbench {
                 )
             };
         }
-        base.child(Self::live_entry_grid(
+        base.child(self.live_entry_grid(
             entries,
             "publisher-card",
-            two_cols,
+            col_w,
+            "",
+            kind == MarketKindFilter::All,
             cx,
         ))
     }

@@ -1,4 +1,6 @@
+mod cards;
 pub(super) mod components;
+mod home;
 pub(super) mod live;
 pub(super) mod rail;
 
@@ -7,24 +9,20 @@ use gpui::{
     AnyElement, Div, FontWeight, MouseButton, SharedString, Stateful, WindowControlArea, div, px,
 };
 
+use self::cards::{MarketEntryView, card_columns, card_grid, render_entry_card};
 use self::components::{
-    GetPillState, KindOverviewStatusTone, MarketEntryView, infer_mcp_category,
-    infer_skill_scenario, render_discover_row, render_discover_row_columns,
-    render_discover_section_head, render_featured_card, render_featured_grid, render_filter_chip,
-    render_icon_refresh_button, render_import_overview_card, render_kind_overview_card,
-    render_market_page_head, render_needs_inbox_button, render_needs_inbox_drawer,
-    render_overview_cards_grid, render_sort_popover, render_sort_trigger,
+    KindOverviewStatusTone, infer_mcp_category, infer_skill_scenario, render_discover_section_head,
+    render_filter_chip, render_icon_refresh_button, render_import_overview_card,
+    render_kind_overview_card, render_market_page_head, render_needs_inbox_button,
+    render_needs_inbox_drawer, render_overview_cards_grid, render_sort_trigger,
 };
-use self::rail::{
-    AddMenuAction, MarketLayout, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget,
-    render_add_menu_popover, render_market_rail, render_rail_toggle_button,
-};
+use self::rail::{AddMenuAction, MarketLayout, RailNavTarget, render_add_menu_popover};
 use crate::Workbench;
 use crate::catalog::data::{MarketItem, MarketKind, TileBrand};
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, agent_display_name, button_base, card_surface,
-    catalog_card_shadow, float_shadow, item_tile, item_tile_sized, kettu_input, status_pill,
-    text_medium, toggle_switch, ui_medium,
+    catalog_card_shadow, item_tile, item_tile_sized, kettu_input, status_pill, text_medium,
+    toggle_switch, ui_medium,
 };
 use crate::catalog::{
     InstalledFilter, MarketKindFilter, MarketSort, MarketSpace, MarketSubView, McpCategory,
@@ -186,50 +184,6 @@ fn discover_sections<'a>(
     sections
 }
 
-fn demo_why_text(item: &MarketItem, t: Theme) -> &'static str {
-    match item.kind {
-        MarketKind::Mcp => t.tr(
-            "Sign in once, shared by every agent",
-            "一次登录，所有智能体共用",
-        ),
-        MarketKind::Plugin => t.tr("Runs on this computer", "在这台电脑上运行"),
-        MarketKind::Skill => t.tr("Works in every agent", "适用于你的所有智能体"),
-        MarketKind::Workflow => t.tr("Multi-step workflow", "多步骤工作流"),
-    }
-}
-
-fn demo_entry_view(
-    item: &MarketItem,
-    id_prefix: &str,
-    hide_kind: bool,
-    t: Theme,
-) -> MarketEntryView {
-    let (pill_state, pill_label) = if item.installed {
-        (
-            GetPillState::Done,
-            SharedString::from(t.tr("Installed", "已安装")),
-        )
-    } else {
-        (
-            GetPillState::Install,
-            SharedString::from(t.tr("Install", "安装")),
-        )
-    };
-    MarketEntryView {
-        id: SharedString::from(format!("{id_prefix}-{}", item.id)),
-        tile: item.tile,
-        image: None,
-        title: SharedString::from(item.name(t)),
-        publisher: SharedString::from(item.publisher),
-        verified: item.verified,
-        kind_label: (!hide_kind).then_some(item.kind.label(t)),
-        description: SharedString::from(item.desc(t)),
-        why_text: Some(SharedString::from(demo_why_text(item, t))),
-        pill_state,
-        pill_label,
-    }
-}
-
 fn market_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -366,78 +320,75 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn market_add_button(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
-        if self.live_workflows.visible
-            || (self.live.is_none()
-                && matches!(
-                    self.catalog.market_view,
-                    MarketSubView::WorkflowEditor(_) | MarketSubView::WorkflowRunPreview(_)
-                ))
-        {
-            return None;
-        }
+    fn market_add_button(&self, compact: bool, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
-        let open = self.catalog.add_menu_open;
+        let open = self.catalog.add_menu_open && self.live.is_none();
+        let enabled = self.live.is_none() || self.services_ready();
         let label = t.tr("Add to Marketplace", "添加到市场");
         let button = row()
             .id("market-add")
             .role(gpui::Role::Button)
             .aria_label(label)
-            .size(px(26.))
+            .flex_none()
+            .h(px(28. * t.ui_scale()))
+            .px(px(if compact { 7. } else { 9. }))
+            .gap(px(5.))
             .justify_center()
-            .rounded(px(7.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+            .rounded(px(8.))
+            .whitespace_nowrap()
+            .text_size(px(t.ui))
+            .text_color(t.c("shell-ink"))
             .when(open, |el| el.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("shell-hover")))
+            .when(!enabled, |el| el.opacity(0.5))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                    .hover(|s| s.bg(t.c("shell-hover")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_market_rail(window, cx);
+                        this.catalog.sort_menu_open = false;
+                        this.live_market.sort_menu_open = false;
+                        if this.live.is_some() {
+                            this.handle_live_add_menu_action(AddMenuAction::Github, window, cx);
+                        } else {
+                            this.catalog.add_menu_open = !this.catalog.add_menu_open;
+                        }
+                        cx.notify();
+                    }))
+            })
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(label).build(window, cx)
             })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.close_market_rail(window, cx);
-                this.catalog.sort_menu_open = false;
-                this.live_market.sort_menu_open = false;
-                this.catalog.add_menu_open = !this.catalog.add_menu_open;
-                cx.notify();
-            }))
-            .child(icon("PlusSignIcon", 16., t.c("shell-muted")));
+            .child(icon("PlusSignIcon", 14., t.c("shell-ink")))
+            .when(!compact, |el| el.child(t.tr("Add", "添加")));
 
-        Some(div().relative().flex_none().child(button).when(open, |el| {
-            let imports = if self.live.is_some() {
-                self.live_market
-                    .overview
-                    .as_ref()
-                    .map_or(0, |ov| ov.plugins.own.len() + ov.skills.own.len())
-            } else if self.demo {
-                3
-            } else {
-                0
-            };
-            let menu = render_add_menu_popover(
-                "market",
-                imports,
-                t,
-                |this, action, window, cx| {
-                    if this.live.is_some() {
-                        this.handle_live_add_menu_action(action, window, cx);
-                    } else {
-                        this.handle_demo_add_menu_action(action, window, cx);
-                    }
-                },
-                cx,
-            );
-            el.child(
-                gpui::deferred(
-                    gpui::anchored()
-                        .offset(gpui::point(px(0.), px(6.)))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(menu),
+        crate::ui::test_target(div(), "market-add")
+            .relative()
+            .flex_none()
+            .child(button)
+            .when(open, |el| {
+                let menu = render_add_menu_popover(
+                    "market",
+                    if self.demo { 3 } else { 0 },
+                    t,
+                    |this, action, window, cx| this.handle_demo_add_menu_action(action, window, cx),
+                    cx,
+                );
+                el.child(
+                    div().absolute().top_full().right_0().child(
+                        gpui::deferred(
+                            gpui::anchored()
+                                .anchor(gpui::Anchor::TopRight)
+                                .offset(gpui::point(px(0.), px(6.)))
+                                .snap_to_window_with_margin(px(8.))
+                                .child(menu),
+                        )
+                        .with_priority(30),
+                    ),
                 )
-                .with_priority(30),
-            )
-        }))
+            })
     }
 
     fn select_market_section(
@@ -447,6 +398,8 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) {
         self.close_market_rail(window, cx);
+        self.catalog.inbox_drawer_open = false;
+        self.live_market.inbox_drawer_open = false;
         if self.live.is_some() {
             self.handle_live_rail_select(target, window, cx);
         } else {
@@ -511,16 +464,12 @@ impl Workbench {
         row()
             .min_w_0()
             .gap(px(6.))
-            .children(self.rail_toggle_for_head(
-                layout.rail == RailMode::Hidden,
-                "market-detail-sections",
-                cx,
-            ))
             .child(
                 row()
                     .id(id)
                     .role(gpui::Role::Button)
                     .aria_label(parent)
+                    .max_w(px(layout.width(false) * 0.7))
                     .h(px(26.))
                     .px(px(5.))
                     .ml(px(-5.))
@@ -538,7 +487,7 @@ impl Workbench {
                         back(this, window, cx);
                     }))
                     .child(icon("ArrowLeft01Icon", 13., t.c("shell-muted")))
-                    .child(parent),
+                    .child(div().min_w_0().truncate().child(parent)),
             )
             .child(div().text_color(t.c("shell-faint")).child("/"))
             .child(
@@ -583,51 +532,12 @@ impl Workbench {
         }
     }
 
-    fn render_market_frame(
-        &mut self,
-        layout: MarketLayout,
-        query: &str,
-        counts: RailCounts,
-        pane: AnyElement,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> Stateful<Div> {
-        let t = self.theme;
-        let (space, discover_kind) = self.market_section();
-        let mode = layout.rail;
-        if mode == RailMode::Wide {
-            self.catalog.rail_overlay_open = false;
-        }
-        let overlay = self.catalog.rail_overlay_open;
-        let search_input = self.catalog.inputs.market_search.as_ref();
-        let rail = (mode != RailMode::Hidden || overlay).then(|| {
-            render_market_rail(
-                MarketRailRenderArgs {
-                    id_prefix: if self.live.is_some() {
-                        "live-mkt"
-                    } else {
-                        "demo-mkt"
-                    },
-                    compact: mode == RailMode::Compact,
-                    overlay: mode == RailMode::Hidden,
-                    space,
-                    discover_kind,
-                    searching: !query.trim().is_empty(),
-                    query,
-                    search_input,
-                    counts,
-                },
-                window,
-                t,
-                |this, target, window, cx| this.select_market_section(target, window, cx),
-                cx,
-            )
-        });
-        let mut shell = row()
+    fn render_market_frame(&self, pane: AnyElement, cx: &mut gpui::Context<Self>) -> Stateful<Div> {
+        row()
             .id("market-shell")
             .relative()
             .size_full()
-            .bg(t.c("bg-app"))
+            .bg(self.theme.c("bg-app"))
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -642,56 +552,8 @@ impl Workbench {
                         cx.notify();
                     }
                 }),
-            );
-        if mode == RailMode::Hidden {
-            shell = shell.child(pane);
-            if let Some(drawer) = rail {
-                shell = shell.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .child(
-                            div()
-                                .id("market-rail-scrim")
-                                .absolute()
-                                .inset_0()
-                                .bg(t.c("scrim").opacity(0.35))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_market_rail(window, cx)
-                                })),
-                        )
-                        .child(drawer.shadow(float_shadow(t))),
-                );
-            }
-        } else {
-            shell = shell.children(rail).child(pane);
-            if overlay && let Some(input) = search_input {
-                shell = shell.child(
-                    div()
-                        .id("market-compact-search-popover")
-                        .absolute()
-                        .top(px(14.))
-                        .left(px(mode.rail_width(t.ui) + 8.))
-                        .w(px(252.))
-                        .occlude()
-                        .on_mouse_down_out(
-                            cx.listener(|this, _, window, cx| this.close_market_rail(window, cx)),
-                        )
-                        .child(rail::render_rail_search_box(
-                            "market-compact",
-                            input,
-                            query,
-                            false,
-                            window,
-                            t,
-                            cx,
-                        )),
-                );
-            }
-        }
-        shell
+            )
+            .child(pane)
     }
 
     fn render_market_shell(
@@ -709,54 +571,17 @@ impl Workbench {
             .as_ref()
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
-        let searching = !query.trim().is_empty();
-        let layout = MarketLayout::new(width, f32::from(window.viewport_size().width), t.ui);
-        let pane_w = layout.pane;
-        let rail_mode = layout.rail;
-        let rail_counts = RailCounts {
-            installed_needs: 0,
-            updates_ready: 0,
-            show_publishing: true,
-        };
+        let layout = MarketLayout::new(width, t.ui);
 
         let right_pane: AnyElement = match self.catalog.market_view.clone() {
             MarketSubView::BuiltinKettu => self.render_builtin_kettu_detail(layout, height, cx),
             MarketSubView::ItemDetail(item_id) => {
                 self.render_market_item_detail(&item_id, layout, height, cx)
             }
-            _ => self.render_market_directory_pane(
-                &query,
-                layout,
-                height,
-                rail_mode == RailMode::Hidden,
-                window,
-                cx,
-            ),
+            _ => self.render_market_directory_pane(&query, layout, height, window, cx),
         };
 
-        let mut shell =
-            self.render_market_frame(layout, &query, rail_counts, right_pane, window, cx);
-
-        if self.catalog.sort_menu_open
-            && self.catalog.market_space == MarketSpace::Discover
-            && !searching
-        {
-            let right_inset =
-                ((pane_w - SCROLLBAR_WIDTH - layout.width(false)) / 2. + SCROLLBAR_WIDTH).max(16.);
-            shell = shell.child(render_sort_popover(
-                "demo-mkt",
-                self.catalog.market_sort,
-                right_inset,
-                layout.top + 36.,
-                t,
-                |this, sort, cx| {
-                    this.catalog.market_sort = sort;
-                    this.catalog.sort_menu_open = false;
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
+        let mut shell = self.render_market_frame(right_pane, cx);
 
         if self.catalog.inbox_drawer_open {
             shell = shell.child(render_needs_inbox_drawer(
@@ -779,7 +604,6 @@ impl Workbench {
         query: &str,
         layout: MarketLayout,
         height: f32,
-        show_rail_toggle: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
@@ -813,14 +637,21 @@ impl Workbench {
             .map(|kind| self.render_smart_add_panel(kind, t, cx));
 
         let body = if !query.trim().is_empty() {
-            self.render_demo_search_space(query.trim(), col_w, show_rail_toggle, cx)
+            let scope = window.use_keyed_state("demo-market-search-scope", cx, |_, _| {
+                if space == MarketSpace::Discover {
+                    self.catalog.discover_kind
+                } else {
+                    MarketKindFilter::All
+                }
+            });
+            self.render_demo_search_space(query.trim(), col_w, scope, cx)
         } else {
             match space {
-                MarketSpace::Discover => self.render_discover_space(col_w, show_rail_toggle, cx),
-                MarketSpace::Installed => self.render_installed_space(col_w, show_rail_toggle, cx),
-                MarketSpace::Updates => self.render_demo_updates_space(false, cx),
-                MarketSpace::Builtin => self.render_discover_space(col_w, show_rail_toggle, cx),
-                MarketSpace::You => self.render_account_space(show_rail_toggle, cx),
+                MarketSpace::Discover => self.render_discover_space(col_w, window, cx),
+                MarketSpace::Installed => self.render_installed_space(col_w, cx),
+                MarketSpace::Updates => self.render_demo_updates_space(cx),
+                MarketSpace::Builtin => self.render_discover_space(col_w, window, cx),
+                MarketSpace::You => self.render_account_space(cx),
             }
         };
 
@@ -858,26 +689,6 @@ impl Workbench {
             )
             .child(scrollbar("catalog-market-scrollbar", &scroll, t))
             .into_any_element()
-    }
-
-    fn rail_toggle_for_head(
-        &self,
-        show: bool,
-        id: &'static str,
-        cx: &mut gpui::Context<Self>,
-    ) -> Option<AnyElement> {
-        show.then(|| {
-            render_rail_toggle_button(
-                id,
-                self.theme,
-                |this, _, cx| {
-                    this.catalog.rail_overlay_open = !this.catalog.rail_overlay_open;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element()
-        })
     }
 
     fn render_publish_callout(&mut self, t: Theme, cx: &mut gpui::Context<Self>) -> Div {
@@ -1080,106 +891,183 @@ impl Workbench {
             )
     }
 
-    fn render_demo_entry_row(
+    fn market_kind_filters(
         &self,
-        item: &MarketItem,
-        id_prefix: &str,
-        hide_kind: bool,
-        show_top_divider: bool,
+        kind: MarketKindFilter,
+        categories: impl Iterator<Item = (Option<SkillScenario>, Option<McpCategory>)> + Clone,
         cx: &mut gpui::Context<Self>,
-    ) -> AnyElement {
+    ) -> Div {
         let t = self.theme;
-        let view = demo_entry_view(item, id_prefix, hide_kind, t);
-        let open_id = item.id.to_owned();
-        let act_id = item.id.to_owned();
-        let act_name = item.name(t);
-        let installed = item.installed;
-        render_discover_row(
-            &view,
-            show_top_divider,
-            t,
-            move |this, _, cx| {
-                this.catalog.market_view = MarketSubView::ItemDetail(open_id.clone());
-                cx.notify();
-            },
-            move |this, _, cx| {
-                if installed {
-                    this.catalog.market_view = MarketSubView::ItemDetail(act_id.clone());
-                    cx.notify();
-                } else {
-                    this.report_host_unavailable(act_name, cx);
+        let live = self.live.is_some();
+        let (sort, open, scenario, category) = if live {
+            (
+                self.live_market.sort,
+                self.live_market.sort_menu_open,
+                self.live_market.skill_scenario,
+                self.live_market.mcp_category,
+            )
+        } else {
+            (
+                self.catalog.market_sort,
+                self.catalog.sort_menu_open,
+                self.catalog.skill_scenario,
+                self.catalog.mcp_category,
+            )
+        };
+        let mut chips = row().flex_1().min_w_0().flex_wrap().gap(px(6.));
+        if kind == MarketKindFilter::Skills {
+            for sc in SkillScenario::ALL {
+                let count = categories.clone().filter(|(s, _)| *s == Some(sc)).count();
+                let selected = scenario == Some(sc);
+                if count == 0 && !selected {
+                    continue;
                 }
-            },
-            cx,
-        )
-        .into_any_element()
+                chips = chips.child(render_filter_chip(
+                    format!("market-skill-{sc:?}"),
+                    sc.label(t),
+                    Some(count),
+                    Some(t.c(sc.swatch_token())),
+                    selected,
+                    t,
+                    move |this, cx| {
+                        let next = (!selected).then_some(sc);
+                        if live {
+                            this.live_market.skill_scenario = next;
+                        } else {
+                            this.catalog.skill_scenario = next;
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+        } else if kind == MarketKindFilter::Mcp {
+            for cat in McpCategory::ALL {
+                let count = categories.clone().filter(|(_, c)| *c == Some(cat)).count();
+                let selected = category == Some(cat);
+                if count == 0 && !selected {
+                    continue;
+                }
+                chips = chips.child(render_filter_chip(
+                    format!("market-mcp-{cat:?}"),
+                    cat.label(t),
+                    Some(count),
+                    None,
+                    selected,
+                    t,
+                    move |this, cx| {
+                        let next = (!selected).then_some(cat);
+                        if live {
+                            this.live_market.mcp_category = next;
+                        } else {
+                            this.catalog.mcp_category = next;
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+        }
+        row()
+            .w_full()
+            .min_w_0()
+            .min_h(px(52. * t.ui_scale()))
+            .mt(px(8.))
+            .mb(px(6.))
+            .gap(px(12.))
+            .flex_wrap()
+            .child(chips)
+            .child(render_sort_trigger(live, sort, open, t, cx))
     }
 
-    fn render_demo_entry_featured(
+    fn render_demo_entry(
         &self,
         item: &MarketItem,
+        prefix: &str,
+        mixed: bool,
+        query: &str,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let view = demo_entry_view(item, "demo-feat", false, t);
-        let open_id = item.id.to_owned();
-        let act_id = item.id.to_owned();
-        let act_name = item.name(t);
+        let id = item.id;
+        let name = item.name(t);
         let installed = item.installed;
-        render_featured_card(
-            &view,
+        let view = MarketEntryView {
+            id: format!("{prefix}-{id}").into(),
+            tile: item.tile,
+            image: None,
+            title: name.into(),
+            publisher: item.publisher.into(),
+            handle: None,
+            verified: item.verified,
+            kind_label: mixed.then_some(item.kind.label(t)),
+            description: item.desc(t).into(),
+            installs: None,
+            link: item.kind == MarketKind::Mcp,
+            installed,
+            busy: false,
+        };
+        render_entry_card(
+            view,
+            query,
             t,
             move |this, _, cx| {
-                this.catalog.market_view = MarketSubView::ItemDetail(open_id.clone());
+                this.catalog.market_view = MarketSubView::ItemDetail(id.to_owned());
                 cx.notify();
             },
             move |this, _, cx| {
                 if installed {
-                    this.catalog.market_view = MarketSubView::ItemDetail(act_id.clone());
+                    this.catalog.market_view = MarketSubView::ItemDetail(id.to_owned());
                     cx.notify();
                 } else {
-                    this.report_host_unavailable(act_name, cx);
+                    this.report_host_unavailable(name, cx);
                 }
             },
             cx,
         )
-        .into_any_element()
     }
 
     fn render_discover_space(
         &mut self,
         col_w: f32,
-        show_rail_toggle: bool,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let filter = self.catalog.discover_kind;
-        let two_cols = col_w >= 640.;
+        let columns = card_columns(col_w, t);
         let all_visible = discover_items(&self.catalog.market_items, self.demo, "");
         let sections = discover_sections(&all_visible, filter);
 
-        let head_end: Option<AnyElement> = (filter != MarketKindFilter::All).then(|| {
-            render_sort_trigger(
-                "demo-mkt-sort-btn",
-                self.catalog.market_sort,
+        let mut body = col().w_full();
+        if filter == MarketKindFilter::All && self.catalog.expanded_section.is_none() {
+            body = body.child(home::kind_cards(
+                col_w,
                 t,
-                |this, _, cx| {
-                    this.catalog.add_menu_open = false;
-                    this.catalog.sort_menu_open = !this.catalog.sort_menu_open;
-                    cx.notify();
+                |kind, limit, size, _| {
+                    all_visible
+                        .iter()
+                        .filter(|item| kind.matches(item.kind))
+                        .take(limit)
+                        .map(|item| home::Preview {
+                            title: item.name(t).to_owned(),
+                            description: item.desc(t).to_owned(),
+                            icon: item_tile_sized(item.tile, size, t).into_any_element(),
+                            target: home::PreviewTarget::Demo(item.id),
+                        })
+                        .collect()
                 },
+                window,
                 cx,
-            )
-            .into_any_element()
-        });
-
-        let mut body = col().w_full().child(render_market_page_head(
-            filter.page_title(t),
-            Some(SharedString::from(filter.subtitle(t))),
-            self.rail_toggle_for_head(show_rail_toggle, "demo-disc-head-rail", cx),
-            head_end,
-            t,
-        ));
+            ));
+        } else {
+            body = body.child(render_market_page_head(
+                filter.page_title(t),
+                Some(home::kind_line(filter, t).into()),
+                None,
+                t,
+            ));
+        }
 
         if sections.is_empty() {
             return body.child(self.market_empty(""));
@@ -1216,7 +1104,7 @@ impl Workbench {
                     let cards: Vec<AnyElement> = section
                         .entries
                         .iter()
-                        .map(|it| self.render_demo_entry_featured(it, cx))
+                        .map(|it| self.render_demo_entry(it, "demo-feat", true, "", cx))
                         .collect();
                     body = body.child(
                         col()
@@ -1230,7 +1118,7 @@ impl Workbench {
                                 t,
                                 cx,
                             ))
-                            .child(render_featured_grid(cards, col_w)),
+                            .child(card_grid(cards, columns)),
                     );
                     continue;
                 }
@@ -1269,13 +1157,9 @@ impl Workbench {
                             >,
                     )
                 });
-                let first_row_limit = if two_cols { 2 } else { 1 };
-                let row_els: Vec<AnyElement> = visible
+                let row_els = visible
                     .iter()
-                    .enumerate()
-                    .map(|(idx, it)| {
-                        self.render_demo_entry_row(it, sec_id, false, idx >= first_row_limit, cx)
-                    })
+                    .map(|it| self.render_demo_entry(it, sec_id, true, "", cx))
                     .collect();
 
                 body = body.child(
@@ -1290,7 +1174,7 @@ impl Workbench {
                             t,
                             cx,
                         ))
-                        .child(render_discover_row_columns(row_els, two_cols)),
+                        .child(card_grid(row_els, columns)),
                 );
             }
             return body;
@@ -1302,133 +1186,52 @@ impl Workbench {
             .flat_map(|s| s.entries.into_iter())
             .collect();
 
-        if filter == MarketKindFilter::Skills {
-            let active = self.catalog.skill_scenario;
-            let mut chips =
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .mt(px(16.))
-                    .mb(px(8.))
-                    .child(render_filter_chip(
-                        "demo-skill-sc-all",
-                        t.tr("All", "全部"),
-                        Some(items.len()),
-                        None,
-                        active.is_none(),
-                        t,
-                        |this, cx| {
-                            this.catalog.skill_scenario = None;
-                            cx.notify();
-                        },
-                        cx,
-                    ));
-            for sc in SkillScenario::ALL {
-                let cnt = items
-                    .iter()
-                    .filter(|it| infer_skill_scenario(None, it.id, it.desc_en) == sc)
-                    .count();
-                if cnt == 0 {
-                    continue;
+        body = body.child(self.market_kind_filters(
+            filter,
+            items.iter().map(|it| match filter {
+                MarketKindFilter::Skills => {
+                    (Some(infer_skill_scenario(None, it.id, it.desc_en)), None)
                 }
-                chips = chips.child(render_filter_chip(
-                    SharedString::from(format!("demo-skill-sc-{sc:?}")),
-                    sc.label(t),
-                    Some(cnt),
-                    Some(t.c(sc.swatch_token())),
-                    active == Some(sc),
-                    t,
-                    move |this, cx| {
-                        this.catalog.skill_scenario = Some(sc);
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            body = body.child(chips);
-            if let Some(sc) = active {
-                items.retain(|it| infer_skill_scenario(None, it.id, it.desc_en) == sc);
-            }
-        } else if filter == MarketKindFilter::Mcp {
-            let active = self.catalog.mcp_category;
-            let mut chips =
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .mt(px(16.))
-                    .mb(px(8.))
-                    .child(render_filter_chip(
-                        "demo-mcp-cat-all",
-                        t.tr("All", "全部"),
-                        Some(items.len()),
-                        None,
-                        active.is_none(),
-                        t,
-                        |this, cx| {
-                            this.catalog.mcp_category = None;
-                            cx.notify();
-                        },
-                        cx,
-                    ));
-            for cat in McpCategory::ALL {
-                let cnt = items
-                    .iter()
-                    .filter(|it| infer_mcp_category(None, it.id, it.name_en, it.desc_en) == cat)
-                    .count();
-                if cnt == 0 {
-                    continue;
-                }
-                chips = chips.child(render_filter_chip(
-                    SharedString::from(format!("demo-mcp-cat-{cat:?}")),
-                    cat.label(t),
-                    Some(cnt),
+                MarketKindFilter::Mcp => (
                     None,
-                    active == Some(cat),
-                    t,
-                    move |this, cx| {
-                        this.catalog.mcp_category = Some(cat);
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            body = body.child(chips);
-            if let Some(cat) = active {
-                items.retain(|it| infer_mcp_category(None, it.id, it.name_en, it.desc_en) == cat);
-            }
+                    Some(infer_mcp_category(None, it.id, it.name_en, it.desc_en)),
+                ),
+                _ => (None, None),
+            }),
+            cx,
+        ));
+        if filter == MarketKindFilter::Skills
+            && let Some(sc) = self.catalog.skill_scenario
+        {
+            items.retain(|it| infer_skill_scenario(None, it.id, it.desc_en) == sc);
+        }
+        if filter == MarketKindFilter::Mcp
+            && let Some(cat) = self.catalog.mcp_category
+        {
+            items.retain(|it| infer_mcp_category(None, it.id, it.name_en, it.desc_en) == cat);
         }
 
         if self.catalog.market_sort == MarketSort::Az {
             items.sort_by_key(|a| a.name(t).to_lowercase());
         }
 
-        let first_row_limit = if two_cols { 2 } else { 1 };
-        let row_els: Vec<AnyElement> = items
+        let cards = items
             .iter()
-            .enumerate()
-            .map(|(idx, it)| {
-                self.render_demo_entry_row(it, "demo-kind", false, idx >= first_row_limit, cx)
-            })
+            .map(|it| self.render_demo_entry(it, "demo-kind", false, "", cx))
             .collect();
-
-        body.child(
-            div()
-                .w_full()
-                .mt(px(18.))
-                .child(render_discover_row_columns(row_els, two_cols)),
-        )
+        body.child(card_grid(cards, columns))
     }
 
     fn render_demo_search_space(
         &mut self,
         query: &str,
         col_w: f32,
-        show_rail_toggle: bool,
+        scope: gpui::Entity<MarketKindFilter>,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let two_cols = col_w >= 640.;
-        let filter = self.catalog.discover_kind;
+        let columns = card_columns(col_w, t);
+        let filter = *scope.read(cx);
         let visible: Vec<&MarketItem> =
             discover_items(&self.catalog.market_items, self.demo, query)
                 .into_iter()
@@ -1449,13 +1252,13 @@ impl Workbench {
         let mut out = col().w_full().child(render_market_page_head(
             title,
             Some(SharedString::from(subtitle)),
-            self.rail_toggle_for_head(show_rail_toggle, "demo-srch-head-rail", cx),
             None,
             t,
         ));
 
         let mut filter_bar = row().flex_wrap().gap(px(6.)).mt(px(16.));
-        for f in MarketKindFilter::ALL {
+        for f in rail::KIND_FILTERS {
+            let scope = scope.clone();
             filter_bar = filter_bar.child(render_filter_chip(
                 SharedString::from(format!("demo-search-f-{f:?}")),
                 f.label(t),
@@ -1463,8 +1266,14 @@ impl Workbench {
                 None,
                 filter == f,
                 t,
-                move |this, cx| {
-                    this.catalog.discover_kind = f;
+                move |_, cx| {
+                    scope.update(cx, |value, _| {
+                        *value = if filter == f {
+                            MarketKindFilter::All
+                        } else {
+                            f
+                        }
+                    });
                     cx.notify();
                 },
                 cx,
@@ -1476,12 +1285,10 @@ impl Workbench {
             return out.child(self.market_empty(query));
         }
 
-        let first_row_limit = if two_cols { 2 } else { 1 };
-        let row_els: Vec<AnyElement> = visible
+        let row_els = visible
             .iter()
-            .enumerate()
-            .map(|(idx, it)| {
-                self.render_demo_entry_row(it, "demo-srch", false, idx >= first_row_limit, cx)
+            .map(|it| {
+                self.render_demo_entry(it, "demo-srch", filter == MarketKindFilter::All, query, cx)
             })
             .collect();
 
@@ -1497,7 +1304,7 @@ impl Workbench {
                     t,
                     cx,
                 ))
-                .child(render_discover_row_columns(row_els, two_cols)),
+                .child(card_grid(row_els, columns)),
         )
     }
 
@@ -1548,12 +1355,7 @@ impl Workbench {
             )
     }
 
-    fn render_installed_space(
-        &mut self,
-        col_w: f32,
-        show_rail_toggle: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    fn render_installed_space(&mut self, col_w: f32, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         let filter = self.catalog.installed_filter;
 
@@ -1680,7 +1482,6 @@ impl Workbench {
             .child(render_market_page_head(
                 t.tr("Installed", "已安装"),
                 Some(SharedString::from(subtitle)),
-                self.rail_toggle_for_head(show_rail_toggle, "demo-inst-head-rail", cx),
                 Some(head_end),
                 t,
             ))
@@ -2006,11 +1807,7 @@ impl Workbench {
             .child(icon("ArrowRight01Icon", 15., t.c("shell-faint")))
     }
 
-    fn render_demo_updates_space(
-        &self,
-        show_rail_toggle: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    fn render_demo_updates_space(&self, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         col()
             .w_full()
@@ -2021,7 +1818,6 @@ impl Workbench {
                     "Everything on this computer is up to date.",
                     "这台电脑上的所有扩展均已是最新版本。",
                 ))),
-                self.rail_toggle_for_head(show_rail_toggle, "demo-upd-head-rail", cx),
                 Some(
                     render_icon_refresh_button(
                         "demo-upd-refresh",
@@ -2075,11 +1871,7 @@ impl Workbench {
             )
     }
 
-    fn render_account_space(
-        &mut self,
-        show_rail_toggle: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    fn render_account_space(&mut self, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         col()
             .w_full()
@@ -2090,7 +1882,6 @@ impl Workbench {
                     "Extensions you published to Kettu Marketplace.",
                     "你发布到 Kettu 市场的扩展。",
                 ))),
-                self.rail_toggle_for_head(show_rail_toggle, "demo-you-head-rail", cx),
                 Some(
                     button_base(
                         "demo-you-publish",
@@ -2261,7 +2052,7 @@ mod tests {
         use RailNavTarget::*;
         assert_eq!(
             rail::BROWSE_TARGETS,
-            [Discover, Plugins, Skills, Mcp, Workflows]
+            [Discover, Mcp, Skills, Workflows, Plugins]
         );
         assert_eq!(
             rail::library_targets(true).collect::<Vec<_>>(),
@@ -2280,6 +2071,13 @@ mod tests {
             assert!(!Installed.is_selected(space, MarketKindFilter::All, true));
         }
         assert!(Publish.is_selected(MarketSpace::You, MarketKindFilter::All, false));
+        for kind in ["theme", "avatar-pack", "bot-avatar-pack"] {
+            assert!(!live::community_matches_filter(kind, MarketKindFilter::All));
+        }
+        assert!(live::community_matches_filter(
+            "agent-plugin",
+            MarketKindFilter::All
+        ));
         let kinds = [
             MarketKind::Plugin,
             MarketKind::Mcp,
@@ -2310,34 +2108,22 @@ mod tests {
     }
 
     #[test]
-    fn rail_modes_and_content_column_follow_upstream_breakpoints() {
-        assert_eq!(RailMode::for_width(1400.), RailMode::Wide);
-        assert_eq!(RailMode::for_width(1320.), RailMode::Wide);
-        assert_eq!(RailMode::for_width(1319.), RailMode::Compact);
-        assert_eq!(RailMode::for_width(900.), RailMode::Compact);
-        assert_eq!(RailMode::for_width(899.), RailMode::Hidden);
-
-        let wide = MarketLayout::new(1400., 1680., 13.);
-        assert_eq!(wide.pane, 1400. - 224.);
-        assert_eq!(wide.width(false), 888.);
-        assert_eq!(wide.width(true), 760.);
-        assert_eq!((wide.top, wide.bottom), (30., 72.));
-
-        let scaled = MarketLayout::new(1700., 2000., 14.);
-        assert_eq!(scaled.pane.round(), 1459.);
-        assert_eq!(scaled.width(false).round(), 956.);
-        assert_eq!(scaled.width(true).round(), 818.);
-
-        let expanded_sidebar = MarketLayout::new(1020., 1320., 13.);
-        assert_eq!(expanded_sidebar.rail, RailMode::Wide);
-        assert_eq!(expanded_sidebar.pane, 796.);
-        let compact = MarketLayout::new(620., 900., 13.);
-        assert_eq!(compact.rail, RailMode::Compact);
-        assert_eq!(compact.pane, 564.);
-        let narrow = MarketLayout::new(500., 780., 13.);
-        assert_eq!(narrow.width(false), 500. - SCROLLBAR_WIDTH - 40.);
-        assert_eq!(narrow.width(true), narrow.width(false));
-        assert_eq!((narrow.top, narrow.bottom), (24., 56.));
+    fn market_navigation_and_column_use_the_available_sheet_width() {
+        use rail::RailMode;
+        assert_eq!(RailMode::for_width(861.), RailMode::Wide);
+        assert_eq!(RailMode::for_width(860.), RailMode::Compact);
+        let wide = MarketLayout::new(1400., 13.);
+        assert_eq!(wide.pane, 1400.);
+        assert_eq!(wide.width(false), 880.);
+        assert_eq!(wide.width(true), wide.width(false));
+        assert_eq!((wide.top, wide.bottom), (24., 72.));
+        let scaled = MarketLayout::new(1700., 14.);
+        assert_eq!(scaled.width(false).round(), 948.);
+        for (pane, sides) in [(861., 64.), (860., 48.), (500., 48.)] {
+            let layout = MarketLayout::new(pane, 13.);
+            assert_eq!(layout.pane, pane);
+            assert_eq!(layout.width(false), pane - SCROLLBAR_WIDTH - sides);
+        }
     }
 
     #[test]

@@ -1,8 +1,4 @@
-//! Live Marketplace directory rendered in GPUI `--live` mode using the upstream `mk4`
-//! layout: persistent section rail on the left, independently scrolling page column on the
-//! right (Discover 3-up Featured + 2-column use shelves, Kind pages with Sort & filters,
-//! Search results, Installed Overview 3-column kind cards + dashed agent import card,
-//! Updates, Built into Kettu, Your listings, and Needs-you inbox drawer).
+//! Live Marketplace directory. All host mutations stay on their review and confirmation paths.
 mod directory;
 mod manual_mcp;
 mod navigation;
@@ -15,17 +11,18 @@ use gpui::{
     AnyElement, Div, FontWeight, MouseButton, SharedString, Stateful, WindowControlArea, div, px,
 };
 
-use super::components::{
-    CxAction, DiscoverUseGroup, ENTRY_HEIGHT, GetPillState, InboxItemView, KindOverviewStatusTone,
-    MarketEntryView, WindowAction, classify_community_use_group, classify_mcp_use_group,
-    classify_skill_use_group, format_publisher_label, infer_mcp_category, infer_skill_scenario,
-    render_discover_row, render_discover_row_columns, render_discover_section_head,
-    render_featured_card, render_featured_grid, render_filter_chip, render_icon_refresh_button,
-    render_import_overview_card, render_kind_overview_card, render_market_page_head,
-    render_needs_inbox_button, render_needs_inbox_drawer, render_overview_cards_grid,
-    render_sort_popover, render_sort_trigger,
+use super::cards::{
+    CARD_GAP, MarketEntryView, card_columns, card_grid, card_height, render_entry_card,
 };
-use super::rail::{AddMenuAction, MarketLayout, RailCounts, RailMode, RailNavTarget};
+use super::components::{
+    CxAction, DiscoverUseGroup, InboxItemView, KindOverviewStatusTone, WindowAction,
+    classify_community_use_group, classify_mcp_use_group, classify_skill_use_group,
+    format_publisher_label, infer_mcp_category, infer_skill_scenario, render_discover_section_head,
+    render_filter_chip, render_icon_refresh_button, render_import_overview_card,
+    render_kind_overview_card, render_market_page_head, render_needs_inbox_button,
+    render_needs_inbox_drawer, render_overview_cards_grid,
+};
+use super::rail::{AddMenuAction, MarketLayout, RailCounts, RailNavTarget};
 use super::{CARD_INSET, market_button};
 use crate::Workbench;
 use crate::catalog::data::TileBrand;
@@ -145,7 +142,10 @@ pub(crate) fn community_kind_label(kind: &str, t: Theme) -> &'static str {
 
 pub(crate) fn community_matches_filter(kind: &str, filter: MarketKindFilter) -> bool {
     match filter {
-        MarketKindFilter::All => true,
+        MarketKindFilter::All => matches!(
+            kind,
+            "agent-plugin" | "plugin" | "mcp-server" | "workflow" | "skill"
+        ),
         MarketKindFilter::Plugins => kind == "agent-plugin" || kind == "plugin",
         MarketKindFilter::Skills => kind == "skill",
         MarketKindFilter::Mcp => kind == "mcp-server",
@@ -167,10 +167,11 @@ struct LiveEntryItem {
     publisher: String,
     kind_label: &'static str,
     description: String,
-    why_text: Option<String>,
+    handle: Option<String>,
+    updated: String,
     verified: bool,
     installed: bool,
-    installs: u64,
+    installs: Option<u64>,
     use_group: DiscoverUseGroup,
     skill_scenario: Option<SkillScenario>,
     mcp_category: Option<McpCategory>,
@@ -178,37 +179,51 @@ struct LiveEntryItem {
 }
 
 impl LiveEntryItem {
-    fn to_view(
-        &self,
-        id_prefix: &str,
-        image: Option<crate::market_live::images::ResolvedTileImage>,
-        t: Theme,
-    ) -> MarketEntryView {
-        let (pill_state, pill_label) = if self.installed {
-            (
-                GetPillState::Done,
-                SharedString::from(t.tr("Installed", "已安装")),
-            )
+    fn kind(&self) -> MarketKindFilter {
+        if self.mcp_category.is_some() {
+            MarketKindFilter::Mcp
+        } else if self.skill_scenario.is_some() {
+            MarketKindFilter::Skills
+        } else if self.image_kind.as_deref() == Some("workflow") {
+            MarketKindFilter::Workflows
         } else {
-            (
-                GetPillState::Install,
-                SharedString::from(t.tr("Install", "安装")),
-            )
-        };
-        MarketEntryView {
-            id: SharedString::from(format!("{id_prefix}-{}", self.id)),
-            tile: self.tile,
-            image,
-            title: SharedString::from(self.title.clone()),
-            publisher: SharedString::from(self.publisher.clone()),
-            verified: self.verified,
-            kind_label: Some(self.kind_label),
-            description: SharedString::from(self.description.clone()),
-            why_text: self.why_text.clone().map(SharedString::from),
-            pill_state,
-            pill_label,
+            MarketKindFilter::Plugins
         }
     }
+}
+
+type Shelf = (&'static str, &'static str, Vec<LiveEntryItem>);
+
+fn home_shelves(mut entries: Vec<LiveEntryItem>, t: Theme) -> Vec<Shelf> {
+    entries.retain(|item| !item.installed);
+    if entries.iter().any(|item| {
+        item.installs.is_some_and(|n| n > 0)
+            || (item.image_id.is_some() && !item.updated.is_empty())
+    }) {
+        entries.sort_by_key(|item| std::cmp::Reverse(item.installs));
+        let split = entries
+            .iter()
+            .take(DISCOVER_SHELF_PREVIEW)
+            .take_while(|item| item.installs.is_some_and(|n| n > 0))
+            .count();
+        let mut recent = entries.split_off(split);
+        recent.retain(|item| item.image_id.is_some() && !item.updated.is_empty());
+        recent.sort_by(|a, b| b.updated.cmp(&a.updated));
+        return vec![
+            ("live-popular", t.tr("Popular", "热门"), entries),
+            ("live-recent", t.tr("Recently updated", "最近更新"), recent),
+        ];
+    }
+    // Local catalogs have no installation statistics. Keep their use-based shelves.
+    let mut groups: [Vec<LiveEntryItem>; 4] = Default::default();
+    for item in entries {
+        groups[item.use_group as usize].push(item);
+    }
+    DiscoverUseGroup::ORDER
+        .into_iter()
+        .zip(groups)
+        .map(|(group, items)| (group.id(), group.title(t), items))
+        .collect()
 }
 
 struct LiveInstalledCounts {
@@ -219,11 +234,43 @@ struct LiveInstalledCounts {
     total: usize,
     needs_count: usize,
     updates_count: usize,
-    held_updates: usize,
     agent_import_count: usize,
 }
 
 impl Workbench {
+    pub(super) fn market_nav_counts(&self) -> RailCounts {
+        let live = self.live.is_some();
+        let show_publishing =
+            !live || (self.settings.use_kettu_cloud && !self.is_remote_workspace());
+        let publish = &self.live_market.publish;
+        let publish_needs = publish
+            .overview
+            .as_ref()
+            .filter(|ov| {
+                live && show_publishing
+                    && publish.bound_row == Some(self.active)
+                    && ov.account.is_some()
+            })
+            .map_or(0, |ov| {
+                ov.drafts.len()
+                    + ov.listings
+                        .iter()
+                        .filter(|item| item.refused_version.is_some())
+                        .count()
+            });
+        let installed_needs = if live && self.live_market.bound_row == Some(self.active) {
+            self.compute_live_installed_counts(self.live_market.overview.as_ref())
+                .needs_count
+        } else {
+            0
+        };
+        RailCounts {
+            installed_needs,
+            publish_needs,
+            show_publishing,
+        }
+    }
+
     fn compute_live_installed_counts(
         &self,
         overview: Option<&MarketOverview>,
@@ -237,7 +284,6 @@ impl Workbench {
                 total: 0,
                 needs_count: 0,
                 updates_count: 0,
-                held_updates: 0,
                 agent_import_count: 0,
             };
         };
@@ -256,14 +302,10 @@ impl Workbench {
 
         let mut needs_count = 0;
         let mut plugin_updates = 0;
-        let mut held_updates = 0;
         for p in &ov.plugins.installed {
             if matches!(p.state.as_str(), "needsSetup" | "error" | "recalled") || p.has_held_update
             {
                 needs_count += 1;
-            }
-            if p.has_held_update {
-                held_updates += 1;
             }
             if p.has_update || p.has_held_update {
                 plugin_updates += 1;
@@ -304,7 +346,6 @@ impl Workbench {
             total,
             needs_count,
             updates_count,
-            held_updates,
             agent_import_count,
         }
     }
@@ -526,6 +567,7 @@ impl Workbench {
         self.catalog.add_menu_open = false;
         self.live_market.sort_menu_open = false;
         self.leave_market_extension(window, cx);
+        self.schedule_market_search(String::new(), cx);
         self.live_market.directory.leave_filters();
         self.live_market.expanded_section = None;
         self.close_live_manual_mcp(cx);
@@ -538,6 +580,7 @@ impl Workbench {
 
         match target {
             RailNavTarget::Discover => {
+                self.live_market.sort = MarketSort::Popular;
                 self.live_market.space = Some(MarketSpace::Discover);
                 self.live_market.discover_kind = Some(MarketKindFilter::All);
             }
@@ -619,12 +662,10 @@ impl Workbench {
             .unwrap_or_default();
         let searching = !query.trim().is_empty();
 
-        let layout = MarketLayout::new(width, f32::from(window.viewport_size().width), t.ui);
-        let rail_mode = layout.rail;
+        let layout = MarketLayout::new(width, t.ui);
         let pane_w = layout.pane;
         let space = self.live_market.current_space();
         let discover_kind = self.live_market.current_discover_kind();
-        let counts = self.compute_live_installed_counts(self.live_market.overview.as_ref());
 
         let show_publishing = self.settings.use_kettu_cloud && !self.is_remote_workspace();
         let space = if space == MarketSpace::You && !show_publishing {
@@ -634,13 +675,6 @@ impl Workbench {
             space
         };
 
-        let rail_counts = RailCounts {
-            installed_needs: counts.needs_count,
-            // Held plugin updates already appear in the attention inbox.
-            updates_ready: counts.updates_count - counts.held_updates,
-            show_publishing,
-        };
-
         let publishing = space == MarketSpace::You
             && !searching
             && self.live_market.active_detail.is_none()
@@ -648,7 +682,7 @@ impl Workbench {
             && !self.is_market_views_open()
             && !self.is_market_servers_open();
         let right_pane: AnyElement = if let Some(page) =
-            self.render_extension_page(searching, rail_mode == RailMode::Hidden, layout, window, cx)
+            self.render_extension_page(searching, layout, window, cx)
         {
             div()
                 .w(px(pane_w))
@@ -683,13 +717,7 @@ impl Workbench {
             let list = !searching && space == MarketSpace::Installed && !multiple;
             let nested = !searching && matches!(space, MarketSpace::Updates | MarketSpace::Builtin);
             let col_w = layout.width(list);
-            let body = self.render_live_market_body(
-                &query,
-                col_w,
-                !nested && rail_mode == RailMode::Hidden,
-                window,
-                cx,
-            );
+            let body = self.render_live_market_body(&query, col_w, window, cx);
 
             let page = layout
                 .column(list)
@@ -725,27 +753,7 @@ impl Workbench {
                 .into_any_element()
         };
 
-        let mut shell =
-            self.render_market_frame(layout, &query, rail_counts, right_pane, window, cx);
-
-        // Sort popover menu for Kind pages
-        if self.live_market.sort_menu_open && space == MarketSpace::Discover && !searching {
-            let right_inset =
-                ((pane_w - SCROLLBAR_WIDTH - layout.width(false)) / 2. + SCROLLBAR_WIDTH).max(16.);
-            shell = shell.child(render_sort_popover(
-                "live-mkt",
-                self.live_market.sort,
-                right_inset,
-                layout.top + 36.,
-                t,
-                |this, sort, cx| {
-                    this.live_market.sort = sort;
-                    this.live_market.sort_menu_open = false;
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
+        let mut shell = self.render_market_frame(right_pane, cx);
 
         // Right-side `待处理` ("Needs you") sliding inbox drawer
         if self.live_market.inbox_drawer_open {
@@ -786,7 +794,6 @@ impl Workbench {
         &mut self,
         query: &str,
         col_w: f32,
-        show_rail_toggle: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
@@ -794,7 +801,7 @@ impl Workbench {
         let host_error = self.live.as_ref().and_then(|l| l.error.as_deref());
         let disconnected = self.host.as_ref().is_some_and(|h| h.disconnected());
         let ready = self.services_ready();
-        let cols = if col_w >= 640. { 2 } else { 1 };
+        let cols = card_columns(col_w, t);
 
         if let Some(reason) = host_error
             && self.live_market.overview.is_none()
@@ -866,20 +873,16 @@ impl Workbench {
         let overview = self.live_market.overview.as_ref().unwrap();
         let show_footer = directory_visible && overview.cloud_enabled;
         let space_view = if !trimmed.is_empty() {
-            self.render_live_market_unified_search(overview, trimmed, col_w, show_rail_toggle, cx)
+            self.render_live_market_unified_search(overview, trimmed, col_w, cx)
         } else {
             match self.live_market.current_space() {
                 MarketSpace::Discover => {
-                    self.render_live_market_discover(overview, col_w, show_rail_toggle, cx)
+                    self.render_live_market_discover(overview, col_w, window, cx)
                 }
-                MarketSpace::Installed => {
-                    self.render_live_market_installed(overview, col_w, show_rail_toggle, cx)
-                }
-                MarketSpace::Updates => {
-                    self.render_live_market_updates(overview, show_rail_toggle, cx)
-                }
+                MarketSpace::Installed => self.render_live_market_installed(overview, col_w, cx),
+                MarketSpace::Updates => self.render_live_market_updates(overview, cx),
                 MarketSpace::Builtin => self
-                    .render_live_market_builtin_standalone(col_w, show_rail_toggle, cx)
+                    .render_live_market_builtin_standalone(col_w, cx)
                     .child(self.render_external_mcp_section(window, cx))
                     .children(self.render_command_line_section(window, cx)),
                 MarketSpace::You => unreachable!("publishing has its own scroll container"),
@@ -1144,22 +1147,26 @@ impl Workbench {
         }
     }
 
-    // Keep one scroll surface for headings, shelves and pagination. Rows have a
-    // fixed height, so only the clipped range needs elements, hitboxes or icons.
+    // The scroll range includes the gaps, except after the final line. Use the same
+    // stride for clipping, layout and prepaint so the hitboxes stay with the cards.
     fn live_entry_grid(
+        &self,
         items: Vec<LiveEntryItem>,
         prefix: &'static str,
-        two_cols: bool,
+        col_w: f32,
+        query: &str,
+        mixed: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let view = cx.entity();
-        let columns = if two_cols { 2 } else { 1 };
+        let columns = card_columns(col_w, self.theme);
         let lines = items.len().div_ceil(columns);
+        let stride = card_height(self.theme) + CARD_GAP;
+        let query = query.to_owned();
         div()
             .flex_none()
             .w_full()
-            .mx(px(-10.))
-            .h(px(lines as f32 * ENTRY_HEIGHT))
+            .h(px((lines as f32 * stride - CARD_GAP).max(0.)))
             .child(
                 gpui::canvas(
                     move |bounds, window, cx| {
@@ -1169,37 +1176,28 @@ impl Workbench {
                         }
                         let top = (clip.top() - bounds.top()).as_f32().max(0.);
                         let bottom = (clip.bottom() - bounds.top()).as_f32();
-                        let start = (top / ENTRY_HEIGHT).floor() as usize;
-                        let end = ((bottom / ENTRY_HEIGHT).ceil() as usize).min(lines);
+                        let start = (top / stride).floor() as usize;
+                        let end = ((bottom / stride).ceil() as usize).min(lines);
                         if start >= end {
                             return None;
                         }
-                        let rows = view.update(cx, |this, cx| {
+                        let cards = view.update(cx, |this, cx| {
                             let range = start * columns..(end * columns).min(items.len());
                             range
                                 .map(|idx| {
-                                    this.render_live_entry_row(
-                                        &items[idx],
-                                        prefix,
-                                        idx >= columns,
-                                        cx,
-                                    )
+                                    this.render_live_entry(&items[idx], prefix, mixed, &query, cx)
                                 })
                                 .collect()
                         });
-                        let mut grid = render_discover_row_columns(rows, two_cols)
-                            .mx_0()
-                            .into_any_element();
-                        let height = px((end - start) as f32 * ENTRY_HEIGHT);
+                        let mut grid = card_grid(cards, columns).into_any_element();
+                        let height = px((end - start) as f32 * stride - CARD_GAP);
                         grid.layout_as_root(
                             gpui::size(bounds.size.width.into(), height.into()),
                             window,
                             cx,
                         );
-                        let origin = gpui::point(
-                            bounds.left(),
-                            bounds.top() + px(start as f32 * ENTRY_HEIGHT),
-                        );
+                        let origin =
+                            gpui::point(bounds.left(), bounds.top() + px(start as f32 * stride));
                         grid.prepaint_at(origin, window, cx);
                         Some(grid)
                     },
@@ -1213,81 +1211,59 @@ impl Workbench {
             )
     }
 
-    fn render_live_entry_row(
+    fn render_live_entry(
         &self,
         item: &LiveEntryItem,
-        id_prefix: &str,
-        show_top_divider: bool,
+        prefix: &str,
+        mixed: bool,
+        query: &str,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
         let image = item
             .image_id
             .as_deref()
             .zip(item.image_kind.as_deref())
             .and_then(|(id, kind)| self.resolve_market_tile_image(id, kind, cx));
-        let view = item.to_view(id_prefix, image, t);
+        let view = MarketEntryView {
+            id: format!("{prefix}-{}", item.id).into(),
+            tile: item.tile,
+            image,
+            title: item.title.clone().into(),
+            publisher: item.publisher.clone().into(),
+            handle: item.handle.clone().filter(|handle| {
+                !handle.is_empty() && self.live_market.directory.publisher.as_ref() != Some(handle)
+            }),
+            verified: item.verified,
+            kind_label: mixed.then_some(item.kind_label),
+            description: item.description.clone().into(),
+            installs: item.installs,
+            link: item.mcp_category.is_some(),
+            installed: item.installed,
+            busy: item
+                .image_id
+                .as_deref()
+                .is_some_and(|id| self.live_market.is_install_pending(id)),
+        };
         let open_target = item.target.clone();
         let act_target = item.target.clone();
         let act_installed = item.installed;
         let act_kind = item.image_kind.clone();
-        render_discover_row(
-            &view,
-            show_top_divider,
-            t,
-            move |this, _, cx| {
-                this.open_live_market_detail(open_target.clone(), cx);
-            },
+        render_entry_card(
+            view,
+            query,
+            self.theme,
+            move |this, _, cx| this.open_live_market_detail(open_target.clone(), cx),
             move |this, window, cx| {
-                cx.stop_propagation();
                 this.handle_live_entry_action(
                     act_target.clone(),
                     act_installed,
                     act_kind.clone(),
                     window,
                     cx,
-                );
+                )
             },
             cx,
         )
-        .into_any_element()
-    }
-
-    fn render_live_entry_featured(
-        &self,
-        item: &LiveEntryItem,
-        cx: &mut gpui::Context<Self>,
-    ) -> AnyElement {
-        let t = self.theme;
-        let image = item
-            .image_id
-            .as_deref()
-            .zip(item.image_kind.as_deref())
-            .and_then(|(id, kind)| self.resolve_market_tile_image(id, kind, cx));
-        let view = item.to_view("live-feat", image, t);
-        let open_target = item.target.clone();
-        let act_target = item.target.clone();
-        let act_installed = item.installed;
-        let act_kind = item.image_kind.clone();
-        render_featured_card(
-            &view,
-            t,
-            move |this, _, cx| {
-                this.open_live_market_detail(open_target.clone(), cx);
-            },
-            move |this, window, cx| {
-                cx.stop_propagation();
-                this.handle_live_entry_action(
-                    act_target.clone(),
-                    act_installed,
-                    act_kind.clone(),
-                    window,
-                    cx,
-                );
-            },
-            cx,
-        )
-        .into_any_element()
     }
 
     fn build_community_entry(
@@ -1297,7 +1273,15 @@ impl Workbench {
     ) -> LiveEntryItem {
         let t = self.theme;
         let origin = format!("@{}/{}", item.handle, item.slug);
-        community_item_entry(item, installed_plugin_origins.contains(origin.as_str()), t)
+        community_item_entry(
+            item,
+            item.installed_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
+                || (community_matches_filter(&item.kind, MarketKindFilter::Plugins)
+                    && installed_plugin_origins.contains(origin.as_str())),
+            t,
+        )
     }
 
     fn catalog_entries(
@@ -1363,117 +1347,94 @@ impl Workbench {
         &self,
         overview: &MarketOverview,
         col_w: f32,
-        show_rail_toggle: bool,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let kind_filter = self.live_market.current_discover_kind();
-        let two_cols = col_w >= 640.;
+        let two_cols = card_columns(col_w, t) > 1;
         if let Some(handle) = &self.live_market.directory.publisher {
-            return self.render_market_publisher(overview, handle, col_w, show_rail_toggle, cx);
+            return self.render_market_publisher(overview, handle, col_w, cx);
         }
         let (all_mcp, all_skills) = self.catalog_entries(overview, kind_filter);
         let all_community = self.community_entries(overview, kind_filter);
-        let head_end: Option<AnyElement> = (kind_filter != MarketKindFilter::All).then(|| {
-            render_sort_trigger(
-                "live-mkt-sort-btn",
-                self.live_market.sort,
+        let mut container = col().w_full();
+        if kind_filter != MarketKindFilter::All {
+            container = container.child(render_market_page_head(
+                kind_filter.page_title(t),
+                Some(super::home::kind_line(kind_filter, t).into()),
+                None,
                 t,
-                |this, _, cx| {
-                    this.catalog.add_menu_open = false;
-                    this.live_market.sort_menu_open = !this.live_market.sort_menu_open;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element()
-        });
-
-        let mut container = col().w_full().child(render_market_page_head(
-            kind_filter.page_title(t),
-            Some(SharedString::from(kind_filter.subtitle(t))),
-            self.rail_toggle_for_head(show_rail_toggle, "live-mkt-head-rail", cx),
-            head_end,
-            t,
-        ));
-
+            ));
+        }
         if let Some(banner) = self.render_market_remote_banner(overview, kind_filter, cx) {
             container = container.child(banner);
         }
 
         if kind_filter == MarketKindFilter::All {
-            let installed_plugin_origins: HashSet<&str> = overview
+            let installed = overview
                 .plugins
                 .installed
                 .iter()
                 .filter_map(|p| p.origin.as_deref())
                 .collect();
-            let mut seen_feat = HashSet::new();
-            let featured: Vec<LiveEntryItem> = overview
-                .community
-                .featured
-                .iter()
-                .map(|c| self.build_community_entry(c, &installed_plugin_origins))
-                .filter(|e| seen_feat.insert(e.id.clone()))
+            let mut seen = HashSet::new();
+            let entries: Vec<_> = all_mcp
+                .into_iter()
+                .chain(all_skills)
+                .chain(all_community)
+                .chain(
+                    overview
+                        .community
+                        .featured
+                        .iter()
+                        .filter(|item| community_matches_filter(&item.kind, MarketKindFilter::All))
+                        .map(|item| self.build_community_entry(item, &installed)),
+                )
+                .filter(|item| seen.insert(item.id.clone()))
                 .collect();
-            if overview.community.featured_error && featured.is_empty() {
+            if overview.community.featured_error && overview.community.featured.is_empty() {
                 container = container.child(self.render_directory_featured_retry(cx));
-            }
-            let mut by_group: [Vec<LiveEntryItem>; 4] = Default::default();
-            let mut seen_in_shelves = seen_feat;
-            let mut push_item = |item: LiveEntryItem| {
-                if !seen_in_shelves.insert(item.id.clone()) {
-                    return;
-                }
-                let gi = match item.use_group {
-                    DiscoverUseGroup::Development => 0,
-                    DiscoverUseGroup::Design => 1,
-                    DiscoverUseGroup::Documents => 2,
-                    DiscoverUseGroup::Bots => 3,
-                };
-                by_group[gi].push(item);
-            };
-
-            // Interleave MCP, community (popular first), and skills per shelf like upstream
-            let mut sorted_comm = all_community;
-            sorted_comm.sort_by(|a, b| b.installs.cmp(&a.installs).then(a.title.cmp(&b.title)));
-            let mut sources = [
-                all_mcp.into_iter(),
-                sorted_comm.into_iter(),
-                all_skills.into_iter(),
-            ];
-            while sources.iter().any(|items| items.len() > 0) {
-                for source in &mut sources {
-                    if let Some(item) = source.next() {
-                        push_item(item);
-                    }
-                }
-            }
-
-            let native = if self.live_market.expanded_section.is_none() {
-                self.native_market_matches("", false, !two_cols, cx)
-            } else {
-                None
-            };
-            let any_items =
-                native.is_some() || !featured.is_empty() || by_group.iter().any(|g| !g.is_empty());
-            if !any_items {
-                let loading = overview.remote.catalog == RemoteSourceState::Loading
-                    || overview.remote.skills == RemoteSourceState::Loading
-                    || self.directory_status(overview) == RemoteSourceState::Loading;
-                return if loading {
-                    container.child(render_live_loading_cards(if two_cols { 2 } else { 1 }, t))
-                } else {
-                    container.child(self.render_live_market_discover_empty(
-                        overview,
-                        kind_filter,
-                        cx,
-                    ))
-                };
             }
 
             let expanded = self.live_market.expanded_section.as_deref();
-            if expanded.is_some() {
+            let native = if expanded.is_none() {
+                container = container.child(super::home::kind_cards(
+                    col_w,
+                    t,
+                    |kind, limit, size, cx| {
+                        entries
+                            .iter()
+                            .filter(|item| item.kind() == kind)
+                            .take(limit)
+                            .map(|item| {
+                                let image = item
+                                    .image_id
+                                    .as_deref()
+                                    .zip(item.image_kind.as_deref())
+                                    .and_then(|(id, kind)| {
+                                        self.resolve_market_tile_image(id, kind, cx)
+                                    });
+                                super::home::Preview {
+                                    title: item.title.clone(),
+                                    description: item.description.clone(),
+                                    icon: crate::market_live::images::render_market_tile_sized(
+                                        image.as_ref(),
+                                        item.tile,
+                                        size,
+                                        t,
+                                    )
+                                    .into_any_element(),
+                                    target: super::home::PreviewTarget::Live(item.target.clone()),
+                                }
+                            })
+                            .collect()
+                    },
+                    window,
+                    cx,
+                ));
+                self.native_market_matches("", false, !two_cols, cx)
+            } else {
                 container = container.child(
                     row().mt(px(14.)).child(
                         button_base(
@@ -1490,79 +1451,34 @@ impl Workbench {
                         })),
                     ),
                 );
-            }
-
-            if expanded.is_none() && !featured.is_empty() {
-                let cards: Vec<AnyElement> = featured
-                    .iter()
-                    .map(|item| self.render_live_entry_featured(item, cx))
-                    .collect();
-                container = container.child(
-                    col()
-                        .w_full()
-                        .mt(px(22.))
-                        .child(render_discover_section_head(
-                            t.tr("Featured", "精选"),
-                            None,
-                            Some(t.tr("Picked by the Kettu team this week", "Kettu 团队本周推荐")),
-                            None,
-                            t,
-                            cx,
-                        ))
-                        .child(render_featured_grid(cards, col_w)),
-                );
-            }
-
-            for (group, mut items) in DiscoverUseGroup::ORDER.into_iter().zip(by_group) {
-                if items.is_empty() {
+                None
+            };
+            let empty = native.is_none() && entries.is_empty();
+            let shelves = home_shelves(entries, t);
+            let has_expanded = shelves.iter().any(|(key, _, _)| Some(*key) == expanded);
+            for (key, title, mut items) in shelves {
+                if items.is_empty() || (has_expanded && expanded != Some(key)) {
                     continue;
                 }
-                let sec_id = group.id();
-                if let Some(exp) = expanded
-                    && exp != sec_id
-                {
-                    continue;
-                }
-                let is_expanded = expanded == Some(sec_id);
-                let total = items.len();
-                let show_more = !is_expanded && total > DISCOVER_SHELF_PREVIEW;
-                if show_more {
+                let count = items.len();
+                let see_all = if !has_expanded && count > DISCOVER_SHELF_PREVIEW {
                     items.truncate(DISCOVER_SHELF_PREVIEW);
-                }
-                let sec_id_click = sec_id.to_owned();
-                let see_all = show_more.then(|| {
-                    (
-                        SharedString::from(format!("live-sec-more-{sec_id}")),
-                        Box::new(
-                            move |this: &mut Workbench,
-                                  _: &mut gpui::Window,
-                                  cx: &mut gpui::Context<Workbench>| {
-                                this.live_market.expanded_section = Some(sec_id_click.clone());
-                                cx.notify();
-                            },
-                        )
-                            as Box<
-                                dyn Fn(
-                                    &mut Workbench,
-                                    &mut gpui::Window,
-                                    &mut gpui::Context<Workbench>,
-                                ),
-                            >,
-                    )
-                });
+                    let open: WindowAction = Box::new(move |this, _, cx| {
+                        this.live_market.expanded_section = Some(key.to_owned());
+                        cx.notify();
+                    });
+                    Some((SharedString::from(format!("live-sec-more-{key}")), open))
+                } else {
+                    None
+                };
                 container = container.child(
                     col()
                         .w_full()
-                        .mt(px(if is_expanded { 16. } else { 32. }))
+                        .mt(px(34.))
                         .child(render_discover_section_head(
-                            group.title(t),
-                            Some(total),
-                            None,
-                            see_all,
-                            t,
-                            cx,
+                            title, None, None, see_all, t, cx,
                         ))
-                        .child(Self::live_entry_grid(items, sec_id, two_cols, cx)),
+                        .child(self.live_entry_grid(items, key, col_w, "", true, cx)),
                 );
             }
 
@@ -1574,6 +1490,19 @@ impl Workbench {
                         t,
                     ))
                     .child(rows);
+            }
+            if empty {
+                let loading = overview.remote.catalog == RemoteSourceState::Loading
+                    || overview.remote.skills == RemoteSourceState::Loading
+                    || self.directory_status(overview) == RemoteSourceState::Loading;
+                if loading {
+                    return container.child(render_live_loading_cards(card_columns(col_w, t), t));
+                }
+                return container.child(self.render_live_market_discover_empty(
+                    overview,
+                    kind_filter,
+                    cx,
+                ));
             }
             return container;
         }
@@ -1615,9 +1544,13 @@ impl Workbench {
         };
         entries.extend(all_community);
 
+        let mut has_native = false;
         if kind_filter == MarketKindFilter::Plugins
+            && self.live_market.directory.tier.is_none_or(|tier| tier == 3)
+            && self.live_market.directory.category.is_none()
             && let Some((count, native)) = self.native_market_matches("", false, !two_cols, cx)
         {
+            has_native = true;
             container = container
                 .child(section_header_row(
                     t.tr("Native desktop plugins", "客户端原生插件"),
@@ -1645,108 +1578,31 @@ impl Workbench {
         if kind_filter == MarketKindFilter::Plugins && overview.cloud_enabled {
             container = container.child(self.render_directory_filters(cx));
         }
-        // Category and scenario filters for MCP and skills.
-        if kind_filter == MarketKindFilter::Skills && !entries.is_empty() {
-            let active = self.live_market.skill_scenario;
-            let mut chips =
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .mt(px(16.))
-                    .mb(px(8.))
-                    .child(render_filter_chip(
-                        "live-skill-sc-all",
-                        t.tr("All", "全部"),
-                        Some(entries.len()),
-                        None,
-                        active.is_none(),
-                        t,
-                        |this, cx| {
-                            this.live_market.skill_scenario = None;
-                            cx.notify();
-                        },
-                        cx,
-                    ));
-            for sc in SkillScenario::ALL {
-                let cnt = entries
+        container = container.child(
+            self.market_kind_filters(
+                kind_filter,
+                entries
                     .iter()
-                    .filter(|e| e.skill_scenario == Some(sc))
-                    .count();
-                if cnt == 0 {
-                    continue;
-                }
-                chips = chips.child(render_filter_chip(
-                    SharedString::from(format!("live-skill-sc-{sc:?}")),
-                    sc.label(t),
-                    Some(cnt),
-                    Some(t.c(sc.swatch_token())),
-                    active == Some(sc),
-                    t,
-                    move |this, cx| {
-                        this.live_market.skill_scenario = Some(sc);
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            container = container.child(chips);
-            if let Some(sc) = active {
-                entries.retain(|e| e.skill_scenario == Some(sc));
-            }
-        } else if kind_filter == MarketKindFilter::Mcp && !entries.is_empty() {
-            let active = self.live_market.mcp_category;
-            let mut chips =
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .mt(px(16.))
-                    .mb(px(8.))
-                    .child(render_filter_chip(
-                        "live-mcp-cat-all",
-                        t.tr("All", "全部"),
-                        Some(entries.len()),
-                        None,
-                        active.is_none(),
-                        t,
-                        |this, cx| {
-                            this.live_market.mcp_category = None;
-                            cx.notify();
-                        },
-                        cx,
-                    ));
-            for cat in McpCategory::ALL {
-                let cnt = entries
-                    .iter()
-                    .filter(|e| e.mcp_category == Some(cat))
-                    .count();
-                if cnt == 0 {
-                    continue;
-                }
-                chips = chips.child(render_filter_chip(
-                    SharedString::from(format!("live-mcp-cat-{cat:?}")),
-                    cat.label(t),
-                    Some(cnt),
-                    None,
-                    active == Some(cat),
-                    t,
-                    move |this, cx| {
-                        this.live_market.mcp_category = Some(cat);
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            container = container.child(chips);
-            if let Some(cat) = active {
-                entries.retain(|e| e.mcp_category == Some(cat));
-            }
+                    .map(|item| (item.skill_scenario, item.mcp_category)),
+                cx,
+            ),
+        );
+        if kind_filter == MarketKindFilter::Skills
+            && let Some(sc) = self.live_market.skill_scenario
+        {
+            entries.retain(|entry| entry.skill_scenario == Some(sc));
+        }
+        if kind_filter == MarketKindFilter::Mcp
+            && let Some(cat) = self.live_market.mcp_category
+        {
+            entries.retain(|entry| entry.mcp_category == Some(cat));
         }
 
         match self.live_market.sort {
             MarketSort::Popular => {
                 entries.sort_by_key(|a| std::cmp::Reverse(a.installs));
             }
-            MarketSort::Recent => {}
+            MarketSort::Recent => entries.sort_by(|a, b| b.updated.cmp(&a.updated)),
             MarketSort::Official => entries.sort_by_key(|item| !item.verified),
             MarketSort::Az => {
                 entries.sort_by_cached_key(|a| a.title.to_lowercase());
@@ -1754,24 +1610,25 @@ impl Workbench {
         }
 
         if entries.is_empty() {
+            if has_native && !overview.cloud_enabled {
+                return container;
+            }
             let loading_this = match kind_filter {
                 MarketKindFilter::Mcp => overview.remote.catalog == RemoteSourceState::Loading,
                 MarketKindFilter::Skills => overview.remote.skills == RemoteSourceState::Loading,
-                _ => self.directory_status(overview) == RemoteSourceState::Loading,
-            };
+                _ => false,
+            } || (overview.cloud_enabled
+                && self.directory_status(overview) == RemoteSourceState::Loading);
             return if loading_this {
-                container.child(render_live_loading_cards(if two_cols { 2 } else { 1 }, t))
+                container.child(render_live_loading_cards(card_columns(col_w, t), t))
+            } else if has_native || self.live_market.directory.error.is_some() {
+                container
             } else {
                 container.child(self.render_live_market_discover_empty(overview, kind_filter, cx))
             };
         }
 
-        container.child(div().w_full().mt(px(18.)).child(Self::live_entry_grid(
-            entries,
-            "live-kind",
-            two_cols,
-            cx,
-        )))
+        container.child(self.live_entry_grid(entries, "live-kind", col_w, "", false, cx))
     }
 
     fn render_live_market_unified_search(
@@ -1779,12 +1636,11 @@ impl Workbench {
         overview: &MarketOverview,
         raw_query: &str,
         col_w: f32,
-        show_rail_toggle: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let needle = raw_query.to_lowercase();
-        let two_cols = col_w >= 640.;
+        let two_cols = card_columns(col_w, t) > 1;
         let kind_filter = self.live_market.current_discover_kind();
         let (all_mcp, all_skills) = self.catalog_entries(overview, kind_filter);
 
@@ -1840,7 +1696,8 @@ impl Workbench {
 
         // Merge explicit remote search results when matching the current query.
         if let Some(sr) = &self.live_market.search_result
-            && sr.query.eq_ignore_ascii_case(raw_query)
+            && sr.query == raw_query
+            && sr.kind == crate::market_live::kind_filter_wire(kind_filter)
         {
             if matches!(kind_filter, MarketKindFilter::All | MarketKindFilter::Mcp) {
                 for s in &sr.mcp {
@@ -1851,7 +1708,7 @@ impl Workbench {
                     }
                 }
             }
-            for c in &sr.community {
+            for c in self.directory_items(overview) {
                 if community_matches_filter(&c.kind, kind_filter) {
                     let entry = self.build_community_entry(c, &installed_plugin_origins);
                     if seen.insert(entry.id.clone()) {
@@ -1933,14 +1790,13 @@ impl Workbench {
         let mut out = col().w_full().child(render_market_page_head(
             title,
             Some(SharedString::from(subtitle)),
-            self.rail_toggle_for_head(show_rail_toggle, "live-mkt-search-rail", cx),
             None,
             t,
         ));
 
         // Search kind filter pills
         let mut filter_bar = row().flex_wrap().gap(px(6.)).mt(px(16.));
-        for f in MarketKindFilter::ALL {
+        for f in super::rail::KIND_FILTERS {
             let query = raw_query.to_owned();
             let selected = kind_filter == f;
             filter_bar = filter_bar.child(render_filter_chip(
@@ -1951,7 +1807,8 @@ impl Workbench {
                 selected,
                 t,
                 move |this, cx| {
-                    this.live_market.discover_kind = Some(f);
+                    this.live_market.discover_kind =
+                        Some(if selected { MarketKindFilter::All } else { f });
                     this.schedule_market_search(query.clone(), cx);
                     cx.notify();
                 },
@@ -2118,7 +1975,6 @@ impl Workbench {
             );
         }
 
-        // Directory matches in 2-col borderless rows
         if let Some((count, group)) = new_native {
             out = out
                 .child(section_header_row(
@@ -2129,6 +1985,13 @@ impl Workbench {
                 .child(group);
         }
         if directory_total == 0 && installed_hits_total == 0 {
+            if self.live_market.is_search_loading() || self.live_market.directory.loading() {
+                return out.child(render_live_loading_cards(card_columns(col_w, t), t));
+            }
+            if self.live_market.search_error.is_some() || self.live_market.directory.error.is_some()
+            {
+                return out;
+            }
             let empty_title = t.tr("Nothing found", "没有找到");
             let empty_sub = if t.zh {
                 format!("没有结果匹配“{raw_query}”。")
@@ -2170,7 +2033,14 @@ impl Workbench {
                         t,
                         cx,
                     ))
-                    .child(Self::live_entry_grid(matches, "live-srch", two_cols, cx)),
+                    .child(self.live_entry_grid(
+                        matches,
+                        "live-srch",
+                        col_w,
+                        raw_query,
+                        kind_filter == MarketKindFilter::All,
+                        cx,
+                    )),
             );
         }
 
@@ -2272,7 +2142,6 @@ impl Workbench {
         &self,
         overview: &MarketOverview,
         col_w: f32,
-        show_rail_toggle: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -2401,7 +2270,6 @@ impl Workbench {
             .child(render_market_page_head(
                 t.tr("Installed", "已安装"),
                 Some(SharedString::from(subtitle)),
-                self.rail_toggle_for_head(show_rail_toggle, "live-inst-head-rail", cx),
                 Some(head_end),
                 t,
             ))
@@ -3023,7 +2891,6 @@ impl Workbench {
     fn render_live_market_builtin_standalone(
         &self,
         col_w: f32,
-        show_rail_toggle: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let two_cols = col_w >= 760.;
@@ -3036,10 +2903,6 @@ impl Workbench {
         col()
             .w_full()
             .gap(px(10.))
-            .when_some(
-                self.rail_toggle_for_head(show_rail_toggle, "live-builtin-head-rail", cx),
-                |el, btn| el.child(row().child(btn)),
-            )
             .when(builtin_error, |el| {
                 el.child(self.render_live_market_notice(
                     t.tr(
@@ -3513,19 +3376,6 @@ fn catalog_server_entry(
     installed: bool,
     t: Theme,
 ) -> LiveEntryItem {
-    let why = if server.requires_auth {
-        t.tr(
-            "Sign in once, shared by every agent",
-            "一次登录，所有智能体共用",
-        )
-    } else if server.transport == "http" || server.transport == "sse" {
-        t.tr(
-            "Connects remotely for every agent",
-            "远程连接，所有智能体共用",
-        )
-    } else {
-        t.tr("Runs on this computer", "在这台电脑上运行")
-    };
     LiveEntryItem {
         id: format!("mcp-{}", server.id),
         tile: tile_for_brand(server.brand.as_deref(), &server.id, "mcp"),
@@ -3535,10 +3385,11 @@ fn catalog_server_entry(
         publisher: format_publisher_label(&server.publisher, server.official),
         kind_label: t.tr("MCP server", "MCP 服务器"),
         description: server.description.clone(),
-        why_text: Some(why.to_owned()),
+        handle: None,
+        updated: server.updated.clone().unwrap_or_default(),
         verified: server.official,
         installed,
-        installs: 0,
+        installs: None,
         use_group: classify_mcp_use_group(
             section_id,
             &server.id,
@@ -3571,13 +3422,11 @@ fn catalog_skill_entry(skill: &LiveCatalogSkill, t: Theme) -> LiveEntryItem {
         publisher: format_publisher_label(&skill.publisher, verified),
         kind_label: t.tr("Skill", "技能"),
         description: skill.description.clone(),
-        why_text: Some(
-            t.tr("Works in every agent", "适用于你的所有智能体")
-                .to_owned(),
-        ),
+        handle: None,
+        updated: String::new(),
         verified,
         installed: false,
-        installs: 0,
+        installs: None,
         use_group: classify_skill_use_group(
             skill.category.as_deref(),
             &skill.name,
@@ -3594,36 +3443,6 @@ fn catalog_skill_entry(skill: &LiveCatalogSkill, t: Theme) -> LiveEntryItem {
 }
 
 fn community_item_entry(item: &LiveCommunityItem, installed: bool, t: Theme) -> LiveEntryItem {
-    let why = match item.kind.as_str() {
-        "workflow" => {
-            if item.steps_count > 0 {
-                if t.zh {
-                    format!("{} 步工作流", item.steps_count)
-                } else {
-                    format!("{}-step workflow", item.steps_count)
-                }
-            } else {
-                t.tr("Multi-step workflow", "多步骤工作流").to_owned()
-            }
-        }
-        "agent-plugin" | "plugin" => {
-            if item.runtime_tier.as_deref() == Some("native") {
-                t.tr("Runs on this computer", "在这台电脑上运行").to_owned()
-            } else {
-                t.tr("Runs in an isolated sandbox", "在隔离沙箱中运行")
-                    .to_owned()
-            }
-        }
-        "skill" => t
-            .tr("Works in every agent", "适用于你的所有智能体")
-            .to_owned(),
-        _ => t
-            .tr(
-                "Sign in once, shared by every agent",
-                "一次登录，所有智能体共用",
-            )
-            .to_owned(),
-    };
     LiveEntryItem {
         id: format!("comm-{}", item.id),
         tile: tile_for_brand(None, &item.slug, &item.kind),
@@ -3633,10 +3452,11 @@ fn community_item_entry(item: &LiveCommunityItem, installed: bool, t: Theme) -> 
         publisher: format_publisher_label(&item.handle, item.official),
         kind_label: community_kind_label(&item.kind, t),
         description: item.description.clone(),
-        why_text: Some(why),
+        handle: Some(item.handle.clone()),
+        updated: item.updated_at.clone(),
         verified: item.official,
         installed,
-        installs: item.installs.unwrap_or(0),
+        installs: item.installs,
         use_group: classify_community_use_group(
             item.category.as_deref(),
             &item.slug,
@@ -3697,12 +3517,13 @@ fn remote_loading_row(msg: &'static str, t: Theme) -> Div {
 fn render_live_loading_cards(cols: usize, t: Theme) -> Div {
     let mut grid = col().w_full().mt(px(18.)).gap(px(12.));
     for _ in 0..2 {
-        let mut line = row().w_full().gap(px(14.));
+        let mut line = row().w_full().gap(px(CARD_GAP));
         for _ in 0..cols.max(1) {
             line = line.child(
                 col()
                     .flex_1()
                     .min_w_0()
+                    .h(px(card_height(t)))
                     .p(px(CARD_INSET))
                     .gap(px(10.))
                     .rounded(px(14.))
@@ -3712,7 +3533,12 @@ fn render_live_loading_cards(cols: usize, t: Theme) -> Div {
                     .child(
                         row()
                             .gap(px(12.))
-                            .child(div().size(px(48.)).rounded(px(12.)).bg(t.c("bg-subtle")))
+                            .child(
+                                div()
+                                    .size(px(40. * t.ui_scale()))
+                                    .rounded(px(10.))
+                                    .bg(t.c("bg-subtle")),
+                            )
                             .child(
                                 col()
                                     .flex_1()

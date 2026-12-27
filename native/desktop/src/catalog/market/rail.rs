@@ -2,44 +2,30 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Div, ElementId, Entity, Focusable, FontWeight, MouseButton, Stateful, Window, div,
-    px,
+    AnyElement, Div, Entity, Focusable, FontWeight, MouseButton, Stateful, Window,
+    WindowControlArea, div, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
 
+use crate::Workbench;
 use crate::catalog::widgets::{float_shadow, text_medium};
-use crate::catalog::{MarketKindFilter, MarketSpace};
-use crate::settings::{DEFAULT_UI_SIZE, controls};
-use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row};
+use crate::catalog::{MarketKindFilter, MarketSpace, MarketSubView};
+use crate::settings::DEFAULT_UI_SIZE;
+use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, test_target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RailMode {
     Wide,
     Compact,
-    Hidden,
-}
-
-fn ui_scale(ui: f32) -> f32 {
-    ui / f32::from(DEFAULT_UI_SIZE)
 }
 
 impl RailMode {
     pub(crate) fn for_width(width: f32) -> Self {
-        if width >= 1320. {
+        if width > 860. {
             Self::Wide
-        } else if width >= 900. {
-            Self::Compact
         } else {
-            Self::Hidden
-        }
-    }
-
-    pub(crate) fn rail_width(self, ui: f32) -> f32 {
-        match self {
-            Self::Wide => 224. * ui_scale(ui),
-            Self::Compact => 56. * ui_scale(ui),
-            Self::Hidden => 0.,
+            Self::Compact
         }
     }
 }
@@ -65,7 +51,7 @@ impl RailNavTarget {
         searching: bool,
     ) -> bool {
         if searching {
-            return false;
+            return self == Self::for_kind(discover_kind);
         }
         match space {
             MarketSpace::Discover => self == Self::for_kind(discover_kind),
@@ -76,7 +62,7 @@ impl RailNavTarget {
         }
     }
 
-    fn for_kind(kind: MarketKindFilter) -> Self {
+    pub(super) fn for_kind(kind: MarketKindFilter) -> Self {
         match kind {
             MarketKindFilter::All => Self::Discover,
             MarketKindFilter::Plugins => Self::Plugins,
@@ -114,28 +100,38 @@ impl RailNavTarget {
         }
     }
 
+    fn test_id(self) -> &'static str {
+        match self {
+            Self::Discover => "market-discover",
+            Self::Plugins => "market-plugins",
+            Self::Skills => "market-skills",
+            Self::Mcp => "market-mcp",
+            Self::Workflows => "market-workflows",
+            Self::Installed => "market-installed",
+            Self::Updates => "market-updates",
+            Self::Builtin => "market-builtin",
+            Self::Publish => "market-publish",
+        }
+    }
+
     pub(crate) fn element_id(self, prefix: &'static str) -> gpui::SharedString {
-        let suffix = match self {
-            Self::Discover => "discover",
-            Self::Plugins => "plugins",
-            Self::Skills => "skills",
-            Self::Mcp => "mcp",
-            Self::Workflows => "workflows",
-            Self::Installed => "installed",
-            Self::Updates => "updates",
-            Self::Builtin => "builtin",
-            Self::Publish => "publish",
-        };
-        gpui::SharedString::from(format!("{prefix}-rail-{suffix}"))
+        gpui::SharedString::from(format!("{prefix}-{}", self.test_id()))
     }
 }
 
+pub(super) const KIND_FILTERS: [MarketKindFilter; 4] = [
+    MarketKindFilter::Mcp,
+    MarketKindFilter::Skills,
+    MarketKindFilter::Workflows,
+    MarketKindFilter::Plugins,
+];
+
 pub(crate) const BROWSE_TARGETS: [RailNavTarget; 5] = [
     RailNavTarget::Discover,
-    RailNavTarget::Plugins,
-    RailNavTarget::Skills,
     RailNavTarget::Mcp,
+    RailNavTarget::Skills,
     RailNavTarget::Workflows,
+    RailNavTarget::Plugins,
 ];
 
 pub(super) fn library_targets(show_publishing: bool) -> impl Iterator<Item = RailNavTarget> {
@@ -151,40 +147,31 @@ pub(crate) enum AddMenuAction {
     ImportAgents,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RailCounts {
     pub(crate) installed_needs: usize,
-    pub(crate) updates_ready: usize,
+    pub(crate) publish_needs: usize,
     pub(crate) show_publishing: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct MarketLayout {
-    pub(crate) rail: RailMode,
     pub(crate) pane: f32,
     pub(crate) top: f32,
     pub(crate) bottom: f32,
     column: f32,
-    list_width: f32,
 }
 
 impl MarketLayout {
-    pub(super) fn new(width: f32, viewport: f32, ui: f32) -> Self {
-        let rail = RailMode::for_width(viewport);
-        let pane = (width - rail.rail_width(ui)).max(1.);
-        let available = (pane - SCROLLBAR_WIDTH).max(1.);
-        let (sides, top, bottom) = if available <= 600. {
-            (40., 24., 56.)
-        } else {
-            (88., 30., 72.)
-        };
+    pub(super) fn new(width: f32, ui: f32) -> Self {
+        let pane = width.max(1.);
+        let sides = if pane > 860. { 64. } else { 48. };
+        let scale = ui / f32::from(DEFAULT_UI_SIZE);
         Self {
-            rail,
             pane,
-            top,
-            bottom,
-            column: (available - sides).clamp(1., 888. * ui_scale(ui)),
-            list_width: 760. * ui_scale(ui),
+            top: 24.,
+            bottom: 72.,
+            column: (pane - SCROLLBAR_WIDTH - sides).clamp(1., 880. * scale),
         }
     }
 
@@ -196,42 +183,12 @@ impl MarketLayout {
             .pb(px(self.bottom))
     }
 
-    pub(crate) fn width(self, list: bool) -> f32 {
-        if list {
-            self.column.min(self.list_width)
-        } else {
-            self.column
-        }
+    pub(crate) fn width(self, _list: bool) -> f32 {
+        self.column
     }
 }
 
-pub(crate) fn render_rail_toggle_button(
-    id: impl Into<ElementId>,
-    t: Theme,
-    on_click: impl Fn(&mut crate::Workbench, &mut Window, &mut gpui::Context<crate::Workbench>)
-    + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Stateful<Div> {
-    crate::ui::test_target(row(), "market-toggle")
-        .id(id.into())
-        .role(gpui::Role::Button)
-        .aria_label(t.tr("Open marketplace sections", "打开市场导航"))
-        .flex_none()
-        .w(px(28.))
-        .h(px(28.))
-        .justify_center()
-        .rounded(px(7.))
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .hover(|s| s.bg(t.c("bg-hover")))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(icon("Menu01Icon", 16., t.c("shell-muted")))
-}
-
-pub(crate) fn render_rail_search_box(
-    id_prefix: &'static str,
+fn render_search_box(
     input: &Entity<InputState>,
     query: &str,
     show_shortcut: bool,
@@ -241,7 +198,7 @@ pub(crate) fn render_rail_search_box(
 ) -> Div {
     let focus_handle = input.read(cx).focus_handle(cx);
     let focused = focus_handle.is_focused(window);
-    let filled = !query.trim().is_empty();
+
     let clear_input = input.clone();
     let hint = if cfg!(target_os = "macos") {
         "⌘F"
@@ -249,14 +206,28 @@ pub(crate) fn render_rail_search_box(
         "Ctrl+F"
     };
 
-    row()
-        .h(px(32. * ui_scale(t.ui)))
+    test_target(row(), "market-search-box")
+        .h(px(28. * t.ui_scale()))
         .pl(px(10.))
-        .pr(px(8.))
-        .gap(px(8.))
-        .rounded(px(9.))
-        .bg(t.c("shell-card"))
-        .shadow(controls::card_shadows(t, focused || filled))
+        .pr(px(9.))
+        .gap(px(7.))
+        .rounded(px(8.))
+        .bg(t.c("bg-app"))
+        .border_1()
+        .border_color(if focused {
+            t.c("control-on")
+        } else {
+            t.c("border-default")
+        })
+        .when(focused, |el| {
+            el.shadow(vec![gpui::BoxShadow {
+                color: t.c("control-on").opacity(0.16),
+                offset: gpui::point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(3.),
+                inset: false,
+            }])
+        })
         .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
@@ -268,7 +239,7 @@ pub(crate) fn render_rail_search_box(
                 cx.notify();
             }),
         )
-        .child(icon("Search01Icon", 15., t.c("shell-muted")))
+        .child(icon("Search01Icon", 14., t.c("shell-muted")))
         .child(
             div().flex_1().min_w_0().child(
                 Input::new(input)
@@ -293,10 +264,8 @@ pub(crate) fn render_rail_search_box(
         })
         .when(!query.is_empty(), |el| {
             el.child(
-                row()
-                    .id(gpui::SharedString::from(format!(
-                        "{id_prefix}-search-clear"
-                    )))
+                test_target(row(), "market-search-clear")
+                    .id("market-search-clear")
                     .role(gpui::Role::Button)
                     .aria_label(t.tr("Clear search", "清除搜索"))
                     .focusable()
@@ -358,6 +327,7 @@ pub(crate) fn render_add_menu_popover(
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
+            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
             .hover(|s| s.bg(t.c("bg-hover")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -468,80 +438,288 @@ pub(crate) fn render_add_menu_popover(
         .into_any_element()
 }
 
-pub(crate) struct MarketRailRenderArgs<'a> {
-    pub(crate) id_prefix: &'static str,
-    pub(crate) compact: bool,
-    pub(crate) overlay: bool,
-    pub(crate) space: MarketSpace,
-    pub(crate) discover_kind: MarketKindFilter,
-    pub(crate) searching: bool,
-    pub(crate) query: &'a str,
-    pub(crate) search_input: Option<&'a Entity<InputState>>,
-    pub(crate) counts: RailCounts,
+impl Workbench {
+    pub(crate) fn market_navigation_visible(&self) -> bool {
+        self.workspace_includes_local()
+            && !self.live_workflows.visible
+            && (self.live.is_some()
+                || !matches!(
+                    self.catalog.market_view,
+                    MarketSubView::WorkflowEditor(_) | MarketSubView::WorkflowRunPreview(_)
+                ))
+    }
+
+    pub(crate) fn market_header(
+        &mut self,
+        width: f32,
+        cornered: bool,
+        shift: f32,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        self.ensure_inputs(window, cx);
+        let t = self.theme;
+        let left = self.header_left_padding(cornered, 20.);
+        let right = crate::shell::header_right_padding(crate::layout::HAS_CAPTION_BUTTONS);
+        let room = (width - shift - left - right).max(0.);
+        let compact = RailMode::for_width(room) == RailMode::Compact;
+        let tight = room <= 640.;
+        let gap = if tight && !t.zh {
+            6.
+        } else if compact {
+            8.
+        } else {
+            12.
+        };
+        let input = self
+            .catalog
+            .inputs
+            .market_search
+            .clone()
+            .expect("market inputs initialized");
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let query = input.read(cx).value().to_string();
+        let finding = compact && (focused || (self.catalog.rail_overlay_open && !query.is_empty()));
+        self.catalog.rail_overlay_open = finding;
+        let counts = self.market_nav_counts();
+        let (space, kind) = self.market_section();
+        let title = crate::sidebar::page_label(crate::Page::Marketplace, t);
+        let locked = self.market_add_wizard_open()
+            || self.live_market.install.modal_mode.is_some()
+            || self.market_publish_has_overlay();
+        let mut items =
+            row()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .gap(px(gap))
+                .when(!finding && !tight, |el| {
+                    el.child(
+                        row()
+                            .flex_none()
+                            .gap(px(8.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(icon(
+                                crate::sidebar::page_icon(crate::Page::Marketplace),
+                                16.,
+                                t.c("shell-ink"),
+                            ))
+                            .when(room > if t.zh { 940. } else { 1080. }, |el| {
+                                el.text_size(px(t.ui))
+                                    .font_weight(text_medium(title))
+                                    .text_color(t.c("shell-ink"))
+                                    .child(title)
+                            }),
+                    )
+                });
+        if !finding {
+            let nav = render_navigation(
+                room,
+                counts,
+                space,
+                kind,
+                !query.trim().is_empty(),
+                window,
+                t,
+                cx,
+            );
+            items = items.child(nav);
+        }
+        if compact && !finding {
+            let label = t.tr("Search the Marketplace", "搜索市场");
+            items =
+                items.child(
+                    test_target(row(), "market-search-open")
+                        .id("market-search-open")
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .flex_none()
+                        .size(px(28. * t.ui_scale()))
+                        .justify_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus_marketplace_search(window, cx)
+                        }))
+                        .child(icon("Search01Icon", 15., t.c("text-secondary"))),
+                );
+        } else {
+            let search_width = (room - if t.zh { 620. } else { 766. }).clamp(128., 200.);
+            let search = render_search_box(
+                &input,
+                &query,
+                !compact && search_width >= 154. * t.ui_scale(),
+                window,
+                t,
+                cx,
+            )
+            .when(finding, |el| el.flex_1().min_w_0())
+            .when(!finding, |el| el.flex_none().w(px(search_width)));
+            items = items.child(search);
+        }
+        items = items.child(self.market_add_button(compact, cx));
+
+        row()
+            .id("market-header")
+            .h(px(crate::layout::HEADER))
+            .flex_none()
+            .min_w_0()
+            .ml(px(shift))
+            .pl(px(left))
+            .pr(px(right))
+            .child(items.when(locked, |el| {
+                el.child(div().absolute().inset_0().occlude().on_mouse_down(
+                    MouseButton::Left,
+                    |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    },
+                ))
+            }))
+            .into_any_element()
+    }
 }
 
-pub(crate) fn render_market_rail(
-    args: MarketRailRenderArgs<'_>,
+#[allow(clippy::too_many_arguments)]
+fn render_navigation(
+    room: f32,
+    counts: RailCounts,
+    space: MarketSpace,
+    kind: MarketKindFilter,
+    searching: bool,
     window: &mut Window,
     t: Theme,
-    on_select: impl Fn(
-        &mut crate::Workbench,
-        RailNavTarget,
-        &mut Window,
-        &mut gpui::Context<crate::Workbench>,
-    ) + Clone
-    + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Div {
-    let rail_w = if args.compact {
-        RailMode::Compact
+    cx: &mut gpui::Context<Workbench>,
+) -> Stateful<Div> {
+    let tight = room <= 640.;
+    let icons = tight && !t.zh;
+    let pad = if icons {
+        3.
+    } else if tight {
+        8.
     } else {
-        RailMode::Wide
-    }
-    .rail_width(t.ui);
+        10.
+    };
+    let targets: Vec<_> = BROWSE_TARGETS
+        .into_iter()
+        .chain(library_targets(counts.show_publishing))
+        .collect();
+    let selected = targets
+        .iter()
+        .position(|target| target.is_selected(space, kind, searching));
+    let state = window.use_keyed_state("market-nav-scroll", cx, |_, _| {
+        (gpui::ScrollHandle::new(), None)
+    });
+    // The absolute hover layer and the group separator are also scroll children.
+    let child = |index: usize| index + 1 + usize::from(!icons && index >= BROWSE_TARGETS.len());
+    let scroll = state.update(cx, |(scroll, last), _| {
+        let key = (selected, room, t.ui, t.zh, counts);
+        if *last != Some(key) {
+            if let Some(index) = selected {
+                scroll.scroll_to_item(child(index));
+            }
+            *last = Some(key);
+        }
+        scroll.clone()
+    });
     let fill = crate::ui::motion::GlideFill::default();
-    let hovered = window.use_keyed_state("market-rail-hover", cx, |_, _| None::<RailNavTarget>);
+    let hovered = window.use_keyed_state("market-nav-hover", cx, |_, _| None::<RailNavTarget>);
     let active = *hovered.read(cx);
-    let render_row = |target: RailNavTarget| -> Stateful<Div> {
-        let hovered = hovered.clone();
-        let selected = target.is_selected(args.space, args.discover_kind, args.searching);
-        let label = target.label(t);
-        let click = on_select.clone();
-
-        let needs = args.counts.installed_needs;
-        let count = needs + args.counts.updates_ready;
-        let badge = (target == RailNavTarget::Installed && count > 0).then_some(count);
-
-        let icon_color = if selected {
-            t.c("shell-ink")
-        } else {
-            t.c("shell-muted")
+    let mut nav = row()
+        .id("market-nav")
+        .role(gpui::Role::TabList)
+        .aria_label(crate::sidebar::page_label(crate::Page::Marketplace, t))
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(32. * t.ui_scale()))
+        .gap(px(if tight { 0. } else { 2. }))
+        .overflow_x_scroll()
+        .track_scroll(&scroll)
+        .child(fill.layer(crate::ui::motion::Fill::Market, t));
+    let handles: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            window
+                .use_keyed_state(target.element_id("market-focus"), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone()
+        })
+        .collect();
+    for (i, &target) in targets.iter().enumerate() {
+        if !icons && i == BROWSE_TARGETS.len() {
+            nav = nav.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx(px(if tight { 5. } else { 8. }))
+                    .bg(t.c("border-default")),
+            );
+        }
+        let icon_only = icons && i >= BROWSE_TARGETS.len();
+        let selected = selected == Some(i);
+        let badge = match target {
+            RailNavTarget::Installed => counts.installed_needs,
+            RailNavTarget::Publish => counts.publish_needs,
+            _ => 0,
         };
-
-        let icon_el = icon(target.icon_name(), 15., icon_color);
-
-        let mut item = row()
-            .when(target == RailNavTarget::Installed, |el| {
-                crate::ui::test_target(el, "market-installed")
-            })
-            .when(target == RailNavTarget::Skills, |el| {
-                crate::ui::test_target(el, "market-skills")
-            })
-            .id(target.element_id(args.id_prefix))
-            .role(gpui::Role::Button)
-            .aria_label(label)
+        let label = target.label(t);
+        let name = if badge > 0 {
+            format!("{label} · {badge}")
+        } else {
+            label.to_owned()
+        };
+        let hovered = hovered.clone();
+        let focus = handles[i].clone();
+        if window.last_input_was_keyboard() && focus.is_focused(window) {
+            window.use_keyed_state(("market-nav-focus", i), cx, |_, _| {
+                scroll.scroll_to_item(child(i))
+            });
+        }
+        let handles = handles.clone();
+        let glyph = target.icon_name();
+        let button = test_target(row(), target.test_id())
+            .id(target.element_id("market"))
+            .role(gpui::Role::Tab)
+            .aria_label(name.clone())
             .aria_selected(selected)
+            .relative()
             .flex_none()
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+            .gap(px(6.))
+            .px(px(pad))
+            .h(px(28. * t.ui_scale()))
+            .min_w(px(if icon_only { 26. } else { 0. }))
+            .justify_center()
             .rounded(px(8.))
+            .cursor_pointer()
+            .track_focus(&focus)
+            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+            .when(cfg!(feature = "visual-tests"), |el| {
+                el.child(div().absolute().inset_0())
+            })
             .when(selected, |el| el.bg(t.c("shell-select")))
             .when(!selected && active == Some(target), |el| {
                 el.child(fill.target())
             })
-            .on_hover(move |&over, _, cx| {
+            .when(icon_only, |el| {
+                el.tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+            })
+            .on_hover(cx.listener(move |this, &over: &bool, _, cx| {
+                if over
+                    && target == RailNavTarget::Installed
+                    && this.live.is_some()
+                    && this.services_ready()
+                {
+                    this.ensure_extension_status(cx);
+                }
                 hovered.update(cx, |current, cx| {
                     if over {
                         *current = Some(target);
@@ -552,238 +730,63 @@ pub(crate) fn render_market_rail(
                     }
                     cx.notify();
                 });
+            }))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let count = handles.len();
+                let next = match event.keystroke.key.as_str() {
+                    "left" => (i + count - 1) % count,
+                    "right" => (i + 1) % count,
+                    "home" => 0,
+                    "end" => count - 1,
+                    _ => return,
+                };
+                handles[next].focus(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                click(this, target, window, cx);
-            }));
-
-        if args.compact {
-            item = item
-                .relative()
-                .tooltip(move |window, cx| {
-                    let text = badge.map_or_else(|| label.to_owned(), |n| format!("{label} · {n}"));
-                    Tooltip::new(text).build(window, cx)
-                })
-                .w(px(38.))
-                .h(px(34. * ui_scale(t.ui)))
-                .justify_center()
-                .child(icon_el)
-                .when_some(badge, |el, count| {
-                    let (bg, fg) = if needs > 0 {
-                        (t.c("attention-dot").opacity(0.18), t.c("attention"))
-                    } else {
-                        (t.c("control-on-tint"), t.c("control-on"))
-                    };
-                    el.child(
-                        row()
-                            .absolute()
-                            .top(px(2.))
-                            .right(px(1.))
-                            .min_w(px(15.))
-                            .h(px(15.))
-                            .px(px(3.))
-                            .justify_center()
-                            .rounded(px(999.))
-                            .bg(bg)
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(count.to_string()),
-                    )
-                });
-        } else {
-            item = item
-                .w_full()
-                .h(px(30. * ui_scale(t.ui)))
-                .px(px(8.))
-                .gap(px(8.))
-                .child(icon_el)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(t.ui))
-                        .line_height(px(20. * ui_scale(t.ui)))
-                        .font_weight(if selected {
-                            text_medium(label)
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if selected {
-                            t.c("shell-ink")
-                        } else {
-                            t.c("shell-row")
-                        })
-                        .child(label),
-                )
-                .when_some(badge, |el, count| {
-                    let (bg, fg) = if needs > 0 {
-                        (t.c("attention-dot").opacity(0.16), t.c("attention"))
-                    } else {
-                        (t.c("control-on-tint"), t.c("control-on"))
-                    };
-                    el.child(
-                        row()
-                            .flex_none()
-                            .min_w(px(18.))
-                            .h(px(18.))
-                            .px(px(5.))
-                            .justify_center()
-                            .rounded(px(999.))
-                            .bg(bg)
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(count.to_string()),
-                    )
-                });
-        }
-
-        item
-    };
-
-    let groups = col()
-        .w_full()
-        .relative()
-        .child(fill.layer(crate::ui::motion::Fill::Market, t))
-        .when(args.compact, |el| el.items_center())
-        .child(
-            col()
-                .w_full()
-                .gap(px(1.))
-                .when(args.compact, |el| el.items_center())
-                .children(BROWSE_TARGETS.into_iter().map(render_row)),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(0.5))
-                .my(px(6.))
-                .bg(t.c("border-subtle")),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(px(1.))
-                .when(args.compact, |el| el.items_center())
-                .children(library_targets(args.counts.show_publishing).map(render_row)),
-        );
-
-    let bg = if args.overlay {
-        t.c("bg-sidebar")
-    } else {
-        t.c("shell-frame")
-    };
-
-    let mut rail = col()
-        .occlude()
-        .relative()
-        .flex_none()
-        .w(px(rail_w))
-        .h_full()
-        .bg(bg)
-        .border_r(px(0.5))
-        .border_color(t.c("border-subtle"))
-        .when(args.compact, |el| {
-            el.pt(px(14.)).pb(px(12.)).px(px(8.)).items_center()
-        })
-        .when(!args.compact, |el| {
-            el.pt(px(16.)).pb(px(12.)).pl(px(12.)).pr(px(10.))
-        });
-
-    if args.compact {
-        let search_btn = row()
-            .id(gpui::SharedString::from(format!(
-                "{}-compact-search",
-                args.id_prefix
-            )))
-            .role(gpui::Role::Button)
-            .aria_label(t.tr("Search the Marketplace", "搜索市场"))
-            .tooltip(move |window, cx| Tooltip::new(t.tr("Search", "搜索")).build(window, cx))
-            .flex_none()
-            .w(px(38.))
-            .h(px(34. * ui_scale(t.ui)))
-            .mb(px(8.))
-            .justify_center()
-            .rounded(px(8.))
-            .bg(t.c("shell-card"))
-            .shadow(controls::card_shadows(t, args.searching))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_marketplace_search(window, cx);
+                this.select_market_section(target, window, cx);
             }))
-            .child(icon("Search01Icon", 16., t.c("shell-muted")));
-
-        rail = rail.child(search_btn);
-    } else {
-        if args.overlay {
-            let head = row()
-                .w_full()
-                .pl(px(6.))
-                .pt(px(2.))
-                .pb(px(12.))
-                .gap(px(4.))
-                .child(
+            .text_size(px(t.ui))
+            .text_color(if selected || active == Some(target) {
+                t.c("shell-ink")
+            } else {
+                t.c("shell-row")
+            })
+            .font_weight(text_medium(label))
+            .whitespace_nowrap()
+            .when(icon_only, |el| el.child(icon(glyph, 16., t.c("shell-ink"))))
+            .when(!icon_only, |el| el.child(label))
+            .when(badge > 0, |el| {
+                el.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(14.))
-                        .line_height(px(20.))
+                        .flex_none()
+                        .min_w(px(16.))
+                        .px(px(4.))
+                        .rounded(px(5.))
+                        .text_center()
+                        .bg(t.c("attention").opacity(0.12))
+                        .text_color(t.c("attention"))
+                        .text_size(px(11. * t.ui_scale()))
+                        .line_height(px(16. * t.ui_scale()))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("shell-ink"))
-                        .child(t.tr("Marketplace", "市场")),
+                        .child(if badge > 99 {
+                            "99+".to_owned()
+                        } else {
+                            badge.to_string()
+                        }),
                 )
-                .child(
-                    row()
-                        .id(gpui::SharedString::from(format!(
-                            "{}-rail-close",
-                            args.id_prefix
-                        )))
-                        .role(gpui::Role::Button)
-                        .aria_label(t.tr("Close navigation", "关闭导航"))
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                        .w(px(26.))
-                        .h(px(26.))
-                        .justify_center()
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_market_rail(window, cx);
-                        }))
-                        .child(icon("Cancel01Icon", 15., t.c("shell-muted"))),
-                );
-            rail = rail.child(head);
-        }
-        rail = rail.when_some(args.search_input, |el, inp| {
-            el.child(div().w_full().mb(px(10.)).child(render_rail_search_box(
-                args.id_prefix,
-                inp,
-                args.query,
-                !args.overlay,
-                window,
-                t,
-                cx,
-            )))
-        });
+            });
+        nav = nav.child(button);
     }
-
-    rail.child(
+    nav.child(
         div()
-            .id(gpui::SharedString::from(format!(
-                "{}-rail-list",
-                args.id_prefix
-            )))
             .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .child(groups),
+            .min_w(px(12.))
+            .h_full()
+            .window_control_area(WindowControlArea::Drag),
     )
 }

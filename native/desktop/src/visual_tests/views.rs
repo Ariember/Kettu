@@ -351,16 +351,21 @@ pub(super) async fn market_search(
 ) -> Result<()> {
     use crate::catalog::MarketSpace;
 
-    if cx.update(|window, _| window.viewport_size().width < px(900.))? {
-        super::controls::hit("market-toggle", cx).await?;
-        frame(dir, "market-drawer", cx).await?;
+    if super::controls::bounds("market-search-open").is_ok() {
+        super::controls::hit("market-search-open", cx).await?;
+        frame(dir, "market-compact-search", cx).await?;
+        check(view, cx, "The compact header opens search", |app, _| {
+            app.catalog.rail_overlay_open
+        })?;
+        key("escape", cx).await?;
+        super::wait_for_frame("market-installed", cx).await?;
     }
     super::controls::hit("market-installed", cx).await?;
     frame(dir, "market-installed", cx).await?;
     check(
         view,
         cx,
-        "Installed closes the Marketplace drawer",
+        "The Installed tab opens the Marketplace library",
         |app, _| {
             app.catalog.market_space == MarketSpace::Installed
                 && matches!(app.catalog.market_view, MarketSubView::Directory)

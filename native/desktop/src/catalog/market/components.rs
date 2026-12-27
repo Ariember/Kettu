@@ -1,11 +1,4 @@
-//! Shared `mk4` Marketplace UI primitives matching upstream:
-//! - `MarketPageHead`: 22px title + subtitle + right-side controls
-//! - `GetPill`: quiet grey install / done / update / busy pill
-//! - `FeaturedCard`: 3-up tinted banner cover card with watermark glyph, kind tag, overlapping 48px tile, and footer scope note
-//! - `DiscoverRow` & `DiscoverRowGrid`: 2-column uniform-height (80px) borderless list rows with hairline dividers
-//! - `KindOverviewCard` & `ImportOverviewCard`: Installed Overview 3-column summary cards + dashed agent import card
-//! - `SortDropdown`: `排序 热门 v` dropdown button & popover
-//! - `NeedsInboxButton` & `NeedsInboxDrawer`: `待处理` button and right-side sliding inbox panel
+//! Shared Marketplace headings, filters, installed summaries and inbox.
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,7 +8,6 @@ use gpui::{
 use crate::catalog::data::TileBrand;
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, button_base, catalog_card_shadow, float_shadow, text_medium,
-    tile_accent_color, tile_watermark_svg,
 };
 use crate::catalog::{MarketSort, McpCategory, SkillScenario};
 use crate::market_live::images::{ResolvedTileImage, render_market_tile_sized};
@@ -24,14 +16,6 @@ use crate::ui::{Theme, col, icon, row};
 pub(crate) type WindowAction =
     Box<dyn Fn(&mut crate::Workbench, &mut gpui::Window, &mut gpui::Context<crate::Workbench>)>;
 pub(crate) type CxAction = Box<dyn Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>)>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum GetPillState {
-    Install,
-    Busy,
-    Done,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiscoverUseGroup {
@@ -335,458 +319,62 @@ pub(crate) fn format_publisher_label(handle: &str, official: bool) -> String {
     }
 }
 
-/// Shared top header (`mk4-head`): 22px title, optional rail toggle button, subtitle, and right controls.
 pub(crate) fn render_market_page_head(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
-    rail_toggle: Option<AnyElement>,
     end: Option<AnyElement>,
     t: Theme,
 ) -> Div {
     let title: SharedString = title.into();
+    let scale = t.ui_scale();
     row()
         .w_full()
-        .items_start()
+        .min_w_0()
+        .pt(px(8.))
+        .items_end()
         .justify_between()
         .flex_wrap()
         .gap(px(12.))
         .child(
             col()
                 .flex_1()
-                .min_w(px(240.))
+                .min_w(px(180.))
+                .max_w_full()
                 .gap(px(4.))
                 .child(
-                    row().gap(px(8.)).children(rail_toggle).child(
-                        div()
-                            .text_size(px(22.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("fill-ink"))
-                            .child(title),
-                    ),
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .text_size(px(24. * scale))
+                        .line_height(px(32. * scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("fill-ink"))
+                        .child(title),
                 )
                 .when_some(subtitle, |el, sub| {
                     el.child(
                         div()
-                            .max_w(px(620.))
-                            .text_size(px(t.ui))
-                            .line_height(px(19.))
+                            .text_size(px(13.5 * scale))
+                            .line_height(px(20. * scale))
                             .text_color(t.c("text-secondary"))
                             .child(sub),
                     )
                 }),
         )
         .when_some(end, |el, right| {
-            el.child(row().flex_none().pt(px(2.)).gap(px(8.)).child(right))
-        })
-}
-
-/// Quiet grey `GetPill` (`mx-get`) shared across Featured cards, Discover rows, and search hits.
-pub(crate) fn render_get_pill(
-    id: impl Into<ElementId>,
-    state: GetPillState,
-    label: impl Into<SharedString>,
-    t: Theme,
-) -> Stateful<Div> {
-    let label: SharedString = label.into();
-    let base = row()
-        .id(id.into())
-        .role(gpui::Role::Button)
-        .aria_label(label.clone())
-        .flex_none()
-        .h(px(24.))
-        .justify_center()
-        .gap(px(4.))
-        .rounded(px(12.))
-        .text_size(px(12.))
-        .line_height(px(14.))
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-    match state {
-        GetPillState::Done => base
-            .px(px(6.))
-            .font_weight(text_medium(&label))
-            .text_color(t.c("shell-muted"))
-            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("fill-ink")))
-            .child(icon("Tick02Icon", 13., t.c("shell-muted")))
-            .child(label),
-        GetPillState::Busy => base
-            .min_w(px(64.))
-            .px(px(11.))
-            .bg(t.c("segment-track"))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.c("shell-muted"))
-            .cursor_default()
-            .child(label),
-        GetPillState::Install => base
-            .min_w(px(64.))
-            .px(px(11.))
-            .bg(t.c("segment-track"))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.c("fill-ink"))
-            .hover(|s| s.bg(t.c("bg-selected")))
-            .child(label),
-    }
-}
-
-pub(crate) fn render_publisher_inline(publisher: &str, verified: bool, t: Theme) -> Div {
-    row()
-        .gap(px(3.))
-        .min_w_0()
-        .child(
-            div()
-                .truncate()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .text_color(t.c("shell-muted"))
-                .child(publisher.to_owned()),
-        )
-        .when(verified, |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .child(icon("CheckmarkBadge01Icon", 12.5, t.c("control-on"))),
-            )
-        })
-}
-
-/// Data needed to render either a `FeaturedCard` (`mk4-fc`) or a `DiscoverRow` (`mx-drow`).
-pub(crate) struct MarketEntryView {
-    pub(crate) id: SharedString,
-    pub(crate) tile: TileBrand,
-    pub(crate) image: Option<ResolvedTileImage>,
-    pub(crate) title: SharedString,
-    pub(crate) publisher: SharedString,
-    pub(crate) verified: bool,
-    pub(crate) kind_label: Option<&'static str>,
-    pub(crate) description: SharedString,
-    pub(crate) why_text: Option<SharedString>,
-    pub(crate) pill_state: GetPillState,
-    pub(crate) pill_label: SharedString,
-}
-
-/// 3-up Featured cover card (`mk4-fc`), faithfully matching upstream Screenshot 1.
-pub(crate) fn render_featured_card(
-    entry: &MarketEntryView,
-    t: Theme,
-    on_open: impl Fn(&mut crate::Workbench, &mut gpui::Window, &mut gpui::Context<crate::Workbench>)
-    + 'static,
-    on_action: impl Fn(&mut crate::Workbench, &mut gpui::Window, &mut gpui::Context<crate::Workbench>)
-    + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Stateful<Div> {
-    let accent = tile_accent_color(entry.tile, t);
-    let cover_bg = accent.opacity(if t.dark { 0.16 } else { 0.12 });
-    let watermark_color = accent.opacity(if t.dark { 0.22 } else { 0.15 });
-    let card_bg = t.c("shell-card");
-
-    let cover = div()
-        .relative()
-        .w_full()
-        .h(px(84.))
-        .bg(cover_bg)
-        .overflow_hidden()
-        .child(
-            div()
-                .absolute()
-                .right(px(-10.))
-                .top(px(-14.))
-                .child(tile_watermark_svg(entry.tile, 108., watermark_color)),
-        )
-        .when_some(entry.kind_label, |el, kind| {
             el.child(
                 row()
-                    .absolute()
-                    .left(px(14.))
-                    .top(px(12.))
-                    .h(px(20.))
-                    .px(px(8.))
-                    .rounded(px(10.))
-                    .bg(card_bg.opacity(if t.dark { 0.82 } else { 0.84 }))
-                    .text_size(px(11.5))
-                    .font_weight(text_medium(kind))
-                    .text_color(t.c("text-secondary"))
-                    .child(kind),
-            )
-        });
-
-    let overlapping_tile = div()
-        .absolute()
-        .left(px(14.))
-        .top(px(58.))
-        .rounded(px(14.))
-        .bg(card_bg)
-        .p(px(3.))
-        .child(render_market_tile_sized(
-            entry.image.as_ref(),
-            entry.tile,
-            48.,
-            t,
-        ));
-
-    let action_btn = render_get_pill(
-        SharedString::from(format!("{}-act", entry.id)),
-        entry.pill_state,
-        entry.pill_label.clone(),
-        t,
-    )
-    .on_click(cx.listener(move |this, _, window, cx| on_action(this, window, cx)));
-
-    col()
-        .id(entry.id.clone())
-        .role(gpui::Role::Button)
-        .aria_label(entry.title.clone())
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .rounded(px(14.))
-        .bg(card_bg)
-        .shadow(catalog_card_shadow(t, false))
-        .overflow_hidden()
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .hover(move |s| s.shadow(catalog_card_shadow(t, true)))
-        .on_click(cx.listener(move |this, _, window, cx| on_open(this, window, cx)))
-        .child(cover)
-        .child(overlapping_tile)
-        .child(
-            col()
-                .flex_1()
-                .w_full()
-                .pt(px(14.))
-                .px(px(16.))
-                .pb(px(14.))
-                .gap(px(4.))
-                .child(
-                    row()
-                        .w_full()
-                        .min_h(px(24.))
-                        .justify_end()
-                        .child(action_btn),
-                )
-                .child(
-                    div()
-                        .mt(px(4.))
-                        .truncate()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("fill-ink"))
-                        .child(entry.title.clone()),
-                )
-                .when(!entry.publisher.is_empty(), |el| {
-                    el.child(render_publisher_inline(&entry.publisher, entry.verified, t))
-                })
-                .child(
-                    div()
-                        .mt(px(6.))
-                        .mb(px(10.))
-                        .min_h(px(38.))
-                        .max_h(px(38.))
-                        .overflow_hidden()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
-                        .text_color(t.c("text-secondary"))
-                        .child(entry.description.clone()),
-                )
-                .when_some(entry.why_text.clone(), |el, why| {
-                    el.child(
-                        row()
-                            .mt_auto()
-                            .pt(px(10.))
-                            .gap(px(6.))
-                            .border_t_1()
-                            .border_color(t.c("border-subtle"))
-                            .child(icon("InformationCircleIcon", 13., t.c("shell-faint")))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(why),
-                            ),
-                    )
-                }),
-        )
-}
-
-pub(super) const ENTRY_HEIGHT: f32 = 80.;
-
-/// Borderless uniform-height (80px) Discover / Kind row (`mx-drow`), matching Screenshots 1 & 2.
-pub(crate) fn render_discover_row(
-    entry: &MarketEntryView,
-    show_top_divider: bool,
-    t: Theme,
-    on_open: impl Fn(&mut crate::Workbench, &mut gpui::Window, &mut gpui::Context<crate::Workbench>)
-    + 'static,
-    on_action: impl Fn(&mut crate::Workbench, &mut gpui::Window, &mut gpui::Context<crate::Workbench>)
-    + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Stateful<Div> {
-    let action_btn = render_get_pill(
-        SharedString::from(format!("{}-act", entry.id)),
-        entry.pill_state,
-        entry.pill_label.clone(),
-        t,
-    )
-    .on_click(cx.listener(move |this, _, window, cx| on_action(this, window, cx)));
-
-    crate::ui::test_target(row(), &entry.id)
-        .id(entry.id.clone())
-        .role(gpui::Role::Button)
-        .aria_label(entry.title.clone())
-        .relative()
-        .w_full()
-        .h(px(ENTRY_HEIGHT))
-        .px(px(10.))
-        .gap(px(14.))
-        .rounded(px(11.))
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .hover(|s| s.bg(t.c("bg-hover")))
-        .on_click(cx.listener(move |this, _, window, cx| on_open(this, window, cx)))
-        .when(show_top_divider, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(76.))
-                    .right(px(10.))
-                    .h(px(1.))
-                    .bg(t.c("border-subtle")),
+                    .min_w_0()
+                    .max_w_full()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(right),
             )
         })
-        .child(render_market_tile_sized(
-            entry.image.as_ref(),
-            entry.tile,
-            52.,
-            t,
-        ))
-        .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(14.))
-                        .line_height(px(19.))
-                        .font_weight(text_medium(&entry.title))
-                        .text_color(t.c("fill-ink"))
-                        .child(entry.title.clone()),
-                )
-                .when(!entry.description.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .text_color(t.c("text-secondary"))
-                            .child(entry.description.clone()),
-                    )
-                })
-                .child(
-                    row()
-                        .min_w_0()
-                        .gap(px(4.))
-                        .when(!entry.publisher.is_empty(), |r| {
-                            r.child(render_publisher_inline(&entry.publisher, entry.verified, t))
-                        })
-                        .when(
-                            !entry.publisher.is_empty() && entry.kind_label.is_some(),
-                            |r| {
-                                r.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(12.))
-                                        .text_color(t.c("shell-faint"))
-                                        .child("·"),
-                                )
-                            },
-                        )
-                        .when_some(entry.kind_label, |r, kind| {
-                            r.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(kind),
-                            )
-                        }),
-                ),
-        )
-        .child(action_btn)
 }
 
-/// Arrange rows in 2 columns (24px column gap) when `col_w >= 640`, else 1 column.
-pub(crate) fn render_discover_row_columns(rows: Vec<AnyElement>, two_cols: bool) -> Div {
-    let cols = if two_cols { 2 } else { 1 };
-    let mut grid = col().w_full().mx(px(-10.));
-    let mut iter = rows.into_iter();
-    loop {
-        let mut line = row().w_full().gap(px(24.));
-        let mut filled = 0;
-        for _ in 0..cols {
-            if let Some(el) = iter.next() {
-                line = line.child(div().flex_1().min_w_0().child(el));
-                filled += 1;
-            } else if filled > 0 {
-                line = line.child(div().flex_1().min_w_0());
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        grid = grid.child(line);
-    }
-    grid
-}
-
-/// Arrange 3-up Featured cards (3 cols >= 740, 2 cols >= 500, 1 col below).
-pub(crate) fn render_featured_grid(cards: Vec<AnyElement>, col_w: f32) -> Div {
-    let cols = if col_w >= 740. {
-        3
-    } else if col_w >= 500. {
-        2
-    } else {
-        1
-    };
-    let mut grid = col().w_full().gap(px(14.));
-    let mut iter = cards.into_iter();
-    loop {
-        let mut line = row().w_full().items_stretch().gap(px(14.));
-        let mut filled = 0;
-        for _ in 0..cols {
-            if let Some(el) = iter.next() {
-                line = line.child(div().flex_1().min_w_0().flex().child(el));
-                filled += 1;
-            } else if filled > 0 {
-                line = line.child(div().flex_1().min_w_0());
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        grid = grid.child(line);
-    }
-    grid
-}
-
-/// Discover section heading (`mx-sechead`): Title + optional count / subtitle + optional `查看全部 >`.
 pub(crate) fn render_discover_section_head(
     title: &'static str,
     count: Option<usize>,
@@ -808,9 +396,9 @@ pub(crate) fn render_discover_section_head(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(text_medium(title))
+                        .text_size(px(16. * t.ui_scale()))
+                        .line_height(px(22. * t.ui_scale()))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.c("fill-ink"))
                         .child(title),
                 )
@@ -859,25 +447,21 @@ pub(crate) fn render_discover_section_head(
         })
 }
 
-/// `排序 热门 v` sort dropdown trigger (`mx-drop`).
-pub(crate) fn render_sort_trigger(
-    id: impl Into<ElementId>,
-    sort: MarketSort,
+pub(super) fn render_sort_trigger(
+    live: bool,
+    current: MarketSort,
+    open: bool,
     t: Theme,
-    on_toggle: impl Fn(&mut crate::Workbench, &mut gpui::Window, &mut gpui::Context<crate::Workbench>)
-    + 'static,
     cx: &mut gpui::Context<crate::Workbench>,
-) -> Stateful<Div> {
-    let sort_prefix = t.tr("Sort", "排序");
-    let sort_value = sort.label(t);
-    row()
-        .id(id.into())
+) -> Div {
+    let label = current.label(t);
+    let trigger = crate::ui::test_target(row(), "market-sort")
+        .id("market-sort-trigger")
         .role(gpui::Role::Button)
-        .aria_label(format!("{sort_prefix} {sort_value}"))
+        .aria_label(format!("{} {}", t.tr("Sort", "排序"), label))
         .flex_none()
-        .h(px(28.))
-        .pl(px(8.))
-        .pr(px(6.))
+        .h(px(28. * t.ui_scale()))
+        .px(px(8.))
         .gap(px(4.))
         .rounded(px(7.))
         .cursor_pointer()
@@ -885,51 +469,40 @@ pub(crate) fn render_sort_trigger(
         .tab_stop(true)
         .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
         .hover(|s| s.bg(t.c("bg-hover")))
+        .when(open, |el| el.bg(t.c("bg-hover")))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(t.c("text-secondary"))
-                .child(sort_prefix),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(text_medium(sort_value))
-                .text_color(t.c("fill-ink"))
-                .child(sort_value),
-        )
-        .child(icon("ArrowDown01Icon", 13., t.c("text-secondary")))
-}
-
-pub(crate) fn render_sort_popover(
-    id_prefix: &'static str,
-    current: MarketSort,
-    right_inset: f32,
-    top: f32,
-    t: Theme,
-    on_pick: impl Fn(&mut crate::Workbench, MarketSort, &mut gpui::Context<crate::Workbench>)
-    + Clone
-    + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> AnyElement {
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.catalog.add_menu_open = false;
+            this.catalog.sort_menu_open = !live && !open;
+            this.live_market.sort_menu_open = live && !open;
+            cx.notify();
+        }))
+        .text_size(px(t.ui))
+        .text_color(t.c("text-secondary"))
+        .child(label)
+        .child(icon("ArrowDown01Icon", 13., t.c("text-secondary")));
+    let mut anchor = div().relative().flex_none().child(trigger);
+    if !open {
+        return anchor;
+    }
     let item = |sort: MarketSort| {
         let selected = current == sort;
         let lbl = sort.label(t);
-        let pick = on_pick.clone();
-        row()
-            .id(gpui::SharedString::from(format!(
-                "{id_prefix}-sort-{sort:?}"
-            )))
+        let id = SharedString::from(format!("market-sort-{sort:?}"));
+        crate::ui::test_target(row(), &id)
+            .id(id)
             .role(gpui::Role::MenuItem)
             .aria_label(lbl)
+            .aria_selected(selected)
             .w_full()
-            .h(px(30.))
+            .h(px(30. * t.ui_scale()))
             .px(px(10.))
             .justify_between()
             .rounded(px(7.))
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
             .when(selected, |el| {
                 el.bg(t.c("shell-select")).text_color(t.c("fill-ink"))
             })
@@ -938,10 +511,20 @@ pub(crate) fn render_sort_popover(
                     .hover(|s| s.bg(t.c("bg-hover")))
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| pick(this, sort, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus.focus(window, cx);
+                if live {
+                    this.live_market.sort = sort;
+                } else {
+                    this.catalog.market_sort = sort;
+                }
+                this.live_market.sort_menu_open = false;
+                this.catalog.sort_menu_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(t.ui))
                     .font_weight(if selected {
                         text_medium(lbl)
                     } else {
@@ -953,14 +536,11 @@ pub(crate) fn render_sort_popover(
                 el.child(icon("Tick02Icon", 13., t.c("control-on")))
             })
     };
-
-    col()
-        .id(SharedString::from(format!("{id_prefix}-sort-popover")))
+    let menu = col()
+        .id("market-sort-menu")
         .occlude()
-        .absolute()
-        .right(px(right_inset))
-        .top(px(top))
-        .w(px(148.))
+        .role(gpui::Role::Menu)
+        .w(px(178. * t.ui_scale()))
         .p(px(5.))
         .rounded(px(11.))
         .bg(t.c("bg-raised"))
@@ -969,19 +549,95 @@ pub(crate) fn render_sort_popover(
         .shadow(float_shadow(t))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(item(MarketSort::Popular))
-        .when(id_prefix == "live-mkt", |d| {
-            d.child(item(MarketSort::Recent))
+        .when(live, |el| {
+            el.child(item(MarketSort::Recent))
                 .child(item(MarketSort::Official))
         })
-        .child(item(MarketSort::Az))
-        .into_any_element()
+        .child(item(MarketSort::Az));
+    anchor = anchor.child(
+        div().absolute().top_full().right_0().child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopRight)
+                    .offset(gpui::point(px(0.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(crate::ui::motion::enter(
+                        menu,
+                        "market-sort-enter",
+                        (0., -3.),
+                        140,
+                        t,
+                    )),
+            )
+            .with_priority(30),
+        ),
+    );
+    anchor
 }
 
-/// Filter chip (`mx-fchip`) used on Skills (scenario chips), MCP (category chips).
+#[derive(IntoElement)]
+struct FilterLabel {
+    id: SharedString,
+    label: SharedString,
+    count: Option<usize>,
+    swatch: Option<Hsla>,
+    selected: bool,
+    theme: Theme,
+}
+
+impl RenderOnce for FilterLabel {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let t = self.theme;
+        let now = cx.background_executor().now();
+        let to = [if self.selected { 1. } else { 0. }];
+        let tween =
+            window.use_keyed_state(self.id, cx, |_, _| crate::ui::motion::Tween::new(to, now));
+        let ([amount], moving) = tween.update(cx, |state, _| {
+            state.sample(to, now, 160., [0.16, 1., 0.3, 1.], t.reduce_motion)
+        });
+        if moving {
+            window.request_animation_frame();
+        }
+        let text = row()
+            .min_w_0()
+            .gap(px(5.))
+            .when_some(self.swatch, |el, color| {
+                el.child(div().flex_none().size(px(7.)).rounded_full().bg(color))
+            })
+            .child(div().min_w_0().truncate().child(self.label))
+            .when_some(self.count, |el, n| {
+                el.child(
+                    div()
+                        .text_size(px(12. * t.ui_scale()))
+                        .opacity(0.72)
+                        .child(n.to_string()),
+                )
+            });
+        row()
+            .relative()
+            .min_w_0()
+            .child(crate::ui::motion::Translate {
+                offset: gpui::point(px(-6. * amount), px(0.)),
+                child: text.into_any_element(),
+            })
+            .when(amount > 0., |el| {
+                el.child(
+                    row()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(-10.))
+                        .opacity(0.75 * amount)
+                        .child(icon("Cancel01Icon", 11., t.c("control-on"))),
+                )
+            })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_filter_chip(
-    id: impl Into<ElementId>,
-    label: &'static str,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     count: Option<usize>,
     swatch: Option<Hsla>,
     selected: bool,
@@ -989,42 +645,47 @@ pub(crate) fn render_filter_chip(
     on_click: impl Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>) + 'static,
     cx: &mut gpui::Context<crate::Workbench>,
 ) -> Stateful<Div> {
-    row()
-        .id(id.into())
+    let id = id.into();
+    let label = label.into();
+    crate::ui::test_target(row(), &id)
+        .id(id.clone())
         .role(gpui::Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
+        .aria_selected(selected)
         .flex_none()
-        .h(px(28.))
-        .px(px(11.))
-        .gap(px(6.))
-        .rounded(px(14.))
+        .max_w_full()
+        .h(px(28. * t.ui_scale()))
+        .px(px(14.))
+        .rounded_full()
         .cursor_pointer()
         .focusable()
         .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+        .border_1()
+        .text_size(px(t.ui))
+        .font_weight(text_medium(&label))
+        .focus_visible(move |s| s.border_color(t.c("focus")))
         .when(selected, |el| {
-            el.bg(t.c("primary-from"))
-                .text_color(t.c("primary-foreground"))
-                .font_weight(text_medium(label))
+            el.border_color(gpui::transparent_black())
+                .bg(t.c("control-on").opacity(0.09))
+                .text_color(t.c("control-on"))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(t.tr("Clear filter", "清除筛选"))
+                        .build(window, cx)
+                })
         })
         .when(!selected, |el| {
-            el.border_1()
-                .border_color(t.c("border-default"))
-                .text_color(t.c("text-primary"))
-                .hover(|s| s.bg(t.c("bg-hover")))
+            el.border_color(t.c("border-subtle"))
+                .text_color(t.c("text-secondary"))
+                .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("fill-ink")))
         })
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-        .when_some(swatch, |el, color| {
-            el.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(color))
-        })
-        .child(div().text_size(px(12.5)).child(label))
-        .when_some(count, |el, n| {
-            el.child(
-                div()
-                    .text_size(px(11.5))
-                    .opacity(if selected { 0.78 } else { 0.62 })
-                    .child(n.to_string()),
-            )
+        .child(FilterLabel {
+            id: format!("{id}-selection").into(),
+            label,
+            count,
+            swatch,
+            selected,
+            theme: t,
         })
 }
 

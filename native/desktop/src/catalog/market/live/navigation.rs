@@ -87,7 +87,6 @@ impl Workbench {
     pub(super) fn render_extension_page(
         &mut self,
         searching: bool,
-        narrow: bool,
         layout: crate::catalog::MarketLayout,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
@@ -116,8 +115,7 @@ impl Workbench {
             && self.live_market.active_detail.is_none()
             && self.live_market.current_space() == MarketSpace::You
         {
-            let toggle = self.rail_toggle_for_head(narrow, "publish-rail", cx);
-            return Some(self.render_market_publish(layout, toggle, window, cx));
+            return Some(self.render_market_publish(layout, None, window, cx));
         } else {
             return None;
         };
@@ -155,7 +153,6 @@ impl Workbench {
                         .px(px(16.))
                         .pt(px(32.))
                         .gap(px(8.))
-                        .children(self.rail_toggle_for_head(narrow, "extensions-rail", cx))
                         .child(back),
                 )
                 .child(
