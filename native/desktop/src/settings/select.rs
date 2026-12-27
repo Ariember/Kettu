@@ -294,6 +294,16 @@ impl RenderOnce for SelectOverlay {
             (handles, scroll)
         });
         let (handles, scroll) = state.read(cx).clone();
+        // A host can go offline without changing the length of the open menu.
+        if let Some(next) = initial
+            && handles
+                .iter()
+                .zip(&enabled)
+                .any(|(handle, &enabled)| !enabled && handle.is_focused(window))
+        {
+            handles[next].focus(window, cx);
+            scroll.scroll_to_item(next);
+        }
         let focus = handles.clone();
         let view = owner.downgrade();
         let key_scroll = scroll.clone();

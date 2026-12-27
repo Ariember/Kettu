@@ -141,11 +141,7 @@ impl Workbench {
             }
             return true;
         }
-        if self.settings.confirmation.is_some()
-            || self.settings.host_picker_open
-            || self.settings.open_menu.is_some()
-            || !self.settings.search_text.is_empty()
-        {
+        if self.settings.has_settings_overlay_focus(window, cx) {
             return false;
         }
         match self.settings.section {

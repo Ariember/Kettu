@@ -236,7 +236,15 @@ pub(in crate::settings) fn updates(this: &mut Workbench, cx: &mut Context<Workbe
     .child(crate::settings::update_preferences::render(this, cx))
 }
 
-fn about_counts(this: &Workbench) -> (usize, usize) {
+fn browser_offer(this: &Workbench) -> Option<&str> {
+    let connection = &this.live_settings.browser_connection;
+    if this.live.is_none() || this.is_remote_workspace() || connection.failed {
+        return None;
+    }
+    connection.snapshot.updates.as_ref()?.offer()
+}
+
+fn update_counts(this: &Workbench) -> (usize, usize) {
     if this.live.is_none() || this.is_remote_workspace() {
         return (0, 0);
     }
@@ -245,12 +253,20 @@ fn about_counts(this: &Workbench) -> (usize, usize) {
         .system
         .fleet
         .counts(this.live_hosts.snapshot.as_ref());
-    let pending = pending_harnesses(this);
-    let ready = count_available_updates(pending.iter().map(|a| {
-        a.can_update
-            && !(a.task_kind.as_deref() == Some("update")
-                && matches!(a.task_state.as_deref(), Some("failed" | "running")))
-    }));
+    let mut ready = 0;
+    let mut manual = 0;
+    for agent in pending_harnesses(this) {
+        if agent.task_kind.as_deref() == Some("update")
+            && matches!(agent.task_state.as_deref(), Some("failed" | "running"))
+        {
+            continue;
+        }
+        if agent.can_update {
+            ready += 1;
+        } else {
+            manual += 1;
+        }
+    }
     let failed = count_available_updates(
         this.live_settings
             .agents_overview
@@ -266,9 +282,57 @@ fn about_counts(this: &Workbench) -> (usize, usize) {
     let desktop_available = usize::from(this.live_settings.system.desktop_update.available());
     let desktop_attention = usize::from(this.live_settings.system.desktop_update.attention());
     (
-        available + ready + desktop_available,
-        review + failed + desktop_attention,
+        available + ready + desktop_available + usize::from(browser_offer(this).is_some()),
+        review + manual + failed + desktop_attention,
     )
+}
+
+// Reading the same snapshots as Updates avoids starting checks while navigating or typing.
+pub(in crate::settings) fn navigation_mark(
+    this: &Workbench,
+    section: SectionId,
+) -> Option<(String, Div)> {
+    let t = this.theme;
+    match section {
+        SectionId::Browser => {
+            let version = browser_offer(this)?;
+            let hint = t
+                .setting("browser.engine.extensionUpdateNavHint")
+                .replace("{{version}}", version);
+            let dot = div()
+                .flex_none()
+                .size(px(7.))
+                .mr(px(4.))
+                .rounded_full()
+                .bg(t.c("control-on"));
+            Some((hint, dot))
+        }
+        SectionId::Updates => {
+            let (available, review) = update_counts(this);
+            let (count, bg, fg) = if review > 0 {
+                (review, t.c("attention-dot").opacity(0.16), t.c("attention"))
+            } else if available > 0 {
+                (available, t.c("shell-accent-soft"), t.c("shell-accent"))
+            } else {
+                return None;
+            };
+            let badge = row()
+                .flex_none()
+                .justify_center()
+                .min_w(px(18.))
+                .h(px(18. * t.ui_scale()))
+                .px(px(5.))
+                .mr(px(2.))
+                .rounded_full()
+                .bg(bg)
+                .text_color(fg)
+                .text_size(px(11. * t.ui_scale()))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(count.to_string());
+            Some((about_summary(this, available, review), badge))
+        }
+        _ => None,
+    }
 }
 
 fn about_summary(this: &Workbench, available: usize, review: usize) -> String {
@@ -318,7 +382,7 @@ pub(in crate::settings) fn about(this: &mut Workbench, cx: &mut Context<Workbenc
     this.ensure_system_name(cx);
     this.ensure_desktop_update(cx);
     this.ensure_fleet_updates(cx);
-    let (available, review) = about_counts(this);
+    let (available, review) = update_counts(this);
     let highlight = available + review > 0;
     let star = this.star_button(cx);
     let t = this.theme;

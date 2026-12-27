@@ -88,6 +88,7 @@ fn host_option(
         .id(("settings-host", index))
         .role(gpui::Role::MenuItem)
         .aria_label(label.clone())
+        .when(!hint.is_empty(), |el| el.aria_description(hint.to_owned()))
         .aria_selected(selected)
         .gap(px(8.))
         .min_h(px(36.))
@@ -106,7 +107,7 @@ fn host_option(
                 .child(
                     div()
                         .text_size(px(t.ui))
-                        .line_height(px(18.))
+                        .line_height(px(18. * t.ui_scale()))
                         .text_color(t.c("shell-ink"))
                         .truncate()
                         .child(label),
@@ -115,7 +116,7 @@ fn host_option(
                     el.child(
                         div()
                             .text_size(px(t.ui - 1.))
-                            .line_height(px(16.))
+                            .line_height(px(16. * t.ui_scale()))
                             .text_color(t.c("shell-muted"))
                             .truncate()
                             .child(hint.to_string()),
@@ -247,11 +248,13 @@ impl Workbench {
             )
             .on_click(cx.listener(|app, _, window, cx| app.choose_settings_host(None, window, cx))),
         ];
+        let mut selectable = vec![true];
         let mut selected = 0;
         for host in hosts {
             let checked = target == Some(host.id.as_str());
             let id = host.id.clone();
             let enabled = reachable(host.state);
+            selectable.push(enabled);
             let option = host_option(
                 t,
                 options.len(),
@@ -291,7 +294,8 @@ impl Workbench {
             }))
         });
         options.push(add);
-        select::menu(t, "settings-host-options", options, selected, cx)
+        selectable.push(can_add);
+        select::choices(t, "settings-host-options", options, selected, selectable, cx)
     }
 
     pub(super) fn settings_host_picker(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> Div {
@@ -357,7 +361,7 @@ impl Workbench {
                 div()
                     .px(px(6.))
                     .text_size(px(t.ui - 1.))
-                    .line_height(px(16.))
+                    .line_height(px(16. * t.ui_scale()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-faint"))
                     .child(t.setting("hostPicker.label")),

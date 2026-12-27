@@ -8,7 +8,7 @@ use gpui::{
 use super::{
     ALL_SECTIONS, SearchResults, SectionId,
     catalog::{Candidate, SearchHit, excerpt, highlights},
-    controls::{card, first_group_head, group_head, page_header},
+    controls::{card, first_group_head, group_head, page_header, reveal_control},
 };
 use crate::{
     Workbench,
@@ -91,16 +91,14 @@ impl Navigation {
             return !from_input;
         };
         row.focus.focus(window, cx);
-        let viewport = self.scroll.bounds();
-        let bounds = row.bounds.get();
-        let above = viewport.top() - bounds.top() + px(6.);
-        let below = viewport.bottom() - bounds.bottom() - px(6.);
-        if above > px(0.) || below < px(0.) {
-            let mut offset = self.scroll.offset();
-            offset.y += if above > px(0.) { above } else { below };
-            self.scroll.set_offset(offset);
-        }
+        reveal_control(&self.scroll, row.bounds.get());
         true
+    }
+
+    pub(super) fn reveal_focused(&self, window: &Window) {
+        if let Some(row) = self.rows.iter().find(|row| row.focus.is_focused(window)) {
+            reveal_control(&self.scroll, row.bounds.get());
+        }
     }
 }
 
@@ -572,11 +570,16 @@ impl Workbench {
                 let nav = navigation.clone();
                 #[cfg(feature = "visual-tests")]
                 let target = format!("setting-result-{}", hit.row_id);
-                let result = row().on_children_prepainted(move |children, _, _| {
+                let result = row().on_children_prepainted(move |children, _window, _| {
                     if let Some(&rect) = children.first() {
                         nav.rows[index].bounds.set(rect);
                         #[cfg(feature = "visual-tests")]
-                        crate::visual_tests::record_target(&target, rect);
+                        {
+                            crate::visual_tests::record_target(&target, rect);
+                            if nav.rows[index].focus.is_focused(_window) {
+                                crate::visual_tests::record_target("settings-focused-result", rect);
+                            }
+                        }
                     }
                 });
                 group = group.child(

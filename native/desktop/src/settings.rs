@@ -1246,6 +1246,7 @@ fn nav_row_metrics(index: usize, scale: f32, ui_scale: f32) -> (f32, f32) {
 struct NavHover {
     row: Cell<Option<SectionId>>,
     fill: crate::ui::motion::GlideFill,
+    opacity: Cell<Option<crate::ui::motion::Tween<{ ALL_SECTIONS.len() }>>>,
 }
 
 fn settings_entrance(
@@ -1269,6 +1270,7 @@ fn settings_entrance(
 
 struct SidebarSearch<'a> {
     hover: Rc<NavHover>,
+    opacity: [f32; ALL_SECTIONS.len()],
     scale: f32,
     focus: &'a [FocusHandle],
     input: &'a Entity<InputState>,
@@ -1285,6 +1287,9 @@ impl Workbench {
             || self.settings.agent_key.is_some()
             || self.settings.agent_dialog.is_some()
             || self.live_hosts.add_open
+            || self.live_hosts.workspaces.dialog_open()
+            || self.migration_dialog_open()
+            || self.live_memory.dialog_open()
             || self.host_route_focus().is_some()
             || self.sync_dialog_focus().is_some()
             || self.settings.recording_shortcut()
@@ -1397,11 +1402,27 @@ impl Workbench {
                 cx,
                 |_, _| Rc::new(NavHover::default()),
             );
+        let hover = hover.read(cx).clone();
+        let target = results
+            .per_section
+            .map(|count| if searching && count == 0 { 0.42 } else { 1. });
+        let now = cx.background_executor().now();
+        let mut fade = hover
+            .opacity
+            .get()
+            .unwrap_or_else(|| crate::ui::motion::Tween::new(target, now));
+        let (opacity, fading) =
+            fade.sample(target, now, 140., [0.25, 0.1, 0.25, 1.], t.reduce_motion);
+        hover.opacity.set(Some(fade));
+        if fading {
+            window.request_animation_frame();
+        }
         let left_nav = self.render_settings_sidebar(
             layout.nav_width,
             layout.compact,
             SidebarSearch {
-                hover: hover.read(cx).clone(),
+                hover,
+                opacity,
                 scale: window.scale_factor(),
                 focus: &nav_focus,
                 input: &search_input,
@@ -1621,8 +1642,14 @@ impl Workbench {
                     if let Some(index) = nav_focus.iter().position(|focus| focus.is_focused(window))
                     {
                         this.settings.nav_scroll.scroll_to_item(index);
-                    } else if !searching && current == SectionId::Shortcuts {
+                    } else if let Some(nav) = &search_navigation {
+                        nav.reveal_focused(window);
+                    } else if !searching
+                        && !close_focus.is_focused(window)
+                        && !search_input.read(cx).focus_handle(cx).is_focused(window)
+                    {
                         this.settings.flashed_row = None;
+                        this.settings.flashed_item = None;
                         this.settings
                             .reveal_scroll
                             .replace(Some(page_scroll.clone()));
@@ -2087,6 +2114,8 @@ impl Workbench {
 
         let mut nav_list = col()
             .id("settings-nav-scroll")
+            .role(gpui::Role::Navigation)
+            .aria_label(t.setting("page.sections"))
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.settings.nav_scroll)
@@ -2167,9 +2196,13 @@ impl Workbench {
         let searching = search.searching;
         let hit_count = search.results.per_section[sec.index()];
         let active = !searching && self.settings.section == sec;
-        let dimmed = searching && hit_count == 0;
         let (gap, height) = nav_row_metrics(sec.index(), search.scale, t.ui_scale());
         let hover = search.hover.clone();
+        let mark = if hit_count == 0 {
+            local::system::navigation_mark(self, sec)
+        } else {
+            None
+        };
         let hovered = hover.row.get() == Some(sec);
         let fg = t.c(if active || hovered {
             "shell-ink"
@@ -2217,7 +2250,7 @@ impl Workbench {
                     cx.notify();
                 }
             }))
-            .when(dimmed, |s| s.opacity(0.42))
+            .opacity(search.opacity[sec.index()])
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.live_ssh.close_page();
                 this.leave_settings_archives(cx);
@@ -2247,15 +2280,28 @@ impl Workbench {
                             .child(sec.title(t)),
                     ),
             )
+            .when_some(mark, |el, (hint, mark)| {
+                el.aria_description(hint.clone())
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                    })
+                    .child(mark)
+            })
             .when(searching && hit_count > 0, |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .mr(px(4.))
-                        .text_size(px(12. * t.ui_scale()))
-                        .text_color(t.c("shell-faint"))
-                        .child(hit_count.to_string()),
-                )
+                let count = div()
+                    .flex_shrink_0()
+                    .mr(px(4.))
+                    .text_size(px(12. * t.ui_scale()))
+                    .text_color(t.c("shell-faint"))
+                    .child(hit_count.to_string());
+                el.aria_description(hit_count.to_string())
+                    .child(crate::ui::motion::enter(
+                        count,
+                        ("settings-nav-count", hit_count),
+                        (0., 0.),
+                        200,
+                        t,
+                    ))
             })
     }
 

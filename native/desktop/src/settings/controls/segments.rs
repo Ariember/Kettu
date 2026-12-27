@@ -183,11 +183,11 @@ impl RenderOnce for Segments {
             let press_pick = choose.clone();
             let drag_pick = choose.clone();
             let click = choose.clone();
-            let focus = handles[i].clone();
+            // GPUI reads tab eligibility from the explicit handle when tracking focus.
+            let focus = handles[i].clone().tab_stop(tab == Some(i));
             track = track.child(
                 button
-                    .track_focus(&handles[i])
-                    .tab_stop(tab == Some(i))
+                    .track_focus(&focus)
                     .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         if window.last_input_was_touch() {
                             return;

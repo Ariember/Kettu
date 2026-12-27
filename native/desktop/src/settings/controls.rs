@@ -7,19 +7,60 @@ pub(crate) use buttons::{
 
 use gpui::{Animation, AnimationExt};
 use std::{
+    cell::Cell,
     sync::{Arc, LazyLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, Image, ImageFormat,
-    SharedString, Stateful, Window, div, prelude::*, px,
+    AnyElement, Bounds, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, Image, ImageFormat,
+    Pixels, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px,
 };
 
 use crate::{
     Workbench,
+    shell::glide::bezier,
     ui::{Theme, col, icon, row},
 };
+
+struct RowReveal {
+    scroll: ScrollHandle,
+    started: Instant,
+    from: Pixels,
+    last: Pixels,
+}
+
+impl RowReveal {
+    fn new(scroll: ScrollHandle, started: Instant) -> Self {
+        let from = scroll.offset().y;
+        Self {
+            scroll,
+            started,
+            from,
+            last: from,
+        }
+    }
+
+    fn advance(&mut self, bounds: Bounds<Pixels>, now: Instant, reduced: bool) -> bool {
+        let mut offset = self.scroll.offset();
+        // A wheel gesture or a scrollbar drag always takes over from a jump.
+        if offset.y != self.last {
+            return false;
+        }
+        let center = self.scroll.bounds().center().y - bounds.center().y;
+        let target = (offset.y + center).clamp(-self.scroll.max_offset().y, px(0.));
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let progress = if reduced {
+            1.
+        } else {
+            bezier(elapsed / 0.24, [0.25, 0.1, 0.25, 1.])
+        };
+        self.last = self.from + (target - self.from) * progress;
+        offset.y = self.last;
+        self.scroll.set_offset(offset);
+        progress < 1. && target != self.from
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum PillTone {
@@ -119,37 +160,44 @@ impl RowState<'_> {
                     el.child(mark.with_animation(
                         "setting-highlight",
                         Animation::new(Duration::from_millis(1800)),
-                        |el, progress| el.opacity((progress.min(1. - progress) * 3.).clamp(0., 1.)),
+                        |el, progress| {
+                            let ease = |p| bezier(p, [0.25, 0.1, 0.25, 1.]);
+                            let phase = progress * 3.;
+                            el.opacity(ease(phase) - ease(phase - 2.))
+                        },
                     ))
                 }
             })
             .when(self.focused.or(self.flashed) == Some(id), |el| {
-                let only_if_hidden = self.focused.is_some();
-                el.when_some(self.reveal_scroll.take(), |el, scroll| {
-                    el.child(
-                        gpui::canvas(
-                            move |bounds, window, _| {
-                                let scroll = scroll.clone();
-                                window.on_next_frame(move |window, _| {
-                                    let viewport = scroll.bounds();
-                                    if only_if_hidden
-                                        && viewport.top() <= bounds.top()
-                                        && bounds.bottom() <= viewport.bottom()
-                                    {
-                                        return;
-                                    }
-                                    let mut offset = scroll.offset();
-                                    offset.y += viewport.center().y - bounds.center().y;
-                                    scroll.set_offset(offset);
-                                    window.refresh();
-                                });
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
+                let focused = self.focused.is_some();
+                let request = self.reveal_scroll.take();
+                el.child(
+                    gpui::canvas(
+                        move |bounds, window, cx| {
+                            if focused {
+                                if let Some(scroll) = request {
+                                    reveal_control(&scroll, bounds);
+                                    window.request_animation_frame();
+                                }
+                                return;
+                            }
+                            let state = window.use_state(cx, |_, _| Cell::new(None::<RowReveal>));
+                            let now = cx.background_executor().now();
+                            let motion = request
+                                .map(|scroll| RowReveal::new(scroll, now))
+                                .or(state.read(cx).take());
+                            if let Some(mut motion) = motion {
+                                if motion.advance(bounds, now, t.reduce_motion) {
+                                    state.read(cx).set(Some(motion));
+                                }
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, _, _, _| {},
                     )
-                })
+                    .absolute()
+                    .inset_0(),
+                )
             })
     }
 }
@@ -395,6 +443,62 @@ pub(super) fn setting_content(
     row_contents(div(), t, state, title, desc, control)
 }
 
+pub(super) fn reveal_control(scroll: &ScrollHandle, bounds: Bounds<Pixels>) {
+    let viewport = scroll.bounds();
+    let above = viewport.top() - bounds.top() + px(6.);
+    let below = viewport.bottom() - bounds.bottom() - px(6.);
+    if above > px(0.) || below < px(0.) {
+        let mut offset = scroll.offset();
+        offset.y += if above > px(0.) { above } else { below };
+        scroll.set_offset(offset);
+    }
+}
+
+#[derive(IntoElement)]
+struct RowControl {
+    content: Div,
+    reveal: Option<ScrollHandle>,
+}
+
+impl RowControl {
+    fn new(state: RowState<'_>, control: impl IntoElement) -> Self {
+        let content = if state.narrow {
+            row().flex_wrap().gap(px(8.))
+        } else {
+            div().flex_shrink_0()
+        };
+        Self {
+            content: content.child(control),
+            reveal: if state.flashed.is_none() && state.focused.is_none() {
+                state.reveal_scroll.borrow().clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+impl RenderOnce for RowControl {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        // Track the existing control container without adding a tab stop. Only
+        // a Tab request may reveal it, so mouse scrolling never snaps back.
+        let scope = window.use_state(cx, |_, cx| cx.focus_handle());
+        let focus = scope.read(cx);
+        let reveal = self.reveal.filter(|_| focus.contains_focused(window, cx));
+        self.content
+            .track_focus(focus)
+            .when_some(reveal, |el, scroll| {
+                el.on_children_prepainted(move |children, window, _| {
+                    if let Some(&bounds) = children.first() {
+                        reveal_control(&scroll, bounds);
+                        window.request_animation_frame();
+                    }
+                })
+            })
+            .id("setting-row-control")
+    }
+}
+
 fn row_contents<E: gpui::ParentElement + gpui::Styled>(
     base: E,
     t: Theme,
@@ -403,6 +507,7 @@ fn row_contents<E: gpui::ParentElement + gpui::Styled>(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> E {
+    let control = RowControl::new(state, control);
     if state.narrow {
         base.flex()
             .flex_col()
@@ -410,7 +515,7 @@ fn row_contents<E: gpui::ParentElement + gpui::Styled>(
             .px(px(14.))
             .gap(px(10.))
             .child(row_label(t, title, desc).w_full())
-            .child(row().flex_wrap().gap(px(8.)).child(control))
+            .child(control)
     } else {
         let (top, bottom) = row_insets(state.scale);
         base.flex()
@@ -424,7 +529,7 @@ fn row_contents<E: gpui::ParentElement + gpui::Styled>(
             .gap(px(24.))
             .justify_between()
             .child(row_label(t, title, desc))
-            .child(div().flex_shrink_0().child(control))
+            .child(control)
     }
 }
 
@@ -437,21 +542,18 @@ pub(crate) fn setting_block_row(
 ) -> Stateful<Div> {
     let (row_id, state, first) = slot;
     let (title, desc) = text;
+    let header_right = header_right.map(|control| RowControl::new(state, control));
     let head = if state.narrow {
         col()
             .gap(px(10.))
             .child(row_label(t, title, desc).w_full())
-            .when_some(header_right, |el, r| {
-                el.child(row().flex_wrap().gap(px(8.)).child(r))
-            })
+            .children(header_right)
     } else {
         row()
             .justify_between()
             .gap(px(24.))
             .child(row_label(t, title, desc))
-            .when_some(header_right, |el, r| {
-                el.child(div().flex_shrink_0().child(r))
-            })
+            .children(header_right)
     };
 
     let base = state.apply(col().id(row_id).gap(px(10.)), row_id, t, first, title);
@@ -614,8 +716,7 @@ impl SwitchTrack {
 impl RenderOnce for SwitchTrack {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         use crate::ui::motion::Tween;
-        use gpui::{Bounds, Rgba, canvas, fill, point, size};
-        use std::{cell::Cell, time::Instant};
+        use gpui::{Rgba, canvas, fill, point, size};
 
         let inset = switch_inset(window.scale_factor());
         let thumb_size = px(self.height.min(self.width) - 2. * inset);
