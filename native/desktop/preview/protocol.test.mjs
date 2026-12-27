@@ -299,6 +299,66 @@ export function verifyStreamAppendProtocol({
     assert.deepEqual(mapper.review(handoffUser, 'sess-1'), mappedHandoff)
   }
 
+  // Image placeholders are distinct from permissions, generic tools and completed media.
+  {
+    const mapper = new MessageMapper(null, true)
+    const project = (overrides) =>
+      mapper.entry(
+        {
+          kind: 'tool',
+          id: 'generate',
+          title: 'Generate image',
+          description: 'private prompt',
+          toolKind: 'other',
+          status: 'in_progress',
+          content: [],
+          locations: [],
+          permission: null,
+          permissionResult: null,
+          ...overrides,
+        },
+        'session',
+      )
+    const drawing = project({})
+    assert.equal(drawing.info.drawing, 'drawing')
+    assert.equal(drawing.info.images, undefined)
+    assert.ok(!JSON.stringify(drawing).includes('private'))
+    for (const [error, expected] of [
+      ['content_policy', 'refused'],
+      ['deadline exceeded', 'timeout'],
+      ['connection was reset', 'connection'],
+      ['Image generation usage limit reached', 'quota'],
+      ['图片生成额度已用完 · 18:00 重置', 'quota'],
+      ['unknown', 'failed'],
+    ]) {
+      const failure = project({
+        title: '生成图片',
+        status: 'failed',
+        content: [{ type: 'markdown', markdown: error + ' private detail' }],
+      })
+      assert.equal(failure.info.drawing, expected)
+      assert.ok(!JSON.stringify(failure).includes('private'))
+      const diff = diffThreadMessages(snap([drawing]), snap([failure]), false, true)
+      assert.deepEqual(diff.messages, [failure])
+    }
+    for (const other of [
+      { status: 'pending' },
+      { status: 'cancelled' },
+      { status: 'completed' },
+      { title: 'acme: generate_image' },
+      { title: 'Read Generate image' },
+      { toolKind: 'execute' },
+      { rawInput: 'run' },
+      { locations: [{ path: 'existing.png' }] },
+    ]) {
+      assert.equal(project(other).info.drawing, undefined)
+    }
+    assert.equal(project({ permissionResult: 'cancelled' }).kind, 'permission')
+    const completed = project({ status: 'completed', locations: [{ path: 'result.png' }] })
+    assert.equal(completed.info.generatedImages, true)
+    assert.equal(completed.info.drawing, undefined)
+  }
+
   // An MCP display hint changes the summary, never the tool kind used by plugin filters.
   {
     const mapper = new MessageMapper(null, true)

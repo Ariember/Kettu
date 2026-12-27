@@ -122,6 +122,69 @@ fn image_only_prompt_and_generated_output_keep_their_own_rows() {
 }
 
 #[test]
+fn image_generation_waits_without_media_and_replaces_the_slot_on_completion() {
+    for (zh, dark, width, height) in [(false, false, 1120., 800.), (true, true, 680., 640.)] {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let call =
+            |info: Value| json!({"kind":"tool","title":"Generate image","body":"","info":info});
+        let waiting =
+            call(json!({"kind":"other","status":"in_progress","changes":[],"drawing":"drawing"}));
+        let (requests, epoch) = connect(
+            &mut h,
+            json!([{"kind":"tool","title":"Read","body":"done"}, waiting]),
+        );
+        let place = bounds("drawn-wait").unwrap();
+        assert_eq!(place.size.width, place.size.height);
+        assert!(bounds("tool-group-summary").is_err());
+        assert!(bounds("thread-image-0-1-0-0").is_err());
+        let replace = |h: &mut Harness, entry: Value| {
+            h.update(|app, window, cx| {
+                app.fixture_update(
+                    json!({
+                        "op":"thread","id":0,"epoch":epoch,"from":1,"messages":[entry],
+                        "info":{"status":"ready","model":"Codex"},"running":false,
+                        "more":false,"queue":[],"paused":false
+                    }),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+            h.draw();
+        };
+        replace(
+            &mut h,
+            call(json!({"kind":"other","status":"failed","changes":[],"drawing":"timeout"})),
+        );
+        assert!(bounds("drawn-wait").is_err());
+        assert_eq!(bounds("drawn-failed").unwrap().size, place.size);
+        replace(
+            &mut h,
+            call(json!({"kind":"other","status":"cancelled","changes":[],"drawing":"drawing"})),
+        );
+        assert!(bounds("drawn-failed").is_err());
+        assert!(bounds("drawn-wait").is_err());
+        replace(&mut h, waiting);
+        assert!(bounds("drawn-wait").is_ok());
+        assert!(
+            !std::iter::from_fn(|| requests.try_recv().ok())
+                .any(|line| matches!(line.request, Request::ThreadMedia { .. }))
+        );
+        replace(
+            &mut h,
+            call(json!({"kind":"other","status":"completed","changes":[],
+            "generatedImages":true,"images":[{"source":{"kind":"file","path":"result.png"}}]})),
+        );
+        assert!(bounds("drawn-wait").is_err());
+        assert_eq!(load_visible(&mut h, &requests, epoch), ["result.png"]);
+        assert_eq!(
+            bounds("thread-image-0-1-0-0").unwrap().size,
+            gpui::size(px(80.), px(48.))
+        );
+    }
+}
+
+#[test]
 fn generated_gallery_expands_in_place_then_returns_to_two_rows() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);

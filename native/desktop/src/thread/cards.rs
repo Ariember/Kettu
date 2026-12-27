@@ -2367,6 +2367,12 @@ pub(super) fn render_tool_message(
             } else {
                 images.gallery(session_ix, msg_ix, 0, pictures, t, cx)
             }
+        })
+        .or_else(|| {
+            let drawing = opts.info?.drawing_placeholder()?;
+            Some(super::images::ThreadImages::drawing_placeholder(
+                card, drawing,
+            ))
         });
     let wrap_rail = |el: Div| -> Div {
         let el = el.when_some(gallery, |el, gallery| {

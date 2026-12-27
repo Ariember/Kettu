@@ -37,7 +37,8 @@ const REMOTE_MEDIA_MAX_CHUNKS = 32
 
 const SHA256_HEX = /^[0-9a-f]{64}$/
 const THUMB_DATA_URL = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i
-const IMAGE_GENERATION_TITLES = new Set(['generate image', '生成图片'])
+const CODEX_IMAGE_TITLES = ['Generate image', '生成图片']
+const IMAGE_GENERATION_TITLES = new Set(CODEX_IMAGE_TITLES.map((title) => title.toLowerCase()))
 const IMAGE_GENERATION_RE =
   /(?:^|[\s:·/_-])(image[_-]?generation|generate[_-]?image)(?:$|[\s:·/_-])/i
 const DRIVE_ABS = /^[a-z]:(?:\/|$)/i
@@ -209,6 +210,50 @@ export function isCompletedImageGenerationTool(entry: ThreadEntry | undefined): 
   const title = entry.title.trim()
   if (!title) return false
   return IMAGE_GENERATION_TITLES.has(title.toLowerCase()) || IMAGE_GENERATION_RE.test(title)
+}
+
+export type WireDrawing = 'drawing' | 'failed' | 'refused' | 'timeout' | 'connection' | 'quota'
+
+/** Without an actual picture, only accept the exact shape of Codex's imageGeneration event. */
+export function projectDrawing(entry: ToolEntry): WireDrawing | undefined {
+  if (
+    entry.toolKind !== 'other' ||
+    (entry.status !== 'in_progress' && entry.status !== 'failed') ||
+    !CODEX_IMAGE_TITLES.includes(entry.title) ||
+    entry.permission !== null ||
+    entry.permissionResult !== null ||
+    entry.elicitation !== undefined ||
+    entry.question !== undefined ||
+    entry.rawInput !== undefined ||
+    entry.structured !== undefined ||
+    entry.subtask !== undefined ||
+    entry.locations.length > 0
+  ) {
+    return undefined
+  }
+  const items = toolContentItems(entry)
+  if (entry.status === 'in_progress') return items.length === 0 ? 'drawing' : undefined
+  const [failure] = items
+  if (!failure) return 'failed'
+  if (items.length !== 1 || isToolContentDigest(failure) || failure.type !== 'markdown') {
+    return undefined
+  }
+  // Only send a reason category. A service error may echo the prompt or a private URL.
+  const reason = failure.markdown
+  if (/^(?:Image generation usage limit reached|图片生成额度已用完)(?:\s|$)/i.test(reason)) {
+    return 'quota'
+  }
+  if (/safety system|content[ _-]?(policy|filter)|moderation/i.test(reason)) return 'refused'
+  if (/\b(ETIMEDOUT|time[ -]?out|timed out|deadline exceeded)\b/i.test(reason)) return 'timeout'
+  if (
+    /\b(EOF|broken pipe|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|E(NET|HOST)UNREACH|socket hang up|no such host|network is unreachable|fetch failed)\b/i.test(
+      reason,
+    ) ||
+    /\bconnection (was )?(reset|refused|closed|aborted)\b/i.test(reason)
+  ) {
+    return 'connection'
+  }
+  return 'failed'
 }
 
 /**

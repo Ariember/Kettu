@@ -9,6 +9,7 @@ use gpui_component::tooltip::Tooltip;
 use super::{Picture, Problem, Source, ThreadImages, drawn};
 use crate::{
     Workbench,
+    session::ImageDrawing,
     thread::cards::CardContext,
     ui::{Theme, col, icon, row, test_target},
 };
@@ -30,6 +31,10 @@ struct Drawing {
     width: f32,
     height: f32,
     more: usize,
+}
+
+fn tile_id(session: usize, message: usize, segment: usize, index: usize) -> SharedString {
+    format!("thread-image-{session}-{message}-{segment}-{index}").into()
 }
 
 impl ThreadImages {
@@ -151,6 +156,90 @@ impl ThreadImages {
         grid
     }
 
+    pub(in crate::thread) fn drawing_placeholder(
+        card: CardContext<'_>,
+        stage: ImageDrawing,
+    ) -> Div {
+        let t = card.t;
+        let waiting = stage == ImageDrawing::Drawing;
+        let label = if waiting {
+            t.tr("Generating image", "正在生成图片")
+        } else {
+            t.tr("Not made", "没画出来")
+        };
+        let reason = match stage {
+            ImageDrawing::Quota => {
+                Some(t.tr("Image generation usage limit reached", "图片生成额度已用完"))
+            }
+            ImageDrawing::Connection => Some(t.tr("The connection dropped", "连接断开了")),
+            ImageDrawing::Timeout => Some(t.tr("No answer in time", "等太久没有回应")),
+            ImageDrawing::Refused => Some(t.tr(
+                "The prompt did not pass the content check",
+                "提示词没通过内容检查",
+            )),
+            _ => None,
+        };
+        let side = drawn::SINGLE_HEIGHT * t.ui_scale().min(card.width / drawn::WIDTH);
+        // The first thumbnail uses this same id, so an already visible wait
+        // state becomes its arrival animation without a synthetic media key.
+        let tile = col()
+            .id(tile_id(card.session_ix, card.msg_ix, 0, 0))
+            .role(Role::Status)
+            .aria_label(
+                reason.map_or_else(|| label.to_owned(), |detail| format!("{label} · {detail}")),
+            )
+            .size(px(side))
+            .flex_none()
+            .overflow_hidden()
+            .rounded(px(7.))
+            .bg(t.c("bg-hover"))
+            .border(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .items_center()
+            .justify_center();
+        let tile = if waiting {
+            tile.child(drawn::Surface {
+                image: None,
+                theme: t,
+            })
+        } else {
+            tile.gap(px(4.))
+                .px(px(12.))
+                .text_center()
+                .text_size(px(t.ui))
+                .text_color(t.c("text-primary"))
+                .child(icon(
+                    "AlertCircleIcon",
+                    18.,
+                    t.c("text-tertiary").opacity(0.55),
+                ))
+                .when(side > 88., |d| {
+                    d.child(label).when_some(reason, |d, text| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .line_clamp(2)
+                                .text_size(px(12. * t.ui_scale()))
+                                .text_color(t.c("text-tertiary"))
+                                .child(text),
+                        )
+                    })
+                })
+        };
+        test_target(
+            row(),
+            if waiting {
+                "drawn-wait"
+            } else {
+                "drawn-failed"
+            },
+        )
+        .min_w_0()
+        .max_w_full()
+        .child(tile)
+    }
+
     pub(in crate::thread) fn drawn_gallery(
         &self,
         card: CardContext<'_>,
@@ -246,11 +335,7 @@ impl ThreadImages {
         let item = self.get(picture);
         let single = !gallery.compact && pictures.len() == 1;
         let radius = px(if gallery.compact { 8. } else { 7. });
-        let id: SharedString = format!(
-            "thread-image-{session}-{}-{}-{index}",
-            gallery.message, gallery.segment
-        )
-        .into();
+        let id = tile_id(session, gallery.message, gallery.segment, index);
         let name = picture.name(t);
         let mut cell = row()
             .relative()

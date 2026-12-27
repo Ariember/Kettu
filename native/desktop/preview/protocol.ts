@@ -61,8 +61,10 @@ import { authorizationOrigin, validateMarketBrowserUrl } from './authorization-u
 import { projectInterruption, type WireInterruption } from './live-recovery'
 import {
   parseWireImageSource,
+  projectDrawing,
   projectToolImages,
   projectUserImages,
+  type WireDrawing,
   type WireImageSource,
   type WireThreadImage,
   type WireThreadMediaResult,
@@ -239,6 +241,7 @@ interface WireToolInfo {
   review?: WireReview
   images?: WireThreadImage[]
   generatedImages?: true
+  drawing?: WireDrawing
 }
 
 export interface WirePermissionAuthorization {
@@ -985,6 +988,7 @@ function mcpDisplay(entry: ToolEntry): WireToolInfo['mcpDisplay'] {
 function toolInfo(entry: ToolEntry, projectPath: string | null): WireToolInfo {
   const { images, generatedImages } = projectToolImages(entry, projectPath)
   const display = mcpDisplay(entry)
+  const drawing = !display && images.length === 0 ? projectDrawing(entry) : undefined
   const info: WireToolInfo = {
     kind: entry.toolKind,
     status: entry.status,
@@ -993,6 +997,7 @@ function toolInfo(entry: ToolEntry, projectPath: string | null): WireToolInfo {
     changes: [],
     ...(images.length > 0 ? { images } : {}),
     ...(generatedImages ? { generatedImages: true as const } : {}),
+    ...(drawing ? { drawing } : {}),
   }
   if (entry.status !== 'completed' || entry.undone) return info
   for (const item of toolContentItems(entry)) {
@@ -1551,11 +1556,12 @@ function mapEntryUncached(
           },
         }
       }
+      const info = toolInfo(entry, projectPath)
       return {
         kind: 'tool',
         title: entry.title,
-        body: formatToolBody(entry, projectPath),
-        info: toolInfo(entry, projectPath),
+        body: info.drawing ? '' : formatToolBody(entry, projectPath),
+        info,
       }
     }
     case 'thought':

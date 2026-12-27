@@ -510,6 +510,17 @@ pub(crate) struct McpDisplay {
     pub memory_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ImageDrawing {
+    Drawing,
+    Failed,
+    Refused,
+    Timeout,
+    Connection,
+    Quota,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct ToolInfo {
     pub kind: String,
@@ -526,11 +537,27 @@ pub(crate) struct ToolInfo {
     pub images: Vec<crate::thread::images::Picture>,
     #[serde(default, rename = "generatedImages")]
     pub generated_images: bool,
+    pub drawing: Option<ImageDrawing>,
     #[serde(default)]
     pub review: Option<crate::review_live::Review>,
 }
 
 impl ToolInfo {
+    pub(crate) fn drawing_placeholder(&self) -> Option<ImageDrawing> {
+        if self.kind != "other"
+            || !self.images.is_empty()
+            || self.review.is_some()
+            || self.mcp_display.is_some()
+        {
+            return None;
+        }
+        match (self.status.as_str(), self.drawing?) {
+            ("in_progress", ImageDrawing::Drawing) => Some(ImageDrawing::Drawing),
+            ("failed", reason) if reason != ImageDrawing::Drawing => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn display_kind(&self) -> &str {
         if self.kind == "execute" && self.mcp_display.is_some() {
             "other"

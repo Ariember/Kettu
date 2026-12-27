@@ -1043,7 +1043,11 @@ fn is_groupable_tool(msg: &Message) -> bool {
     match msg {
         Message::Tool {
             info: Some(info), ..
-        } => info.review.is_none() && (!info.generated_images || info.images.is_empty()),
+        } => {
+            info.review.is_none()
+                && info.drawing_placeholder().is_none()
+                && (!info.generated_images || info.images.is_empty())
+        }
         // The adapter projects plans and history dividers as untyped tool cards.
         Message::Tool { title, .. } => title != "Plan" && !title.starts_with("Compaction ("),
         _ => false,

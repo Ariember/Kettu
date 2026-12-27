@@ -22,6 +22,7 @@ use std::{
 pub(super) const WIDTH: f32 = 600.;
 pub(super) const GAP: f32 = 8.;
 pub(super) const PREVIEW_ROWS: usize = 2;
+pub(super) const SINGLE_HEIGHT: f32 = 270.;
 const ROW_HEIGHT: f32 = 220.;
 const MAX_COLUMNS: usize = 6;
 
@@ -272,7 +273,7 @@ impl Layout {
             [] => vec![],
             [_] => vec![Row {
                 range: 0..1,
-                height: 270_f32.min(480. / ratios[0]),
+                height: SINGLE_HEIGHT.min(480. / ratios[0]),
             }],
             _ => balanced_rows(&ratios),
         };
