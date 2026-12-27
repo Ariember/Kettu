@@ -18,7 +18,7 @@ The [native workbench](../native/desktop/README.md) includes the sidebar, compos
 | `pnpm preview` or `pnpm desktop` | Native release client with the local service (`--live`)        | Persistent GPUI development profile  |
 | `pnpm package:gpui`              | Build an unpacked desktop with its own runtime                 | Opens the GPUI profile on connection |
 
-For isolated checkouts in `--live`, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory before launch. The local agent CLI still uses its own authentication.
+The packaged app keeps `%APPDATA%\Kettu GPUI Dev`. Source builds use `%APPDATA%\Kettu Source\Kettu GPUI Dev` so they can run alongside it. For additional checkouts in `--live`, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory before launch. The local agent CLI still uses its own authentication.
 
 The [Rust transport](../native/desktop/src/host/transport.rs) selects a fixed Node entry point for each host mode. The [test adapter](../native/desktop/preview/test-host.ts) calls [`startTestHost`](../src/agent-host/testing/harness.ts) with a fixture agent and project. The [development entry point](../native/desktop/preview/run-live.mjs) builds the [local service](../native/desktop/preview/live-service.ts) and its workers from this checkout. The [packaged client](../native/desktop/package.mjs) uses only the executable and prebuilt entry under its adjacent `runtime` directory. A missing runtime is a connection error. All three use private standard input and output. The native client runs without the standalone remote daemon. Connections to remote hosts, inbound remote access and desktop sharing require explicit user action.
 

@@ -1,0 +1,2 @@
+[target.'cfg(windows)']
+runner = ["node", "preview/run-desktop.mjs"]

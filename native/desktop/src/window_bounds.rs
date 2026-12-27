@@ -583,28 +583,27 @@ fn same_or_inside(candidate: &Path, root: &Path) -> bool {
     }
 }
 
-/// Resolves `<profile>/window-state.json` using the exact same parent/safety rules as
-/// `native/desktop/preview/live-service.ts::lockProfile`:
-/// - Uses `KETTU_GPUI_DATA_DIR` (if absolute) or the platform app-data directory.
-/// - Rejects reserved Electron Kettu directories (`Kettu`, `Kettu Dev`, `KETTU_USER_DATA`).
-/// - Rejects symlinks on the profile leaf directory.
-pub(crate) fn resolve_window_state_path() -> Option<PathBuf> {
+/// Window state and launch forwarding must share the host's profile (live-service.ts).
+pub(crate) fn resolve_profile_dir() -> Option<PathBuf> {
     let app_data = platform_app_data_dir()?;
-    let env_override = std::env::var_os("KETTU_GPUI_DATA_DIR").filter(|v| !v.is_empty());
+    let env_override = std::env::var_os("KETTU_GPUI_DATA_DIR");
     let reserved_user_data = std::env::var_os("KETTU_USER_DATA").filter(|v| !v.is_empty());
-    resolve_window_state_path_with(
+    resolve_profile_dir_with(
         env_override.as_deref().map(Path::new),
         &app_data,
         reserved_user_data.as_deref().map(Path::new),
+        cfg!(feature = "bundled-host"),
     )
 }
 
-fn resolve_window_state_path_with(
+fn resolve_profile_dir_with(
     env_override: Option<&Path>,
     app_data: &Path,
     reserved_user_data: Option<&Path>,
+    bundled: bool,
 ) -> Option<PathBuf> {
-    let parent = env_override.unwrap_or(app_data);
+    let source_parent = app_data.join("Kettu Source");
+    let parent = env_override.unwrap_or(if bundled { app_data } else { &source_parent });
     if !parent.is_absolute() {
         return None;
     }
@@ -629,7 +628,7 @@ fn resolve_window_state_path_with(
     {
         return None;
     }
-    Some(profile_dir.join(WINDOW_STATE_FILE))
+    Some(profile_dir)
 }
 
 /// Whether a launch configuration is allowed to read/write real profile window state.
@@ -1311,22 +1310,30 @@ mod tests {
 
         // Reject relative KETTU_GPUI_DATA_DIR override.
         assert!(
-            resolve_window_state_path_with(Some(Path::new("relative")), &app_data, None).is_none()
+            resolve_profile_dir_with(Some(Path::new("relative")), &app_data, None, false).is_none()
         );
 
         // Reject reserved Electron Kettu profile directories.
         let reserved_electron = app_data.join("Kettu");
         fs::create_dir_all(&reserved_electron).unwrap();
         assert!(
-            resolve_window_state_path_with(Some(&reserved_electron), &app_data, None).is_none()
+            resolve_profile_dir_with(Some(&reserved_electron), &app_data, None, false).is_none()
         );
 
         // Valid isolated parent resolves to `<parent>/Kettu GPUI Dev/window-state.json`.
         let custom_parent = root.path().join("CustomParent");
         fs::create_dir_all(&custom_parent).unwrap();
-        let resolved =
-            resolve_window_state_path_with(Some(&custom_parent), &app_data, None).expect("path");
-        assert!(resolved.ends_with(Path::new(GPUI_PROFILE_DIR_NAME).join(WINDOW_STATE_FILE)));
+        let profile =
+            resolve_profile_dir_with(Some(&custom_parent), &app_data, None, false).expect("path");
+        assert_eq!(
+            profile,
+            canonical_best_effort(&custom_parent).join(GPUI_PROFILE_DIR_NAME)
+        );
+        assert_eq!(
+            resolve_profile_dir_with(Some(&custom_parent), &app_data, None, true),
+            Some(profile.clone())
+        );
+        let resolved = profile.join(WINDOW_STATE_FILE);
 
         // Uninitialized profile directory (missing gpui-lock.sqlite) refuses writes until live-service creates the lock.
         assert!(!profile_ready_for_write(&resolved));
@@ -1334,6 +1341,22 @@ mod tests {
         assert!(!profile_ready_for_write(&resolved));
         fs::write(resolved.parent().unwrap().join(PROFILE_LOCK_FILE), b"").unwrap();
         assert!(profile_ready_for_write(&resolved));
+    }
+
+    #[test]
+    fn profile_defaults_keep_source_builds_out_of_the_installed_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let app_data = fs::canonicalize(root.path()).unwrap();
+        let installed = resolve_profile_dir_with(None, &app_data, None, true).unwrap();
+        let source = resolve_profile_dir_with(None, &app_data, None, false).unwrap();
+        assert_eq!(installed, app_data.join("Kettu GPUI Dev"));
+        assert_eq!(source, app_data.join("Kettu Source").join("Kettu GPUI Dev"));
+        assert!(!installed.exists() && !source.exists());
+        fs::create_dir_all(&source).unwrap();
+        assert_eq!(
+            resolve_profile_dir_with(None, &app_data, None, false),
+            Some(source)
+        );
     }
 
     #[test]

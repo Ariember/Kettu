@@ -4,8 +4,7 @@
 //! - Demo scenes, `--test-host`, and `--capture*` runs NEVER join, bind, or forward to a live
 //!   instance.
 //! - Real-host runs (`Scene::Local` / `Scene::Live`) are scoped strictly by canonical profile
-//!   directory (`KETTU_GPUI_DATA_DIR` / OS app data dir + `Kettu GPUI Dev`) and build channel
-//!   (`bundled` vs `dev`).
+//!   directory and build channel (`bundled` vs `dev`).
 //! - Rendezvous files live in `std::env::temp_dir()` (never inside the profile directory) so they
 //!   never disturb `live-service.ts`'s fresh-profile `gpui-lock.sqlite` guard, and never touch OS
 //!   registries or real user configs.
@@ -27,7 +26,6 @@ use std::{
 };
 
 const PROTOCOL_VERSION: u32 = 1;
-const PROFILE_LEAF: &str = "Kettu GPUI Dev";
 const MAX_LINE_BYTES: usize = 32 * 1024;
 const MAX_URLS_PER_FORWARD: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -90,40 +88,17 @@ fn default_true() -> bool {
 }
 
 impl ProfileIdentity {
-    /// Resolves the single-instance identity for a live/local launch, matching
-    /// `native/desktop/preview/live-service.ts`. Returns `None` if the parent directory is
-    /// missing or relative (fail closed).
-    pub(crate) fn for_live_launch() -> Option<Self> {
-        let parent = match env::var_os("KETTU_GPUI_DATA_DIR") {
-            Some(override_dir) => {
-                let path = PathBuf::from(override_dir);
-                if !path.is_absolute() {
-                    return None;
-                }
-                path
-            }
-            None => default_app_data_dir()?,
-        };
+    pub(crate) fn for_live_launch(profile_dir: &Path) -> Self {
         let channel = if cfg!(feature = "bundled-host") {
             "bundled"
         } else {
             "dev"
         };
-        Some(Self::from_parent_and_rendezvous_dir(
-            &parent,
-            channel,
-            &env::temp_dir(),
-        ))
+        Self::from_profile_dir(profile_dir, channel, &env::temp_dir())
     }
 
-    pub(crate) fn from_parent_and_rendezvous_dir(
-        parent: &Path,
-        channel: &str,
-        rendezvous_dir: &Path,
-    ) -> Self {
-        let canonical_parent = canonicalize_best_effort(parent);
-        let profile_dir = canonical_parent.join(PROFILE_LEAF);
-        let normalized = normalize_profile_key(&profile_dir);
+    fn from_profile_dir(profile_dir: &Path, channel: &str, rendezvous_dir: &Path) -> Self {
+        let normalized = normalize_profile_key(profile_dir);
         let mut hasher = Sha256::new();
         hasher.update(channel.as_bytes());
         hasher.update([0]);
@@ -139,36 +114,6 @@ impl ProfileIdentity {
             lock_path,
         }
     }
-}
-
-fn default_app_data_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        env::var_os("APPDATA").map(PathBuf::from)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    }
-}
-
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && parent != path
-    {
-        return canonicalize_best_effort(parent).join(name);
-    }
-    path.to_path_buf()
 }
 
 fn normalize_profile_key(path: &Path) -> String {
@@ -529,12 +474,10 @@ mod tests {
         fs::create_dir_all(&parent_b).unwrap();
         fs::create_dir_all(&rendezvous_dir).unwrap();
 
-        let prof_a =
-            ProfileIdentity::from_parent_and_rendezvous_dir(&parent_a, "dev", &rendezvous_dir);
-        let prof_b =
-            ProfileIdentity::from_parent_and_rendezvous_dir(&parent_b, "dev", &rendezvous_dir);
+        let prof_a = ProfileIdentity::from_profile_dir(&parent_a, "dev", &rendezvous_dir);
+        let prof_b = ProfileIdentity::from_profile_dir(&parent_b, "dev", &rendezvous_dir);
         let prof_a_bundled =
-            ProfileIdentity::from_parent_and_rendezvous_dir(&parent_a, "bundled", &rendezvous_dir);
+            ProfileIdentity::from_profile_dir(&parent_a, "bundled", &rendezvous_dir);
 
         assert_ne!(prof_a.profile_hash, prof_b.profile_hash);
         assert_ne!(prof_a.profile_hash, prof_a_bundled.profile_hash);
@@ -586,7 +529,7 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&rendezvous_dir).unwrap();
 
-        let prof = ProfileIdentity::from_parent_and_rendezvous_dir(&parent, "dev", &rendezvous_dir);
+        let prof = ProfileIdentity::from_profile_dir(&parent, "dev", &rendezvous_dir);
         // Bind and immediately drop a temporary listener to obtain an unused port.
         let closed_port = {
             let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -623,7 +566,7 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&rendezvous_dir).unwrap();
 
-        let prof = ProfileIdentity::from_parent_and_rendezvous_dir(&parent, "dev", &rendezvous_dir);
+        let prof = ProfileIdentity::from_profile_dir(&parent, "dev", &rendezvous_dir);
         let (guard, rx) = bind_instance_listener(&prof).expect("primary binds listener");
         let original = read_rendezvous(&prof.rendezvous_path).expect("primary rendezvous");
 
@@ -684,7 +627,7 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&rendezvous_dir).unwrap();
 
-        let prof = ProfileIdentity::from_parent_and_rendezvous_dir(&parent, "dev", &rendezvous_dir);
+        let prof = ProfileIdentity::from_profile_dir(&parent, "dev", &rendezvous_dir);
         let lock = acquire_instance_lock(&prof.lock_path).expect("primary acquires lock");
         // While primary holds lock before publishing `.json`, another process cannot hijack.
         assert!(bind_instance_listener(&prof).is_none());
@@ -718,7 +661,7 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&rendezvous_dir).unwrap();
 
-        let prof = ProfileIdentity::from_parent_and_rendezvous_dir(&parent, "dev", &rendezvous_dir);
+        let prof = ProfileIdentity::from_profile_dir(&parent, "dev", &rendezvous_dir);
         {
             let _unstarted_lock =
                 acquire_instance_lock(&prof.lock_path).expect("primary acquires lock");

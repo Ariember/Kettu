@@ -89,6 +89,7 @@ class ServiceError extends Error {
   }
 }
 
+declare const __KETTU_GPUI_PACKAGED__: boolean
 declare const __KETTU_GPUI_WEB_DEV_ROOT__: string | null
 
 function appData(): string {
@@ -112,8 +113,11 @@ interface ProfileLock {
 }
 
 async function lockProfile(): Promise<{ dir: string; lock: ProfileLock }> {
-  // The override names a parent, never a profile. Do not follow a redirected profile leaf.
-  const parent = process.env.KETTU_GPUI_DATA_DIR ?? appData()
+  // Keep the installed profile in place. Match window_bounds.rs without exporting
+  // the source build's default to agents or terminals that launch another desktop.
+  const packaged = typeof __KETTU_GPUI_PACKAGED__ !== 'undefined' && __KETTU_GPUI_PACKAGED__
+  const parent =
+    process.env.KETTU_GPUI_DATA_DIR ?? (packaged ? appData() : join(appData(), 'Kettu Source'))
   if (!isAbsolutePath(parent, process.platform)) throw new ServiceError('host_start_failed')
   const dir = join(await canonical(resolve(parent)), 'Kettu GPUI Dev')
   const reserved = [join(appData(), 'Kettu'), join(appData(), 'Kettu Dev')]

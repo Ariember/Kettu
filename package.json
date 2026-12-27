@@ -16,9 +16,9 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "dev": "cd native/desktop && cargo run --locked -- --live",
-    "desktop": "cd native/desktop && cargo run --release --locked -- --live",
-    "dev:gpui": "cd native/desktop && cargo run --locked --",
+    "dev": "cd native/desktop && cargo run --locked --config dev-runner.toml -- --live",
+    "desktop": "cd native/desktop && cargo run --release --locked --config dev-runner.toml -- --live",
+    "dev:gpui": "cd native/desktop && cargo run --locked --config dev-runner.toml --",
     "build:gpui": "cd native/desktop && cargo build --release --locked",
     "package:gpui": "cd native/desktop && cargo build --release --locked --features bundled-host && node package.mjs",
     "test:gpui": "cd native/desktop && cargo test --locked && node preview/verify.mjs",

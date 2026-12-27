@@ -712,12 +712,14 @@ fn main() -> ExitCode {
         let capturing = false;
         matches!(options.scene, Scene::Local | Scene::Live) && !capturing
     };
+    let profile_dir = window_bounds::persistence_allowed(single_instance_eligible, false, false)
+        .then(window_bounds::resolve_profile_dir)
+        .flatten();
     let mut _instance_guard = None;
     let mut launch_rx = None;
     let mut open_url_tx = None;
-    if single_instance_eligible
-        && let Some(profile) = deep_links::instance::ProfileIdentity::for_live_launch()
-    {
+    if let Some(dir) = profile_dir.as_deref() {
+        let profile = deep_links::instance::ProfileIdentity::for_live_launch(dir);
         let initial_urls: Vec<String> = initial_deep_link.iter().cloned().collect();
         if deep_links::instance::try_forward_to_existing(
             &profile,
@@ -732,9 +734,7 @@ fn main() -> ExitCode {
         open_url_tx = Some(tx);
         launch_rx = Some(rx);
     }
-    let state_path = window_bounds::persistence_allowed(single_instance_eligible, false, false)
-        .then(window_bounds::resolve_window_state_path)
-        .flatten();
+    let state_path = profile_dir.map(|dir| dir.join(window_bounds::WINDOW_STATE_FILE));
     if options.scene == Scene::Local
         && state_path
             .as_deref()

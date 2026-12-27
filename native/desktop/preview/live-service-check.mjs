@@ -164,6 +164,26 @@ async function check() {
       assert.equal(message, 'ready')
       step = 'profile lock'
       await assert.rejects(start, { code: 'profile_busy' })
+      if (process.platform === 'win32') {
+        step = 'source build alongside the installed profile'
+        const appData = process.env.APPDATA
+        process.env.APPDATA = root
+        delete process.env.KETTU_GPUI_DATA_DIR
+        try {
+          const source = await start()
+          try {
+            assert.deepEqual(await source.port.request('projects.list', undefined), [])
+            await stat(join(root, 'Kettu Source', 'Kettu GPUI Dev', 'gpui-lock.sqlite'))
+          } finally {
+            await source.close()
+          }
+        } finally {
+          process.env.KETTU_GPUI_DATA_DIR = root
+          if (appData === undefined) delete process.env.APPDATA
+          else process.env.APPDATA = appData
+        }
+        await assert.rejects(start, { code: 'profile_busy' })
+      }
     } finally {
       child.kill('SIGKILL')
       await exited
