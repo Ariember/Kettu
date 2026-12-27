@@ -26,6 +26,7 @@ impl Workbench {
         let t = self.theme;
         let state = &self.live_market.servers;
         let busy = state.is_mutating();
+        let loading = state.is_loading();
 
         let mut wrap = col().w_full().gap(px(14.)).child(
             row()
@@ -53,16 +54,17 @@ impl Workbench {
                 .child(
                     button_base(
                         "srv-term-refresh",
-                        t.tr("Refresh", "刷新"),
+                        if loading { t.tr("Refreshing…", "刷新中…") } else { t.tr("Refresh", "刷新") },
                         Some("RefreshIcon"),
                         BtnVariant::Secondary,
                         BtnSize::Sm,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .when(loading || busy, |b| b.opacity(0.5).cursor_default().tab_stop(false))
+                    .when(!loading && !busy, |b| b.on_click(cx.listener(|this, _, _, cx| {
                         this.request_server_terminal_list(cx);
                         cx.notify();
-                    })),
+                    }))),
                 ),
         );
 

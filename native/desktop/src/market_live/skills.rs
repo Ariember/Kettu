@@ -21,6 +21,7 @@ use self::model::{
 };
 
 pub(super) const INITIAL_INSTALLED_VISIBLE: usize = 100;
+pub(super) const GROUP_SKILLS_FROM: usize = 12;
 pub(super) const INITIAL_FILES_VISIBLE: usize = 80;
 pub(super) const INITIAL_DIALOG_ITEMS_VISIBLE: usize = 24;
 
@@ -46,7 +47,6 @@ pub(crate) struct State {
     pub(super) local_preview_visible: usize,
     pub(super) github_items_visible: usize,
     pub(super) group_by: SkillGroupBy,
-    pub(super) saved_group_by: SkillGroupBy,
     pub(super) unused_only: bool,
     pub(super) group_overrides: BTreeMap<String, bool>,
 
@@ -54,6 +54,7 @@ pub(crate) struct State {
     pub(super) undo_banner: Option<UndoBanner>,
 
     pub(super) scroll: ScrollHandle,
+    pub(super) detail_scroll: ScrollHandle,
     pub(super) search_input: Option<Entity<InputState>>,
     pub(super) _search_sub: Option<Subscription>,
     pub(super) github_input: Option<Entity<InputState>>,
@@ -65,6 +66,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn grouping(&self, count: usize) -> SkillGroupBy {
+        if self.unused_only || count < GROUP_SKILLS_FROM {
+            SkillGroupBy::None
+        } else {
+            self.group_by
+        }
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -80,7 +89,7 @@ impl State {
             || self
                 .pending
                 .values()
-                .any(|kind| matches!(kind, PendingKind::Detail(_)))
+                .any(|kind| matches!(kind, PendingKind::Detail(target) if self.active_detail.as_ref() == Some(target)))
     }
 
     pub(super) fn is_detail_chunk_loading(&self) -> bool {
@@ -88,7 +97,7 @@ impl State {
             || self
                 .pending
                 .values()
-                .any(|kind| matches!(kind, PendingKind::DetailChunk(_)))
+                .any(|kind| matches!(kind, PendingKind::DetailChunk(target) if self.active_detail.as_ref() == Some(target)))
     }
 
     pub(super) fn is_skill_busy(&self, skill_id: &str) -> bool {
@@ -143,6 +152,7 @@ impl State {
         self.detail_error = None;
         self.detail_files_expanded = false;
         self.detail_files_visible = INITIAL_FILES_VISIBLE;
+        self.unused_only = false;
         self.dialog = None;
     }
 
@@ -160,6 +170,20 @@ mod tests {
     use super::*;
     use crate::ui::Theme;
     use serde_json::json;
+
+    #[test]
+    fn small_and_unused_lists_keep_the_chosen_grouping_for_the_full_list() {
+        let mut state = State {
+            group_by: SkillGroupBy::Publisher,
+            ..Default::default()
+        };
+        assert_eq!(state.grouping(11), SkillGroupBy::None);
+        assert_eq!(state.grouping(12), SkillGroupBy::Publisher);
+        state.unused_only = true;
+        assert_eq!(state.grouping(12), SkillGroupBy::None);
+        state.unused_only = false;
+        assert_eq!(state.grouping(12), SkillGroupBy::Publisher);
+    }
 
     #[test]
     fn pending_tokens_match_exact_row_and_token() {

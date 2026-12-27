@@ -26,7 +26,7 @@ use super::model::{
     format_bytes, format_relative_days, format_who_can_use, skill_matches_query, skill_tile_brand,
     use_group_dot_token, use_group_label, use_group_order,
 };
-use super::{INITIAL_FILES_VISIBLE, INITIAL_INSTALLED_VISIBLE};
+use super::{GROUP_SKILLS_FROM, INITIAL_FILES_VISIBLE, INITIAL_INSTALLED_VISIBLE};
 
 struct SkillBucket<'a> {
     id: String,
@@ -53,8 +53,13 @@ impl Workbench {
         }
 
         let t = self.theme;
-        let narrow = window.viewport_size().width <= px(820.);
-        let scroll = self.live_market.skills.scroll.clone();
+        let width = self.market_sheet_width(window);
+        let narrow = width <= 820.;
+        let scroll = if self.live_market.skills.active_detail.is_some() {
+            self.live_market.skills.detail_scroll.clone()
+        } else {
+            self.live_market.skills.scroll.clone()
+        };
 
         let body = if self.live_market.skills.active_detail.is_some() {
             self.render_skills_detail_page(narrow, cx)
@@ -78,16 +83,7 @@ impl Workbench {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .px(px(if narrow { 16. } else { 28. }))
-                    .py(px(if narrow { 16. } else { 22. }))
-                    .child(
-                        col()
-                            .w_full()
-                            .max_w(px(1020.))
-                            .mx_auto()
-                            .gap(px(18.))
-                            .child(body),
-                    ),
+                    .child(self.market_sheet_column(width).child(body)),
             )
             .child(scrollbar("market-skills-scrollbar", &scroll, t))
             .when_some(dialog_overlay, |el, overlay| el.child(overlay))
@@ -131,10 +127,13 @@ impl Workbench {
                 .gap(px(12.))
                 .child(
                     col()
-                        .gap(px(3.))
+                        .flex_1()
+                        .min_w(px(220.))
+                        .max_w_full()
+                        .gap(px(4.))
                         .child(
                             div()
-                                .text_size(px(21.))
+                                .text_size(px(24. * t.ui_scale()))
                                 .font_weight(text_medium(title_text))
                                 .text_color(t.c("shell-strong"))
                                 .child(title_text),
@@ -148,6 +147,7 @@ impl Workbench {
                 )
                 .child(
                     row()
+                        .max_w_full()
                         .flex_wrap()
                         .gap(px(8.))
                         .when(can_edit, |r| {
@@ -324,6 +324,9 @@ impl Workbench {
         }
 
         let Some(snap) = snapshot else {
+            if self.live_market.skills.error.is_some() {
+                return page;
+            }
             return page.child(
                 card_surface(t)
                     .w_full()
@@ -465,9 +468,8 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             let st = &mut this.live_market.skills;
-                            st.saved_group_by = st.group_by;
                             st.unused_only = true;
-                            st.group_by = SkillGroupBy::None;
+                            st.installed_visible_limit = INITIAL_INSTALLED_VISIBLE;
                             cx.notify();
                         })),
                     ),
@@ -476,6 +478,9 @@ impl Workbench {
 
         // Installed skills list / grouped buckets
         page = page.child(self.render_installed_skills_section(&snap, &query, now, narrow, cx));
+        if unused_only {
+            return page;
+        }
 
         // Recent 7-day updates with Roll back
         if !snap.recent_updates.is_empty() {
@@ -529,17 +534,17 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let group_by = self.live_market.skills.group_by;
-        let unused_only = self.live_market.skills.unused_only;
-        let active_pub = self.live_market.skills.publisher_filter.clone();
-
-        let mut publishers: Vec<String> = Vec::new();
-        for s in &snap.installed {
-            if !publishers.iter().any(|p| p == &s.publisher) {
-                publishers.push(s.publisher.clone());
-            }
-        }
-        publishers.sort();
+        let skills = &self.live_market.skills;
+        let group_by = skills.grouping(snap.installed.len());
+        let active_pub = skills.publisher_filter.as_deref();
+        let mut publishers: Vec<_> = snap
+            .installed
+            .iter()
+            .map(|skill| skill.publisher.as_str())
+            .filter(|publisher| !publisher.is_empty())
+            .collect();
+        publishers.sort_unstable();
+        publishers.dedup();
 
         let mut bar = col().w_full().gap(px(8.));
 
@@ -556,64 +561,46 @@ impl Workbench {
                     t,
                 )));
 
-        if unused_only {
+        if skills.unused_only {
             top_row = top_row.child(
                 button_base(
                     "skills-exit-unused",
-                    t.tr("Not used in 30 days ×", "30 天未使用 ×"),
+                    t.tr("Show all skills", "显示全部技能"),
                     None,
                     BtnVariant::Secondary,
                     BtnSize::Sm,
                     t,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let st = &mut this.live_market.skills;
-                    st.unused_only = false;
-                    st.group_by = match st.saved_group_by {
-                        SkillGroupBy::None => SkillGroupBy::Use,
-                        other => other,
-                    };
+                    this.live_market.skills.unused_only = false;
                     cx.notify();
                 })),
             );
-        }
-
-        // Group by switcher
-        let mut group_bar = row().gap(px(4.));
-        for mode in [
-            SkillGroupBy::None,
-            SkillGroupBy::Use,
-            SkillGroupBy::Publisher,
-        ] {
-            let active = !unused_only && group_by == mode;
-            group_bar = group_bar.child(
-                button_base(
-                    SharedString::from(format!("skills-group-{mode:?}")),
-                    mode.label(t),
-                    None,
-                    if active {
-                        BtnVariant::Secondary
-                    } else {
-                        BtnVariant::Ghost
-                    },
-                    BtnSize::Xs,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let st = &mut this.live_market.skills;
-                    st.unused_only = false;
-                    st.group_by = mode;
-                    st.saved_group_by = mode;
-                    st.group_overrides.clear();
+        } else if snap.installed.len() >= GROUP_SKILLS_FROM {
+            top_row = top_row.child(crate::settings::controls::segmented_small(
+                t,
+                "skills-group",
+                group_by,
+                &[
+                    SkillGroupBy::None,
+                    SkillGroupBy::Use,
+                    SkillGroupBy::Publisher,
+                ]
+                .map(|mode| (mode, mode.label(t))),
+                cx,
+                |this, mode, _, cx| {
+                    let skills = &mut this.live_market.skills;
+                    skills.group_by = mode;
+                    skills.group_overrides.clear();
+                    skills.installed_visible_limit = INITIAL_INSTALLED_VISIBLE;
                     cx.notify();
-                })),
-            );
+                },
+            ));
         }
-        top_row = top_row.child(group_bar);
         bar = bar.child(top_row);
 
         // Publisher filter chips when there are multiple publishers
-        if publishers.len() > 1 {
+        if publishers.len() > 1 || active_pub.is_some() {
             let expanded = self.live_market.skills.publishers_expanded;
             let total_pubs = publishers.len();
             let shown_pubs = if expanded {
@@ -636,16 +623,23 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.live_market.skills.publisher_filter = None;
+                    this.live_market.skills.installed_visible_limit = INITIAL_INSTALLED_VISIBLE;
                     cx.notify();
                 })),
             );
+            if let Some(selected) = active_pub
+                && let Some(index) = publishers.iter().position(|name| *name == selected)
+                && index >= shown_pubs
+            {
+                publishers[..=index].rotate_right(1);
+            }
             for pub_name in publishers.into_iter().take(shown_pubs) {
-                let selected = active_pub.as_deref() == Some(pub_name.as_str());
-                let p_clone = pub_name.clone();
+                let selected = active_pub == Some(pub_name);
+                let publisher = pub_name.to_owned();
                 chips = chips.child(
                     button_base(
                         SharedString::from(format!("skills-pub-{pub_name}")),
-                        pub_name,
+                        "",
                         None,
                         if selected {
                             BtnVariant::Secondary
@@ -655,8 +649,14 @@ impl Workbench {
                         BtnSize::Xs,
                         t,
                     )
+                    .aria_label(publisher.clone())
+                    .aria_selected(selected)
+                    .max_w_full()
+                    .child(div().min_w_0().truncate().child(publisher.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.live_market.skills.publisher_filter = Some(p_clone.clone());
+                        this.live_market.skills.publisher_filter =
+                            (!selected).then(|| publisher.clone());
+                        this.live_market.skills.installed_visible_limit = INITIAL_INSTALLED_VISIBLE;
                         cx.notify();
                     })),
                 );
@@ -702,7 +702,7 @@ impl Workbench {
         let t = self.theme;
         let unused_only = self.live_market.skills.unused_only;
         let active_pub = self.live_market.skills.publisher_filter.as_deref();
-        let group_by = self.live_market.skills.group_by;
+        let group_by = self.live_market.skills.grouping(snap.installed.len());
 
         if snap.installed.is_empty() {
             return card_surface(t)
@@ -746,9 +746,17 @@ impl Workbench {
             .collect();
 
         filtered.sort_by(|a, b| {
-            b.on.cmp(&a.on)
-                .then_with(|| b.usage.last_used_at.cmp(&a.usage.last_used_at))
-                .then_with(|| a.title.cmp(&b.title))
+            if unused_only {
+                a.usage
+                    .last_used_at
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.usage.last_used_at.unwrap_or(u64::MAX))
+                    .then_with(|| a.title.cmp(&b.title))
+            } else {
+                b.on.cmp(&a.on)
+                    .then_with(|| b.usage.last_used_at.cmp(&a.usage.last_used_at))
+                    .then_with(|| a.title.cmp(&b.title))
+            }
         });
 
         let mut section = col().w_full().gap(px(10.));
@@ -763,6 +771,8 @@ impl Workbench {
             section = section.child(
                 row()
                     .w_full()
+                    .flex_wrap()
+                    .gap(px(8.))
                     .justify_between()
                     .child(
                         div()
@@ -815,7 +825,7 @@ impl Workbench {
             );
         }
 
-        if unused_only || group_by == SkillGroupBy::None {
+        if group_by == SkillGroupBy::None {
             let limit = self
                 .live_market
                 .skills
@@ -895,30 +905,40 @@ impl Workbench {
                     .px(px(14.))
                     .py(px(10.))
                     .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.c("bg-hover")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = !open;
-                        this.live_market
-                            .skills
-                            .group_overrides
-                            .insert(bid.clone(), next);
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if open {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
-                        14.,
-                        t.c("shell-muted"),
-                    ))
+                    .when(query.is_empty(), |header| {
+                        header
+                            .role(gpui::Role::Button)
+                            .aria_label(bucket.label.clone())
+                            .aria_expanded(open)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.bg(t.c("bg-selected")))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.live_market
+                                    .skills
+                                    .group_overrides
+                                    .insert(bid.clone(), !open);
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                if open {
+                                    "ArrowDown01Icon"
+                                } else {
+                                    "ArrowRight01Icon"
+                                },
+                                14.,
+                                t.c("shell-muted"),
+                            ))
+                    })
                     .when_some(bucket.dot_token, |r, tok| {
                         r.child(div().size(px(8.)).rounded(px(999.)).bg(t.c(tok)))
                     })
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.))
                             .font_weight(text_medium(&bucket.label))
                             .text_color(t.c("shell-strong"))
@@ -1106,6 +1126,11 @@ impl Workbench {
                 "installed-skill-row-{}",
                 item.id
             )))
+            .role(gpui::Role::Button)
+            .aria_label(item.title.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(t.c("bg-selected")))
             .w_full()
             .px(px(14.))
             .py(px(10.))
@@ -1199,6 +1224,8 @@ impl Workbench {
         // Status + Inline action + Toggle switch
         let plugin_off = item.plugin_off;
         let mut right = row()
+            .max_w_full()
+            .flex_wrap()
             .gap(px(8.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(status_pill(t, status_text, status_tone));
@@ -1213,10 +1240,12 @@ impl Workbench {
                     BtnSize::Xs,
                     t,
                 )
-                .when(busy, |b| b.opacity(0.5))
+                .when(busy, |b| b.opacity(0.5).cursor_default().tab_stop(false))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.request_skills_sync_local(vec![(skill_id_sync.clone(), None)], cx);
+                    if !busy {
+                        this.request_skills_sync_local(vec![(skill_id_sync.clone(), None)], cx);
+                    }
                 })),
             );
         } else if has_update && can_edit && item.can_update {
@@ -1229,10 +1258,12 @@ impl Workbench {
                     BtnSize::Xs,
                     t,
                 )
-                .when(busy, |b| b.opacity(0.5))
+                .when(busy, |b| b.opacity(0.5).cursor_default().tab_stop(false))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.request_skills_update(skill_id_update.clone(), cx);
+                    if !busy {
+                        this.request_skills_update(skill_id_update.clone(), cx);
+                    }
                 })),
             );
         }
@@ -1804,7 +1835,8 @@ impl Workbench {
                 BtnSize::Sm,
                 t,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.focus.focus(window, cx);
                 this.live_market.skills.active_detail = None;
                 this.live_market.skills.parse_job = None;
                 this.live_market.skills.detail = None;

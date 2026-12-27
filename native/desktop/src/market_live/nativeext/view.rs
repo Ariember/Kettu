@@ -2,7 +2,7 @@
 //! Responsive across narrow and wide windows, light and dark themes, and EN / zh-CN copy.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, MouseButton, SharedString, Window, div, px};
+use gpui::{AnyElement, Div, SharedString, Window, div, px};
 
 use crate::Workbench;
 use crate::catalog::data::TileBrand;
@@ -11,7 +11,8 @@ use crate::catalog::widgets::{
     kettu_input, status_pill, text_medium, toggle_switch, verified_badge,
 };
 use crate::host::live as host_live;
-use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
+use crate::market_live::ExtensionPanel;
+use crate::ui::{Theme, col, icon, row, scrollbar, test_target};
 
 use super::{
     BusyAction, NativeExtOverview, OwnHarnessFilter, WireAgentOwnPluginDetail,
@@ -33,8 +34,18 @@ fn run_status_copy(
     local_available: bool,
     t: Theme,
 ) -> (&'static str, PillTone) {
-    if !local_available || plugin.install_state != "installed" {
-        return (t.tr("Not installed", "未安装"), PillTone::Neutral);
+    if !local_available {
+        return (
+            t.tr("Manage on this computer", "仅限本机管理"),
+            PillTone::Neutral,
+        );
+    }
+    match plugin.install_state.as_str() {
+        "installed" => {}
+        "downloading" => return (t.tr("Downloading…", "下载中…"), PillTone::Info),
+        "verifying" => return (t.tr("Verifying…", "校验中…"), PillTone::Info),
+        "error" => return (t.tr("Installation failed", "安装失败"), PillTone::Bad),
+        _ => return (t.tr("Not installed", "未安装"), PillTone::Neutral),
     }
     if plugin.recall.as_ref().is_some_and(|r| r.stopped) {
         return (t.tr("Recalled", "已召回"), PillTone::Bad);
@@ -236,6 +247,18 @@ fn matches_query(haystack: &str, needle: &str) -> bool {
     needle.is_empty() || haystack.to_lowercase().contains(needle)
 }
 
+fn native_matches_query(plugin: &WireNativePlugin, needle: &str) -> bool {
+    [
+        &plugin.title,
+        &plugin.summary,
+        &plugin.id,
+        &plugin.publisher,
+        &plugin.platform_label,
+    ]
+    .iter()
+    .any(|text| matches_query(text, needle))
+}
+
 impl Workbench {
     pub(super) fn render_nativeext_root(
         &mut self,
@@ -243,14 +266,16 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let viewport_w = window.viewport_size().width.as_f32();
-        let narrow = viewport_w < 820.;
-        let side_pad = if viewport_w >= 680. { 28. } else { 14. };
-        let max_w = 960.;
-        let scroll_handle = self.live_market.nativeext.scroll.clone();
+        let width = self.market_sheet_width(window);
+        let narrow = width <= 820.;
+        let detail = self.live_market.nativeext.selected_plugin_id.clone();
+        let scroll_handle = if detail.is_some() {
+            self.live_market.nativeext.detail_scroll.clone()
+        } else {
+            self.live_market.nativeext.scroll.clone()
+        };
 
-        let body = if let Some(selected_id) = self.live_market.nativeext.selected_plugin_id.clone()
-        {
+        let body = if let Some(selected_id) = detail {
             self.render_nativeext_plugin_home(&selected_id, narrow, cx)
         } else {
             self.render_nativeext_overview(narrow, window, cx)
@@ -269,22 +294,7 @@ impl Workbench {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&scroll_handle)
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(side_pad))
-                            .pr(px(side_pad + SCROLLBAR_WIDTH))
-                            .pt(px(24.))
-                            .pb(px(56.))
-                            .child(
-                                col()
-                                    .w_full()
-                                    .max_w(px(max_w))
-                                    .mx_auto()
-                                    .gap(px(18.))
-                                    .child(body),
-                            ),
-                    ),
+                    .child(self.market_sheet_column(width).child(body)),
             )
             .child(scrollbar("market-nativeext-scrollbar", &scroll_handle, t))
             .when_some(modal, |el, dialog| el.child(dialog))
@@ -319,6 +329,7 @@ impl Workbench {
                 col()
                     .flex_1()
                     .min_w(px(220.))
+                    .max_w_full()
                     .gap(px(4.))
                     .child(
                         div()
@@ -342,6 +353,7 @@ impl Workbench {
             )
             .child(
                 row()
+                    .max_w_full()
                     .flex_wrap()
                     .gap(px(8.))
                     .when(local_available, |el| {
@@ -358,6 +370,7 @@ impl Workbench {
                                 BtnSize::Sm,
                                 t,
                             )
+                            .when(checking_all, |b| b.opacity(0.55).cursor_default().tab_stop(false))
                             .when(!checking_all, |btn| {
                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                     this.request_nativeext_check_updates(None, cx);
@@ -375,9 +388,12 @@ impl Workbench {
                             BtnSize::Sm,
                             t,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_market_nativeext(true, cx);
-                        })),
+                        .when(overview_loading, |b| b.opacity(0.55).cursor_default().tab_stop(false))
+                        .when(!overview_loading, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_market_nativeext(true, cx);
+                            }))
+                        }),
                     ),
             );
 
@@ -398,32 +414,21 @@ impl Workbench {
                         t,
                     )),
             )
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(self.render_harness_chip(
-                        "nativeext-filter-all",
-                        t.tr("All", "全部"),
-                        OwnHarnessFilter::All,
-                        harness_filter == OwnHarnessFilter::All,
-                        cx,
-                    ))
-                    .child(self.render_harness_chip(
-                        "nativeext-filter-claude",
-                        "Claude Code",
-                        OwnHarnessFilter::ClaudeCode,
-                        harness_filter == OwnHarnessFilter::ClaudeCode,
-                        cx,
-                    ))
-                    .child(self.render_harness_chip(
-                        "nativeext-filter-codex",
-                        "Codex",
-                        OwnHarnessFilter::Codex,
-                        harness_filter == OwnHarnessFilter::Codex,
-                        cx,
-                    )),
-            );
+            .child(crate::settings::controls::segmented_small(
+                t,
+                "nativeext-harness",
+                harness_filter,
+                &[
+                    (OwnHarnessFilter::All, t.tr("All", "全部")),
+                    (OwnHarnessFilter::ClaudeCode, "Claude Code"),
+                    (OwnHarnessFilter::Codex, "Codex"),
+                ],
+                cx,
+                |this, value, _, cx| {
+                    this.live_market.nativeext.harness_filter = value;
+                    cx.notify();
+                },
+            ));
 
         let mut content = col().w_full().gap(px(18.)).child(header).child(filter_bar);
 
@@ -519,48 +524,6 @@ impl Workbench {
         content
     }
 
-    fn render_harness_chip(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        value: OwnHarnessFilter,
-        active: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let t = self.theme;
-        row()
-            .id(id)
-            .role(gpui::Role::Button)
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(999.))
-            .cursor_pointer()
-            .bg(if active {
-                t.c("control-on-tint")
-            } else {
-                t.c("shell-card")
-            })
-            .border_1()
-            .border_color(if active {
-                t.c("control-on")
-            } else {
-                t.c("border-default")
-            })
-            .text_size(px(12.))
-            .font_weight(text_medium(label))
-            .text_color(if active {
-                t.c("control-on")
-            } else {
-                t.c("shell-muted")
-            })
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.live_market.nativeext.harness_filter = value;
-                cx.notify();
-            }))
-            .child(label)
-    }
-
     pub(crate) fn native_market_matches(
         &self,
         query: &str,
@@ -580,12 +543,10 @@ impl Workbench {
             .iter()
             .filter(|p| {
                 (if installed {
-                    p.install_state != "not-installed"
+                    p.install_state == "installed"
                 } else {
-                    !p.on_demand && (query.is_empty() || p.install_state == "not-installed")
-                }) && [&p.title, &p.summary, &p.id, &p.platform_label]
-                    .iter()
-                    .any(|value| matches_query(value, query))
+                    !p.on_demand && (query.is_empty() || p.install_state != "installed")
+                }) && native_matches_query(p, query)
             })
             .collect::<Vec<_>>();
         if plugins.is_empty() {
@@ -613,12 +574,7 @@ impl Workbench {
         let filtered: Vec<&WireNativePlugin> = ov
             .native_plugins
             .iter()
-            .filter(|p| {
-                matches_query(&p.title, query)
-                    || matches_query(&p.id, query)
-                    || matches_query(&p.summary, query)
-                    || matches_query(&p.platform_label, query)
-            })
+            .filter(|p| native_matches_query(p, query))
             .collect();
 
         let installed_count = self.market_nativeext_installed_count();
@@ -728,8 +684,8 @@ impl Workbench {
         let plugin_id = plugin.id.clone();
         let open_id = plugin.id.clone();
         let installed = plugin.install_state == "installed";
-        let installing =
-            plugin.install_state == "downloading" || plugin.install_state == "verifying";
+        let installing = matches!(plugin.install_state.as_str(), "downloading" | "verifying")
+            || self.live_market.nativeext.busy_action_for(&plugin.id) == Some(BusyAction::Install);
         let busy = self.live_market.nativeext.is_plugin_busy(&plugin.id);
         let (status_text, status_tone) = run_status_copy(plugin, true, t);
         let ver_str = plugin
@@ -744,7 +700,7 @@ impl Workbench {
                 .flex_none()
                 .items_center()
                 .gap(px(10.))
-                .when(plugin.update_available, |el| {
+                .when(plugin.update_available && !narrow, |el| {
                     el.child(status_pill(t, t.tr("Update", "可更新"), PillTone::Accent))
                 })
                 .when(!plugin.on_demand, |el| {
@@ -755,7 +711,23 @@ impl Workbench {
                             t,
                         )
                         .when(!busy, |sw| {
-                            sw.on_click(cx.listener(move |this, _, _, cx| {
+                            sw.on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if next_enabled
+                                    && this.live_market.extension_panel.is_none()
+                                    && this
+                                        .live_market
+                                        .nativeext
+                                        .find_plugin(&toggle_id)
+                                        .and_then(|p| p.recall.as_ref())
+                                        .is_some_and(|r| r.stopped)
+                                {
+                                    this.open_market_nativeext_plugin(
+                                        toggle_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 this.request_nativeext_set_enabled(
                                     toggle_id.clone(),
                                     next_enabled,
@@ -775,6 +747,12 @@ impl Workbench {
                     ))
                 })
                 .child(icon("ArrowRight01Icon", 15., t.c("shell-faint")))
+        } else if !plugin.compatible {
+            row().child(status_pill(
+                t,
+                t.tr("Unavailable", "不可用"),
+                PillTone::Neutral,
+            ))
         } else {
             let install_id = plugin.id.clone();
             let install_lbl = if installing {
@@ -784,18 +762,20 @@ impl Workbench {
                     .is_some_and(|p| p.stage == "verifying")
                 {
                     t.tr("Verifying…", "校验中…").to_owned()
-                } else {
-                    let pct = plugin.install_progress.as_ref().map_or(0, |p| p.percent);
+                } else if let Some(progress) = &plugin.install_progress {
+                    let pct = progress.percent;
                     if t.zh {
                         format!("下载中… {pct}%")
                     } else {
                         format!("Downloading… {pct}%")
                     }
+                } else {
+                    t.tr("Installing…", "安装中…").to_owned()
                 }
             } else {
                 t.tr("Install", "安装").to_owned()
             };
-            row()
+            test_target(row(), &format!("market-native-install-{plugin_id}"))
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
@@ -808,9 +788,15 @@ impl Workbench {
                         BtnSize::Sm,
                         t,
                     )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(busy || installing, |btn| {
+                        btn.opacity(0.55).cursor_default().tab_stop(false)
+                    })
                     .when(!busy && !installing, |btn| {
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                        btn.on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if this.live_market.extension_panel != Some(ExtensionPanel::Native) {
+                                this.open_market_nativeext_plugin(install_id.clone(), window, cx);
+                            }
                             this.live_market.nativeext.install_dialog_plugin_id =
                                 Some(install_id.clone());
                             cx.notify();
@@ -820,8 +806,13 @@ impl Workbench {
                 .child(icon("ArrowRight01Icon", 15., t.c("shell-faint")))
         };
 
-        row()
+        test_target(row(), &format!("market-native-row-{plugin_id}"))
             .id(SharedString::from(format!("nativeext-row-{plugin_id}")))
+            .role(gpui::Role::Button)
+            .aria_label(plugin.title.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(t.c("bg-selected")))
             .w_full()
             .min_h(px(64.))
             .px(px(14.))
@@ -1052,6 +1043,7 @@ impl Workbench {
                 row()
                     .id("nativeext-home-back")
                     .role(gpui::Role::Button)
+                    .aria_label(t.tr("Native & agent plugins", "原生扩展与智能体插件"))
                     .h(px(28.))
                     .px(px(8.))
                     .ml(px(-6.))
@@ -1061,23 +1053,24 @@ impl Workbench {
                     .hover(|s| s.bg(t.c("bg-hover")))
                     .text_size(px(13.))
                     .text_color(t.c("shell-muted"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_market.nativeext.selected_plugin_id = None;
-                        this.live_market.nativeext.detail_plugin = None;
-                        this.live_market.nativeext.detail_error = None;
-                        this.live_market.nativeext.action_error = None;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_market_nativeext(window, cx);
                     }))
                     .child(icon("ArrowLeft01Icon", 15., t.c("shell-muted")))
-                    .child(t.tr("Installed · Plugins", "已安装 · 插件")),
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.bg(t.c("bg-selected")))
+                    .child(t.tr("Native & agent plugins", "原生扩展与智能体插件")),
             );
 
+        let back_bar = self.live_market.nativeext.from_overview.then_some(back_bar);
         let Some(plugin) = self.live_market.nativeext.find_plugin(plugin_id).cloned() else {
             let loading = self.live_market.nativeext.detail_loading
                 || self.live_market.nativeext.overview_loading;
             let detail_err = self.live_market.nativeext.detail_error.clone();
             let missing = self.live_market.nativeext.detail_missing;
-            return col().w_full().gap(px(16.)).child(back_bar).child(
+            return col().w_full().gap(px(16.)).children(back_bar).child(
                 card_surface(t).p(px(20.)).child(
                     div()
                         .text_size(px(13.))
@@ -1131,6 +1124,7 @@ impl Workbench {
                 row()
                     .flex_1()
                     .min_w(px(240.))
+                    .max_w_full()
                     .items_start()
                     .gap(px(14.))
                     .child(item_tile(tile_for_native_plugin(&plugin), true, t))
@@ -1210,11 +1204,16 @@ impl Workbench {
                             }),
                     ),
             )
-            .child(header_actions);
+            .child(header_actions.max_w_full());
 
-        let mut page = col().w_full().gap(px(16.)).child(back_bar).child(hero);
+        let mut page = col().w_full().gap(px(16.)).children(back_bar).child(hero);
 
-        if let Some(err_code) = self.live_market.nativeext.action_error.as_deref() {
+        let state = &self.live_market.nativeext;
+        if let Some(err_code) = state
+            .action_error
+            .as_deref()
+            .or(state.detail_error.as_deref())
+        {
             page = page.child(
                 row()
                     .w_full()
@@ -1586,9 +1585,16 @@ impl Workbench {
         }
         let busy_action = self.live_market.nativeext.busy_action_for(&plugin.id);
         let install_busy = installing || busy_action == Some(BusyAction::Install);
+        if !installed && !plugin.compatible {
+            return row().child(status_pill(
+                t,
+                t.tr("Unavailable", "不可用"),
+                PillTone::Neutral,
+            ));
+        }
         if !installed {
             let pid = plugin.id.clone();
-            return row().child(
+            return test_target(row(), "market-native-home-install").child(
                 button_base(
                     "nativeext-home-install",
                     if install_busy {
@@ -1601,6 +1607,9 @@ impl Workbench {
                     BtnSize::Md,
                     t,
                 )
+                .when(busy || installing, |btn| {
+                    btn.opacity(0.55).cursor_default().tab_stop(false)
+                })
                 .when(!busy && !installing, |btn| {
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         this.live_market.nativeext.install_dialog_plugin_id = Some(pid.clone());

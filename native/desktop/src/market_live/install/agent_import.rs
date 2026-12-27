@@ -7,9 +7,7 @@
 use std::collections::BTreeSet;
 
 use gpui::prelude::*;
-use gpui::{
-    Context, Div, FontWeight, MouseButton, ScrollHandle, SharedString, Stateful, Window, div, px,
-};
+use gpui::{Context, Div, FontWeight, ScrollHandle, SharedString, Stateful, Window, div, px};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,8 +16,7 @@ use crate::{
     catalog::{
         InstalledFilter, MarketSpace,
         widgets::{
-            BtnSize, BtnVariant, PillTone, button_base, card_surface, float_shadow, status_pill,
-            text_medium,
+            BtnSize, BtnVariant, PillTone, button_base, card_surface, status_pill, text_medium,
         },
     },
     market_live::market_error_label,
@@ -373,7 +370,7 @@ impl Workbench {
             return None;
         }
         let t = self.theme;
-        let narrow = window.viewport_size().width <= px(760.);
+        let narrow = self.market_sheet_width(window) <= 760.;
         let scanning = self.live_market.install.agent_import.scan_pending.is_some();
         let applying = self
             .live_market
@@ -388,6 +385,7 @@ impl Workbench {
 
         let header = row()
             .w_full()
+            .flex_none()
             .justify_between()
             .items_start()
             .gap(px(10.))
@@ -425,6 +423,7 @@ impl Workbench {
                     BtnSize::Xs,
                     t,
                 )
+                .aria_label(t.tr("Close", "关闭"))
                 .when(busy, |b| b.opacity(0.5))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.close_market_add_wizard(cx);
@@ -967,7 +966,6 @@ impl Workbench {
         let card = card_surface(t)
             .w(px(if narrow { 460. } else { 600. }))
             .max_w_full()
-            .max_h(px(660.))
             .p(px(18.))
             .gap(px(12.))
             .flex()
@@ -977,12 +975,12 @@ impl Workbench {
             .child(
                 div()
                     .relative()
-                    .flex_1()
-                    .min_h(px(140.))
+                    .min_h_0()
                     .overflow_hidden()
                     .child(
                         div()
                             .id("market-agent-import-scroll")
+                            .max_h(px(450.))
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
@@ -991,32 +989,17 @@ impl Workbench {
                     )
                     .child(scrollbar("market-agent-import-scrollbar", &scroll, t)),
             )
-            .child(footer);
+            .child(footer.flex_none());
 
-        Some(
-            div()
-                .id("market-agent-import-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(t
-                    .c("shell-strong")
-                    .opacity(if t.dark { 0.56 } else { 0.34 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(16.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_market_add_wizard(cx);
-                }))
-                .child(
-                    card.id("market-agent-import-card")
-                        .shadow(float_shadow(t))
-                        .border_color(t.c("border-default"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation()),
-                ),
-        )
+        Some(super::install_dialog(
+            t,
+            "market-agent-import-backdrop",
+            "market-agent-import-card",
+            t.tr("Import from your agents", "从你的智能体导入"),
+            card,
+            Self::close_market_add_wizard,
+            cx,
+        ))
     }
 }
 

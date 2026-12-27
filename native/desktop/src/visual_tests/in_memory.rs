@@ -6,6 +6,7 @@ mod composer_parity;
 mod header;
 mod history;
 mod layout;
+mod market_parity;
 mod onboarding;
 mod outline;
 mod pages;

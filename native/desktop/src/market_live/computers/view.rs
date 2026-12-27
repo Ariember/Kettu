@@ -21,6 +21,9 @@ use super::model::{
 const MIN_COMPARE_COMPUTERS: usize = 2;
 const MAX_COMPARE_COMPUTERS: usize = 4;
 const RAIL_PICKER_FILTER_THRESHOLD: usize = 9;
+const ITEM_COLUMN: f32 = 180.;
+const COMPUTER_COLUMN: f32 = 116.;
+const COLUMN_GAP: f32 = 8.;
 
 pub(super) fn tile_for_thing(brand: Option<&str>, key: &str, kind: &str) -> TileBrand {
     let probe = brand.unwrap_or(key).to_ascii_lowercase();
@@ -634,7 +637,38 @@ impl Workbench {
         }
 
         // 4. Side-by-side matrix table.
-        body = body.child(self.render_compare_matrix(ov, &selected_computers, cx));
+        let columns = window.use_keyed_state("market-compare-columns", cx, |_, _| {
+            gpui::ScrollHandle::new()
+        });
+        let columns = columns.read(cx).clone();
+        // Keep headers and row actions in a single horizontal scroll region.
+        let min_width =
+            ITEM_COLUMN + selected_computers.len() as f32 * (COMPUTER_COLUMN + COLUMN_GAP) + 26.;
+        body = body.child(
+            col()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .child(
+                    div()
+                        .id("market-compare-grid")
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&columns)
+                        .pb(px(SCROLLBAR_WIDTH))
+                        .child(
+                            self.render_compare_matrix(ov, &selected_computers, cx)
+                                .min_w(px(min_width)),
+                        ),
+                )
+                .child(crate::ui::horizontal_scrollbar(
+                    "market-compare-scrollbar",
+                    &columns,
+                    t,
+                )),
+        );
 
         // 5. On other computers, not on this computer.
         if !ov.on_other_computers.is_empty() {
@@ -655,7 +689,6 @@ impl Workbench {
             );
         }
 
-        let _ = window;
         body
     }
 
@@ -872,11 +905,11 @@ impl Workbench {
             .border_b_1()
             .border_color(t.c("border-subtle"))
             .items_center()
-            .gap(px(8.))
+            .gap(px(COLUMN_GAP))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(px(ITEM_COLUMN))
                     .text_size(px(12.))
                     .text_color(t.c("shell-muted"))
                     .child(header_label),
@@ -884,12 +917,14 @@ impl Workbench {
         for computer in selected_computers {
             head_row = head_row.child(
                 col()
-                    .w(px(116.))
+                    .w(px(COMPUTER_COLUMN))
                     .flex_none()
                     .items_center()
                     .gap(px(2.))
                     .child(
                         div()
+                            .max_w_full()
+                            .truncate()
                             .text_size(px(12.5))
                             .font_weight(text_medium(&computer.name))
                             .text_color(if computer.online {
@@ -1016,14 +1051,19 @@ impl Workbench {
             .w_full()
             .py(px(6.))
             .items_center()
-            .gap(px(8.))
+            .gap(px(COLUMN_GAP))
             .rounded(px(8.))
             .hover(|s| s.bg(t.c("bg-hover")))
             .child(
                 row()
                     .id(("cmp-row-open", row_seed))
+                    .role(gpui::Role::Button)
+                    .aria_label(mrow.name.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.bg(t.c("bg-selected")))
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(px(ITEM_COLUMN))
                     .px(px(6.))
                     .gap(px(8.))
                     .items_center()
@@ -1075,7 +1115,7 @@ impl Workbench {
                 .iter()
                 .find(|f| f.host_id == computer.id && f.key == mrow.key);
             let mut slot = row()
-                .w(px(116.))
+                .w(px(COMPUTER_COLUMN))
                 .flex_none()
                 .justify_center()
                 .items_center();

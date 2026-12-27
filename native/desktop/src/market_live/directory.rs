@@ -84,7 +84,8 @@ pub(crate) struct State {
     pub(crate) category: Option<String>,
     pub(crate) tier: Option<u8>,
     pub(crate) categories: BTreeSet<String>,
-    debounce: Option<Task<()>>,
+    search_origin: Option<MarketKindFilter>,
+    pub(super) debounce: Option<Task<()>>,
     translation_pending: Option<PendingSlot>,
     pub(crate) translation: Option<String>,
     pub(crate) translation_error: Option<String>,
@@ -116,6 +117,9 @@ impl State {
         self.original = false;
     }
     pub(crate) fn leave_filters(&mut self) {
+        // An explicit navigation supersedes the tab saved when search started.
+        self.search_origin = None;
+        self.debounce = None;
         self.publisher = None;
         self.category = None;
         self.categories.clear();
@@ -128,8 +132,24 @@ impl State {
         self.pending = None;
         self.seen.clear();
         self.error = None;
-        self.debounce = None;
         self.refresh = false;
+    }
+    fn search_kind(
+        &mut self,
+        space: MarketSpace,
+        current: MarketKindFilter,
+        searching: bool,
+    ) -> MarketKindFilter {
+        if !searching {
+            return self.search_origin.take().unwrap_or(current);
+        }
+        if self.search_origin.is_none() {
+            self.search_origin = Some(current);
+            if space != MarketSpace::Discover || self.publisher.is_some() {
+                return MarketKindFilter::All;
+            }
+        }
+        current
     }
     pub(super) fn refresh(&mut self) {
         self.clear_page();
@@ -203,6 +223,14 @@ impl Workbench {
             return;
         }
         let query = query.trim().to_owned();
+        let space = self.live_market.current_space();
+        let kind = self.live_market.current_discover_kind();
+        let kind = self
+            .live_market
+            .directory
+            .search_kind(space, kind, !query.is_empty());
+        self.live_market.discover_kind = Some(kind);
+        self.live_market.directory.debounce = None;
         self.live_market.search_pending = None;
         self.live_market.search_result = None;
         self.live_market.search_error = None;
@@ -211,6 +239,23 @@ impl Workbench {
         if query.is_empty() {
             return;
         }
+        self.live_market.sort_menu_open = false;
+        self.live_market.inbox_drawer_open = false;
+        self.catalog.add_menu_open = false;
+        if self.page == Page::Marketplace {
+            if self.is_market_views_open() {
+                self.clear_active_plugin_sidebar_page();
+                self.close_market_views(cx);
+            }
+            if self.is_market_servers_open() {
+                self.close_market_servers(cx);
+            }
+            match self.live_market.extension_panel.take() {
+                Some(super::ExtensionPanel::Skills) => self.close_market_skills(cx),
+                Some(super::ExtensionPanel::Computers) => self.close_market_computers(cx),
+                _ => {}
+            }
+        }
         let active = self.active;
         self.live_market.directory.debounce = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
@@ -218,8 +263,10 @@ impl Workbench {
                 .await;
             if let Some(view) = view.upgrade() {
                 view.update(cx, |this, cx| {
+                    this.live_market.directory.debounce = None;
                     if this.active == active
                         && this.page == Page::Marketplace
+                        && this.live_market.current_discover_kind() == kind
                         && this
                             .catalog
                             .inputs
@@ -227,12 +274,9 @@ impl Workbench {
                             .as_ref()
                             .is_some_and(|input| input.read(cx).value().trim() == query)
                     {
-                        this.request_live_market_search(
-                            query,
-                            this.live_market.current_discover_kind(),
-                            cx,
-                        );
+                        this.request_live_market_search(query, kind, cx);
                     }
+                    cx.notify();
                 });
             }
         }));
@@ -286,7 +330,7 @@ impl Workbench {
                 .live_market
                 .search_result
                 .as_ref()
-                .filter(|r| r.query == query)
+                .filter(|r| r.query == query && r.kind == super::kind_filter_wire(kind))
                 && state.page.is_none()
             {
                 state.page = Some(LiveCommunityData {
@@ -330,19 +374,14 @@ impl Workbench {
 
     pub(crate) fn directory_status(&self, overview: &MarketOverview) -> RemoteSourceState {
         let state = &self.live_market.directory;
-        if state.page.is_none()
-            && state
-                .scope
-                .as_ref()
-                .is_some_and(|scope| !scope.uses_overview())
-        {
-            if state.error.is_some() {
-                RemoteSourceState::Error
-            } else {
-                RemoteSourceState::Loading
-            }
-        } else {
-            overview.remote.community
+        if state.scope.as_ref().is_none_or(Scope::uses_overview) {
+            return overview.remote.community;
+        }
+        match &state.page {
+            Some(page) if page.has_error => RemoteSourceState::Error,
+            Some(_) => RemoteSourceState::Ready,
+            None if state.error.is_some() => RemoteSourceState::Error,
+            None => RemoteSourceState::Loading,
         }
     }
 
@@ -500,16 +539,20 @@ impl Workbench {
                 state.error = Some("request_failed".into())
             }
             Ok(data) => {
-                state.include_categories(&data.items);
+                if state
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.query.is_empty())
+                {
+                    state.include_categories(&data.items);
+                }
                 state.append(data);
                 if let Some(scope) = &state.scope
                     && !scope.query.is_empty()
                     && let Some(page) = &state.page
-                    && let Some(result) = self
-                        .live_market
-                        .search_result
-                        .as_mut()
-                        .filter(|r| r.query == scope.query)
+                    && let Some(result) = self.live_market.search_result.as_mut().filter(|r| {
+                        r.query == scope.query && r.kind == super::kind_filter_wire(scope.kind)
+                    })
                 {
                     result.community = page.items.clone();
                     result.total = page.total;
@@ -529,6 +572,20 @@ mod tests {
     use super::*;
     fn page(ids: &[&str], next: Option<&str>) -> LiveCommunityData {
         serde_json::from_value(json!({"items":ids.iter().map(|id|json!({"id":id,"slug":"demo","handle":"test","name":"demo","kind":"agent-plugin"})).collect::<Vec<_>>(),"next":next,"total":5})).unwrap()
+    }
+
+    #[test]
+    fn search_chips_are_temporary_and_navigation_wins_over_restoring_the_tab() {
+        use MarketKindFilter::{All, Mcp, Plugins, Skills};
+        use MarketSpace::{Discover, Installed};
+        let mut state = State::default();
+        assert_eq!(state.search_kind(Discover, Skills, true), Skills);
+        assert_eq!(state.search_kind(Discover, Mcp, true), Mcp);
+        assert_eq!(state.search_kind(Discover, Mcp, false), Skills);
+        assert_eq!(state.search_kind(Installed, Skills, true), All);
+        assert_eq!(state.search_kind(Installed, Plugins, true), Plugins);
+        state.leave_filters();
+        assert_eq!(state.search_kind(Discover, Mcp, false), Mcp);
     }
 
     #[test]

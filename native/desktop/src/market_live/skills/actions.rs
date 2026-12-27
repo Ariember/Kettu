@@ -12,7 +12,7 @@ use super::model::{
     ActiveDialog, ConflictOrigin, GithubInspectResponse, InstallOutcomeResponse,
     LocalInspectResponse, LocalSyncAsk, LocalSyncResponse, PendingKind, SkillAgents,
     SkillConfirmRequest, SkillDetailChunkResponse, SkillDetailResponse, SkillDetailTarget,
-    SkillGroupBy, SkillsStateResponse, TerminalListResponse, UndoBanner, UninstallResponse,
+    SkillsStateResponse, TerminalListResponse, UndoBanner, UninstallResponse,
 };
 use super::{INITIAL_DIALOG_ITEMS_VISIBLE, INITIAL_FILES_VISIBLE, INITIAL_INSTALLED_VISIBLE};
 
@@ -30,8 +30,9 @@ impl Workbench {
             .tr("Filter installed skills…", "搜索已安装技能…")
             .to_owned();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-        let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
+                this.live_market.skills.installed_visible_limit = INITIAL_INSTALLED_VISIBLE;
                 cx.notify();
             }
         });
@@ -342,6 +343,9 @@ impl Workbench {
             "kind": target.kind_wire(),
             "id": target.id(),
         });
+        if self.live_market.skills.active_detail.as_ref() != Some(&target) {
+            self.live_market.skills.detail_scroll = gpui::ScrollHandle::new();
+        }
         self.live_market.skills.active_detail = Some(target.clone());
         self.live_market.skills.detail = None;
         self.live_market.skills.parse_job = None;
@@ -350,7 +354,9 @@ impl Workbench {
         self.live_market.skills.detail_error = None;
         self.live_market.skills.detail_files_expanded = false;
         self.live_market.skills.detail_files_visible = INITIAL_FILES_VISIBLE;
-        self.send_skills_request(PendingKind::Detail(target), payload, cx);
+        if !self.send_skills_request(PendingKind::Detail(target), payload, cx) {
+            self.live_market.skills.detail_error = self.live_market.skills.error.take();
+        }
     }
 
     pub(super) fn request_skills_detail_chunk(
@@ -839,8 +845,17 @@ impl Workbench {
             PendingKind::State => match result {
                 Ok(val) => match serde_json::from_value::<SkillsStateResponse>(val.clone()) {
                     Ok(state) if state.action == "skills.state" => {
-                        self.live_market.skills.snapshot = Some(state);
-                        self.live_market.skills.error = None;
+                        let skills = &mut self.live_market.skills;
+                        if let Some(selected) = skills.publisher_filter.as_ref()
+                            && !state.installed.iter().any(|s| &s.publisher == selected)
+                        {
+                            skills.publisher_filter = None;
+                        }
+                        if state.unused_count == 0 {
+                            skills.unused_only = false;
+                        }
+                        skills.snapshot = Some(state);
+                        skills.error = None;
                     }
                     _ => self.live_market.skills.error = Some("request_failed".to_owned()),
                 },
@@ -853,7 +868,11 @@ impl Workbench {
                 }
                 match result {
                     Ok(val) => match serde_json::from_value::<SkillDetailResponse>(val.clone()) {
-                        Ok(detail) if detail.action == "skills.detail" => {
+                        Ok(detail)
+                            if detail.action == "skills.detail"
+                                && detail.kind == target.kind_wire()
+                                && detail.id == target.id() =>
+                        {
                             self.live_market.skills.detail_files_visible = INITIAL_FILES_VISIBLE;
                             self.parse_skill_document(detail, false, cx);
                         }
@@ -872,7 +891,11 @@ impl Workbench {
                 match result {
                     Ok(val) => {
                         match serde_json::from_value::<SkillDetailChunkResponse>(val.clone()) {
-                            Ok(chunk) if chunk.action == "skills.detailChunk" => {
+                            Ok(chunk)
+                                if chunk.action == "skills.detailChunk"
+                                    && chunk.kind == target.kind_wire()
+                                    && chunk.id == target.id() =>
+                            {
                                 let mut reparse = false;
                                 if let Some(detail) = self.live_market.skills.detail.as_mut() {
                                     if !chunk.markdown_chunk.is_empty()
@@ -1154,10 +1177,7 @@ impl Workbench {
 
             PendingKind::SetEnabledBatch => match result {
                 Ok(_) => {
-                    if self.live_market.skills.unused_only {
-                        self.live_market.skills.unused_only = false;
-                        self.live_market.skills.group_by = SkillGroupBy::Use;
-                    }
+                    self.live_market.skills.unused_only = false;
                     self.notice(
                         t.tr("Updated skill states.", "已批量更新技能开关状态。"),
                         cx,

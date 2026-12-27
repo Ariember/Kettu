@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, Entity, FontWeight, MouseButton, PathPromptOptions, ScrollHandle, SharedString,
-    Stateful, Subscription, Window, div, px,
+    Context, Div, Entity, FontWeight, PathPromptOptions, ScrollHandle, SharedString, Stateful,
+    Subscription, Window, div, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
@@ -21,8 +21,8 @@ use crate::{
     catalog::{
         InstalledFilter, MarketSpace,
         widgets::{
-            BtnSize, BtnVariant, PillTone, button_base, card_surface, float_shadow, kettu_input,
-            status_pill, text_medium,
+            BtnSize, BtnVariant, PillTone, button_base, card_surface, kettu_input, status_pill,
+            text_medium,
         },
     },
     market_live::market_error_label,
@@ -157,6 +157,7 @@ pub(crate) struct WizardState {
     _mcp_sub: Option<Subscription>,
     picking_path: bool,
     inspect_pending: Option<PendingToken>,
+    source_changed: bool,
     pub(crate) result: Option<WireAddInspectResponse>,
     pub(crate) selected_keys: BTreeSet<String>,
     pub(crate) error: Option<String>,
@@ -182,6 +183,7 @@ impl WizardState {
 
     pub(crate) fn clear_results(&mut self) {
         self.inspect_pending = None;
+        self.source_changed = false;
         self.result = None;
         self.selected_keys.clear();
         self.error = None;
@@ -360,6 +362,20 @@ fn item_summary_line(item: &WireAddInspectItem, is_local: bool, t: Theme) -> Str
 }
 
 impl Workbench {
+    fn invalidate_market_add_scan(&mut self, tab: SmartAddTab, cx: &mut Context<Self>) {
+        if self.live_market.install.wizard.tab != Some(tab) {
+            return;
+        }
+        self.release_wizard_unpacked_local_quiet(cx);
+        let wizard = &mut self.live_market.install.wizard;
+        // Keep the token until we can release a late local archive on its host.
+        wizard.source_changed = wizard.inspect_pending.is_some();
+        wizard.result = None;
+        wizard.selected_keys.clear();
+        wizard.error = None;
+        cx.notify();
+    }
+
     fn ensure_wizard_github_input(
         &mut self,
         window: &mut Window,
@@ -387,8 +403,7 @@ impl Workbench {
                         this.submit_market_add_github_input(raw, window, cx);
                     }
                 } else if matches!(event, InputEvent::Change) {
-                    this.live_market.install.wizard.error = None;
-                    cx.notify();
+                    this.invalidate_market_add_scan(SmartAddTab::Github, cx);
                 }
             },
         );
@@ -420,8 +435,7 @@ impl Workbench {
                     this.request_market_add_inspect_local(raw, cx);
                 }
             } else if matches!(event, InputEvent::Change) {
-                this.live_market.install.wizard.error = None;
-                cx.notify();
+                this.invalidate_market_add_scan(SmartAddTab::Local, cx);
             }
         });
         self.live_market.install.wizard.local_input = Some(input.clone());
@@ -494,6 +508,7 @@ impl Workbench {
         self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = Some(SmartAddTab::Github);
         let input = self.ensure_wizard_github_input(window, cx);
+        input.update(cx, |state, cx| state.focus(window, cx));
         if let Some(url) = initial_url {
             let trimmed = url.trim().to_owned();
             input.update(cx, |st, cx| st.set_value(trimmed.clone(), window, cx));
@@ -522,6 +537,7 @@ impl Workbench {
         self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = Some(SmartAddTab::Local);
         let input = self.ensure_wizard_local_input(window, cx);
+        input.update(cx, |state, cx| state.focus(window, cx));
         if let Some(path) = initial_path {
             let clean = normalize_pasted_local_path(&path);
             input.update(cx, |st, cx| st.set_value(clean.clone(), window, cx));
@@ -550,6 +566,7 @@ impl Workbench {
         self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = Some(SmartAddTab::Mcp);
         let input = self.ensure_wizard_mcp_input(window, cx);
+        input.update(cx, |state, cx| state.focus(window, cx));
         if let Some(text) = initial_text {
             input.update(cx, |st, cx| st.set_value(text, window, cx));
         }
@@ -1001,11 +1018,27 @@ impl Workbench {
             if !row_matches || !self.live_market.install.wizard.is_open() {
                 return true;
             }
+            let tab = self.live_market.install.wizard.tab;
+            if std::mem::take(&mut self.live_market.install.wizard.source_changed) {
+                if tab == Some(SmartAddTab::Local) && result.is_ok() {
+                    let _ = self.send_service(
+                        "market",
+                        id,
+                        json!({ "action": "add.releaseLocal" }),
+                        cx,
+                    );
+                }
+                cx.notify();
+                return true;
+            }
             match result {
                 Ok(val) => match serde_json::from_value::<WireAddInspectResponse>(val.clone()) {
                     Ok(resp)
-                        if resp.action == "add.inspectGithub"
-                            || resp.action == "add.inspectLocal" =>
+                        if matches!(
+                            (tab, resp.action.as_str(), resp.source_kind.as_str()),
+                            (Some(SmartAddTab::Github), "add.inspectGithub", "github")
+                                | (Some(SmartAddTab::Local), "add.inspectLocal", "local")
+                        ) =>
                     {
                         let has_unpacked = resp.source_kind == "local"
                             && resp
@@ -1149,7 +1182,7 @@ impl Workbench {
     ) -> Option<Stateful<Div>> {
         let tab = self.live_market.install.wizard.tab?;
         let t = self.theme;
-        let narrow = window.viewport_size().width <= px(760.);
+        let narrow = self.market_sheet_width(window) <= 760.;
         let busy = self.live_market.install.wizard.is_busy();
         let scanning = self.live_market.install.wizard.inspect_pending.is_some();
         let picking = self.live_market.install.wizard.picking_path;
@@ -1163,6 +1196,7 @@ impl Workbench {
 
         let header = col()
             .w_full()
+            .flex_none()
             .gap(px(10.))
             .pb(px(12.))
             .border_b_1()
@@ -1204,6 +1238,7 @@ impl Workbench {
                             BtnSize::Xs,
                             t,
                         )
+                        .aria_label(t.tr("Close", "关闭"))
                         .when(busy, |b| b.opacity(0.5))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_market_add_wizard(cx);
@@ -1214,67 +1249,30 @@ impl Workbench {
                 row()
                     .w_full()
                     .flex_wrap()
+                    .justify_between()
                     .gap(px(6.))
-                    .child(
-                        button_base(
-                            "market-add-tab-github",
-                            t.tr("GitHub / Link", "GitHub / 链接"),
-                            Some("Link01Icon"),
-                            if tab == SmartAddTab::Github {
-                                BtnVariant::Secondary
-                            } else {
-                                BtnVariant::Ghost
-                            },
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(busy, |b| b.opacity(0.5))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.live_market.install.is_busy() {
-                                this.open_market_add_github(None, window, cx);
+                    .child(crate::settings::controls::segmented_enabled(
+                        t,
+                        "market-add-source",
+                        tab,
+                        &[
+                            (SmartAddTab::Github, "GitHub"),
+                            (SmartAddTab::Local, t.tr("Folder or file", "文件夹或文件")),
+                            (SmartAddTab::Mcp, t.tr("MCP server", "MCP 服务器")),
+                        ],
+                        !busy,
+                        cx,
+                        move |this, next, window, cx| {
+                            if next == tab || this.live_market.install.is_busy() {
+                                return;
                             }
-                        })),
-                    )
-                    .child(
-                        button_base(
-                            "market-add-tab-local",
-                            t.tr("Local folder / .zip", "本地目录 / 文件"),
-                            Some("Folder01Icon"),
-                            if tab == SmartAddTab::Local {
-                                BtnVariant::Secondary
-                            } else {
-                                BtnVariant::Ghost
-                            },
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(busy, |b| b.opacity(0.5))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.live_market.install.is_busy() {
-                                this.open_market_add_local(None, window, cx);
+                            match next {
+                                SmartAddTab::Github => this.open_market_add_github(None, window, cx),
+                                SmartAddTab::Local => this.open_market_add_local(None, window, cx),
+                                SmartAddTab::Mcp => this.open_market_add_mcp(None, window, cx),
                             }
-                        })),
-                    )
-                    .child(
-                        button_base(
-                            "market-add-tab-mcp",
-                            t.tr("MCP Server", "MCP 服务器"),
-                            Some("PlugSocketIcon"),
-                            if tab == SmartAddTab::Mcp {
-                                BtnVariant::Secondary
-                            } else {
-                                BtnVariant::Ghost
-                            },
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(busy, |b| b.opacity(0.5))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.live_market.install.is_busy() {
-                                this.open_market_add_mcp(None, window, cx);
-                            }
-                        })),
-                    )
+                        },
+                    ))
                     .child(
                         button_base(
                             "market-add-tab-agents",
@@ -1864,7 +1862,6 @@ impl Workbench {
         let card = card_surface(t)
             .w(px(if narrow { 460. } else { 620. }))
             .max_w_full()
-            .max_h(px(680.))
             .p(px(18.))
             .gap(px(12.))
             .flex()
@@ -1874,12 +1871,12 @@ impl Workbench {
             .child(
                 div()
                     .relative()
-                    .flex_1()
-                    .min_h(px(140.))
+                    .min_h_0()
                     .overflow_hidden()
                     .child(
                         div()
                             .id("market-add-wizard-scroll")
+                            .max_h(px(410.))
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
@@ -1888,32 +1885,17 @@ impl Workbench {
                     )
                     .child(scrollbar("market-add-wizard-scrollbar", &scroll, t)),
             )
-            .child(footer);
+            .child(footer.flex_none());
 
-        Some(
-            div()
-                .id("market-add-wizard-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(t
-                    .c("shell-strong")
-                    .opacity(if t.dark { 0.56 } else { 0.34 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(16.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_market_add_wizard(cx);
-                }))
-                .child(
-                    card.id("market-add-wizard-card")
-                        .shadow(float_shadow(t))
-                        .border_color(t.c("border-default"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation()),
-                ),
-        )
+        Some(super::install_dialog(
+            t,
+            "market-add-wizard-backdrop",
+            "market-add-wizard-card",
+            t.tr("Add extension", "添加扩展"),
+            card,
+            Self::close_market_add_wizard,
+            cx,
+        ))
     }
 }
 

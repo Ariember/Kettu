@@ -3234,9 +3234,8 @@ impl Workbench {
         self.sync_active_view_runtime_hooks(cx);
 
         let t = self.theme;
-        let viewport_w = f32::from(window.viewport_size().width);
-        let narrow = viewport_w < 740.;
-        let side_pad = if narrow { 16. } else { 28. };
+        let width = self.market_sheet_width(window);
+        let narrow = width < 740.;
 
         let scroll_key = SharedString::from(format!(
             "live-mkt-views-{}",
@@ -3269,22 +3268,10 @@ impl Workbench {
                             .top_0()
                             .left_0()
                             .right_0()
-                            .h(px(36.))
+                            .h(px(24.))
                             .window_control_area(WindowControlArea::Drag),
                     )
-                    .child(
-                        div().w_full().pr(px(SCROLLBAR_WIDTH)).child(
-                            col()
-                                .w_full()
-                                .max_w(px(960.))
-                                .mx_auto()
-                                .px(px(side_pad))
-                                .pt(px(28.))
-                                .pb(px(56.))
-                                .gap(px(16.))
-                                .child(body),
-                        ),
-                    ),
+                    .child(self.market_sheet_column(width).child(body)),
             )
             .child(scrollbar("live-mkt-views-sb", &scroll, t))
             .when_some(confirm_overlay, |el, ov| el.child(ov))
@@ -3303,6 +3290,8 @@ impl Workbench {
             .gap(px(10.))
             .child(
                 row()
+                    .max_w_full()
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         button_base(
@@ -3313,7 +3302,8 @@ impl Workbench {
                             BtnSize::Sm,
                             t,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus.focus(window, cx);
                             this.close_market_views(cx);
                         })),
                     )
@@ -3327,6 +3317,8 @@ impl Workbench {
             )
             .child(
                 row()
+                    .max_w_full()
+                    .flex_wrap()
                     .gap(px(8.))
                     .when(filter_pid.is_some(), |el| {
                         el.child(
@@ -3358,11 +3350,14 @@ impl Workbench {
                             BtnSize::Sm,
                             t,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let f = this.live_market.views.filter_plugin_id.clone();
-                            this.request_market_views_list(f, false, cx);
-                            cx.notify();
-                        })),
+                        .when(loading, |b| b.opacity(0.5).cursor_default().tab_stop(false))
+                        .when(!loading, |b| {
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                let f = this.live_market.views.filter_plugin_id.clone();
+                                this.request_market_views_list(f, false, cx);
+                                cx.notify();
+                            }))
+                        }),
                     ),
             );
 
@@ -3537,6 +3532,10 @@ impl Workbench {
                             plugin.plugin_id, view.id
                         )))
                         .role(gpui::Role::Button)
+                        .aria_label(view.title.clone())
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_color(t.c("focus")))
                         .w(if narrow {
                             gpui::relative(1.)
                         } else {
@@ -3922,6 +3921,8 @@ impl Workbench {
             .gap(px(8.))
             .child(
                 row()
+                    .max_w_full()
+                    .min_w_0()
                     .flex_wrap()
                     .gap(px(8.))
                     .when(show_back, |el| {
@@ -3947,6 +3948,9 @@ impl Workbench {
                     })
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
                             .text_size(px(15.5))
                             .font_weight(text_medium(&view_title))
                             .text_color(t.c("shell-strong"))
@@ -3958,18 +3962,24 @@ impl Workbench {
                         } else {
                             format!("Page by the plugin {plugin_title}")
                         };
-                        el.child(status_pill(t, by, PillTone::Info))
+                        el.child(status_pill(t, by, PillTone::Info).max_w_full().truncate())
                     })
                     .when(!is_custom && !scope_parts.is_empty(), |el| {
-                        let mut chips = row().flex_wrap().gap(px(5.));
+                        let mut chips = row().max_w_full().flex_wrap().gap(px(5.));
                         for part in &scope_parts {
-                            chips = chips.child(status_pill(t, part.clone(), PillTone::Neutral));
+                            chips = chips.child(
+                                status_pill(t, part.clone(), PillTone::Neutral)
+                                    .max_w_full()
+                                    .truncate(),
+                            );
                         }
                         el.child(chips)
                     }),
             )
             .child(
                 row()
+                    .max_w_full()
+                    .flex_wrap()
                     .gap(px(6.))
                     .child(
                         button_base(
@@ -3984,7 +3994,9 @@ impl Workbench {
                             BtnSize::Sm,
                             t,
                         )
-                        .when(refresh_busy, |el| el.opacity(0.5))
+                        .when(refresh_busy, |el| {
+                            el.opacity(0.5).cursor_default().tab_stop(false)
+                        })
                         .when(!refresh_busy, |el| {
                             let pid_ref = entry.plugin_id.clone();
                             let vid_ref = entry.view_id.clone();
@@ -4040,6 +4052,13 @@ impl Workbench {
                     row()
                         .id(SharedString::from(format!("pv-swview-{}", v.id)))
                         .role(gpui::Role::Button)
+                        .aria_label(v.title.clone())
+                        .aria_selected(active)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_color(t.c("focus")))
+                        .max_w_full()
+                        .hover(|s| s.bg(t.c("bg-hover")))
                         .h(px(27.))
                         .px(px(10.))
                         .gap(px(5.))
@@ -4111,7 +4130,7 @@ impl Workbench {
                         .when_some(view_icon_name(v.icon.as_deref()), |el, ic| {
                             el.child(icon(ic, 13., t.c("shell-muted")))
                         })
-                        .child(v.title.clone()),
+                        .child(div().min_w_0().truncate().child(v.title.clone())),
                 );
             }
             out = out.child(switcher);

@@ -17,7 +17,7 @@ use crate::catalog::widgets::{
 };
 use crate::host::live as host_live;
 use crate::market_live::{market_error_label, mcp_oauth_error_label, now_unix_ms};
-use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
+use crate::ui::{Theme, col, icon, row, scrollbar};
 
 use super::model::{
     ActivePanel, ActiveTarget, CommunityServerDetail, InstalledServerInfo, PendingKind,
@@ -165,11 +165,8 @@ impl Workbench {
     ) -> AnyElement {
         self.ensure_server_search_inputs(window, cx);
         let t = self.theme;
-        let viewport = window.viewport_size();
-        let avail = (viewport.width.as_f32() - SCROLLBAR_WIDTH).max(320.);
-        let side_margin = if avail >= 720. { 32. } else { 16. };
-        let col_w = (avail - side_margin * 2.).clamp(280., 860.);
-        let narrow = avail < 680.;
+        let width = self.market_sheet_width(window);
+        let narrow = width <= 760.;
 
         let target = self.live_market.servers.target.clone();
         let scroll_key = SharedString::from(format!(
@@ -180,7 +177,33 @@ impl Workbench {
         let scroll = scroll.read(cx).clone();
 
         let loading = self.live_market.servers.is_loading();
-        let back_lbl = t.tr("Marketplace", "市场");
+        let back_to_server = self.live_market.servers.active_panel.is_some()
+            && !matches!(
+                target,
+                Some(ActiveTarget::Terminal | ActiveTarget::LocalBundle)
+            );
+        let terminal = matches!(target, Some(ActiveTarget::Terminal))
+            || self.live_market.servers.active_panel == Some(ActivePanel::Terminal);
+        let can_refresh = !terminal
+            && matches!(
+                target,
+                Some(ActiveTarget::Server(_) | ActiveTarget::Community(_))
+            );
+        let back_lbl = if back_to_server {
+            t.tr("Back to server", "返回服务器详情")
+        } else if self.live_market.active_detail.is_some() {
+            t.tr("Back to details", "返回详情")
+        } else if self
+            .catalog
+            .inputs
+            .market_search
+            .as_ref()
+            .is_some_and(|input| !input.read(cx).value().trim().is_empty())
+        {
+            t.tr("Search results", "搜索结果")
+        } else {
+            t.tr("Marketplace", "市场")
+        };
 
         let back_bar = row()
             .w_full()
@@ -204,17 +227,13 @@ impl Workbench {
                     .hover(|s| s.bg(t.c("bg-hover")))
                     .text_size(px(13.))
                     .text_color(t.c("shell-muted"))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
                         if this.live_market.servers.active_panel == Some(ActivePanel::BundleInstall)
                         {
                             this.cancel_staged_bundle(cx);
                         }
-                        if this.live_market.servers.active_panel.is_some()
-                            && !matches!(
-                                this.live_market.servers.target,
-                                Some(ActiveTarget::Terminal | ActiveTarget::LocalBundle)
-                            )
-                        {
+                        if back_to_server {
                             this.live_market.servers.active_panel = None;
                             this.live_market.servers.terminal_modal = None;
                             cx.notify();
@@ -223,21 +242,10 @@ impl Workbench {
                         }
                     }))
                     .child(icon("ArrowLeft01Icon", 15., t.c("shell-muted")))
-                    .child(
-                        if self.live_market.servers.active_panel.is_some()
-                            && !matches!(
-                                self.live_market.servers.target,
-                                Some(ActiveTarget::Terminal | ActiveTarget::LocalBundle)
-                            )
-                        {
-                            t.tr("Back to server", "返回服务器详情")
-                        } else {
-                            back_lbl
-                        },
-                    ),
+                    .child(back_lbl),
             )
-            .child(
-                button_base(
+            .when(can_refresh, |bar| {
+                let refresh = button_base(
                     "market-servers-refresh",
                     if loading {
                         t.tr("Refreshing…", "刷新中…")
@@ -249,27 +257,27 @@ impl Workbench {
                     BtnSize::Sm,
                     t,
                 )
-                .when(loading, |el| el.opacity(0.5))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    match this.live_market.servers.target.clone() {
-                        Some(ActiveTarget::Server(sid)) => {
-                            this.request_server_detail(sid, true, cx);
+                .when(loading, |el| {
+                    el.opacity(0.5).cursor_default().tab_stop(false)
+                })
+                .when(!loading, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| {
+                        match this.live_market.servers.target.clone() {
+                            Some(ActiveTarget::Server(sid)) => {
+                                this.request_server_detail(sid, true, cx);
+                            }
+                            Some(ActiveTarget::Community(lid)) => {
+                                this.request_server_community(lid, true, cx);
+                            }
+                            Some(ActiveTarget::Terminal | ActiveTarget::LocalBundle) | None => {}
                         }
-                        Some(ActiveTarget::Community(lid)) => {
-                            this.request_server_community(lid, true, cx);
-                        }
-                        Some(ActiveTarget::Terminal) => {
-                            this.request_server_terminal_list(cx);
-                        }
-                        Some(ActiveTarget::LocalBundle) | None => {}
-                    }
-                    cx.notify();
-                })),
-            );
+                        cx.notify();
+                    }))
+                });
+                bar.child(crate::ui::test_target(row(), "market-servers-refresh").child(refresh))
+            });
 
-        let body: Div = if matches!(target, Some(ActiveTarget::Terminal))
-            || self.live_market.servers.active_panel == Some(ActivePanel::Terminal)
-        {
+        let body: Div = if terminal {
             self.render_servers_terminal_panel(narrow, cx)
         } else if let Some(panel) = self.live_market.servers.active_panel {
             self.render_servers_active_panel(panel, narrow, cx)
@@ -300,13 +308,7 @@ impl Workbench {
             self.render_missing_server_card(cx)
         };
 
-        let mut page = col()
-            .w(px(col_w))
-            .mx_auto()
-            .pt(px(28.))
-            .pb(px(64.))
-            .gap(px(16.))
-            .child(back_bar);
+        let mut page = self.market_sheet_column(width).gap(px(16.)).child(back_bar);
 
         if let Some(code) = self
             .live_market
@@ -374,10 +376,10 @@ impl Workbench {
                             .top_0()
                             .left_0()
                             .right_0()
-                            .h(px(36.))
+                            .h(px(24.))
                             .window_control_area(WindowControlArea::Drag),
                     )
-                    .child(div().w_full().pr(px(SCROLLBAR_WIDTH)).child(page)),
+                    .child(page),
             )
             .child(scrollbar("market-servers-scrollbar", &scroll, t))
             .into_any_element()

@@ -549,6 +549,8 @@ struct DiscoverAck {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MarketSearchResponse {
     #[serde(default)]
+    pub(crate) kind: String,
+    #[serde(default)]
     pub(crate) next: Option<String>,
     #[serde(default)]
     pub(crate) total: Option<usize>,
@@ -1164,6 +1166,7 @@ struct PendingSearch {
     id: usize,
     token: u32,
     query: String,
+    kind: MarketKindFilter,
 }
 
 #[derive(Clone, Debug)]
@@ -1343,7 +1346,7 @@ impl State {
     }
 
     pub(crate) fn is_search_loading(&self) -> bool {
-        self.search_pending.is_some()
+        self.search_pending.is_some() || self.directory.debounce.is_some()
     }
 
     pub(crate) fn is_detail_loading(&self) -> bool {
@@ -1786,12 +1789,15 @@ impl State {
             self.last_searched_query = pending.query;
             return match result {
                 Ok(val) => match serde_json::from_value::<MarketSearchResponse>(val) {
-                    Ok(res) => {
+                    Ok(res)
+                        if res.query == self.last_searched_query
+                            && res.kind == kind_filter_wire(pending.kind) =>
+                    {
                         self.search_result = Some(res);
                         self.search_error = None;
                         ReceiveOutcome::Updated
                     }
-                    Err(_) => {
+                    Ok(_) | Err(_) => {
                         self.search_result = None;
                         self.search_error = Some("request_failed".to_owned());
                         ReceiveOutcome::Updated
@@ -1809,12 +1815,21 @@ impl State {
             .detail_pending
             .take_if(|p| p.id == id && p.token == token)
         {
-            if !row_matches_active || self.active_detail.as_ref() != Some(&pending.target) {
+            // The library opens the built-in tools as a page without a detail overlay.
+            let standalone = pending.target == LiveDetailTarget::BuiltinKettu
+                && self.current_space() == MarketSpace::Builtin
+                && self.active_detail.is_none();
+            if !row_matches_active
+                || (!standalone && self.active_detail.as_ref() != Some(&pending.target))
+            {
                 return ReceiveOutcome::Ignored;
             }
             return match result {
                 Ok(val) => match serde_json::from_value::<MarketDetailResponse>(val) {
-                    Ok(res) => {
+                    Ok(res)
+                        if pending.target.rpc_args()
+                            == Some((res.kind.as_str(), res.id.as_str())) =>
+                    {
                         if res.kind == "mcp" {
                             self.mcp_diff_selected.clear();
                             self.mcp_action_error = None;
@@ -1847,7 +1862,7 @@ impl State {
                         self.detail_error = None;
                         ReceiveOutcome::Updated
                     }
-                    Err(_) => {
+                    Ok(_) | Err(_) => {
                         self.detail_data = None;
                         self.detail_error = Some("request_failed".to_owned());
                         ReceiveOutcome::Updated
@@ -2564,6 +2579,32 @@ pub(crate) fn plugin_refusal_label(reason: &str, t: Theme) -> &'static str {
 }
 
 impl Workbench {
+    fn market_sheet_width(&self, window: &Window) -> f32 {
+        let viewport = window.viewport_size();
+        self.layout
+            .geometry(f32::from(viewport.width), f32::from(viewport.height), None)
+            .content
+    }
+
+    fn market_sheet_column(&self, width: f32) -> gpui::Div {
+        use crate::ui::{SCROLLBAR_WIDTH, col};
+        use gpui::{prelude::*, px};
+
+        // The navigation takes space inside the sheet, so let its pane size this column.
+        let pad = if width > 860. { 32. } else { 24. };
+        col()
+            .w_full()
+            .min_w_0()
+            .max_w(px(880. * self.theme.ui_scale()
+                + pad * 2.
+                + SCROLLBAR_WIDTH))
+            .mx_auto()
+            .pl(px(pad))
+            .pr(px(pad + SCROLLBAR_WIDTH))
+            .pt(px(24.))
+            .pb(px(72.))
+    }
+
     fn discard_staged_plan_on_row(&mut self, row: usize, handle: String, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
@@ -2710,9 +2751,11 @@ impl Workbench {
         kind: MarketKindFilter,
         cx: &mut Context<Self>,
     ) {
-        self.live_market.directory.clear_page();
+        self.live_market.directory.debounce = None;
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
+            // Settings can navigate here with a programmatic clear that emits no input event.
+            self.live_market.directory.leave_filters();
             self.live_market.search_result = None;
             self.live_market.search_error = None;
             self.live_market.search_pending = None;
@@ -2720,6 +2763,7 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.live_market.directory.clear_page();
         if self.live.is_none() || !self.services_ready() {
             return;
         }
@@ -2735,6 +2779,7 @@ impl Workbench {
                 id,
                 token,
                 query: trimmed,
+                kind,
             });
             self.live_market.search_error = None;
             cx.notify();
@@ -3942,6 +3987,7 @@ mod tests {
             id: 0,
             token: 6,
             query: "github".to_owned(),
+            kind: MarketKindFilter::All,
         });
 
         // Switch row -> clears stale data & rejects old search reply.
@@ -4234,6 +4280,37 @@ mod tests {
         ));
         assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 1);
         assert!(state.uninstall_confirm.is_none());
+    }
+
+    #[test]
+    fn built_in_tools_accept_the_standalone_reply_only_while_that_page_is_active() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        state.space = Some(MarketSpace::Builtin);
+        let pending = |token| PendingDetail {
+            id: 0,
+            token,
+            target: LiveDetailTarget::BuiltinKettu,
+        };
+        let detail = json!({"kind":"builtin-kettu","id":"kettu","detail":{
+            "kind":"builtin-kettu","builtin":{"name":"kettu","title":"Kettu","running":true}
+        }});
+        state.detail_pending = Some(pending(1));
+        let _ = state.apply_response(0, 1, 0, Ok(detail.clone()));
+        assert!(matches!(
+            state.detail_data.as_ref().and_then(|response| response.detail.as_ref()),
+            Some(LiveDetailPayload::BuiltinKettu { builtin }) if builtin.running
+        ));
+        state.detail_pending = Some(pending(2));
+        let _ = state.apply_response(0, 2, 0, Ok(json!({"kind":"mcp","id":"other"})));
+        assert!(state.detail_data.is_none());
+        assert_eq!(state.detail_error.as_deref(), Some("request_failed"));
+        state.detail_pending = Some(pending(3));
+        state.space = Some(MarketSpace::Installed);
+        assert!(matches!(
+            state.apply_response(0, 3, 0, Ok(detail)),
+            ReceiveOutcome::Ignored
+        ));
     }
 
     #[test]

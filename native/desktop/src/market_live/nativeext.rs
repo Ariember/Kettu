@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{Workbench, ui::Theme};
 
-use super::market_error_label;
+use super::{ExtensionPanel, LiveDetailTarget, market_error_label};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum OwnHarnessFilter {
@@ -138,6 +138,8 @@ pub(crate) struct WireNativePlugin {
     #[serde(default)]
     pub(crate) platform_label: String,
     #[serde(default)]
+    pub(crate) compatible: bool,
+    #[serde(default)]
     pub(crate) on_demand: bool,
     #[serde(default)]
     pub(crate) shares_screen: bool,
@@ -207,6 +209,8 @@ struct RawWireNativePlugin {
     #[serde(default)]
     platform_label: String,
     #[serde(default)]
+    compatible: bool,
+    #[serde(default)]
     on_demand: bool,
     #[serde(default)]
     shares_screen: bool,
@@ -267,6 +271,7 @@ impl From<RawWireNativePlugin> for WireNativePlugin {
             version: raw.version,
             license: raw.license,
             platform_label: raw.platform_label,
+            compatible: raw.compatible,
             on_demand: raw.on_demand,
             shares_screen: raw.shares_screen,
             is_dynamic_island: raw.is_dynamic_island,
@@ -470,6 +475,7 @@ pub(crate) struct State {
     pub(super) overview: Option<NativeExtOverview>,
     pub(super) overview_error: Option<String>,
     pub(super) selected_plugin_id: Option<String>,
+    pub(super) from_overview: bool,
     pub(super) detail_plugin: Option<WireNativePlugin>,
     pub(super) detail_missing: bool,
     pub(super) detail_error: Option<String>,
@@ -478,6 +484,7 @@ pub(crate) struct State {
     pub(super) filter_input: Option<Entity<InputState>>,
     _filter_sub: Option<Subscription>,
     pub(super) scroll: ScrollHandle,
+    pub(super) detail_scroll: ScrollHandle,
     pub(super) install_dialog_plugin_id: Option<String>,
     pub(super) uninstall_dialog_plugin_id: Option<String>,
     pub(super) session_guard_plugin_id: Option<String>,
@@ -513,15 +520,13 @@ impl State {
         self.overview = None;
         self.overview_error = None;
         self.selected_plugin_id = None;
+        self.from_overview = false;
         self.detail_plugin = None;
         self.detail_missing = false;
         self.detail_error = None;
         self.remote_desktop_permissions = None;
         self.harness_filter = OwnHarnessFilter::All;
-        self.install_dialog_plugin_id = None;
-        self.uninstall_dialog_plugin_id = None;
-        self.session_guard_plugin_id = None;
-        self.turn_on_recalled_plugin_id = None;
+        self.clear_dialogs();
         self.action_error = None;
         self.busy_plugin = None;
         self.overview_loading = false;
@@ -532,7 +537,17 @@ impl State {
         self.pending.clear();
     }
 
+    fn clear_dialogs(&mut self) {
+        self.install_dialog_plugin_id = None;
+        self.uninstall_dialog_plugin_id = None;
+        self.session_guard_plugin_id = None;
+        self.turn_on_recalled_plugin_id = None;
+    }
+
     pub(super) fn find_plugin(&self, id: &str) -> Option<&WireNativePlugin> {
+        if self.detail_missing && self.selected_plugin_id.as_deref() == Some(id) {
+            return None;
+        }
         if let Some(detail) = self.detail_plugin.as_ref()
             && detail.id == id
         {
@@ -583,7 +598,7 @@ impl State {
         self.overview.as_ref().map_or(0, |ov| {
             ov.native_plugins
                 .iter()
-                .filter(|p| p.install_state != "not-installed")
+                .filter(|p| p.install_state == "installed")
                 .count()
         })
     }
@@ -683,15 +698,18 @@ impl State {
                 ApplyEffect::Updated
             }
             PendingRequest::Detail { plugin_id } => {
-                self.detail_loading = false;
                 if self.selected_plugin_id.as_deref() != Some(plugin_id.as_str()) {
                     return ApplyEffect::Updated;
                 }
+                self.detail_loading = false;
                 match result {
                     Ok(val) => match serde_json::from_value::<DetailPayload>(val.clone()) {
                         Ok(payload)
                             if payload.action == "nativeext.detail"
-                                && payload.plugin_id == plugin_id =>
+                                && payload.plugin_id == plugin_id
+                                && payload.plugin.as_ref().map_or(payload.missing, |p| {
+                                    !payload.missing && p.id == plugin_id
+                                }) =>
                         {
                             self.detail_missing = payload.missing;
                             self.detail_plugin = payload.plugin.map(Into::into);
@@ -739,7 +757,12 @@ impl State {
                 self.install_dialog_plugin_id = None;
                 match result {
                     Ok(val) => match serde_json::from_value::<MutationPayload>(val.clone()) {
-                        Ok(payload) if payload.action == "nativeext.install" => {
+                        Ok(payload)
+                            if payload.action == "nativeext.install"
+                                && payload.plugin.as_ref().is_some_and(|plugin| {
+                                    plugin.id == plugin_id && plugin.install_state == "installed"
+                                }) =>
+                        {
                             let plugins: Vec<WireNativePlugin> =
                                 payload.native_plugins.into_iter().map(Into::into).collect();
                             let title = payload
@@ -1058,7 +1081,10 @@ impl Workbench {
     /// Opens the standalone Native & Agent Plugins overview page and loads current state.
     pub(crate) fn open_market_nativeext(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.live_market.nativeext.rebind_row(self.active);
+        self.live_market.nativeext.clear_dialogs();
         self.live_market.nativeext.selected_plugin_id = None;
+        self.live_market.nativeext.from_overview = false;
+        self.live_market.nativeext.detail_loading = false;
         self.live_market.nativeext.detail_plugin = None;
         self.live_market.nativeext.detail_missing = false;
         self.live_market.nativeext.detail_error = None;
@@ -1081,6 +1107,17 @@ impl Workbench {
     ) {
         let plugin_id = plugin_id.into();
         self.live_market.nativeext.rebind_row(self.active);
+        self.live_market.nativeext.clear_dialogs();
+        self.live_market.nativeext.from_overview = self.live_market.extension_panel
+            == Some(ExtensionPanel::Native)
+            && self.live_market.nativeext.selected_plugin_id.is_none();
+        // Remote Desktop already embeds this page under its own breadcrumb.
+        if plugin_id != "sh.kettu.remote-desktop"
+            || self.live_market.active_detail != Some(LiveDetailTarget::RemoteDesktop)
+        {
+            self.live_market.extension_panel = Some(ExtensionPanel::Native);
+        }
+        self.live_market.nativeext.detail_scroll = ScrollHandle::new();
         self.live_market.nativeext.selected_plugin_id = Some(plugin_id.clone());
         self.live_market.nativeext.detail_missing = false;
         self.live_market.nativeext.detail_error = None;
@@ -1115,7 +1152,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Count of installed (or installing) Tier 3 native plugins on this computer.
+    /// Count of installed Tier 3 native plugins on this computer.
     pub(crate) fn market_nativeext_installed_count(&self) -> usize {
         self.live_market.nativeext.installed_count()
     }
@@ -1174,6 +1211,8 @@ impl Workbench {
 
     pub(super) fn request_nativeext_overview(&mut self, refresh_own: bool, cx: &mut Context<Self>) {
         let id = self.active;
+        // Discovery also starts this request before the native panel has been opened.
+        self.live_market.nativeext.rebind_row(id);
         let payload = if refresh_own {
             json!({ "action": "nativeext.overview", "refreshOwn": true })
         } else {
@@ -1185,11 +1224,17 @@ impl Workbench {
                 .nativeext
                 .pending
                 .insert((id, token), PendingRequest::Overview);
+        } else {
+            self.live_market.nativeext.overview_error = Some("request_failed".into());
         }
     }
 
     pub(super) fn request_nativeext_detail(&mut self, plugin_id: String, cx: &mut Context<Self>) {
         let id = self.active;
+        self.live_market
+            .nativeext
+            .pending
+            .retain(|_, request| !matches!(request, PendingRequest::Detail { .. }));
         let payload = json!({ "action": "nativeext.detail", "pluginId": plugin_id });
         if let Some(token) = self.send_service("market", id, payload, cx) {
             self.live_market.nativeext.detail_loading = true;
@@ -1197,6 +1242,9 @@ impl Workbench {
                 .nativeext
                 .pending
                 .insert((id, token), PendingRequest::Detail { plugin_id });
+        } else {
+            self.live_market.nativeext.detail_loading = false;
+            self.live_market.nativeext.detail_error = Some("request_failed".into());
         }
     }
 
@@ -1218,6 +1266,27 @@ impl Workbench {
         accept_recall: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let state = &self.live_market.nativeext;
+        if state.install_dialog_plugin_id.as_deref() != Some(plugin_id.as_str())
+            || state.busy_plugin.is_some()
+        {
+            return;
+        }
+        if self.is_remote_workspace()
+            || !state.local_available()
+            || !state.find_plugin(&plugin_id).is_some_and(|plugin| {
+                // The failure banner offers a signed reinstall for damaged installations.
+                plugin.compatible
+                    && (matches!(plugin.install_state.as_str(), "not-installed" | "error")
+                        || (plugin.install_state == "installed"
+                            && (plugin.run_state == "failed" || plugin.update_error.is_some())))
+            })
+        {
+            self.live_market.nativeext.install_dialog_plugin_id = None;
+            self.live_market.nativeext.action_error = Some("operation_restricted".into());
+            cx.notify();
+            return;
+        }
         let id = self.active;
         let payload = if let Some(recall_id) = accept_recall {
             json!({
@@ -1241,6 +1310,9 @@ impl Workbench {
                 .nativeext
                 .pending
                 .insert((id, token), PendingRequest::Install { plugin_id });
+        } else {
+            self.live_market.nativeext.install_dialog_plugin_id = None;
+            self.live_market.nativeext.action_error = Some("request_failed".into());
         }
     }
 
@@ -1517,6 +1589,33 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_ack_requires_the_requested_plugin_to_be_installed() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        for (id, status) in [("expected", "error"), ("other", "installed")] {
+            state.busy_plugin = Some(("expected".into(), BusyAction::Install));
+            state.pending.insert(
+                (0, 1),
+                PendingRequest::Install {
+                    plugin_id: "expected".into(),
+                },
+            );
+            let reply = json!({
+                "action":"nativeext.install",
+                "plugin":sample_plugin_json(id, "Plugin", status, false, false, 0),
+                "nativePlugins":[]
+            });
+            assert_eq!(
+                state.apply_response(0, 1, 0, &Ok(reply), false),
+                ApplyEffect::Updated
+            );
+            assert_eq!(state.action_error.as_deref(), Some("request_failed"));
+            assert!(state.busy_plugin.is_none());
+            assert_eq!(state.installed_count(), 0);
+        }
+    }
 
     fn sample_plugin_json(
         id: &str,

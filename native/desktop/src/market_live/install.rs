@@ -105,6 +105,7 @@ pub(crate) struct State {
     pub(crate) discover_result: Option<LivePluginDiscoveryResponse>,
     pub(crate) discover_error: Option<String>,
     inspect_pending: Option<PendingToken>,
+    discarded_inspections: Vec<PendingToken>,
     pub(crate) install_preview: Option<LivePluginInstallPreview>,
     pub(crate) install_preview_error: Option<String>,
     install_pending: Option<PendingToken>,
@@ -133,7 +134,10 @@ impl State {
         self.install_preview = None;
         self.install_preview_error = None;
         self.install_error = None;
-        self.inspect_pending = None;
+        if let Some(pending) = self.inspect_pending.take() {
+            // The host can still return a staged handle after an edit or dismissal.
+            self.discarded_inspections.push(pending);
+        }
         self.install_pending = None;
     }
 
@@ -144,6 +148,45 @@ impl State {
         self.last_inspect_source = None;
         self.clear_preview();
     }
+}
+
+fn install_dialog(
+    t: Theme,
+    backdrop: &'static str,
+    id: &'static str,
+    title: &'static str,
+    card: Div,
+    dismiss: fn(&mut Workbench, &mut Context<Workbench>),
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let content = card
+        .id(id)
+        .role(gpui::Role::Dialog)
+        .aria_label(title)
+        .max_h_full()
+        .shadow(float_shadow(t))
+        .border_color(t.c("border-default"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation());
+    div()
+        .id(backdrop)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(t.c("scrim"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(16.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| dismiss(this, cx)))
+        .child(crate::ui::motion::enter(
+            content,
+            "market-add-enter",
+            (0., 6.),
+            160,
+            t,
+        ))
 }
 
 pub(crate) fn format_bytes_compact(bytes: u64) -> String {
@@ -1279,6 +1322,16 @@ pub(super) fn parse_pasted_plugin_link(raw: &str) -> PastedPluginLink {
 }
 
 impl Workbench {
+    fn invalidate_plugin_source(&mut self, mode: PluginInstallModalMode, cx: &mut Context<Self>) {
+        let state = &self.live_market.install;
+        if state.modal_mode != Some(mode) || state.install_pending.is_some() {
+            return;
+        }
+        self.discard_modal_plugin_preview_quiet(cx);
+        self.live_market.install.clear_modal_results();
+        cx.notify();
+    }
+
     fn ensure_plugin_github_input(
         &mut self,
         window: &mut Window,
@@ -1305,7 +1358,7 @@ impl Workbench {
                         this.submit_live_plugin_link_input(raw, window, cx);
                     }
                 } else if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    this.invalidate_plugin_source(PluginInstallModalMode::Github, cx);
                 }
             },
         );
@@ -1337,7 +1390,7 @@ impl Workbench {
                     this.request_live_plugin_discover_local(path, cx);
                 }
             } else if matches!(event, InputEvent::Change) {
-                cx.notify();
+                this.invalidate_plugin_source(PluginInstallModalMode::Local, cx);
             }
         });
         self.live_market.install.local_input = Some(input.clone());
@@ -1371,6 +1424,7 @@ impl Workbench {
         self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.modal_mode = Some(PluginInstallModalMode::Github);
         let input = self.ensure_plugin_github_input(window, cx);
+        input.update(cx, |state, cx| state.focus(window, cx));
         if let Some(url) = initial_url {
             let trimmed = url.trim().to_owned();
             input.update(cx, |st, cx| st.set_value(trimmed.clone(), window, cx));
@@ -1398,6 +1452,7 @@ impl Workbench {
         self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.modal_mode = Some(PluginInstallModalMode::Local);
         let input = self.ensure_plugin_local_input(window, cx);
+        input.update(cx, |state, cx| state.focus(window, cx));
         if let Some(path) = initial_path {
             let clean = normalize_pasted_local_path(&path);
             input.update(cx, |st, cx| st.set_value(clean.clone(), window, cx));
@@ -1715,14 +1770,21 @@ impl Workbench {
             return true;
         }
 
-        if self
-            .live_market
-            .install
-            .inspect_pending
-            .take_if(|p| p.id == id && p.token == token)
-            .is_some()
+        let state = &mut self.live_market.install;
+        let discarded = state
+            .discarded_inspections
+            .iter()
+            .position(|p| p.id == id && p.token == token);
+        if let Some(index) = discarded {
+            state.discarded_inspections.swap_remove(index);
+        }
+        if discarded.is_some()
+            || state
+                .inspect_pending
+                .take_if(|p| p.id == id && p.token == token)
+                .is_some()
         {
-            if !row_matches || self.live_market.install.modal_mode.is_none() {
+            if discarded.is_some() || !row_matches || state.modal_mode.is_none() {
                 if let Ok(val) = result
                     && let Ok(preview) =
                         serde_json::from_value::<LivePluginInstallPreview>(val.clone())
@@ -1969,7 +2031,7 @@ impl Workbench {
             };
         };
         let t = self.theme;
-        let narrow = window.viewport_size().width <= px(760.);
+        let narrow = self.market_sheet_width(window) <= 760.;
         let busy = self.live_market.install.is_busy();
         let discovering = self.live_market.install.discover_pending.is_some();
         let inspecting = self.live_market.install.inspect_pending.is_some();
@@ -2011,6 +2073,8 @@ impl Workbench {
 
         let header = row()
             .w_full()
+            .flex_none()
+            .flex_wrap()
             .justify_between()
             .items_start()
             .gap(px(12.))
@@ -2020,7 +2084,8 @@ impl Workbench {
             .child(
                 col()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(220.))
+                    .max_w_full()
                     .gap(px(3.))
                     .child(
                         row()
@@ -2052,50 +2117,36 @@ impl Workbench {
                             .child(subtitle_str),
                     ),
             )
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child(
-                        button_base(
-                            "live-plug-modal-tab-gh",
-                            t.tr("GitHub / Link", "GitHub / 链接"),
-                            Some("Link01Icon"),
-                            if mode == PluginInstallModalMode::Github {
-                                BtnVariant::Secondary
-                            } else {
-                                BtnVariant::Ghost
-                            },
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(busy, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.live_market.install.is_busy() {
-                                this.open_live_plugin_github_install(None, window, cx);
-                            }
-                        })),
-                    )
-                    .child(
-                        button_base(
-                            "live-plug-modal-tab-local",
-                            t.tr("Local / .zip", "本地 / .zip"),
-                            Some("Folder01Icon"),
-                            if mode == PluginInstallModalMode::Local {
-                                BtnVariant::Secondary
-                            } else {
-                                BtnVariant::Ghost
-                            },
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(busy, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.live_market.install.is_busy() {
-                                this.open_live_plugin_local_install(None, window, cx);
-                            }
-                        })),
+            .child(crate::settings::controls::segmented_enabled(
+                t,
+                "live-plug-source",
+                mode,
+                &[
+                    (
+                        PluginInstallModalMode::Github,
+                        t.tr("GitHub / Link", "GitHub / 链接"),
                     ),
-            );
+                    (
+                        PluginInstallModalMode::Local,
+                        t.tr("Local / .zip", "本地 / .zip"),
+                    ),
+                ],
+                !busy,
+                cx,
+                move |this, next, window, cx| {
+                    if next == mode || this.live_market.install.is_busy() {
+                        return;
+                    }
+                    match next {
+                        PluginInstallModalMode::Github => {
+                            this.open_live_plugin_github_install(None, window, cx)
+                        }
+                        PluginInstallModalMode::Local => {
+                            this.open_live_plugin_local_install(None, window, cx)
+                        }
+                    }
+                },
+            ));
 
         let mut body = col().w_full().gap(px(12.));
 
@@ -2682,18 +2733,17 @@ impl Workbench {
         let card = card_surface(t)
             .w(if narrow { px(520.) } else { px(660.) })
             .max_w_full()
-            .max_h(px(720.))
             .p(px(18.))
             .gap(px(12.))
             .child(header)
             .child(
                 div()
                     .relative()
-                    .flex_1()
                     .min_h_0()
                     .child(
                         div()
                             .id("live-plug-modal-scroll")
+                            .h_full()
                             .max_h(px(540.))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
@@ -2706,6 +2756,7 @@ impl Workbench {
                 el.child(
                     row()
                         .w_full()
+                        .flex_none()
                         .justify_end()
                         .pt(px(8.))
                         .border_t_1()
@@ -2727,30 +2778,15 @@ impl Workbench {
                 )
             });
 
-        Some(
-            div()
-                .id("live-plug-install-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(t
-                    .c("shell-strong")
-                    .opacity(if t.dark { 0.56 } else { 0.34 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(16.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_live_plugin_install_modal(cx);
-                }))
-                .child(
-                    card.id("live-plug-install-card")
-                        .shadow(float_shadow(t))
-                        .border_color(t.c("border-default"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation()),
-                ),
-        )
+        Some(install_dialog(
+            t,
+            "live-plug-install-backdrop",
+            "live-plug-install-card",
+            title_str,
+            card,
+            Self::close_live_plugin_install_modal,
+            cx,
+        ))
     }
 }
 

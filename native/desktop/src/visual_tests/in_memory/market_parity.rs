@@ -1,0 +1,202 @@
+use super::{CASES, Harness, Message, MouseButton, bounds};
+use crate::{
+    Page,
+    catalog::{MarketKindFilter, MarketSpace},
+    host::{CommandLine, Host, Request},
+    market_live::ExtensionPanel,
+};
+use async_channel::Receiver;
+use gpui::px;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+fn market(zh: bool, dark: bool, width: f32, height: f32) -> (Harness, Receiver<CommandLine>) {
+    let mut h = Harness::new(
+        zh,
+        dark,
+        width,
+        height,
+        vec![Message::User("Review".into())],
+    );
+    let (mut host, commands) = Host::fixture();
+    host.ready = true;
+    h.update(|app, window, cx| {
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.navigate(Page::Marketplace, window, cx);
+        app.ensure_inputs(window, cx);
+        app.ensure_live_market_loaded(cx);
+        while let Ok(command) = commands.try_recv() {
+            let Request::Service {
+                service: "market",
+                token,
+                data,
+            } = command.request
+            else {
+                continue;
+            };
+            let reply = match data["action"].as_str() {
+                Some("overview") => json!({"action":"overview","cloudEnabled":false}),
+                Some("nativeext.overview") => json!({
+                    "action":"nativeext.overview", "localAvailable":true,
+                    "platform":"win32", "hostName":"Workstation",
+                    "nativePlugins":[{
+                        "id":"sh.kettu.remote-desktop", "title":"Remote Desktop",
+                        "publisher":"Kettu", "version":"1.0.0", "compatible":true,
+                        "installState":"not-installed", "sharesScreen":true,
+                        "permissions":{"declared":vec![json!({"permission":"remote.stream"}); 12]}
+                    }]
+                }),
+                _ => continue,
+            };
+            app.receive_market(command.id, token, Ok(reply), window, cx);
+        }
+        app.live_market.discover_kind = Some(MarketKindFilter::Plugins);
+        cx.notify();
+    });
+    h.draw();
+    (h, commands)
+}
+
+fn actions(commands: &Receiver<CommandLine>, action: &str) -> Vec<Value> {
+    std::iter::from_fn(|| commands.try_recv().ok())
+        .filter_map(|command| match command.request {
+            Request::Service {
+                service: "market",
+                data,
+                ..
+            } if data["action"] == action => Some(data),
+            _ => None,
+        })
+        .collect()
+}
+
+fn click(h: &mut Harness, id: &str, width: f32, height: f32) {
+    let rect = bounds(id).unwrap();
+    assert!(rect.left() >= px(0.) && rect.right() <= px(width), "{id}");
+    assert!(rect.top() >= px(0.) && rect.bottom() <= px(height), "{id}");
+    h.window.simulate_mouse_move(rect.center());
+    h.draw();
+    h.window.simulate_click(rect.center(), MouseButton::Left);
+    h.draw();
+}
+
+#[test]
+fn native_card_and_install_button_require_explicit_consent() {
+    for (zh, dark, width, height) in CASES {
+        let (mut h, commands) = market(zh, dark, width, height);
+        if zh {
+            click(
+                &mut h,
+                "market-native-row-sh.kettu.remote-desktop",
+                width,
+                height,
+            );
+            assert!(bounds("market-native-cancel").is_err());
+            click(&mut h, "market-native-home-install", width, height);
+        } else {
+            click(
+                &mut h,
+                "market-native-install-sh.kettu.remote-desktop",
+                width,
+                height,
+            );
+        }
+        h.read(|app, _| {
+            assert_eq!(
+                app.live_market.extension_panel,
+                Some(ExtensionPanel::Native)
+            );
+            assert_eq!(app.market_nativeext_installed_count(), 0);
+        });
+        assert!(actions(&commands, "nativeext.install").is_empty());
+        if dark {
+            click(&mut h, "market-native-cancel", width, height);
+            assert!(actions(&commands, "nativeext.install").is_empty());
+        } else {
+            click(&mut h, "market-native-confirm", width, height);
+            assert_eq!(
+                actions(&commands, "nativeext.install"),
+                [json!({
+                    "action":"nativeext.install",
+                    "pluginId":"sh.kettu.remote-desktop", "confirmed":true
+                })]
+            );
+            h.read(|app, _| assert_eq!(app.market_nativeext_installed_count(), 0));
+        }
+        assert!(bounds("market-native-cancel").is_err());
+    }
+}
+
+#[test]
+fn editing_an_install_source_discards_the_late_preview_handle() {
+    let (mut h, commands) = market(false, true, 680., 640.);
+    h.update(|app, window, cx| {
+        app.open_live_plugin_github_install(Some("kettu:plugaaaa23".into()), window, cx);
+    });
+    h.draw();
+    let (id, token) = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|command| match command.request {
+            Request::Service {
+                service: "market",
+                token,
+                data,
+            } if data["action"] == "inspectPlugin" => Some((command.id, token)),
+            _ => None,
+        })
+        .expect("opening a listing should request inspection");
+    h.window.simulate_input("x");
+    h.draw();
+    h.update(|app, window, cx| {
+        app.receive_market(
+            id,
+            token,
+            Ok(json!({
+                "action":"inspectPlugin", "installable":true, "handle":"stale-plan",
+                "name":"original", "title":"Original", "listingId":"plugaaaa23"
+            })),
+            window,
+            cx,
+        );
+        assert!(app.live_market.install.install_preview.is_none());
+    });
+    assert_eq!(
+        actions(&commands, "discardPluginPlan"),
+        [json!({"action":"discardPluginPlan","handle":"stale-plan"})]
+    );
+}
+
+#[test]
+fn server_toolbar_fits_and_search_survives_disabled_cloud_catalog() {
+    for (zh, dark, width, height) in CASES {
+        let (mut h, commands) = market(zh, dark, width, height);
+        h.update(|app, window, cx| {
+            app.live_market.space = Some(MarketSpace::Installed);
+            app.open_market_servers("docs".into(), window, cx);
+        });
+        h.draw();
+        let refresh = bounds("market-servers-refresh").unwrap();
+        assert!(refresh.left() >= px(0.) && refresh.right() <= px(width));
+        h.update(|app, window, cx| app.focus_marketplace_search(window, cx));
+        h.draw();
+        for fragment in [" gi", "t "] {
+            h.window.simulate_input(fragment);
+            h.draw();
+            h.app.advance_clock(Duration::from_millis(130));
+        }
+        h.read(|app, _| {
+            assert!(!app.is_market_servers_open());
+            assert_eq!(
+                app.live_market.current_discover_kind(),
+                MarketKindFilter::All
+            );
+        });
+        assert!(actions(&commands, "search").is_empty());
+        h.app.advance_clock(Duration::from_millis(120));
+        h.draw();
+        assert_eq!(
+            actions(&commands, "search"),
+            [json!({"action":"search","query":"git","kind":"all"})]
+        );
+    }
+}

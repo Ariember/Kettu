@@ -10,28 +10,31 @@ use crate::Workbench;
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, button_base, status_pill, text_medium,
 };
-use crate::ui::{Theme, col, dialog_shadow, icon, row, sheet};
+use crate::ui::{Theme, col, dialog_shadow, icon, motion, row, sheet, test_target};
 
 use super::WireNativePlugin;
 use super::view::permission_label;
 
 fn modal_backdrop(id: &'static str, content: Div, t: Theme) -> AnyElement {
-    let dim = if t.dark {
-        gpui::black().opacity(0.56)
-    } else {
-        gpui::black().opacity(0.32)
-    };
     div()
         .id(id)
+        .role(gpui::Role::Dialog)
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
         .p(px(20.))
-        .bg(dim)
+        .bg(t.c("scrim"))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(content)
+        .child(motion::enter(
+            content.h_auto().max_h_full(),
+            "native-dialog-enter",
+            (0., 6.),
+            160,
+            t,
+        ))
         .into_any_element()
 }
 
@@ -140,7 +143,7 @@ impl Workbench {
         let t = self.theme;
         let host = self.live_market.nativeext.host_name().to_owned();
         let pid_confirm = plugin.id.clone();
-        let busy = self.live_market.nativeext.is_plugin_busy(&plugin.id);
+        let busy = self.live_market.nativeext.busy_plugin.is_some();
         let active_recall = plugin.recall.as_ref().filter(|r| r.stopped);
         let recall_id_for_install = active_recall.map(|r| r.id.clone());
 
@@ -340,6 +343,7 @@ impl Workbench {
             .shadow(dialog_shadow(t))
             .child(
                 col()
+                    .flex_none()
                     .gap(px(3.))
                     .child(
                         div()
@@ -355,10 +359,17 @@ impl Workbench {
                             .child(byline),
                     ),
             )
-            .child(body)
+            .child(
+                div()
+                    .id("nativeext-install-permissions")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             .child(
                 row()
                     .w_full()
+                    .flex_none()
                     .flex_wrap()
                     .justify_between()
                     .items_center()
@@ -384,7 +395,7 @@ impl Workbench {
                             ),
                     )
                     .child(
-                        row()
+                        test_target(row(), "market-native-cancel")
                             .gap(px(8.))
                             .child(
                                 button_base(
@@ -403,32 +414,37 @@ impl Workbench {
                                 )),
                             )
                             .child(
-                                button_base(
-                                    "nativeext-install-confirm",
-                                    if active_recall.is_some() {
-                                        t.tr("Install anyway", "仍然安装")
-                                    } else {
-                                        t.tr("Install", "安装")
-                                    },
-                                    None,
-                                    if active_recall.is_some() {
-                                        BtnVariant::Danger
-                                    } else {
-                                        BtnVariant::Primary
-                                    },
-                                    BtnSize::Md,
-                                    t,
-                                )
-                                .when(!busy, |btn| {
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_nativeext_install(
-                                            pid_confirm.clone(),
-                                            recall_id_for_install.clone(),
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }))
-                                }),
+                                test_target(row(), "market-native-confirm").child(
+                                    button_base(
+                                        "nativeext-install-confirm",
+                                        if active_recall.is_some() {
+                                            t.tr("Install anyway", "仍然安装")
+                                        } else {
+                                            t.tr("Install", "安装")
+                                        },
+                                        None,
+                                        if active_recall.is_some() {
+                                            BtnVariant::Danger
+                                        } else {
+                                            BtnVariant::Primary
+                                        },
+                                        BtnSize::Md,
+                                        t,
+                                    )
+                                    .when(busy, |btn| {
+                                        btn.opacity(0.55).cursor_default().tab_stop(false)
+                                    })
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.request_nativeext_install(
+                                                pid_confirm.clone(),
+                                                recall_id_for_install.clone(),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                    }),
+                                ),
                             ),
                     ),
             );
