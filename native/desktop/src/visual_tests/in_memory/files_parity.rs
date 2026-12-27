@@ -62,9 +62,25 @@ fn tree_selection_extends_from_anchor_across_virtual_rows_without_opening_them()
         h.update(|app, window, cx| app.focus_file_search(window, cx));
         h.draw();
         let before = h.read(|app, _| app.file_tab_state().0);
+        let wide = h.read(|app, _| {
+            let ws = &app.live_files.projects[&app.file_project_index().unwrap()];
+            let visible = ws.visible.as_ref().unwrap();
+            assert_eq!(visible.rows.len(), 42);
+            assert_eq!(visible.rows[0].entry.path.as_ref(), "sample-dir");
+            ws.wide.unwrap()
+        });
         let folder = bounds("live-file-row-0").unwrap();
         h.window.simulate_click(folder.center(), MouseButton::Left);
         h.draw();
+        h.read(|app, _| {
+            let ws = &app.live_files.projects[&app.file_project_index().unwrap()];
+            let visible = ws.visible.as_ref().unwrap();
+            assert_eq!(visible.rows.len(), 43, "width={width}, wide={wide}");
+            assert!(visible.rows[0].expanded);
+            assert_eq!(visible.rows[1].entry.path.as_ref(), "sample-dir/inside.txt");
+        });
+        assert_eq!(bounds("files-narrow-rail").is_ok(), !wide);
+        assert!(bounds("live-file-row-42").is_err());
         let position = bounds("live-file-row-1").unwrap().center();
         let modifiers = Modifiers {
             control: true,
@@ -117,6 +133,16 @@ fn tree_selection_extends_from_anchor_across_virtual_rows_without_opening_them()
         key(&mut h, "right");
         key(&mut h, "enter");
         h.read(|app, _| assert_eq!(app.file_tab_state().1, Some("inside.txt")));
+        if !wide {
+            h.update(|app, window, cx| app.focus_file_search(window, cx));
+            h.draw();
+            let rail = bounds("files-narrow-rail").unwrap();
+            let outside = gpui::point(rail.left() - px(8.), rail.center().y);
+            h.window.simulate_click(outside, MouseButton::Left);
+            h.draw();
+            assert!(bounds("files-narrow-rail").is_err());
+            h.read(|app, _| assert_eq!(app.file_tab_state().1, Some("inside.txt")));
+        }
     }
 }
 

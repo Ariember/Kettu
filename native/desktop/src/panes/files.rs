@@ -1263,6 +1263,7 @@ pub(super) fn render_files_pane(
                 d.child(
                     div()
                         .id("files-narrow-scrim")
+                        .occlude()
                         .absolute()
                         .top(px(0.))
                         .left(px(0.))
@@ -1275,7 +1276,9 @@ pub(super) fn render_files_pane(
                         })),
                 )
                 .child(
-                    div()
+                    // Keep clicks inside the floating tree off the dismiss target behind it.
+                    crate::ui::test_target(div(), "files-narrow-rail")
+                        .occlude()
                         .absolute()
                         .top(px(0.))
                         .right(px(0.))
