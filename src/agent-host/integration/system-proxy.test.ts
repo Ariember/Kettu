@@ -106,7 +106,8 @@ it('reaches sessions, command MCP servers and git, each as it starts', async () 
     `require('fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ HTTPS_PROXY: process.env.HTTPS_PROXY }))`,
   )
   const host = await startTestHost({
-    agentEnv: NO_VARIABLES,
+    // Keep the scripted PAC lookup independent of reading a profile's .npmrc within 300 ms.
+    agentEnv: { ...NO_VARIABLES, [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: '' },
     resolveSystemProxy: async () => pac,
     git: createGitService,
     launcher: {
@@ -141,10 +142,17 @@ it('reaches sessions, command MCP servers and git, each as it starts', async () 
     ...settings,
     marketplace: { ...settings.marketplace, mcp: [server] },
   })
-  await window.request('market.checkMcp', { serverId: 'server-1' })
-  await vi.waitFor(async () => {
-    expect(JSON.parse(await readFile(seen, 'utf8'))).toMatchObject({ HTTPS_PROXY: proxy(first) })
-  })
+  await window.request('market.checkMcp', { serverId: server.id })
+  // The probe writes its environment once and exits without an MCP handshake.
+  await window.until(() =>
+    window.events.some(
+      (event) =>
+        event.type === 'market.mcpCheckChanged' &&
+        event.serverId === server.id &&
+        event.check.state !== 'checking',
+    ),
+  )
+  expect(JSON.parse(await readFile(seen, 'utf8'))).toMatchObject({ HTTPS_PROXY: proxy(first) })
 
   const git = (...args: string[]): void => {
     execFileSync('git', args, { cwd: host.project, stdio: 'ignore' })
