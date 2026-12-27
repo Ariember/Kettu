@@ -55,11 +55,21 @@ fn reverse_tab_from_search_reveals_the_last_control_or_result() {
         let bottom = px(height - if width < 760. { 12. } else { 56. });
         let confirm = h.read(|app, _| app.settings.confirm_quit);
         press(&mut h, "ctrl-f");
+        let input = h.read(|app, cx| app.settings.search_field().read(cx).focus_handle(cx));
+        h.update(|_, window, _| assert!(input.is_focused(window)));
         press(&mut h, "shift-tab");
         press(&mut h, "shift-tab");
+        let after_tab = bounds("switch-sw-confirm-quit").unwrap();
         h.draw();
         let switch = bounds("switch-sw-confirm-quit").unwrap();
-        assert!(switch.top() > px(0.) && switch.bottom() <= bottom);
+        assert!(
+            switch.top() > px(0.) && switch.bottom() <= bottom,
+            "switch {switch:?}, bottom {bottom:?}, width {width}, zh {zh}, dark {dark}"
+        );
+        assert_eq!(
+            after_tab, switch,
+            "Tab should reveal the switch in one frame"
+        );
         h.activate();
         h.draw();
         assert_eq!(h.read(|app, _| app.settings.confirm_quit), !confirm);
@@ -72,7 +82,6 @@ fn reverse_tab_from_search_reveals_the_last_control_or_result() {
         let result = bounds("settings-focused-result").unwrap();
         assert!(result.top() > px(0.) && result.bottom() <= bottom);
         press(&mut h, "down");
-        let input = h.read(|app, cx| app.settings.search_field().read(cx).focus_handle(cx));
         h.update(|_, window, _| assert!(input.is_focused(window)));
     }
 }

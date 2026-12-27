@@ -424,6 +424,7 @@ pub(crate) struct Settings {
     flashed_row: Option<&'static str>,
     flashed_item: Option<String>,
     reveal_scroll: std::cell::RefCell<Option<ScrollHandle>>,
+    control_bounds: Option<Rc<controls::ControlBounds>>,
     flash_timer: Option<gpui::Task<()>>,
     pub(crate) narrow_page: bool,
     pub(crate) body_width: f32,
@@ -630,6 +631,7 @@ impl Default for Settings {
             flashed_row: None,
             flashed_item: None,
             reveal_scroll: std::cell::RefCell::new(None),
+            control_bounds: None,
             flash_timer: None,
             narrow_page: false,
             body_width: 576.,
@@ -1138,6 +1140,7 @@ impl Settings {
             flashed_item: self.flashed_item.as_deref(),
             focused: None,
             reveal_scroll: &self.reveal_scroll,
+            control_bounds: self.control_bounds.as_ref(),
             narrow: self.narrow_page,
             scale: self.row_scale,
         }
@@ -1436,6 +1439,8 @@ impl Workbench {
 
         // Offline diagnostics must remain accessible when the host cannot start.
         let mut search_navigation = None;
+        let control_bounds = Rc::new(controls::ControlBounds::default());
+        self.settings.control_bounds = Some(control_bounds.clone());
         let page_content = if self.live.is_some()
             && !self.live_settings.loaded()
             && (searching || current != SectionId::About)
@@ -1481,6 +1486,7 @@ impl Workbench {
         } else {
             self.render_active_section_page(&title_input, window, cx)
         };
+        self.settings.control_bounds = None;
 
         // Async sections may render a loading card before the target exists.
         // Begin timing the flash only when the row consumed the scroll request.
@@ -1650,9 +1656,15 @@ impl Workbench {
                     {
                         this.settings.flashed_row = None;
                         this.settings.flashed_item = None;
-                        this.settings
-                            .reveal_scroll
-                            .replace(Some(page_scroll.clone()));
+                        // The page applies its offset before its children are prepainted.
+                        // Resolve the new tab stop while its frame's bounds are still current.
+                        if !control_bounds.reveal_focused(&page_scroll, window, cx)
+                            && current == SectionId::Shortcuts
+                        {
+                            this.settings
+                                .reveal_scroll
+                                .replace(Some(page_scroll.clone()));
+                        }
                     }
                     window.prevent_default();
                     cx.stop_propagation();

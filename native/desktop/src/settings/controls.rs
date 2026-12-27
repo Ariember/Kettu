@@ -7,7 +7,8 @@ pub(crate) use buttons::{
 
 use gpui::{Animation, AnimationExt};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -76,6 +77,7 @@ pub(crate) struct RowState<'a> {
     pub flashed_item: Option<&'a str>,
     pub focused: Option<&'static str>,
     pub reveal_scroll: &'a std::cell::RefCell<Option<gpui::ScrollHandle>>,
+    pub(crate) control_bounds: Option<&'a Rc<ControlBounds>>,
     pub narrow: bool,
     pub scale: f32,
 }
@@ -454,10 +456,34 @@ pub(super) fn reveal_control(scroll: &ScrollHandle, bounds: Bounds<Pixels>) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ControlBounds {
+    rows: RefCell<Vec<(gpui::FocusHandle, Bounds<Pixels>)>>,
+}
+
+impl ControlBounds {
+    pub(super) fn reveal_focused(
+        &self,
+        scroll: &ScrollHandle,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        let rows = self.rows.borrow();
+        let Some((_, bounds)) = rows
+            .iter()
+            .find(|(scope, _)| scope.contains_focused(window, cx))
+        else {
+            return false;
+        };
+        reveal_control(scroll, *bounds);
+        true
+    }
+}
+
 #[derive(IntoElement)]
 struct RowControl {
     content: Div,
-    reveal: Option<ScrollHandle>,
+    bounds: Option<Rc<ControlBounds>>,
 }
 
 impl RowControl {
@@ -469,29 +495,22 @@ impl RowControl {
         };
         Self {
             content: content.child(control),
-            reveal: if state.flashed.is_none() && state.focused.is_none() {
-                state.reveal_scroll.borrow().clone()
-            } else {
-                None
-            },
+            bounds: state.control_bounds.cloned(),
         }
     }
 }
 
 impl RenderOnce for RowControl {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
-        // Track the existing control container without adding a tab stop. Only
-        // a Tab request may reveal it, so mouse scrolling never snaps back.
+        // Keep the bounds and focus scopes from the same frame as the tab order.
         let scope = window.use_state(cx, |_, cx| cx.focus_handle());
-        let focus = scope.read(cx);
-        let reveal = self.reveal.filter(|_| focus.contains_focused(window, cx));
+        let focus = scope.read(cx).clone();
         self.content
-            .track_focus(focus)
-            .when_some(reveal, |el, scroll| {
-                el.on_children_prepainted(move |children, window, _| {
+            .track_focus(&focus)
+            .when_some(self.bounds, |el, controls| {
+                el.on_children_prepainted(move |children, _, _| {
                     if let Some(&bounds) = children.first() {
-                        reveal_control(&scroll, bounds);
-                        window.request_animation_frame();
+                        controls.rows.borrow_mut().push((focus.clone(), bounds));
                     }
                 })
             })
@@ -1266,6 +1285,7 @@ mod tests {
             flashed_item: Some("second"),
             focused: None,
             reveal_scroll: &scroll,
+            control_bounds: None,
             narrow: false,
             scale: 1.,
         };
