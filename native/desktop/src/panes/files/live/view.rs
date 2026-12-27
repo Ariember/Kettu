@@ -2239,6 +2239,7 @@ fn activate(
             let ui = &mut this.panes.files.per_project[index];
             ui.expanded_folders.clear();
             ui.selected_path = None;
+            ui.tree_anchor = None;
             this.live_files
                 .projects
                 .entry(index)
@@ -2251,6 +2252,10 @@ fn activate(
             let ui = &mut this.panes.files.per_project[index];
             ui.show_ignored = !ui.show_ignored;
             ui.selected_path = None;
+            ui.tree_anchor = None;
+            if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                ws.operations.selection.clear();
+            }
         }
         Tool::Duplicate if valid_entry => {
             let ws = this.live_files.projects.entry(index).or_default();
@@ -3937,11 +3942,18 @@ pub(crate) fn rail(
         .unwrap_or_default();
     let selection_drag = OnceCell::new();
     let selected = ui.selected_path.clone();
+    let current = ui
+        .active_tab
+        .and_then(|i| ui.tabs.get(i))
+        .map(|tab| tab.path.clone());
+    let focus = ui.tree_focus.clone();
     let filtered = !query.is_empty();
     let filter_cursor = ws.filter_cursor;
     let list_id = ("live-file-list", index);
-    let list = uniform_list(list_id, rows.len(), move |range, _, cx| {
+    let list = uniform_list(list_id, rows.len(), move |range, window, cx| {
         let workspace = workbench.read(cx).live_files.projects.get(&index);
+        let keyboard = window.last_input_was_keyboard()
+            && focus.as_ref().is_some_and(|f| f.is_focused(window));
         range
             .map(|i| {
                 let item = &rows[i];
@@ -3954,35 +3966,60 @@ pub(crate) fn rail(
                 };
                 let multi_drag =
                     selected_tree_drag(&selection_drag, workspace, index, &drag_workspace, &path);
-                let active = if filtered {
+                let cursor = if filtered {
                     i == filter_cursor
                 } else {
-                    selected.as_deref() == Some(&*path) || multi_drag.is_some()
+                    selected.as_deref() == Some(&*path)
                 };
+                let chosen = cursor || multi_drag.is_some();
+                let open = current.as_deref() == Some(&*path);
+                let cut = workspace.is_some_and(|ws| {
+                    ws.operations.batch_clipboard.as_ref().is_some_and(|clip| {
+                        clip.cut && clip.paths.iter().any(|p| inside(&path, p))
+                    }) || ws
+                        .clipboard
+                        .as_ref()
+                        .is_some_and(|clip| clip.cut && inside(&path, &clip.path))
+                });
                 let change_status = tree_change_status(workspace, entry, true);
                 let node = entry.kind;
                 let weak = workbench.downgrade();
                 let retry = item.note == Some(Note::Retry);
-                div()
+                let line = div();
+                #[cfg(feature = "visual-tests")]
+                let line = crate::ui::test_target(line, &format!("live-file-row-{i}"));
+                line
                     .id(("live-file", i))
-                    .role(Role::Button)
+                    .role(Role::TreeItem)
                     .aria_label(path.clone())
+                    .aria_selected(chosen)
+                    .when(node == Kind::Folder, |d| d.aria_expanded(item.expanded))
                     .w_full()
-                    .h(px(27.))
+                    .h(px(tree_input::ROW_HEIGHT * t.ui_scale()))
                     .flex()
                     .items_center()
-                    .pl(px(5. + (item.depth.min(8) as f32) * 13.))
-                    .pr(px(5.))
-                    .gap(px(4.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
+                    .pl(px(8. + (item.depth.min(8) as f32) * 13.))
+                    .pr(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .text_size(px(12.5 * t.ui_scale()))
                     .text_color(t.c(if entry.ignored {
-                        "text-tertiary"
+                        "text-disabled"
                     } else {
                         "text-primary"
                     }))
-                    .when(active, |d| d.bg(t.c("bg-selected")))
-                    .when(!active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                    .when(chosen || open, |d| {
+                        d.bg(t.c(if chosen && open { "bg-selected" } else { "bg-hover" }))
+                    })
+                    .when(keyboard && cursor, |d| {
+                        d.shadow(vec![
+                            gpui::BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                                .spread_radius(px(1.5))
+                                .inset(),
+                        ])
+                    })
+                    .when(!chosen && !open, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                    .when(cut, |d| d.opacity(0.5))
                     .cursor_pointer()
                     .when(node != Kind::External, |d| {
                         let hover_path = path.to_string();
@@ -4137,50 +4174,7 @@ pub(crate) fn rail(
                     })
                     .on_click(move |event, window, cx| {
                         _ = weak.update(cx, |this, cx| {
-                            if this.file_project_index() != Some(index) {
-                                return;
-                            }
-                            let toggle_multi =
-                                event.modifiers().secondary(cx) || event.modifiers().control;
-                            if toggle_multi && node != Kind::External {
-                                let ws = this.live_files.projects.entry(index).or_default();
-                                if !ws.operations.selection.remove(path.as_ref()) {
-                                    ws.operations.selection.insert(path.to_string());
-                                }
-                                this.panes.files.per_project[index].selected_path =
-                                    Some(path.to_string());
-                                cx.notify();
-                                return;
-                            }
-                            if let Some(ws) = this.live_files.projects.get_mut(&index) {
-                                ws.operations.selection.clear();
-                            }
-                            match node {
-                                Kind::File => {
-                                    this.open_live_file(&path, is_double_click(event), cx);
-                                    this.focus.focus(window, cx);
-                                }
-                                Kind::Folder => {
-                                    let ui = &mut this.panes.files.per_project[index];
-                                    let ws = this.live_files.projects.entry(index).or_default();
-                                    ws.cancel_delete();
-                                    ws.confirm = None;
-                                    ws.operations.direct_delete = None;
-                                    ws.error = None;
-                                    ui.tree_edit = None;
-                                    ui.selected_path = Some(path.to_string());
-                                    if retry {
-                                        ws.folder_errors.remove(&*path);
-                                        ws.visible = None;
-                                    } else if !ui.expanded_folders.remove(&*path) {
-                                        ui.expanded_folders.insert(path.to_string());
-                                    }
-                                    cx.notify();
-                                }
-                                Kind::External => {
-                                    actions::inspect_link_target(this, index, path.to_string(), cx);
-                                }
-                            }
+                            tree_input::click(this, index, i, &path, event, window, cx);
                         });
                     })
             })
@@ -4189,7 +4183,18 @@ pub(crate) fn rail(
     .track_scroll(&ws.scroll)
     .w_full()
     .h_full();
-    rail.child(div().flex_1().min_h_0().w_full().px(px(4.)).child(list))
+    rail.child(
+        div()
+            .id(("live-file-tree", index))
+            .role(Role::Tree)
+            .aria_label(t.tr("Project files", "项目文件"))
+            .when_some(ui.tree_focus.as_ref(), |el, handle| el.track_focus(handle))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(4.))
+            .child(list),
+    )
 }
 
 fn tree_change_status(

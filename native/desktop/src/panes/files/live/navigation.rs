@@ -577,6 +577,7 @@ pub(super) fn handle_rail_keydown(
     let ui = &this.panes.files.per_project[index];
     // Never hijack typing inside search or rename/new-entry inputs.
     if ui.tree_edit.is_some()
+        || crate::keys::is_ime_preedit(&event.keystroke)
         || ui
             .search_input
             .as_ref()
@@ -585,9 +586,38 @@ pub(super) fn handle_rail_keydown(
         return;
     }
     let stroke = &event.keystroke;
+    let in_tree = ui.tree_focus.as_ref().is_some_and(|f| f.is_focused(window));
+    if in_tree
+        && !crate::keys::matches_binding(stroke, "Esc")
+        && this.live_files.projects.get(&index).is_some_and(|ws| {
+            ws.context_menu.is_some()
+                || ws.confirm.is_some()
+                || ws.operations.direct_delete.is_some()
+                || ws.operations.link_target.is_some()
+        })
+    {
+        return;
+    }
+    if in_tree && tree_input::key_down(this, index, event, window, cx) {
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        return;
+    }
     if crate::keys::matches_binding(stroke, "Esc") {
         if let Some(ws) = this.live_files.projects.get_mut(&index) {
-            let had = !ws.operations.selection.is_empty()
+            let cut = ws
+                .operations
+                .batch_clipboard
+                .as_ref()
+                .is_some_and(|clip| clip.cut)
+                || ws.clipboard.as_ref().is_some_and(|clip| clip.cut);
+            if cut {
+                ws.operations.batch_clipboard = None;
+                ws.clipboard = None;
+            }
+            let had = cut
+                || !ws.operations.selection.is_empty()
                 || ws.operations.direct_delete.is_some()
                 || ws.operations.link_target.is_some()
                 || ws.hover.active.is_some();
@@ -607,6 +637,34 @@ pub(super) fn handle_rail_keydown(
         return;
     }
     let targets = actions::active_selection_paths(this, index);
+    if in_tree && !targets.is_empty() {
+        let relative = crate::keys::matches_binding(stroke, "Mod+Alt+Shift+C");
+        if relative || crate::keys::matches_binding(stroke, "Mod+Alt+C") {
+            let root = &this.panes.projects[index].key;
+            let text = if relative {
+                targets.join("\n")
+            } else {
+                targets
+                    .iter()
+                    .map(|path| diff_view::join_project_path(root, path))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            this.notice(this.theme.tr("Path copied", "已复制路径"), cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if crate::keys::matches_binding(stroke, "Mod+Alt+R")
+            && supports_local_file_actions(this, index)
+        {
+            reveal_in_file_manager(this, index, targets[0].clone(), cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+    }
     if crate::keys::matches_binding(stroke, "Mod+C") && !targets.is_empty() {
         actions::set_batch_clipboard(this, index, targets, false, cx);
         window.prevent_default();
@@ -633,7 +691,7 @@ pub(super) fn handle_rail_keydown(
         return;
     }
     if (crate::keys::matches_binding(stroke, "Delete")
-        || crate::keys::matches_binding(stroke, "Backspace"))
+        || crate::keys::matches_binding(stroke, "Mod+Backspace"))
         && !targets.is_empty()
     {
         actions::prompt_direct_delete(this, index, targets, cx);

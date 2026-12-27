@@ -1,4 +1,5 @@
 mod live;
+mod tab_strip;
 
 use super::{
     Panes,
@@ -195,6 +196,8 @@ pub(super) struct ProjectFilesUi {
     pub(super) active_tab: Option<usize>,
     pub(super) expanded_folders: BTreeSet<String>,
     pub(super) selected_path: Option<String>,
+    tree_focus: Option<FocusHandle>,
+    tree_anchor: Option<SharedString>,
     pub(super) rail_open: bool,
     pub(super) rail_wide: bool,
     pub(super) show_ignored: bool,
@@ -313,6 +316,8 @@ impl FilesPaneState {
             active_tab,
             expanded_folders: expanded,
             selected_path: first_path,
+            tree_focus: None,
+            tree_anchor: None,
             rail_open: true,
             rail_wide: false,
             show_ignored: false,
@@ -1199,7 +1204,7 @@ pub(super) fn render_files_pane(
         (width * 0.78).clamp(210.0, 272.0)
     };
 
-    let tabbar = render_file_tabbar(this, proj_idx, t, cx);
+    let tabbar = render_file_tabbar(this, proj_idx, t, window, cx);
     let stage = if is_live {
         live::stage(this, proj_idx, t, cx)
     } else if this.panes.files.per_project[proj_idx].is_local() {
@@ -1223,7 +1228,7 @@ pub(super) fn render_files_pane(
         None
     };
 
-    let body_h = (height - 34.0).max(120.0);
+    let body_h = (height - 34. * t.ui_scale()).max(120.);
 
     let body = if wide {
         row()
@@ -1359,6 +1364,7 @@ fn render_file_tabbar(
     this: &mut Workbench,
     proj_idx: usize,
     t: Theme,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> gpui::Div {
     let ui = &this.panes.files.per_project[proj_idx];
@@ -1448,39 +1454,61 @@ fn render_file_tabbar(
                 .child(t.tr("No open files", "暂无打开的文件")),
         );
     } else {
-        let mut scroll_tabs = row().h_full().gap(px(3.)).pr(px(4.));
+        let scroll = tab_strip::scroll_handle(proj_idx, ui, window, cx);
+        let mut scroll_tabs = row()
+            .id(("files-tab-strip", proj_idx))
+            .role(gpui::Role::TabList)
+            .aria_label(t.tr("Open files", "已打开的文件"))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(px(2.))
+            .overflow_x_scroll()
+            .track_scroll(&scroll);
         let is_live_tab = this.live.is_some();
-        for FileTabSnapshot {
-            idx,
-            path,
-            icon_path,
-            name,
-            note,
-            is_preview,
-            dirty,
-            selected,
-            change_status,
-            review_count,
-        } in tab_snapshots
-        {
+        for tab in tab_snapshots {
+            let state = tab_strip::Tab::state(proj_idx, &tab.path, window, cx);
+            let close = state.close_slot(proj_idx, &tab, &scroll, t, window, cx);
+            let FileTabSnapshot {
+                idx,
+                path,
+                icon_path,
+                name,
+                note,
+                is_preview,
+                dirty,
+                selected,
+                change_status,
+                review_count,
+            } = tab;
             let tab_id: SharedString = format!("ftab-{proj_idx}-{idx}").into();
-            let close_id: SharedString = format!("ftab-x-{proj_idx}-{idx}").into();
             let drag_label: SharedString = name.clone().into();
             let hover_tab_path = path.clone();
             let menu_path = path.clone();
             let hover_project_key = project_key.clone();
+            let button = div();
+            #[cfg(feature = "visual-tests")]
+            let button = crate::ui::test_target(button, &format!("files-tab-{idx}"));
             scroll_tabs = scroll_tabs.child(
-                div()
+                button
                     .id(tab_id)
+                    .role(gpui::Role::Tab)
+                    .aria_label(path.clone())
+                    .aria_selected(selected)
+                    .when(dirty, |d| d.aria_description(t.tr("Unsaved", "未保存")))
+                    .track_focus(&state.focus)
+                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .h(px(26.))
+                    .h(px(26. * t.ui_scale()))
                     .pl(px(7.))
-                    .pr(px(5.))
-                    .max_w(px(196.))
+                    .pr(px(4.))
+                    .max_w(px(184. * t.ui_scale()))
                     .rounded(px(7.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .cursor_pointer()
                     .when(is_live_tab, |d| {
                         d.on_mouse_down(
@@ -1498,32 +1526,34 @@ fn render_file_tabbar(
                             }),
                         )
                     })
-                    .when(is_live_tab && !selected, |d| {
-                        d.on_hover(cx.listener(move |this, &over, _, cx| {
-                            if over {
-                                let parsed = crate::files_live::parse_root_file_tab_id(
-                                    &hover_project_key,
-                                    &hover_tab_path,
-                                );
-                                live::schedule_hover_open(
-                                    this,
-                                    proj_idx,
-                                    crate::files_live::HoverTarget {
-                                        root: parsed.is_external.then(|| parsed.root.to_owned()),
-                                        path: parsed.path.to_owned(),
-                                        is_folder: false,
-                                        range: None,
-                                    },
-                                    cx,
-                                );
-                            } else {
-                                live::schedule_hover_close(this, proj_idx, cx);
-                            }
-                        }))
-                    })
+                    .on_hover(cx.listener(move |this, &over, _, cx| {
+                        state.hovered.set(over);
+                        cx.notify();
+                        if !is_live_tab || selected {
+                            return;
+                        }
+                        if over {
+                            let parsed = crate::files_live::parse_root_file_tab_id(
+                                &hover_project_key,
+                                &hover_tab_path,
+                            );
+                            live::schedule_hover_open(
+                                this,
+                                proj_idx,
+                                crate::files_live::HoverTarget {
+                                    root: parsed.is_external.then(|| parsed.root.to_owned()),
+                                    path: parsed.path.to_owned(),
+                                    is_folder: false,
+                                    range: None,
+                                },
+                                cx,
+                            );
+                        } else {
+                            live::schedule_hover_close(this, proj_idx, cx);
+                        }
+                    }))
                     .when(selected, |d| {
                         d.bg(t.c("bg-surface"))
-                            .border_1()
                             .border_color(t.c("border-default"))
                             .text_color(t.c("text-primary"))
                     })
@@ -1582,6 +1612,7 @@ fn render_file_tabbar(
                                     .and_then(|a| ui.tabs.get(a))
                                     .map(|tab| tab.path.clone());
                                 ui.active_tab = Some(idx);
+                                ui.tree_anchor = None;
                                 let next = if let Some(tab) = ui.tabs.get_mut(idx) {
                                     ui.selected_path = Some(tab.path.clone());
                                     if is_double_click(ev) {
@@ -1601,6 +1632,8 @@ fn render_file_tabbar(
                                         live::auto_save_tab(this, proj_idx, prev, cx);
                                     }
                                     let ws = this.live_files.projects.entry(proj_idx).or_default();
+                                    ws.operations.selection.clear();
+                                    ws.hover.dismiss();
                                     ws.pending_reveal = Some(p.clone());
                                     if ws.wide == Some(false) {
                                         this.panes.files.per_project[proj_idx].rail_open = false;
@@ -1623,20 +1656,17 @@ fn render_file_tabbar(
                         div()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(if selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
+                            .text_size(px(12.5 * t.ui_scale()))
+                            .font_weight(FontWeight::MEDIUM)
                             .when(is_preview, |d| d.italic())
                             .child(name),
                     )
                     .when(!note.is_empty(), |d| {
                         d.child(
                             div()
-                                .flex_none()
-                                .text_size(px(11.))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11. * t.ui_scale()))
                                 .text_color(t.c("text-tertiary"))
                                 .child(note),
                         )
@@ -1659,46 +1689,10 @@ fn render_file_tabbar(
                     .when_some(change_status, |d, status| {
                         d.child(live::live_change_badge(status, t))
                     })
-                    .when(dirty, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .w(px(6.))
-                                .h(px(6.))
-                                .rounded(px(999.))
-                                .bg(t.c("pane-fox")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(close_id)
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(17.))
-                            .h(px(17.))
-                            .rounded(px(4.))
-                            .hover(|s| {
-                                s.bg(t.c("pane-tab-x-hover"))
-                                    .text_color(t.c("text-primary"))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_file_tab(proj_idx, idx, window, cx);
-                            }))
-                            .child(icon("Cancel01Icon", 11., t.c("text-tertiary"))),
-                    ),
+                    .child(close),
             );
         }
-        strip = strip.child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .overflow_x_scrollbar()
-                .child(scroll_tabs),
-        );
+        strip = strip.child(scroll_tabs);
     }
 
     let tab_count = this.panes.files.per_project[proj_idx].tabs.len();
@@ -1707,7 +1701,7 @@ fn render_file_tabbar(
     row()
         .flex_none()
         .w_full()
-        .h(px(34.))
+        .h(px(34. * t.ui_scale()))
         .px(px(6.))
         .gap(px(4.))
         .bg(t.c("bg-app"))

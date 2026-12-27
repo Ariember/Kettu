@@ -8,6 +8,7 @@ mod markdown_find;
 mod media_view;
 mod navigation;
 mod review_view;
+mod tree_input;
 mod view;
 
 pub(super) use actions::auto_save_tab;
@@ -103,6 +104,10 @@ impl Workbench {
         ws.preview_menu_open = false;
         ws.operations.direct_delete = None;
         ui.tree_edit = None;
+        if ui.selected_path.as_deref() != Some(path.as_str()) {
+            ws.operations.selection.clear();
+            ui.tree_anchor = None;
+        }
         if ws.tree.as_ref().and_then(|tree| tree.kind(&path)) == Some(Kind::Folder) {
             ui.rail_open = true;
             ui.expanded_folders.extend(ancestor_folders(&path));
@@ -1881,6 +1886,8 @@ pub(super) fn inputs(
     cx: &mut Context<Workbench>,
 ) {
     let ui = &mut this.panes.files.per_project[index];
+    ui.tree_focus
+        .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
     if ui.search_input.is_some() {
         return;
     }
@@ -1907,6 +1914,10 @@ pub(super) fn inputs(
                 }
                 let raw = state.read(cx).value().to_string();
                 let ui = &mut this.panes.files.per_project[index];
+                ui.tree_anchor = None;
+                if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                    ws.operations.selection.clear();
+                }
                 if ui.search_mode == SearchMode::File
                     && let Some(stripped) = raw.strip_prefix('?')
                 {
