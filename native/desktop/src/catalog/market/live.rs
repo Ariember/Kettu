@@ -1403,6 +1403,15 @@ impl Workbench {
                     col_w,
                     t,
                     |kind, limit, size, cx| {
+                        if kind == MarketKindFilter::Workflows {
+                            let listed = self
+                                .directory_items(overview)
+                                .iter()
+                                .chain(&overview.community.featured);
+                            return super::home::workflow_preview(listed, t)
+                                .into_iter()
+                                .collect();
+                        }
                         entries
                             .iter()
                             .filter(|item| item.kind() == kind)

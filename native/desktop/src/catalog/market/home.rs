@@ -8,7 +8,7 @@ use crate::Workbench;
 use crate::catalog::data::TileBrand;
 use crate::catalog::widgets::{tile_accent_color, tile_watermark_svg};
 use crate::catalog::{MarketKindFilter, MarketSubView};
-use crate::market_live::LiveDetailTarget;
+use crate::market_live::{LiveCommunityItem, LiveDetailTarget};
 use crate::ui::{
     Theme, col, icon,
     motion::{Fill, GlideFill},
@@ -25,6 +25,61 @@ pub(super) struct Preview {
     pub description: String,
     pub icon: AnyElement,
     pub target: PreviewTarget,
+}
+
+fn featured_flow<'a>(
+    items: impl Iterator<Item = &'a LiveCommunityItem>,
+) -> Option<&'a LiveCommunityItem> {
+    items
+        .filter(|item| item.kind == "workflow" && item.steps_count > 1)
+        .min_by_key(|item| item.slug != "safe-refactor")
+}
+
+pub(super) fn workflow_preview<'a>(
+    items: impl Iterator<Item = &'a LiveCommunityItem>,
+    t: Theme,
+) -> Option<Preview> {
+    let item = featured_flow(items)?;
+    let count = item.steps_count;
+    let scale = t.ui_scale();
+    let mut steps = row().min_w_0().max_w_full().overflow_hidden();
+    // The directory gives a count. Only the detail view has the actual step definitions.
+    for index in 0..count.min(5) {
+        if index > 0 {
+            steps = steps.child(div().w(px(7. * scale)).h(px(1.)).bg(t.c("border-default")));
+        }
+        steps = steps.child(
+            row()
+                .size(px(24. * scale))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"))
+                .text_color(t.c("shell-ink"))
+                .text_size(px(12. * scale))
+                .justify_center()
+                .child((index + 1).to_string()),
+        );
+    }
+    if count > 5 {
+        steps = steps.child(
+            div()
+                .ml(px(5.))
+                .text_size(px(12. * scale))
+                .text_color(t.c("text-secondary"))
+                .child(format!("+{}", count - 5)),
+        );
+    }
+    Some(Preview {
+        title: if t.zh {
+            format!("{} · {count} 步", item.name)
+        } else {
+            format!("{} · {count} steps", item.name)
+        },
+        description: item.description.clone(),
+        icon: steps.into_any_element(),
+        target: PreviewTarget::Live(LiveDetailTarget::Community(item.id.clone())),
+    })
 }
 
 pub(super) fn kind_line(kind: MarketKindFilter, t: Theme) -> &'static str {
@@ -80,7 +135,19 @@ pub(super) fn kind_cards(
         let target = RailNavTarget::for_kind(kind);
         let wide = matches!(kind, MarketKindFilter::Mcp | MarketKindFilter::Skills)
             && room >= 4. * (size + 10.) + 156. * scale;
-        let capacity = if wide { 8 } else { across };
+        let flow = kind == MarketKindFilter::Workflows;
+        let capacity = if flow {
+            1
+        } else if wide {
+            8
+        } else {
+            across
+        };
+        let art_width = if flow {
+            room.max(1.)
+        } else {
+            (size + 10.) * across as f32
+        };
         let entries = preview(kind, capacity, size, cx);
         let label = target.label(t);
         let info = col()
@@ -119,7 +186,7 @@ pub(super) fn kind_cards(
             .relative()
             .flex_none()
             .flex_wrap()
-            .w(px((size + 10.) * across as f32))
+            .w(px(art_width))
             .child(fill.layer(Fill::Rail, t));
         if entries.is_empty() {
             let tile = fallback(kind);
@@ -155,7 +222,8 @@ pub(super) fn kind_cards(
                 .track_focus(&focuses[index])
                 .relative()
                 .flex_none()
-                .size(px(size + 10.))
+                .h(px(size + 10.))
+                .w(px(if flow { art_width } else { size + 10. }))
                 .justify_center()
                 .rounded(px(12.))
                 .cursor_pointer()
@@ -231,4 +299,29 @@ pub(super) fn kind_cards(
         cards.push(card.into_any_element());
     }
     card_grid(cards, columns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_preview_prefers_the_featured_multistep_workflow_when_listed() {
+        let listing = |slug: &str, kind: &str, count: usize| -> LiveCommunityItem {
+            serde_json::from_value(serde_json::json!({
+                "id": slug, "name": slug, "slug": slug, "handle": "studio",
+                "kind": kind, "stepsCount": count
+            }))
+            .unwrap()
+        };
+        let entries = [
+            listing("single", "workflow", 1),
+            listing("helper", "skill", 3),
+            listing("review", "workflow", 4),
+            listing("safe-refactor", "workflow", 7),
+        ];
+        assert!(featured_flow(entries[..2].iter()).is_none());
+        assert_eq!(featured_flow(entries[..3].iter()).unwrap().id, "review");
+        assert_eq!(featured_flow(entries.iter()).unwrap().id, "safe-refactor");
+    }
 }
