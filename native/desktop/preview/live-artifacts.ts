@@ -57,6 +57,7 @@ import { CONTENT_ENTRIES, isArtifactTypeName } from '@shared/artifact-types'
 import { CANVAS_FILE, CanvasError, parseCanvasOps, type CanvasOp } from '@shared/canvas-doc'
 import type { Deck, Slide } from '@shared/artifact-slides'
 import type { Cell, CellInput, Workbook, WorkbookSheet } from '@shared/artifact-sheet'
+import { createRedactor } from '@shared/log/redact'
 import { PortRequestError } from '@shared/port-rpc'
 import {
   ARTIFACT_FRAME_MAX_INLINE_ASSET_BYTES,
@@ -108,6 +109,7 @@ import {
   type WireExportResult,
 } from './live-artifacts-export'
 import { inspectImageBytes } from './live-files'
+import { artifactDocument } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
@@ -256,6 +258,9 @@ export function createHostArtifactImporter(
     },
   }
 }
+
+// The completed HTML is executable. Redact host metadata before embedding it.
+const redactFrameText = createRedactor()
 
 const MAX_ARTIFACTS = 1_000
 const MAX_VERSIONS = 200
@@ -4043,7 +4048,7 @@ export class ArtifactsService {
     if (sourceText === null) throw new PreviewError('not_found')
 
     const document = await buildArtifactCaptureDocument({
-      title: summary.title,
+      title: redactFrameText(summary.title),
       kind,
       path: targetPath,
       sourceText,
@@ -4055,7 +4060,7 @@ export class ArtifactsService {
       locale,
     })
 
-    return {
+    return artifactDocument({
       action: 'prepareCapture',
       id,
       version: actualVersion,
@@ -4064,7 +4069,7 @@ export class ArtifactsService {
       width: pageWidth,
       height: pageHeight,
       document,
-    }
+    })
   }
 
   private async openArtifactFrame(
@@ -4172,7 +4177,7 @@ export class ArtifactsService {
       if (canvasOv && canvasOv.kind === 'canvas' && canvasOv.pages.length > 0) {
         for (const p of canvasOv.pages) {
           if (p.file && files.has(p.file) && !pages.some((o) => o.path === p.file)) {
-            pages.push({ path: p.file, label: p.name || p.file })
+            pages.push({ path: p.file, label: redactFrameText(p.name || p.file) })
           }
         }
         if (!targetPath || !files.has(targetPath)) {
@@ -4184,7 +4189,7 @@ export class ArtifactsService {
     } else {
       for (const p of files) {
         if (/\.html?$/i.test(p)) {
-          pages.push({ path: p, label: p })
+          pages.push({ path: p, label: redactFrameText(p) })
         }
       }
       if (!targetPath || !files.has(targetPath)) {
@@ -4209,7 +4214,7 @@ export class ArtifactsService {
             n: pinNum,
             threadId: clean.id,
             src: clean.anchorOffset,
-            anchorText: snippet(clean.anchorText, SNIPPET_CHARS),
+            anchorText: snippet(redactFrameText(clean.anchorText), SNIPPET_CHARS),
             anchorPath: clean.anchorPath || targetPath,
             resolved: clean.resolved,
             answered: clean.comments.some((m) => m.byAgent),
@@ -4217,7 +4222,7 @@ export class ArtifactsService {
               n: m.n,
               byAgent: m.byAgent,
               byOwner: m.byOwner,
-              body: m.body,
+              body: redactFrameText(m.body),
               createdAt: m.createdAt,
               sentAt: m.sentAt,
             })),
@@ -4231,7 +4236,7 @@ export class ArtifactsService {
     const built = await buildArtifactFrameWindow({
       artifactId: id,
       inline,
-      title: summary.title,
+      title: redactFrameText(summary.title),
       kind,
       version: actualVersion,
       latestVersion: summary.version,
@@ -4249,7 +4254,7 @@ export class ArtifactsService {
       threads: frameThreads,
       pages,
     })
-    return { action: 'openFrame', ...built, title: summary.title }
+    return artifactDocument({ action: 'openFrame', ...built, title: summary.title })
   }
 
   private async readArtifactFileBase64(

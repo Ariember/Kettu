@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
 import process from 'node:process'
+import { PassThrough } from 'node:stream'
 import vm from 'node:vm'
 
 const WEB_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D6'
@@ -282,10 +283,13 @@ function checkInlineControls(built, threadId, offset) {
 
 // Only the hidden Windows integration test runs this driver. It exercises real DOM events,
 // preview updates and retries while keeping all calls to the native bridge in the production code.
-async function inlineBrowserFixture(build) {
-  const sourceText = `<!doctype html><body><h1>Old heading</h1>
+function inlineBrowserFixture() {
+  const sourceText = `<!doctype html><body><h1>Waiting</h1><button>Old heading</button>
     <script>
     const heading = document.querySelector('h1')
+    const button = document.querySelector('button')
+    button.addEventListener('click', () => { heading.textContent = button.textContent })
+    button.click()
     addEventListener('message', event => {
       if (event.source !== parent || event.data !== 'pick-heading') return
       const {left, top} = heading.getBoundingClientRect()
@@ -297,25 +301,6 @@ async function inlineBrowserFixture(build) {
       if (heading.textContent === 'New heading') parent.postMessage('preview-applied', '*')
     }).observe(heading, { childList: true })
     </script></body>`
-  const built = await build({
-    artifactId: WEB_ID,
-    title: 'Live inline test',
-    kind: 'web',
-    inline: true,
-    version: 1,
-    latestVersion: 1,
-    path: 'index.html',
-    sourceText,
-    files: new Set(['index.html']),
-    readText: async () => null,
-    readDataUrl: async () => null,
-    strict: true,
-    canEdit: true,
-    canComment: true,
-    theme: 'light',
-    locale: 'en',
-    threads: [],
-  })
   const driver = `<script>
     const frame = document.querySelector('iframe')
     const save = () => document.querySelector('#kaf-side .primary').click()
@@ -338,37 +323,26 @@ async function inlineBrowserFixture(build) {
       if (command.t === 'result' && command.error) save()
     })
     </script>`
-  process.stdout.write(
-    JSON.stringify({
-      document: built.document.replace('</body>', driver + '</body>'),
-      bridgeToken: built.bridgeToken,
-      offset: sourceText.indexOf('<h1>'),
-    }),
-  )
+  return { sourceText, driver }
 }
 
-async function run() {
-  const { runnerImport } = await import('vite')
-  const resolveCfg = {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
+async function run(server) {
+  const load = (name) => server.ssrLoadModule(path.join(import.meta.dirname, name))
+  const frameMod = await load('live-artifact-frame.ts')
+  const { ArtifactsService } = await load('live-artifacts.ts')
+  const { LivePipeWriter } = await load('live-pipe.ts')
+  const wire = (data, overrides = {}) => {
+    const output = new PassThrough()
+    const writer = new LivePipeWriter(output, {
+      onOverflow: assert.fail,
+      onInvalidBinary: assert.fail,
+      onError: assert.fail,
+    })
+    const frame = { v: 1, op: 'service', service: 'artifacts', id: 0, token: 1, data, ...overrides }
+    assert.ok(writer.write(frame))
+    return JSON.parse(output.read()).data
   }
-  const { module: frameMod } = await runnerImport(
-    path.join(import.meta.dirname, 'live-artifact-frame.ts'),
-    resolveCfg,
-  )
-  if (process.argv[2] === '--inline-browser-fixture') {
-    return inlineBrowserFixture(frameMod.buildArtifactFrameWindow)
-  }
-  const { module: serviceMod } = await runnerImport(
-    path.join(import.meta.dirname, 'live-artifacts.ts'),
-    resolveCfg,
-  )
-
-  const { buildArtifactFrameWindow } = frameMod
-  const { ArtifactsService } = serviceMod
-
-  // 1. Web HTML: exact source marks, local CSS/JS/module/image inlining, params extraction, XSS immunity.
+  const fixture = process.argv[2] === '--inline-browser-fixture' ? inlineBrowserFixture() : null
   const webHtml = [
     '<!doctype html><html><head>',
     '<link rel="stylesheet" href="./style.css">',
@@ -380,7 +354,13 @@ async function run() {
     '<!-- </script><script>window.__xss=1</script> -->',
     '</body></html>',
   ].join('\n')
+  if (!fixture) await verifyBuilder(frameMod, webHtml)
+  await verifyService(ArtifactsService, wire, fixture?.sourceText ?? webHtml, fixture)
+}
 
+async function verifyBuilder(frameMod, webHtml) {
+  // 1. Web HTML: exact source marks, local CSS/JS/module/image inlining, params extraction, XSS immunity.
+  const { buildArtifactFrameWindow } = frameMod
   const files = new Map([
     ['index.html', webHtml],
     ['style.css', 'h1 { color: var(--accent, #2563eb); }'],
@@ -606,7 +586,9 @@ async function run() {
   for (const page of [builtWeb, canvasBuilt]) {
     checkThemeUpdates(page, frameMod.ARTIFACT_FRAME_THEME_TOKENS, false)
   }
+}
 
+async function verifyService(ArtifactsService, wire, webHtml, fixture) {
   // 4. ArtifactsService openFrame (web + canvas + real CommentThread protocol) & readFile integration.
   const THREAD_OPEN = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
   const THREAD_DONE = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
@@ -649,7 +631,7 @@ async function run() {
           return [
             {
               id: WEB_ID,
-              title: 'Interactive App',
+              title: 'Interactive App token=title-canary',
               kind: 'web',
               project: '/repo/kettu',
               projectName: 'kettu',
@@ -725,7 +707,7 @@ async function run() {
             return { type: 'text/css', bytes: toBuffer('h1{color:#2563eb}') }
           }
           if (params.path === 'app.js') {
-            return { type: 'text/javascript', bytes: toBuffer('console.log("ok")') }
+            return { type: 'text/javascript', bytes: toBuffer('const token = document.title') }
           }
           if (params.path === 'data.json') {
             return { type: 'application/json', bytes: toBuffer('{"value":42}') }
@@ -756,7 +738,7 @@ async function run() {
                     author: { person: 'owner', session: null },
                     createdAt: 1000,
                     sentAt: null,
-                    body: 'Tighten hero contrast',
+                    body: 'Tighten hero contrast token=comment-canary',
                   },
                   {
                     n: 1,
@@ -802,6 +784,27 @@ async function run() {
   })
 
   await service.handle(0, 1, { action: 'list' })
+  if (fixture) {
+    const built = wire(
+      await service.handle(0, 2, {
+        action: 'openFrame',
+        id: WEB_ID,
+        version: 2,
+        theme: 'light',
+        locale: 'zh',
+        inline: true,
+      }),
+    )
+    await service.close()
+    process.stdout.write(
+      JSON.stringify({
+        document: built.document.replace('</body>', fixture.driver + '</body>'),
+        bridgeToken: built.bridgeToken,
+        offset: webHtml.indexOf('<h1>'),
+      }),
+    )
+    return
+  }
   const opened = await service.handle(0, 2, {
     action: 'openFrame',
     id: WEB_ID,
@@ -830,7 +833,32 @@ async function run() {
   })
   assert.equal(commentReads, reads)
   assert.ok(!inline.document.includes(THREAD_OPEN))
-  checkInlineControls(inline, THREAD_OPEN, webHtml.indexOf('<h1'))
+  const received = wire(inline)
+  assert.ok(received.document === inline.document, 'The desktop pipe changed the preview script')
+  assert.ok(received.document.includes(received.bridgeToken))
+  assert.ok(!received.title.includes('title-canary'))
+  assert.ok(!received.document.includes('title-canary'))
+  assert.ok(!opened.document.includes('comment-canary'))
+  checkInlineControls(received, THREAD_OPEN, webHtml.indexOf('<h1'))
+  assert.ok(wire(opened).document === opened.document)
+  const remote = (service) =>
+    wire(
+      { event: 'frame', frame: { v: 1, op: 'service', service, id: 1, token: 1, data: inline } },
+      { service: 'remote', token: 0 },
+    ).frame.data
+  assert.ok(remote('artifacts').document === inline.document)
+  for (const other of [
+    remote('files'),
+    wire({ ...inline }),
+    wire(inline, { service: 'files' }),
+    wire(inline, { token: 0 }),
+    wire({ nested: inline }).nested,
+  ]) {
+    assert.ok(other.document.includes('<redacted>'))
+    assert.ok(!other.document.includes(inline.bridgeToken))
+  }
+  inline.document = 'token=changed-canary'
+  assert.equal(wire(inline).document, 'token=<redacted>')
   await assert.rejects(
     () =>
       service.handle(0, 10, {
@@ -891,6 +919,7 @@ async function run() {
     locale: 'en',
   })
   assert.equal(webCapture.action, 'prepareCapture')
+  assert.ok(wire(webCapture).document.includes('const token = document.title'))
   assert.equal(webCapture.id, WEB_ID)
   assert.equal(webCapture.version, 2)
   assert.ok(webCapture.document.includes('h1{color:#2563eb}'))
@@ -914,4 +943,18 @@ async function run() {
   console.log('Live artifact frame checks passed.')
 }
 
-await run()
+const { createServer } = await import('vite')
+const server = await createServer({
+  root: import.meta.dirname,
+  configFile: false,
+  resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+  logLevel: 'silent',
+  server: { middlewareMode: true, watch: null, hmr: false },
+  optimizeDeps: { noDiscovery: true },
+  appType: 'custom',
+})
+try {
+  await run(server)
+} finally {
+  await server.close()
+}
