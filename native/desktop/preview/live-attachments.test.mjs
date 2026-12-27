@@ -93,7 +93,7 @@ export async function verifyLiveAttachments(LiveClient) {
         case 'sessions.unwatch':
         case 'sessions.show':
         case 'sessions.prompt':
-        case 'sessions.sendNow':
+        case 'sessions.steer':
           return
         case 'sessions.create':
           return params.projectPath === null ? scratch : session
@@ -326,10 +326,11 @@ export async function verifyLiveAttachments(LiveClient) {
       token: 3,
     })
     assert.equal(paramsFor('attachments.remove').length, 6)
-    fail = 'sessions.sendNow'
+    fail = 'sessions.steer'
     const [queued, later] = await invoke({ ...queue, now: true })
     assert.deepEqual(queued, { v: 1, op: 'queued', id: 0, token: 3, entry: queueId })
     assert.equal(later.action, 'sendnow')
+    assert.deepEqual(paramsFor('sessions.steer'), [{ sessionId: session.id, itemId: queueId }])
     assert.equal(paramsFor('attachments.remove').length, 6)
     assert.equal(paramsFor('sessions.queue').at(-1).content[0].ref.attachment.type, 'image')
     assert.deepEqual(await invoke({ op: 'unqueue', entry: queueId }), [
@@ -342,7 +343,8 @@ export async function verifyLiveAttachments(LiveClient) {
     assert.deepEqual(await invoke({ ...queue, now: true }), [
       { v: 1, op: 'queued', id: 0, token: 3 },
     ])
-    assert.equal(paramsFor('sessions.sendNow').length, 1)
+    assert.equal(paramsFor('sessions.steer').length, 1)
+    assert.deepEqual(paramsFor('sessions.sendNow'), [])
 
     const before = paramsFor('sessions.prompt').length
     const fake = await selected('fake.png', 'image')

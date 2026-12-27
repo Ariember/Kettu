@@ -2933,12 +2933,11 @@ impl Workbench {
             return;
         }
         let displayed = message.displayed();
-        let waiting = self.sessions[self.active].waiting;
         let active_project = self.sessions[self.active].project.clone();
         let was_new = self.is_new_session();
         if self.submit(
             message,
-            send_immediately(waiting, self.settings.queue_while_running, alternate),
+            self.draft_send_now(self.active, alternate),
             window,
             cx,
         ) {
@@ -2975,18 +2974,12 @@ impl Workbench {
         if session.archived {
             return false;
         }
-        let waiting = session.waiting;
         let prev_draft = self.composer.value(cx);
         let prev_sel = self.composer.selected_range(cx);
         let payload = trimmed.to_owned();
         let message = Submission::plain(payload.clone());
         let displayed = message.displayed();
-        let sent = self.submit(
-            message,
-            send_immediately(waiting, self.settings.queue_while_running, false),
-            window,
-            cx,
-        );
+        let sent = self.submit(message, self.draft_send_now(self.active, false), window, cx);
         if sent {
             self.track_composed_text(displayed, payload);
             if !prev_draft.is_empty() {
@@ -4711,6 +4704,7 @@ impl Workbench {
             )
             .map(SharedString::new);
 
+        let queue_reply = running && !self.draft_send_now(index, false);
         let target_placeholder: SharedString = if suggestion.is_some() {
             SharedString::default()
         } else if is_new {
@@ -4729,7 +4723,7 @@ impl Workbench {
             t.tr("Answer in the form above", "请在上方表单中回答")
                 .into()
         } else {
-            reply_placeholder(t, waiting, running, self.settings.queue_while_running).into()
+            reply_placeholder(t, waiting, running, queue_reply).into()
         };
 
         if focused
@@ -5001,9 +4995,7 @@ impl Workbench {
         } else {
             let send_label: SharedString = if let Some(label) = bot_handoff_label.clone() {
                 label
-            } else if running
-                && !send_immediately(waiting, self.settings.queue_while_running, false)
-            {
+            } else if queue_reply {
                 t.tr("Queue a message", "排队一条消息").into()
             } else {
                 t.tr("Send", "发送").into()
@@ -5046,6 +5038,9 @@ impl Workbench {
                             (false, false) => format!("Queue {shortcut} · hold to send now"),
                         };
                         SharedString::new(text)
+                    } else if queue_reply && bot_handoff_label.is_none() {
+                        let shortcut = send::choices(true, self.settings.send_with_enter)[0].1;
+                        SharedString::new(format!("{} {shortcut}", t.tr("Queue", "排队")))
                     } else {
                         send_label.clone()
                     };

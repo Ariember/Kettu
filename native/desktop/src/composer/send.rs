@@ -37,18 +37,14 @@ pub(super) fn choices(queue_default: bool, enter: bool) -> [(bool, &'static str)
 }
 
 impl Workbench {
-    pub(super) fn can_offer_send_choices(&self, index: usize, cx: &App) -> bool {
+    fn can_steer_draft(&self, index: usize) -> bool {
         let Some(session) = self.sessions.get(index) else {
             return false;
         };
-        self.active == index
-            && self.page == Page::Chat
-            && self.overlay.is_none()
-            && session.running
+        session.running
             && !session.waiting
             && !session.archived
             && self.live_queue_steering(index)
-            && !self.composer.is_composing(cx)
             && !session
                 .option_state()
                 .is_some_and(|state| match &state.phase {
@@ -59,6 +55,26 @@ impl Workbench {
                     Phase::Saving(_) => true,
                     _ => false,
                 })
+    }
+
+    pub(super) fn draft_send_now(&self, index: usize, alternate: bool) -> bool {
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        // The isolated test host and preview implement their own send-now behavior.
+        super::send_immediately(
+            session.waiting,
+            self.settings.queue_while_running,
+            alternate,
+        ) && (self.live.is_none() || self.can_steer_draft(index))
+    }
+
+    pub(super) fn can_offer_send_choices(&self, index: usize, cx: &App) -> bool {
+        self.active == index
+            && self.page == Page::Chat
+            && self.overlay.is_none()
+            && !self.composer.is_composing(cx)
+            && self.can_steer_draft(index)
     }
 
     pub(super) fn send_with_choices(
@@ -149,8 +165,8 @@ impl Workbench {
                     "ArrowUp02Icon",
                     t.tr("Send now", "立即发送"),
                     t.tr(
-                        "Adds to this turn if possible, otherwise stops it to send",
-                        "优先插入本轮，无法插入时会中断本轮再发送",
+                        "Sends it into this turn straight away",
+                        "立即插入当前这一轮",
                     ),
                 )
             } else {

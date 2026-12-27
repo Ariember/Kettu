@@ -122,6 +122,7 @@ export async function verifyLiveClient(LiveClient) {
           return
         case 'sessions.queue':
           return { itemId: 'q' }
+        case 'sessions.steer':
         case 'sessions.sendNow':
           throw new Error(hidden)
         default:
@@ -262,6 +263,43 @@ export async function verifyLiveClient(LiveClient) {
   )
   assert.equal(queued[1].action, 'sendnow')
   assert.equal(queued[1].error, 'sendnow_failed')
+  assert.deepEqual(paramsFor('sessions.steer'), [{ sessionId: 'new', itemId: 'q' }])
+  assert.deepEqual(paramsFor('sessions.sendNow'), [])
+  assert.deepEqual(await invoke({ op: 'sendnow', entry: 'q' }), [
+    { v: 1, op: 'failure', id: 0, action: 'sendnow', error: 'sendnow_failed', entry: 'q' },
+  ])
+  assert.deepEqual(paramsFor('sessions.sendNow'), [{ sessionId: 'new', itemId: 'q' }])
+  assert.deepEqual(paramsFor('sessions.steer'), [{ sessionId: 'new', itemId: 'q' }])
+  const pending = {
+    id: 'engine',
+    type: 'select',
+    category: 'model',
+    value: 'first',
+    choices: [
+      { value: 'first', name: 'First' },
+      { value: 'next', name: 'Next' },
+    ],
+    pending: { value: 'next', wait: 'turn' },
+  }
+  client.receive({
+    type: 'session.patches',
+    batch: {
+      sessionId: 'new',
+      seq: 3,
+      patches: [{ op: 'session.update', changes: { config: [pending] } }],
+    },
+  })
+  const blocked = await invoke({ op: 'queue', now: true, text: 'switching', token: 8 })
+  assert.deepEqual(blocked.find((x) => x.op === 'queued'), {
+    v: 1,
+    op: 'queued',
+    id: 0,
+    token: 8,
+    entry: 'q',
+  })
+  assert.equal(blocked.find((x) => x.op === 'failure')?.error, 'sendnow_failed')
+  assert.equal(paramsFor('sessions.steer').length, 1)
+  assert.equal(paramsFor('sessions.sendNow').length, 1)
 
   let release
   checkGate = new Promise((resolve) => {

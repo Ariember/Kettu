@@ -1083,7 +1083,19 @@ export class LiveClient {
         })
         if (req.now && itemId !== null) {
           try {
-            await this.port.request('sessions.sendNow', { sessionId, itemId })
+            // A model or provider switch may have arrived while attachments were uploading.
+            const active = this.replicas.activeOptions(id)
+            if (
+              active?.id !== sessionId ||
+              active.status !== 'running' ||
+              active.heldOutside ||
+              active.switchingProvider ||
+              active.config.some((option) => option.category === 'model' && option.pending)
+            ) {
+              throw new PreviewError('sendnow_failed')
+            }
+            // A composer shortcut may steer, but only the explicit queue action may stop a turn.
+            await this.port.request('sessions.steer', { sessionId, itemId })
           } catch (error) {
             this.emit({
               v: 1,
