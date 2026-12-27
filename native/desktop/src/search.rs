@@ -123,9 +123,8 @@ impl Workbench {
                 window,
                 |this, input, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.finder.global.reset_selection();
+                        this.finder.global.clear_results();
                         this.finder.global.clear_expanded();
-                        this.finder.global.invalidate();
                         this.finder.history = Default::default();
                         this.finder.plugins.on_query_edited();
                         if should_clear_workspace_search_for_query(&input.read(cx).value()) {
@@ -288,7 +287,10 @@ impl Workbench {
                             s.focus(window, cx);
                         });
                     } else {
-                        inp.update(cx, |s, cx| s.focus(window, cx));
+                        inp.update(cx, |s, cx| {
+                            s.focus(window, cx);
+                            s.select_all(window, cx);
+                        });
                         let q = inp.read(cx).value().to_string();
                         let active = self.active;
                         if let Some(session) = self.sessions.get(active) {
@@ -429,7 +431,10 @@ impl Workbench {
                 }
                 ("f", false) => {
                     if mode == Mode::Find {
-                        input.update(cx, |s, cx| s.focus(window, cx));
+                        input.update(cx, |s, cx| {
+                            s.focus(window, cx);
+                            s.select_all(window, cx);
+                        });
                         cx.notify();
                     } else {
                         self.begin_search(Mode::Find, window, cx);
@@ -518,9 +523,8 @@ impl Workbench {
                         s.set_value(String::new(), window, cx);
                         s.focus(window, cx);
                     });
-                    self.finder.global.reset_selection();
+                    self.finder.global.clear_results();
                     self.finder.global.clear_expanded();
-                    self.finder.global.invalidate();
                     self.finder.history = Default::default();
                     self.finder.plugins.on_query_edited();
                     self.clear_workspace_search();

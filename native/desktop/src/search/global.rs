@@ -481,10 +481,16 @@ impl GlobalAction {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SessionTarget {
+    Demo(usize),
+    Live(SharedString),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum GlobalTarget {
     Session {
-        index: usize,
+        session: SessionTarget,
         archived: bool,
     },
     Conversation {
@@ -583,7 +589,7 @@ enum FlatBlock {
 #[derive(Clone, PartialEq, Eq)]
 struct SessionMetaStamp {
     msg_stamp: SessionStamp,
-    live_key: Option<String>,
+    live_key: Option<SharedString>,
     artifact: Option<ExampleArtifact>,
     archived: bool,
     pinned: bool,
@@ -627,6 +633,7 @@ pub(super) struct GlobalState {
     expanded_scopes: u16,
     expanded_actions: bool,
     pub(super) selected: usize,
+    selection_lost: bool,
     pub(super) scopes_scroll: ScrollHandle,
     pub(super) list_scroll: ScrollHandle,
     cache_key: Option<GlobalCacheKey>,
@@ -693,19 +700,11 @@ fn coerce_remote_scope(current: GlobalScope, requested: GlobalScope) -> GlobalSc
 }
 
 impl GlobalState {
-    pub(super) fn reset_selection(&mut self) {
-        self.selected = 0;
-        self.list_scroll.scroll_to_item(0);
-    }
-
     pub(super) fn reset_for_open(&mut self) {
         self.scope = GlobalScope::All;
         self.include_archived = false;
-        self.has_remote_matches = false;
-        self.expanded_scopes = 0;
-        self.expanded_actions = false;
-        self.reset_selection();
-        self.cache_key = None;
+        self.clear_expanded();
+        self.clear_results();
         self.scopes_scroll.scroll_to_item(0);
     }
 
@@ -726,15 +725,38 @@ impl GlobalState {
         self.cache_key = None;
     }
 
-    pub(super) fn clear_results(&mut self) {
+    // Expanding a group replaces its "show all" row with the next result at that position.
+    fn forget_rows(&mut self) {
         self.invalidate();
-        self.has_remote_matches = false;
-        self.reset_selection();
-        self.words.clear();
-        self.counts.fill(0);
         self.blocks.clear();
         self.rows.clear();
+        self.selection_lost = false;
+    }
+
+    pub(super) fn clear_results(&mut self) {
+        self.forget_rows();
+        self.has_remote_matches = false;
+        self.selected = 0;
+        self.list_scroll.scroll_to_item(0);
+        self.words.clear();
+        self.counts.fill(0);
         self.archived_hidden_matches = 0;
+    }
+
+    fn replace_rows(&mut self, rows: Vec<GlobalRow>) {
+        if let Some(current) = self.rows.get(self.selected) {
+            if let Some(index) = rows.iter().position(|row| row.target == current.target) {
+                self.selected = index;
+            } else {
+                // A pending Enter may still be intended for the result that just disappeared.
+                self.selection_lost = true;
+                self.selected = 0;
+                self.list_scroll.scroll_to_item(0);
+            }
+        } else {
+            self.selected = self.selected.min(rows.len().saturating_sub(1));
+        }
+        self.rows = rows;
     }
 
     pub(super) fn set_scope(&mut self, scope: GlobalScope, live: bool) {
@@ -750,8 +772,7 @@ impl GlobalState {
         };
         if self.scope != scope {
             self.scope = scope;
-            self.reset_selection();
-            self.cache_key = None;
+            self.clear_results();
             self.scopes_scroll
                 .scroll_to_item(scope.tab_index_for(live, remote_workspace));
         }
@@ -764,6 +785,7 @@ impl GlobalState {
         }
         let next = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
         self.selected = next;
+        self.selection_lost = false;
         let scroll_ix = if next == 0 {
             0
         } else {
@@ -1035,10 +1057,6 @@ impl Workbench {
             .front_session_restart(include_local)
             .map(|(_, mode)| mode);
         let repo_starred = live && self.is_repository_starred();
-        self.finder.global.remote_workspace = remote_workspace;
-        if remote_workspace && !GlobalScope::REMOTE_WORKSPACE.contains(&self.finder.global.scope) {
-            self.finder.global.scope = GlobalScope::All;
-        }
         let ready = self.services_ready();
         let trimmed = raw_query.trim().to_owned();
         let session_stamps: Vec<SessionMetaStamp> = if include_local {
@@ -1051,7 +1069,7 @@ impl Workbench {
                         SessionStamp::of(s)
                     },
                     live_key: if ready {
-                        listed_key(s).map(str::to_owned)
+                        listed_key(s).map(SharedString::from)
                     } else {
                         None
                     },
@@ -1244,7 +1262,10 @@ impl Workbench {
                     folded_haystack: hay,
                     recency,
                     target: GlobalTarget::Session {
-                        index: idx,
+                        session: match &key.sessions[idx].live_key {
+                            Some(id) => SessionTarget::Live(id.clone()),
+                            None => SessionTarget::Demo(idx),
+                        },
                         archived: s.archived,
                     },
                 });
@@ -1833,18 +1854,19 @@ impl Workbench {
         self.finder.global.counts = counts;
         self.finder.global.archived_hidden_matches = archived_hidden_matches;
         self.finder.global.blocks = blocks;
-        self.finder.global.rows = rows;
-        if self.finder.global.selected >= self.finder.global.rows.len() {
-            self.finder.global.reset_selection();
-        }
+        self.finder.global.replace_rows(rows);
     }
 
     pub(super) fn accept_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sel = self.finder.global.selected;
-        let Some(row_item) = self.finder.global.rows.get(sel).cloned() else {
+        let global = &mut self.finder.global;
+        let Some(row) = global.rows.get(global.selected) else {
             return;
         };
-        self.execute_global_target(row_item.target, window, cx);
+        if std::mem::take(&mut global.selection_lost) {
+            return;
+        }
+        let target = row.target.clone();
+        self.execute_global_target(target, window, cx);
     }
 
     fn execute_global_target(
@@ -1880,7 +1902,7 @@ impl Workbench {
             }
             GlobalTarget::ExpandScope(scope) => {
                 self.finder.global.expand_scope(scope);
-                self.finder.global.invalidate();
+                self.finder.global.forget_rows();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -1888,20 +1910,28 @@ impl Workbench {
             }
             GlobalTarget::ExpandActions => {
                 self.finder.global.expanded_actions = true;
-                self.finder.global.invalidate();
+                self.finder.global.forget_rows();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| s.focus(window, cx));
                 }
                 cx.notify();
             }
-            GlobalTarget::Session { index, archived } => {
-                if live
-                    && (!self.services_ready()
-                        || self.sessions.get(index).and_then(listed_key).is_none())
-                {
+            GlobalTarget::Session { session, archived } => {
+                let index = match session {
+                    SessionTarget::Demo(i) if !live && i < self.sessions.len() => Some(i),
+                    SessionTarget::Live(id) if self.services_ready() => {
+                        self.session_index_by_key(&id).filter(|&i| {
+                            self.sessions.get(i).and_then(listed_key) == Some(id.as_str())
+                        })
+                    }
+                    _ => None,
+                };
+                let Some(index) = index else {
                     self.finder.global.invalidate();
                     self.notice(crate::host::live::label("not_found", self.theme), cx);
-                } else if archived {
+                    return;
+                };
+                if archived || self.sessions[index].archived {
                     self.dismiss(window, cx);
                     self.notice(
                         self.theme.tr(
@@ -2022,7 +2052,7 @@ impl Workbench {
             GlobalTarget::Action(action) => self.run_global_action(action, window, cx),
             GlobalTarget::ExpandPluginGroup(plugin_id) => {
                 self.finder.plugins.expand_plugin(plugin_id);
-                self.finder.global.invalidate();
+                self.finder.global.forget_rows();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -2186,7 +2216,9 @@ impl Workbench {
         let remote_workspace = self.is_remote_workspace();
         self.finder.global.remote_workspace = remote_workspace;
         if remote_workspace && !GlobalScope::REMOTE_WORKSPACE.contains(&self.finder.global.scope) {
-            self.finder.global.scope = GlobalScope::All;
+            self.finder
+                .global
+                .set_scope_for(GlobalScope::All, live, remote_workspace);
         }
         let query_raw = input.read(cx).value();
         let trimmed = query_raw.trim();
@@ -2337,9 +2369,8 @@ impl Workbench {
                                 state.set_value(String::new(), window, cx);
                                 state.focus(window, cx);
                             });
-                            this.finder.global.reset_selection();
+                            this.finder.global.clear_results();
                             this.finder.global.clear_expanded();
-                            this.finder.global.invalidate();
                             this.finder.history = Default::default();
                             this.finder.plugins.on_query_edited();
                             this.clear_workspace_search();
@@ -2494,10 +2525,9 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.finder.global.include_archived =
                                         !this.finder.global.include_archived;
-                                    this.finder.global.reset_selection();
+                                    this.finder.global.clear_results();
                                     this.finder.global.clear_expanded();
                                     this.finder.plugins.expanded_plugins.clear();
-                                    this.finder.global.invalidate();
                                     focus_for_arch.update(cx, |state, cx| state.focus(window, cx));
                                     cx.notify();
                                 }))
@@ -2685,12 +2715,14 @@ impl Workbench {
                                 window.prevent_default()
                             })
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                this.finder.global.selection_lost = false;
                                 if this.finder.global.selected != row_ix {
                                     this.finder.global.selected = row_ix;
                                     cx.notify();
                                 }
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finder.global.selection_lost = false;
                                 this.finder.global.selected = row_ix;
                                 this.execute_global_target(target.clone(), window, cx);
                             }))
@@ -3126,10 +3158,9 @@ impl Workbench {
                                 .text_color(t.c("shell-row"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.finder.global.include_archived = true;
-                                    this.finder.global.reset_selection();
+                                    this.finder.global.clear_results();
                                     this.finder.global.clear_expanded();
                                     this.finder.plugins.expanded_plugins.clear();
-                                    this.finder.global.invalidate();
                                     focus_inp.update(cx, |state, cx| state.focus(window, cx));
                                     cx.notify();
                                 }))

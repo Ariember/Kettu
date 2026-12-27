@@ -399,6 +399,72 @@ fn global_search_keeps_focus_while_changing_scope_and_clears_before_dismissing()
 }
 
 #[test]
+fn global_search_enter_follows_a_reordered_result_and_skips_a_lost_one_once() {
+    for (zh, dark, width, remove) in [(false, false, 1380., false), (true, true, 680., true)] {
+        let mut h = Harness::new(zh, dark, width, 640., vec![Message::User("Start".into())]);
+        h.update(|app, window, cx| {
+            for title in ["Choice A", "Choice B"] {
+                app.sessions.push(Session::new(
+                    "sample".into(),
+                    title,
+                    "CodexMark",
+                    vec![Message::User(title.into())],
+                ));
+            }
+            app.begin_search(Mode::Global, window, cx);
+        });
+        h.draw();
+        h.window.simulate_keystroke("tab");
+        h.draw();
+        h.window.simulate_input("Choice");
+        h.draw();
+        h.window.simulate_keystroke("down");
+        h.draw();
+        h.update(|app, _, cx| {
+            if remove {
+                app.sessions[2].archived = true;
+            } else {
+                app.sessions[2].pinned = true;
+            }
+            cx.notify();
+        });
+        h.draw();
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        if remove {
+            h.read(|app, _| {
+                assert_eq!(app.active, 0);
+                assert_eq!(app.overlay, Some(Overlay::Find(Mode::Global)));
+            });
+            h.window.simulate_keystroke("enter");
+            h.draw();
+        }
+        h.read(|app, _| assert_eq!(app.active, if remove { 1 } else { 2 }));
+    }
+}
+
+#[test]
+fn repeated_ctrl_f_in_the_search_dialog_selects_the_current_query() {
+    use gpui_component::WindowExt as _;
+
+    let mut h = Harness::new(true, true, 680., 640., vec![Message::User("查找".into())]);
+    h.update(|app, window, cx| app.begin_search(Mode::Global, window, cx));
+    h.draw();
+    h.window.simulate_keystroke("ctrl-f");
+    h.draw();
+    h.window.simulate_input("first");
+    h.draw();
+    h.window.simulate_keystroke("ctrl-f");
+    h.draw();
+    h.window.simulate_input("second");
+    h.draw();
+    h.update(|app, window, cx| {
+        assert_eq!(app.overlay, Some(Overlay::Find(Mode::Find)));
+        assert_eq!(window.focused_input(cx).unwrap().value(cx).as_str(), "second");
+    });
+}
+
+#[test]
 fn outline_clear_stays_in_the_filter_and_close_returns_to_the_composer() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(
