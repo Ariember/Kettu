@@ -64,7 +64,7 @@ fn item(
 
 impl Workbench {
     pub(super) fn locked_controls(&self, kind: ComposerMenu) -> Option<&'static str> {
-        if !matches!(kind, ComposerMenu::Model | ComposerMenu::Permission) {
+        if !kind.is_agent_option() {
             return None;
         }
         if self.live.is_none() {
@@ -354,7 +354,7 @@ impl Workbench {
         let id = self.active;
         let t = self.theme;
         let queued = group.choices.iter().any(|c| c.pending);
-        let highlighted = self.composer.permission_highlight;
+        let highlighted = self.composer.mode_highlight;
         let hint = if group.disabled {
             Some(t.tr("Available when the agent is idle.", "智能体空闲后可选。"))
         } else if queued {
@@ -409,7 +409,7 @@ impl Workbench {
                         return;
                     }
                     this.composer.open_menu = None;
-                    this.composer.permission_highlight = None;
+                    this.composer.mode_highlight = None;
                     this.composer.focus(window, cx);
                     if unchanged {
                         cx.notify();
@@ -422,7 +422,7 @@ impl Workbench {
         section
     }
 
-    fn render_permission_options(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_mode_options(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
         let id = self.active;
         let session = &self.sessions[id];
         let t = self.theme;
@@ -435,7 +435,7 @@ impl Workbench {
             cx.defer(move |cx| {
                 let _ = view.update(cx, |this, cx| {
                     if this.active == id
-                        && this.composer.open_menu == Some(ComposerMenu::Permission)
+                        && this.composer.open_menu == Some(kind.menu())
                         && this.sessions[id].option_state().is_none()
                     {
                         this.load_options(cx);
@@ -456,8 +456,7 @@ impl Workbench {
                         item(t, "live-options-retry", 0, retry.into(), false, false)
                             .child(retry)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.active == id
-                                    && this.composer.open_menu == Some(ComposerMenu::Permission)
+                                if this.active == id && this.composer.open_menu == Some(kind.menu())
                                 {
                                     this.load_options(cx);
                                 }
@@ -465,12 +464,11 @@ impl Workbench {
                     )
             }
             Phase::Ready(menu) => {
-                let mut sections = menu
+                let Some(group) = menu
                     .groups
                     .iter()
-                    .filter(|g| g.kind == Kind::Mode && !g.choices.is_empty())
-                    .peekable();
-                if sections.peek().is_none() && !session.is_draft() {
+                    .find(|g| g.kind == kind && !g.choices.is_empty())
+                else {
                     return heading(
                         t,
                         t.tr(
@@ -478,10 +476,12 @@ impl Workbench {
                             "智能体未提供此设置的可选项。",
                         ),
                     );
+                };
+                if kind == Kind::Collaboration {
+                    self.render_collaboration_group(group, state.token, cx)
+                } else {
+                    self.render_permission_group(group, state.token, cx)
                 }
-                col().flex_shrink_0().children(
-                    sections.map(|group| self.render_permission_group(group, state.token, cx)),
-                )
             }
         }
     }
@@ -523,14 +523,23 @@ impl Workbench {
             _ => return,
         }
         self.composer.open_menu = None;
-        self.composer.permission_highlight = None;
+        self.composer.mode_highlight = None;
         self.composer.focus(window, cx);
         cx.notify();
     }
 
-    pub(super) fn live_permission_len_and_selected(&self) -> Option<(usize, Option<usize>)> {
+    fn open_mode_kind(&self) -> Option<Kind> {
+        match self.composer.open_menu {
+            Some(ComposerMenu::Permission) => Some(Kind::Mode),
+            Some(ComposerMenu::Collaboration) => Some(Kind::Collaboration),
+            _ => None,
+        }
+    }
+
+    pub(super) fn live_mode_len_and_selected(&self) -> Option<(usize, Option<usize>)> {
         let session = self.sessions.get(self.active)?;
-        if session.is_draft() {
+        let kind = self.open_mode_kind()?;
+        if session.is_draft() && kind == Kind::Mode {
             let agent = session.live.checked.as_ref()?;
             let selected = agent
                 .mode
@@ -544,7 +553,7 @@ impl Workbench {
         let group = menu
             .groups
             .iter()
-            .find(|g| g.kind == Kind::Mode && !g.choices.is_empty())?;
+            .find(|g| g.kind == kind && !g.choices.is_empty())?;
         if group.disabled {
             return None;
         }
@@ -556,7 +565,7 @@ impl Workbench {
         Some((group.choices.len(), selected))
     }
 
-    pub(super) fn pick_live_permission_index(
+    pub(super) fn pick_live_mode_index(
         &mut self,
         choice_idx: usize,
         window: &mut Window,
@@ -566,7 +575,10 @@ impl Workbench {
         let Some(session) = self.sessions.get(id) else {
             return false;
         };
-        if session.is_draft() {
+        let Some(kind) = self.open_mode_kind() else {
+            return false;
+        };
+        if session.is_draft() && kind == Kind::Mode {
             let Some(agent) = session.live.checked.as_ref() else {
                 return false;
             };
@@ -578,7 +590,7 @@ impl Workbench {
             let agent_id = agent.id.clone();
             if active {
                 self.composer.open_menu = None;
-                self.composer.permission_highlight = None;
+                self.composer.mode_highlight = None;
                 self.composer.focus(window, cx);
                 cx.notify();
             } else {
@@ -595,7 +607,7 @@ impl Workbench {
         let Some(group) = menu
             .groups
             .iter()
-            .find(|g| g.kind == Kind::Mode && !g.choices.is_empty())
+            .find(|g| g.kind == kind && !g.choices.is_empty())
         else {
             return false;
         };
@@ -609,16 +621,16 @@ impl Workbench {
         let unchanged = choice.pending || (choice.selected && !queued);
         let pick = Pick {
             token: state.token,
-            kind: Kind::Mode,
+            kind,
             index: choice_idx,
         };
         self.composer.open_menu = None;
-        self.composer.permission_highlight = None;
+        self.composer.mode_highlight = None;
         self.composer.focus(window, cx);
         if unchanged {
             cx.notify();
         } else {
-            self.change_option(id, pick, true, cx);
+            self.change_option(id, pick, kind == Kind::Mode, cx);
         }
         true
     }
@@ -629,7 +641,7 @@ impl Workbench {
         let session = &self.sessions[id];
         let slot = &session.live;
         let draft = session.is_draft();
-        let highlighted = self.composer.permission_highlight;
+        let highlighted = self.composer.mode_highlight;
         let mut list = col()
             .id("live-options")
             .gap(px(2.))
@@ -637,7 +649,7 @@ impl Workbench {
             .overflow_y_scroll();
 
         if !draft {
-            list = list.child(self.render_permission_options(cx));
+            list = list.child(self.render_mode_options(Kind::Mode, cx));
         }
         if draft && let Some(agent) = &slot.checked {
             list = list.child(permission_menu_header(t, agent.modes.len() > 1));
@@ -678,7 +690,7 @@ impl Workbench {
                         }
                         if active {
                             this.composer.open_menu = None;
-                            this.composer.permission_highlight = None;
+                            this.composer.mode_highlight = None;
                             this.composer.focus(window, cx);
                             cx.notify();
                         } else {

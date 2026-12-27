@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 pub(crate) enum Kind {
     Model,
     Mode,
+    Collaboration,
     Effort,
     Speed,
     Ultracode,
@@ -19,14 +20,36 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn is_control(self) -> bool {
+    fn supports_draft(self) -> bool {
         !matches!(self, Self::Model | Self::Mode)
+    }
+
+    pub(crate) fn is_model_control(self) -> bool {
+        self.supports_draft() && self != Self::Collaboration
     }
 
     pub(crate) fn menu(self) -> ComposerMenu {
         match self {
             Self::Mode => ComposerMenu::Permission,
+            Self::Collaboration => ComposerMenu::Collaboration,
             _ => ComposerMenu::Model,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Collaboration {
+    Default,
+    Plan,
+}
+
+impl Collaboration {
+    pub(crate) fn from_choice(choice: &Item) -> Option<Self> {
+        match choice.name.as_str() {
+            "default" => Some(Self::Default),
+            "plan" => Some(Self::Plan),
+            _ => None,
         }
     }
 }
@@ -73,7 +96,7 @@ impl Menu {
         if (!menu.groups.is_empty() && menu.revision.is_empty())
             || menu.revision.len() > 64
             || menu.groups.iter().enumerate().any(|(i, group)| {
-                (draft && !group.kind.is_control())
+                (draft && !group.kind.supports_draft())
                     || (group.toggle.is_some()
                         && (!matches!(group.kind, Kind::Speed | Kind::Ultracode | Kind::Thinking)
                             || !(2..=3).contains(&group.choices.len())))
@@ -82,6 +105,8 @@ impl Menu {
                     || group.choices.iter().filter(|c| c.pending).count() > 1
                     || group.choices.iter().any(|c| {
                         c.name.trim().is_empty()
+                            || (group.kind == Kind::Collaboration
+                                && Collaboration::from_choice(c).is_none())
                             || ((c.full_access || c.look.is_some()) && group.kind != Kind::Mode)
                     })
             })
@@ -185,6 +210,8 @@ pub(crate) struct State {
     pub token: u32,
     pub phase: Phase,
     cycle_mode_on_load: bool,
+    // Keep the last confirmed trigger visible while another control is saving.
+    draft_collaboration: Option<Collaboration>,
 }
 
 impl State {
@@ -212,7 +239,7 @@ impl State {
                     data["confirmed"] = json!(true);
                 }
             }
-            Target::Draft { .. } if pick.kind.is_control() => {
+            Target::Draft { .. } if pick.kind.supports_draft() => {
                 data["action"] = json!("setDraft");
                 data["kind"] = json!(pick.kind);
             }
@@ -248,11 +275,29 @@ impl State {
                 matches!(self.target, Target::Draft { .. }),
             )?);
         }
+        if matches!(self.target, Target::Draft { .. })
+            && let Phase::Ready(menu) = &self.phase
+        {
+            self.draft_collaboration = menu
+                .groups
+                .iter()
+                .find(|group| group.kind == Kind::Collaboration)
+                .and_then(|group| group.choices.iter().find(|choice| choice.selected))
+                .and_then(Collaboration::from_choice);
+        }
         Ok(false)
     }
 }
 
 impl Session {
+    pub(crate) fn collaboration_mode(&self) -> Option<Collaboration> {
+        if self.is_draft() {
+            self.option_state()?.draft_collaboration
+        } else {
+            self.host_info.collaboration
+        }
+    }
+
     pub(crate) fn option_state(&self) -> Option<&State> {
         self.live
             .options
@@ -399,6 +444,7 @@ impl Workbench {
         let Some(target) = Target::current(row, preview) else {
             return;
         };
+        let draft_collaboration = state.and_then(|state| state.draft_collaboration);
         let token = self.send_service("options", id, target.read(), cx);
         let slot = &mut self.sessions[id].live;
         let options = if preview {
@@ -409,6 +455,7 @@ impl Workbench {
         *options = Some(Box::new(State {
             target,
             token: token.unwrap_or_default(),
+            draft_collaboration,
             phase: if token.is_some() {
                 Phase::Loading
             } else {
@@ -513,7 +560,7 @@ impl Workbench {
                 if visible
                     && !preview
                     && saving.is_some_and(|kind| {
-                        !kind.is_control() && self.composer.open_menu == Some(kind.menu())
+                        !kind.is_model_control() && self.composer.open_menu == Some(kind.menu())
                     })
                 {
                     self.composer.open_menu = None;
@@ -547,10 +594,11 @@ impl Workbench {
         for row in &mut self.sessions {
             row.live.clear_options();
         }
-        if matches!(
-            self.composer.open_menu,
-            Some(ComposerMenu::Model | ComposerMenu::Permission)
-        ) {
+        if self
+            .composer
+            .open_menu
+            .is_some_and(ComposerMenu::is_agent_option)
+        {
             self.composer.open_menu = None;
         }
     }
@@ -579,6 +627,7 @@ mod tests {
             target: Target::Session(8),
             token: 5,
             phase: Phase::Ready(Menu::parse(choices("mode"), false).unwrap()),
+            draft_collaboration: None,
             cycle_mode_on_load: false,
         };
         let pick = Pick {
@@ -670,6 +719,7 @@ mod tests {
             target: Target::Session(8),
             token: 5,
             phase: Phase::Ready(Menu::parse(data.clone(), false).unwrap()),
+            draft_collaboration: None,
             cycle_mode_on_load: false,
         };
         let pick = Pick {
@@ -702,6 +752,7 @@ mod tests {
             },
             token: 7,
             phase: Phase::Ready(Menu::parse(choices("effort"), true).unwrap()),
+            draft_collaboration: None,
             cycle_mode_on_load: false,
         };
         let pick = Pick {

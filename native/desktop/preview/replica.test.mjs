@@ -60,6 +60,49 @@ function applyFrame(previous, frame) {
 
 export async function verifyReplicaStreamAppend({ ReplicaManager }) {
   {
+    const collaboration = {
+      id: 'collaboration_mode',
+      category: 'other',
+      type: 'select',
+      name: 'Collaboration mode',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'plan', name: 'Plan' },
+      ],
+    }
+    const session = makeSession({ config: [collaboration] })
+    const frames = []
+    const manager = new ReplicaManager({
+      port: {
+        async request(method) {
+          if (method === 'sessions.open') return { session, entries: [], seq: 1, older: null }
+        },
+      },
+      live: true,
+      projectPath: null,
+      maxCoalescedPatches: 1,
+      emit(frame) {
+        if (frame.op === 'thread') frames.push(frame)
+      },
+    })
+    await manager.attachNewSession(0, session.id)
+    assert.equal(frames.at(-1).info.collaboration, 'default')
+    const setConfig = (seq, config) =>
+      manager.receivePatchBatch({
+        sessionId: session.id,
+        seq,
+        patches: [{ op: 'session.update', changes: { config } }],
+      })
+    setConfig(2, [{ ...collaboration, value: 'plan' }])
+    assert.equal(frames.at(-1).info.collaboration, 'plan')
+    assert.equal(frames.at(-1).info.mode, null)
+    setConfig(3, [])
+    assert.equal(frames.at(-1).info.collaboration, undefined)
+    await manager.close()
+  }
+
+  {
     const session = makeSession()
     const frames = []
     const manager = new ReplicaManager({

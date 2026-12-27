@@ -2691,6 +2691,7 @@ export interface DisplayInfo {
   status?: SessionStatus
   fullAccess?: boolean
   modeLook?: 'asks' | 'edits' | 'plan' | 'auto' | 'full'
+  collaboration?: 'default' | 'plan'
   title: string | null
   createdAt: number
   updatedAt: number
@@ -2790,6 +2791,7 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     a.status === b.status &&
     a.fullAccess === b.fullAccess &&
     a.modeLook === b.modeLook &&
+    a.collaboration === b.collaboration &&
     a.title === b.title &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&

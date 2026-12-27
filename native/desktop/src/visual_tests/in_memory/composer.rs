@@ -189,9 +189,7 @@ fn file_drop_targets_only_the_hovered_split_even_before_the_next_frame() {
     h.read(|app, _| assert_eq!(app.draft_attachment_names(0), ["report.txt", "report.txt"]));
 }
 
-fn connect_attachment_fixture(
-    h: &mut Harness,
-) -> async_channel::Receiver<super::host::CommandLine> {
+fn connect_session_fixture(h: &mut Harness) -> async_channel::Receiver<super::host::CommandLine> {
     let (mut fixture, requests) = super::host::Host::fixture();
     fixture.ready = true;
     h.update(|app, window, cx| {
@@ -239,7 +237,7 @@ fn dropping_mixed_attachments_keeps_large_video_and_allows_individual_removal() 
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
         h.update(|app, _, _| app.sessions[0].project = project.path().to_str().unwrap().into());
-        let _requests = connect_attachment_fixture(&mut h);
+        let _requests = connect_session_fixture(&mut h);
         h.update(|app, window, cx| {
             app.composer.set_value("draft".into(), window, cx);
             app.composer.focus(window, cx);
@@ -288,7 +286,7 @@ fn side_attachment_paste_sends_a_local_file_link_and_clears_on_acceptance() {
     std::fs::write(&path, [0, 1, 2]).unwrap();
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
-        let requests = connect_attachment_fixture(&mut h);
+        let requests = connect_session_fixture(&mut h);
         let input = h.update(|app, window, cx| {
             app.sessions[0].side_chat.chat.route = Route::Hidden;
             app.show_pane(Some(Pane::SideChat), cx);
@@ -486,6 +484,182 @@ fn project_search_keeps_the_draft_and_reveals_the_keyboard_choice_beyond_the_fir
             assert_eq!(app.composer.selected_range(cx), 2..2);
         });
     }
+}
+
+fn next_option_request(
+    requests: &async_channel::Receiver<super::host::CommandLine>,
+) -> (u32, serde_json::Value) {
+    std::iter::from_fn(|| requests.try_recv().ok())
+        .find_map(|line| match line.request {
+            super::host::Request::Service {
+                service: "options",
+                token,
+                data,
+            } => Some((token, data)),
+            _ => None,
+        })
+        .expect("option request")
+}
+
+#[test]
+fn collaboration_picker_changes_only_the_draft_option_and_keeps_focus() {
+    use crate::host::live::options::Collaboration;
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (mut fixture, requests) = super::host::Host::fixture();
+        fixture.ready = true;
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.settings.workflow.enabled = false;
+            app.sessions[0].live.agent_id = "codex".into();
+            app.sessions[0].live.checked = Some(
+                serde_json::from_value(json!({
+                    "id":"codex", "name":"Codex", "state":"available",
+                    "models":[], "mode":"agent", "modes":[{"id":"agent", "name":"Auto review"}]
+                }))
+                .unwrap(),
+            );
+            app.composer.set_value("draft".into(), window, cx);
+            app.composer.focus(window, cx);
+            app.ensure_draft_options(cx);
+        });
+        let menu = |plan: bool| {
+            json!({
+                "revision":"draft",
+                "groups":[{"kind":"collaboration", "disabled":false, "choices":[
+                    {"name":"default","selected":!plan,"pending":false},
+                    {"name":"plan","selected":plan,"pending":false}
+                ]}]
+            })
+        };
+        let (load, data) = next_option_request(&requests);
+        assert_eq!(data, json!({"action":"draft"}));
+        h.draw();
+        assert!(bounds("composer-collaboration-btn").is_err());
+        h.update(|app, window, cx| app.receive_options(0, load, Ok(menu(false)), window, cx));
+        h.draw();
+        assert!(bounds("composer-mode-track").is_err());
+        let trigger = bounds("composer-collaboration-btn").unwrap();
+        assert!(bounds("composer-permission-btn").unwrap().right() <= trigger.left());
+        let model = bounds("composer-model-btn").unwrap();
+        assert!(trigger.right() <= model.left());
+        assert!(model.right() <= bounds("composer-send-btn").unwrap().left());
+        h.window.simulate_mouse_move(trigger.center());
+        h.window.simulate_click(trigger.center(), MouseButton::Left);
+        h.draw();
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        h.read(|app, _| assert_eq!(app.composer.open_menu, None));
+        h.window.simulate_click(trigger.center(), MouseButton::Left);
+        h.draw();
+        let plan = bounds("composer-collaboration-plan").unwrap();
+        assert!(bounds("composer-collaboration-default").unwrap().bottom() < plan.top());
+        assert!(plan.bottom() < trigger.top());
+        if dark {
+            h.window.simulate_keystrokes("down enter");
+        } else {
+            h.window.simulate_mouse_move(plan.center());
+            h.window.simulate_click(plan.center(), MouseButton::Left);
+        }
+        h.draw();
+        let (save, data) = next_option_request(&requests);
+        assert_eq!(
+            data,
+            json!({
+                "action":"setDraft", "revision":"draft", "kind":"collaboration", "index":1
+            })
+        );
+        h.window.simulate_keystroke("enter");
+        h.update(|app, window, cx| {
+            assert_eq!(app.composer.open_menu, None);
+            assert!(app.composer.editor_focused(window, cx));
+            assert_eq!(app.composer.value(cx), "draft");
+            assert!(app.sessions[0].is_draft());
+            assert_eq!(
+                app.sessions[0].collaboration_mode(),
+                Some(Collaboration::Default)
+            );
+            app.receive_options(0, save, Ok(menu(true)), window, cx);
+            assert_eq!(
+                app.sessions[0].collaboration_mode(),
+                Some(Collaboration::Plan)
+            );
+            assert_eq!(
+                app.sessions[0]
+                    .live
+                    .checked
+                    .as_ref()
+                    .unwrap()
+                    .mode
+                    .as_deref(),
+                Some("agent")
+            );
+            app.settings.workflow.enabled = true;
+            app.sessions[0].project = "fixture".into();
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("composer-mode-track").is_ok());
+        h.update(|app, _, cx| app.select_workflow_mode(cx));
+        h.draw();
+        assert!(bounds("composer-collaboration-btn").is_err());
+    }
+}
+
+#[test]
+fn collaboration_picker_refreshes_an_open_session_and_does_not_submit_while_loading() {
+    use serde_json::json;
+
+    let mut h = Harness::new(true, false, 1024., 760., vec![Message::User("Test".into())]);
+    let requests = connect_session_fixture(&mut h);
+    h.update(|app, window, cx| {
+        app.sessions[0].host_info.collaboration =
+            Some(crate::host::live::options::Collaboration::Plan);
+        app.composer.set_value("draft".into(), window, cx);
+        app.composer.focus(window, cx);
+        cx.notify();
+    });
+    h.draw();
+    let trigger = bounds("composer-collaboration-btn").unwrap().center();
+    h.window.simulate_mouse_move(trigger);
+    h.window.simulate_click(trigger, MouseButton::Left);
+    h.draw();
+    let (load, data) = next_option_request(&requests);
+    assert_eq!(data["action"], "list");
+    h.window.simulate_keystroke("enter");
+    h.update(|app, window, cx| {
+        assert_eq!(app.composer.value(cx), "draft");
+        assert_eq!(app.composer.open_menu, Some(ComposerMenu::Collaboration));
+        app.receive_options(
+            0,
+            load,
+            Ok(json!({
+                "revision":"live",
+                "groups":[{"kind":"collaboration", "disabled":false, "choices":[
+                    {"name":"plan","selected":true,"pending":false},
+                    {"name":"default","selected":false,"pending":false}
+                ]}]
+            })),
+            window,
+            cx,
+        );
+    });
+    h.draw();
+    let default = bounds("composer-collaboration-default").unwrap().center();
+    h.window.simulate_mouse_move(default);
+    h.window.simulate_click(default, MouseButton::Left);
+    h.draw();
+    let (_, pick) = next_option_request(&requests);
+    assert_eq!(
+        pick,
+        json!({
+            "action":"set", "epoch":data["epoch"], "revision":"live","kind":"collaboration","index":1
+        })
+    );
 }
 
 #[test]

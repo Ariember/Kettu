@@ -20,6 +20,7 @@ import {
 } from '@shared/agents'
 import { modelHasNoLevels } from '@shared/effort'
 import { redactLogText } from '@shared/log/process-log'
+import { CODEX_COLLABORATION_OPTION_ID } from '@shared/permission-modes'
 import { isSpeedOption, modelHasNoSpeeds, speedValueForOption } from '@shared/speed-option'
 import { isConfigValue, type ConfigOption } from '@shared/thread'
 import { withAgyModes } from '../../../src/agent-host/acp/agy-access'
@@ -394,9 +395,27 @@ function selection(
   }
 }
 
-export type ControlKind = 'effort' | 'speed' | 'ultracode' | 'thinking' | 'context'
+export type ControlKind =
+  'effort' | 'speed' | 'ultracode' | 'thinking' | 'context' | 'collaboration'
 
-export function controlKind(option: ConfigOption): ControlKind | undefined {
+export function isCollaborationOption(
+  agentId: AgentId,
+  option: ConfigOption,
+): option is ConfigOption & { value: 'default' | 'plan' } {
+  return (
+    option.id === CODEX_COLLABORATION_OPTION_ID &&
+    harnessOf(agentId) === 'codex' &&
+    option.category === 'other' &&
+    option.type === 'select' &&
+    (option.value === 'default' || option.value === 'plan') &&
+    option.choices?.length === 2 &&
+    isConfigValue(option, 'default') &&
+    isConfigValue(option, 'plan')
+  )
+}
+
+export function controlKind(agentId: AgentId, option: ConfigOption): ControlKind | undefined {
+  if (isCollaborationOption(agentId, option)) return 'collaboration'
   if (option.category === 'thought_level' && option.type === 'select') return 'effort'
   if (
     isSpeedOption(option) &&
@@ -422,6 +441,7 @@ export function controlKind(option: ConfigOption): ControlKind | undefined {
 function draftControls(checked: CheckedAgent, key?: string) {
   const { entry, picks } = checked
   const config = entry?.config ?? []
+  const kindOf = (option: ConfigOption) => controlKind(checked.agentId, option)
   const ownModel = config.find((o) => o.category === 'model' && o.type === 'select')
   const controls: {
     kind: ControlKind
@@ -431,10 +451,10 @@ function draftControls(checked: CheckedAgent, key?: string) {
   }[] = []
   const provider = key ? checked.providerLevels?.get(key) : undefined
   function add(kind: ControlKind, option?: ConfigOption) {
-    if (!option || controlKind(option) !== kind) return
+    if (!option || kindOf(option) !== kind) return
     if (
       controls.some((c) => c.kind === kind || c.option.id === option.id) ||
-      config.some((o) => o.id === option.id && controlKind(o) !== kind) ||
+      config.some((o) => o.id === option.id && kindOf(o) !== kind) ||
       checked.mode?.optionId === option.id ||
       checked.model?.optionId === option.id
     )
@@ -453,7 +473,9 @@ function draftControls(checked: CheckedAgent, key?: string) {
     const remembered =
       kind === 'speed'
         ? speedValueForOption(option, entry?.remembered)
-        : entry?.remembered[option.id]
+        : kind === 'collaboration'
+          ? undefined
+          : entry?.remembered[option.id]
     // Provisional effort is the last session's selection, not a new-session default.
     const initial = kind === 'effort' && entry?.provisional && !provider ? undefined : option.value
     const value =
@@ -461,7 +483,7 @@ function draftControls(checked: CheckedAgent, key?: string) {
     if (option.type === 'select' && !selectChoices(checked.agentId, option).length) return
     controls.push({ kind, option, value, picked })
   }
-  const own = (kind: ControlKind) => config.find((o) => controlKind(o) === kind)
+  const own = (kind: ControlKind) => config.find((o) => kindOf(o) === kind)
   const level =
     key && entry?.levels && Object.hasOwn(entry.levels, key) ? entry.levels[key] : undefined
   if (provider || !modelHasNoLevels(entry?.noLevels, key)) {
@@ -473,7 +495,7 @@ function draftControls(checked: CheckedAgent, key?: string) {
     add('speed', speed ?? own('speed'))
   }
   for (const option of config) {
-    const kind = controlKind(option)
+    const kind = kindOf(option)
     if (kind && kind !== 'speed' && kind !== 'effort') add(kind, option)
   }
   return controls

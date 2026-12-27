@@ -399,7 +399,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.composer.open_menu = None;
-        self.composer.permission_highlight = None;
+        self.composer.mode_highlight = None;
         let draft = if index == self.active {
             self.composer.value(cx)
         } else {

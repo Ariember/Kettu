@@ -20,6 +20,7 @@ function select(id, category, value, choices) {
 export async function verifyLiveOptions(LiveClient) {
   const model = select('engine', 'model', 'one', ['one', 'two', 'unknown'])
   const mode = select('mode', 'mode', 'read-only', ['read-only', 'agent-full-access'])
+  const collaboration = select('collaboration_mode', 'other', 'default', ['plan', 'default'])
   const effort = select('reasoning_effort', 'thought_level', 'low', ['low', 'high'])
   const speed = { id: 'fast-mode', category: 'model_config', type: 'boolean', value: false }
   const tiers = select('service-tier', 'model_config', 'default', [
@@ -79,7 +80,7 @@ export async function verifyLiveOptions(LiveClient) {
           return [
             {
               agentId: 'codex',
-              config: [model, mode, effort, speed],
+              config: [model, mode, effort, speed, collaboration],
               speeds: { two: tiers },
               noSpeeds: ['unknown'],
               levels: { two: select('level', 'thought_level', 'medium', ['medium', 'max']) },
@@ -88,7 +89,7 @@ export async function verifyLiveOptions(LiveClient) {
             },
             {
               agentId: 'claude-code',
-              config: [model, mode, { ...speed, id: 'fast' }, ultra],
+              config: [model, mode, { ...speed, id: 'fast' }, ultra, collaboration],
               levels: {},
               remembered: {},
             },
@@ -225,6 +226,24 @@ export async function verifyLiveOptions(LiveClient) {
   assert.equal((await choose('mode', 1, { confirmed: true })).error, 'conflict')
   assert.equal(writes.length, 4)
 
+  publish([mode, collaboration])
+  const collaborationMenu = (await options(list)).data
+  assert.deepEqual(collaborationMenu.groups[1], {
+    kind: 'collaboration',
+    disabled: false,
+    choices: [
+      { name: 'plan', selected: false, pending: false },
+      { name: 'default', selected: true, pending: false },
+    ],
+  })
+  for (const [index, value] of ['plan', 'default'].entries()) {
+    assert.deepEqual((await choose('collaboration', index)).data, { queued: false })
+    assert.deepEqual(writes.pop(), { sessionId: 'saved', optionId: 'collaboration_mode', value })
+    const { groups } = (await options(list)).data
+    assert.equal(groups[1].choices[index].selected, true)
+    assert.equal(groups[0].choices[0].selected, true)
+  }
+
   publish([model, mode, { ...effort, idleOnly: true }], 'running')
   assert.equal((await choose('effort', 1)).error, 'session_busy')
   onWrite = ({ value }) => publish([{ ...model, pending: { value, wait: 'turn' } }, mode])
@@ -301,13 +320,16 @@ export async function verifyLiveOptions(LiveClient) {
   const check = { op: 'checkagent', id: 2, token: 44, agent: 'codex', project }
   const draft = { action: 'draft', model: 'two' }
   assert.ok((await options(draft, 0)).error)
+  await client.loadAgents()
   await send(check)
   const levels = (await options(draft, 2)).data
   assert.deepEqual(
     levels.groups[0].choices.map((c) => c.name),
     ['MEDIUM', 'MAX'],
   )
-  assert.deepEqual((await options({ ...draft, model: 'unknown' }, 2)).data.groups, [])
+  assert.deepEqual((await options({ ...draft, model: 'unknown' }, 2)).data.groups, [
+    collaborationMenu.groups[1],
+  ])
   const setDraft = { ...draft, action: 'setDraft', revision: levels.revision, index: 1 }
   assert.ok((await options({ ...setDraft, model: 'one' }, 2)).error)
   await send(check)
@@ -321,6 +343,13 @@ export async function verifyLiveOptions(LiveClient) {
   const fast = await options(setSpeed, 2)
   assert.equal(fast.data.groups[1].choices[2].selected, true)
   assert.equal((await options(setSpeed, 2)).error, 'conflict')
+  const setPlan = { ...setDraft, kind: 'collaboration', index: 0, revision: fast.data.revision }
+  assert.equal((await options(setPlan, 2)).data.groups[2].choices[0].selected, true)
+  client.receive({ type: 'agent.options', options: (await port.request('agents.options'))[0] })
+  await client.drain()
+  assert.ok(frames.some((f) => f.op === 'agent' && f.token === check.token))
+  const refreshed = (await options({ action: 'draft', model: 'one' }, 2)).data
+  assert.equal(refreshed.groups.find((g) => g.kind === 'collaboration').choices[0].selected, true)
   const preview = { ...check, token: 45, agent: 'claude-code', preview: true }
   await send(preview)
   const readPreview = { action: 'draft', model: 'one', preview: 45 }
@@ -347,6 +376,7 @@ export async function verifyLiveOptions(LiveClient) {
     engine: 'two',
     level: 'max',
     'service-tier': 'ultra_fast',
+    collaboration_mode: 'plan',
   })
   await send({ ...check, agent: 'claude-code', id: 3, token: 46 })
   const claude = { action: 'draft', model: 'one' }

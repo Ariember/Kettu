@@ -1697,6 +1697,11 @@ export async function verifyLiveWorkflows(
                   option: { id: 'thought_level', name: 'Effort', type: 'select', choices: [] },
                   picked: model === 'o3' ? 'high' : 'medium',
                 },
+                {
+                  kind: 'collaboration',
+                  option: { id: 'collaboration_mode', type: 'select' },
+                  picked: 'plan',
+                },
               ],
               pick() {},
             }),
@@ -1797,6 +1802,7 @@ export async function verifyLiveWorkflows(
   assert.equal(startCall.options.model, 'o3')
   assert.equal(startCall.options.thought_level, 'high')
   assert.equal(startCall.options.mode, 'workspace-write')
+  assert.ok(!('collaboration_mode' in startCall.options))
   assert.deepEqual(startCall.stepModel, {
     mode: 'auto',
     pool: [{ agentId: 'codex', model: 'o3' }],

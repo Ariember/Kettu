@@ -40,9 +40,9 @@ const options = {
   config: [
     select('model', 'model', 'one', ['one', 'two']),
     select('mode', 'mode', 'agent-full-access', ['read-only', 'agent-full-access']),
-    select('collaboration', 'other', 'plan', ['plan']),
+    select('collaboration_mode', 'other', 'default', ['default', 'plan']),
   ],
-  remembered: { model: 'two', mode: 'agent-full-access' },
+  remembered: { model: 'two', mode: 'agent-full-access', collaboration_mode: 'plan' },
   startMode: 'read-only',
 }
 
@@ -129,6 +129,17 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.throws(() => create(''), invalid)
   assert.throws(() => agents.createParams('codex', project + '-other'), unavailable)
   assert.throws(() => agents.createParams(agy.id, project), unavailable)
+
+  // Collaboration belongs to this draft, independently of remembered permission settings.
+  const draftCollaboration = agents.draftSettings('one')
+  assert.equal(draftCollaboration.controls.find((c) => c.kind === 'collaboration').value, 'default')
+  draftCollaboration.pick('collaboration', 'plan')
+  assert.deepEqual(create(undefined, 'read-only').options, {
+    mode: 'read-only',
+    collaboration_mode: 'plan',
+  })
+  agents.draftSettings('two').pick('collaboration', 'default')
+  assert.deepEqual(create().options, { collaboration_mode: 'default' })
 
   const speed = { id: 'fast-mode', category: 'model_config', type: 'boolean', value: false }
   const tier = select('service-tier', 'model_config', 'default', [

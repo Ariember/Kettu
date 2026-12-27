@@ -34,6 +34,7 @@ type Request =
 
 function isControl(kind: unknown): kind is ControlKind {
   return (
+    kind === 'collaboration' ||
     kind === 'speed' ||
     kind === 'effort' ||
     kind === 'ultracode' ||
@@ -88,11 +89,11 @@ function parse(data: unknown): Request {
   return { action, epoch, kind, ...request }
 }
 
-function kindOf(option: ConfigOption): Kind | undefined {
+function kindOf(agentId: AgentId, option: ConfigOption): Kind | undefined {
   if (option.type === 'select') {
     if (option.category === 'model' || option.category === 'mode') return option.category
   }
-  return controlKind(option)
+  return controlKind(agentId, option)
 }
 
 function groupOf(
@@ -129,7 +130,7 @@ function groupsOf(session: ActiveOptions, zh: boolean): Group[] {
   const groups: Group[] = []
   const busy = session.status === 'running' || session.status === 'awaiting_permission'
   for (const option of session.config) {
-    const kind = kindOf(option)
+    const kind = kindOf(session.agentId, option)
     if (!kind) continue
     if (
       groups.some((group) => group.kind === kind) ||
@@ -150,8 +151,8 @@ function groupsOf(session: ActiveOptions, zh: boolean): Group[] {
   return groups
 }
 
-// Expose only display names and positions. Raw option ids, values and agent metadata
-// stay on the host side of the pipe, including for unrecognized ACP agents.
+// Only Codex's two known collaboration labels are translated by the desktop.
+// Keep arbitrary option ids, values and agent metadata on the host.
 function menu(revision: string, groups: Group[]) {
   return {
     revision,
@@ -160,7 +161,7 @@ function menu(revision: string, groups: Group[]) {
       kind,
       disabled,
       choices: choices.map(({ id, name, fullAccess, look }) => ({
-        name,
+        name: kind === 'collaboration' ? String(id) : name,
         selected: id === value,
         pending: id === pending,
         ...(fullAccess && { fullAccess }),
@@ -257,7 +258,8 @@ export class OptionsService {
       if (current.id !== sessionId) throw new PreviewError('conflict')
       if (current.status === 'starting') return undefined
       const option = current.config.find((o) => o.id === group.optionId)
-      if (!option || kindOf(option) !== group.kind) throw new PreviewError('conflict')
+      if (!option || kindOf(current.agentId, option) !== group.kind)
+        throw new PreviewError('conflict')
       if (option.pending?.value === value) return { queued: true }
       if (option.value === value && !option.pending) {
         const queued =

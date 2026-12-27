@@ -3424,8 +3424,9 @@ export class WorkflowsService {
         if (draft) {
           const settings = draft.draftSettings(req.draftModel)
           if (settings.agentId === req.agentId) {
-            for (const { option, picked } of settings.controls) {
-              if (picked !== undefined) resolvedOptions[option.id] = picked
+            for (const { kind, option, picked } of settings.controls) {
+              if (kind !== 'collaboration' && picked !== undefined)
+                resolvedOptions[option.id] = picked
             }
           }
         }

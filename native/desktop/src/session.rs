@@ -23,6 +23,7 @@ pub(crate) struct HostInfo {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) mode: Option<String>,
+    pub(crate) collaboration: Option<crate::host::live::options::Collaboration>,
     context_percent: Option<u8>,
     pub(crate) context_used: Option<u64>,
     pub(crate) context_size: Option<u64>,

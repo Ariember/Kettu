@@ -5,6 +5,7 @@ mod bot_mentions;
 mod branch;
 mod builtin_commands;
 mod cache_notice;
+mod collaboration;
 mod completions;
 mod custom_models;
 pub(crate) mod draft_quotes;
@@ -445,6 +446,7 @@ pub(crate) enum ComposerMenu {
     Add,
     Artifact,
     Permission,
+    Collaboration,
     Model,
     Host,
     Project,
@@ -458,6 +460,12 @@ pub(crate) enum ComposerMenu {
     PluginStatus,
     Branch,
     Send,
+}
+
+impl ComposerMenu {
+    pub(crate) fn is_agent_option(self) -> bool {
+        matches!(self, Self::Model | Self::Permission | Self::Collaboration)
+    }
 }
 
 struct SlashSpec {
@@ -923,7 +931,7 @@ pub(crate) struct Composer {
     pub(crate) lightbox: Option<lightbox::ImageLightbox>,
     pub(crate) open_menu: Option<ComposerMenu>,
     branch_position: Point<Pixels>,
-    permission_highlight: Option<usize>,
+    mode_highlight: Option<usize>,
     pub(crate) worktree: worktree::State,
     cache_notice: cache_notice::State,
     usage: usage::State,
@@ -1060,7 +1068,7 @@ impl Composer {
             lightbox: None,
             open_menu: None,
             branch_position: Point::default(),
-            permission_highlight: None,
+            mode_highlight: None,
             worktree,
             cache_notice: cache_notice::State::default(),
             usage: usage::State::default(),
@@ -1610,7 +1618,7 @@ impl Workbench {
             return;
         }
         if self.live.is_some()
-            && matches!(kind, ComposerMenu::Model | ComposerMenu::Permission)
+            && kind.is_agent_option()
             && self.composer.open_menu != Some(kind)
             && !self.is_new_session()
         {
@@ -1623,7 +1631,7 @@ impl Workbench {
             }
         }
         self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
-        self.composer.permission_highlight = None;
+        self.composer.mode_highlight = None;
         if self.composer.open_menu == Some(ComposerMenu::Project) {
             self.composer.project_search_reset = true;
         }
@@ -2842,6 +2850,10 @@ impl Workbench {
         if self.try_submit_bot_handoff(&raw, window, cx) {
             return;
         }
+        if let Some(reason) = self.collaboration_saving_notice(self.active) {
+            self.notice(reason, cx);
+            return;
+        }
 
         let draft_key = self.active_contributions_draft_key();
         let plugin_mentions = if self.live.is_some() {
@@ -2980,7 +2992,10 @@ impl Workbench {
                 |d| d.p(px(4.)),
             )
             .rounded(px(
-                if matches!(kind, ComposerMenu::Add | ComposerMenu::Permission) {
+                if matches!(
+                    kind,
+                    ComposerMenu::Add | ComposerMenu::Permission | ComposerMenu::Collaboration
+                ) {
                     10.
                 } else {
                     12.
@@ -2991,7 +3006,10 @@ impl Workbench {
             .bg(t.c(
                 if matches!(
                     kind,
-                    ComposerMenu::Context | ComposerMenu::Add | ComposerMenu::Permission
+                    ComposerMenu::Context
+                        | ComposerMenu::Add
+                        | ComposerMenu::Permission
+                        | ComposerMenu::Collaboration
                 ) {
                     "composer-bg"
                 } else {
@@ -3014,14 +3032,20 @@ impl Workbench {
                     }
                     this.composer.dismissed_at = Some((kind, ev.position));
                     this.composer.open_menu = None;
-                    this.composer.permission_highlight = None;
+                    this.composer.mode_highlight = None;
                     cx.notify();
                 }
             }));
 
         let y_offset: f32 = match anchor {
             Anchor::TopLeft | Anchor::TopRight => 6.,
-            _ if matches!(kind, ComposerMenu::Context | ComposerMenu::Send) => -8.,
+            _ if matches!(
+                kind,
+                ComposerMenu::Context | ComposerMenu::Send | ComposerMenu::Collaboration
+            ) =>
+            {
+                -8.
+            }
             _ => -6.,
         };
         let ms = match kind {
@@ -3226,7 +3250,7 @@ impl Workbench {
         let t = self.theme;
         let index = self.active;
         let current = self.composer.drafts.current.permission;
-        let highlighted = self.composer.permission_highlight;
+        let highlighted = self.composer.mode_highlight;
         let pop_w = (width - 16.).clamp(240., 284.);
 
         let mut panel = col()
@@ -3264,7 +3288,7 @@ impl Workbench {
                     }
                     this.composer.drafts.current.permission = mode;
                     this.composer.open_menu = None;
-                    this.composer.permission_highlight = None;
+                    this.composer.mode_highlight = None;
                     this.composer.focus(window, cx);
                     cx.notify();
                 })),
@@ -3873,13 +3897,17 @@ impl Workbench {
             }))
     }
 
-    fn permission_menu_open(&self) -> bool {
-        self.page == Page::Chat && self.composer.open_menu == Some(ComposerMenu::Permission)
+    fn mode_menu_open(&self) -> bool {
+        self.page == Page::Chat
+            && matches!(
+                self.composer.open_menu,
+                Some(ComposerMenu::Permission | ComposerMenu::Collaboration)
+            )
     }
 
-    fn permission_menu_len_and_selected(&self) -> Option<(usize, Option<usize>)> {
+    fn mode_menu_len_and_selected(&self) -> Option<(usize, Option<usize>)> {
         if self.live.is_some() {
-            return self.live_permission_len_and_selected();
+            return self.live_mode_len_and_selected();
         }
         if self.host.is_none() {
             let sel = PermissionMode::ALL
@@ -3890,42 +3918,38 @@ impl Workbench {
         None
     }
 
-    fn step_permission(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
-        if !self.permission_menu_open() || self.composer.is_composing(cx) {
+    fn step_mode_menu(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if !self.mode_menu_open() || self.composer.is_composing(cx) {
             return false;
         }
         cx.stop_propagation();
-        if let Some((len, sel)) = self.permission_menu_len_and_selected()
+        if let Some((len, sel)) = self.mode_menu_len_and_selected()
             && len > 0
         {
-            let cur = self
-                .composer
-                .permission_highlight
-                .filter(|&i| i < len)
-                .or(sel);
+            let cur = self.composer.mode_highlight.filter(|&i| i < len).or(sel);
             let next = match (down, cur) {
                 (true, Some(i)) => (i + 1) % len,
                 (true, None) => 0,
                 (false, Some(i)) => (i + len - 1) % len,
                 (false, None) => len - 1,
             };
-            self.composer.permission_highlight = Some(next);
+            self.composer.mode_highlight = Some(next);
             cx.notify();
         }
         true
     }
 
-    fn pick_permission_by_index(
+    fn pick_mode_by_index(
         &mut self,
         choice_idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.permission_menu_open() {
+        if !self.mode_menu_open() {
             return false;
         }
         if self.live.is_some() {
-            return self.pick_live_permission_index(choice_idx, window, cx);
+            return self.pick_live_mode_index(choice_idx, window, cx);
         }
         if self.host.is_none() {
             let Some(&mode) = PermissionMode::ALL.get(choice_idx) else {
@@ -3933,7 +3957,7 @@ impl Workbench {
             };
             self.composer.drafts.current.permission = mode;
             self.composer.open_menu = None;
-            self.composer.permission_highlight = None;
+            self.composer.mode_highlight = None;
             self.composer.focus(window, cx);
             cx.notify();
             return true;
@@ -3941,22 +3965,17 @@ impl Workbench {
         false
     }
 
-    fn accept_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.permission_menu_open() || self.composer.is_composing(cx) {
+    fn accept_mode_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.mode_menu_open() || self.composer.is_composing(cx) {
             return false;
         }
-        let Some((len, sel)) = self.permission_menu_len_and_selected() else {
+        let Some((len, sel)) = self.mode_menu_len_and_selected() else {
+            return self.composer.open_menu == Some(ComposerMenu::Collaboration);
+        };
+        let Some(idx) = self.composer.mode_highlight.filter(|&i| i < len).or(sel) else {
             return false;
         };
-        let Some(idx) = self
-            .composer
-            .permission_highlight
-            .filter(|&i| i < len)
-            .or(sel)
-        else {
-            return false;
-        };
-        self.pick_permission_by_index(idx, window, cx)
+        self.pick_mode_by_index(idx, window, cx)
     }
 
     fn render_attachment_tray(
@@ -4787,8 +4806,25 @@ impl Workbench {
         } else {
             state.permission.look()
         };
-        let permission_width =
-            permission_label_width(width, has_content && !composing, t.ui_scale());
+        let collaboration = session.collaboration_mode().filter(|_| {
+            self.live.is_some()
+                && state.launch_mode != LaunchMode::Workflow
+                && bot_handoff_label.is_none()
+                && !bot_handoff_pending
+        });
+        if focused && collaboration.is_none() && open_menu == Some(ComposerMenu::Collaboration) {
+            self.composer.open_menu = None;
+        }
+        let stash = has_content && !composing;
+        // Reserve space for the longer English label and chevron, then fold to a 28px icon.
+        let scale = t.ui_scale();
+        let (permission_width, compact_collaboration) = if collaboration.is_none() {
+            (permission_label_width(width, stash, scale), false)
+        } else if let Some(room) = permission_label_width(width - 88. * scale, stash, scale) {
+            (Some(room), false)
+        } else {
+            (permission_label_width(width - 32., stash, scale), true)
+        };
         let permission_face = motion::PermissionFace::new(index, active_look, t, window, cx);
         let (model_mark, _, model_name) = self.session_agent_model(index);
         let effort = state.effort.unwrap_or_else(|| default_effort(is_new));
@@ -4819,6 +4855,7 @@ impl Workbench {
         let blocked = self
             .live_reason(index)
             .map(|reason| crate::host::live::label(reason, t))
+            .or_else(|| self.collaboration_saving_notice(index))
             .or_else(|| self.attachment_notice(state, index));
         let can_send = has_content
             && (!waiting || running || bot_handoff_label.is_some())
@@ -5089,40 +5126,47 @@ impl Workbench {
                         )
                         .children(worktree_chip),
                 )
-                .child(
-                    row()
-                        .id(("composer-mode-track", index))
-                        .relative()
-                        .h(px(26. * t.ui_scale()))
-                        .p(px(2.))
-                        .gap(px(2.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(t.c("segment-track"))
-                        .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
-                            0.85
-                        } else {
-                            0.65
-                        })))
-                        .child(mode_fill.layer(Fill::Segment(t.c("segment-thumb-border")), t))
-                        .child(self.render_mode_segment(
-                            focused,
-                            launch_mode,
-                            LaunchMode::Chat,
-                            show_mode_labels,
-                            &mode_fill,
-                            cx,
-                        ))
-                        .when(self.settings.workflow.enabled, |el| {
-                            el.child(self.render_mode_segment(
-                                focused,
-                                launch_mode,
-                                LaunchMode::Workflow,
-                                show_mode_labels,
-                                &mode_fill,
-                                cx,
-                            ))
-                        }),
+                .when(
+                    self.settings.workflow.enabled && bot_handoff_label.is_none(),
+                    |d| {
+                        d.child(
+                            test_target(row(), "composer-mode-track")
+                                .id(("composer-mode-track", index))
+                                .relative()
+                                .h(px(26. * t.ui_scale()))
+                                .p(px(2.))
+                                .gap(px(2.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(t.c("segment-track"))
+                                .shadow(inset_ring(
+                                    t.c("segment-track-border").opacity(if t.dark {
+                                        0.85
+                                    } else {
+                                        0.65
+                                    }),
+                                ))
+                                .child(
+                                    mode_fill.layer(Fill::Segment(t.c("segment-thumb-border")), t),
+                                )
+                                .child(self.render_mode_segment(
+                                    focused,
+                                    launch_mode,
+                                    LaunchMode::Chat,
+                                    show_mode_labels,
+                                    &mode_fill,
+                                    cx,
+                                ))
+                                .child(self.render_mode_segment(
+                                    focused,
+                                    launch_mode,
+                                    LaunchMode::Workflow,
+                                    show_mode_labels,
+                                    &mode_fill,
+                                    cx,
+                                )),
+                        )
+                    },
                 )
         } else {
             let shown_project = if has_project {
@@ -5441,7 +5485,7 @@ impl Workbench {
             .when(focused, |d| {
                 d.capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
-                        if this.permission_menu_open()
+                        if this.mode_menu_open()
                             && this.active == index
                             && !event.is_held
                             && !this.composer.is_composing(cx)
@@ -5457,21 +5501,17 @@ impl Workbench {
                                 if key.len() == 1
                                     && let Some(digit) = key.as_bytes().first().copied()
                                     && (b'1'..=b'9').contains(&digit)
-                                    && this.pick_permission_by_index(
-                                        (digit - b'1') as usize,
-                                        window,
-                                        cx,
-                                    )
+                                    && this.pick_mode_by_index((digit - b'1') as usize, window, cx)
                                 {
                                     cx.stop_propagation();
                                     window.prevent_default();
                                     return;
                                 }
                                 if (key == "home" || key == "end")
-                                    && let Some((len, _)) = this.permission_menu_len_and_selected()
+                                    && let Some((len, _)) = this.mode_menu_len_and_selected()
                                     && len > 0
                                 {
-                                    this.composer.permission_highlight =
+                                    this.composer.mode_highlight =
                                         Some(if key == "home" { 0 } else { len - 1 });
                                     cx.stop_propagation();
                                     window.prevent_default();
@@ -5536,7 +5576,7 @@ impl Workbench {
                 // unmodified choices here, before the textarea can move or submit.
                 .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
                     if this.step_project_search(true, window, cx)
-                        || this.step_permission(true, cx)
+                        || this.step_mode_menu(true, cx)
                         || this.step_model(true, cx)
                     {
                         return;
@@ -5551,7 +5591,7 @@ impl Workbench {
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
                     if this.step_project_search(false, window, cx)
-                        || this.step_permission(false, cx)
+                        || this.step_mode_menu(false, cx)
                         || this.step_model(false, cx)
                     {
                         return;
@@ -5575,7 +5615,7 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                    if this.accept_permission(window, cx) || this.accept_model(window, cx) {
+                    if this.accept_mode_menu(window, cx) || this.accept_model(window, cx) {
                         cx.stop_propagation();
                     } else if this.composer.is_composing(cx) {
                         this.composer.input.update(cx, |state, cx| {
@@ -5636,13 +5676,13 @@ impl Workbench {
                     }
                     if this.live.is_some() {
                         if this.cycle_live_mode(cx) {
-                            this.composer.permission_highlight = None;
+                            this.composer.mode_highlight = None;
                             cx.stop_propagation();
                         }
                     } else if this.host.is_none() {
                         this.composer.drafts.current.permission =
                             this.composer.drafts.current.permission.cycle_safe();
-                        this.composer.permission_highlight = None;
+                        this.composer.mode_highlight = None;
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -5682,7 +5722,7 @@ impl Workbench {
                             if closed == ComposerMenu::GithubRef {
                                 this.dismiss_hash_ref_menu(cx);
                             }
-                            this.composer.permission_highlight = None;
+                            this.composer.mode_highlight = None;
                             this.composer.clear_mention_browse();
                             this.live_market.contributions.clear_mention_search_quiet();
                             this.composer.focus(window, cx);
@@ -5974,7 +6014,16 @@ impl Workbench {
                                                     },
                                                 ))
                                             }),
-                                    ),
+                                    )
+                                    .when_some(collaboration, |d, mode| {
+                                        d.child(self.render_collaboration_trigger(
+                                            mode,
+                                            focused,
+                                            compact_collaboration,
+                                            width,
+                                            cx,
+                                        ))
+                                    }),
                             )
                             .child(
                                 row()

@@ -45,7 +45,7 @@ import {
   type WireMessage,
 } from './protocol'
 import { validateMarketBrowserUrl } from './authorization-url'
-import { modeLabel, modeLook } from './live-agents'
+import { isCollaborationOption, modeLabel, modeLook } from './live-agents'
 import { projectInterruption } from './live-recovery'
 import { hasReplyCommandInMarkdown } from './live-terminal-binding'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
@@ -1583,7 +1583,9 @@ export class ReplicaManager {
         if (entry?.kind !== 'tool' || entry.permission?.requestId !== request)
           slot.permissionReplies.delete(request)
       }
-      const { status, config } = slot.state.session
+      const { agentId, status, config } = slot.state.session
+      const collaboration = config.find((option) => isCollaborationOption(agentId, option))
+      if (collaboration) nextSnapshot.info.collaboration = collaboration.value
       const mode = config.find((option) => option.category === 'mode' && option.type === 'select')
       nextSnapshot.info.status = status
       nextSnapshot.info.fullAccess = typeof mode?.value === 'string' && isFullAccessMode(mode.value)

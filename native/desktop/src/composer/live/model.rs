@@ -576,7 +576,7 @@ impl<'a> OptionsView<'a> {
         };
         groups
             .iter()
-            .filter(|group| group.kind.is_control() && !group.choices.is_empty())
+            .filter(|group| group.kind.is_model_control() && !group.choices.is_empty())
     }
 
     pub(super) fn group(&self, kind: Kind) -> Option<&'a Group> {

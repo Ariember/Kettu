@@ -1926,13 +1926,10 @@ impl Workbench {
         );
         if agent_changed
             && self.active == id
-            && matches!(
-                self.composer.open_menu,
-                Some(
-                    crate::composer::ComposerMenu::Model
-                        | crate::composer::ComposerMenu::Permission
-                )
-            )
+            && self
+                .composer
+                .open_menu
+                .is_some_and(crate::composer::ComposerMenu::is_agent_option)
         {
             self.composer.open_menu = None;
         }
