@@ -503,8 +503,8 @@ export class NativeProcessGuard {
       this.quitTimer = setTimeout(() => {
         this.quitTimer = null
         if (this.stoppingProc === proc) {
+          // Windows can still lock the executable until handleExit observes termination.
           proc.kill('SIGKILL')
-          this.finishStopping(proc)
         }
       }, this.quitWaitMs)
     }

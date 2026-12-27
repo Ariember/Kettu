@@ -1289,6 +1289,28 @@ describe('NativeProcessGuard lifecycle races and update rollback', () => {
     expect(guard2.getState()).toEqual({ state: 'off' })
   })
 
+  it('waits for exit after a forced kill before releasing the executable', async () => {
+    vi.useFakeTimers()
+    const proc = new ControlledExitProcess()
+    const kill = vi.spyOn(proc, 'kill').mockImplementation(() => {})
+    const cleanup = vi.fn()
+    const guard = new NativeProcessGuard({
+      id: 'com.test.forced-exit',
+      platform: 'win32',
+      quitWaitMs: 100,
+      prepareLaunch: () => ({ cleanup }),
+      spawnProcess: () => proc,
+    })
+    await guard.start('/fake/v1')
+    const stopped = guard.stop()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(kill).toHaveBeenCalledWith('SIGKILL')
+    expect(cleanup).not.toHaveBeenCalled()
+    proc.crash()
+    await stopped
+    expect(cleanup).toHaveBeenCalledTimes(1)
+  })
+
   it('waits for an in-flight stop() and its cleanup across concurrent stop() calls', async () => {
     const proc = new ControlledExitProcess()
     const cleanupGate = deferred<void>()
