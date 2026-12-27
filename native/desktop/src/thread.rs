@@ -14,7 +14,7 @@ mod sticky;
 #[cfg(test)]
 mod tests;
 mod turn;
-pub(crate) use turn::{render_thinking_dots, render_working_dots};
+pub(crate) use turn::{render_edit_dots, render_thinking_dots, render_working_dots};
 mod turn_usage;
 pub(crate) use turn_usage::{format_came_at, format_full_time};
 mod waiting;

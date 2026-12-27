@@ -342,6 +342,15 @@ pub(crate) fn render_working_dots(
     Phase::Working.dots(id, t, edge, color)
 }
 
+pub(crate) fn render_edit_dots(
+    id: impl Into<gpui::ElementId>,
+    t: Theme,
+    edge: f32,
+    color: Hsla,
+) -> AnyElement {
+    Phase::Edit(1).dots(id, t, edge, color)
+}
+
 pub(crate) fn render_thinking_dots(
     id: impl Into<gpui::ElementId>,
     t: Theme,

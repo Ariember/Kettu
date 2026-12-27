@@ -1,6 +1,6 @@
 use super::{CASES, Harness, bounds};
 use crate::{
-    Message, Pane,
+    Message, Pane, Session,
     layout::{CAPTION_ROOM, GAP, TerminalPlacement},
     shell::terminal_dock::{BOTTOM_HEIGHT_KEY_STEP, DEFAULT_BOTTOM_HEIGHT},
 };
@@ -117,6 +117,91 @@ fn tab_context_menu_returns_focus_for_keyboard_navigation() {
 }
 
 #[test]
+fn keyboard_menu_skips_unavailable_actions_and_returns_to_the_selected_tab() {
+    for (zh, dark) in [(true, false), (false, true)] {
+        let mut h = Harness::new(zh, dark, 1380., 820., vec![Message::User("Test".into())]);
+        h.update(|app, _, cx| {
+            app.show_pane(Some(Pane::Git), cx);
+            app.show_pane(Some(Pane::Files), cx);
+        });
+        h.draw();
+        let files = bounds("tab-Files").unwrap();
+        h.window.simulate_click(files.center(), MouseButton::Right);
+        h.draw();
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        let focused = h.update(|_, window, cx| window.focused(cx).unwrap());
+        assert!(focused.tab_stop);
+        h.window.simulate_keystroke("shift-f10");
+        h.draw();
+        assert!(bounds("tab-action-0").unwrap().top() >= files.bottom());
+        assert!(bounds("tab-action-2").is_ok());
+        h.window.simulate_keystroke("end");
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        h.update(|app, window, _| {
+            assert!(focused.is_focused(window));
+            assert_eq!(app.sessions[0].panel.tabs, [Pane::Files]);
+            assert_eq!(app.pane, Some(Pane::Files));
+        });
+    }
+}
+
+#[test]
+fn board_mark_distinguishes_new_work_from_waiting_children_and_clears_when_read() {
+    let mut h = Harness::new(true, true, 1540., 860., vec![Message::User("Test".into())]);
+    h.update(|app, _, cx| {
+        app.layout.panel_width = Some(650.);
+        app.sessions[0].live.bind_test_hierarchy("root", None, true);
+        let mut child = Session::new(
+            String::new(),
+            "Child",
+            "CodexMark",
+            vec![Message::User("Continue".into())],
+        );
+        child.live.bind_test_hierarchy("worker", Some("root"), true);
+        app.sessions.push(child);
+        app.show_pane(Some(Pane::Board), cx);
+        app.show_pane(Some(Pane::Git), cx);
+    });
+    h.draw();
+    assert!(bounds("tab-status-Board").is_err());
+    h.update(|app, _, cx| {
+        app.sessions[1].running = true;
+        cx.notify();
+    });
+    h.draw();
+    let mark = bounds("tab-status-Board").unwrap();
+    let icon = bounds("tab-Board").unwrap();
+    assert!(mark.left() > icon.right());
+    h.window.simulate_mouse_move(icon.center());
+    h.draw();
+    assert!(bounds("tab-status-Board").is_err());
+    h.window
+        .simulate_mouse_move(bounds("tab-Git").unwrap().center());
+    h.draw();
+    assert!(bounds("tab-status-Board").is_ok());
+    h.update(|app, _, cx| {
+        app.sessions[1].waiting = true;
+        cx.notify();
+    });
+    h.draw();
+    assert!(bounds("tab-number-Board").is_ok());
+    assert!(bounds("tab-status-Board").is_err());
+    h.window.simulate_click(icon.center(), MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert_eq!(app.pane, Some(Pane::Board)));
+    assert!(bounds("tab-number-Board").is_err());
+    h.update(|app, _, cx| {
+        app.sessions[1].waiting = false;
+        app.sessions[1].running = false;
+        app.show_pane(Some(Pane::Git), cx);
+    });
+    h.draw();
+    assert!(bounds("tab-status-Board").is_err());
+}
+
+#[test]
 fn compact_tabs_leave_add_and_overflow_controls_reachable() {
     for (zh, dark) in [(false, false), (true, true)] {
         let mut h = Harness::new(zh, dark, 1380., 860., vec![Message::User("Test".into())]);
@@ -138,6 +223,7 @@ fn compact_tabs_leave_add_and_overflow_controls_reachable() {
         assert!(add.right() < list.left() && list.right() < close.left());
         h.window.simulate_click(list.center(), MouseButton::Left);
         h.draw();
+        assert!(bounds("tab-group-0").is_ok());
         assert!(bounds("tab-action-4").is_ok());
         h.window.simulate_keystroke("home");
         h.window.simulate_keystroke("enter");

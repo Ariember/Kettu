@@ -1,5 +1,7 @@
 //! The native side panel keeps tab order per conversation. Only the tab strip
 //! scrolls, so the add, expand and hide controls stay reachable on narrow sheets.
+mod presentation;
+
 use super::{TOOL_GAP, TOOL_SIZE, tool_button};
 use crate::{
     Page, Pane, Workbench,
@@ -10,40 +12,81 @@ use crate::{
     ui::{Theme, col, icon, motion, row, test_target},
 };
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, Context, Div, FocusHandle, KeyDownEvent,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, Div, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, Pixels, Point, Render, Role, ScrollHandle, SharedString, Window,
     WindowControlArea, anchored, deferred, div, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Default)]
 pub(crate) struct TabStrip {
     pub(crate) focus: Option<FocusHandle>,
     pub(crate) used: bool,
     scroll: ScrollHandle,
-    last: Option<(usize, Pane, Vec<Pane>, u32, u32)>,
+    last: Option<StripLayout>,
     tab_focus: Vec<(Pane, FocusHandle)>,
     count_focus: Option<FocusHandle>,
     hovered: Option<Pane>,
     menu: Option<Menu>,
     menu_scroll: ScrollHandle,
     highlighted: usize,
+    seen_board: presentation::BoardActivity,
+    menu_fill: motion::GlideFill,
+}
+
+#[derive(PartialEq)]
+struct StripLayout {
+    owner: usize,
+    active: Pane,
+    room: u32,
+    widths: Vec<(Pane, u32)>,
 }
 
 #[derive(Clone, Copy)]
 struct Menu {
     at: Point<Pixels>,
     tab: Option<Pane>,
+    owner: usize,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     Open(Pane),
     MoveTerminalBottom,
+    CloseTerminals,
     Close(Pane),
     Others(Pane),
     Right(Pane),
+}
+
+impl Action {
+    fn available(self, tabs: &[Pane]) -> bool {
+        match self {
+            Self::Others(_) => tabs.len() > 1,
+            Self::Right(tab) => tabs.last() != Some(&tab),
+            _ => true,
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Open(tab) => tab.icon(),
+            Self::MoveTerminalBottom => "SidebarBottomIcon",
+            Self::Close(_) => "Cancel01Icon",
+            Self::Right(_) => "ArrowRight01Icon",
+            Self::Others(_) | Self::CloseTerminals => "CancelCircleIcon",
+        }
+    }
+
+    fn group(self, t: Theme) -> Option<&'static str> {
+        match self {
+            Self::Open(Pane::Terminal) => Some(t.tr("Terminals", "终端")),
+            Self::Open(Pane::Devices) => Some(t.tr("Devices", "设备")),
+            Self::Open(_) => Some(t.tr("Panels", "面板")),
+            _ => None,
+        }
+    }
 }
 
 impl TabStrip {
@@ -337,7 +380,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tab_strip.menu = Some(Menu { at, tab });
+        self.tab_strip.menu = Some(Menu {
+            at,
+            tab,
+            owner: self.active,
+        });
         self.tab_strip.highlighted = 0;
         self.tab_strip.menu_scroll.scroll_to_item(0);
         self.layout.tabs_menu = false;
@@ -356,6 +403,7 @@ impl Workbench {
     fn tab_key(
         &mut self,
         tab: Pane,
+        bounds: Bounds<Pixels>,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -364,7 +412,6 @@ impl Workbench {
             || self.tab_strip.menu.is_some()
             || self.layout.tabs_menu
             || crate::keys::is_ime_preedit(&event.keystroke)
-            || event.keystroke.modifiers.modified()
             || !self.tab_strip.handle(tab, cx).is_focused(window)
         {
             return;
@@ -373,6 +420,27 @@ impl Workbench {
         let Some(index) = tabs.iter().position(|p| *p == tab) else {
             return;
         };
+        if crate::keys::matches_binding(&event.keystroke, "Shift+F10")
+            || matches!(
+                event.keystroke.key.as_str(),
+                "contextmenu" | "menu" | "apps"
+            )
+        {
+            if !event.is_held {
+                self.open_tab_menu(
+                    Some(tab),
+                    gpui::point(bounds.left(), bounds.bottom() + px(4.)),
+                    window,
+                    cx,
+                );
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
         let target = match event.keystroke.key.as_str() {
             "left" => (index + tabs.len() - 1) % tabs.len(),
             "right" => (index + 1) % tabs.len(),
@@ -382,8 +450,10 @@ impl Workbench {
         };
         let next = tabs[target];
         self.show_pane(Some(next), cx);
-        self.tab_strip.handle(next, cx).focus(window, cx);
-        self.tab_strip.scroll.scroll_to_item(target);
+        if self.pane == Some(next) {
+            self.tab_strip.handle(next, cx).focus(window, cx);
+            self.tab_strip.scroll.scroll_to_item(target);
+        }
         cx.stop_propagation();
         window.prevent_default();
         cx.notify();
@@ -398,6 +468,9 @@ impl Workbench {
                 .map(|p| (self.label_for_tab(p), Action::Open(p)))
                 .collect();
         };
+        if !tabs.contains(&tab) {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         if tab == Pane::Terminal && !self.layout.narrow && !self.terminal_in_bottom() {
             actions.push((
@@ -406,26 +479,52 @@ impl Workbench {
             ));
         }
         actions.push((t.tr("Close tab", "关闭标签页").into(), Action::Close(tab)));
-        if tabs.len() > 1 {
+        actions.push((
+            t.tr("Close other tabs", "关闭其他标签页").into(),
+            Action::Others(tab),
+        ));
+        actions.push((
+            t.tr("Close tabs to the right", "关闭右侧标签页").into(),
+            Action::Right(tab),
+        ));
+        if tab == Pane::Terminal
+            && self
+                .tab_terminal_panel()
+                .is_some_and(|panel| panel.tabs.len() > 1)
+        {
             actions.push((
-                t.tr("Close other tabs", "关闭其他标签页").into(),
-                Action::Others(tab),
-            ));
-        }
-        if tabs.last() != Some(&tab) {
-            actions.push((
-                t.tr("Close tabs to the right", "关闭右侧标签页").into(),
-                Action::Right(tab),
+                t.tr("Close all terminals", "关闭所有终端").into(),
+                Action::CloseTerminals,
             ));
         }
         actions
     }
 
     fn run_tab_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_strip.dismiss();
+        let Some(menu) = self.tab_strip.menu.take() else {
+            return;
+        };
+        if menu.owner != self.active || self.overlay.is_some() || self.page != Page::Chat {
+            cx.notify();
+            return;
+        }
         let tabs = self.visible_side_tabs();
+        if !action.available(&tabs) || menu.tab.is_some_and(|tab| !tabs.contains(&tab)) {
+            cx.notify();
+            return;
+        }
         match action {
-            Action::Open(p) => self.activate_tab(p, window, cx),
+            Action::Open(p) if tabs.contains(&p) => self.activate_tab(p, window, cx),
+            Action::Open(_) => {}
+            Action::CloseTerminals => {
+                if self
+                    .tab_terminal_panel()
+                    .is_some_and(|panel| panel.tabs.len() > 1)
+                {
+                    self.show_pane(Some(Pane::Terminal), cx);
+                    let _ = self.close_all_live_terminals(None, true, false, cx);
+                }
+            }
             Action::MoveTerminalBottom => {
                 self.move_terminal_placement(crate::layout::TerminalPlacement::Bottom, window, cx);
                 return;
@@ -460,7 +559,11 @@ impl Workbench {
         let Some(menu) = self.tab_strip.menu else {
             return false;
         };
-        if self.overlay.is_some() || self.page != Page::Chat || !self.focus.is_focused(window) {
+        if menu.owner != self.active
+            || self.overlay.is_some()
+            || self.page != Page::Chat
+            || !self.focus.is_focused(window)
+        {
             self.tab_strip.dismiss();
             cx.notify();
             return false;
@@ -469,17 +572,26 @@ impl Workbench {
             return false;
         }
         let actions = self.tab_actions(menu);
-        let n = actions.len();
+        let tabs = self.visible_side_tabs();
+        let available: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, action))| action.available(&tabs).then_some(i))
+            .collect();
+        let n = available.len();
         if n == 0 {
             self.tab_strip.dismiss();
             return false;
         }
-        let old = self.tab_strip.highlighted.min(n - 1);
+        let old = available
+            .iter()
+            .position(|&index| index == self.tab_strip.highlighted)
+            .unwrap_or(0);
         match event.keystroke.key.as_str() {
-            "up" => self.tab_strip.highlighted = (old + n - 1) % n,
-            "down" => self.tab_strip.highlighted = (old + 1) % n,
-            "home" => self.tab_strip.highlighted = 0,
-            "end" => self.tab_strip.highlighted = n - 1,
+            "up" => self.tab_strip.highlighted = available[(old + n - 1) % n],
+            "down" => self.tab_strip.highlighted = available[(old + 1) % n],
+            "home" => self.tab_strip.highlighted = available[0],
+            "end" => self.tab_strip.highlighted = available[n - 1],
             "escape" => {
                 self.tab_strip.dismiss();
                 if let Some(tab) = menu.tab {
@@ -488,7 +600,19 @@ impl Workbench {
                     focus.focus(window, cx);
                 }
             }
-            "enter" | "space" => self.run_tab_action(actions[old].1, window, cx),
+            "enter" | "space" => {
+                if !event.is_held && self.tab_strip.highlighted == available[old] {
+                    let action = actions[available[old]].1;
+                    self.run_tab_action(action, window, cx);
+                    if !matches!(action, Action::MoveTerminalBottom | Action::CloseTerminals)
+                        && self.overlay.is_none()
+                        && let Some(active) = self.pane
+                        && self.visible_side_tabs().contains(&active)
+                    {
+                        self.tab_strip.handle(active, cx).focus(window, cx);
+                    }
+                }
+            }
             _ => return false,
         }
         if self.tab_strip.menu.is_some() {
@@ -555,43 +679,88 @@ impl Workbench {
             .max_h(px(max_h))
             .overflow_y_scroll()
             .track_scroll(&self.tab_strip.menu_scroll);
+        let tabs = self.visible_side_tabs();
+        let mut previous_group = None;
         for (i, (label, action)) in self.tab_actions(menu).into_iter().enumerate() {
-            let mut item = test_target(row(), &format!("tab-action-{i}"))
+            let enabled = action.available(&tabs);
+            let group = action.group(t);
+            let heading = group.filter(|_| group != previous_group);
+            previous_group = group;
+            let checked = matches!(action, Action::Open(p) if Some(p) == self.pane);
+            let item = test_target(row(), &format!("tab-action-{i}"))
                 .id(("panel-tab-action", i))
                 .role(Role::MenuItem)
                 .aria_label(label.clone())
+                .aria_selected(checked)
+                .w_full()
+                .relative()
                 .flex_none()
                 .h(px(32. * scale))
                 .gap(px(8.))
                 .px(px(8.))
                 .rounded(px(6.))
-                .cursor_pointer()
-                .when(i == self.tab_strip.highlighted, |el| {
-                    el.bg(t.c("shell-hover"))
+                .when(!enabled, |el| {
+                    el.opacity(0.45)
+                        .aria_description(t.tr("Unavailable", "不可用"))
                 })
-                .on_mouse_move(cx.listener(move |app, _, _, cx| {
-                    if app.tab_strip.highlighted != i {
-                        app.tab_strip.highlighted = i;
-                        cx.notify();
-                    }
-                }))
-                .on_click(
-                    cx.listener(move |app, _, window, cx| app.run_tab_action(action, window, cx)),
-                );
-            if let Action::Open(tab) = action {
-                item = item.child(icon(tab.icon(), 15., t.c("shell-muted")));
-            } else if matches!(action, Action::MoveTerminalBottom) {
-                item = item.child(icon("SidebarBottomIcon", 15., t.c("shell-muted")));
-            }
-            item = item.child(div().flex_1().min_w_0().truncate().child(label));
-            if matches!(action,Action::Open(p) if Some(p)==self.pane) {
-                item = item.child(icon("Tick02Icon", 14., t.c("control-on")));
-            }
-            items = items.child(item);
+                .when(i == self.tab_strip.highlighted && enabled, |el| {
+                    el.child(self.tab_strip.menu_fill.target())
+                })
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .on_mouse_move(cx.listener(move |app, _, _, cx| {
+                            if app.tab_strip.highlighted != i {
+                                app.tab_strip.highlighted = i;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.run_tab_action(action, window, cx)
+                        }))
+                })
+                .child(icon(action.icon(), 15., t.c("shell-muted")))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .when(checked, |row| {
+                    row.child(icon("Tick02Icon", 14., t.c("control-on")))
+                });
+            // Keep each heading with its action so scroll_to_item uses keyboard indices
+            // even when a user's drag order interleaves terminals and other tools.
+            items = items.child(
+                col()
+                    .w_full()
+                    .flex_none()
+                    .when_some(heading, |section, heading| {
+                        section.child(
+                            test_target(div(), &format!("tab-group-{i}"))
+                                .w_full()
+                                .border_t_1()
+                                .border_color(t.c("border-subtle"))
+                                .mt(px(3.))
+                                .py(px(4.))
+                                .px(px(8.))
+                                .text_size(px(12. * scale))
+                                .text_color(t.c("text-tertiary"))
+                                .child(heading),
+                        )
+                    })
+                    .when(i > 0 && matches!(action, Action::Close(_)), |section| {
+                        section.child(div().w_full().my(px(4.)).h(px(1.)).bg(t.c("border-subtle")))
+                    })
+                    .child(item),
+            );
         }
-        panel = panel.child(div().relative().max_h(px(max_h)).child(items).child(
-            crate::ui::scrollbar("tab-actions-scrollbar", &self.tab_strip.menu_scroll, t),
-        ));
+        panel = panel.child(
+            div()
+                .relative()
+                .max_h(px(max_h))
+                .child(self.tab_strip.menu_fill.layer(motion::Fill::Menu, t))
+                .child(items)
+                .child(crate::ui::scrollbar(
+                    "tab-actions-scrollbar",
+                    &self.tab_strip.menu_scroll,
+                    t,
+                )),
+        );
         deferred(
             anchored()
                 .position(menu.at)
@@ -628,6 +797,11 @@ impl Workbench {
         let t = self.theme;
         let owner = self.active;
         let open = self.visible_side_tabs();
+        if self.tab_strip.menu.is_some_and(|menu| {
+            menu.owner != owner || menu.tab.is_some_and(|tab| !open.contains(&tab))
+        }) {
+            self.tab_strip.dismiss();
+        }
         let left_pad = self.header_left_padding(cornered, 10.);
         let right_pad = super::header_right_padding(captioned);
         let mut header = row()
@@ -647,16 +821,20 @@ impl Workbench {
         // participates after we decide whether tab titles can fit.
         let budget = width - left_pad - right_pad - 2. * TAB_INSET - (buttons + 1.) * TOOL_GAP;
         let available = (budget - buttons * tool_size(t)).max(0.);
-        let selected = open.iter().position(|&p| p == active).unwrap_or(0);
+        let selected = open.iter().position(|&p| p == active);
         let tab_height = tool_size(t);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
+        let marks: Vec<_> = open
+            .iter()
+            .map(|&tab| self.tab_mark(tab, tab == active))
+            .collect();
         let widths: Vec<_> = labels
             .iter()
             .enumerate()
             .map(|(i, label)| {
                 let mut run = window.text_style().to_run(label.len());
                 run.font = self.settings.ui_font();
-                if i == selected {
+                if selected == Some(i) {
                     run.font.weight = crate::ui::text_medium(label);
                 }
                 let preview = open[i] == Pane::Diff;
@@ -668,11 +846,21 @@ impl Workbench {
                     .shape_line(label.clone(), px(t.ui), &[run], None);
                 // Keep the close slot on inactive tabs. The label must stay
                 // still when the hover button appears or the selection moves.
-                let side = 9. + 16. + 6. + 24. + if preview { 2. } else { 0. };
+                let number = marks[i].number.as_ref().map_or(0., |(text, _)| {
+                    let mut run = window.text_style().to_run(text.len());
+                    run.font = self.settings.ui_font();
+                    window
+                        .text_system()
+                        .shape_line(text.clone(), px(12. * t.ui_scale()), &[run], None)
+                        .width
+                        .as_f32()
+                        + 6.
+                });
+                let side = 9. + 16. + 6. + 24. + number + if preview { 2. } else { 0. };
                 (line.width.as_f32() + side).ceil().min(180. * t.ui_scale())
             })
             .collect();
-        let limit = fit(&widths, selected, available);
+        let limit = fit(&widths, selected.unwrap_or(open.len()), available);
         let compact = limit.is_none();
         let count = open.len().to_string();
         let count_width = 32. + (count.len() as f32 * 8. * t.ui_scale()).ceil();
@@ -688,10 +876,27 @@ impl Workbench {
                 .min(tool_size(t))
         };
         let room = (budget - buttons * tool_width).max(0.);
-        let current = (owner, active, open.clone(), room.to_bits(), t.ui.to_bits());
+        let current = StripLayout {
+            owner,
+            active,
+            room: room.to_bits(),
+            widths: open
+                .iter()
+                .copied()
+                .zip(widths.iter().map(|w| w.to_bits()))
+                .collect(),
+        };
         if self.tab_strip.last.as_ref() != Some(&current) {
-            self.tab_strip.hovered = None;
-            if !open.is_empty() {
+            if self
+                .tab_strip
+                .last
+                .as_ref()
+                .is_none_or(|last| last.owner != owner)
+                || self.tab_strip.hovered.is_some_and(|p| !open.contains(&p))
+            {
+                self.tab_strip.hovered = None;
+            }
+            if let Some(selected) = selected {
                 self.tab_strip.scroll.scroll_to_item(selected);
             }
             self.tab_strip.last = Some(current);
@@ -714,13 +919,27 @@ impl Workbench {
             let preview = tab == Pane::Diff;
             let reviewing_turn = tab == Pane::Git && self.turn_review_title().is_some();
             let label = labels[i].clone();
-            let tip = label.clone();
+            let mark = &marks[i];
+            let tip = mark.title(&label);
             let ghost = label.clone();
             let tight = compact && !on;
             let icon_and_close = on && room < TITLED_TAB_MIN;
-            let focus = self.tab_strip.handle(tab, cx);
-            let reveal_close = self.tab_strip.hovered == Some(tab)
-                || (focus.is_focused(window) && window.last_input_was_keyboard());
+            // An explicitly tracked GPUI focus handle owns its Tab stop.
+            let focus = self
+                .tab_strip
+                .handle(tab, cx)
+                .tab_stop(on || (selected.is_none() && i == 0));
+            let hovered = self.tab_strip.hovered == Some(tab);
+            let reveal_close =
+                hovered || (focus.is_focused(window) && window.last_input_was_keyboard());
+            let paint = mark.paint(t, on, hovered).animate(
+                tab,
+                t.reduce_motion || self.glide.moving(),
+                window,
+                cx,
+            );
+            let face = Rc::new(Cell::new(Bounds::default()));
+            let measured = face.clone();
             let tab_width = if tight {
                 ICON_TAB
             } else if icon_and_close {
@@ -739,9 +958,8 @@ impl Workbench {
                 .relative()
                 .role(Role::Tab)
                 .aria_selected(on)
-                .aria_label(label.clone())
+                .aria_label(tip.clone())
                 .track_focus(&focus)
-                .tab_stop(on || (active == Pane::Surfaces && i == 0))
                 .h(px(tab_height))
                 .min_w_0()
                 .flex_none()
@@ -752,23 +970,22 @@ impl Workbench {
                 .when(tight, |d| d.justify_center())
                 .when(icon_and_close, |d| d.pl(px(6.)))
                 .when(!tight && !icon_and_close, |d| d.pl(px(9.)).pr(px(24.)))
-                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .bg(paint.background)
+                .text_color(paint.text)
+                .when_some(paint.edge, |el, edge| {
+                    el.shadow(vec![
+                        gpui::BoxShadow::new(px(0.), px(0.), edge).spread_radius(px(1.5)),
+                    ])
+                })
+                .focus_visible(|s| {
+                    s.shadow(vec![
+                        gpui::BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                            .spread_radius(px(1.5))
+                            .inset(),
+                    ])
+                })
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .when(on, |d| {
-                    d.bg(t.c("tab-active-bg"))
-                        .font_weight(crate::ui::text_medium(&label))
-                })
-                .when(!on, |d| {
-                    d.hover(|s| {
-                        s.bg(t.c("pane-tab-hover"))
-                            .text_color(t.c("pane-tab-ink-active"))
-                    })
-                })
-                .text_color(t.c(if on {
-                    "pane-tab-ink-active"
-                } else {
-                    "pane-tab-ink"
-                }))
+                .when(on, |d| d.font_weight(crate::ui::text_medium(&label)))
                 .on_hover(cx.listener(move |app, &over: &bool, _, cx| {
                     if app.active == owner && over != (app.tab_strip.hovered == Some(tab)) {
                         app.tab_strip.hovered = over.then_some(tab);
@@ -779,7 +996,7 @@ impl Workbench {
                     }
                 }))
                 .on_key_down(cx.listener(move |app, event, window, cx| {
-                    app.tab_key(tab, event, window, cx);
+                    app.tab_key(tab, face.get(), event, window, cx);
                 }))
                 .on_click(cx.listener(move |app, _, window, cx| app.activate_tab(tab, window, cx)))
                 .on_mouse_down(
@@ -810,30 +1027,27 @@ impl Workbench {
                         s
                     }
                 })
-                .on_drop(cx.listener(move |app, d: &Drag, _, cx| {
+                .on_drop(cx.listener(move |app, d: &Drag, window, cx| {
                     if d.session == owner && owner == app.active {
-                        app.sessions[owner].panel.move_to(d.pane, tab);
+                        if d.pane == tab {
+                            app.activate_tab(tab, window, cx);
+                        } else {
+                            app.sessions[owner].panel.move_to(d.pane, tab);
+                        }
                         cx.notify();
                     }
                 }))
-                .child(
-                    row().size(px(16.)).flex_none().justify_center().child(
-                        icon(
-                            if reviewing_turn {
-                                "GitCompareIcon"
-                            } else {
-                                tab.icon()
-                            },
-                            14.,
-                            t.c(if on {
-                                "pane-tab-icon-active"
-                            } else {
-                                "pane-tab-icon"
-                            }),
-                        )
-                        .group_hover("pane-tab", |s| s.text_color(t.c("pane-tab-icon-active"))),
-                    ),
-                );
+                .child(mark.icon(
+                    tab,
+                    if reviewing_turn {
+                        "GitCompareIcon"
+                    } else {
+                        tab.icon()
+                    },
+                    paint,
+                    t,
+                    tight,
+                ));
             if !tight && !icon_and_close {
                 item = item.child(
                     div()
@@ -843,6 +1057,15 @@ impl Workbench {
                         .when(preview, |d| d.italic().pr(px(2.)))
                         .child(label),
                 );
+                if let Some((value, color)) = &mark.number {
+                    item = item.child(
+                        test_target(div(), &format!("tab-number-{tab:?}"))
+                            .flex_none()
+                            .text_size(px(12. * t.ui_scale()))
+                            .text_color(*color)
+                            .child(value.clone()),
+                    );
+                }
             }
             if !tight {
                 let close = if reviewing_turn {
@@ -857,7 +1080,16 @@ impl Workbench {
                 } else {
                     "tab-close"
                 };
-                item = item.child(
+                let opacity = close_opacity(
+                    tab,
+                    on && !mark.has_dot(),
+                    reveal_close,
+                    self.glide.moving(),
+                    t,
+                    window,
+                    cx,
+                );
+                item = item.children(mark.dot(tab, false, 1. - opacity, t)).child(
                     test_target(row(), id)
                         .id(("close-tab", tab as usize))
                         .role(Role::Button)
@@ -870,36 +1102,32 @@ impl Workbench {
                         .top(px((tab_height - 18.) * 0.5))
                         .size(px(18.))
                         .flex_none()
-                        .opacity(close_opacity(
-                            tab,
-                            on,
-                            reveal_close,
-                            self.glide.moving(),
-                            t,
-                            window,
-                            cx,
-                        ))
+                        .opacity(opacity)
                         .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
                         .rounded(px(5.))
                         .hover(|s| s.bg(t.c("pane-tab-x-hover")).opacity(1.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, window, cx| {
                             cx.stop_propagation();
                             app.close_surface(tab, window, cx);
                         }))
-                        .child(icon("Cancel01Icon", 11., t.c("text-tertiary"))),
+                        .child(icon("Cancel01Icon", 11., paint.close)),
                 );
             }
-            #[cfg(feature = "visual-tests")]
-            let item = item.when(on, |tab| {
-                tab.child(
-                    gpui::canvas(
-                        |rect, _, _| crate::visual_tests::record_target("selected-tab-face", rect),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
+            let item = item.child(
+                gpui::canvas(
+                    move |rect, _, _| {
+                        measured.set(rect);
+                        #[cfg(feature = "visual-tests")]
+                        if on {
+                            crate::visual_tests::record_target("selected-tab-face", rect);
+                        }
+                    },
+                    |_, _, _, _| {},
                 )
-            });
+                .absolute()
+                .inset_0(),
+            );
             // Tabs mounted with a sliding panel already inherit its fade.
             // Remember this at mount so settling does not start another fade.
             let with_panel =
@@ -956,7 +1184,7 @@ impl Workbench {
             let focus = self
                 .tab_strip
                 .count_focus
-                .get_or_insert_with(|| cx.focus_handle())
+                .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
                 .clone();
             header = header.child(
                 test_target(row(), "panel-tabs-list")
@@ -965,7 +1193,6 @@ impl Workbench {
                     .aria_label(label)
                     .aria_expanded(self.tab_strip.menu.is_some_and(|m| m.tab.is_none()))
                     .track_focus(&focus)
-                    .tab_stop(true)
                     .w(px(count_width))
                     .h(px((24. * t.ui_scale()).round().min(HEADER)))
                     .rounded(px(7.))
