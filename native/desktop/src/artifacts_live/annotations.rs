@@ -257,9 +257,14 @@ pub(crate) fn can_locate_thread(
             blocks.is_some_and(|b| match_doc_block_index(b, thread).is_some())
         }
         ArtifactContent::Slides { slides, .. } => match_slide_index(slides, thread).is_some(),
+        ArtifactContent::Web(web) => {
+            thread.anchor_offset.is_some()
+                && (thread.anchor_path == web.entry_path
+                    || web.html_files.contains(&thread.anchor_path))
+        }
         ArtifactContent::Canvas(ov) => match_canvas_page_index(&ov.pages, thread).is_some(),
         ArtifactContent::Sheet { sheets, .. } => match_sheet_index(sheets, thread).is_some(),
-        ArtifactContent::Diagram { pages } => match_diagram_page_index(pages, thread).is_some(),
+        ArtifactContent::Diagram { pages, .. } => match_diagram_page_index(pages, thread).is_some(),
         _ => false,
     }
 }
@@ -279,7 +284,7 @@ pub(crate) fn thread_matches_current_page(
             .is_some_and(|page| selected_canvas_page_id == Some(page.id.as_str())),
         ArtifactContent::Sheet { sheets, .. } => match_sheet_index(sheets, thread)
             .is_some_and(|idx| idx == selected_sheet.min(sheets.len().saturating_sub(1))),
-        ArtifactContent::Diagram { pages } => match_diagram_page_index(pages, thread)
+        ArtifactContent::Diagram { pages, .. } => match_diagram_page_index(pages, thread)
             .is_some_and(|idx| idx == selected_sheet.min(pages.len().saturating_sub(1))),
         _ => true,
     }
@@ -301,11 +306,13 @@ impl Workbench {
         };
         self.live_artifacts.focused_thread_id = Some(thread.id.clone());
         self.live_artifacts.side_tab = DetailTab::Comments;
+        self.live_artifacts.viewer.inspector = true;
         self.live_artifacts.comments_tab = if thread.resolved {
             CommentsTab::Resolved
         } else {
             CommentsTab::Open
         };
+        self.reveal_artifact_frame_thread(&thread, cx);
 
         match &detail.content {
             ArtifactContent::Document { .. } => {
@@ -337,7 +344,7 @@ impl Workbench {
                     self.live_artifacts.selected_sheet = idx;
                 }
             }
-            ArtifactContent::Diagram { pages } => {
+            ArtifactContent::Diagram { pages, .. } => {
                 if let Some(idx) = match_diagram_page_index(pages, &thread) {
                     self.live_artifacts.selected_sheet = idx;
                 }
@@ -503,6 +510,7 @@ mod tests {
                 project_name: None,
                 session_id: None,
                 session_title: None,
+                agent_id: None,
                 version: 1,
                 size: 128,
                 updated_at: 1000,
@@ -518,6 +526,7 @@ mod tests {
             files_truncated: false,
             content: ArtifactContent::Diagram {
                 pages: pages.clone(),
+                raw_json: None,
             },
             versions: Vec::new(),
             versions_truncated: false,

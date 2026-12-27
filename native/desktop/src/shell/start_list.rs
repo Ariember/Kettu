@@ -771,28 +771,6 @@ impl Workbench {
         Some(list_col)
     }
 
-    fn has_unsaved_start_list_artifact_draft(&self, target_id: &str, cx: &Context<Self>) -> bool {
-        if self.live_artifacts.selected_id.as_deref() == Some(target_id) {
-            return false;
-        }
-        let renaming_dirty = self
-            .live_artifacts
-            .renaming
-            .as_ref()
-            .is_some_and(|r| r.input.read(cx).value().trim() != r.original.trim());
-        let comment_dirty = self
-            .live_artifacts
-            .new_comment
-            .as_ref()
-            .is_some_and(|c| !c.input.read(cx).value().trim().is_empty());
-        let reply_dirty = self
-            .live_artifacts
-            .reply_input
-            .as_ref()
-            .is_some_and(|inp| !inp.read(cx).value().trim().is_empty());
-        renaming_dirty || comment_dirty || reply_dirty
-    }
-
     fn open_start_list_live_artifact(
         &mut self,
         artifact_id: String,
@@ -818,7 +796,7 @@ impl Workbench {
             self.notice(artifact_error_label("not_found", self.theme), cx);
             return;
         }
-        if self.has_unsaved_start_list_artifact_draft(&artifact_id, cx) {
+        if self.live_artifacts_has_unsaved_draft(Some(&artifact_id), cx) {
             self.navigate(Page::Artifacts, window, cx);
             self.notice(
                 self.theme.tr(
@@ -836,11 +814,9 @@ impl Workbench {
 
     fn open_all_artifacts_from_start_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.live.is_some() {
-            self.live_artifacts.kind_filter = None;
-            self.live_artifacts.project_filter = None;
-            self.live_artifacts.trash_open = false;
-            if !self.has_unsaved_start_list_artifact_draft("", cx) {
-                self.live_artifacts.selected_id = None;
+            self.reset_live_gallery_filters(window, cx);
+            if !self.live_artifacts_has_unsaved_draft(None, cx) {
+                self.restore_live_artifact_detail(None, cx);
             }
         }
         self.navigate(Page::Artifacts, window, cx);
@@ -1006,6 +982,7 @@ mod tests {
             project_name: None,
             session_id: None,
             session_title: None,
+            agent_id: None,
             version: 1,
             size: 128,
             updated_at,

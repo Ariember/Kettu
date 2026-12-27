@@ -1,6 +1,6 @@
 //! Live artifacts library and in-page native reader for GPUI `--live` mode.
-//! Uses pre-parsed cached Markdown blocks, never executes untrusted HTML/scripts,
-//! and never falls back to demo fixtures.
+//! Interactive content runs only in the isolated artifact WebView. Native
+//! readers remain available for unsupported content and runtime failures.
 use gpui::{AnyElement, Div, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -37,12 +37,16 @@ mod deck_pane;
 mod editing;
 mod export;
 mod frame;
+mod gallery;
 mod images;
 mod office;
 mod plugin_actions;
 mod runtime;
 mod slides;
 mod sync;
+mod viewer;
+
+pub(crate) use gallery::GalleryState;
 
 #[derive(Clone, Copy)]
 struct PageMetrics {
@@ -589,8 +593,9 @@ impl Workbench {
         let sub = cx.subscribe_in(
             &entity,
             window,
-            |_this, _state, event: &InputEvent, _window, cx| {
+            |this, _state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.live_artifacts.gallery.show_header();
                     cx.notify();
                 }
             },
@@ -609,7 +614,10 @@ impl Workbench {
         self.ensure_live_artifacts_search_input(window, cx);
         self.ensure_live_artifacts_loaded(cx);
 
-        let t = self.theme;
+        if self.live_artifacts.selected_id.is_none() {
+            return self.render_live_gallery(width, height, window, cx);
+        }
+
         let viewport = px_val(window.viewport_size().width);
         let gutter = SCROLLBAR_WIDTH;
         let container = (width - gutter).max(0.);
@@ -633,477 +641,7 @@ impl Workbench {
             gutter,
         };
 
-        if self.live_artifacts.selected_id.is_some() {
-            return self.render_live_artifact_detail_page(metrics, window, cx);
-        }
-
-        let host_error = self.live.as_ref().and_then(|l| l.error.as_deref());
-        let ready = self.services_ready();
-        let loading = self.live_artifacts.is_list_loading();
-
-        let subtitle = if compact {
-            t.tr(
-                "Documents, decks, sheets, pages and canvases on this computer.",
-                "这台电脑上的文档、幻灯片、表格、网页和画布。",
-            )
-        } else {
-            t.tr(
-                "Documents, slide decks, pages and canvases the agents made, in every project.",
-                "智能体在各个项目里做的文档、幻灯片、网页和画布。",
-            )
-        };
-
-        let title_row = row()
-            .w_full()
-            .min_w_0()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(if small { 20.0 } else { 24.0 }))
-                            .line_height(px(if small { 26.0 } else { 32.0 }))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("shell-strong"))
-                            .child(t.tr("Artifacts", "产物")),
-                    )
-                    .when(loading, |el| {
-                        el.child(pill_badge(
-                            t.tr("Loading…", "载入中…"),
-                            t.c("bg-subtle"),
-                            t.c("text-tertiary"),
-                        ))
-                    })
-                    .when(self.live_artifacts.hidden_count > 0, |el| {
-                        let hc = self.live_artifacts.hidden_count;
-                        let label = if t.zh {
-                            format!("{hc} 个其他账号产物已隐藏")
-                        } else {
-                            format!("{hc} from another account hidden")
-                        };
-                        el.child(pill_badge(label, t.c("bg-subtle"), t.c("text-tertiary")))
-                    }),
-            )
-            .when(ready, |el| {
-                let office_projects = self.authorized_office_projects();
-                let first_proj = office_projects.first().cloned();
-                let consents_open = self.live_artifacts.consents_open;
-                let local_workspace = !self.is_remote_workspace();
-                let importing = self.live_artifacts.import_in_flight.is_some();
-                el.child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .when(local_workspace, |r| {
-                            r.child(
-                                action_btn(
-                                    "live-arts-import-file",
-                                    Some("Upload01Icon"),
-                                    if importing {
-                                        t.tr("Importing…", "导入中…")
-                                    } else {
-                                        t.tr("Import file…", "导入文件…")
-                                    },
-                                    false,
-                                    t,
-                                )
-                                .flex_none()
-                                .when(importing, |b| b.opacity(0.55))
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        let project = this.live_artifacts.project_filter.clone();
-                                        this.pick_and_import_live_artifact(
-                                            crate::artifacts_live::import::ImportKind::File,
-                                            project,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                action_btn(
-                                    "live-arts-import-folder",
-                                    Some("FolderOpenIcon"),
-                                    t.tr("Import folder…", "导入文件夹…"),
-                                    false,
-                                    t,
-                                )
-                                .flex_none()
-                                .when(importing, |b| b.opacity(0.55))
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        let project = this.live_artifacts.project_filter.clone();
-                                        this.pick_and_import_live_artifact(
-                                            crate::artifacts_live::import::ImportKind::Folder,
-                                            project,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                        })
-                        .when_some(first_proj, |r, (proj_path, proj_name)| {
-                            r.child(
-                                action_btn(
-                                    "live-arts-open-office",
-                                    Some("File01Icon"),
-                                    t.tr("Open Office file…", "打开 Office 文件…"),
-                                    self.live_artifacts.open_office.is_some(),
-                                    t,
-                                )
-                                .flex_none()
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if this.live_artifacts.open_office.is_some() {
-                                            this.live_artifacts.open_office = None;
-                                            cx.notify();
-                                        } else {
-                                            this.start_open_live_office_file(
-                                                proj_path.clone(),
-                                                proj_name.clone(),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            action_btn(
-                                "live-arts-consents-toggle",
-                                Some("Shield01Icon"),
-                                t.tr("Permissions", "页面权限"),
-                                consents_open,
-                                t,
-                            )
-                            .flex_none()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.live_artifacts.consents_open =
-                                    !this.live_artifacts.consents_open;
-                                if this.live_artifacts.consents_open
-                                    && !this.live_artifacts.consents_loaded
-                                {
-                                    this.request_live_artifact_consents(cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            action_btn(
-                                "live-arts-refresh",
-                                Some("RefreshIcon"),
-                                if loading {
-                                    t.tr("Refreshing…", "刷新中…")
-                                } else {
-                                    t.tr("Refresh", "刷新")
-                                },
-                                false,
-                                t,
-                            )
-                            .flex_none()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.live_artifacts.is_list_loading() {
-                                    this.request_live_artifacts_list(cx);
-                                }
-                            })),
-                        ),
-                )
-            });
-
-        let header = col()
-            .w_full()
-            .min_w_0()
-            .gap(px(4.0))
-            .child(title_row)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(px(13.0))
-                    .line_height(px(19.0))
-                    .text_color(t.c("shell-text"))
-                    .child(subtitle),
-            );
-
-        let mut page_col = col()
-            .w(px(inner_w))
-            .min_w_0()
-            .max_w(px(inner_w))
-            .mx_auto()
-            .gap(px(14.0))
-            .child(header);
-
-        if let Some(consent_banner) = self.render_live_consent_banner(cx) {
-            page_col = page_col.child(consent_banner);
-        }
-        if let Some(office_panel) = self.render_live_open_office_panel(cx) {
-            page_col = page_col.child(office_panel);
-        }
-        if let Some(consents_panel) = self.render_live_consents_panel(cx) {
-            page_col = page_col.child(consents_panel);
-        }
-
-        if let Some(reason) = host_error {
-            page_col = page_col.child(notice_banner(
-                "Alert02Icon",
-                t.tr("Local services unavailable", "本机服务不可用"),
-                host_live::label(reason, t),
-                true,
-                t,
-                Some(
-                    action_btn(
-                        "live-arts-reconnect",
-                        Some("RefreshIcon"),
-                        t.tr("Reconnect", "重新连接"),
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.retry_live(this.active, window, cx);
-                    }))
-                    .into_any_element(),
-                ),
-            ));
-        } else if let Some(code) = self.live_artifacts.list_error.as_deref() {
-            page_col = page_col.child(notice_banner(
-                "Alert02Icon",
-                t.tr("Artifacts could not be loaded", "无法加载产物"),
-                artifact_error_label(code, t),
-                true,
-                t,
-                Some(
-                    action_btn(
-                        "live-arts-retry",
-                        Some("RefreshIcon"),
-                        t.tr("Retry", "重试"),
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.request_live_artifacts_list(cx);
-                    }))
-                    .into_any_element(),
-                ),
-            ));
-        }
-
-        if let Some(code) = self.live_artifacts.action_error.as_deref() {
-            page_col = page_col.child(notice_banner(
-                "Alert02Icon",
-                t.tr("Action failed", "操作失败"),
-                artifact_error_label(code, t),
-                true,
-                t,
-                Some(
-                    action_btn(
-                        "live-arts-dismiss-act-err",
-                        Some("Cancel01Icon"),
-                        t.tr("Dismiss", "关闭"),
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_artifacts.action_error = None;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                ),
-            ));
-        }
-
-        if let Some(bar) = self.render_live_mutation_banners(now_ms(), cx) {
-            page_col = page_col.child(bar);
-        }
-
-        let gap_x = 14.0_f32;
-        let cols = ((inner_w + gap_x) / (236.0 + gap_x))
-            .floor()
-            .clamp(1.0, 4.0) as usize;
-        let card_w = ((inner_w - gap_x * (cols.saturating_sub(1) as f32)) / (cols as f32))
-            .floor()
-            .min(inner_w)
-            .max(160.0);
-
-        if !self.live_artifacts.loaded {
-            if host_error.is_none() && self.live_artifacts.list_error.is_none() {
-                page_col = page_col.child(loading_skeleton(cols, card_w, gap_x, t));
-            }
-            return self.wrap_live_artifacts_scroll("live-arts-init-scroll", metrics, page_col);
-        }
-
-        if self.live_artifacts.items_truncated || self.live_artifacts.deleted_truncated {
-            page_col = page_col.child(notice_banner(
-                "InformationCircleIcon",
-                t.tr("List truncated", "列表已截断"),
-                t.tr(
-                    "Showing the first 1,000 artifacts from the host to keep the desktop responsive.",
-                    "为保证桌面端流畅，仅展示本机返回的前 1,000 个产物。",
-                ),
-                false,
-                t,
-                None,
-            ));
-        }
-
-        if self.live_artifacts.items.is_empty() && self.live_artifacts.deleted.is_empty() {
-            page_col = page_col.child(empty_card(
-                "StackStarIcon",
-                t.tr("No artifacts yet", "还没有产物"),
-                t.tr(
-                    "Documents, slide decks, spreadsheets, pages and canvases made by agents on this computer appear here.",
-                    "智能体在这台电脑上创建的文档、幻灯片、表格、网页和画布都会出现在这里。",
-                ),
-                t,
-            ));
-            return self.wrap_live_artifacts_scroll("live-arts-empty-scroll", metrics, page_col);
-        }
-
-        let query = self
-            .live_artifacts
-            .search_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
-        let kind_filter = self.live_artifacts.kind_filter;
-        let proj_filter = self.live_artifacts.project_filter.clone();
-
-        let mut filtered: Vec<ArtifactSummary> = self
-            .live_artifacts
-            .items
-            .iter()
-            .filter(|item| {
-                if let Some(k) = kind_filter
-                    && item.kind != k
-                {
-                    return false;
-                }
-                if let Some(ref pf) = proj_filter
-                    && item.project.as_deref() != Some(pf.as_str())
-                {
-                    return false;
-                }
-                if !query.is_empty() {
-                    let hay = format!(
-                        "{} {} {}",
-                        item.title.to_lowercase(),
-                        item.project_name.as_deref().unwrap_or("").to_lowercase(),
-                        item.session_title.as_deref().unwrap_or("").to_lowercase(),
-                    );
-                    if !hay.contains(&query) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-
-        match self.live_artifacts.arrange {
-            LiveArrange::Recent => filtered.sort_by_key(|item| std::cmp::Reverse(item.updated_at)),
-            LiveArrange::ByProject => filtered.sort_by(|a, b| {
-                a.project_name
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.project_name.as_deref().unwrap_or(""))
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-            }),
-            LiveArrange::Name => filtered.sort_by_key(|item| item.title.to_lowercase()),
-        }
-
-        page_col = page_col.child(self.render_live_toolbar(filtered.len(), &query, compact, cx));
-
-        let now = now_ms();
-        let motion = super::motion::Grid::new(window, cx, t);
-        if filtered.is_empty() {
-            page_col = page_col.child(
-                col()
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(empty_card(
-                        "Search01Icon",
-                        t.tr("No matching artifacts", "没有匹配的产物"),
-                        t.tr(
-                            "Try clearing the search query or kind/project filter.",
-                            "可尝试清除搜索词或类型、项目筛选条件。",
-                        ),
-                        t,
-                    ))
-                    .child(
-                        action_btn(
-                            "live-arts-clear-filters",
-                            Some("Cancel01Icon"),
-                            t.tr("Clear filters", "清除筛选"),
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.live_artifacts.kind_filter = None;
-                            this.live_artifacts.project_filter = None;
-                            if let Some(inp) = this.live_artifacts.search_input.clone() {
-                                inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            );
-        } else if self.live_artifacts.arrange == LiveArrange::ByProject {
-            let mut groups: Vec<(String, Vec<ArtifactSummary>)> = Vec::new();
-            for item in filtered {
-                let label = item
-                    .project_name
-                    .clone()
-                    .unwrap_or_else(|| t.tr("No project", "无项目").to_owned());
-                if let Some((_, list)) = groups.iter_mut().find(|(g, _)| g == &label) {
-                    list.push(item);
-                } else {
-                    groups.push((label, vec![item]));
-                }
-            }
-            for (group_name, group_items) in groups {
-                page_col = page_col.child(
-                    col()
-                        .gap(px(10.0))
-                        .child(
-                            row()
-                                .gap(px(6.0))
-                                .child(icon("FolderMark", 14.0, t.c("icon-default")))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.c("shell-strong"))
-                                        .child(format!("{group_name} ({})", group_items.len())),
-                                ),
-                        )
-                        .child(self.render_live_card_grid(
-                            &group_items,
-                            cols,
-                            card_w,
-                            &motion,
-                            now,
-                            cx,
-                        )),
-                );
-            }
-        } else {
-            page_col = page_col
-                .child(self.render_live_card_grid(&filtered, cols, card_w, &motion, now, cx));
-        }
-
-        if !self.live_artifacts.deleted.is_empty() {
-            page_col = page_col.child(self.render_live_trash_section(now, cx));
-        }
-
-        self.wrap_live_artifacts_scroll("live-arts-main-scroll", metrics, page_col)
+        self.render_live_artifact_detail_page(metrics, window, cx)
     }
 
     fn wrap_live_artifacts_scroll(
@@ -1171,6 +709,7 @@ impl Workbench {
                                     .bg(t.c("bg-app"))
                                     .child(
                                         Input::new(&draft.input)
+                                            .readonly(busy)
                                             .appearance(false)
                                             .bordered(false)
                                             .focus_bordered(false)
@@ -1212,6 +751,9 @@ impl Workbench {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
+                                        if this.live_artifacts.is_action_busy() {
+                                            return;
+                                        }
                                         this.live_artifacts.renaming = None;
                                         this.live_artifacts.action_error = None;
                                         cx.notify();
@@ -1574,592 +1116,6 @@ impl Workbench {
         None
     }
 
-    fn render_live_toolbar(
-        &self,
-        shown_count: usize,
-        query: &str,
-        compact: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let kind_filter = self.live_artifacts.kind_filter;
-        let active_proj = self.live_artifacts.project_filter.clone();
-
-        let mut projects: Vec<(String, String)> = Vec::new();
-        for item in &self.live_artifacts.items {
-            if let (Some(path), Some(name)) = (&item.project, &item.project_name)
-                && !projects.iter().any(|(p, _)| p == path)
-            {
-                projects.push((path.clone(), name.clone()));
-            }
-        }
-
-        let mut tabs = seg_track(t)
-            .min_w_0()
-            .flex_wrap()
-            .when(compact, |el| el.w_full())
-            .child(
-                seg_btn(
-                    "live-arts-tab-all",
-                    t.tr("All", "全部"),
-                    Some(shown_count),
-                    kind_filter.is_none(),
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_artifacts.kind_filter = None;
-                    cx.notify();
-                })),
-            );
-        for kind in LiveKind::ALL {
-            tabs = tabs.child(
-                seg_btn(
-                    ("live-arts-tab", kind.idx()),
-                    kind.tab_label(t),
-                    None,
-                    kind_filter == Some(kind),
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.live_artifacts.kind_filter = Some(kind);
-                    cx.notify();
-                })),
-            );
-        }
-
-        let mut controls = row()
-            .min_w_0()
-            .flex_wrap()
-            .gap(px(8.0))
-            .when(compact, |el| el.w_full());
-        if let Some(search_input) = &self.live_artifacts.search_input {
-            controls = controls.child(
-                row()
-                    .when(compact, |el| el.flex_1().min_w(px(140.0)))
-                    .when(!compact, |el| el.w(px(190.0)))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .gap(px(6.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .bg(t.c("bg-surface"))
-                    .child(icon("Search01Icon", 13.0, t.c("text-tertiary")))
-                    .child(
-                        Input::new(search_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .w_full()
-                            .text_size(px(12.0))
-                            .text_color(t.c("text-primary"))
-                            .px_0()
-                            .py_0(),
-                    )
-                    .when(!query.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .id("live-arts-search-clear")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(inp) = this.live_artifacts.search_input.clone() {
-                                        inp.update(cx, |st, cx| {
-                                            st.set_value(String::new(), window, cx)
-                                        });
-                                    }
-                                }))
-                                .child(icon("Cancel01Icon", 12.0, t.c("text-tertiary"))),
-                        )
-                    }),
-            );
-        }
-
-        if !projects.is_empty() {
-            let proj_label: SharedString = match &active_proj {
-                Some(path) => {
-                    let name = projects
-                        .iter()
-                        .find(|(p, _)| p == path)
-                        .map(|(_, n)| n.as_str())
-                        .unwrap_or(path.as_str());
-                    format!("{}: {name}", t.tr("Project", "项目")).into()
-                }
-                None => t.tr("All projects", "全部项目").into(),
-            };
-            let cycle = projects.clone();
-            controls = controls.child(
-                chip_btn(
-                    "live-arts-proj-filter",
-                    proj_label,
-                    active_proj.is_some(),
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let next = match &this.live_artifacts.project_filter {
-                        None => cycle.first().map(|(p, _)| p.clone()),
-                        Some(cur) => {
-                            let pos = cycle.iter().position(|(p, _)| p == cur);
-                            pos.and_then(|i| cycle.get(i + 1).map(|(p, _)| p.clone()))
-                        }
-                    };
-                    this.live_artifacts.project_filter = next;
-                    cx.notify();
-                })),
-            );
-        }
-
-        controls = controls.child(
-            chip_btn(
-                "live-arts-arrange",
-                self.live_artifacts.arrange.label(t),
-                self.live_artifacts.arrange != LiveArrange::Recent,
-                t,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.live_artifacts.arrange = this.live_artifacts.arrange.next();
-                cx.notify();
-            })),
-        );
-
-        if compact {
-            col()
-                .w_full()
-                .min_w_0()
-                .gap(px(8.0))
-                .child(tabs)
-                .child(controls)
-        } else {
-            row()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .justify_between()
-                .gap(px(10.0))
-                .child(tabs)
-                .child(controls)
-        }
-    }
-
-    fn render_live_card_grid(
-        &self,
-        items: &[ArtifactSummary],
-        cols: usize,
-        card_w: f32,
-        motion: &super::motion::Grid,
-        now: i64,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let mut out = col().w_full().gap(px(18.0));
-        for chunk in items.chunks(cols.max(1)) {
-            let mut r = row().items_stretch().gap(px(14.));
-            for item in chunk {
-                r = r.child(motion.tile(
-                    self.render_live_card(item, motion, card_w, now, cx),
-                    item.id.clone(),
-                ));
-            }
-            out = out.child(r);
-        }
-        out
-    }
-
-    fn render_live_card(
-        &self,
-        item: &ArtifactSummary,
-        motion: &super::motion::Grid,
-        card_w: f32,
-        now: i64,
-        cx: &mut gpui::Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let t = self.theme;
-        let (kind_fg, _) = item.kind.colors(t);
-        let mark_bg = mix(t.c("bg-surface"), kind_fg, 0.12);
-        let open_id = item.id.clone();
-        let rename_id = item.id.clone();
-        let rename_title = item.title.clone();
-        let trash_id = item.id.clone();
-        let trash_title = item.title.clone();
-        let project = item
-            .project_name
-            .as_deref()
-            .unwrap_or_else(|| t.tr("No project", "无项目"));
-        let ago = format_relative_time(item.updated_at, now, t);
-        let scale = t.ui_scale();
-        let panel = motion.sketch(
-            &item.id,
-            item.kind,
-            item.title.clone(),
-            (card_w - 14.).max(0.),
-        );
-
-        col()
-            .id((gpui::ElementId::from("live-art-card"), item.id.clone()))
-            .group("artifact-tile")
-            .role(gpui::Role::Button)
-            .aria_label(item.title.clone())
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.border_color(t.c("focus")))
-            .w(px(card_w))
-            .p(px(6.0))
-            .min_w_0()
-            .rounded(px(20.0))
-            .border_1()
-            .border_color(t.c("border-subtle"))
-            .bg(t.c("bg-surface"))
-            .shadow(artifact_card_shadow(t, false))
-            .cursor_pointer()
-            .hover(|s| {
-                s.border_color(t.c("shell-line-strong"))
-                    .shadow(artifact_card_shadow(t, true))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_live_artifact(open_id.clone(), cx);
-            }))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(9.))
-                    .pt(px(7.))
-                    .pb(px(9.))
-                    .gap(px(4.))
-                    .child(
-                        row()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(7.0))
-                                    .child(
-                                        row()
-                                            .flex_none()
-                                            .justify_center()
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .rounded(px(6.0))
-                                            .bg(mark_bg)
-                                            .child(icon(item.kind.icon_name(), 12.5, kind_fg)),
-                                    )
-                                    .when(item.unseen, |el| {
-                                        el.child(status_dot(t.c("attention-dot"), 7.0))
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(13.0 * scale))
-                                            .line_height(px(20.0 * scale))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.c("shell-strong"))
-                                            .child(item.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .flex_none()
-                                    .gap(px(2.0))
-                                    .child(pill_badge(
-                                        format!("v{}", item.version),
-                                        t.c("bg-subtle"),
-                                        t.c("text-tertiary"),
-                                    ))
-                                    .child(
-                                        row()
-                                            .id((
-                                                gpui::ElementId::from("live-art-rename-btn"),
-                                                item.id.clone(),
-                                            ))
-                                            .role(gpui::Role::Button)
-                                            .aria_label(t.tr("Rename", "重命名"))
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(|s| s.bg(t.c("bg-selected")))
-                                            .justify_center()
-                                            .size(px(22.0))
-                                            .rounded(px(6.0))
-                                            .hover(|s| s.bg(t.c("bg-hover")))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.start_live_artifact_rename(
-                                                    rename_id.clone(),
-                                                    rename_title.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(icon(
-                                                "PencilEdit02Icon",
-                                                12.0,
-                                                t.c("text-tertiary"),
-                                            )),
-                                    )
-                                    .child(
-                                        row()
-                                            .id((
-                                                gpui::ElementId::from("live-art-trash-btn"),
-                                                item.id.clone(),
-                                            ))
-                                            .role(gpui::Role::Button)
-                                            .aria_label(t.tr("Move to trash", "移到回收站"))
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(|s| s.bg(t.c("danger-tint")))
-                                            .justify_center()
-                                            .size(px(22.0))
-                                            .rounded(px(6.0))
-                                            .hover(|s| s.bg(t.c("danger-tint")))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.trash_live_artifact(
-                                                    trash_id.clone(),
-                                                    trash_title.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(icon(
-                                                "Delete02Icon",
-                                                12.0,
-                                                t.c("text-tertiary"),
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(pill_badge(item.kind.label(t), mark_bg, kind_fg))
-                            .when(item.editing, |el| {
-                                el.child(pill_badge(
-                                    t.tr("Writing", "正在写入"),
-                                    t.c("success-tint"),
-                                    t.c("success"),
-                                ))
-                            })
-                            .when_some(
-                                self.live_artifacts
-                                    .synced_project_file(&item.id)
-                                    .map(str::to_owned),
-                                |el, pf| {
-                                    el.child(pill_badge(
-                                        pf,
-                                        t.c("kind-document-tint"),
-                                        t.c("kind-document"),
-                                    ))
-                                },
-                            )
-                            .when_some(
-                                self.live_artifacts
-                                    .office_file(&item.id)
-                                    .map(|o| o.path.clone()),
-                                |el, of| {
-                                    el.child(pill_badge(
-                                        of,
-                                        t.c("kind-slides-tint"),
-                                        t.c("kind-slides"),
-                                    ))
-                                },
-                            ),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12. * scale))
-                                    .line_height(px(16. * scale))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(format!("{project} · {ago}")),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.0))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(format_bytes_short(item.size)),
-                            ),
-                    ),
-            )
-            .child(panel)
-    }
-
-    fn render_live_trash_section(&self, now: i64, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let open = self.live_artifacts.trash_open;
-        let trashed = &self.live_artifacts.deleted;
-
-        let mut section = col().mt(px(12.0)).gap(px(10.0)).child(
-            row()
-                .flex_wrap()
-                .justify_between()
-                .gap(px(6.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(t.c("border-default"))
-                .bg(t.c("bg-subtle"))
-                .child(
-                    row()
-                        .id("live-arts-trash-toggle")
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_artifacts.trash_open = !this.live_artifacts.trash_open;
-                            cx.notify();
-                        }))
-                        .child(crate::ui::chevron(
-                            "live-arts-trash-chev",
-                            open,
-                            14.0,
-                            t.c("text-tertiary"),
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-secondary"))
-                                .child(format!(
-                                    "{} ({})",
-                                    t.tr("Recently deleted", "最近删除"),
-                                    trashed.len()
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr("Kept 30 days", "保留 30 天")),
-                ),
-        );
-
-        if open {
-            let mut list = surface_card(t).overflow_hidden();
-            for (i, item) in trashed.iter().enumerate() {
-                let id = item.id.clone();
-                let open_id = item.id.clone();
-                let (fg, tint) = item.kind.colors(t);
-                let days = item
-                    .deleted_at
-                    .map(|at| days_left_in_trash(at, now))
-                    .unwrap_or(30);
-                let meta = if t.zh {
-                    format!(
-                        "{} · 剩 {days} 天",
-                        item.project_name.as_deref().unwrap_or("无项目")
-                    )
-                } else {
-                    format!(
-                        "{} · {days}d left",
-                        item.project_name.as_deref().unwrap_or("No project")
-                    )
-                };
-                list = list.child(
-                    row()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .px(px(14.0))
-                        .py(px(9.0))
-                        .when(i > 0, |el| {
-                            el.border_t_1().border_color(t.c("border-subtle"))
-                        })
-                        .child(
-                            row()
-                                .id(("live-art-trash-open", i))
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(10.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_live_artifact(open_id.clone(), cx);
-                                }))
-                                .child(
-                                    row()
-                                        .flex_none()
-                                        .justify_center()
-                                        .size(px(24.0))
-                                        .rounded(px(6.0))
-                                        .bg(tint)
-                                        .child(icon(item.kind.icon_name(), 13.0, fg)),
-                                )
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .text_color(t.c("text-primary"))
-                                                .child(item.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(11.5))
-                                                .text_color(t.c("text-tertiary"))
-                                                .child(meta),
-                                        ),
-                                ),
-                        )
-                        .child({
-                            let erase_id = item.id.clone();
-                            let erase_title = item.title.clone();
-                            let erase_vers = item.version;
-                            row()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child(
-                                    action_btn(
-                                        ("live-art-restore", i),
-                                        Some("DeletePutBackIcon"),
-                                        t.tr("Restore", "恢复"),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.restore_live_artifact(id.clone(), cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    action_btn(
-                                        ("live-art-erase", i),
-                                        Some("Delete02Icon"),
-                                        t.tr("Delete permanently…", "永久删除…"),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.ask_live_artifact_erase(
-                                                erase_id.clone(),
-                                                erase_title.clone(),
-                                                erase_vers,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                        }),
-                );
-            }
-            section = section.child(list);
-        }
-        section
-    }
-
     fn render_live_artifact_detail_page(
         &mut self,
         metrics: PageMetrics,
@@ -2175,12 +1131,12 @@ impl Workbench {
         self.sync_live_artifact_frame_theme();
         let t = self.theme;
         let selected_id = self.live_artifacts.selected_id.clone().unwrap_or_default();
-        let detail = self.live_artifacts.detail.clone();
+        let detail = self.live_artifacts.detail.as_ref();
         if self.live_artifacts.slides_presenting
-            && let Some(d) = &detail
+            && let Some(d) = detail.cloned()
             && matches!(&d.content, ArtifactContent::Slides { .. })
         {
-            let present = self.render_live_slides_presentation(d, metrics.inner_w, cx);
+            let present = self.render_live_slides_presentation(&d, metrics.inner_w, cx);
             let page_col = col()
                 .w(px(metrics.inner_w))
                 .min_w_0()
@@ -2189,249 +1145,19 @@ impl Workbench {
                 .child(present);
             return self.wrap_live_artifacts_scroll("live-art-present-scroll", metrics, page_col);
         }
-        let loading = self.live_artifacts.is_detail_loading();
-        let inner_w = metrics.inner_w;
-        let narrow = inner_w <= 820.0;
         let now = now_ms();
-
-        let title: SharedString = detail
-            .as_ref()
-            .map(|d| d.title.clone().into())
-            .or_else(|| {
-                self.live_artifacts
-                    .items
-                    .iter()
-                    .chain(self.live_artifacts.deleted.iter())
-                    .find(|i| i.id == selected_id)
-                    .map(|i| i.title.clone().into())
-            })
-            .unwrap_or_else(|| t.tr("Artifact", "产物").into());
-
-        let is_deleted = detail
-            .as_ref()
-            .is_some_and(|d| d.summary.deleted_at.is_some());
-        let can_save_doc = detail.as_ref().is_some_and(|d| {
-            d.summary.deleted_at.is_none()
-                && matches!(
-                    &d.content,
-                    ArtifactContent::Document {
-                        suggested_save_path: Some(_),
-                        ..
-                    }
-                )
-        });
-
-        let mut bar = row()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(8.0))
-                    .child(
-                        action_btn(
-                            "live-art-back",
-                            Some("ArrowLeft01Icon"),
-                            t.tr("Back", "返回"),
-                            false,
-                            t,
-                        )
-                        .flex_none()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_live_artifact_detail(cx);
-                        })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("shell-strong"))
-                            .child(title.clone()),
-                    )
-                    .when_some(detail.as_ref(), |el, d| {
-                        let is_old = d.version < d.latest_version;
-                        let ver_label = if is_old {
-                            format!("v{} / v{}", d.version, d.latest_version)
-                        } else {
-                            format!("v{}", d.version)
-                        };
-                        el.child(pill_badge(
-                            ver_label,
-                            if is_old {
-                                t.c("settings-warn-bg")
-                            } else {
-                                t.c("bg-subtle")
-                            },
-                            if is_old {
-                                t.c("settings-warn-ink")
-                            } else {
-                                t.c("text-secondary")
-                            },
-                        ))
-                    })
-                    .when(loading, |el| {
-                        el.child(pill_badge(
-                            t.tr("Loading…", "载入中…"),
-                            t.c("bg-subtle"),
-                            t.c("text-tertiary"),
-                        ))
-                    }),
-            );
-
-        let mut actions = row().flex_wrap().gap(px(6.0));
-        if let Some(d) = &detail {
-            let art_id = d.summary.id.clone();
-            let art_title = d.title.clone();
-            if self.resolve_live_artifact_session_idx(d).is_some() {
-                let from_panel = self.live_artifacts.opened_from_session_idx.is_some();
-                actions = actions.child(
-                    action_btn(
-                        "live-art-detail-open-session",
-                        Some("Message01Icon"),
-                        if from_panel {
-                            t.tr("Back to session", "返回会话")
-                        } else {
-                            t.tr("Open session", "打开会话")
-                        },
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_live_artifact_session(window, cx);
-                    })),
-                );
-            }
-            if is_deleted {
-                let erase_id = art_id.clone();
-                let erase_title = art_title.clone();
-                let erase_vers = d.latest_version;
-                actions = actions
-                    .child(
-                        action_btn(
-                            "live-art-detail-restore",
-                            Some("DeletePutBackIcon"),
-                            t.tr("Restore", "恢复"),
-                            true,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.restore_live_artifact(art_id.clone(), cx);
-                        })),
-                    )
-                    .child(
-                        action_btn(
-                            "live-art-detail-erase",
-                            Some("Delete02Icon"),
-                            t.tr("Delete permanently…", "永久删除…"),
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ask_live_artifact_erase(
-                                erase_id.clone(),
-                                erase_title.clone(),
-                                erase_vers,
-                                cx,
-                            );
-                        })),
-                    );
-            } else {
-                let ren_id = art_id.clone();
-                let ren_title = art_title.clone();
-                let del_id = art_id.clone();
-                let del_title = art_title.clone();
-                actions = actions.child(self.render_live_frame_launch_btn(
-                    "live-art-detail-open-frame",
-                    None,
-                    "Interactive view",
-                    "交互视图",
-                    matches!(&d.content, ArtifactContent::Web(_)),
-                    cx,
-                ));
-                if can_save_doc {
-                    actions = actions.child(
-                        action_btn(
-                            "live-art-detail-save-project",
-                            Some("FolderMark"),
-                            t.tr("Save to project", "保存到项目"),
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_live_artifact_save_to_project(window, cx);
-                        })),
-                    );
-                }
-                actions = actions
-                    .child(
-                        action_btn(
-                            "live-art-detail-rename",
-                            Some("PencilEdit02Icon"),
-                            t.tr("Rename", "重命名"),
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_live_artifact_rename(
-                                    ren_id.clone(),
-                                    ren_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        action_btn(
-                            "live-art-detail-trash",
-                            Some("Delete02Icon"),
-                            t.tr("Trash", "删除"),
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.trash_live_artifact(del_id.clone(), del_title.clone(), cx);
-                        })),
-                    )
-                    .children(self.render_live_artifact_plugin_actions(d, cx));
-            }
-        }
-        let refresh_id = selected_id.clone();
-        let refresh_ver = detail.as_ref().map(|d| d.version);
-        actions = actions.child(
-            action_btn(
-                "live-art-detail-refresh",
-                Some("RefreshIcon"),
-                t.tr("Refresh", "刷新"),
-                false,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.request_live_artifact_read(refresh_id.clone(), refresh_ver, false, cx);
-            })),
-        );
-        bar = bar.child(actions);
-
-        let mut page_col = col()
-            .w(px(inner_w))
-            .min_w_0()
-            .max_w(px(inner_w))
-            .mx_auto()
-            .gap(px(14.0))
-            .child(bar);
-
-        if let Some(d) = detail.as_ref()
+        let viewer = self.live_artifacts.viewer;
+        let mut notices = Vec::new();
+        if let Some(d) = detail
+            && (self.live_artifacts.frame.is_detached()
+                || (!viewer.inline(d)
+                    && matches!(
+                        self.live_artifacts.frame.status,
+                        crate::artifacts_live::frame::FrameStatus::Error(_)
+                    )))
             && let Some(frame_banner) = self.render_live_frame_banner(d, cx)
         {
-            page_col = page_col.child(frame_banner);
+            notices.push(frame_banner);
         }
 
         if let Some(code) = self.live_artifacts.detail_error.as_deref() {
@@ -2440,7 +1166,7 @@ impl Workbench {
                 .live_artifacts
                 .requested_version
                 .or_else(|| self.live_artifacts.detail.as_ref().map(|d| d.version));
-            page_col = page_col.child(notice_banner(
+            notices.push(notice_banner(
                 "Alert02Icon",
                 t.tr("Could not read artifact version", "无法读取产物版本"),
                 artifact_error_label(code, t),
@@ -2463,7 +1189,7 @@ impl Workbench {
         }
 
         if let Some(code) = self.live_artifacts.action_error.as_deref() {
-            page_col = page_col.child(notice_banner(
+            notices.push(notice_banner(
                 "Alert02Icon",
                 t.tr("Action failed", "操作失败"),
                 artifact_error_label(code, t),
@@ -2492,7 +1218,7 @@ impl Workbench {
             } else {
                 format!("Saved this document version to project file: {saved_path}")
             };
-            page_col = page_col.child(
+            notices.push(
                 row()
                     .w_full()
                     .flex_wrap()
@@ -2537,37 +1263,34 @@ impl Workbench {
         }
 
         if let Some(consent_banner) = self.render_live_consent_banner(cx) {
-            page_col = page_col.child(consent_banner);
+            notices.push(consent_banner);
         }
 
         if let Some(save_back_banner) = self.render_live_save_back_banner(cx) {
-            page_col = page_col.child(save_back_banner);
+            notices.push(save_back_banner);
         }
 
         if let Some(banner) = self.render_live_export_banners(cx) {
-            page_col = page_col.child(banner);
+            notices.push(banner);
         }
 
         if let Some(banner) = self.render_live_sync_banners(cx) {
-            page_col = page_col.child(banner);
+            notices.push(banner);
         }
 
         if let Some(banner) = self.render_live_mutation_banners(now, cx) {
-            page_col = page_col.child(banner);
+            notices.push(banner);
         }
 
-        if let Some(d) = &detail {
+        if let Some(d) = detail {
             if let Some(presence) = self.render_live_presence_strip(&d.summary.id) {
-                page_col = page_col.child(presence);
+                notices.push(presence);
             }
             if let Some(sync_strip) = self.render_live_sync_strip(d, cx) {
-                page_col = page_col.child(sync_strip);
-            }
-            if let Some(export_bar) = self.render_live_export_actions(d, cx) {
-                page_col = page_col.child(export_bar);
+                notices.push(sync_strip);
             }
             if d.summary.deleted_at.is_some() {
-                page_col = page_col.child(notice_banner(
+                notices.push(notice_banner(
                     "Delete02Icon",
                     t.tr("In Recently deleted", "位于「最近删除」"),
                     t.tr(
@@ -2590,7 +1313,7 @@ impl Workbench {
                         target_ver, latest_ver
                     )
                 };
-                page_col = page_col.child(notice_banner(
+                notices.push(notice_banner(
                     "Clock01Icon",
                     heading,
                     t.tr(
@@ -2641,41 +1364,16 @@ impl Workbench {
                 ));
             }
 
-            if let Some(changes) = &d.changes {
-                page_col = page_col.child(canvas::render_version_changes_strip(changes, t, cx));
-            } else if let Some(code) = d.changes_error.as_deref() {
-                page_col = page_col.child(canvas::render_version_changes_error_strip(code, t));
+            if viewer.inspector && self.live_artifacts.side_tab == DetailTab::Versions {
+                if let Some(changes) = &d.changes {
+                    notices.push(canvas::render_version_changes_strip(changes, t, cx));
+                } else if let Some(code) = d.changes_error.as_deref() {
+                    notices.push(canvas::render_version_changes_error_strip(code, t));
+                }
             }
-
-            let reader_w = if narrow {
-                inner_w
-            } else {
-                (inner_w - 336.0).max(280.0)
-            };
-            let reader = self.render_live_reader(d, reader_w, cx);
-            let inspector = self.render_live_inspector(d, now, cx);
-            let split = if narrow {
-                col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(14.0))
-                    .child(reader)
-                    .child(inspector)
-            } else {
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .gap(px(16.0))
-                    .child(div().flex_1().min_w_0().child(reader))
-                    .child(div().w(px(320.0)).flex_none().child(inspector))
-            };
-            page_col = page_col.child(split);
-        } else if loading {
-            page_col = page_col.child(loading_skeleton(1, inner_w.min(640.0), 14.0, t));
         }
 
-        self.wrap_live_artifacts_scroll("live-art-detail-scroll", metrics, page_col)
+        self.artifact_viewer_body(metrics, notices, cx)
     }
 
     fn render_doc_anchor_bar(
@@ -2765,8 +1463,10 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let can_comment =
-            detail.summary.deleted_at.is_none() && detail.version >= detail.latest_version;
+        let can_comment = detail.can_comment();
+        if let Some(editor) = self.render_live_document_editor(cx) {
+            return editor;
+        }
         match &detail.content {
             ArtifactContent::Document {
                 truncated,
@@ -2781,39 +1481,6 @@ impl Workbench {
                     }
                 }
                 let mut box_col = col().w_full().min_w_0().gap(px(10.0));
-                if can_comment {
-                    let editing_doc = self.live_artifacts.doc_edit.is_some();
-                    box_col = box_col.child(
-                        row()
-                            .w_full()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .child(
-                                action_btn(
-                                    "live-doc-toggle-edit",
-                                    Some("PencilEdit02Icon"),
-                                    if editing_doc {
-                                        t.tr("Reading view", "返回阅读视图")
-                                    } else {
-                                        t.tr("Edit document", "直接编辑文档")
-                                    },
-                                    editing_doc,
-                                    t,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.live_artifacts.doc_edit.is_some() {
-                                        this.live_artifacts.doc_edit = None;
-                                        cx.notify();
-                                    } else {
-                                        this.start_live_document_edit(window, cx);
-                                    }
-                                })),
-                            ),
-                    );
-                }
-                if let Some(doc_editor) = self.render_live_document_editor(cx) {
-                    return box_col.child(doc_editor);
-                }
                 if *truncated {
                     box_col = box_col.child(notice_banner(
                         "InformationCircleIcon",
@@ -3003,7 +1670,7 @@ impl Workbench {
                 }
                 box_col
             }
-            ArtifactContent::Diagram { pages } => {
+            ArtifactContent::Diagram { pages, .. } => {
                 let mut out = col().w_full().min_w_0().gap(px(10.0));
                 if pages.is_empty() {
                     return out.child(empty_card(
@@ -3113,7 +1780,8 @@ impl Workbench {
                 }
                 let active = self.live_artifacts.selected_sheet.min(sheets.len() - 1);
                 let active_sheet = &sheets[active];
-                let can_edit_cells = can_comment && raw_json.is_some();
+                let can_edit_cells = detail.can_edit() && raw_json.is_some()
+                    && self.live_artifacts.viewer.mode == crate::artifacts_live::frame::InlineMode::Edit;
                 let sheet_target = CommentTarget::Page {
                     number: active + 1,
                     name: Some(active_sheet.name.clone()),
@@ -3132,6 +1800,10 @@ impl Workbench {
                             t,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.live_artifacts.sheet_cell_edit.is_some()
+                                && this.artifact_navigation_blocked(cx) {
+                                return;
+                            }
                             this.live_artifacts.selected_sheet = i;
                             this.live_artifacts.sheet_cell_edit = None;
                             this.keep_live_artifact_position(
@@ -3285,53 +1957,53 @@ impl Workbench {
             .as_ref()
             .map(|list| list.iter().filter(|c| !c.resolved).count());
 
-        let tabs = seg_track(t)
-            .w_full()
-            .child(
-                seg_btn(
-                    "live-art-tab-versions",
-                    t.tr("Versions", "版本"),
-                    Some(detail.versions.len()),
-                    tab == DetailTab::Versions,
-                    t,
-                )
-                .flex_1()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_artifacts.side_tab = DetailTab::Versions;
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "live-art-tab-comments",
-                    t.tr("Comments", "评论"),
-                    open_comments,
-                    tab == DetailTab::Comments,
-                    t,
-                )
-                .flex_1()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_artifacts.side_tab = DetailTab::Comments;
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "live-art-tab-files",
-                    t.tr("Files", "文件"),
-                    Some(detail.files.len()),
-                    tab == DetailTab::Files,
-                    t,
-                )
-                .flex_1()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_artifacts.side_tab = DetailTab::Files;
-                    cx.notify();
-                })),
+        let mut tabs = seg_track(t).w_full();
+        for (section, id, label, count) in [
+            (
+                DetailTab::Versions,
+                "live-art-tab-versions",
+                t.tr("Versions", "版本"),
+                Some(detail.versions.len()),
+            ),
+            (
+                DetailTab::Comments,
+                "live-art-tab-comments",
+                t.tr("Comments", "评论"),
+                open_comments,
+            ),
+            (
+                DetailTab::Files,
+                "live-art-tab-files",
+                t.tr("Files", "文件"),
+                Some(detail.files.len()),
+            ),
+        ] {
+            tabs = tabs.child(
+                seg_btn(id, label, count, tab == section, t)
+                    .flex_1()
+                    .justify_center()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.live_artifacts.side_tab == section {
+                            return;
+                        }
+                        if section == DetailTab::Comments
+                            && this
+                                .live_artifacts
+                                .detail
+                                .as_ref()
+                                .is_some_and(ArtifactDetail::can_comment)
+                        {
+                            this.artifact_mode(
+                                crate::artifacts_live::frame::InlineMode::Comment,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.show_artifact_inspector(section, cx);
+                        }
+                    })),
             );
+        }
 
         let body = match tab {
             DetailTab::Versions => self.render_live_versions_tab(detail, now, cx),
@@ -3339,7 +2011,7 @@ impl Workbench {
             DetailTab::Files => self.render_live_files_tab(detail, cx),
         };
 
-        surface_card(t)
+        col()
             .w_full()
             .min_w_0()
             .p(px(12.0))
@@ -3387,7 +2059,7 @@ impl Workbench {
             };
             let ago = format_relative_time(ver.created_at, now, t);
             out = out.child(
-                col()
+                crate::ui::test_target(col(), &format!("live-art-ver-{i}"))
                     .id(("live-art-ver", i))
                     .cursor_pointer()
                     .p(px(8.0))
@@ -3496,10 +2168,11 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let mut out = col().gap(px(8.0));
         let busy_comments = self.live_artifacts.comments_in_flight.is_some();
-        let Some(threads) = &detail.comments else {
+        if detail.comments_error.is_some() || detail.comments.is_none() {
             let code = detail.comments_error.as_deref().unwrap_or("request_failed");
-            return notice_banner(
+            out = out.child(notice_banner(
                 "Alert02Icon",
                 t.tr("Comments could not be loaded", "无法读取评论"),
                 artifact_error_label(code, t),
@@ -3522,16 +2195,13 @@ impl Workbench {
                     }))
                     .into_any_element(),
                 ),
-            );
-        };
-
+            ));
+        }
         let is_deleted = detail.summary.deleted_at.is_some();
-        let on_latest = detail.version >= detail.latest_version;
-        let can_comment = !is_deleted && on_latest;
+        let can_comment = detail.can_comment();
         let action_busy = self.live_artifacts.is_action_busy();
-        let mut out = col().gap(px(8.0));
 
-        if can_comment {
+        if can_comment || self.live_artifacts.new_comment.is_some() {
             if let Some(draft) = &self.live_artifacts.new_comment {
                 let target_label = draft.target.label(t);
                 out = out.child(
@@ -3590,6 +2260,7 @@ impl Workbench {
                                 .bg(t.c("bg-surface"))
                                 .child(
                                     Input::new(&draft.input)
+                                        .readonly(action_busy)
                                         .appearance(false)
                                         .bordered(false)
                                         .focus_bordered(false)
@@ -3604,22 +2275,25 @@ impl Workbench {
                             row()
                                 .gap(px(6.0))
                                 .child(
-                                    action_btn(
-                                        "live-art-comment-submit",
-                                        Some("Tick02Icon"),
-                                        if action_busy {
-                                            t.tr("Posting…", "发送中…")
-                                        } else {
-                                            t.tr("Post comment", "发布评论")
-                                        },
-                                        true,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.submit_live_artifact_comment(cx);
-                                        },
-                                    )),
+                                    crate::ui::test_target(row(), "live-art-comment-submit").child(
+                                        action_btn(
+                                            "live-art-comment-submit",
+                                            Some("Tick02Icon"),
+                                            if action_busy {
+                                                t.tr("Posting…", "发送中…")
+                                            } else {
+                                                t.tr("Post comment", "发布评论")
+                                            },
+                                            true,
+                                            t,
+                                        )
+                                        .when(!can_comment, |b| b.opacity(0.5))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_live_artifact_comment(cx);
+                                            }),
+                                        ),
+                                    ),
                                 )
                                 .child(
                                     action_btn(
@@ -3631,6 +2305,9 @@ impl Workbench {
                                     )
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
+                                            if this.live_artifacts.is_action_busy() {
+                                                return;
+                                            }
                                             this.live_artifacts.new_comment = None;
                                             cx.notify();
                                         },
@@ -3640,19 +2317,22 @@ impl Workbench {
                 );
             } else {
                 out = out.child(
-                    action_btn(
-                        "live-art-new-comment",
-                        Some("Comment01Icon"),
-                        t.tr("New comment", "发起评论"),
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.start_live_artifact_comment(CommentTarget::Whole, window, cx);
-                    })),
+                    crate::ui::test_target(row(), "live-art-new-comment").child(
+                        action_btn(
+                            "live-art-new-comment",
+                            Some("Comment01Icon"),
+                            t.tr("New comment", "发起评论"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_live_artifact_comment(CommentTarget::Whole, window, cx);
+                        })),
+                    ),
                 );
             }
-        } else if !is_deleted {
+        }
+        if !can_comment && !is_deleted {
             out = out.child(
                 div()
                     .w_full()
@@ -3666,6 +2346,9 @@ impl Workbench {
             );
         }
 
+        let Some(threads) = &detail.comments else {
+            return out;
+        };
         if detail.comments_truncated {
             out = out.child(
                 div()
@@ -3676,6 +2359,9 @@ impl Workbench {
                         "仅展示前 200 条评论串。",
                     )),
             );
+        }
+        if threads.is_empty() && detail.comments_error.is_some() {
+            return out;
         }
         if threads.is_empty() {
             return out.child(
@@ -3870,6 +2556,10 @@ impl Workbench {
                 (None, true) => format!("v{} · {}", thread.anchor_version, thread.anchor_path),
             };
             let mut card = col()
+                .id((gpui::ElementId::from("artifact-comment"), thread.id.clone()))
+                .when(focused_here, |c| {
+                    c.anchor_scroll(self.live_artifacts.focused_comment_anchor.clone())
+                })
                 .p(px(10.0))
                 .gap(px(6.0))
                 .rounded(px(8.0))
@@ -3974,7 +2664,7 @@ impl Workbench {
                 );
             }
 
-            if !is_deleted {
+            if can_comment || replying_here {
                 if replying_here && let Some(input) = &self.live_artifacts.reply_input {
                     card = card.child(
                         col()
@@ -3990,6 +2680,7 @@ impl Workbench {
                                     .bg(t.c("bg-surface"))
                                     .child(
                                         Input::new(input)
+                                            .readonly(action_busy)
                                             .appearance(false)
                                             .bordered(false)
                                             .focus_bordered(false)
@@ -4031,6 +2722,9 @@ impl Workbench {
                                         )
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
+                                                if this.live_artifacts.is_action_busy() {
+                                                    return;
+                                                }
                                                 this.live_artifacts.reply_thread_id = None;
                                                 this.live_artifacts.reply_input = None;
                                                 cx.notify();
@@ -4042,7 +2736,7 @@ impl Workbench {
                 } else {
                     let repin_tid = thread.id.clone();
                     let delete_thread_copy = (*thread).clone();
-                    let needs_repin = can_comment && thread.anchor_missing;
+                    let needs_repin = thread.anchor_missing;
                     card = card.child(
                         row()
                             .flex_wrap()

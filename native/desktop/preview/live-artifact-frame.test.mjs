@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
+import process from 'node:process'
 import vm from 'node:vm'
 
 const WEB_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D6'
@@ -65,6 +66,287 @@ function checkThemeUpdates(built, palettes, followsTheme) {
   for (const msg of updates) assert.deepEqual(msg.tokens, palettes[msg.mode])
 }
 
+function inlineFrame(built) {
+  const makeElement = (tag) => ({
+    tag,
+    children: [],
+    listeners: {},
+    set textContent(value) {
+      this.text = value
+      this.children = []
+    },
+    append(...elements) {
+      this.children.push(...elements)
+    },
+    appendChild(element) {
+      this.children.push(element)
+    },
+    addEventListener(type, fn) {
+      this.listeners[type] = fn
+    },
+    setCustomValidity() {},
+    querySelector() {
+      return null
+    },
+  })
+  const frame = { contentWindow: { postMessage() {} } }
+  const side = makeElement('aside')
+  const status = makeElement('span')
+  const page = makeElement('select')
+  const nodes = { 'kaf-frame': frame, 'kaf-side': side, 'kaf-status': status, 'kaf-page-sel': page }
+  const posted = []
+  const sent = []
+  const port = { postMessage: (message) => sent.push(message) }
+  let hostMessage, frameMessage
+  vm.runInNewContext(built.document.match(/<script>([\s\S]*?)<\/script>/)[1], {
+    document: {
+      getElementById: (id) => nodes[id],
+      createElement: makeElement,
+      querySelectorAll: () => [],
+    },
+    window: {
+      addEventListener: (_, fn) => {
+        frameMessage = fn
+      },
+      chrome: {
+        webview: {
+          addEventListener: (_, fn) => {
+            hostMessage = fn
+          },
+          postMessage: (message) => posted.push(JSON.parse(message).data),
+        },
+      },
+    },
+    MessageChannel: class {
+      port1 = port
+    },
+  })
+  const send = (data, token = built.bridgeToken) => hostMessage({ data: { token, data } })
+  assert.ok(built.document.includes('class="kaf-root kaf-inline"'))
+  // Run the inner pick handler against the actual source mark produced by inlineHtml.
+  const events = {}
+  const addEventListener = (type, fn) => {
+    events[type] = fn
+  }
+  const parent = { postMessage() {} }
+  const element = {
+    tagName: 'H1',
+    textContent: 'Heading\n    with spacing',
+    childElementCount: 0,
+    getAttribute: () => frame.srcdoc.match(/<h1 [^>]*data-kettu-src="([^"]+)"/)[1],
+    getBoundingClientRect: () => ({}),
+  }
+  const window = { parent, addEventListener, scrollY: 0, innerHeight: 500 }
+  const document = {
+    addEventListener,
+    elementFromPoint: () => element,
+    documentElement: makeElement('html'),
+    createElement: () => ({
+      style: { setProperty() {} },
+      attachShadow: () => makeElement('shadow'),
+    }),
+  }
+  const paints = []
+  vm.runInNewContext(frame.srcdoc.match(/<script>([\s\S]*?)<\/script>/)[1], {
+    window,
+    document,
+    requestAnimationFrame: (fn) => paints.push(fn),
+    getComputedStyle: () => ({}),
+  })
+  const inner = { postMessage: (data) => port.onmessage({ data }) }
+  events.message({ data: { t: 'kettu-artifact-port' }, source: parent, ports: [inner] })
+  const select = (mode) => {
+    inner.onmessage({ data: { t: 'mode', mode } })
+    events.click({ target: element, preventDefault() {}, stopPropagation() {} })
+  }
+  frameMessage({ source: frame.contentWindow, data: { t: 'kettu-artifact-ready' } })
+  assert.equal(posted.at(-1).t, 'live')
+  return { send, select, sent, posted, inner, side, page, status, events, window, document, paints }
+}
+
+function checkPageTracking(built) {
+  const { kind } = built
+  const { send, sent, posted, inner, events, window, document, paints } = inlineFrame(built)
+  const restore = { t: 'position', kind, index: 1, revision: 3 }
+  const slides = kind === 'slides'
+  let active = 0
+  const pages = Array.from({ length: slides ? 4 : 2 }, (_, i) => ({
+    dataset: { sheet: String(i), slide: String(i + 1) },
+    classList: { contains: () => active === i },
+    closest() {
+      return this
+    },
+    click() {
+      events.click({ target: this })
+      active = i
+    },
+    scrollIntoView() {
+      window.scrollY = i * 500
+    },
+    getBoundingClientRect: () => ({ bottom: (i + 1) * 500 - window.scrollY }),
+  }))
+  document.querySelectorAll = (selector) => {
+    assert.equal(selector, slides ? '.ks-slide' : '.ksh-tab')
+    return pages
+  }
+  document.documentElement.scrollHeight = 500 * pages.length
+  send({ ...restore, kind: 'web' })
+  send({ ...restore, index: 0.5 })
+  assert.ok(!sent.some((msg) => msg.t === 'position'))
+  send(restore)
+  assert.deepEqual(sent.at(-1), restore)
+  inner.onmessage({ data: sent.at(-1) })
+  inner.postMessage({ ...restore, revision: 2 })
+  inner.postMessage({ ...restore, kind: slides ? 'sheet' : 'slides' })
+  assert.equal(posted.length, 1)
+  if (slides) {
+    assert.equal(window.scrollY, 500)
+    const scroll = () => events.scroll({ target: document })
+    scroll()
+    paints.shift()()
+    assert.equal(posted.length, 1)
+    window.scrollY = 980
+    scroll()
+    scroll()
+    assert.equal(paints.length, 1)
+    paints.shift()()
+    window.scrollY = 990
+    scroll()
+    paints.shift()()
+  } else {
+    assert.equal(active, 1)
+    pages[0].click()
+    pages[0].click()
+  }
+  assert.deepEqual(posted.slice(1), [{ ...restore, index: slides ? 2 : 0 }])
+}
+
+function checkInlineControls(built, threadId, offset) {
+  const { send, select, sent, posted, inner, side, page, status } = inlineFrame(built)
+  const forged = { t: 'position', kind: 'web', index: 1, revision: 1 }
+  send(forged)
+  inner.postMessage(forged)
+  assert.ok(![...sent, ...posted].some((msg) => msg.t === 'position'))
+  send({ t: 'mode', mode: 'select' }, 'wrong')
+  assert.ok(!sent.some((msg) => msg.t === 'mode'))
+  send({ t: 'mode', mode: 'comment' })
+  select('comment')
+  assert.equal(side.hidden, true)
+  assert.deepEqual(posted.at(-1), {
+    t: 'select',
+    selection: { tag: 'h1', text: 'Heading with spacing', src: offset },
+  })
+  send({ t: 'threads', threads: [{ threadId, src: offset, anchorPath: 'index.html' }] })
+  send({ t: 'reveal', threadId })
+  assert.ok(sent.some((msg) => msg.t === 'reveal' && msg.src === offset))
+  assert.equal(sent.at(-1).pins[0].active, true)
+  send({ t: 'mode', mode: 'select' })
+  // A revealed thread may point elsewhere. Editing requires a fresh, matching selection.
+  assert.ok(!side.children.some((row) => row.children.some((field) => field.tag === 'textarea')))
+  select('select')
+  const fields = side.children.flatMap((element) => element.children)
+  const input = fields.find((element) => element.tag === 'textarea')
+  const save = fields.find((element) => element.className === 'kaf-btn primary')
+  assert.equal(input.value, 'Heading\n    with spacing')
+  input.value = 'New heading'
+  input.listeners.input()
+  assert.deepEqual(posted.at(-1), { t: 'draft', dirty: true })
+  assert.ok(sent.some((msg) => msg.t === 'preview-text' && msg.text === input.value))
+  page.value = 'next.html'
+  page.listeners.change()
+  assert.equal(page.value, 'index.html')
+  assert.ok(!posted.some((msg) => msg.t === 'navigate'))
+  send({ t: 'threads', threads: [] })
+  send({ t: 'mode', mode: null })
+  assert.equal(side.hidden, false)
+  save.listeners.click()
+  assert.deepEqual(posted.at(-1), {
+    t: 'editElement',
+    path: 'index.html',
+    offset,
+    style: null,
+    text: 'New heading',
+  })
+  send({ t: 'result', error: 'Conflict' })
+  assert.equal(status.text, 'Conflict')
+  assert.ok(side.children.some((element) => element.children.includes(input)))
+  save.listeners.click()
+  send({ t: 'result', error: null })
+  assert.deepEqual(posted.at(-1), { t: 'draft', dirty: false })
+  send({ t: 'mode', mode: null })
+  assert.equal(side.hidden, true)
+  page.value = 'next.html'
+  page.listeners.change()
+  assert.deepEqual(posted.at(-1), { t: 'navigate', path: 'next.html' })
+}
+
+// Only the hidden Windows integration test runs this driver. It exercises real DOM events,
+// preview updates and retries while keeping all calls to the native bridge in the production code.
+async function inlineBrowserFixture(build) {
+  const sourceText = `<!doctype html><body><h1>Old heading</h1>
+    <script>
+    const heading = document.querySelector('h1')
+    addEventListener('message', event => {
+      if (event.source !== parent || event.data !== 'pick-heading') return
+      const {left, top} = heading.getBoundingClientRect()
+      heading.dispatchEvent(new MouseEvent('click', {
+        clientX: left + 4, clientY: top + 4, bubbles: true, cancelable: true
+      }))
+    })
+    new MutationObserver(() => {
+      if (heading.textContent === 'New heading') parent.postMessage('preview-applied', '*')
+    }).observe(heading, { childList: true })
+    </script></body>`
+  const built = await build({
+    artifactId: WEB_ID,
+    title: 'Live inline test',
+    kind: 'web',
+    inline: true,
+    version: 1,
+    latestVersion: 1,
+    path: 'index.html',
+    sourceText,
+    files: new Set(['index.html']),
+    readText: async () => null,
+    readDataUrl: async () => null,
+    strict: true,
+    canEdit: true,
+    canComment: true,
+    theme: 'light',
+    locale: 'en',
+    threads: [],
+  })
+  const driver = `<script>
+    const frame = document.querySelector('iframe')
+    const save = () => document.querySelector('#kaf-side .primary').click()
+    let typed = false
+    new MutationObserver(() => {
+      const field = document.querySelector('#kaf-side textarea')
+      if (typed || !field) return
+      typed = true
+      field.value = 'New heading'
+      field.dispatchEvent(new Event('input', {bubbles: true}))
+    }).observe(document.querySelector('#kaf-side'), { childList: true })
+    addEventListener('message', event => {
+      if (event.source === frame.contentWindow && event.data === 'preview-applied') save()
+    })
+    chrome.webview.addEventListener('message', event => {
+      const command = event.data.data
+      if (command.t === 'mode' && command.mode) {
+        setTimeout(() => frame.contentWindow.postMessage('pick-heading', '*'), 80)
+      }
+      if (command.t === 'result' && command.error) save()
+    })
+    </script>`
+  process.stdout.write(
+    JSON.stringify({
+      document: built.document.replace('</body>', driver + '</body>'),
+      bridgeToken: built.bridgeToken,
+      offset: sourceText.indexOf('<h1>'),
+    }),
+  )
+}
+
 async function run() {
   const { runnerImport } = await import('vite')
   const resolveCfg = {
@@ -75,6 +357,9 @@ async function run() {
     path.join(import.meta.dirname, 'live-artifact-frame.ts'),
     resolveCfg,
   )
+  if (process.argv[2] === '--inline-browser-fixture') {
+    return inlineBrowserFixture(frameMod.buildArtifactFrameWindow)
+  }
   const { module: serviceMod } = await runnerImport(
     path.join(import.meta.dirname, 'live-artifacts.ts'),
     resolveCfg,
@@ -188,6 +473,9 @@ async function run() {
   assert.ok(canvasBuilt.document.includes('--text-primary:#383838'))
 
   // 3. Typed artifact renderers (Document, Slides, Sheet) produce rich HTML with data-kettu-src anchors.
+  const markdown =
+    '# 📋 Title\r\n\r\n| Col A | Col B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n' +
+    '- Alpha\r\n- Beta\r\n\r\n1. First\r\n\r\n![Diagram](images/arch.png)\r\n'
   const docBuilt = await buildArtifactFrameWindow({
     artifactId: DOC_ID,
     title: 'Architecture Spec',
@@ -195,8 +483,7 @@ async function run() {
     version: 1,
     latestVersion: 1,
     path: 'document.md',
-    sourceText:
-      '# Title\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n![Diagram](images/arch.png)\n',
+    sourceText: markdown,
     files: new Set(['document.md', 'images/arch.png']),
     readText: async () => null,
     readDataUrl: async (p) => (p === 'images/arch.png' ? 'data:image/png;base64,QUJD' : null),
@@ -207,12 +494,16 @@ async function run() {
     locale: 'zh',
     threads: [],
   })
-  assert.ok(docBuilt.document.includes('\\u003ctable\\u003e'))
-  assert.ok(docBuilt.document.includes('data:image/png;base64,QUJD'))
-  assert.ok(docBuilt.document.includes('data-kettu-src'))
+  const docHtml = JSON.parse(docBuilt.document.match(/var CFG=(.*);/)[1]).innerDoc
+  assert.ok(docHtml.includes(`<table data-kettu-src="${markdown.indexOf('| Col')}">`))
+  assert.ok(docHtml.includes(`<ul data-kettu-src="${markdown.indexOf('- Alpha')}">`))
+  assert.ok(docHtml.includes(`<ol data-kettu-src="${markdown.indexOf('1. First')}">`))
+  assert.ok(docHtml.includes(`<p data-kettu-src="${markdown.indexOf('![')}">`))
+  assert.ok(docHtml.includes('data:image/png;base64,QUJD'))
 
-  const slidesBuilt = await buildArtifactFrameWindow({
+  const slidesInput = {
     artifactId: SLIDES_ID,
+    inline: true,
     title: 'Q4 Review',
     kind: 'slides',
     version: 1,
@@ -225,33 +516,74 @@ async function run() {
         {
           layout: 'bullets',
           title: 'Highlights',
-          bullets: ['Shipped v2', 'Zero regressions'],
+          bullets: ['Shipped v2', { text: 'Zero regressions', bullets: ['Nested point'] }],
           notes: 'Keep brief',
+        },
+        {
+          layout: 'two-column',
+          left: { heading: 'Before', text: 'Old design' },
+          right: { heading: 'After', bullets: ['New design'] },
+        },
+        { layout: 'table', columns: ['Feature', 'Count'], rows: [['Changes', '14']] },
+        {
+          layout: 'blank',
+          elements: [
+            { type: 'shape', shape: 'round-rect', x: 0, y: 0, w: 640, h: 120, fill: '#123456' },
+            { type: 'text', x: 128, y: 64, w: 512, h: 48, text: 'PPTX <title>', bold: true },
+            { type: 'image', x: 640, y: 0, w: 320, h: 320, image: 'images/graph.png' },
+            { type: 'table', x: 120, y: 300, w: 480, h: 180, rows: [['Imported cell']] },
+          ],
         },
       ],
     }),
-    files: new Set(['slides.json']),
+    files: new Set(['slides.json', 'images/graph.png']),
     readText: async () => null,
-    readDataUrl: async () => null,
+    readDataUrl: async (p) => (p === 'images/graph.png' ? 'data:image/png;base64,QUJD' : null),
     strict: true,
     canEdit: false,
     canComment: true,
     theme: 'dark',
     locale: 'en',
     threads: [],
-  })
+  }
+  const slidesBuilt = await buildArtifactFrameWindow(slidesInput)
   assert.ok(slidesBuilt.document.includes('Shipped v2'))
   assert.ok(slidesBuilt.document.includes('Keep brief'))
+  const deckHtml = JSON.parse(slidesBuilt.document.match(/var CFG=(.*);/)[1]).innerDoc
+  assert.ok(deckHtml.includes('<li>Nested point</li>'))
+  assert.ok(deckHtml.includes('Old design'))
+  assert.ok(deckHtml.includes('New design'))
+  assert.ok(deckHtml.includes('<th>Feature</th>'))
+  assert.ok(deckHtml.includes('<td>Changes</td>'))
+  assert.ok(deckHtml.includes('data-kettu-src="4"'))
+  assert.ok(deckHtml.includes('background:#123456'))
+  assert.ok(deckHtml.includes('left:10cqw;top:5cqw;width:40cqw'))
+  assert.ok(deckHtml.includes('PPTX &lt;title&gt;'))
+  assert.ok(deckHtml.includes('src="data:image/png;base64,QUJD"'))
+  assert.ok(deckHtml.includes('<td>Imported cell</td>'))
+  const slideCapture = await frameMod.buildArtifactCaptureDocument(slidesInput)
+  assert.ok(slideCapture.includes('PPTX &lt;title&gt;'))
+  assert.ok(!slideCapture.includes('kaf-bar'))
+  const invalid = JSON.parse(slidesInput.sourceText)
+  invalid.slides[3].elements[0].fill = 'red; background:url(https://example.invalid)'
+  await assert.rejects(
+    buildArtifactFrameWindow({ ...slidesInput, sourceText: JSON.stringify(invalid) }),
+    { name: 'PreviewError', code: 'invalid_entry' },
+  )
 
   const sheetBuilt = await buildArtifactFrameWindow({
     artifactId: SHEET_ID,
+    inline: true,
     title: 'Budget',
     kind: 'sheet',
     version: 1,
     latestVersion: 1,
     path: 'workbook.json',
     sourceText: JSON.stringify({
-      sheets: [{ name: 'Summary', cells: { A1: 'Revenue', B1: { f: '=SUM(B2:B5)', v: 420 } } }],
+      sheets: [
+        { name: 'Summary', cells: { A1: 'Revenue', B1: { f: '=SUM(B2:B5)', v: 420 } } },
+        { name: 'Details', cells: { A1: 'Other' } },
+      ],
     }),
     files: new Set(['workbook.json']),
     readText: async () => null,
@@ -265,6 +597,8 @@ async function run() {
   })
   assert.ok(sheetBuilt.document.includes('Revenue'))
   assert.ok(sheetBuilt.document.includes('=SUM(B2:B5)'))
+  checkPageTracking(slidesBuilt)
+  checkPageTracking(sheetBuilt)
 
   for (const page of [docBuilt, slidesBuilt, sheetBuilt]) {
     checkThemeUpdates(page, frameMod.ARTIFACT_FRAME_THEME_TOKENS, true)
@@ -306,6 +640,7 @@ async function run() {
   const landingHtml = '<!doctype html><html><body><h1>Landing Page</h1></body></html>'
   const pricingHtml = '<!doctype html><html><body><h1>Pricing Page</h1></body></html>'
 
+  let commentReads = 0
   const service = new ArtifactsService({
     port: {
       request: async (method, params) => {
@@ -398,6 +733,7 @@ async function run() {
           throw Object.assign(new Error('not found'), { code: 'not_found' })
         }
         if (method === 'artifacts.comments') {
+          commentReads += 1
           if (params?.id === WEB_ID) {
             return [
               {
@@ -483,6 +819,29 @@ async function run() {
   assert.ok(opened.document.includes('"resolved":false'))
   assert.ok(opened.document.includes(`"threadId":"${THREAD_DONE}"`))
   assert.ok(opened.document.includes('"resolved":true'))
+
+  const reads = commentReads
+  const inline = await service.handle(0, 9, {
+    action: 'openFrame',
+    id: WEB_ID,
+    inline: true,
+    theme: 'light',
+    locale: 'en',
+  })
+  assert.equal(commentReads, reads)
+  assert.ok(!inline.document.includes(THREAD_OPEN))
+  checkInlineControls(inline, THREAD_OPEN, webHtml.indexOf('<h1'))
+  await assert.rejects(
+    () =>
+      service.handle(0, 10, {
+        action: 'openFrame',
+        id: WEB_ID,
+        inline: 'yes',
+        theme: 'light',
+        locale: 'en',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
 
   // Verify Canvas artifact openFrame resolves live canvas pages and serves the selected frame.
   const openedCanvas = await service.handle(0, 5, {

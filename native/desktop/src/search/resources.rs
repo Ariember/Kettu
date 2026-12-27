@@ -1231,28 +1231,6 @@ impl Workbench {
         }
     }
 
-    fn has_unsaved_live_artifact_draft(&self, target_id: &str, cx: &Context<Self>) -> bool {
-        if self.live_artifacts.selected_id.as_deref() == Some(target_id) {
-            return false;
-        }
-        let renaming_dirty = self
-            .live_artifacts
-            .renaming
-            .as_ref()
-            .is_some_and(|r| r.input.read(cx).value().trim() != r.original.trim());
-        let comment_dirty = self
-            .live_artifacts
-            .new_comment
-            .as_ref()
-            .is_some_and(|c| !c.input.read(cx).value().trim().is_empty());
-        let reply_dirty = self
-            .live_artifacts
-            .reply_input
-            .as_ref()
-            .is_some_and(|inp| !inp.read(cx).value().trim().is_empty());
-        renaming_dirty || comment_dirty || reply_dirty
-    }
-
     fn has_unsaved_live_routine_draft(&self, target_id: &str) -> bool {
         match &self.live_routines.view {
             LiveView::List => false,
@@ -1429,7 +1407,7 @@ impl Workbench {
             self.notice(crate::host::live::label("not_found", self.theme), cx);
             return;
         }
-        if self.has_unsaved_live_artifact_draft(&artifact_id, cx) {
+        if self.live_artifacts_has_unsaved_draft(Some(&artifact_id), cx) {
             self.navigate(Page::Artifacts, window, cx);
             self.notice(
                 self.theme.tr(

@@ -683,6 +683,12 @@ impl Render for Workbench {
                             .px(px(14.))
                             .py(px(9.))
                             .shadow_md()
+                            .when(self.page == Page::Artifacts, |el| {
+                                el.when_some(
+                                    self.live_artifacts.frame.inline_surface(),
+                                    |el, surface| el.relative().child(surface.overlay(12., false)),
+                                )
+                            })
                             .child(text.clone()),
                     ),
             );
@@ -992,7 +998,15 @@ impl Workbench {
             return self.session_area(width, height, window, cx);
         }
         let cornered = self.layout.collapsed || self.layout.narrow;
-        let head = self.page_head(cornered, HAS_CAPTION_BUTTONS, cx);
+        let head = if self.page == Page::Artifacts
+            && self.live.is_some()
+            && self.workspace_includes_local()
+            && self.live_artifacts.selected_id.is_some()
+        {
+            self.artifact_viewer_header(width, self.sidebar_glide.title_shift, cx)
+        } else {
+            self.page_head(cornered, HAS_CAPTION_BUTTONS, cx)
+        };
         let (width, height) = ((width - 2.).max(0.), (height - HEADER - 2.).max(0.));
         let t = self.theme;
         let kind = match self.page {

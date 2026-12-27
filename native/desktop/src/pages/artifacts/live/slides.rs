@@ -11,6 +11,7 @@ use crate::{
     artifacts_live::{
         ArtifactContent, ArtifactDetail, CommentTarget, Slide, SlideColumn,
         annotations::{match_slide_index, thread_numbers},
+        frame::InlineMode,
     },
     pages::kit::{action_btn, chip_btn, empty_card, pill_badge, surface_card},
     ui::{Theme, col, icon, row},
@@ -527,6 +528,73 @@ impl Workbench {
             })
     }
 
+    pub(super) fn present_live_slides(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.live_artifacts.viewer.menu = None;
+        if self.live_artifacts.is_action_busy()
+            || self.live_artifacts.is_detail_loading()
+            || self.artifact_navigation_blocked(cx)
+        {
+            cx.notify();
+            return;
+        }
+        self.artifact_mode(InlineMode::View, window, cx);
+        self.live_artifacts.slides_presenting = true;
+        self.live_artifacts.slides_grid = false;
+        self.focus_live_slides(window, cx);
+        cx.notify();
+    }
+
+    fn select_live_slide(
+        &mut self,
+        index: usize,
+        close_grid: bool,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let editing = self.live_artifacts.viewer.mode == InlineMode::Edit;
+        if self.live_artifacts.is_action_busy() || (editing && self.artifact_navigation_blocked(cx))
+        {
+            return;
+        }
+        let changed = self.live_artifacts.selected_slide != index;
+        self.live_artifacts.selected_slide = index;
+        if close_grid {
+            self.live_artifacts.slides_grid = false;
+        }
+        if editing
+            && !self.live_artifacts.slides_grid
+            && (changed || self.live_artifacts.slide_edit.is_none())
+        {
+            self.start_live_slide_edit(index, window, cx);
+        }
+        if changed {
+            self.keep_live_artifact_position(
+                json!({ "kind": "slide", "number": index + 1, "slug": null }),
+                None,
+                cx,
+            );
+        }
+        self.focus_live_slides(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_live_slide_grid(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if self.live_artifacts.slides_grid {
+            self.select_live_slide(self.live_artifacts.selected_slide, true, window, cx);
+        } else if !self.live_artifacts.is_action_busy()
+            && (self.live_artifacts.slide_edit.is_none() || !self.artifact_navigation_blocked(cx))
+        {
+            self.live_artifacts.slide_edit = None;
+            self.live_artifacts.slides_grid = true;
+            self.focus_live_slides(window, cx);
+            cx.notify();
+        }
+    }
+
     fn handle_live_slides_key(
         &mut self,
         event: &KeyDownEvent,
@@ -554,32 +622,26 @@ impl Workbench {
             return;
         }
         let max_idx = slide_count.saturating_sub(1);
+        let current = self.live_artifacts.selected_slide;
+        let destination = match key.key.as_str() {
+            "left" | "up" | "pageup" => Some(current.saturating_sub(1)),
+            "right" | "down" | "pagedown" | "space" => Some((current + 1).min(max_idx)),
+            "home" => Some(0),
+            "end" => Some(max_idx),
+            _ => None,
+        };
         let handled = match key.key.as_str() {
-            "left" | "up" | "pageup" => {
-                self.live_artifacts.selected_slide =
-                    self.live_artifacts.selected_slide.saturating_sub(1);
-                true
-            }
-            "right" | "down" | "pagedown" | "space" => {
-                self.live_artifacts.selected_slide =
-                    (self.live_artifacts.selected_slide + 1).min(max_idx);
-                true
-            }
-            "home" => {
-                self.live_artifacts.selected_slide = 0;
-                true
-            }
-            "end" => {
-                self.live_artifacts.selected_slide = max_idx;
+            _ if destination.is_some() => {
+                self.select_live_slide(destination.unwrap_or(current), false, window, cx);
                 true
             }
             "g" => {
-                self.live_artifacts.slides_grid = !self.live_artifacts.slides_grid;
+                self.toggle_live_slide_grid(window, cx);
                 true
             }
             "escape" => {
                 if self.live_artifacts.slides_grid {
-                    self.live_artifacts.slides_grid = false;
+                    self.toggle_live_slide_grid(window, cx);
                     true
                 } else if self.live_artifacts.slides_presenting {
                     self.live_artifacts.slides_presenting = false;
@@ -647,10 +709,7 @@ impl Workbench {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.live_artifacts.selected_slide = idx;
-                            this.live_artifacts.slides_grid = false;
-                            this.focus_live_slides(window, cx);
-                            cx.notify();
+                            this.select_live_slide(idx, true, window, cx);
                         }))
                         .child(
                             row()
@@ -738,7 +797,8 @@ impl Workbench {
         else {
             return col();
         };
-        let can_edit_slides = can_comment && raw_json.is_some();
+        let can_edit_slides = detail.can_edit() && raw_json.is_some();
+        let editing = self.live_artifacts.viewer.mode == InlineMode::Edit;
         let repinning = self.live_artifacts.repinning_thread_id.is_some();
 
         if slides.is_empty() {
@@ -845,9 +905,7 @@ impl Workbench {
                             t,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.live_artifacts.slides_grid = !this.live_artifacts.slides_grid;
-                            this.focus_live_slides(window, cx);
-                            cx.notify();
+                            this.toggle_live_slide_grid(window, cx);
                         })),
                     )
                     .when(has_notes && !grid_open, |el| {
@@ -870,43 +928,40 @@ impl Workbench {
                             })),
                         )
                     })
-                    .child(
-                        action_btn(
-                            "live-slide-present",
-                            Some("PlayIcon"),
-                            t.tr("Present", "演示"),
-                            false,
-                            t,
+                    .when(!editing, |el| {
+                        el.child(
+                            action_btn(
+                                "live-slide-present",
+                                Some("PlayIcon"),
+                                t.tr("Present", "演示"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.present_live_slides(window, cx);
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.live_artifacts.slides_presenting = true;
-                            this.live_artifacts.slides_grid = false;
-                            this.focus_live_slides(window, cx);
-                            cx.notify();
-                        })),
-                    )
-                    .when(can_edit_slides && !grid_open, |el| {
-                        let editing_here = self.live_artifacts.slide_edit.is_some();
+                    })
+                    .when(can_edit_slides && !grid_open && !editing, |el| {
                         el.child(
                             action_btn(
                                 "live-slide-edit-open",
                                 Some("PencilEdit02Icon"),
                                 t.tr("Edit slide", "编辑本页"),
-                                editing_here,
+                                false,
                                 t,
                             )
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    if this.live_artifacts.slide_edit.is_some() {
-                                        this.live_artifacts.slide_edit = None;
-                                        cx.notify();
-                                    } else {
-                                        this.start_live_slide_edit(active, window, cx);
-                                    }
+                                    this.artifact_mode(InlineMode::Edit, window, cx);
                                 },
                             )),
                         )
-                        .child(
+                    })
+                    .when(can_edit_slides && !grid_open && editing, |el| {
+                        el.child(
                             chip_btn("live-slide-add", t.tr("+ Slide", "+ 新建页"), false, t)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_live_slides_structure("add", active, cx);
@@ -990,17 +1045,8 @@ impl Workbench {
                         )
                         .when(active == 0, |el| el.opacity(0.45))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.live_artifacts.selected_slide > 0 {
-                                this.live_artifacts.selected_slide -= 1;
-                                let num = this.live_artifacts.selected_slide + 1;
-                                this.keep_live_artifact_position(
-                                    json!({ "kind": "slide", "number": num, "slug": null }),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            this.focus_live_slides(window, cx);
-                            cx.notify();
+                            let index = this.live_artifacts.selected_slide.saturating_sub(1);
+                            this.select_live_slide(index, false, window, cx);
                         })),
                     )
                     .child(pill_badge(
@@ -1019,18 +1065,9 @@ impl Workbench {
                         .when(active + 1 >= slide_count, |el| el.opacity(0.45))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                let max_idx = slide_count.saturating_sub(1);
-                                if this.live_artifacts.selected_slide < max_idx {
-                                    this.live_artifacts.selected_slide += 1;
-                                    let num = this.live_artifacts.selected_slide + 1;
-                                    this.keep_live_artifact_position(
-                                        json!({ "kind": "slide", "number": num, "slug": null }),
-                                        None,
-                                        cx,
-                                    );
-                                }
-                                this.focus_live_slides(window, cx);
-                                cx.notify();
+                                let index =
+                                    (this.live_artifacts.selected_slide + 1).min(slide_count - 1);
+                                this.select_live_slide(index, false, window, cx);
                             },
                         )),
                     ),
@@ -1065,14 +1102,7 @@ impl Workbench {
                     outline = outline.child(
                         chip_btn(("live-slide-outline", i), label, i == active, t).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.live_artifacts.selected_slide = i;
-                                this.keep_live_artifact_position(
-                                    json!({ "kind": "slide", "number": i + 1, "slug": null }),
-                                    None,
-                                    cx,
-                                );
-                                this.focus_live_slides(window, cx);
-                                cx.notify();
+                                this.select_live_slide(i, true, window, cx);
                             }),
                         ),
                     );

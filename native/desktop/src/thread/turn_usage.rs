@@ -126,7 +126,7 @@ pub(crate) fn format_full_time(ms: i64, zh: bool) -> String {
 }
 
 /// Relative timestamp matching upstream `Came` ("Just now", "12 min ago", "Yesterday", "Oct 18").
-pub(super) fn format_came_at(at_ms: i64, now_ms: i64, zh: bool) -> String {
+pub(crate) fn format_came_at(at_ms: i64, now_ms: i64, zh: bool) -> String {
     let delta = now_ms.saturating_sub(at_ms).max(0);
     if delta < MINUTE_MS {
         return if zh { "刚刚" } else { "Just now" }.to_owned();

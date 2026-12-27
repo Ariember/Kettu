@@ -74,6 +74,7 @@ export function sharingSnapshot(status: SharingStatus) {
       : null,
     published: status.published.map((page) => ({
       key: pageKey(page),
+      artifactDigest: digest(page.id),
       url: address(page),
       target: page.target,
       version: page.version,

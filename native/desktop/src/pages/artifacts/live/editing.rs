@@ -1,14 +1,14 @@
 //! GPUI interactive editing panels for live artifacts:
 //! - Page Tweaks (`artifacts.setParams`)
 //! - Direct HTML Element Editor (`artifacts.editElement`)
-//! - Direct Document Markdown Editor, Slide Editor, and Sheet Cell Editor (`writeContent`)
+//! - Document, diagram, slide and sheet cell editors (`writeContent`)
 use gpui::{Div, FontWeight, div, prelude::*, px};
 use gpui_component::input::{Input, Textarea};
 use serde_json::json;
 
 use crate::{
     Workbench,
-    artifacts_live::editing::PageParam,
+    artifacts_live::{ArtifactContent, editing::PageParam, frame::InlineMode},
     pages::kit::{action_btn, chip_btn, pill_badge, seg_btn, seg_track, surface_card},
     ui::{col, icon, row},
 };
@@ -518,11 +518,198 @@ impl Workbench {
         Some(card)
     }
 
-    /// Direct Markdown document editor saving through `writeContent` (`artifacts.runtime` `content.write`).
+    fn cancel_live_typed_edit(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if self.live_artifacts.is_action_busy() {
+            return;
+        }
+        self.live_artifacts.doc_edit = None;
+        self.live_artifacts.slide_edit = None;
+        self.live_artifacts.sheet_cell_edit = None;
+        self.live_artifacts.action_error = None;
+        self.artifact_mode(InlineMode::View, window, cx);
+    }
+
+    fn typed_edit_actions(
+        &self,
+        cancel: &'static str,
+        save: &'static str,
+        label: &'static str,
+        submit: fn(&mut Self, &mut gpui::Context<Self>),
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let busy = self.live_artifacts.is_action_busy();
+        row()
+            .gap(px(6.0))
+            .child(
+                crate::ui::test_target(div(), cancel).child(
+                    action_btn(
+                        cancel,
+                        Some("Cancel01Icon"),
+                        t.tr("Cancel", "取消"),
+                        false,
+                        t,
+                    )
+                    .when(busy, |el| el.opacity(0.55))
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_live_typed_edit(window, cx);
+                        }))
+                    }),
+                ),
+            )
+            .child(
+                crate::ui::test_target(div(), save).child(
+                    action_btn(
+                        save,
+                        Some("Tick02Icon"),
+                        if busy {
+                            t.tr("Saving…", "正在保存…")
+                        } else {
+                            label
+                        },
+                        true,
+                        t,
+                    )
+                    .when(busy, |el| el.opacity(0.55))
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            if this.live_artifacts.typed_edits_dirty(cx) {
+                                submit(this, cx);
+                            } else {
+                                this.cancel_live_typed_edit(window, cx);
+                            }
+                        }))
+                    }),
+                ),
+            )
+    }
+
+    fn diagram_editor_controls(&self, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        let form = self
+            .live_artifacts
+            .doc_edit
+            .as_ref()
+            .and_then(|d| d.labels.as_ref());
+        let mut modes = seg_track(t);
+        for (id, label, field) in [
+            ("diagram-labels", t.tr("Labels", "文字"), Some(0)),
+            ("diagram-source", t.tr("JSON source", "JSON 源码"), None),
+        ] {
+            let selected = form.is_some() == field.is_some();
+            modes = modes.child(
+                seg_btn(id, label, None, selected, t)
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+                    .when(!selected, |el| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_live_diagram_field(field, window, cx);
+                        }))
+                    }),
+            );
+        }
+        let mut controls = col().w_full().gap(px(8.)).child(row().child(modes));
+        if self.live_artifacts.action_error.as_deref() == Some("invalid_entry") {
+            controls = controls.child(div().text_size(px(12.)).text_color(t.c("danger")).child(
+                t.tr(
+                    "Check the diagram JSON. Each page needs a name and each node needs text.",
+                    "请检查图的 JSON 格式。每页都需要页名，节点文字不能为空。",
+                ),
+            ));
+        }
+        let Some(form) = form else { return controls };
+        controls.child(
+            gpui::uniform_list(
+                "live-diagram-labels",
+                form.len,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let Some(draft) = &this.live_artifacts.doc_edit else {
+                        return Vec::new();
+                    };
+                    let Some(labels) = &draft.labels else {
+                        return Vec::new();
+                    };
+                    range
+                        .map(|index| {
+                            let selected = labels.active == index;
+                            let title = labels.title(index, t);
+                            let text = if selected {
+                                draft.input.read(cx).text().to_string()
+                            } else {
+                                labels.text(index).to_owned()
+                            };
+                            row()
+                                .id(("diagram-label", index))
+                                .role(gpui::Role::Button)
+                                .aria_label(title.clone())
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+                                .w_full()
+                                .h(px(30.))
+                                .gap(px(10.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .when(selected, |s| s.bg(t.c("bg-selected")))
+                                .when(!selected, |s| s.hover(|s| s.bg(t.c("bg-hover"))))
+                                .child(
+                                    div()
+                                        .w(gpui::relative(0.4))
+                                        .truncate()
+                                        .text_color(t.c("text-primary"))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(t.c("text-secondary"))
+                                        .child(text.replace('\n', " ")),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_live_diagram_field(Some(index), window, cx);
+                                }))
+                        })
+                        .collect()
+                }),
+            )
+            .w_full()
+            .h(px(30. * form.len.min(6) as f32)),
+        )
+    }
+
+    /// The diagram labels and JSON modes edit the same versioned source.
     pub(super) fn render_live_document_editor(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
+        if self.live_artifacts.viewer.mode != InlineMode::Edit {
+            return None;
+        }
         let draft = self.live_artifacts.doc_edit.as_ref()?;
         let t = self.theme;
         let busy = self.live_artifacts.is_action_busy();
+        let diagram = matches!(
+            self.live_artifacts.detail.as_ref().map(|d| &d.content),
+            Some(ArtifactContent::Diagram { .. })
+        );
+        let (heading, color) = if diagram {
+            (t.tr("Editing diagram", "正在编辑图"), t.c("kind-diagram"))
+        } else {
+            (
+                t.tr("Editing document", "正在编辑文档"),
+                t.c("kind-document"),
+            )
+        };
+        let input_label = draft
+            .labels
+            .as_ref()
+            .map_or_else(|| heading.to_owned(), |form| form.title(form.active, t));
+        let height = if draft.labels.is_some() { 104. } else { 340. };
         Some(
             surface_card(t)
                 .w_full()
@@ -538,63 +725,41 @@ impl Workbench {
                         .child(
                             row()
                                 .gap(px(6.0))
-                                .child(icon("PencilEdit02Icon", 15.0, t.c("kind-document")))
+                                .child(icon("PencilEdit02Icon", 15.0, color))
                                 .child(
                                     div()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.c("text-primary"))
-                                        .child(t.tr("Editing document", "正在编辑文档")),
+                                        .child(heading),
                                 )
                                 .child(pill_badge(
-                                    format!("base v{}", draft.base_version),
+                                    format!("v{}", draft.base_version),
                                     t.c("bg-subtle"),
                                     t.c("text-tertiary"),
                                 )),
                         )
-                        .child(
-                            row()
-                                .gap(px(6.0))
-                                .child(
-                                    action_btn(
-                                        "live-art-doc-edit-cancel",
-                                        Some("Cancel01Icon"),
-                                        t.tr("Cancel", "取消"),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.live_artifacts.doc_edit = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    action_btn(
-                                        "live-art-doc-edit-save",
-                                        Some("Tick02Icon"),
-                                        if busy {
-                                            t.tr("Saving…", "正在保存…")
-                                        } else {
-                                            t.tr("Save as new version", "存为新版本")
-                                        },
-                                        true,
-                                        t,
-                                    )
-                                    .when(busy, |el| el.opacity(0.55))
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.submit_live_document_edit(cx);
-                                        },
-                                    )),
-                                ),
-                        ),
+                        .child(self.typed_edit_actions(
+                            "live-art-doc-edit-cancel",
+                            "live-art-doc-edit-save",
+                            t.tr("Save as new version", "存为新版本"),
+                            Self::submit_live_document_edit,
+                            cx,
+                        )),
                 )
+                .when(diagram, |el| el.child(self.diagram_editor_controls(cx)))
+                .when(draft.labels.is_some(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.c("text-secondary"))
+                            .child(input_label.clone()),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
-                        .min_h(px(360.0))
+                        .min_h(px(height + 20.))
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .border_1()
@@ -602,10 +767,12 @@ impl Workbench {
                         .bg(t.c("bg-app"))
                         .child(
                             Textarea::new(&draft.input)
+                                .readonly(busy)
+                                .aria_label(input_label)
                                 .appearance(false)
                                 .bordered(false)
                                 .w_full()
-                                .h(px(340.0))
+                                .h(px(height))
                                 .text_size(px(13.0))
                                 .text_color(t.c("text-primary")),
                         ),
@@ -615,6 +782,9 @@ impl Workbench {
 
     /// Direct slide editor saving through `writeContent`.
     pub(super) fn render_live_slide_editor(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
+        if self.live_artifacts.viewer.mode != InlineMode::Edit {
+            return None;
+        }
         let draft = self.live_artifacts.slide_edit.as_ref()?;
         let t = self.theme;
         let busy = self.live_artifacts.is_action_busy();
@@ -628,6 +798,7 @@ impl Workbench {
                 .child(
                     row()
                         .w_full()
+                        .flex_wrap()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
@@ -641,102 +812,80 @@ impl Workbench {
                                     format!("Edit slide {}", draft.slide_index + 1)
                                 }),
                         )
-                        .child(
-                            row()
-                                .gap(px(6.0))
-                                .child(
-                                    action_btn(
-                                        "live-art-slide-edit-cancel",
-                                        None,
-                                        t.tr("Cancel", "取消"),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.live_artifacts.slide_edit = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    action_btn(
-                                        "live-art-slide-edit-save",
-                                        Some("Tick02Icon"),
-                                        if busy {
-                                            t.tr("Saving…", "保存中…")
-                                        } else {
-                                            t.tr("Save slide", "保存幻灯片")
-                                        },
-                                        true,
-                                        t,
-                                    )
-                                    .when(busy, |el| el.opacity(0.55))
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.submit_live_slide_edit(cx);
-                                        },
-                                    )),
-                                ),
-                        ),
+                        .child(self.typed_edit_actions(
+                            "live-art-slide-edit-cancel",
+                            "live-art-slide-edit-save",
+                            t.tr("Save slide", "保存幻灯片"),
+                            Self::submit_live_slide_edit,
+                            cx,
+                        )),
                 )
-                .child(
-                    row()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .bg(t.c("bg-app"))
-                        .child(
-                            Input::new(&draft.title_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .w_full()
-                                .text_size(px(12.5))
-                                .text_color(t.c("text-primary"))
-                                .px_0()
-                                .py_0(),
-                        ),
-                )
-                .child(
-                    row()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .bg(t.c("bg-app"))
-                        .child(
-                            Input::new(&draft.subtitle_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .w_full()
-                                .text_size(px(12.0))
-                                .text_color(t.c("text-primary"))
-                                .px_0()
-                                .py_0(),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(8.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .bg(t.c("bg-app"))
-                        .child(
-                            Textarea::new(&draft.bullets_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .w_full()
-                                .h(px(90.0))
-                                .text_size(px(12.0))
-                                .text_color(t.c("text-primary")),
-                        ),
-                )
+                .when(draft.show_title, |el| {
+                    el.child(
+                        row()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(t.c("border-default"))
+                            .bg(t.c("bg-app"))
+                            .child(
+                                Input::new(&draft.title_input)
+                                    .readonly(busy)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .w_full()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("text-primary"))
+                                    .px_0()
+                                    .py_0(),
+                            ),
+                    )
+                })
+                .when(draft.show_subtitle, |el| {
+                    el.child(
+                        row()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(t.c("border-default"))
+                            .bg(t.c("bg-app"))
+                            .child(
+                                Input::new(&draft.subtitle_input)
+                                    .readonly(busy)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .w_full()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-primary"))
+                                    .px_0()
+                                    .py_0(),
+                            ),
+                    )
+                })
+                .when(draft.show_bullets, |el| {
+                    el.child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(t.c("border-default"))
+                            .bg(t.c("bg-app"))
+                            .child(
+                                Textarea::new(&draft.bullets_input)
+                                    .readonly(busy)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .w_full()
+                                    .h(px(90.0))
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-primary")),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .p(px(8.0))
@@ -746,6 +895,7 @@ impl Workbench {
                         .bg(t.c("bg-app"))
                         .child(
                             Textarea::new(&draft.notes_input)
+                                .readonly(busy)
                                 .appearance(false)
                                 .bordered(false)
                                 .w_full()
@@ -762,6 +912,9 @@ impl Workbench {
         &self,
         cx: &mut gpui::Context<Self>,
     ) -> Option<Div> {
+        if self.live_artifacts.viewer.mode != InlineMode::Edit {
+            return None;
+        }
         let draft = self.live_artifacts.sheet_cell_edit.as_ref()?;
         let t = self.theme;
         let busy = self.live_artifacts.is_action_busy();
@@ -792,6 +945,7 @@ impl Workbench {
                         .bg(t.c("bg-surface"))
                         .child(
                             Input::new(&draft.input)
+                                .readonly(busy)
                                 .appearance(false)
                                 .bordered(false)
                                 .focus_bordered(false)
@@ -802,36 +956,13 @@ impl Workbench {
                                 .py_0(),
                         ),
                 )
-                .child(
-                    action_btn(
-                        "live-art-cell-save",
-                        Some("Tick02Icon"),
-                        if busy {
-                            t.tr("Saving…", "保存中…")
-                        } else {
-                            t.tr("Save cell", "保存单元格")
-                        },
-                        true,
-                        t,
-                    )
-                    .when(busy, |el| el.opacity(0.55))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.submit_live_sheet_cell_edit(cx);
-                    })),
-                )
-                .child(
-                    action_btn(
-                        "live-art-cell-cancel",
-                        Some("Cancel01Icon"),
-                        t.tr("Cancel", "取消"),
-                        false,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_artifacts.sheet_cell_edit = None;
-                        cx.notify();
-                    })),
-                ),
+                .child(self.typed_edit_actions(
+                    "live-art-cell-cancel",
+                    "live-art-cell-save",
+                    t.tr("Save cell", "保存单元格"),
+                    Self::submit_live_sheet_cell_edit,
+                    cx,
+                )),
         )
     }
 }

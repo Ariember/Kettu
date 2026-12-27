@@ -53,8 +53,9 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 use super::protocol::{
     self, ArtifactFrameEvent, CapturedPng, ERR_AGENT_UNAVAILABLE, ERR_OPERATION_RESTRICTED,
-    ERR_REQUEST_FAILED, MAX_CAPTURE_PNG_BYTES, WebResourceKind,
+    ERR_REQUEST_FAILED, MAX_CAPTURE_PNG_BYTES, SHELL_URL, WebResourceKind,
 };
+use crate::inline_surface::{self, Surface};
 
 const WM_CLOSE_REQUESTED: u32 = WM_APP + 1;
 const WM_TELL_PENDING: u32 = WM_APP + 2;
@@ -144,10 +145,15 @@ struct ShutdownTarget {
     thread_id: u32,
 }
 
+enum Outbound {
+    Message(String),
+    Zoom(u16),
+}
+
 pub(crate) struct WindowGuard {
     stop_flag: Arc<AtomicBool>,
     target: Arc<Mutex<ShutdownTarget>>,
-    outbound: Arc<Mutex<VecDeque<String>>>,
+    outbound: Arc<Mutex<VecDeque<Outbound>>>,
     bridge_token: String,
 }
 
@@ -160,11 +166,19 @@ impl WindowGuard {
         let Ok(encoded) = protocol::encode_host_tell(&self.bridge_token, data) else {
             return false;
         };
+        self.enqueue(Outbound::Message(encoded))
+    }
+
+    pub(crate) fn set_zoom(&self, percent: u16) -> bool {
+        self.enqueue(Outbound::Zoom(percent.clamp(25, 500)))
+    }
+
+    fn enqueue(&self, command: Outbound) -> bool {
         if let Ok(mut queue) = self.outbound.lock() {
             if queue.len() >= MAX_OUTBOUND_QUEUE {
-                queue.pop_front();
+                return false;
             }
-            queue.push_back(encoded);
+            queue.push_back(command);
         } else {
             return false;
         }
@@ -235,6 +249,7 @@ pub(in crate::artifacts_live) fn open(
     document: String,
     bridge_token: String,
     zh: bool,
+    surface: Option<Surface>,
 ) -> Result<(WindowGuard, EventRx), &'static str> {
     protocol::validate_open_inputs(&document, &bridge_token)?;
 
@@ -260,6 +275,7 @@ pub(in crate::artifacts_live) fn open(
                 worker_stop,
                 worker_target,
                 worker_outbound,
+                surface,
             );
         })
         .map_err(|_| ERR_REQUEST_FAILED)?;
@@ -348,6 +364,7 @@ fn run_capture_session(
         Arc::new(Mutex::new(VecDeque::new())),
         viewport.width as i32,
         viewport.height as i32,
+        None,
     ));
     let stop_flag = AtomicBool::new(false);
 
@@ -475,16 +492,7 @@ fn run_capture_with_hwnd(
         Err(InitError::Failed(code)) => return Err(code),
     }
 
-    let doc_utf16 = to_wide_null(document);
-    scrub_string(document);
-    initial_nav_pending.set(true);
-    // SAFETY: `doc_utf16` is NUL-terminated UTF-16.
-    let nav_res = unsafe { webview.NavigateToString(PCWSTR(doc_utf16.as_ptr())) };
-    drop(doc_utf16);
-    if nav_res.is_err() {
-        initial_nav_pending.set(false);
-        return Err(ERR_REQUEST_FAILED);
-    }
+    state.navigate(&webview, document, &initial_nav_pending)?;
 
     match pump_until(deadline, stop_flag, &state, || initial_load_done.get()) {
         PumpOutcome::Done if initial_load_ok.get() => {}
@@ -539,7 +547,10 @@ struct WindowState {
     should_exit: Cell<bool>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
-    outbound: Arc<Mutex<VecDeque<String>>>,
+    outbound: Arc<Mutex<VecDeque<Outbound>>>,
+    surface: Option<Surface>,
+    shell: RefCell<Option<String>>,
+    ready: Cell<bool>,
     min_width: Cell<i32>,
     min_height: Cell<i32>,
 }
@@ -547,9 +558,10 @@ struct WindowState {
 impl WindowState {
     fn new(
         tx: EventTx,
-        outbound: Arc<Mutex<VecDeque<String>>>,
+        outbound: Arc<Mutex<VecDeque<Outbound>>>,
         min_width: i32,
         min_height: i32,
+        surface: Option<Surface>,
     ) -> Self {
         Self {
             tx,
@@ -558,9 +570,25 @@ impl WindowState {
             controller: RefCell::new(None),
             webview: RefCell::new(None),
             outbound,
+            surface,
+            shell: RefCell::new(None),
+            ready: Cell::new(false),
             min_width: Cell::new(min_width),
             min_height: Cell::new(min_height),
         }
+    }
+
+    fn navigate(
+        &self,
+        webview: &ICoreWebView2,
+        document: &mut String,
+        pending: &Cell<bool>,
+    ) -> Result<(), &'static str> {
+        // A one-shot memory stream also supports inlined assets above NavigateToString's limit.
+        self.shell.replace(Some(std::mem::take(document)));
+        pending.set(true);
+        let url = to_wide_null(SHELL_URL);
+        unsafe { webview.Navigate(PCWSTR(url.as_ptr())) }.map_err(|_| ERR_REQUEST_FAILED)
     }
 
     fn emit(&self, event: ArtifactFrameEvent) {
@@ -584,11 +612,22 @@ impl WindowState {
                 drained.push(msg);
             }
         }
-        for msg in drained {
-            let wide = to_wide_null(&msg);
-            // SAFETY: STA COM call on live `wv` with NUL-terminated JSON string.
-            unsafe {
-                let _ = wv.PostWebMessageAsJson(PCWSTR(wide.as_ptr()));
+        for command in drained {
+            let result = match command {
+                Outbound::Message(msg) => {
+                    let wide = to_wide_null(&msg);
+                    unsafe { wv.PostWebMessageAsJson(PCWSTR(wide.as_ptr())) }
+                }
+                Outbound::Zoom(percent) => {
+                    let Some(controller) = self.controller.borrow().clone() else {
+                        return;
+                    };
+                    unsafe { controller.SetZoomFactor(f64::from(percent) / 100.) }
+                }
+            };
+            if result.is_err() {
+                self.finish(ArtifactFrameEvent::Error(ERR_REQUEST_FAILED));
+                break;
             }
         }
     }
@@ -628,12 +667,19 @@ fn run_worker(
     tx: EventTx,
     stop_flag: Arc<AtomicBool>,
     target: Arc<Mutex<ShutdownTarget>>,
-    outbound: Arc<Mutex<VecDeque<String>>>,
+    outbound: Arc<Mutex<VecDeque<Outbound>>>,
+    surface: Option<Surface>,
 ) {
     let _notifier = ClosedNotifier {
         target: Arc::clone(&target),
     };
-    let state = Rc::new(WindowState::new(tx, outbound, MIN_WIDTH_PX, MIN_HEIGHT_PX));
+    let state = Rc::new(WindowState::new(
+        tx,
+        outbound,
+        MIN_WIDTH_PX,
+        MIN_HEIGHT_PX,
+        surface,
+    ));
 
     let mut dummy_msg = MSG::default();
     // SAFETY: Force creation of this thread's Win32 message queue.
@@ -693,7 +739,11 @@ fn run_webview_session(
         .tempdir()
         .map_err(|_| ERR_REQUEST_FAILED)?;
 
-    let hwnd = create_frame_window(title, zh)?;
+    let hwnd = if state.surface.is_some() {
+        create_hidden_capture_window(DEFAULT_WIDTH_PX, DEFAULT_HEIGHT_PX)?
+    } else {
+        create_frame_window(title, zh)?
+    };
     if let Ok(mut guard) = target.lock() {
         guard.hwnd = hwnd.0 as isize;
     }
@@ -769,6 +819,9 @@ fn run_with_hwnd(
     *state.controller.borrow_mut() = Some(controller.clone());
 
     harden_controller(&controller, hwnd)?;
+    if state.surface.is_some() {
+        inline_surface::install_focus_exit(&controller, hwnd)?;
+    }
     // SAFETY: `controller` is a valid STA-bound COM pointer.
     let webview = unsafe { controller.CoreWebView2() }.map_err(|_| ERR_OPERATION_RESTRICTED)?;
     *state.webview.borrow_mut() = Some(webview.clone());
@@ -784,7 +837,7 @@ fn run_with_hwnd(
         &webview,
         hwnd,
         token_copy,
-        true,
+        state.surface.is_none(),
         Rc::clone(&initial_nav_pending),
         Rc::clone(&initial_load_done),
         Rc::clone(&initial_load_ok),
@@ -802,18 +855,11 @@ fn run_with_hwnd(
         Err(InitError::Failed(code)) => return Err(code),
     }
 
-    let doc_utf16 = to_wide_null(document);
-    scrub_string(document);
-    initial_nav_pending.set(true);
-    // SAFETY: `doc_utf16` is NUL-terminated UTF-16.
-    let nav_res = unsafe { webview.NavigateToString(PCWSTR(doc_utf16.as_ptr())) };
-    drop(doc_utf16);
-    if nav_res.is_err() {
-        initial_nav_pending.set(false);
-        return Err(ERR_REQUEST_FAILED);
-    }
+    state.navigate(&webview, document, &initial_nav_pending)?;
 
-    match pump_until(deadline, stop_flag, &state, || initial_load_done.get()) {
+    match pump_until(deadline, stop_flag, &state, || {
+        initial_load_done.get() && (!initial_load_ok.get() || state.ready.get())
+    }) {
         PumpOutcome::Done => {
             if !initial_load_ok.get() {
                 return Err(ERR_REQUEST_FAILED);
@@ -824,8 +870,8 @@ fn run_with_hwnd(
     }
 
     state.flush_outbound();
-    pump_until_exit(stop_flag, &state);
-    Ok(())
+    let worker = state.surface.as_ref().map(|surface| surface.attach(hwnd));
+    pump_until_exit(stop_flag, &state, worker)
 }
 
 fn verify_webview2_runtime_available() -> Result<(), &'static str> {
@@ -1213,7 +1259,7 @@ fn install_security_guards(
             // WebView2 may mark a host Navigate call as user initiated. Only the
             // exact target armed by the host can consume this one-shot permit.
             let pending = nav_pending_for_start.replace(false);
-            let host_request = pending && uri.eq_ignore_ascii_case("about:blank");
+            let host_request = pending && uri == SHELL_URL;
             let allow = protocol::is_allowed_initial_top_navigation(
                 &uri,
                 pending,
@@ -1387,6 +1433,7 @@ fn install_security_guards(
         }
     }
     let env_for_res = env.clone();
+    let state_for_res = Rc::clone(&state);
     let web_res_handler = WebResourceRequestedEventHandler::create(Box::new(move |_wv, args| {
         if let Some(args) = args {
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
@@ -1400,6 +1447,29 @@ fn install_security_guards(
             }
             let uri = take_pwstr(uri_raw);
             let kind = map_resource_context(context);
+            if kind == WebResourceKind::Document
+                && uri == SHELL_URL
+                && let Some(mut shell) = state_for_res.shell.borrow_mut().take()
+            {
+                // SHCreateMemStream copies the bytes. Any second request falls through to 403.
+                let stream =
+                    unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(shell.as_bytes())) };
+                scrub_string(&mut shell);
+                if let Some(stream) = stream
+                    && let Ok(response) = unsafe {
+                        env_for_res.CreateWebResourceResponse(
+                            &stream,
+                            200,
+                            w!("OK"),
+                            w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer"),
+                        )
+                    }
+                    && unsafe { args.SetResponse(&response) }.is_ok()
+                {
+                    return Ok(());
+                }
+                state_for_res.finish(ArtifactFrameEvent::Error(ERR_REQUEST_FAILED));
+            }
             if !protocol::is_allowed_web_resource(&uri, kind) {
                 // SAFETY: Synthetic 403 empty response blocks network/file egress.
                 unsafe {
@@ -1550,6 +1620,7 @@ fn install_security_guards(
             Ok(ArtifactFrameEvent::Closed) => state_for_msg.finish(ArtifactFrameEvent::Closed),
             Ok(event) => {
                 if matches!(event, ArtifactFrameEvent::Live) {
+                    state_for_msg.ready.set(true);
                     state_for_msg.flush_outbound();
                 }
                 state_for_msg.emit(event);
@@ -1677,7 +1748,11 @@ fn pump_until(
     }
 }
 
-fn pump_until_exit(stop_flag: &AtomicBool, state: &WindowState) {
+fn pump_until_exit(
+    stop_flag: &AtomicBool,
+    state: &WindowState,
+    mut worker: Option<inline_surface::Worker>,
+) -> Result<(), &'static str> {
     loop {
         if drain_pending_messages(stop_flag, state) {
             break;
@@ -1685,10 +1760,14 @@ fn pump_until_exit(stop_flag: &AtomicBool, state: &WindowState) {
         if state.should_exit.get() || stop_flag.load(Ordering::Acquire) {
             break;
         }
+        if let Some(worker) = worker.as_mut() {
+            worker.sync(state.controller.borrow().as_ref())?;
+        }
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, 200, QS_ALLINPUT);
         }
     }
+    Ok(())
 }
 
 fn drain_pending_messages(stop_flag: &AtomicBool, state: &WindowState) -> bool {
@@ -1926,4 +2005,134 @@ fn scrub_string(s: &mut String) {
         }
     }
     s.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    fn receive(rx: &EventRx) -> ArtifactFrameEvent {
+        let deadline = Instant::now() + STARTUP_TIMEOUT + Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(event) => return event,
+                Err(async_channel::TryRecvError::Closed) => panic!("artifact channel closed"),
+                Err(async_channel::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for WebView2");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Windows WebView2"]
+    fn hidden_webview2_inline_artifact_large_page_and_modes() {
+        let token = "1".repeat(protocol::BRIDGE_TOKEN_LEN);
+        let doc = format!(
+            r#"<!doctype html><html><body><!--{}-->
+            <iframe sandbox="allow-scripts" srcdoc="<script>parent.postMessage('ready','*')</script>"></iframe>
+            <script>
+            const send=data=>chrome.webview.postMessage(JSON.stringify({{token:'{token}',data}}));
+            addEventListener('message',e=>{{ if(e.data==='ready')send({{t:'live'}}); }});
+            chrome.webview.addEventListener('message',e=>{{
+              if(e.data.token!=='{token}')return;
+              const mode=e.data.data.mode;
+              if(mode==='select')send({{t:'draft',dirty:true}});
+              if(mode==='comment')send({{t:'comment',body:'Hello',anchor:{{offset:4}}}});
+              if(mode===null)send({{t:'closed'}});
+            }});
+            </script></body></html>"#,
+            "x".repeat(3 * 1024 * 1024),
+        );
+        let (window, events) = open(
+            "Inline test".into(),
+            doc,
+            token,
+            false,
+            Some(Surface::default()),
+        )
+        .unwrap();
+        assert_eq!(receive(&events), ArtifactFrameEvent::Live);
+        assert!(window.set_zoom(125));
+        assert!(window.tell(&json!({"t":"mode", "mode":"select"})));
+        assert_eq!(receive(&events), ArtifactFrameEvent::Draft(true));
+        let hwnd = HWND(window.target.lock().unwrap().hwnd as _);
+        assert!(!hwnd.0.is_null());
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(window.tell(&json!({"t":"mode", "mode":"comment"})));
+        assert_eq!(
+            receive(&events),
+            ArtifactFrameEvent::Comment {
+                body: "Hello".into(),
+                anchor: json!({"offset": 4}),
+            }
+        );
+        assert!(window.tell(&json!({"t":"mode", "mode":null})));
+        assert_eq!(receive(&events), ArtifactFrameEvent::Closed);
+    }
+
+    #[test]
+    #[ignore = "requires Windows WebView2 and repository Node dependencies"]
+    fn hidden_webview2_artifact_interaction() {
+        // Use the actual TypeScript shell, CSP, sandbox and message ports. Neither the
+        // test page nor its driver sends any synthetic events to the native bridge.
+        let fixture = std::process::Command::new("node")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "preview/live-artifact-frame.test.mjs",
+                "--inline-browser-fixture",
+            ])
+            .output()
+            .expect("run the artifact shell builder");
+        assert!(fixture.status.success(), "artifact shell builder failed");
+        let mut data: Value = serde_json::from_slice(&fixture.stdout).expect("read the test shell");
+        let offset = data["offset"].as_u64().unwrap();
+        let (window, events) = open(
+            "Artifact test".into(),
+            data["document"].take().as_str().unwrap().to_owned(),
+            data["bridgeToken"].take().as_str().unwrap().to_owned(),
+            false,
+            Some(Surface::default()),
+        )
+        .unwrap();
+        assert_eq!(receive(&events), ArtifactFrameEvent::Live);
+        for mode in ["comment", "select"] {
+            if mode == "select" {
+                assert!(window.tell(&json!({"t":"mode", "mode":null})));
+            }
+            assert!(window.tell(&json!({"t":"mode","mode":mode})));
+            assert_eq!(
+                receive(&events),
+                ArtifactFrameEvent::Select {
+                    selection: json!({"tag":"h1", "text":"Old heading", "src":offset}),
+                }
+            );
+        }
+        assert_eq!(receive(&events), ArtifactFrameEvent::Draft(true));
+        let edit = ArtifactFrameEvent::EditElement {
+            path: "index.html".into(),
+            offset,
+            style: Value::Null,
+            text: Some("New heading".into()),
+        };
+        assert_eq!(receive(&events), edit);
+        assert!(window.tell(&json!({"t":"result","error":"Conflict"})));
+        assert_eq!(receive(&events), edit);
+        assert!(window.tell(&json!({"t":"result","error":null})));
+        assert_eq!(receive(&events), ArtifactFrameEvent::Draft(false));
+    }
+
+    #[test]
+    #[ignore = "requires Windows WebView2"]
+    fn hidden_webview2_artifact_thumbnail_accepts_large_page() {
+        let html = format!(
+            "<!doctype html><body style='background:#126b64'><!--{}--></body>",
+            "x".repeat(3 * 1024 * 1024),
+        );
+        let capture = capture_png(html, 640, 400, false).unwrap();
+        assert_eq!((capture.width, capture.height), (640, 400));
+    }
 }

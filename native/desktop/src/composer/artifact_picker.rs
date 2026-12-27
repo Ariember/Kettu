@@ -12,7 +12,7 @@ use gpui_component::{Sizable as _, input::Input};
 
 use super::{ATTACHMENT_LIMIT, Attachment, AttachmentKind, ComposerMenu, inset_ring};
 use crate::{
-    Pane, Workbench,
+    Workbench,
     artifacts_live::{ArtifactSummary, LiveKind},
     ui::{Theme, col, icon, row},
 };
@@ -260,7 +260,7 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn attach_live_artifact(
+    pub(crate) fn attach_live_artifact(
         &mut self,
         artifact_id: &str,
         window: &mut Window,
@@ -338,14 +338,13 @@ impl Workbench {
     pub(super) fn open_attached_live_artifact(
         &mut self,
         artifact_id: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none() || !is_valid_artifact_id(&artifact_id) {
             return;
         }
-        self.open_live_artifact(artifact_id, cx);
-        self.show_pane(Some(Pane::Artifacts), cx);
-        cx.notify();
+        self.open_live_artifact_from_panel(artifact_id, window, cx);
     }
 
     pub(super) fn render_artifact_picker_popover(
@@ -628,6 +627,7 @@ mod tests {
             project_name: None,
             session_id: None,
             session_title: None,
+            agent_id: None,
             version: 2,
             size: 100,
             updated_at: 10,

@@ -7,6 +7,8 @@ use std::{
 
 use crate::{Page, Pane, Workbench};
 
+#[cfg(all(test, windows))]
+mod artifacts;
 mod browser;
 mod completions;
 mod controls;

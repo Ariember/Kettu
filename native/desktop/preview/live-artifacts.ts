@@ -51,7 +51,8 @@ import {
 } from '@shared/artifact-project-file'
 import { CONTENT_CAPABILITY } from '@shared/artifact-runtime/content'
 import { snippet, SNIPPET_CHARS, type PreviewStyle } from '@shared/artifact-runtime/page-messages'
-import { diagramPreview } from './live-artifact-diagram'
+import { parseDiagram } from '@shared/diagram/format'
+import { diagramCover, diagramPreview } from './live-artifact-diagram'
 import { CONTENT_ENTRIES, isArtifactTypeName } from '@shared/artifact-types'
 import { CANVAS_FILE, CanvasError, parseCanvasOps, type CanvasOp } from '@shared/canvas-doc'
 import type { Deck, Slide } from '@shared/artifact-slides'
@@ -315,6 +316,7 @@ const IMAGE_KEYS = new Set(['action', 'id', 'version', 'path'])
 const OPEN_FRAME_KEYS = new Set([
   'action',
   'id',
+  'inline',
   'version',
   'path',
   'theme',
@@ -512,6 +514,7 @@ export type WireArtifactContent =
   | {
       kind: 'diagram'
       pages: { name: string; light: string; dark: string; width: number; height: number }[]
+      rawJson?: string
     }
   | {
       kind: 'document'
@@ -726,6 +729,7 @@ type ParsedRequest =
   | {
       action: 'openFrame'
       id: string
+      inline?: boolean
       version?: number
       path?: string
       theme: ArtifactFrameThemeMode
@@ -2027,6 +2031,10 @@ export class ArtifactsService {
       }
       case 'openFrame': {
         checkAllowedKeys(data, OPEN_FRAME_KEYS)
+        const inline = ownField(data, 'inline')
+        if (inline !== undefined && typeof inline !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
         const id = parseArtifactId(ownField(data, 'id'))
         const rawVersion = ownField(data, 'version')
         const version = rawVersion === undefined ? undefined : parseVersionParam(rawVersion)
@@ -2065,6 +2073,7 @@ export class ArtifactsService {
         return {
           action: 'openFrame',
           id,
+          ...(inline !== undefined ? { inline } : {}),
           version,
           path,
           theme: rawTheme,
@@ -2444,7 +2453,7 @@ export class ArtifactsService {
         return { kind: 'tooLarge', size: file.bytes.byteLength, maxBytes: MAX_STRUCTURED_BYTES }
       }
       if (typeName === 'diagram') {
-        return diagramPreview(decodeUtf8(file.bytes), MAX_STRUCTURED_BYTES)
+        return diagramPreview(decodeUtf8(file.bytes), MAX_STRUCTURED_BYTES, MAX_PREVIEW_CHARS)
       }
       return extractSheetContent(decodeUtf8(file.bytes))
     }
@@ -3291,8 +3300,11 @@ export class ArtifactsService {
     deletedTruncated: boolean
   }> {
     const summary = await this.resolveOwned(id, 'active')
-    if (summary.kind !== 'document' && summary.kind !== 'slides' && summary.kind !== 'sheet') {
+    if (!isArtifactTypeName(summary.kind)) {
       throw new PreviewError('operation_restricted')
+    }
+    if (summary.kind === 'diagram' && 'problems' in parseDiagram(text)) {
+      throw new PreviewError('invalid_entry')
     }
     const reqId = `gpui-${this.runtimeSeq++}`
     const answer = await this.dispatchRuntime(id, {
@@ -3303,7 +3315,7 @@ export class ArtifactsService {
       op: 'write',
       args: { baseVersion, text },
     })
-    if (!('ok' in answer)) {
+    if (!('ok' in answer) || answer.id !== reqId) {
       throw new PreviewError('request_failed')
     }
     if (!answer.ok) {
@@ -3324,7 +3336,14 @@ export class ArtifactsService {
           throw new PreviewError('request_failed')
       }
     }
-    const nextVersion = posInt(isRecord(answer.value) ? answer.value.version : 0)
+    const nextVersion = isRecord(answer.value) ? answer.value.version : null
+    if (
+      typeof nextVersion !== 'number' ||
+      !Number.isSafeInteger(nextVersion) ||
+      nextVersion <= baseVersion
+    ) {
+      throw new PreviewError('request_failed')
+    }
     const lists = await this.fetchLists()
     const read = await this.readArtifact(id, nextVersion, true)
     return { action: 'writeContent', id, version: nextVersion, detail: read.detail, ...lists }
@@ -3792,6 +3811,7 @@ export class ArtifactsService {
           req.theme,
           req.locale,
           req.legacyPage ?? null,
+          req.inline === true,
         )
       case 'readFile':
         return this.readArtifactFileBase64(req.id, req.version, req.path)
@@ -3948,6 +3968,7 @@ export class ArtifactsService {
     let targetPath = requestedPath
     let pageWidth = requestedWidth ?? DEFAULT_CAPTURE_WIDTH
     let pageHeight = requestedHeight ?? DEFAULT_CAPTURE_HEIGHT
+    let diagramHtml: string | undefined
 
     if (kind === 'document') {
       targetPath = CONTENT_ENTRIES.document
@@ -3957,6 +3978,28 @@ export class ArtifactsService {
       pageHeight = requestedHeight ?? 720
     } else if (kind === 'sheet') {
       targetPath = CONTENT_ENTRIES.sheet
+    } else if (summary.kind === 'diagram' && !requestedPath) {
+      targetPath = CONTENT_ENTRIES.diagram
+      const entry = fileMap.get(targetPath)
+      if (!entry) throw new PreviewError('not_found')
+      if (entry.size > MAX_STRUCTURED_BYTES) throw new PreviewError('text_too_long')
+      const file = await fetchFile(targetPath)
+      if (!file) throw new PreviewError('not_found')
+      if (file.bytes.byteLength > MAX_STRUCTURED_BYTES) throw new PreviewError('text_too_long')
+      const page = await diagramCover(
+        new TextDecoder().decode(file.bytes),
+        theme,
+        MAX_STRUCTURED_BYTES,
+      )
+      if (!page) throw new PreviewError('invalid_entry')
+      // Use the same escaped drawing as the reader, isolated in an image.
+      const svg = encodeFileDataUrl(Buffer.from(page), 'image/svg+xml')
+      diagramHtml = [
+        '<!doctype html><style>body{margin:0;color-scheme:',
+        theme,
+        ';background:Canvas}img{width:100vw;height:100vh;object-fit:contain}</style>',
+        `<img src="${svg}">`,
+      ].join('')
     } else if (kind === 'canvas') {
       const canvasOv = await readCanvasOverview(
         this.ctx.port,
@@ -3996,7 +4039,7 @@ export class ArtifactsService {
       targetPath = files.has(ARTIFACT_ENTRY) ? ARTIFACT_ENTRY : (firstHtml ?? ARTIFACT_ENTRY)
     }
 
-    const sourceText = await readText(targetPath)
+    const sourceText = diagramHtml ?? (await readText(targetPath))
     if (sourceText === null) throw new PreviewError('not_found')
 
     const document = await buildArtifactCaptureDocument({
@@ -4031,6 +4074,7 @@ export class ArtifactsService {
     theme: ArtifactFrameThemeMode,
     locale: ArtifactFrameLocale,
     legacyPage: { group: number; index: number } | null,
+    inline: boolean,
   ): Promise<BuiltArtifactFrameWindow & { action: 'openFrame'; title: string }> {
     const summary = await this.resolveOwned(id, 'any')
     let rawContent: unknown
@@ -4153,7 +4197,8 @@ export class ArtifactsService {
 
     const frameThreads: ArtifactFramePin[] = []
     try {
-      const rawComments = await this.ctx.port.request('artifacts.comments', { id })
+      // GPUI already owns the inline inspector and sends the current pin positions on ready.
+      const rawComments = inline ? null : await this.ctx.port.request('artifacts.comments', { id })
       if (Array.isArray(rawComments)) {
         let pinNum = 0
         for (const rawThread of rawComments as CommentThread[]) {
@@ -4185,6 +4230,7 @@ export class ArtifactsService {
 
     const built = await buildArtifactFrameWindow({
       artifactId: id,
+      inline,
       title: summary.title,
       kind,
       version: actualVersion,

@@ -8,7 +8,7 @@ use crate::{
     ui::{col, icon, row},
 };
 
-use super::notice_banner;
+use super::{notice_banner, viewer::menu_row};
 
 impl Workbench {
     pub(super) fn render_live_export_actions(
@@ -45,17 +45,17 @@ impl Workbench {
             .map(str::to_owned);
         let any_busy = busy_format.is_some() || self.live_export.is_busy();
 
-        let mut bar = row().w_full().min_w_0().flex_wrap().gap(px(6.0));
+        let mut bar = col().w_full().min_w_0().gap(px(2.));
         if is_doc {
             bar = bar.child(
-                action_btn(
+                menu_row(
                     "live-art-copy-md",
-                    Some("Copy01Icon"),
+                    "Copy01Icon",
                     t.tr("Copy Markdown", "复制 Markdown"),
-                    false,
                     t,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_artifacts.viewer.menu = None;
                     this.copy_live_document_markdown(cx);
                 })),
             );
@@ -68,17 +68,14 @@ impl Workbench {
                 fmt.button_label(t)
             };
             bar = bar.child(
-                action_btn(
-                    ("live-art-export", idx),
-                    Some("Download04Icon"),
-                    label,
-                    false,
-                    t,
-                )
-                .when(any_busy, |el| el.opacity(0.55))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_live_artifact_export(fmt, cx);
-                })),
+                menu_row(format!("live-art-export-{idx}"), "Download04Icon", label, t)
+                    .when(any_busy, |el| el.opacity(0.55))
+                    .when(!any_busy, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_artifacts.viewer.menu = None;
+                            this.request_live_artifact_export(fmt, cx);
+                        }))
+                    }),
             );
         }
 
@@ -91,17 +88,14 @@ impl Workbench {
             };
             let glyph = crate::export::plugin_export_icon_glyph(entry.icon.as_deref());
             bar = bar.child(
-                action_btn(
-                    ("live-art-plugin-export", pidx),
-                    Some(glyph),
-                    label,
-                    false,
-                    t,
-                )
-                .when(any_busy, |el| el.opacity(0.55))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.request_live_artifact_plugin_export(entry.clone(), window, cx);
-                })),
+                menu_row(format!("live-art-plugin-export-{pidx}"), glyph, label, t)
+                    .when(any_busy, |el| el.opacity(0.55))
+                    .when(!any_busy, |el| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            this.live_artifacts.viewer.menu = None;
+                            this.request_live_artifact_plugin_export(entry.clone(), window, cx);
+                        }))
+                    }),
             );
         }
 

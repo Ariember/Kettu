@@ -1,4 +1,6 @@
 //! Exercise GPUI's event dispatch without a native window or a service process.
+mod artifact_gallery;
+mod artifacts;
 mod composer;
 mod header;
 mod layout;

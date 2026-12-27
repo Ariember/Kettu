@@ -4188,7 +4188,11 @@ impl Workbench {
                                     } else if is_host_held {
                                         this.inspect_composer_attachment(id, window, cx);
                                     } else if let Some(ref artifact_id) = live_artifact_id {
-                                        this.open_attached_live_artifact(artifact_id.clone(), cx);
+                                        this.open_attached_live_artifact(
+                                            artifact_id.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     } else if is_artifact {
                                         this.show_pane(Some(Pane::Deck), cx);
                                     } else {

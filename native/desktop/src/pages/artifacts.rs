@@ -1,6 +1,8 @@
 mod live;
 mod motion;
 
+pub(crate) use live::GalleryState;
+
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
@@ -64,13 +66,7 @@ impl ArtifactKind {
     }
 
     fn label(self, t: Theme) -> &'static str {
-        match self {
-            Self::Document => t.tr("Document", "文档"),
-            Self::Slides => t.tr("Slide deck", "幻灯片"),
-            Self::Sheet => t.tr("Spreadsheet", "表格"),
-            Self::Web => t.tr("Web page", "网页"),
-            Self::Canvas => t.tr("Canvas", "画布"),
-        }
+        LiveKind::from(self).ask_label(t)
     }
 
     fn tab_label(self, t: Theme) -> &'static str {
@@ -84,10 +80,30 @@ impl ArtifactKind {
     }
 
     fn hint(self, t: Theme) -> &'static str {
+        LiveKind::from(self).ask_hint(t)
+    }
+
+    fn colors(self, t: Theme) -> (Hsla, Hsla) {
+        LiveKind::from(self).colors(t)
+    }
+}
+
+impl LiveKind {
+    fn ask_label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Slides => t.tr("Slide deck", "幻灯片"),
+            Self::Sheet => t.tr("Spreadsheet", "表格"),
+            Self::Web => t.tr("Web page", "网页"),
+            _ => self.label(t),
+        }
+    }
+
+    fn ask_hint(self, t: Theme) -> &'static str {
         match self {
             Self::Document => t.tr("A write-up, spec or notes", "一份说明、规格或笔记"),
             Self::Slides => t.tr("Slides to present or share", "用来讲解或分享的幻灯片"),
             Self::Sheet => t.tr("A table of numbers, with formulas", "带公式的数字表格"),
+            Self::Diagram => t.tr("A flow or how parts connect", "流程，或各部分怎么连起来"),
             Self::Web => t.tr("A page that opens in a browser", "在浏览器里打开的页面"),
             Self::Canvas => t.tr("Screens and flows side by side", "并排摆放的界面和流程"),
         }
@@ -98,6 +114,7 @@ impl ArtifactKind {
             Self::Document => t.tr("Make a document artifact: ", "做一份文档 artifact："),
             Self::Slides => t.tr("Make a slide deck artifact: ", "做一份幻灯片 artifact："),
             Self::Sheet => t.tr("Make a spreadsheet artifact: ", "做一份表格 artifact："),
+            Self::Diagram => t.tr("Make a diagram artifact: ", "画一张图 artifact："),
             Self::Web => t.tr("Make a web page artifact: ", "做一个网页 artifact："),
             Self::Canvas => t.tr(
                 "Make a canvas artifact with several pages: ",
@@ -110,10 +127,6 @@ impl ArtifactKind {
         } else {
             format!("{written}\n\n{line}")
         }
-    }
-
-    fn colors(self, t: Theme) -> (Hsla, Hsla) {
-        LiveKind::from(self).colors(t)
     }
 }
 
@@ -290,12 +303,15 @@ impl ArtifactsState {
 }
 
 impl Workbench {
-    fn ask_for_artifact(
+    pub(crate) fn ask_for_live_artifact(
         &mut self,
-        kind: ArtifactKind,
+        kind: LiveKind,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.live.is_some() && self.artifact_navigation_blocked(cx) {
+            return;
+        }
         let t = self.theme;
         if self.composer.is_composing(cx) {
             self.notice(t.tr("Finish composing first.", "请先完成输入法组字。"), cx);
@@ -303,10 +319,26 @@ impl Workbench {
         }
         // The new session may already have a draft of its own. Read it
         // after switching so the originating conversation stays untouched.
-        let project = self.sessions.get(self.active).map(|s| s.project.clone());
+        let project = if self.live.is_none() {
+            self.sessions.get(self.active).map(|s| s.project.clone())
+        } else if let Some(detail) = &self.live_artifacts.detail {
+            detail.summary.project.clone()
+        } else if self.live_artifacts.gallery.no_project {
+            None
+        } else {
+            self.live_artifacts
+                .project_filter
+                .clone()
+                .or_else(|| self.new_session_shortcut_project())
+        };
         self.new_session(project, window, cx);
+        if self.page != crate::Page::Chat {
+            return;
+        }
         let draft = kind.with_ask_line(&self.composer.value(cx), t);
-        if self.host.is_some() && draft.encode_utf16().count() > crate::host::MAX_PROMPT_UNITS {
+        if (self.host.is_some() || self.live.is_some())
+            && draft.encode_utf16().count() > crate::host::MAX_PROMPT_UNITS
+        {
             self.notice(crate::host::draft_limit_notice(t), cx);
             return;
         }
@@ -394,6 +426,9 @@ impl Workbench {
         if input.read(cx).is_composing() {
             return false;
         }
+        if self.live.is_some() {
+            self.live_artifacts.gallery.show_header();
+        }
         input.update(cx, |field, cx| {
             field.focus(window, cx);
             field.select_all(window, cx);
@@ -406,12 +441,28 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> bool {
+        if self.live.is_some() {
+            if self.live_artifacts.selected_id.is_some() {
+                return self.artifact_viewer_escape(cx);
+            }
+            if self.live_artifacts.gallery.close_menu() {
+                cx.notify();
+                return true;
+            }
+        }
         let Some(input) = self.artifact_library_search().cloned() else {
             return false;
         };
         let field = input.read(cx);
         if field.is_composing() {
             return false;
+        }
+        if self.live.is_some()
+            && !field.focus_handle(cx).is_focused(window)
+            && self.live_artifacts.gallery.exit_selection()
+        {
+            cx.notify();
+            return true;
         }
         if self.live.is_none()
             && self.pages.artifacts.select_mode
@@ -711,7 +762,7 @@ impl Workbench {
                                     .shadow(artifact_card_shadow(t, true))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.ask_for_artifact(kind, window, cx);
+                                this.ask_for_live_artifact(kind.into(), window, cx);
                             }))
                             .child(
                                 col()
@@ -884,7 +935,7 @@ impl Workbench {
                     .cursor_pointer()
                     .hover(|s| s.bg(t.c("bg-hover")).border_color(t.c("border-default")))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.ask_for_artifact(kind, window, cx);
+                        this.ask_for_live_artifact(kind.into(), window, cx);
                     }))
                     .child(
                         row()
@@ -1971,7 +2022,14 @@ fn canvas_sketch(diagram: bool, t: Theme) -> Div {
         .child(wire)
 }
 
-fn render_kind_sketch(kind: LiveKind, title: SharedString, width: f32, lift: f32, t: Theme) -> Div {
+fn render_kind_sketch(
+    kind: LiveKind,
+    title: SharedString,
+    width: f32,
+    lift: f32,
+    t: Theme,
+    thumbnail: Option<Div>,
+) -> Div {
     let (page_w, page_h) = sketch_page_size(width);
     let height = page_h + 2. * PAGE_INSET;
     let sketch = match kind {
@@ -2019,6 +2077,7 @@ fn render_kind_sketch(kind: LiveKind, title: SharedString, width: f32, lift: f32
                     s.shadow(artifact_page_lift_shadow(t))
                 })
                 .child(sketch)
+                .children(thumbnail)
                 .into_any_element(),
         })
 }
@@ -2051,10 +2110,12 @@ mod tests {
         ] {
             let t = Theme { zh, ..THEME };
             let words: serde_json::Value = serde_json::from_str(locale).unwrap();
-            for (kind, key) in ArtifactKind::ALL
+            for (kind, key) in LiveKind::ALL
                 .into_iter()
-                .zip(["document", "slides", "sheet", "web", "canvas"])
+                .zip(["document", "slides", "sheet", "diagram", "web", "canvas"])
             {
+                assert_eq!(kind.ask_label(t), words["page"]["askKinds"][key]["name"]);
+                assert_eq!(kind.ask_hint(t), words["page"]["askKinds"][key]["line"]);
                 let line = words["page"]["askLine"][key].as_str().unwrap();
                 assert_eq!(kind.with_ask_line(" \n", t), line);
                 assert_eq!(

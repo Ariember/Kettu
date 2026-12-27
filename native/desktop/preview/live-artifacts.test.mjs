@@ -54,6 +54,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let ignoreStopSyncMutation = false
   let docOmitImages = false
   let docImageBytesOverride
+  const diagramSources = new Map()
   const savedProjectFiles = new Set(['docs/existing.md'])
   function makePng(width, height, animated = false) {
     const parts = [
@@ -521,6 +522,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               return { type: 'application/json', bytes: toBuffer(JSON.stringify(deck)) }
             }
             if (params.id === DIAGRAM_ID && params.path === 'diagram.json') {
+              const source = diagramSources.get(params.version)
+              if (source !== undefined) return { type: 'application/json', bytes: toBuffer(source) }
               const pages = ['Start', 'Finish'].map((name, i) => ({
                 id: 'p' + i,
                 name,
@@ -943,6 +946,17 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             if (msg?.cap === 'content' && msg?.op === 'write') {
               const item = activeItems.get(params.artifactId)
               if (!item) throw new Error('missing')
+              if (params.artifactId === DIAGRAM_ID) {
+                if (msg.args.baseVersion !== item.version) {
+                  return {
+                    v: 1,
+                    id: msg.id,
+                    ok: false,
+                    error: { code: 'conflict', message: SECRET },
+                  }
+                }
+                diagramSources.set(item.version + 1, msg.args.text)
+              }
               item.version += 1
               return { v: 1, id: msg.id, ok: true, value: { version: item.version } }
             }
@@ -1401,6 +1415,31 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.match(start.light, /A &lt; B &amp; C/)
   assert.notEqual(start.dark, start.light)
   assert.match(finish.light, /^<svg [^>]+width="2048"/)
+  // Gallery previews read only the requested version and never mark cards as opened.
+  calls.length = 0
+  for (const theme of ['light', 'dark']) {
+    const preview = assertClean(
+      await service.handle(0, 904, {
+        action: 'prepareCapture',
+        id: DIAGRAM_ID,
+        version: 1,
+        theme,
+        locale: 'zh',
+        width: 1280,
+        height: 800,
+      }),
+    )
+    assert.equal(preview.path, 'diagram.json')
+    assert.equal(preview.version, 1)
+    assert.deepEqual([preview.width, preview.height], [1280, 800])
+    assert.match(preview.document, /Content-Security-Policy/)
+    const firstPage = globalThis.Buffer.from(start[theme]).toString('base64')
+    assert.ok(preview.document.includes(`data:image/svg+xml;base64,${firstPage}`))
+  }
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['artifacts.read', 'artifacts.file', 'artifacts.read', 'artifacts.file'],
+  )
   for (const format of ['svg', 'mmd']) {
     const request = { action: 'export', id: DIAGRAM_ID, version: 1, format, sheet: 1 }
     const exported = assertClean(await service.handle(0, 902, request))
@@ -1410,6 +1449,35 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       code: 'invalid_request',
     })
   }
+  // Keep the complete diagram when only a single label changes. A stale edit must not win.
+  const source = JSON.parse(diagram.detail.content.rawJson)
+  source.pages[0].nodes[0].text = 'Renamed node'
+  const change = {
+    action: 'writeContent',
+    id: DIAGRAM_ID,
+    baseVersion: 1,
+    text: JSON.stringify(source),
+  }
+  calls.length = 0
+  await assert.rejects(() => service.handle(0, 905, { ...change, text: '{"pages":[]}' }), {
+    code: 'invalid_entry',
+  })
+  await assert.rejects(() => service.handle(0, 906, { ...change, id: WEB_ID }), {
+    code: 'operation_restricted',
+  })
+  assert.equal(calls.length, 0)
+  const changed = assertClean(await service.handle(0, 907, change))
+  assert.equal(changed.version, 2)
+  assert.deepEqual(JSON.parse(changed.detail.content.rawJson), source)
+  assert.match(changed.detail.content.pages[0].light, /Renamed node/)
+  assert.deepEqual(changed.detail.content.pages[1], finish)
+  await assert.rejects(() => service.handle(0, 908, change), { code: 'conflict' })
+  assert.equal(activeItems.get(DIAGRAM_ID).version, 2)
+  diagramSources.set(2, change.text + ' '.repeat(64_000))
+  const largeDiagram = assertClean(await service.handle(0, 909, { action: 'read', id: DIAGRAM_ID }))
+  assert.equal(largeDiagram.detail.content.kind, 'diagram')
+  assert.equal(largeDiagram.detail.content.rawJson, undefined)
+  diagramSources.set(2, change.text)
   const sheetRead = assertClean(await service.handle(0, 9, { action: 'read', id: SHEET_ID }))
   assert.equal(sheetRead.detail.content.kind, 'sheet')
   assert.equal(sheetRead.detail.content.sheets[0].name, 'Summary')

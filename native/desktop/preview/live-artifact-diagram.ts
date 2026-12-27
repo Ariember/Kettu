@@ -14,7 +14,11 @@ function previewSvg({ svg, width, height }: DiagramSvg): string {
   return svg.replace(/width="\d+" height="\d+"/, 'width="' + w + '" height="' + h + '"')
 }
 
-export async function diagramPreview(text: string, maxBytes: number): Promise<WireArtifactContent> {
+export async function diagramPreview(
+  text: string,
+  maxBytes: number,
+  maxSourceChars: number,
+): Promise<WireArtifactContent> {
   const parsed = parseDiagram(text)
   if ('problems' in parsed) return { kind: 'empty', reason: 'invalid_content' }
   const pages = []
@@ -35,5 +39,23 @@ export async function diagramPreview(text: string, maxBytes: number): Promise<Wi
     if (size > maxBytes) return { kind: 'tooLarge', size, maxBytes }
     pages.push(preview)
   }
-  return { kind: 'diagram', pages }
+  // The source is optional. A partial or oversized editor draft must never
+  // replace the complete file, or crowd the rendered pages out of the response.
+  const editable =
+    text.length <= maxSourceChars && size + Buffer.byteLength(JSON.stringify(text)) <= maxBytes
+  return { kind: 'diagram', pages, ...(editable ? { rawJson: text } : {}) }
+}
+
+export async function diagramCover(
+  text: string,
+  theme: 'light' | 'dark',
+  maxBytes: number,
+): Promise<string | null> {
+  const parsed = parseDiagram(text)
+  const page = 'diagram' in parsed ? parsed.diagram.pages[0] : null
+  if (!page) return null
+  await setImmediate()
+  const palette = theme === 'dark' ? DARK_PALETTE : LIGHT_PALETTE
+  const svg = previewSvg(diagramSvg(page, palette, drawPage(page)))
+  return Buffer.byteLength(svg) <= maxBytes ? svg : null
 }

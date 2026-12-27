@@ -13,10 +13,12 @@ use webview2_com::{
     },
     MoveFocusRequestedEventHandler,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_F6};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, VK_F6};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
+    Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+    },
     UI::WindowsAndMessaging::*,
 };
 
@@ -81,6 +83,41 @@ struct Placement {
     parent: isize,
     rect: [i32; 4],
     clip: [i32; 4],
+    overlays: [Option<Cutout>; 4],
+    disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cutout {
+    rect: [i32; 4],
+    diameter: i32,
+}
+
+impl Placement {
+    fn exclude(&mut self, bounds: Bounds<Pixels>, radius: f32, scale: f32, modal: bool) {
+        let [x, y, ..] = self.rect;
+        let physical = |p: Pixels| (f32::from(p) * scale).round() as i32;
+        let rect = [
+            physical(bounds.left()) - x,
+            physical(bounds.top()) - y,
+            physical(bounds.right()) - x,
+            physical(bounds.bottom()) - y,
+        ];
+        self.disabled |= modal;
+        if rect[2] <= self.clip[0]
+            || rect[3] <= self.clip[1]
+            || rect[0] >= self.clip[2]
+            || rect[1] >= self.clip[3]
+        {
+            return;
+        }
+        if let Some(slot) = self.overlays.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(Cutout {
+                rect,
+                diameter: (2. * radius * scale).round() as i32,
+            });
+        }
+    }
 }
 
 fn placement(
@@ -104,6 +141,8 @@ fn placement(
         parent,
         rect: [x, y, w, h],
         clip,
+        overlays: [None; 4],
+        disabled: false,
     })
 }
 
@@ -139,6 +178,29 @@ thread_local! {
 }
 
 impl Surface {
+    // A child HWND paints above GPUI. Punch out the actual painted bounds of
+    // floating controls on this surface only, without resizing the document.
+    pub(crate) fn overlay(self, radius: f32, modal: bool) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let surface = Arc::downgrade(&self.0);
+                SLOTS.with_borrow_mut(|slots| {
+                    if let Some(placement) = slots
+                        .iter_mut()
+                        .find(|slot| slot.surface.ptr_eq(&surface))
+                        .and_then(|slot| slot.painted.as_mut())
+                    {
+                        placement.exclude(bounds, radius, window.scale_factor(), modal);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
     pub(crate) fn element(self, t: crate::ui::Theme) -> impl IntoElement {
         let focus = self.clone();
         gpui::div()
@@ -314,9 +376,26 @@ impl Worker {
             if region.is_invalid() {
                 return Err("request_failed");
             }
+            for cut in p.overlays.iter().flatten() {
+                let [l, t, r, b] = cut.rect;
+                let hole = CreateRoundRectRgn(l, t, r + 1, b + 1, cut.diameter, cut.diameter);
+                if hole.is_invalid() {
+                    let _ = DeleteObject(region.into());
+                    return Err("request_failed");
+                }
+                let combined = CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
+                let _ = DeleteObject(hole.into());
+                if combined.0 == 0 {
+                    let _ = DeleteObject(region.into());
+                    return Err("request_failed");
+                }
+            }
             if SetWindowRgn(hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
                 return Err("request_failed");
+            }
+            if self.applied.is_none_or(|prev| prev.disabled != p.disabled) {
+                let _ = EnableWindow(hwnd, !p.disabled);
             }
             let [x, y, w, h] = p.rect;
             SetWindowPos(
@@ -342,7 +421,14 @@ mod tests {
 
     #[test]
     fn placement_parents_resizes_and_hides_an_actual_child_window() {
-        use windows::{Win32::Foundation::RECT, core::w};
+        use windows::{
+            Win32::{
+                Foundation::RECT,
+                Graphics::Gdi::{GetWindowRgn, PtInRegion},
+                UI::Input::KeyboardAndMouse::IsWindowEnabled,
+            },
+            core::w,
+        };
         // Both windows are owned by this test thread. The parent stays hidden.
         unsafe {
             let create = || {
@@ -370,6 +456,8 @@ mod tests {
                 parent: parent.0 as isize,
                 rect: [24, -16, 400, 240],
                 clip: [0, 16, 400, 240],
+                overlays: [None; 4],
+                disabled: false,
             };
             worker.position(Some(pos)).unwrap();
             assert_eq!(GetParent(child).unwrap(), parent);
@@ -380,11 +468,60 @@ mod tests {
             let mut bounds = RECT::default();
             GetClientRect(child, &mut bounds).unwrap();
             assert_eq!((bounds.right, bounds.bottom), (320, 240));
+            pos.exclude(
+                Bounds::new(point(px(64.), px(32.)), size(px(100.), px(60.))),
+                12.,
+                1.,
+                true,
+            );
+            worker.position(Some(pos)).unwrap();
+            let region = CreateRectRgn(0, 0, 0, 0);
+            assert!(!region.is_invalid());
+            assert_ne!(GetWindowRgn(child, region).0, 0);
+            assert!(!IsWindowEnabled(child).as_bool());
+            assert!(!PtInRegion(region, 84, 78).as_bool());
+            assert!(PtInRegion(region, 40, 48).as_bool());
+            assert!(!PtInRegion(region, 40, 8).as_bool());
+            pos.overlays = [None; 4];
+            pos.disabled = false;
+            worker.position(Some(pos)).unwrap();
+            assert_ne!(GetWindowRgn(child, region).0, 0);
+            assert!(IsWindowEnabled(child).as_bool());
+            assert!(PtInRegion(region, 84, 78).as_bool());
+            assert!(DeleteObject(region.into()).as_bool());
             worker.position(None).unwrap();
             assert_eq!(GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
             drop(worker);
             DestroyWindow(parent).unwrap();
         }
+    }
+
+    #[test]
+    fn popovers_use_frame_relative_device_pixels_and_block_input_only_when_modal() {
+        let frame = Bounds::new(point(px(60.), px(40.)), size(px(400.), px(300.)));
+        let mut p = placement(7, frame, frame, 1.5).unwrap();
+        p.exclude(
+            Bounds::new(point(px(80.), px(240.)), size(px(100.), px(48.))),
+            10.,
+            1.5,
+            false,
+        );
+        assert_eq!(
+            p.overlays[0],
+            Some(Cutout {
+                rect: [30, 300, 180, 372],
+                diameter: 30
+            })
+        );
+        assert!(!p.disabled);
+        p.exclude(
+            Bounds::new(point(px(0.), px(0.)), size(px(44.), px(32.))),
+            8.,
+            1.5,
+            true,
+        );
+        assert!(p.overlays[1].is_none());
+        assert!(p.disabled);
     }
 
     #[test]

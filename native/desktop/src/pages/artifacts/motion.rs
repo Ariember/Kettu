@@ -105,6 +105,17 @@ impl Grid {
         title: impl Into<SharedString>,
         width: f32,
     ) -> Div {
+        self.sketch_with_thumbnail(id, kind, title, width, None)
+    }
+
+    pub(super) fn sketch_with_thumbnail(
+        &self,
+        id: &str,
+        kind: LiveKind,
+        title: impl Into<SharedString>,
+        width: f32,
+        thumbnail: Option<Div>,
+    ) -> Div {
         let t = self.t;
         let hovered = self.state.hovered.borrow().as_deref() == Some(id) && !t.reduce_motion;
         let title = title.into();
@@ -134,8 +145,8 @@ impl Grid {
                             (lift, tween)
                         })
                     });
-                    let mut page =
-                        render_kind_sketch(kind, title, width, lift, t).into_any_element();
+                    let mut page = render_kind_sketch(kind, title, width, lift, t, thumbnail)
+                        .into_any_element();
                     page.layout_as_root(size(px(width).into(), px(height).into()), window, cx);
                     page.prepaint_at(bounds.origin, window, cx);
                     Some(page)

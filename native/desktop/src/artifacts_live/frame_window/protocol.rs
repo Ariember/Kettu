@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 
 pub(crate) const BRIDGE_TOKEN_LEN: usize = 64;
+pub(crate) const SHELL_URL: &str = "https://kettu-artifact.invalid/shell";
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const MAX_WEB_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_LOG_CHARS: usize = 1_000;
@@ -41,9 +42,20 @@ pub(crate) enum WebResourceKind {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FramePosition {
+    Slide(usize),
+    Sheet(usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ArtifactFrameEvent {
     Live,
+    Draft(bool),
+    Position {
+        position: FramePosition,
+        revision: u32,
+    },
     Select {
         selection: Value,
     },
@@ -122,7 +134,7 @@ pub(crate) fn validate_open_inputs(document: &str, bridge_token: &str) -> Result
 }
 
 pub(crate) fn is_allowed_top_level_source(source: &str) -> bool {
-    source.eq_ignore_ascii_case("about:blank")
+    source == SHELL_URL
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -135,7 +147,7 @@ pub(crate) fn is_allowed_initial_top_navigation(
     if !initial_pending || is_user_initiated || is_redirected {
         return false;
     }
-    uri.eq_ignore_ascii_case("about:blank") || has_ascii_prefix_ignore_case(uri, "data:text/html")
+    uri == SHELL_URL
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -224,6 +236,30 @@ pub(crate) fn parse_frame_web_message(
 
     match kind {
         "live" => Ok(ArtifactFrameEvent::Live),
+        "position" => {
+            let number = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(ERR_REQUEST_FAILED)
+            };
+            let revision = number("revision")?;
+            if revision == 0 || data.len() != 4 {
+                return Err(ERR_REQUEST_FAILED);
+            }
+            let index = number("index")? as usize;
+            let position = match data.get("kind").and_then(Value::as_str) {
+                Some("slides") => FramePosition::Slide(index),
+                Some("sheet") => FramePosition::Sheet(index),
+                _ => return Err(ERR_REQUEST_FAILED),
+            };
+            Ok(ArtifactFrameEvent::Position { position, revision })
+        }
+        "draft" => data
+            .get("dirty")
+            .and_then(Value::as_bool)
+            .map(ArtifactFrameEvent::Draft)
+            .ok_or(ERR_REQUEST_FAILED),
         "closed" => Ok(ArtifactFrameEvent::Closed),
         "select" => {
             let selection = data.get("selection").cloned().unwrap_or(Value::Null);
@@ -465,6 +501,35 @@ mod tests {
     const TOK: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
+    fn positions_only_accept_typed_pages_and_integer_indices() {
+        let parse = |kind: &str, index: Value, revision: u32| {
+            let msg = json!({"token":TOK, "data":{
+                "t":"position", "kind":kind, "index":index, "revision":revision,
+            }});
+            parse_frame_web_message(SHELL_URL, SHELL_URL, &msg.to_string(), TOK)
+        };
+        assert_eq!(
+            parse("slides", json!(0), 7),
+            Ok(ArtifactFrameEvent::Position {
+                position: FramePosition::Slide(0),
+                revision: 7,
+            })
+        );
+        assert_eq!(
+            parse("sheet", json!(2), 1),
+            Ok(ArtifactFrameEvent::Position {
+                position: FramePosition::Sheet(2),
+                revision: 1,
+            })
+        );
+        for index in [json!(-1), json!(1.5), json!("1"), json!(u64::MAX)] {
+            assert_eq!(parse("sheet", index, 1), Err(ERR_REQUEST_FAILED));
+        }
+        assert_eq!(parse("web", json!(0), 1), Err(ERR_REQUEST_FAILED));
+        assert_eq!(parse("sheet", json!(0), 0), Err(ERR_REQUEST_FAILED));
+    }
+
+    #[test]
     fn validates_tokens_sources_and_messages() {
         assert!(validate_open_inputs("<html></html>", TOK).is_ok());
         assert_eq!(
@@ -483,15 +548,15 @@ mod tests {
         // Reject wrong source origin and wrong token.
         let bad_origin = parse_frame_web_message(
             "https://evil.example/",
-            "about:blank",
+            SHELL_URL,
             &json!({ "token": TOK, "data": { "t": "live" } }).to_string(),
             TOK,
         );
         assert_eq!(bad_origin, Err(ERR_OPERATION_RESTRICTED));
 
         let bad_tok = parse_frame_web_message(
-            "about:blank",
-            "about:blank",
+            SHELL_URL,
+            SHELL_URL,
             &json!({ "token": "f".repeat(64), "data": { "t": "live" } }).to_string(),
             TOK,
         );
@@ -499,8 +564,8 @@ mod tests {
 
         // Valid editElement and path traversal rejection.
         let edit = parse_frame_web_message(
-            "about:blank",
-            "about:blank",
+            SHELL_URL,
+            SHELL_URL,
             &json!({
                 "token": TOK,
                 "data": { "t": "editElement", "path": "index.html", "offset": 42, "style": { "color": "#112233" }, "text": "Hi" }
@@ -514,8 +579,8 @@ mod tests {
         ));
 
         let traversal = parse_frame_web_message(
-            "about:blank",
-            "about:blank",
+            SHELL_URL,
+            SHELL_URL,
             &json!({
                 "token": TOK,
                 "data": { "t": "vfs", "id": "k1", "path": "../etc/passwd" }
@@ -524,6 +589,48 @@ mod tests {
             TOK,
         );
         assert_eq!(traversal, Err(ERR_REQUEST_FAILED));
+    }
+
+    #[test]
+    fn only_the_initial_in_memory_shell_can_publish_drafts() {
+        assert!(is_allowed_initial_top_navigation(
+            SHELL_URL, true, false, false
+        ));
+        assert!(!is_allowed_initial_top_navigation(
+            SHELL_URL, false, false, false
+        ));
+        assert!(!is_allowed_initial_top_navigation(
+            SHELL_URL, true, true, false
+        ));
+        assert!(!is_allowed_initial_top_navigation(
+            SHELL_URL, true, false, true
+        ));
+        assert!(!is_allowed_web_resource(
+            SHELL_URL,
+            WebResourceKind::Document
+        ));
+        let draft =
+            |dirty| json!({ "token": TOK, "data": { "t": "draft", "dirty": dirty } }).to_string();
+        for uri in [
+            "about:srcdoc",
+            "about:blank",
+            "data:text/html,hi",
+            "https://kettu-artifact.invalid/shell?replay",
+        ] {
+            assert!(!is_allowed_initial_top_navigation(uri, true, false, false));
+            assert_eq!(
+                parse_frame_web_message(uri, SHELL_URL, &draft(json!(true)), TOK),
+                Err(ERR_OPERATION_RESTRICTED)
+            );
+        }
+        assert_eq!(
+            parse_frame_web_message(SHELL_URL, SHELL_URL, &draft(json!(true)), TOK),
+            Ok(ArtifactFrameEvent::Draft(true))
+        );
+        assert_eq!(
+            parse_frame_web_message(SHELL_URL, SHELL_URL, &draft(json!("false")), TOK),
+            Err(ERR_REQUEST_FAILED)
+        );
     }
 
     #[test]

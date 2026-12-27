@@ -33,6 +33,8 @@ pub(crate) struct Cloudflare {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Published {
     pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) artifact_digest: String,
     pub(crate) url: String,
     pub(crate) target: String,
     pub(crate) version: u64,

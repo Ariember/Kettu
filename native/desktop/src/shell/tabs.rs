@@ -1075,6 +1075,7 @@ mod tests {
             project_name: Some("repo".into()),
             session_id: session_id.map(str::to_owned),
             session_title: None,
+            agent_id: None,
             version: 1,
             size: 128,
             updated_at,

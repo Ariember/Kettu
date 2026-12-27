@@ -5,7 +5,7 @@
 // Security boundaries:
 // - Mirrors upstream `artifact-page.ts`, `sandbox-html.ts`, `live-market-views-frame.ts`,
 //   and `review-genui-window.ts`.
-// - Untrusted artifact HTML is marked with exact `data-kettu-src` UTF-16 byte offsets first,
+// - Untrusted artifact HTML is marked with exact `data-kettu-src` UTF-16 offsets first,
 //   then local stylesheets/scripts/ES modules/media are inlined via `@shared/inline-html`,
 //   encoded via `safeInlineJson`, and assigned to `<iframe sandbox="allow-scripts">` via
 //   `frame.srcdoc` at runtime (never interpolated raw into the trusted parent shell).
@@ -15,7 +15,19 @@
 //   and relays `kettu.use` runtime calls and VFS file reads to real host RPCs.
 
 import { randomBytes } from 'node:crypto'
+import { EDIT_TEXT_CHARS, SNIPPET_CHARS } from '@shared/artifact-runtime/page-messages'
 import { paramsRange, parseParams, type PageParam } from '@shared/artifact-params'
+import {
+  DECK_PALETTES,
+  ELEMENT_TABLE_SIZE,
+  ELEMENT_TEXT_SIZE,
+  parseDeck,
+  slideSize,
+  type Bullet,
+  type Column,
+  type SlideBox,
+  type SlideElement,
+} from '@shared/artifact-slides'
 import { markSources, sourceMark } from '@shared/artifact-source'
 import { dirOf, inlineHtml, toDataUrl } from '@shared/inline-html'
 import { safeInlineJson } from '@shared/sandbox-html-inject'
@@ -50,6 +62,8 @@ export interface ArtifactFrameFileOption {
 }
 
 export interface BuildArtifactFrameInput {
+  /** The GPUI title bar owns mode and window controls when embedded. */
+  inline?: boolean
   artifactId: string
   title: string
   kind: ArtifactFrameKind
@@ -209,7 +223,8 @@ async function renderDocumentHtml(
   files: ReadonlySet<string>,
   readDataUrl: (filePath: string) => Promise<string | null>,
 ): Promise<string> {
-  const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
+  // Count both characters of CRLF. Host anchors use offsets into the untouched Markdown.
+  const lines = markdown.replace(/\r(?!\n)/g, '\n').split('\n')
   const parts: string[] = []
   let offset = 0
   let i = 0
@@ -296,12 +311,12 @@ async function renderDocumentHtml(
         offset += lines[i]!.length + 1
         i++
       }
-      const thead = headerCells.map((c) => `<th>${formatInlineSpans(c)}</th>`).join('')
+      const thead = headerCells.map((c) => `<th>${formatInlineSpans(c)}</th>`).join(' ')
       const tbody = bodyRows
-        .map((r) => `<tr>${r.map((c) => `<td>${formatInlineSpans(c)}</td>`).join('')}</tr>`)
-        .join('')
+        .map((r) => `<tr>${r.map((c) => `<td>${formatInlineSpans(c)}</td>`).join(' ')}</tr>`)
+        .join(' ')
       parts.push(
-        `<div class="kd-table-wrap" data-kettu-src="${lineStart}"><table><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table></div>`,
+        `<div class="kd-table-wrap"><table data-kettu-src="${lineStart}"><thead><tr>${thead}</tr></thead> <tbody>${tbody}</tbody></table></div>`,
       )
       continue
     }
@@ -323,21 +338,18 @@ async function renderDocumentHtml(
     const bullet = /^([-*+]|\d+\.)\s+(.*)$/.exec(trimmed)
     if (bullet) {
       const isOrdered = /^\d+\./.test(bullet[1]!)
-      const items: string[] = [
-        `<li data-kettu-src="${lineStart}">${await renderInline(bullet[2]!)}</li>`,
-      ]
+      const items = [`<li>${await renderInline(bullet[2]!)}</li>`]
       i++
       while (i < lines.length) {
         const nextLine = lines[i]!
         const nextMatch = /^([-*+]|\d+\.)\s+(.*)$/.exec(nextLine.trim())
-        if (!nextMatch) break
-        const itemStart = offset
+        if (!nextMatch || /^\d+\./.test(nextMatch[1]!) !== isOrdered) break
         offset += nextLine.length + 1
-        items.push(`<li data-kettu-src="${itemStart}">${await renderInline(nextMatch[2]!)}</li>`)
+        items.push(`<li>${await renderInline(nextMatch[2]!)}</li>`)
         i++
       }
       const tag = isOrdered ? 'ol' : 'ul'
-      parts.push(`<${tag}>${items.join('')}</${tag}>`)
+      parts.push(`<${tag} data-kettu-src="${lineStart}">${items.join(' ')}</${tag}>`)
       continue
     }
     // Paragraph
@@ -400,10 +412,7 @@ function formatInlineSpans(raw: string): string {
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" rel="noreferrer">$1</a>')
 }
 
-/**
- * Renders a Slides JSON deck into an interactive slide deck HTML page with keyboard
- * navigation, slide overview strip, speaker notes, and `data-kettu-src` slide anchors.
- */
+/** Render layout content and placed PowerPoint elements in the same slide coordinate system. */
 async function renderSlidesHtml(
   rawJson: string,
   title: string,
@@ -412,68 +421,113 @@ async function renderSlidesHtml(
   files: ReadonlySet<string>,
   readDataUrl: (filePath: string) => Promise<string | null>,
 ): Promise<string> {
-  let deck: { title?: string; aspect?: string; slides?: Array<Record<string, unknown>> } = {}
-  try {
-    deck = JSON.parse(rawJson) as typeof deck
-  } catch {
-    deck = {}
+  const parsed = parseDeck(rawJson)
+  if ('problems' in parsed) throw new PreviewError('invalid_entry')
+  const { deck } = parsed
+  const { width, height } = slideSize(deck.aspect)
+  const palette = deck.theme && DECK_PALETTES[deck.theme]
+  const units = (n: number) => `${(n / width) * 100}cqw`
+  // parseDeck validates every box, size, color and alignment before it enters a style.
+  const boxStyle = (box: SlideBox) =>
+    `left:${units(box.x)};top:${units(box.y)};width:${units(box.w)};height:${units(box.h)};`
+  const imageUrls = new Map<string, string | null>()
+  let imageChars = 0
+  const image = async (path: string, alt: string) => {
+    if (files.has(path) && !imageUrls.has(path)) imageUrls.set(path, await readDataUrl(path))
+    const url = imageUrls.get(path)
+    // Repeated images are read once, but each placement consumes space in the final HTML.
+    imageChars += url?.length ?? 0
+    if (imageChars > ARTIFACT_FRAME_WINDOW_MAX_BYTES) throw new PreviewError('text_too_long')
+    return url
+      ? `<img class="ks-img" src="${escapeHtml(url)}" alt="${escapeHtml(alt)}">`
+      : `<span class="ks-sub">${escapeHtml(alt || path)}</span>`
   }
-  const slides = Array.isArray(deck.slides) ? deck.slides : []
-  const aspect = deck.aspect === '4:3' ? '4 / 3' : '16 / 9'
+  const bullets = (items: Bullet[]): string => {
+    const rows = items.map((b) =>
+      typeof b === 'string'
+        ? `<li>${escapeHtml(b)}</li>`
+        : `<li>${escapeHtml(b.text)}${bullets(b.bullets)}</li>`,
+    )
+    return `<ul>${rows.join(' ')}</ul>`
+  }
+  const column = (col: Column) =>
+    `<div>${col.heading ? `<strong>${escapeHtml(col.heading)}</strong> ` : ''}` +
+    `${col.text ? `<p>${escapeHtml(col.text)}</p>` : ''}${col.bullets ? bullets(col.bullets) : ''}</div>`
+  const table = (rows: string[][], header = false) =>
+    `<table>${rows
+      .map((row, i) => {
+        const tag = header && !i ? 'th' : 'td'
+        return `<tr>${row.map((cell) => `<${tag}>${escapeHtml(cell)}</${tag}>`).join(' ')}</tr>`
+      })
+      .join(' ')}</table>`
+  const renderElement = async (el: SlideElement) => {
+    let style = boxStyle(el)
+    let html: string
+    if (el.type === 'image') {
+      html = await image(el.image, el.alt ?? '')
+    } else if (el.type === 'table') {
+      style += `font-size:${units(el.size ?? ELEMENT_TABLE_SIZE)}`
+      html = table(el.rows)
+    } else {
+      const shape = el.type === 'shape'
+      const valign = el.valign ?? (shape ? 'middle' : 'top')
+      style += `font-size:${units(el.size ?? ELEMENT_TEXT_SIZE)};text-align:${el.align ?? (shape ? 'center' : 'left')};`
+      style += `justify-content:${{ top: 'start', middle: 'center', bottom: 'end' }[valign]};`
+      if (el.bold) style += 'font-weight:700;'
+      if (el.italic) style += 'font-style:italic;'
+      if (el.color) style += `color:${el.color};`
+      if (shape) {
+        if (el.fill) style += `background:${el.fill};`
+        if (el.shape === 'line') {
+          style += `background:linear-gradient(to top right,transparent calc(50% - 0.5px),${el.line ?? 'currentColor'} calc(50% - 0.5px) calc(50% + 0.5px),transparent calc(50% + 0.5px));`
+        } else if (el.line) style += `border:1px solid ${el.line};`
+        if (el.shape === 'ellipse') style += 'border-radius:50%;'
+        if (el.shape === 'round-rect') style += 'border-radius:1cqw;'
+      }
+      const text = el.text ?? ''
+      html = el.bullets ? bullets(text.split('\n')) : `<span>${escapeHtml(text)}</span>`
+    }
+    return `<div class="ks-placed" style="${style}">${html}</div>`
+  }
   const slideCards: string[] = []
-  for (let idx = 0; idx < slides.length; idx++) {
-    const s = slides[idx]!
-    const sTitle = typeof s.title === 'string' ? s.title : ''
-    const sSub = typeof s.subtitle === 'string' ? s.subtitle : ''
-    const bullets = Array.isArray(s.bullets)
-      ? s.bullets.filter((b): b is string => typeof b === 'string')
-      : []
-    const notes = typeof s.notes === 'string' ? s.notes : ''
-    const quote = typeof s.quote === 'string' ? s.quote : ''
-    const attribution = typeof s.attribution === 'string' ? s.attribution : ''
-    const imgPath =
-      typeof s.image === 'string'
-        ? s.image.replace(/^\.\//, '')
-        : typeof (s.image as { path?: unknown } | undefined)?.path === 'string'
-          ? String((s.image as { path: string }).path).replace(/^\.\//, '')
-          : null
-    const imgUrl = imgPath && files.has(imgPath) ? await readDataUrl(imgPath) : null
-    const stats = Array.isArray(s.stats) ? (s.stats as Array<Record<string, unknown>>) : []
-
-    const bodyParts: string[] = []
-    if (sTitle) bodyParts.push(`<h2 class="ks-title">${escapeHtml(sTitle)}</h2>`)
-    if (sSub) bodyParts.push(`<p class="ks-sub">${escapeHtml(sSub)}</p>`)
-    if (quote) {
-      bodyParts.push(
-        `<blockquote class="ks-quote">${escapeHtml(quote)}${attribution ? `<footer>— ${escapeHtml(attribution)}</footer>` : ''}</blockquote>`,
+  for (const [idx, s] of deck.slides.entries()) {
+    const parts: string[] = []
+    const part = (name: string, html: string) => {
+      const box = s.boxes?.[name]
+      return box ? `<div class="ks-placed" style="${boxStyle(box)}">${html}</div>` : html
+    }
+    if ('title' in s && s.title) parts.push(part('title', `<h2>${escapeHtml(s.title)}</h2>`))
+    if ('subtitle' in s && s.subtitle)
+      parts.push(part('subtitle', `<div class="ks-sub">${escapeHtml(s.subtitle)}</div>`))
+    if (s.layout === 'two-column') {
+      parts.push(
+        `<div class="ks-columns">${part('left', column(s.left))} ${part('right', column(s.right))}</div>`,
       )
     }
-    if (stats.length > 0) {
-      const cells = stats
-        .slice(0, 6)
-        .map(
-          (st) =>
-            `<div class="ks-stat"><div class="ks-stat-val">${escapeHtml(String(st.value ?? ''))}</div><div class="ks-stat-lbl">${escapeHtml(String(st.label ?? ''))}</div></div>`,
-        )
-        .join('')
-      bodyParts.push(`<div class="ks-stats">${cells}</div>`)
+    if (s.layout === 'bullets') parts.push(part('bullets', bullets(s.bullets)))
+    if (s.layout === 'table') parts.push(part('table', table([s.columns, ...s.rows], true)))
+    if (s.layout === 'quote') {
+      parts.push(part('quote', `<blockquote>${escapeHtml(s.quote)}</blockquote>`))
+      if (s.attribution)
+        parts.push(part('attribution', `<div class="ks-sub">— ${escapeHtml(s.attribution)}</div>`))
     }
-    if (bullets.length > 0) {
-      bodyParts.push(
-        `<ul class="ks-bullets">${bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`,
+    if (s.layout === 'stats') {
+      const cells = s.stats.map(
+        (st) =>
+          `<div class="ks-stat"><strong>${escapeHtml(st.value)}</strong> <div class="ks-sub">${escapeHtml(st.label ?? '')}</div></div>`,
       )
+      parts.push(part('stats', `<div class="ks-columns">${cells.join(' ')}</div>`))
     }
-    if (imgUrl) {
-      bodyParts.push(`<img class="ks-img" src="${imgUrl}" alt="${escapeHtml(sTitle)}" />`)
-    }
+    if ('image' in s && s.image) parts.push(part('image', await image(s.image, s.alt ?? '')))
+    if (s.layout === 'image' && s.caption)
+      parts.push(part('caption', `<div class="ks-sub">${escapeHtml(s.caption)}</div>`))
+    for (const el of s.elements ?? []) parts.push(await renderElement(el))
     slideCards.push(
       `<section class="ks-slide" data-kettu-src="${idx + 1}" data-slide="${idx + 1}">` +
-        `<div class="ks-stage" style="aspect-ratio:${aspect}">` +
-        `<div class="ks-num">${idx + 1} / ${slides.length}</div>` +
-        `<div class="ks-body">${bodyParts.join('')}</div>` +
-        `</div>` +
-        (notes
-          ? `<div class="ks-notes"><strong>${locale === 'zh' ? '备注：' : 'Notes: '}</strong>${escapeHtml(notes)}</div>`
+        `<div class="ks-stage"><div class="ks-body">${parts.join(' ')}</div></div>` +
+        `<div class="ks-num">${idx + 1} / ${deck.slides.length}</div>` +
+        (s.notes
+          ? `<div class="ks-notes"><strong>${locale === 'zh' ? '备注：' : 'Notes: '}</strong>${escapeHtml(s.notes)}</div>`
           : '') +
         `</section>`,
     )
@@ -483,24 +537,35 @@ async function renderSlidesHtml(
   const cssVars = Object.entries(vars)
     .map(([k, v]) => `${k}:${v}`)
     .join(';')
+  const colors = palette
+    ? `--bg-surface:${palette.background};--bg-subtle:${palette.surface};--text-primary:${palette.text};--text-secondary:${palette.muted};--control-on:${palette.accent};--border-subtle:${palette.line};`
+    : ''
   return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${escapeHtml(cssVars)}"><head><meta charset="utf-8"><title>${escapeHtml(deck.title || title)}</title><style>
 *{box-sizing:border-box}
 body{margin:0;padding:24px;background:var(--bg-subtle);color:var(--text-primary);font:15px/1.5 var(--font-sans)}
 .ks-deck{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:24px}
-.ks-slide{display:flex;flex-direction:column;gap:8px}
-.ks-stage{position:relative;width:100%;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:14px;padding:40px 48px;display:flex;flex-direction:column;justify-content:center;box-shadow:0 4px 18px rgb(0 0 0 / 6%)}
-.ks-num{position:absolute;top:14px;right:18px;font-size:12px;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
-.ks-title{margin:0 0 10px;font-size:clamp(22px,3vw,34px);line-height:1.2;font-weight:700}
-.ks-sub{margin:0 0 18px;font-size:17px;color:var(--text-secondary)}
-.ks-bullets{margin:8px 0;padding-left:24px;font-size:17px;line-height:1.65}
-.ks-bullets li{margin:6px 0}
-.ks-quote{margin:12px 0;padding:14px 20px;border-left:4px solid var(--control-on);font-size:20px;font-style:italic;background:var(--bg-subtle);border-radius:0 10px 10px 0}
-.ks-quote footer{margin-top:8px;font-size:13px;font-style:normal;color:var(--text-tertiary)}
-.ks-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px;margin:14px 0}
-.ks-stat{padding:14px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle)}
-.ks-stat-val{font-size:26px;font-weight:700;color:var(--control-on)}
-.ks-stat-lbl{font-size:12.5px;color:var(--text-secondary);margin-top:4px}
-.ks-img{max-height:260px;max-width:100%;object-fit:contain;border-radius:8px;margin-top:12px}
+.ks-slide{display:flex;flex-direction:column;gap:6px}
+.ks-stage{${colors}container-type:inline-size;position:relative;width:100%;aspect-ratio:${width}/${height};color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:14px;overflow:hidden;box-shadow:0 4px 18px rgb(0 0 0 / 6%)}
+.ks-body{position:absolute;inset:0;padding:4cqw 5cqw;display:flex;flex-direction:column;justify-content:safe center;gap:1.5cqw;font-size:2.1cqw;overflow:auto;overflow-wrap:anywhere}
+.ks-body>*{flex-shrink:0}
+.ks-num{align-self:end;font-size:12px;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
+.ks-body h2{margin:0;font-size:3.8cqw;line-height:1.2}
+.ks-body p{margin:0.5em 0}
+.ks-sub{font-size:1.8cqw;color:var(--text-secondary)}
+.ks-body ul{margin:0;padding-left:1.25em}
+.ks-body li{margin:0.2em 0}
+.ks-body blockquote{margin:0;padding:1.5cqw 2cqw;border-left:0.4cqw solid var(--control-on);font-size:2.6cqw;font-style:italic;background:var(--bg-subtle)}
+.ks-columns{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:2cqw}
+.ks-stat{padding:1.5cqw;border-radius:1cqw;background:var(--bg-subtle);border:1px solid var(--border-subtle)}
+.ks-stat strong{font-size:3cqw;color:var(--control-on)}
+.ks-img{max-height:32cqw;max-width:100%;object-fit:contain}
+.ks-placed{position:absolute;display:flex;flex-direction:column;line-height:1.2;overflow-wrap:anywhere}
+.ks-placed>span{white-space:pre-wrap}
+.ks-placed>.ks-img{width:100%;height:100%;max-height:none}
+.ks-body table{border-collapse:collapse;table-layout:fixed;width:100%;font-size:1.7cqw}
+.ks-placed>table{font-size:inherit;height:100%}
+.ks-body td,.ks-body th{border:1px solid var(--border-subtle);padding:0.4em 0.6em;text-align:left}
+.ks-body th{background:var(--bg-subtle)}
 .ks-notes{padding:10px 14px;background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:8px;font-size:12.5px;color:var(--text-secondary)}
 </style></head><body><main class="ks-deck">${slideCards.join('\n')}</main></body></html>`
 }
@@ -630,6 +695,7 @@ document.querySelectorAll('.ksh-tab').forEach(function(btn){
  * - Uncaught error & rejection diagnostics
  */
 function buildInnerArtifactRuntimeScript(config: {
+  kind: ArtifactFrameKind
   path: string
   version: number
   mark: string
@@ -714,7 +780,7 @@ try{
 }catch(_){}
 
 // Closed Shadow DOM overlay for Select/Edit & Comment modes.
-var mode=null,accent='#0060e2',hovered=null,picked=null,pins=[],pinBoxes=[];
+var mode=null,locked=false,accent='#0060e2',hovered=null,picked=null,pins=[],pinBoxes=[];
 var hostEl=null,shadow=null,hoverBox=null,pickedBox=null,tagLbl=null,pinLayer=null;
 var origStyle=null,origText=null;
 
@@ -747,7 +813,8 @@ function srcOf(el){
   if(!el||!el.getAttribute)return null;
   var raw=el.getAttribute('data-kettu-src');
   if(!raw)return null;
-  if(CFG.mark&&raw.startsWith(CFG.mark))raw=raw.slice(CFG.mark.length);
+  if(CFG.mark&&!raw.startsWith(CFG.mark))return null;
+  if(CFG.mark)raw=raw.slice(CFG.mark.length);
   var n=Number(raw);
   return Number.isSafeInteger(n)&&n>=0?n:null;
 }
@@ -755,7 +822,16 @@ function srcOf(el){
 function findBySrc(src){
   if(src===null||src===undefined)return null;
   var key=(CFG.mark||'')+String(src);
-  return document.querySelector('[data-kettu-src="'+key+'"]')||document.querySelector('[data-kettu-src="'+String(src)+'"]');
+  return document.querySelector('[data-kettu-src="'+key+'"]');
+}
+
+function targetAt(ev){
+  var el=document.elementFromPoint(ev.clientX,ev.clientY);
+  if(!el||el===hostEl||el===document.documentElement||el===document.body)return null;
+  if(CFG.kind==='document'||CFG.kind==='slides'||CFG.kind==='sheet'){
+    return el.closest('[data-kettu-src]');
+  }
+  return el;
 }
 
 function rgbToHex(val){
@@ -769,13 +845,15 @@ function describeEl(el){
   if(!el)return null;
   var cs=getComputedStyle(el);
   var rect=el.getBoundingClientRect();
-  var textOnly=el.childElementCount===0;
-  var txt=(el.textContent||'').replace(/\\s+/g,' ').trim().slice(0,160);
+  var text=el.textContent||'';
+  var textOnly=el.childElementCount===0&&text.length<=${EDIT_TEXT_CHARS}&&!/^(img|input|br|hr|source|wbr|area|embed)$/i.test(el.tagName);
+  var txt=Array.from(text.slice(0,256).replace(/[\\s\\x00-\\x1f\\x7f-\\x9f]+/g,' ').trim()).slice(0,${SNIPPET_CHARS}).join('');
   return {
     path:CFG.path,
     src:srcOf(el),
     tag:el.tagName.toLowerCase(),
     text:txt,
+    content:textOnly?text:null,
     textOnly:textOnly,
     style:{
       color:rgbToHex(cs.color),
@@ -822,7 +900,9 @@ function redrawOverlay(){
       var el=p.src!==null?findBySrc(p.src):null;
       var x=14+idx*28,y=14;
       if(el&&el.isConnected){
+        if(!el.getClientRects().length)return;
         var r=el.getBoundingClientRect();
+        if(r.bottom<0||r.top>window.innerHeight||r.right<0||r.left>window.innerWidth)return;
         x=Math.max(6,Math.min(window.innerWidth-26,r.right-12));
         y=Math.max(6,Math.min(window.innerHeight-26,r.top-8));
       }
@@ -833,6 +913,7 @@ function redrawOverlay(){
       dot.style.top=y+'px';
       dot.addEventListener('click',function(ev){
         ev.preventDefault();ev.stopPropagation();
+        if(locked)return;
         send({t:'pin',n:p.n,threadId:p.threadId});
       });
       pinLayer.appendChild(dot);
@@ -846,28 +927,82 @@ function resetPreview(){
   if(picked&&origText!==null){picked.textContent=origText;origText=null;}
 }
 
+// Only a host restore arms tracking, and only for our own generated decks and workbooks.
+var pages=null,pageIndex=-1,pageRevision=0,scrollYAtPage=0,sampling=false;
+function restorePosition(msg){
+  if(msg.kind!==CFG.kind||(CFG.kind!=='slides'&&CFG.kind!=='sheet'))return;
+  if(!pages)pages=document.querySelectorAll(CFG.kind==='slides'?'.ks-slide':'.ksh-tab');
+  var page=pages[msg.index];
+  if(!page)return;
+  pageIndex=msg.index;
+  pageRevision=msg.revision;
+  if(CFG.kind==='sheet'){
+    if(!page.classList.contains('active'))page.click();
+  }else{
+    if(pageIndex===0)window.scrollTo(0,0);
+    else page.scrollIntoView({block:'center'});
+    scrollYAtPage=window.scrollY;
+  }
+}
+function reportPosition(index){
+  if(!pageRevision||!Number.isSafeInteger(index)||!pages[index]||index===pageIndex)return;
+  pageIndex=index;
+  send({t:'position',kind:CFG.kind,index:index,revision:pageRevision});
+}
+function sampleSlide(){
+  sampling=false;
+  if(scrollYAtPage===window.scrollY)return;
+  scrollYAtPage=window.scrollY;
+  if(scrollYAtPage<=0)return reportPosition(0);
+  if(scrollYAtPage+window.innerHeight>=document.documentElement.scrollHeight-1)return reportPosition(pages.length-1);
+  var lo=0,hi=pages.length-1;
+  while(lo<hi){
+    var mid=(lo+hi)>>1;
+    if(pages[mid].getBoundingClientRect().bottom<window.innerHeight/2)lo=mid+1;
+    else hi=mid;
+  }
+  reportPosition(lo);
+}
+
 document.addEventListener('mousemove',function(ev){
   if(!mode)return;
-  var el=document.elementFromPoint(ev.clientX,ev.clientY);
-  if(el===hostEl||el===document.documentElement||el===document.body)el=null;
+  var el=targetAt(ev);
+  if(el===hovered)return;
   hovered=el;
   redrawOverlay();
 },true);
 
 document.addEventListener('click',function(ev){
-  if(!mode)return;
   if(ev.target===hostEl)return;
+  var tab=CFG.kind==='sheet'&&ev.target.closest('.ksh-tab');
+  if(tab){
+    reportPosition(Number(tab.dataset.sheet));
+    if(mode)requestAnimationFrame(redrawOverlay);
+    return;
+  }
+  if(pageRevision&&CFG.kind==='slides'){
+    var slide=ev.target.closest('.ks-slide');
+    if(slide)reportPosition(Number(slide.dataset.slide)-1);
+  }
+  if(!mode)return;
   ev.preventDefault();
   ev.stopPropagation();
-  var el=document.elementFromPoint(ev.clientX,ev.clientY);
-  if(!el||el===hostEl||el===document.documentElement||el===document.body)return;
+  if(locked)return;
+  var el=targetAt(ev);
+  if(!el)return;
   resetPreview();
   picked=el;
   redrawOverlay();
   send({t:'select',selection:describeEl(el),mode:mode});
 },true);
 
-window.addEventListener('scroll',function(){if(mode||pins.length)redrawOverlay();},true);
+window.addEventListener('scroll',function(ev){
+  if(pageRevision&&CFG.kind==='slides'&&ev.target===document&&!sampling){
+    sampling=true;
+    requestAnimationFrame(sampleSlide);
+  }
+  if(mode||pins.length)redrawOverlay();
+},true);
 window.addEventListener('resize',function(){if(mode||pins.length)redrawOverlay();});
 
 window.addEventListener('error',function(ev){
@@ -880,6 +1015,7 @@ window.addEventListener('unhandledrejection',function(ev){
 
 function handleDrive(msg){
   if(!msg||typeof msg!=='object')return;
+  if(msg.t==='position'){restorePosition(msg);return;}
   if(msg.t==='theme'&&msg.tokens){
     var page=document.documentElement;
     page.dataset.theme=msg.mode;
@@ -891,10 +1027,11 @@ function handleDrive(msg){
     waiting.get(msg.id)(msg.answer);
     return;
   }
+  if(msg.t==='lock'){locked=msg.locked;return;}
   if(msg.t==='mode'){
+    if(mode!==msg.mode){resetPreview();hovered=null;picked=null;}
     mode=msg.mode||null;
     if(msg.accent)accent=msg.accent;
-    if(!mode){resetPreview();hovered=null;picked=null;}
     redrawOverlay();
     return;
   }
@@ -904,12 +1041,17 @@ function handleDrive(msg){
     return;
   }
   if(msg.t==='reveal'&&typeof msg.src==='number'){
+    if(CFG.kind==='sheet'){
+      var tab=document.querySelector('[data-sheet="'+Math.floor(msg.src/100000)+'"]');
+      if(tab)tab.click();
+    }
     var el=findBySrc(msg.src);
-    if(el){el.scrollIntoView({behavior:'smooth',block:'center'});picked=el;redrawOverlay();}
+    if(el){el.scrollIntoView({block:'center'});picked=el;redrawOverlay();}
     return;
   }
   if(msg.t==='preview-style'&&picked&&msg.style&&typeof msg.style==='object'){
     if(origStyle===null)origStyle=picked.getAttribute('style')||'';
+    else picked.setAttribute('style',origStyle);
     Object.keys(msg.style).forEach(function(k){picked.style.setProperty(k,String(msg.style[k]));});
     redrawOverlay();
     return;
@@ -941,7 +1083,10 @@ window.addEventListener('message',function(ev){
   redrawOverlay();
 },true);
 
-parentWin.postMessage({t:'kettu-artifact-ready'},'*');
+function ready(){parentWin.postMessage({t:'kettu-artifact-ready'},'*');}
+if((CFG.kind==='slides'||CFG.kind==='sheet')&&document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',ready,{once:true});
+}else ready();
 })(${cfg});document.currentScript&&document.currentScript.remove();`
 }
 
@@ -1010,9 +1155,11 @@ export async function buildArtifactFrameWindow(
   const noSrcdoc = innerRawHtml.replace(/srcdoc/gi, 'srcdoc_')
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${INNER_FRAME_CSP}"><meta http-equiv="x-dns-prefetch-control" content="off">`
   const runtimeTag = `<script>${buildInnerArtifactRuntimeScript({
+    kind: input.kind,
     path: input.path,
     version: input.version,
-    mark,
+    // markSources writes "<nonce>:<offset>". Typed renderers use the bare offset.
+    mark: mark ? `${mark}:` : '',
     baseDir: dirOf(input.path),
     files: [...input.files],
   })}</script>`
@@ -1052,6 +1199,11 @@ export async function buildArtifactFrameWindow(
         threadsTitle: '讨论与图钉',
         noThreads: '暂无评论',
         savedOk: '已保存到宿主',
+        wholePage: '整个产物',
+        discard: '放弃',
+        finishDraft: '请先保存或放弃当前更改。',
+        saving: '正在保存…',
+        invalidStyle: '请检查颜色或像素值。',
         readonlyNote: '当前版本或类型仅支持浏览与评论',
       }
     : {
@@ -1084,10 +1236,16 @@ export async function buildArtifactFrameWindow(
         threadsTitle: 'Comments & Pins',
         noThreads: 'No comments yet',
         savedOk: 'Saved to host',
+        wholePage: 'Entire artifact',
+        discard: 'Discard',
+        finishDraft: 'Save or discard your changes first.',
+        saving: 'Saving…',
+        invalidStyle: 'Check the color or pixel value.',
         readonlyNote: 'Viewing historical or non-HTML version',
       }
 
   const shellConfig = {
+    inline: input.inline === true,
     bridgeToken,
     innerDoc,
     artifactId: input.artifactId,
@@ -1118,8 +1276,15 @@ var btnClose=document.getElementById('kaf-close');
 
 var port=null,mode=null,sideView=null,picked=null,activeThreadId=null;
 var pageTheme=null;
+var pageRevision=0;
+function validPosition(msg){
+  return CFG.inline&&(CFG.kind==='slides'||CFG.kind==='sheet')&&msg.kind===CFG.kind&&
+    Number.isSafeInteger(msg.index)&&msg.index>=0&&
+    Number.isSafeInteger(msg.revision)&&msg.revision>0&&msg.revision<=4294967295;
+}
 var threads=CFG.threads.slice();
 var paramDraft={};
+var dirty=false,pending=false,threadsError='';
 
 function sendHost(data){
   try{
@@ -1135,9 +1300,53 @@ function setStatus(text,isErr){
   statusEl.className='kaf-status'+(isErr?' err':'');
 }
 
+function setDraft(next){
+  if(dirty===next)return;
+  dirty=next;
+  if(port)port.postMessage({t:'lock',locked:dirty||pending});
+  sendHost({t:'draft',dirty:dirty});
+  if(!dirty)setStatus('',false);
+}
+
+function canLeave(){
+  if(!pending&&!dirty)return true;
+  setStatus(pending?CFG.copy.saving:CFG.copy.finishDraft,!pending);
+  return false;
+}
+
+function mutate(data){
+  if(pending)return;
+  pending=true;
+  sideEl.inert=true;
+  if(port)port.postMessage({t:'lock',locked:true});
+  setStatus(CFG.copy.saving,false);
+  sendHost(data);
+}
+
+function watchComment(input,submit){
+  input.maxLength=4000;
+  submit.disabled=true;
+  var discard=document.createElement('button');discard.type='button';discard.className='kaf-btn';
+  discard.textContent=CFG.copy.discard;discard.hidden=true;
+  discard.addEventListener('click',function(){setDraft(false);renderSide();});
+  input.addEventListener('input',function(){
+    var started=input.value.length>0;
+    discard.hidden=!started;
+    submit.disabled=!input.value.trim();
+    sideEl.querySelectorAll('textarea,input,button').forEach(function(el){
+      if(el!==input&&el!==submit&&el!==discard)el.disabled=started||el.hasAttribute('data-send');
+    });
+    setDraft(started);
+  });
+  submit.setAttribute('data-send','');
+  return discard;
+}
+
 function pushPins(){
   if(!port)return;
-  var pins=threads.map(function(th){
+  var pins=threads.filter(function(th){
+    return mode==='comment'&&((CFG.kind!=='web'&&CFG.kind!=='canvas')||th.anchorPath===CFG.path);
+  }).map(function(th){
     return {
       n:th.n,threadId:th.threadId,src:th.src,
       done:!!th.resolved,active:th.threadId===activeThreadId
@@ -1147,6 +1356,8 @@ function pushPins(){
 }
 
 function setMode(next){
+  if(!canLeave())return;
+  if(mode!==next)picked=null;
   mode=next;
   modeBtns.forEach(function(b){
     var m=b.getAttribute('data-mode')||null;
@@ -1154,16 +1365,21 @@ function setMode(next){
   });
   if(mode==='select')sideView='edit';
   else if(mode==='comment')sideView='comments';
-  else if(sideView!=='tweaks')sideView=null;
+  else sideView=null;
   if(port)port.postMessage({t:'mode',mode:mode,accent:CFG.accent});
+  pushPins();
   renderSide();
 }
 
 function renderSide(){
   if(!sideEl)return;
-  if(!sideView){sideEl.hidden=true;return;}
+  if(!sideView||(CFG.inline&&sideView==='comments')){sideEl.hidden=true;return;}
   sideEl.hidden=false;
   sideEl.textContent='';
+  if(CFG.inline&&CFG.params.length&&mode==='select'&&btnTweaks){
+    btnTweaks.textContent=sideView==='tweaks'?CFG.copy.select:CFG.copy.tweaks;
+    sideEl.appendChild(btnTweaks);
+  }
 
   if(sideView==='tweaks'){
     var h=document.createElement('div');h.className='kaf-side-h';h.textContent=CFG.copy.tweaks;
@@ -1188,6 +1404,8 @@ function renderSide(){
         inp=document.createElement('input');inp.type=p.type==='color'?'color':'text';inp.value=String(cur||'');
         inp.addEventListener('input',function(){paramDraft[p.name]=inp.value;if(port)port.postMessage({t:'params',values:paramDraft});});
       }
+      inp.disabled=!CFG.canEdit;
+      inp.addEventListener('input',function(){setDraft(true);});
       row.appendChild(inp);
       sideEl.appendChild(row);
     });
@@ -1195,8 +1413,16 @@ function renderSide(){
       var save=document.createElement('button');save.type='button';save.className='kaf-btn primary';save.textContent=CFG.copy.saveTweaks;
       save.addEventListener('click',function(){
         if(!Object.keys(paramDraft).length)return;
-        sendHost({t:'setParams',path:CFG.path,values:paramDraft});
+        mutate({t:'setParams',path:CFG.path,values:paramDraft});
       });
+      var undo=document.createElement('button');undo.type='button';undo.className='kaf-btn';undo.textContent=CFG.copy.resetEdit;
+      undo.addEventListener('click',function(){
+        var initial={};
+        CFG.params.forEach(function(p){initial[p.name]=p.value;});
+        if(port)port.postMessage({t:'params',values:initial});
+        paramDraft={};setDraft(false);renderSide();
+      });
+      sideEl.appendChild(undo);
       sideEl.appendChild(save);
     }
     return;
@@ -1219,38 +1445,63 @@ function renderSide(){
       return;
     }
     var draftStyle={},draftText=null;
-    function addInput(label,val,onChange){
+    function addInput(label,val,onChange,textarea){
       var wrap=document.createElement('label');wrap.className='kaf-field';
       var sp=document.createElement('span');sp.textContent=label;
-      var inp=document.createElement('input');inp.type='text';inp.value=val||'';
-      inp.addEventListener('input',function(){onChange(inp.value);});
+      var inp=document.createElement(textarea?'textarea':'input');
+      if(textarea){inp.className='kaf-ta';inp.rows=4;inp.maxLength=${EDIT_TEXT_CHARS};}
+      else inp.type='text';
+      inp.value=val||'';
+      inp.addEventListener('input',function(){
+        var invalid=onChange(inp.value)===false;
+        inp.setCustomValidity(invalid?CFG.copy.invalidStyle:'');
+        var changed=draftText!==null||Object.keys(draftStyle).length>0;
+        var hasError=!!sideEl.querySelector(':invalid');
+        btnSave.disabled=!changed||hasError;
+        setDraft(changed||hasError);
+        setStatus(hasError?CFG.copy.invalidStyle:'',hasError);
+      });
       wrap.append(sp,inp);sideEl.appendChild(wrap);
       return inp;
     }
-    if(picked.textOnly){
-      addInput(CFG.copy.textLabel,picked.text,function(v){
-        draftText=v;if(port)port.postMessage({t:'preview-text',text:v});
+    if(picked.textOnly&&typeof picked.content==='string'){
+      addInput(CFG.copy.textLabel,picked.content,function(v){
+        draftText=v===picked.content?null:v;if(port)port.postMessage({t:'preview-text',text:v});
+      },true);
+    }
+    function styleInput(label,prop,initial,color){
+      addInput(label,initial,function(v){
+        var next=v.trim().toLowerCase();
+        if(next&&!color&&!next.endsWith('px'))next+='px';
+        if(!next||next===initial)delete draftStyle[prop];
+        else {
+          if(color?!/^#[0-9a-f]{6}([0-9a-f]{2})?$/.test(next)
+            : !/^(0|[1-9][0-9]{0,3})(\\.\\d{1,2})?px$/.test(next)||
+              prop==='font-size'&&parseFloat(next)<1)return false;
+          draftStyle[prop]=next;
+        }
+        if(port)port.postMessage({t:'preview-style',style:draftStyle});
       });
     }
-    function setCss(prop,val){
-      if(!val.trim()){delete draftStyle[prop];return;}
-      draftStyle[prop]=val.trim();
-      if(port)port.postMessage({t:'preview-style',style:draftStyle});
-    }
-    addInput(CFG.copy.colorLabel,picked.style&&picked.style.color||'',function(v){if(/^#[0-9a-fA-F]{6}$/.test(v.trim()))setCss('color',v.trim().toLowerCase());});
-    addInput(CFG.copy.bgLabel,picked.style&&picked.style.background||'',function(v){if(/^#[0-9a-fA-F]{6}$/.test(v.trim()))setCss('background-color',v.trim().toLowerCase());});
-    addInput(CFG.copy.sizeLabel,picked.style&&picked.style.fontSize?String(picked.style.fontSize)+'px':'',function(v){var t=v.trim();if(/^\\d+(\\.\\d+)?$/.test(t))t+='px';if(/^\\d+(\\.\\d+)?px$/.test(t))setCss('font-size',t);});
-    addInput(CFG.copy.radLabel,picked.style&&picked.style.radius?String(picked.style.radius)+'px':'',function(v){var t=v.trim();if(/^\\d+(\\.\\d+)?$/.test(t))t+='px';if(/^\\d+(\\.\\d+)?px$/.test(t))setCss('border-radius',t);});
+    var style=picked.style||{};
+    styleInput(CFG.copy.colorLabel,'color',style.color||'',true);
+    styleInput(CFG.copy.bgLabel,'background-color',style.background||'',true);
+    styleInput(CFG.copy.sizeLabel,'font-size',style.fontSize?style.fontSize+'px':'',false);
+    styleInput(CFG.copy.radLabel,'border-radius',style.radius?style.radius+'px':'',false);
     var actRow=document.createElement('div');actRow.className='kaf-row';
     var btnReset=document.createElement('button');btnReset.type='button';btnReset.className='kaf-btn';btnReset.textContent=CFG.copy.resetEdit;
-    btnReset.addEventListener('click',function(){if(port)port.postMessage({t:'preview-reset'});});
+    btnReset.addEventListener('click',function(){
+      if(port)port.postMessage({t:'preview-reset'});
+      setDraft(false);renderSide();
+    });
     var btnSave=document.createElement('button');btnSave.type='button';btnSave.className='kaf-btn primary';btnSave.textContent=CFG.copy.saveEdit;
+    btnSave.disabled=true;
     btnSave.addEventListener('click',function(){
       var hasStyle=Object.keys(draftStyle).length>0;
       if(!hasStyle&&draftText===null)return;
-      sendHost({
+      mutate({
         t:'editElement',
-        path:picked.path||CFG.path,
+        path:CFG.path,
         offset:picked.src,
         style:hasStyle?draftStyle:null,
         text:draftText
@@ -1264,38 +1515,45 @@ function renderSide(){
   if(sideView==='comments'){
     var ch=document.createElement('div');ch.className='kaf-side-h';ch.textContent=CFG.copy.threadsTitle;
     sideEl.appendChild(ch);
-    if(CFG.canComment&&picked){
+    if(!picked){
+      var chint=document.createElement('p');chint.className='kaf-muted';chint.textContent=CFG.copy.panelCommentHint;
+      sideEl.appendChild(chint);
+    }
+    if(CFG.canComment){
       var box=document.createElement('div');box.className='kaf-card';
       var anchor=document.createElement('div');anchor.className='kaf-pill';
-      anchor.textContent='<'+picked.tag+'> '+(picked.text||'').slice(0,48);
+      anchor.textContent=picked?'<'+picked.tag+'> '+(picked.text||'').slice(0,48):CFG.copy.wholePage;
       var ta=document.createElement('textarea');ta.className='kaf-ta';ta.rows=3;ta.placeholder=CFG.copy.newCommentPlaceholder;
+      if(!picked)ta.placeholder=CFG.copy.comment;
       var postBtn=document.createElement('button');postBtn.type='button';postBtn.className='kaf-btn primary';postBtn.textContent=CFG.copy.postComment;
+      var discardComment=watchComment(ta,postBtn);
       postBtn.addEventListener('click',function(){
         var body=ta.value.trim();
         if(!body)return;
-        var anchorObj={text:picked.text||''};
+        var anchorObj={text:picked?picked.text:''};
         if(CFG.kind==='web'||CFG.kind==='canvas'){
-          if(typeof picked.src==='number')anchorObj.offset=picked.src;
-          if(picked.tag)anchorObj.tag=picked.tag;
+          if(picked&&typeof picked.src==='number')anchorObj.offset=picked.src;
+          if(picked&&picked.tag)anchorObj.tag=picked.tag;
           if(/\\.html?$/i.test(CFG.path))anchorObj.pageFile=CFG.path;
-        }else if(CFG.kind==='document'){
+        }else if(picked&&CFG.kind==='document'){
           if(typeof picked.src==='number')anchorObj.offset=picked.src;
           if(picked.tag)anchorObj.tag=picked.tag;
-        }else if(CFG.kind==='slides'){
+        }else if(picked&&CFG.kind==='slides'){
           if(typeof picked.src==='number'&&picked.src>=1)anchorObj.pageNumber=picked.src;
         }
-        sendHost({
+        mutate({
           t:'comment',
           body:body,
           anchor:anchorObj
         });
-        ta.value='';
       });
-      box.append(anchor,ta,postBtn);
+      box.append(anchor,ta,postBtn,discardComment);
       sideEl.appendChild(box);
-    }else if(!picked){
-      var chint=document.createElement('p');chint.className='kaf-muted';chint.textContent=CFG.copy.panelCommentHint;
-      sideEl.appendChild(chint);
+    }
+    if(threadsError){
+      var failed=document.createElement('p');failed.className='kaf-status err';failed.textContent=threadsError;
+      sideEl.appendChild(failed);
+      return;
     }
     if(!threads.length){
       var empty=document.createElement('p');empty.className='kaf-muted';empty.textContent=CFG.copy.noThreads;
@@ -1309,6 +1567,7 @@ function renderSide(){
       var pinLbl=document.createElement('button');pinLbl.type='button';pinLbl.className='kaf-pill';
       pinLbl.textContent='#'+th.n+' '+(th.anchorText||th.anchorPath).slice(0,36);
       pinLbl.addEventListener('click',function(){
+        if(!canLeave())return;
         activeThreadId=th.threadId;
         if(port&&typeof th.src==='number')port.postMessage({t:'reveal',src:th.src});
         pushPins();renderSide();
@@ -1324,15 +1583,15 @@ function renderSide(){
         var rRow=document.createElement('div');rRow.className='kaf-row';
         var rInp=document.createElement('input');rInp.type='text';rInp.className='kaf-inp';rInp.placeholder=CFG.copy.replyPlaceholder;
         var rBtn=document.createElement('button');rBtn.type='button';rBtn.className='kaf-btn';rBtn.textContent=CFG.copy.replyBtn;
+        var discardReply=watchComment(rInp,rBtn);
         rBtn.addEventListener('click',function(){
           var v=rInp.value.trim();if(!v)return;
-          sendHost({t:'reply',threadId:th.threadId,body:v});
-          rInp.value='';
+          mutate({t:'reply',threadId:th.threadId,body:v});
         });
         var resBtn=document.createElement('button');resBtn.type='button';resBtn.className='kaf-btn';
         resBtn.textContent=th.resolved?CFG.copy.reopenBtn:CFG.copy.resolveBtn;
-        resBtn.addEventListener('click',function(){sendHost({t:'resolve',threadId:th.threadId,resolved:!th.resolved});});
-        rRow.append(rInp,rBtn,resBtn);
+        resBtn.addEventListener('click',function(){mutate({t:'resolve',threadId:th.threadId,resolved:!th.resolved});});
+        rRow.append(rInp,rBtn,discardReply,resBtn);
         card.appendChild(rRow);
       }
       sideEl.appendChild(card);
@@ -1348,21 +1607,32 @@ function mountFrame(){
 window.addEventListener('message',function(ev){
   if(!frame||ev.source!==frame.contentWindow)return;
   var d=ev.data;
-  if(!d||d.t!=='kettu-artifact-ready')return;
+  if(!d||d.t!=='kettu-artifact-ready'||port)return;
   var ch=new MessageChannel();
   port=ch.port1;
   port.onmessage=function(me){
     var msg=me.data;
     if(!msg||typeof msg!=='object')return;
+    if(msg.t==='position'){
+      if(validPosition(msg)&&msg.revision===pageRevision){
+        sendHost({t:'position',kind:CFG.kind,index:msg.index,revision:pageRevision});
+      }
+      return;
+    }
     if(msg.t==='select'){
-      picked=msg.selection;
-      if(msg.mode==='select')sideView='edit';
-      else if(msg.mode==='comment')sideView='comments';
+      if(!mode||msg.mode!==mode||!canLeave())return;
+      var sel=msg.selection;
+      if(!sel||sel.path!==CFG.path||typeof sel.text!=='string'||
+        typeof sel.tag!=='string'||!/^[a-z][a-z0-9-]{0,31}$/.test(sel.tag)||
+        (sel.src!==null&&(!Number.isSafeInteger(sel.src)||sel.src<0)))return;
+      picked=sel;
+      sideView=mode==='select'?'edit':'comments';
       renderSide();
-      sendHost({t:'select',selection:msg.selection});
+      sendHost({t:'select',selection:{tag:sel.tag,text:sel.text,src:sel.src}});
       return;
     }
     if(msg.t==='pin'){
+      if(mode!=='comment'||!canLeave()||!threads.some(function(th){return th.threadId===msg.threadId;}))return;
       activeThreadId=msg.threadId||null;
       sideView='comments';
       pushPins();renderSide();
@@ -1384,6 +1654,7 @@ window.addEventListener('message',function(ev){
   };
   frame.contentWindow.postMessage({t:'kettu-artifact-port'},'*',[ch.port2]);
   if(pageTheme)port.postMessage(pageTheme);
+  if(dirty||pending)port.postMessage({t:'lock',locked:true});
   if(mode)port.postMessage({t:'mode',mode:mode,accent:CFG.accent});
   pushPins();
   sendHost({t:'live'});
@@ -1396,6 +1667,23 @@ if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventLi
     if(!env||typeof env!=='object'||env.token!==CFG.bridgeToken)return;
     var told=env.data;
     if(!told||typeof told!=='object')return;
+    if(told.t==='position'&&port&&validPosition(told)){
+      pageRevision=told.revision;
+      port.postMessage(told);
+      return;
+    }
+    if(told.t==='mode'&&CFG.inline&&(told.mode===null||told.mode==='comment'||told.mode==='select')){
+      setMode(told.mode);
+      return;
+    }
+    if(told.t==='reveal'&&port&&mode==='comment'){
+      var target=threads.find(function(th){return th.threadId===told.threadId;});
+      if(!target)return;
+      activeThreadId=target.threadId;
+      if(typeof target.src==='number')port.postMessage({t:'reveal',src:target.src});
+      pushPins();
+      return;
+    }
     if(told.t==='theme'&&told.tokens){
       var root=document.documentElement;
       root.dataset.theme=told.mode==='dark'?'dark':'light';
@@ -1409,9 +1697,23 @@ if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventLi
       }
       return;
     }
-    if(told.t==='threads'&&Array.isArray(told.threads)){
-      threads=told.threads;
-      pushPins();renderSide();
+    if(told.t==='threads'&&(Array.isArray(told.threads)||told.error)){
+      threadsError=told.error||'';
+      if(!threadsError)threads=told.threads;
+      pushPins();
+      if(sideView==='comments'&&!dirty&&!pending)renderSide();
+      return;
+    }
+    if(told.t==='result'&&pending){
+      pending=false;
+      sideEl.inert=false;
+      if(told.error)setStatus(told.error,true);
+      else {
+        setDraft(false);
+        setStatus(CFG.inline?'':CFG.copy.savedOk,false);
+        renderSide();
+      }
+      if(port)port.postMessage({t:'lock',locked:dirty});
       return;
     }
     if(told.t==='status'){
@@ -1422,7 +1724,7 @@ if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventLi
       port.postMessage({t:'answer',id:told.id,answer:told.answer});
       return;
     }
-    if(told.t==='reload'&&typeof told.innerDoc==='string'){
+    if(told.t==='reload'&&typeof told.innerDoc==='string'&&canLeave()){
       CFG.innerDoc=told.innerDoc;
       if(typeof told.version==='number')CFG.version=told.version;
       if(typeof told.path==='string')CFG.path=told.path;
@@ -1440,17 +1742,20 @@ modeBtns.forEach(function(btn){
 if(btnTweaks){
   btnTweaks.hidden=!CFG.params.length;
   btnTweaks.addEventListener('click',function(){
-    sideView=sideView==='tweaks'?null:'tweaks';
+    if(!canLeave())return;
+    sideView=sideView==='tweaks'?(mode==='select'?'edit':null):'tweaks';
     renderSide();
   });
 }
 if(pageSel){
   pageSel.addEventListener('change',function(){
-    if(pageSel.value)sendHost({t:'navigate',path:pageSel.value});
+    var next=pageSel.value;
+    pageSel.value=CFG.path;
+    if(next&&next!==CFG.path&&canLeave())sendHost({t:'navigate',path:next});
   });
 }
-if(btnReload)btnReload.addEventListener('click',function(){mountFrame();});
-if(btnClose)btnClose.addEventListener('click',function(){sendHost({t:'closed'});});
+if(btnReload)btnReload.addEventListener('click',function(){if(canLeave()){picked=null;renderSide();mountFrame();}});
+if(btnClose)btnClose.addEventListener('click',function(){if(canLeave())sendHost({t:'closed'});});
 
 mountFrame();
 })();`
@@ -1473,6 +1778,15 @@ mountFrame();
     '<meta http-equiv="x-dns-prefetch-control" content="off">',
     `<title>${escapeHtml(input.title)} · v${input.version}</title>`,
     '<style>',
+    '[hidden]{display:none!important}',
+    '.kaf-inline .kaf-bar{display:contents}.kaf-inline .kaf-meta,.kaf-inline .kaf-tools{display:contents}',
+    '.kaf-inline .kaf-title,.kaf-inline .kaf-ver,.kaf-inline .kaf-seg,.kaf-inline .kaf-tools button{display:none}',
+    '.kaf-inline .kaf-meta .kaf-status,.kaf-inline .kaf-sel{position:absolute;z-index:1;top:12px;max-width:40vw;border:1px solid var(--border-subtle);background:var(--bg-surface);border-radius:8px;box-shadow:0 2px 12px rgb(0 0 0 / 7%)}',
+    '.kaf-inline .kaf-meta .kaf-status{right:12px;padding:6px 10px;white-space:normal;pointer-events:none}',
+    '.kaf-inline .kaf-sel{left:12px}.kaf-status:empty{display:none}',
+    '.kaf-side>*{flex-shrink:0}.kaf-msg,.kaf-pill{overflow-wrap:anywhere}.kaf-ta{resize:vertical}',
+    '.kaf-root button:disabled{opacity:.5;cursor:default}.kaf-root button:enabled:hover{border-color:var(--control-on)}',
+    '.kaf-root :focus-visible{outline:2px solid var(--control-on);outline-offset:1px}.kaf-root :invalid{border-color:var(--danger)}',
     '*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:var(--bg-app);color:var(--text-primary);font:13px/1.4 var(--font-sans)}',
     '.kaf-root{display:flex;flex-direction:column;height:100%}',
     '.kaf-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:42px;padding:6px 12px;border-bottom:1px solid var(--border-subtle);background:var(--bg-sidebar);flex-wrap:wrap}',
@@ -1502,7 +1816,7 @@ mountFrame();
     '.kaf-msg{font-size:12px;line-height:1.45;color:var(--text-primary);padding-top:4px;border-top:1px solid var(--border-subtle)}',
     '.kaf-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
     '</style></head>',
-    '<body><div class="kaf-root">',
+    input.inline ? '<body><div class="kaf-root kaf-inline">' : '<body><div class="kaf-root">',
     '<header class="kaf-bar">',
     `<div class="kaf-meta"><span class="kaf-title">${escapeHtml(input.title)}</span><span class="kaf-ver">v${input.version}</span>${pageOptionsHtml}<span id="kaf-status" class="kaf-status"></span></div>`,
     '<div class="kaf-tools">',

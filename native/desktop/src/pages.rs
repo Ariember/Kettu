@@ -1,4 +1,4 @@
-mod artifacts;
+pub(crate) mod artifacts;
 mod bots;
 pub(crate) mod kit;
 mod overview;
@@ -63,7 +63,13 @@ impl Workbench {
             let ph = t.tr("Optional note before continuing…", "继续前的可选备注…");
             input.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
         }
-        if let Some(input) = self.pages.artifacts.search_input.clone() {
+        for input in [
+            self.pages.artifacts.search_input.clone(),
+            self.live_artifacts.search_input.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let ph = t.tr("Search artifacts", "搜索产物");
             input.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
         }

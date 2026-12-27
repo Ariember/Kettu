@@ -2,19 +2,114 @@
 //! isolated bidirectional WebView window (`frame_window`).
 use std::collections::HashMap;
 
-use gpui::{Context, Task};
+use gpui::{Context, Task, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     Workbench,
     artifacts_live::{
-        ActionKind, DetailTab, PendingAction,
-        frame_window::{self, ArtifactFrameEvent, WindowGuard},
+        ActionKind, ArtifactContent, ArtifactDetail, CommentTarget, CommentThread, PendingAction,
+        artifact_error_label,
+        frame_window::{self, ArtifactFrameEvent, WindowGuard, protocol::FramePosition},
     },
+    inline_surface::Surface,
 };
 
 const MAX_PAGE_LOGS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InlineMode {
+    #[default]
+    View,
+    Comment,
+    Edit,
+}
+
+impl InlineMode {
+    fn message(self) -> Value {
+        let mode = match self {
+            Self::View => None,
+            Self::Comment => Some("comment"),
+            Self::Edit => Some("select"),
+        };
+        json!({"t":"mode", "mode": mode})
+    }
+}
+
+impl ArtifactDetail {
+    pub(crate) fn supports_inline_frame(&self) -> bool {
+        frame_window::supports_native_frame_window()
+            && self.summary.supported
+            && matches!(
+                self.content,
+                ArtifactContent::Web(_)
+                    | ArtifactContent::Canvas(_)
+                    | ArtifactContent::Document { .. }
+                    | ArtifactContent::Slides { .. }
+                    | ArtifactContent::Sheet { .. }
+            )
+    }
+}
+
+fn selected_target(
+    content: &ArtifactContent,
+    path: &str,
+    selection: &Value,
+) -> Option<CommentTarget> {
+    let tag = selection.get("tag")?.as_str()?.to_owned();
+    let text: String = selection.get("text")?.as_str()?.chars().take(120).collect();
+    let offset = selection.get("src").and_then(Value::as_u64);
+    match content {
+        ArtifactContent::Web(_) | ArtifactContent::Canvas(_) => Some(CommentTarget::HtmlElement {
+            page_file: path.to_owned(),
+            offset,
+            tag,
+            text,
+        }),
+        ArtifactContent::Document { .. } => Some(CommentTarget::DocumentSection {
+            offset: offset?,
+            tag,
+            text,
+        }),
+        ArtifactContent::Slides { slides, .. } => {
+            let number = usize::try_from(offset?).ok()?;
+            let slide = slides.iter().find(|slide| slide.index == number)?;
+            Some(CommentTarget::Page {
+                number,
+                name: slide.title.clone(),
+                text,
+                page_file: None,
+            })
+        }
+        ArtifactContent::Sheet { sheets, .. } => {
+            // The sheet renderer reserves 100,000 offsets per worksheet.
+            let index = usize::try_from(offset? / 100_000).ok()?;
+            Some(CommentTarget::Page {
+                number: index + 1,
+                name: Some(sheets.get(index)?.name.clone()),
+                text,
+                page_file: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn anchor_source(content: &ArtifactContent, thread: &CommentThread) -> Option<u64> {
+    if thread.anchor_missing {
+        return None;
+    }
+    match content {
+        ArtifactContent::Slides { .. } => thread.anchor_page_number.map(|n| n as u64),
+        ArtifactContent::Sheet { .. } => thread
+            .anchor_page_number?
+            .checked_sub(1)?
+            .checked_mul(100_000)
+            .map(|n| n as u64),
+        _ => thread.anchor_offset,
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum FrameStatus {
@@ -31,7 +126,7 @@ struct PendingFrameOpen {
     token: u32,
     generation: u64,
     artifact_id: String,
-    reload_existing: bool,
+    dark: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +145,14 @@ pub(crate) struct ArtifactFrameState {
     pub(crate) selected_summary: Option<String>,
     pub(crate) logs: Vec<String>,
     pub(crate) last_dark: bool,
+    surface: Option<Surface>,
+    mode: InlineMode,
+    zoom: u16,
+    position: Option<FramePosition>,
+    position_revision: u32,
+    draft: bool,
+    mutation: Option<(usize, u32)>,
+    reveal_on_load: Option<String>,
     guard: Option<WindowGuard>,
     _task: Option<Task<()>>,
     open_pending: Option<PendingFrameOpen>,
@@ -57,22 +160,131 @@ pub(crate) struct ArtifactFrameState {
     runtime_pending: HashMap<(usize, u32), PendingFrameBridge>,
 }
 
+impl FramePosition {
+    fn message(self, revision: u32) -> Value {
+        let (kind, index) = match self {
+            Self::Slide(i) => ("slides", i),
+            Self::Sheet(i) => ("sheet", i),
+        };
+        json!({"t":"position", "kind":kind, "index":index, "revision":revision})
+    }
+
+    fn place(self, content: &ArtifactContent) -> Option<Value> {
+        match (self, content) {
+            (Self::Slide(i), ArtifactContent::Slides { slides, .. }) if i < slides.len() => {
+                Some(json!({"kind":"slide", "number":i + 1, "slug":null}))
+            }
+            (Self::Sheet(i), ArtifactContent::Sheet { sheets, .. }) => {
+                Some(json!({"kind":"range", "sheet":sheets.get(i)?.name, "range":"A1"}))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl super::State {
+    fn inline_position(&self) -> Option<FramePosition> {
+        let detail = self.detail.as_ref()?;
+        if self.frame.status != FrameStatus::Live
+            || self.frame.surface.is_none()
+            || self.selected_id != self.frame.artifact_id
+            || !self.frame.matches_target(detail)
+            || !self.viewer.inline(detail)
+        {
+            return None;
+        }
+        match &detail.content {
+            ArtifactContent::Slides { slides, .. } if self.selected_slide < slides.len() => {
+                Some(FramePosition::Slide(self.selected_slide))
+            }
+            ArtifactContent::Sheet { sheets, .. } if self.selected_sheet < sheets.len() => {
+                Some(FramePosition::Sheet(self.selected_sheet))
+            }
+            _ => None,
+        }
+    }
+
+    fn sync_frame_position(&mut self) {
+        let Some(position) = self.inline_position() else {
+            return;
+        };
+        if self.frame.position != Some(position) {
+            let revision = self.frame.position_revision.wrapping_add(1).max(1);
+            if self.frame.tell(&position.message(revision)) {
+                self.frame.position_revision = revision;
+                self.frame.position = Some(position);
+            }
+        }
+    }
+
+    fn apply_frame_position(&mut self, position: FramePosition, revision: u32) -> Option<Value> {
+        // Reject delayed scroll events after a native jump or while the editor owns selection.
+        let current = self.inline_position()?;
+        if revision != self.frame.position_revision
+            || self.frame.position != Some(current)
+            || current == position
+        {
+            return None;
+        }
+        let place = position.place(&self.detail.as_ref()?.content)?;
+        self.apply_saved_position(&json!({"place":place}));
+        self.frame.position = Some(position);
+        Some(place)
+    }
+}
+
 impl ArtifactFrameState {
+    pub(crate) fn inline_surface(&self) -> Option<Surface> {
+        self.surface
+            .clone()
+            .filter(|_| self.status == FrameStatus::Live)
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        self.surface.is_none() && matches!(self.status, FrameStatus::Opening | FrameStatus::Live)
+    }
+
+    pub(crate) fn has_unsaved_draft(&self) -> bool {
+        self.draft || self.mutation.is_some()
+    }
+
+    pub(super) fn owns_mutation(&self, row: usize, token: u32) -> bool {
+        self.mutation == Some((row, token))
+    }
+
+    fn matches_target(&self, detail: &ArtifactDetail) -> bool {
+        self.artifact_id.as_deref() == Some(&detail.summary.id) && self.version == detail.version
+    }
+
+    fn update_controls(&mut self, mode: InlineMode, zoom: u16, force: bool) {
+        let zoom = zoom.clamp(25, 500);
+        if self.surface.is_some() && self.status == FrameStatus::Live {
+            if (force || self.mode != mode) && !self.tell(&mode.message()) {
+                return;
+            }
+            if (force || self.zoom != zoom)
+                && !self
+                    .guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.set_zoom(zoom))
+            {
+                return;
+            }
+        }
+        self.mode = mode;
+        self.zoom = zoom;
+    }
+
     pub(crate) fn is_open_for(&self, artifact_id: &str) -> bool {
         self.artifact_id.as_deref() == Some(artifact_id)
             && matches!(self.status, FrameStatus::Opening | FrameStatus::Live)
     }
 
     pub(crate) fn close(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.guard = None;
-        self._task = None;
-        self.open_pending = None;
-        self.vfs_pending.clear();
-        self.runtime_pending.clear();
-        self.selected_summary = None;
-        self.logs.clear();
-        self.status = FrameStatus::Idle;
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Default::default()
+        };
     }
 
     pub(crate) fn tell(&self, payload: &Value) -> bool {
@@ -118,13 +330,71 @@ fn theme_tokens_json(dark: bool) -> &'static Value {
 }
 
 impl Workbench {
-    /// Opens or reloads the current interactive artifact.
+    /// May be called from every draw. A failed open stays failed until an explicit retry.
+    pub(crate) fn ensure_inline_artifact_frame(
+        &mut self,
+        mode: InlineMode,
+        zoom: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = &self.live_artifacts.detail else {
+            return;
+        };
+        if !detail.supports_inline_frame()
+            || self.live_artifacts.selected_id.as_deref() != Some(&detail.summary.id)
+        {
+            return;
+        }
+        let frame = &mut self.live_artifacts.frame;
+        if frame.is_detached() && frame.matches_target(detail) {
+            return;
+        }
+        let open = !frame.matches_target(detail) || frame.status == FrameStatus::Idle;
+        if frame.has_unsaved_draft() && (open || frame.mode != mode) {
+            return;
+        }
+        frame.update_controls(mode, zoom, false);
+        if open {
+            self.request_artifact_frame(None, true, cx);
+        } else {
+            self.live_artifacts.sync_frame_position();
+        }
+    }
+
+    pub(crate) fn retry_inline_artifact_frame(&mut self, cx: &mut Context<Self>) {
+        let path = self.live_artifacts.frame.path.clone();
+        self.request_artifact_frame((!path.is_empty()).then_some(path), true, cx);
+    }
+
+    pub(crate) fn reload_live_artifact_frame(&mut self, cx: &mut Context<Self>) {
+        let frame = &self.live_artifacts.frame;
+        let path = (!frame.path.is_empty()).then(|| frame.path.clone());
+        self.request_artifact_frame(path, frame.surface.is_some(), cx);
+    }
+
+    /// Explicitly open a separate window.
     pub(crate) fn open_live_artifact_frame(
         &mut self,
         path_override: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() {
+        self.request_artifact_frame(path_override, false, cx);
+    }
+
+    fn request_artifact_frame(
+        &mut self,
+        path_override: Option<String>,
+        inline: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_artifacts.frame.has_unsaved_draft() {
+            self.notice(
+                self.theme.tr(
+                    "Save or discard your changes first.",
+                    "请先保存或放弃当前更改。",
+                ),
+                cx,
+            );
             return;
         }
         let Some(detail) = self.live_artifacts.detail.as_ref() else {
@@ -133,28 +403,33 @@ impl Workbench {
         let art_id = detail.summary.id.clone();
         let version = detail.version;
 
-        if !frame_window::supports_native_frame_window() {
-            self.live_artifacts.frame.artifact_id = Some(art_id);
-            self.live_artifacts.frame.status = FrameStatus::Error("unsupported_op".into());
+        let frame = &mut self.live_artifacts.frame;
+        // Every load gets its own bridge, worker and surface. A worker finishing teardown
+        // must never receive layout or keyboard focus meant for the replacement view.
+        let (mode, zoom) = (frame.mode, frame.zoom);
+        frame.close();
+        frame.artifact_id = Some(art_id.clone());
+        frame.version = version;
+        frame.path = path_override.clone().unwrap_or_default();
+        frame.surface = inline.then(Surface::default);
+        frame.mode = mode;
+        frame.zoom = zoom;
+        frame.status = FrameStatus::Opening;
+        let generation = frame.generation;
+        if !frame_window::supports_native_frame_window()
+            || self.live.is_none()
+            || !self.services_ready()
+        {
+            self.live_artifacts.frame.status = FrameStatus::Error(
+                if !frame_window::supports_native_frame_window() {
+                    "unsupported_op"
+                } else {
+                    "disconnected"
+                }
+                .into(),
+            );
             cx.notify();
             return;
-        }
-
-        let reload_existing = self.live_artifacts.frame.guard.is_some()
-            && self.live_artifacts.frame.artifact_id.as_deref() == Some(art_id.as_str());
-
-        if !reload_existing {
-            self.live_artifacts.frame.close();
-        }
-        let generation = self.live_artifacts.frame.generation.wrapping_add(1);
-        self.live_artifacts.frame.generation = generation;
-        self.live_artifacts.frame.artifact_id = Some(art_id.clone());
-        self.live_artifacts.frame.version = version;
-        if let Some(ref p) = path_override {
-            self.live_artifacts.frame.path = p.clone();
-        }
-        if !reload_existing {
-            self.live_artifacts.frame.status = FrameStatus::Opening;
         }
 
         let theme = if self.theme.dark { "dark" } else { "light" };
@@ -165,6 +440,9 @@ impl Workbench {
         req.insert("version".into(), json!(version));
         req.insert("theme".into(), json!(theme));
         req.insert("locale".into(), json!(locale));
+        if inline {
+            req.insert("inline".into(), json!(true));
+        }
         if let Some(p) = path_override.filter(|s| !s.is_empty()) {
             req.insert("path".into(), json!(p));
         }
@@ -176,7 +454,7 @@ impl Workbench {
                 token,
                 generation,
                 artifact_id: art_id,
-                reload_existing,
+                dark: self.theme.dark,
             });
             cx.notify();
         } else {
@@ -186,12 +464,22 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_artifact_frame(&mut self, cx: &mut Context<Self>) {
+        if self.live_artifacts.frame.has_unsaved_draft() {
+            self.notice(
+                self.theme.tr(
+                    "Save or discard your changes first.",
+                    "请先保存或放弃当前更改。",
+                ),
+                cx,
+            );
+            return;
+        }
         self.live_artifacts.frame.close();
         cx.notify();
     }
 
     pub(crate) fn sync_live_artifact_frame_theme(&mut self) {
-        if self.live_artifacts.frame.guard.is_none()
+        if self.live_artifacts.frame.status != FrameStatus::Live
             || self.live_artifacts.frame.last_dark == self.theme.dark
         {
             return;
@@ -216,12 +504,27 @@ impl Workbench {
             return;
         }
         let Some(threads) = detail.comments.as_ref() else {
+            if let Some(code) = &detail.comments_error {
+                self.live_artifacts.frame.tell(&json!({
+                    "t": "threads",
+                    "error": artifact_error_label(code, self.theme),
+                }));
+            }
             return;
         };
         let wire: Vec<Value> = threads
             .iter()
             .enumerate()
             .map(|(i, th)| {
+                if self.live_artifacts.frame.surface.is_some() {
+                    return json!({
+                        "n": i + 1,
+                        "threadId": th.id,
+                        "src": anchor_source(&detail.content, th),
+                        "anchorPath": th.anchor_path,
+                        "resolved": th.resolved,
+                    });
+                }
                 let msgs: Vec<Value> = th
                     .comments
                     .iter()
@@ -239,7 +542,7 @@ impl Workbench {
                 json!({
                     "n": i + 1,
                     "threadId": th.id,
-                    "src": th.anchor_offset,
+                    "src": anchor_source(&detail.content, th),
                     "anchorText": th.anchor_text,
                     "anchorPath": th.anchor_path,
                     "resolved": th.resolved,
@@ -254,11 +557,58 @@ impl Workbench {
         }));
     }
 
+    pub(super) fn reveal_artifact_frame_thread(
+        &mut self,
+        thread: &CommentThread,
+        cx: &mut Context<Self>,
+    ) {
+        let frame = &self.live_artifacts.frame;
+        let Some(detail) = &self.live_artifacts.detail else {
+            return;
+        };
+        if !frame.matches_target(detail)
+            || !frame.is_open_for(&detail.summary.id)
+            || thread.anchor_missing
+            || frame.has_unsaved_draft()
+        {
+            return;
+        }
+        let page = match &detail.content {
+            ArtifactContent::Canvas(ov) => {
+                super::annotations::match_canvas_page_index(&ov.pages, thread)
+                    .and_then(|idx| ov.pages.get(idx))
+                    .map(|p| p.file.as_str())
+            }
+            ArtifactContent::Web(web)
+                if web.entry_path == thread.anchor_path
+                    || web.html_files.contains(&thread.anchor_path) =>
+            {
+                Some(thread.anchor_path.as_str())
+            }
+            ArtifactContent::Web(_) => return,
+            _ => None,
+        };
+        if let Some(path) = page.filter(|path| !path.is_empty() && *path != frame.path) {
+            let path = path.to_owned();
+            let inline = frame.surface.is_some();
+            if self.artifact_navigation_blocked(cx) {
+                return;
+            }
+            self.request_artifact_frame(Some(path), inline, cx);
+            self.live_artifacts.frame.reveal_on_load = Some(thread.id.clone());
+        } else if frame.status == FrameStatus::Opening {
+            self.live_artifacts.frame.reveal_on_load = Some(thread.id.clone());
+        } else {
+            frame.tell(&json!({"t":"reveal", "threadId":thread.id}));
+        }
+    }
+
     pub(crate) fn handle_live_artifact_frame_response(
         &mut self,
         id: usize,
         token: u32,
         result: Result<Value, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(pending) = self
@@ -270,29 +620,38 @@ impl Workbench {
             if pending.generation != self.live_artifacts.frame.generation {
                 return true;
             }
+            if id != self.active
+                || self.live_artifacts.selected_id.as_deref() != Some(&pending.artifact_id)
+                || !self
+                    .live_artifacts
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| self.live_artifacts.frame.matches_target(detail))
+            {
+                self.live_artifacts.frame.close();
+                cx.notify();
+                return true;
+            }
             match result.and_then(|v| {
                 serde_json::from_value::<WireFrameOpenPayload>(v)
                     .map_err(|_| "invalid_response".into())
             }) {
-                Ok(payload) if payload.artifact_id == pending.artifact_id => {
-                    self.live_artifacts.frame.version = payload.version;
+                Ok(payload)
+                    if payload.artifact_id == pending.artifact_id
+                        && payload.version == self.live_artifacts.frame.version =>
+                {
                     self.live_artifacts.frame.path = payload.path.clone();
-                    if pending.reload_existing && self.live_artifacts.frame.guard.is_some() {
-                        // Extract innerDoc cleanly by opening a fresh window so bridge tokens stay
-                        // independent and fresh.
-                        self.live_artifacts.frame.guard = None;
-                        self.live_artifacts.frame._task = None;
-                    }
                     let win_title = format!("{} · v{}", payload.title, payload.version);
                     match frame_window::open(
                         win_title,
                         payload.document,
                         payload.bridge_token,
                         self.theme.zh,
+                        self.live_artifacts.frame.surface.clone(),
                     ) {
                         Ok((guard, rx)) => {
                             let generation = pending.generation;
-                            let task = cx.spawn(async move |view, cx| {
+                            let task = cx.spawn_in(window, async move |view, cx| {
                                 while let Ok(event) = rx.recv().await {
                                     let is_terminal = matches!(
                                         event,
@@ -301,18 +660,21 @@ impl Workbench {
                                     let Some(view) = view.upgrade() else {
                                         break;
                                     };
-                                    view.update(cx, |this, cx| {
-                                        this.handle_artifact_frame_event(generation, event, cx);
+                                    let updated = cx.update(|window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.handle_artifact_frame_event(
+                                                generation, event, window, cx,
+                                            );
+                                        });
                                     });
-                                    if is_terminal {
+                                    if is_terminal || updated.is_err() {
                                         break;
                                     }
                                 }
                             });
                             self.live_artifacts.frame.guard = Some(guard);
                             self.live_artifacts.frame._task = Some(task);
-                            self.live_artifacts.frame.last_dark = self.theme.dark;
-                            self.live_artifacts.frame.status = FrameStatus::Live;
+                            self.live_artifacts.frame.last_dark = pending.dark;
                         }
                         Err(code) => {
                             self.live_artifacts.frame.status = FrameStatus::Error(code.into());
@@ -379,20 +741,102 @@ impl Workbench {
         false
     }
 
+    pub(crate) fn finish_live_artifact_frame_action(
+        &mut self,
+        row: usize,
+        token: u32,
+        changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live_artifacts.frame.owns_mutation(row, token) {
+            return;
+        }
+        self.live_artifacts.frame.mutation = None;
+        let error = if changed {
+            self.live_artifacts.action_error.as_deref()
+        } else {
+            Some("invalid_response")
+        };
+        if error.is_none() {
+            self.live_artifacts.frame.draft = false;
+        }
+        self.live_artifacts.frame.tell(&json!({
+            "t": "result",
+            "error": error.map(|code| artifact_error_label(code, self.theme)),
+        }));
+        cx.notify();
+    }
+
     fn handle_artifact_frame_event(
         &mut self,
         generation: u64,
         event: ArtifactFrameEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live_artifacts.frame.generation != generation {
             return;
         }
+        let mutation = matches!(
+            event,
+            ArtifactFrameEvent::EditElement { .. }
+                | ArtifactFrameEvent::SetParams { .. }
+                | ArtifactFrameEvent::Comment { .. }
+                | ArtifactFrameEvent::Reply { .. }
+                | ArtifactFrameEvent::Resolve { .. }
+        );
+        if mutation {
+            let frame = &self.live_artifacts.frame;
+            let error = if self.live_artifacts.is_action_busy() || !self.services_ready() {
+                Some("request_failed")
+            } else if !self.live_artifacts.detail.as_ref().is_some_and(|detail| {
+                frame.matches_target(detail)
+                    && self.live_artifacts.selected_id == frame.artifact_id
+                    && detail.summary.deleted_at.is_none()
+                    && match &event {
+                        ArtifactFrameEvent::EditElement { path, .. }
+                        | ArtifactFrameEvent::SetParams { path, .. } => {
+                            path == &frame.path
+                                && detail.latest_version == frame.version
+                                && !detail.summary.editing
+                        }
+                        _ => true,
+                    }
+            }) {
+                Some("conflict")
+            } else {
+                None
+            };
+            if let Some(code) = error {
+                frame
+                    .tell(&json!({"t": "result", "error": artifact_error_label(code, self.theme)}));
+                return;
+            }
+        }
         match event {
             ArtifactFrameEvent::Live => {
-                self.live_artifacts.frame.status = FrameStatus::Live;
+                let frame = &mut self.live_artifacts.frame;
+                frame.status = FrameStatus::Live;
+                frame.update_controls(frame.mode, frame.zoom, true);
+                self.live_artifacts.sync_frame_position();
+                self.sync_live_artifact_frame_theme();
                 self.sync_live_artifact_frame_threads();
+                if let Some(thread_id) = self.live_artifacts.frame.reveal_on_load.take() {
+                    self.live_artifacts
+                        .frame
+                        .tell(&json!({"t":"reveal", "threadId":thread_id}));
+                }
                 cx.notify();
+            }
+            ArtifactFrameEvent::Draft(dirty) => {
+                self.live_artifacts.frame.draft = dirty;
+                cx.notify();
+            }
+            ArtifactFrameEvent::Position { position, revision } => {
+                if let Some(place) = self.live_artifacts.apply_frame_position(position, revision) {
+                    self.keep_live_artifact_position(place, None, cx);
+                    cx.notify();
+                }
             }
             ArtifactFrameEvent::Select { selection } => {
                 let tag = selection
@@ -407,12 +851,34 @@ impl Workbench {
                     format!("<{tag}> “{short}”")
                 };
                 self.live_artifacts.frame.selected_summary = Some(summary);
+                let frame = &self.live_artifacts.frame;
+                if frame.surface.is_some()
+                    && frame.mode == InlineMode::Comment
+                    && self.live_artifacts.viewer.mode == InlineMode::Comment
+                    && let Some(detail) = self.live_artifacts.detail.as_ref()
+                    && frame.matches_target(detail)
+                    && detail.can_comment()
+                    && let Some(target) = selected_target(&detail.content, &frame.path, &selection)
+                {
+                    if self.live_artifacts.repinning_thread_id.is_some() {
+                        self.apply_live_comment_repin(target, cx);
+                    } else {
+                        self.start_live_artifact_comment(target, window, cx);
+                    }
+                }
                 cx.notify();
             }
             ArtifactFrameEvent::Pin { thread_id } => {
-                self.live_artifacts.focused_thread_id = Some(thread_id);
-                self.live_artifacts.side_tab = DetailTab::Comments;
-                cx.notify();
+                self.locate_live_artifact_thread(&thread_id, cx);
+                if self.live_artifacts.frame.surface.is_some()
+                    && self.live_artifacts.focused_thread_id.as_deref() == Some(&thread_id)
+                {
+                    let anchor = gpui::ScrollAnchor::for_handle(
+                        self.live_artifacts.inspector_scroll.clone(),
+                    );
+                    anchor.scroll_to(window, cx);
+                    self.live_artifacts.focused_comment_anchor = Some(anchor);
+                }
             }
             ArtifactFrameEvent::EditElement {
                 path,
@@ -420,14 +886,11 @@ impl Workbench {
                 style,
                 text,
             } => {
-                if self.live_artifacts.is_action_busy() || !self.services_ready() {
-                    return;
-                }
                 let Some(detail) = self.live_artifacts.detail.as_ref() else {
                     return;
                 };
                 let art_id = detail.summary.id.clone();
-                let base_version = detail.latest_version;
+                let base_version = self.live_artifacts.frame.version;
                 let row_id = self.active;
                 if let Some(token) = self.send_service(
                     "artifacts",
@@ -457,14 +920,11 @@ impl Workbench {
                 }
             }
             ArtifactFrameEvent::SetParams { path, values } => {
-                if self.live_artifacts.is_action_busy() || !self.services_ready() {
-                    return;
-                }
                 let Some(detail) = self.live_artifacts.detail.as_ref() else {
                     return;
                 };
                 let art_id = detail.summary.id.clone();
-                let base_version = detail.latest_version;
+                let base_version = self.live_artifacts.frame.version;
                 let row_id = self.active;
                 if let Some(token) = self.send_service(
                     "artifacts",
@@ -492,9 +952,6 @@ impl Workbench {
                 }
             }
             ArtifactFrameEvent::Comment { body, anchor } => {
-                if self.live_artifacts.is_action_busy() || !self.services_ready() {
-                    return;
-                }
                 let Some(art_id) = self.live_artifacts.frame.artifact_id.clone() else {
                     return;
                 };
@@ -518,9 +975,6 @@ impl Workbench {
                 }
             }
             ArtifactFrameEvent::Reply { thread_id, body } => {
-                if self.live_artifacts.is_action_busy() || !self.services_ready() {
-                    return;
-                }
                 let Some(art_id) = self.live_artifacts.frame.artifact_id.clone() else {
                     return;
                 };
@@ -598,20 +1052,49 @@ impl Workbench {
                 }
             }
             ArtifactFrameEvent::Navigate { path } => {
-                self.open_live_artifact_frame(Some(path), cx);
+                if self.artifact_navigation_blocked(cx) {
+                    return;
+                }
+                self.request_artifact_frame(
+                    Some(path),
+                    self.live_artifacts.frame.surface.is_some(),
+                    cx,
+                );
             }
             ArtifactFrameEvent::Log { text } => {
                 self.live_artifacts.frame.push_log(text);
                 cx.notify();
             }
             ArtifactFrameEvent::Closed => {
-                self.live_artifacts.frame.close();
+                let frame = &mut self.live_artifacts.frame;
+                if frame.surface.is_some() {
+                    frame.guard = None;
+                    frame.draft = false;
+                    frame.status = FrameStatus::Error("request_failed".into());
+                } else {
+                    // The host can finish a detached submission after the user closes its window.
+                    let pending = frame.mutation;
+                    frame.close();
+                    frame.mutation = pending;
+                }
                 cx.notify();
             }
             ArtifactFrameEvent::Error(code) => {
-                self.live_artifacts.frame.close();
-                self.live_artifacts.frame.status = FrameStatus::Error(code.into());
+                let frame = &mut self.live_artifacts.frame;
+                frame.guard = None;
+                frame.status = FrameStatus::Error(code.into());
+                frame.draft = false;
                 cx.notify();
+            }
+        }
+        if mutation {
+            if let Some(action) = &self.live_artifacts.action_in_flight {
+                self.live_artifacts.frame.mutation = Some((action.row_id, action.token));
+                self.live_artifacts.action_error = None;
+            } else {
+                self.live_artifacts.frame.tell(&json!({
+                    "t": "result", "error": artifact_error_label("request_failed", self.theme),
+                }));
             }
         }
     }
@@ -620,6 +1103,206 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts_live::State;
+
+    fn detail(content: Value) -> ArtifactDetail {
+        serde_json::from_value(json!({
+            "summary":{
+                "id":"artifact", "title":"Test", "kind":content["kind"], "version":1,
+                "size":120, "updatedAt":123, "unseen":false, "editing":false, "supported":true,
+            },
+            "title":"Test", "version":1, "latestVersion":1, "content":content,
+            "versions":[], "comments":[],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn detached_reply_does_not_clear_the_native_reply_draft() {
+        let mut state = State {
+            detail: Some(detail(json!({
+                "kind":"web", "entryPath":"index.html", "htmlFiles":["index.html"],
+                "fileCount":1, "totalBytes":120,
+            }))),
+            selected_id: Some("artifact".into()),
+            reply_thread_id: Some("native".into()),
+            frame: ArtifactFrameState {
+                mutation: Some((1, 2)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for token in [2, 3] {
+            state.action_in_flight = Some(PendingAction {
+                token,
+                row_id: 1,
+                kind: ActionKind::Reply {
+                    id: "artifact".into(),
+                    thread_id: "native".into(),
+                },
+            });
+            assert!(state.apply_response(
+                1,
+                token,
+                1,
+                Ok(json!({
+                    "id":"artifact",
+                    "thread":{
+                        "id":"native", "resolved":false, "anchorText":"Example",
+                        "anchorPath":"index.html", "anchorVersion":1,
+                        "comments":[{"byAgent":false,"createdAt":3000,"body":"Reply"}]
+                    }
+                }))
+            ));
+            assert_eq!(state.action_error, None);
+            assert_eq!(
+                state
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .comments
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                state.reply_thread_id.as_deref(),
+                (token == 2).then_some("native")
+            );
+        }
+    }
+
+    #[test]
+    fn inline_pages_follow_restored_and_edited_selection_without_replaying_stale_scroll() {
+        use FramePosition::{Sheet, Slide};
+        let mut state = State {
+            detail: Some(detail(json!({
+                "kind":"slides", "totalSlides":2, "truncated":false,
+                "slides":[{"index":1,"layout":"title"}, {"index":2,"layout":"blank"}],
+            }))),
+            selected_id: Some("artifact".into()),
+            frame: ArtifactFrameState {
+                artifact_id: Some("artifact".into()),
+                version: 1,
+                status: FrameStatus::Live,
+                surface: Some(Surface::default()),
+                position_revision: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.apply_saved_position(&json!({"place":{"kind":"slide", "number":2}}));
+        assert_eq!(state.inline_position(), Some(Slide(1)));
+        state.frame.position = state.inline_position();
+        for bad in [Slide(2), Sheet(0), Slide(1)] {
+            assert_eq!(state.apply_frame_position(bad, 2), None);
+        }
+        assert_eq!(state.apply_frame_position(Slide(0), 1), None);
+        assert_eq!(state.selected_slide, 1);
+        assert_eq!(
+            state.apply_frame_position(Slide(0), 2),
+            Some(json!({"kind":"slide","number":1,"slug":null}))
+        );
+        assert_eq!(state.selected_slide, 0);
+        assert_eq!(state.inline_position(), state.frame.position);
+        state.viewer.mode = InlineMode::Edit;
+        assert_eq!(state.apply_frame_position(Slide(1), 2), None);
+        state.selected_slide = 1;
+        state.viewer.mode = InlineMode::View;
+        assert_ne!(state.inline_position(), state.frame.position);
+        assert_eq!(state.apply_frame_position(Slide(0), 2), None);
+        assert_eq!(state.selected_slide, 1);
+        state.detail = Some(detail(json!({
+            "kind":"sheet","totalSheets":2,"truncated":false,"sheets":[
+              {"name":"Data","totalRows":1,"totalCols":1,"truncated":false},
+              {"name":"Summary","totalRows":1,"totalCols":1,"truncated":false},
+            ]
+        })));
+        state.frame.position = state.inline_position();
+        assert_eq!(state.apply_frame_position(Sheet(2), 2), None);
+        assert_eq!(
+            state.apply_frame_position(Sheet(1), 2),
+            Some(json!({"kind":"range","sheet":"Summary","range":"A1"}))
+        );
+        assert_eq!(state.selected_sheet, 1);
+        state.frame.version = 2;
+        assert_eq!(state.apply_frame_position(Sheet(0), 2), None);
+        assert_eq!(state.selected_sheet, 1);
+    }
+
+    #[test]
+    fn inline_selection_keeps_active_page_and_source_offset() {
+        let web = serde_json::from_value::<ArtifactContent>(json!({
+            "kind":"web", "entryPath":"index.html", "htmlFiles":["index.html", "pages/detail.html"],
+            "fileCount":2, "totalBytes":120,
+        }))
+        .unwrap();
+        let target = selected_target(
+            &web,
+            "pages/detail.html",
+            &json!({
+                "path":"untrusted.html", "src":0, "tag":"h2", "text":"Page subtitle",
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            target.to_wire_json(),
+            Some(json!({
+                "pageFile":"pages/detail.html", "offset":0, "tag":"h2", "text":"Page subtitle",
+            }))
+        );
+        let sheet = serde_json::from_value::<ArtifactContent>(json!({
+            "kind":"sheet", "totalSheets":2, "truncated":false,
+            "sheets":[
+                {"name":"One","totalRows":2,"totalCols":4,"truncated":false},
+                {"name":"Two","totalRows":2,"totalCols":4,"truncated":false}
+            ]
+        }))
+        .unwrap();
+        let cell = |src| {
+            selected_target(
+                &sheet,
+                "workbook.json",
+                &json!({"src":src,"tag":"td","text":"42"}),
+            )
+        };
+        assert_eq!(
+            cell(100_103).unwrap().to_wire_json(),
+            Some(json!({
+                "pageNumber":2, "pageName":"Two", "text":"42",
+            }))
+        );
+        assert!(cell(200_000).is_none());
+    }
+
+    #[test]
+    fn inline_controls_wait_for_ready_and_closing_invalidates_the_draft() {
+        let mut frame = ArtifactFrameState {
+            surface: Some(Surface::default()),
+            status: FrameStatus::Opening,
+            ..Default::default()
+        };
+        frame.update_controls(InlineMode::Edit, 125, false);
+        assert!(frame.inline_surface().is_none());
+        assert!(!frame.is_detached());
+        assert_eq!(frame.zoom, 125);
+        assert_eq!(frame.mode.message()["mode"], "select");
+        assert_eq!(InlineMode::Comment.message()["mode"], "comment");
+        assert!(InlineMode::View.message()["mode"].is_null());
+        frame.status = FrameStatus::Live;
+        assert!(frame.inline_surface().is_some());
+        frame.draft = true;
+        assert!(frame.has_unsaved_draft());
+        frame.draft = false;
+        frame.mutation = Some((0, 12));
+        assert!(frame.has_unsaved_draft());
+        frame.close();
+        assert!(!frame.has_unsaved_draft());
+        assert!(frame.inline_surface().is_none());
+        assert_eq!(frame.mode, InlineMode::View);
+        assert_eq!(frame.status, FrameStatus::Idle);
+    }
 
     #[test]
     fn frame_theme_switch_updates_text_surfaces_and_interaction_states() {

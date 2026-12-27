@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm, readFile, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -35,6 +36,10 @@ export async function verifyLiveArtifactSharing({ LiveArtifactSharing, sharingSn
   }
   const summary = safe(sharingSnapshot(status))
   assert.equal(summary.published[0].url, 'https://example.invalid/p')
+  assert.equal(
+    summary.published[0].artifactDigest,
+    createHash('sha256').update(status.published[0].id).digest('hex'),
+  )
   assert.equal(summary.signedIn, true)
   for (const url of [
     'https://example.invalid/p?auth=secret',

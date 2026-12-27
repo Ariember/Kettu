@@ -24,6 +24,8 @@ pub(crate) mod import;
 pub(crate) mod office;
 pub(crate) mod runtime;
 pub(crate) mod sync;
+pub(crate) mod thumbnails;
+pub(crate) mod viewer;
 
 pub(crate) const ARTIFACT_TITLE_MAX_CHARS: usize = 120;
 pub(crate) const ARTIFACT_COMMENT_MAX_CHARS: usize = 4_000;
@@ -48,9 +50,9 @@ impl LiveKind {
         Self::Document,
         Self::Slides,
         Self::Sheet,
+        Self::Diagram,
         Self::Web,
         Self::Canvas,
-        Self::Diagram,
     ];
 
     pub(crate) fn idx(self) -> usize {
@@ -82,7 +84,7 @@ impl LiveKind {
             Self::Sheet => t.tr("Sheet", "表格"),
             Self::Web => t.tr("Page", "页面"),
             Self::Canvas => t.tr("Canvas", "画布"),
-            Self::Diagram => t.tr("Diagram", "图表"),
+            Self::Diagram => t.tr("Diagram", "图"),
         }
     }
 
@@ -93,7 +95,7 @@ impl LiveKind {
             Self::Sheet => t.tr("Sheets", "表格"),
             Self::Web => t.tr("Pages", "页面"),
             Self::Canvas => t.tr("Canvases", "画布"),
-            Self::Diagram => t.tr("Diagrams", "图表"),
+            Self::Diagram => t.tr("Diagrams", "图"),
         }
     }
 
@@ -114,22 +116,16 @@ pub(crate) enum LiveArrange {
     #[default]
     Recent,
     ByProject,
+    BySession,
     Name,
 }
 
 impl LiveArrange {
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Recent => Self::ByProject,
-            Self::ByProject => Self::Name,
-            Self::Name => Self::Recent,
-        }
-    }
-
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
-            Self::Recent => t.tr("Recent", "最近更新"),
+            Self::Recent => t.tr("Recent", "最近"),
             Self::ByProject => t.tr("By project", "按项目"),
+            Self::BySession => t.tr("By session", "按会话"),
             Self::Name => t.tr("Name", "名称"),
         }
     }
@@ -153,6 +149,7 @@ pub(crate) struct ArtifactSummary {
     pub(crate) project_name: Option<String>,
     pub(crate) session_id: Option<String>,
     pub(crate) session_title: Option<String>,
+    pub(crate) agent_id: Option<String>,
     pub(crate) version: u64,
     pub(crate) size: u64,
     pub(crate) updated_at: i64,
@@ -452,6 +449,8 @@ fn diagram_image<'de, D: serde::Deserializer<'de>>(
 pub(crate) enum ArtifactContent {
     Diagram {
         pages: Vec<DiagramPage>,
+        #[serde(default, rename = "rawJson")]
+        raw_json: Option<String>,
     },
     Document {
         markdown: String,
@@ -1364,6 +1363,12 @@ impl CanvasNoteFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CommentTarget {
     Whole,
+    HtmlElement {
+        page_file: String,
+        offset: Option<u64>,
+        tag: String,
+        text: String,
+    },
     DocumentSection {
         offset: u64,
         tag: String,
@@ -1381,7 +1386,9 @@ impl CommentTarget {
     pub(crate) fn label(&self, t: Theme) -> String {
         match self {
             Self::Whole => t.tr("Whole artifact", "整个产物").to_owned(),
-            Self::DocumentSection { tag, text, .. } => format!("<{tag}> “{text}”"),
+            Self::DocumentSection { tag, text, .. } | Self::HtmlElement { tag, text, .. } => {
+                format!("<{tag}> “{text}”")
+            }
             Self::Page { number, name, .. } => match name {
                 Some(n) if !n.is_empty() => format!("#{number} · {n}"),
                 _ => {
@@ -1398,6 +1405,17 @@ impl CommentTarget {
     fn to_wire_json(&self) -> Option<Value> {
         match self {
             Self::Whole => None,
+            Self::HtmlElement {
+                page_file,
+                offset,
+                tag,
+                text,
+            } => Some(json!({
+                "pageFile": page_file,
+                "offset": offset,
+                "tag": tag,
+                "text": text,
+            })),
             Self::DocumentSection { offset, tag, text } => Some(json!({
                 "offset": offset,
                 "tag": tag,
@@ -1442,6 +1460,9 @@ pub(crate) struct SaveToProjectDraft {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) gallery: crate::pages::artifacts::GalleryState,
+    pub(crate) thumbnails: thumbnails::Thumbnails,
+    pub(crate) viewer: viewer::Viewer,
     pub(crate) loaded: bool,
     pub(crate) dirty: bool,
     pub(crate) items: Vec<ArtifactSummary>,
@@ -1467,6 +1488,8 @@ pub(crate) struct State {
     pub(crate) detail: Option<ArtifactDetail>,
     pub(crate) markdown_cache: Option<CachedMarkdown>,
     pub(crate) doc_scroll: ScrollHandle,
+    pub(crate) inspector_scroll: ScrollHandle,
+    pub(crate) focused_comment_anchor: Option<gpui::ScrollAnchor>,
     pub(crate) doc_outline_open: bool,
     pub(crate) focused_doc_block: Option<usize>,
     pub(crate) focused_thread_id: Option<String>,
@@ -1559,6 +1582,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn clear_comment_editor(&mut self) {
+        self.new_comment = None;
+        self.reply_input = None;
+        self.reply_thread_id = None;
+        self.repinning_thread_id = None;
+    }
+
     pub(crate) fn is_list_loading(&self) -> bool {
         self.list_in_flight.is_some()
     }
@@ -1659,10 +1689,25 @@ impl State {
     }
 
     fn set_detail(&mut self, detail: ArtifactDetail) {
+        let same_item = self
+            .detail
+            .as_ref()
+            .is_some_and(|prev| prev.summary.id == detail.summary.id);
         let target_changed = self.detail.as_ref().is_none_or(|prev| {
             prev.summary.id != detail.summary.id || prev.version != detail.version
         });
         if target_changed {
+            if !detail.can_comment()
+                || (self.viewer.mode == frame::InlineMode::Edit
+                    && !matches!(
+                        detail.content,
+                        ArtifactContent::Web(_) | ArtifactContent::Canvas(_)
+                    ))
+            {
+                self.viewer.mode = frame::InlineMode::View;
+            }
+            self.clear_comment_editor();
+            self.focused_comment_anchor = None;
             self.invalidate_export();
             self.invalidate_stop_sync();
             self.images.reset_for(&detail.summary.id, detail.version);
@@ -1682,7 +1727,6 @@ impl State {
             self.sheet_cell_edit = None;
             self.canvas_note_draft = None;
             self.canvas_rename_draft = None;
-            self.repinning_thread_id = None;
             self.confirm_delete_comment = None;
             self.confirm_save_back = None;
         }
@@ -1742,11 +1786,26 @@ impl State {
         {
             *item = detail.summary.clone();
         }
+        if same_item {
+            match &detail.content {
+                ArtifactContent::Slides { slides, .. } => {
+                    self.selected_slide = self.selected_slide.min(slides.len().saturating_sub(1));
+                }
+                ArtifactContent::Sheet { sheets, .. } => {
+                    self.selected_sheet = self.selected_sheet.min(sheets.len().saturating_sub(1));
+                }
+                ArtifactContent::Diagram { pages, .. } => {
+                    self.selected_sheet = self.selected_sheet.min(pages.len().saturating_sub(1));
+                }
+                _ => {}
+            }
+        } else {
+            self.selected_slide = 0;
+            self.selected_sheet = 0;
+        }
         self.detail = Some(detail);
         self.detail_error = None;
-        self.selected_slide = 0;
-        self.selected_sheet = 0;
-        if target_changed && let Some(pos) = saved_position.as_ref() {
+        if !same_item && let Some(pos) = saved_position.as_ref() {
             self.apply_saved_position(pos);
         }
     }
@@ -1802,7 +1861,7 @@ impl State {
                     self.selected_sheet = idx;
                 }
             }
-            ("page" | "node", ArtifactContent::Diagram { pages }) => {
+            ("page" | "node", ArtifactContent::Diagram { pages, .. }) => {
                 let candidate = place
                     .get("page")
                     .or_else(|| place.get("name"))
@@ -1929,7 +1988,11 @@ impl State {
                     let detail_office = office::extract_detail_office_file(&value);
                     match serde_json::from_value::<ReadPayload>(value) {
                         Ok(payload) => {
-                            if payload.detail.summary.id != pending.artifact_id {
+                            if payload.detail.summary.id != pending.artifact_id
+                                || self
+                                    .requested_version
+                                    .is_some_and(|v| v != payload.detail.version)
+                            {
                                 self.detail_error = Some("invalid_response".into());
                                 return true;
                             }
@@ -1979,14 +2042,11 @@ impl State {
                             detail.comments_truncated = payload.truncated;
                             detail.comments_error = None;
                         }
-                        Ok(_) => return false,
-                        Err(_) => {
-                            detail.comments = None;
+                        _ => {
                             detail.comments_error = Some("invalid_response".into());
                         }
                     },
                     Err(code) => {
-                        detail.comments = None;
                         detail.comments_error = Some(code);
                     }
                 }
@@ -2005,6 +2065,7 @@ impl State {
                 return false;
             }
             let is_reply = matches!(pending.kind, ActionKind::Reply { .. });
+            let is_write = matches!(pending.kind, ActionKind::WriteContent { .. });
             match pending.kind {
                 ActionKind::Rename => match result {
                     Ok(value) => {
@@ -2054,6 +2115,8 @@ impl State {
                                 if self.selected_id.as_deref() == Some(art_id.as_str()) {
                                     self.selected_id = None;
                                     self.detail = None;
+                                    self.frame.close();
+                                    self.viewer = Default::default();
                                 }
                             }
                             Err(_) => self.action_error = Some("invalid_response".into()),
@@ -2099,12 +2162,17 @@ impl State {
                                     deleted_truncated: payload.deleted_truncated,
                                 });
                                 if self.selected_id.as_deref() == Some(art_id.as_str()) {
+                                    if is_write {
+                                        self.apply_slide_selection_after_write(
+                                            payload.detail.version,
+                                        );
+                                    }
                                     self.set_detail(payload.detail);
+                                    self.requested_version = None;
                                 }
                                 self.action_error = None;
                             }
-                            Ok(_) => return false,
-                            Err(_) => self.action_error = Some("invalid_response".into()),
+                            _ => self.action_error = Some("invalid_response".into()),
                         }
                     }
                     Err(code) => self.action_error = Some(code),
@@ -2116,17 +2184,22 @@ impl State {
                             if let Some(detail) = &mut self.detail
                                 && detail.summary.id == art_id
                             {
-                                detail
-                                    .comments
-                                    .get_or_insert_with(Vec::new)
-                                    .push(payload.thread);
-                                detail.comments_error = None;
+                                let threads = detail.comments.get_or_insert_with(Vec::new);
+                                if let Some(thread) =
+                                    threads.iter_mut().find(|t| t.id == payload.thread.id)
+                                {
+                                    *thread = payload.thread;
+                                } else {
+                                    threads.push(payload.thread);
+                                }
+                                if !self.frame.owns_mutation(id, token) {
+                                    self.new_comment = None;
+                                    self.side_tab = DetailTab::Comments;
+                                    self.comments_tab = annotations::CommentsTab::Open;
+                                }
                             }
-                            self.new_comment = None;
-                            self.side_tab = DetailTab::Comments;
                         }
-                        Ok(_) => return false,
-                        Err(_) => self.action_error = Some("invalid_response".into()),
+                        _ => self.action_error = Some("invalid_response".into()),
                     },
                     Err(code) => self.action_error = Some(code),
                 },
@@ -2143,26 +2216,25 @@ impl State {
                     thread_id,
                 } => match result {
                     Ok(value) => match serde_json::from_value::<ThreadPayload>(value) {
-                        Ok(payload) if payload.id == art_id => {
+                        Ok(payload) if payload.id == art_id && payload.thread.id == thread_id => {
                             self.action_error = None;
                             if let Some(detail) = &mut self.detail
                                 && detail.summary.id == art_id
-                                && let Some(threads) = &mut detail.comments
                             {
+                                let threads = detail.comments.get_or_insert_with(Vec::new);
                                 if let Some(slot) = threads.iter_mut().find(|t| t.id == thread_id) {
                                     *slot = payload.thread;
                                 } else {
                                     threads.push(payload.thread);
                                 }
+                                if is_reply && !self.frame.owns_mutation(id, token) {
+                                    self.reply_thread_id = None;
+                                    self.reply_input = None;
+                                }
+                                self.repinning_thread_id = None;
                             }
-                            if is_reply {
-                                self.reply_thread_id = None;
-                                self.reply_input = None;
-                            }
-                            self.repinning_thread_id = None;
                         }
-                        Ok(_) => return false,
-                        Err(_) => self.action_error = Some("invalid_response".into()),
+                        _ => self.action_error = Some("invalid_response".into()),
                     },
                     Err(code) => self.action_error = Some(code),
                 },
@@ -2613,35 +2685,29 @@ impl Workbench {
         target_id: Option<&str>,
         cx: &App,
     ) -> bool {
-        if self.live_artifacts.selected_id.as_deref() == target_id {
+        if target_id.is_some() && self.live_artifacts.selected_id.as_deref() == target_id {
             return false;
         }
-        let renaming_dirty = self
-            .live_artifacts
-            .renaming
-            .as_ref()
-            .is_some_and(|r| r.input.read(cx).value().trim() != r.original.trim());
-        let comment_dirty = self
-            .live_artifacts
-            .new_comment
-            .as_ref()
-            .is_some_and(|c| !c.input.read(cx).value().trim().is_empty());
-        let reply_dirty = self
-            .live_artifacts
-            .reply_input
-            .as_ref()
-            .is_some_and(|inp| !inp.read(cx).value().trim().is_empty());
-        let doc_edit_dirty = self.live_artifacts.doc_edit.is_some();
-        let slide_edit_dirty = self.live_artifacts.slide_edit.is_some();
-        let sheet_edit_dirty = self.live_artifacts.sheet_cell_edit.is_some();
+        let renaming_dirty = self.live_artifacts.renaming.as_ref().is_some_and(|r| {
+            r.input.read(cx).is_composing() || r.input.read(cx).value().trim() != r.original.trim()
+        });
+        let comment_dirty = self.live_artifacts.new_comment.as_ref().is_some_and(|c| {
+            c.input.read(cx).is_composing() || !c.input.read(cx).value().trim().is_empty()
+        });
+        let reply_dirty = self.live_artifacts.reply_input.as_ref().is_some_and(|inp| {
+            inp.read(cx).is_composing() || !inp.read(cx).value().trim().is_empty()
+        });
         let elem_edit_dirty = self.live_artifacts.element_edit.is_some();
         renaming_dirty
             || comment_dirty
             || reply_dirty
-            || doc_edit_dirty
-            || slide_edit_dirty
-            || sheet_edit_dirty
+            || self.live_artifacts.typed_edits_dirty(cx)
             || elem_edit_dirty
+            || !self.live_artifacts.param_drafts.values.is_empty()
+            || !self.live_artifacts.param_drafts.text_inputs.is_empty()
+            || self.live_artifacts.canvas_note_draft.is_some()
+            || self.live_artifacts.canvas_rename_draft.is_some()
+            || self.live_artifacts.frame.has_unsaved_draft()
     }
 
     pub(crate) fn restore_live_artifact_detail(
@@ -2737,6 +2803,11 @@ impl Workbench {
         if artifact_id.is_empty() || self.live.is_none() {
             return;
         }
+        if self.live_artifacts_has_unsaved_draft(Some(&artifact_id), cx) {
+            self.navigate(Page::Artifacts, window, cx);
+            self.artifact_navigation_blocked(cx);
+            return;
+        }
         self.live_artifacts.opened_from_session_idx = Some(self.active);
         self.live_artifacts.mark_seen_on_restore = true;
         self.navigate_subpage_detail(
@@ -2749,23 +2820,11 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_artifact_detail(&mut self, cx: &mut Context<Self>) {
-        self.unwatch_live_artifact(cx);
+        if self.artifact_navigation_blocked(cx) {
+            return;
+        }
         self.record_live_detail_transition(Page::Artifacts, crate::actions::SubPage::Root, None);
-        self.reset_live_artifact_detail_transient();
-        self.live_artifacts.selected_id = None;
-        self.live_artifacts.detail = None;
-        self.live_artifacts.markdown_cache = None;
-        self.live_artifacts.images.clear();
-        self.live_artifacts.requested_version = None;
-        self.live_artifacts.read_in_flight = None;
-        self.live_artifacts.comments_in_flight = None;
-        self.live_artifacts.selected_canvas_id = None;
-        self.live_artifacts.selected_canvas_page_id = None;
-        self.live_artifacts.selected_canvas_note_id = None;
-        self.live_artifacts.canvas_focus_selected = false;
-        self.live_artifacts.canvas_zoom_pct = 100;
-        self.live_artifacts.canvas_filter_input = None;
-        self.live_artifacts.opened_from_session_idx = None;
+        self.restore_live_artifact_detail(None, cx);
         cx.notify();
     }
 
@@ -2864,7 +2923,7 @@ impl Workbench {
                     cx.notify();
                 }
             }
-            ArtifactContent::Diagram { pages } => {
+            ArtifactContent::Diagram { pages, .. } => {
                 if let Some(idx) = match_diagram_change_target(pages, target) {
                     self.live_artifacts.selected_sheet = idx;
                     cx.notify();
@@ -2875,6 +2934,10 @@ impl Workbench {
     }
 
     fn reset_live_artifact_detail_transient(&mut self) {
+        self.live_artifacts.viewer = Default::default();
+        self.live_artifacts.side_tab = DetailTab::Versions;
+        self.live_artifacts.comments_in_flight = None;
+        self.live_artifacts.inspect_html_in_flight = None;
         self.live_artifacts.detail_error = None;
         self.live_artifacts.action_error = None;
         self.live_artifacts.renaming = None;
@@ -2888,11 +2951,10 @@ impl Workbench {
         self.live_artifacts.invalidate_stop_sync();
         self.live_artifacts.slides_presenting = false;
         self.live_artifacts.slides_grid = false;
-        self.live_artifacts.new_comment = None;
-        self.live_artifacts.reply_thread_id = None;
-        self.live_artifacts.reply_input = None;
+        self.live_artifacts.clear_comment_editor();
+        self.live_artifacts.focused_comment_anchor = None;
+        self.live_artifacts.inspector_scroll = ScrollHandle::new();
         self.live_artifacts.confirm_delete_comment = None;
-        self.live_artifacts.repinning_thread_id = None;
         self.live_artifacts.inspected_html = None;
         self.live_artifacts.inspect_html_error = None;
         self.live_artifacts.element_edit = None;
@@ -3020,7 +3082,7 @@ impl Workbench {
 
     pub(crate) fn open_live_artifact(&mut self, artifact_id: String, cx: &mut Context<Self>) {
         let artifact_id = artifact_id.trim().to_owned();
-        if artifact_id.is_empty() || self.live.is_none() || !self.services_ready() {
+        if artifact_id.is_empty() || self.live.is_none() || self.artifact_navigation_blocked(cx) {
             return;
         }
         self.record_live_detail_transition(
@@ -3028,26 +3090,10 @@ impl Workbench {
             crate::actions::SubPage::Root,
             Some(crate::actions::DetailTarget::Artifact(artifact_id.clone())),
         );
-        self.live_artifacts.selected_id = Some(artifact_id.clone());
-        self.reset_live_artifact_detail_transient();
-        self.watch_live_artifact(artifact_id.clone(), cx);
-        if self
-            .live_artifacts
-            .detail
-            .as_ref()
-            .is_some_and(|d| d.summary.id != artifact_id)
-        {
-            self.live_artifacts.detail = None;
-            self.live_artifacts.markdown_cache = None;
-            self.live_artifacts.images.clear();
-            self.live_artifacts.selected_canvas_id = None;
-            self.live_artifacts.selected_canvas_page_id = None;
-            self.live_artifacts.selected_canvas_note_id = None;
-            self.live_artifacts.canvas_focus_selected = false;
-            self.live_artifacts.canvas_zoom_pct = 100;
-            self.live_artifacts.canvas_filter_input = None;
-        }
-        self.request_live_artifact_read(artifact_id, None, true, cx);
+        self.live_artifacts.opened_from_session_idx = None;
+        self.live_artifacts.mark_seen_on_restore = true;
+        self.restore_live_artifact_detail(Some(&artifact_id), cx);
+        cx.notify();
     }
 
     pub(crate) fn request_live_artifact_read(
@@ -3057,7 +3103,12 @@ impl Workbench {
         mark_seen: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.artifact_navigation_blocked(cx) {
+            return;
+        }
         if self.live.is_none() || !self.services_ready() {
+            self.live_artifacts.detail_error = Some("disconnected".into());
+            cx.notify();
             return;
         }
         let id = self.active;
@@ -3118,6 +3169,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_artifacts.is_action_busy() || self.artifact_navigation_blocked(cx) {
+            return;
+        }
         let ph = self.theme.tr("Artifact title", "产物标题");
         let initial = current_title.clone();
         let entity = cx.new(|cx| {
@@ -3137,6 +3191,10 @@ impl Workbench {
             },
         );
         self.live_artifacts.subscriptions.push(sub);
+        entity.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
         self.live_artifacts.renaming = Some(RenameDraft {
             id: artifact_id,
             original: current_title,
@@ -3155,6 +3213,9 @@ impl Workbench {
         let Some(draft) = self.live_artifacts.renaming.as_ref() else {
             return;
         };
+        if draft.input.read(cx).is_composing() {
+            return;
+        }
         let next = draft.input.read(cx).value().trim().to_owned();
         if next.is_empty() || next.chars().count() > ARTIFACT_TITLE_MAX_CHARS {
             self.live_artifacts.action_error = Some("invalid_request".into());
@@ -3326,6 +3387,22 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .live_artifacts
+            .detail
+            .as_ref()
+            .is_some_and(ArtifactDetail::can_comment)
+            || self.live_artifacts.is_action_busy()
+            || self.live_artifacts.is_detail_loading()
+            || self.artifact_navigation_blocked(cx)
+        {
+            return;
+        }
+        self.artifact_mode(frame::InlineMode::Comment, window, cx);
+        self.live_artifacts.clear_comment_editor();
+        self.live_artifacts
+            .inspector_scroll
+            .set_offset(Default::default());
         let ph = self.theme.tr("Write a comment…", "写下评论…");
         let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         let sub = cx.subscribe_in(
@@ -3340,11 +3417,11 @@ impl Workbench {
             },
         );
         self.live_artifacts.subscriptions.push(sub);
+        entity.update(cx, |input, cx| input.focus(window, cx));
         self.live_artifacts.new_comment = Some(NewCommentDraft {
             input: entity,
             target,
         });
-        self.live_artifacts.side_tab = DetailTab::Comments;
         self.live_artifacts.action_error = None;
         cx.notify();
     }
@@ -3359,7 +3436,7 @@ impl Workbench {
         ) else {
             return;
         };
-        if detail.summary.deleted_at.is_some() || detail.version < detail.latest_version {
+        if !detail.can_comment() || draft.input.read(cx).is_composing() {
             return;
         }
         let body = draft.input.read(cx).value().trim().to_owned();
@@ -3496,6 +3573,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_artifacts.is_action_busy()
+            || self.live_artifacts.is_detail_loading()
+            || !self
+                .live_artifacts
+                .detail
+                .as_ref()
+                .is_some_and(ArtifactDetail::can_comment)
+            || self.artifact_navigation_blocked(cx)
+        {
+            return;
+        }
+        self.live_artifacts.new_comment = None;
         let ph = self.theme.tr("Write a reply…", "写下回复…");
         let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         let sub = cx.subscribe_in(
@@ -3510,6 +3599,7 @@ impl Workbench {
             },
         );
         self.live_artifacts.subscriptions.push(sub);
+        entity.update(cx, |input, cx| input.focus(window, cx));
         self.live_artifacts.reply_thread_id = Some(thread_id);
         self.live_artifacts.reply_input = Some(entity);
         self.live_artifacts.action_error = None;
@@ -3530,6 +3620,15 @@ impl Workbench {
         ) else {
             return;
         };
+        if !self
+            .live_artifacts
+            .detail
+            .as_ref()
+            .is_some_and(ArtifactDetail::can_comment)
+            || input.read(cx).is_composing()
+        {
+            return;
+        }
         let body = input.read(cx).value().trim().to_owned();
         if body.is_empty() || body.chars().count() > ARTIFACT_COMMENT_MAX_CHARS {
             self.live_artifacts.action_error = Some("invalid_request".into());
@@ -3601,6 +3700,10 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_artifacts.thumbnails.matches_token(token) {
+            self.handle_live_artifact_thumbnail_response(id, token, result, cx);
+            return;
+        }
         if self.receive_artifact_plugin_export_source(id, token, &result, cx) {
             return;
         }
@@ -3661,7 +3764,7 @@ impl Workbench {
             }
             return;
         }
-        if self.handle_live_artifact_frame_response(id, token, result.clone(), cx) {
+        if self.handle_live_artifact_frame_response(id, token, result.clone(), _window, cx) {
             return;
         }
         if self
@@ -3754,13 +3857,16 @@ impl Workbench {
         let changed = self
             .live_artifacts
             .apply_response(id, token, self.active, result);
+        self.finish_live_artifact_frame_action(id, token, changed, cx);
         if !changed {
             return;
         }
+        self.advance_gallery_batch(token, cx);
         if was_comment_change {
             self.sync_live_artifact_frame_threads();
         }
         if was_version_edit
+            && self.live_artifacts.action_error.is_none()
             && let Some(art_id) = self
                 .live_artifacts
                 .detail
@@ -3768,8 +3874,7 @@ impl Workbench {
                 .map(|d| d.summary.id.clone())
             && self.live_artifacts.frame.is_open_for(&art_id)
         {
-            let path = self.live_artifacts.frame.path.clone();
-            self.open_live_artifact_frame((!path.is_empty()).then_some(path), cx);
+            self.reload_live_artifact_frame(cx);
         }
         if was_open_office
             && let Some(new_id) = self.live_artifacts.selected_id.clone()
@@ -3821,9 +3926,10 @@ mod tests {
           ]
         }))
         .unwrap();
-        let ArtifactContent::Diagram { pages } = content else {
+        let ArtifactContent::Diagram { pages, raw_json } = content else {
             panic!("expected a diagram")
         };
+        assert!(raw_json.is_none());
         assert_eq!(pages[0].name, "Start");
         assert_eq!(
             export::ExportFormat::for_kind(LiveKind::Diagram),
@@ -3841,7 +3947,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let ArtifactContent::Diagram { pages } = content else {
+        let ArtifactContent::Diagram { pages, .. } = content else {
             panic!("expected diagram");
         };
 
