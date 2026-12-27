@@ -1,5 +1,5 @@
 use super::*;
-use gpui::point;
+use gpui::{MouseMoveEvent, point};
 use std::time::Duration;
 
 #[test]
@@ -66,4 +66,37 @@ fn stacked_notices_pause_once_across_hover_and_window_visibility() {
     h.app.advance_clock(Duration::from_millis(200));
     h.draw();
     h.read(|app, _| assert!(app.toasts.message().is_none()));
+}
+
+#[test]
+fn a_swipe_dismisses_only_its_card_and_a_short_or_inward_drag_returns() {
+    let mut h = Harness::new(true, false, 980., 720., vec![]);
+    h.update(|app, _, cx| {
+        app.notice("First", cx);
+        app.notice("Second", cx);
+    });
+    h.draw();
+    let start = bounds("toast-card-0").unwrap().center();
+    h.window.simulate_mouse_move(start);
+    h.draw();
+    for (dx, dy, expected) in [
+        (32., 1., Some("Second")),
+        (2., 90., Some("Second")),
+        (-80., 3., Some("First")),
+        (1., -74., None),
+    ] {
+        let pos = start + point(px(dx), px(dy));
+        h.window.simulate_mouse_move(start);
+        h.window.simulate_mouse_down(start, MouseButton::Left);
+        h.draw();
+        h.window.simulate_event(MouseMoveEvent {
+            position: pos,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        h.draw();
+        h.window.simulate_mouse_up(pos, MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert_eq!(app.toasts.message(), expected));
+    }
 }
