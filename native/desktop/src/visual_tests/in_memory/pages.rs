@@ -22,19 +22,28 @@ fn market_rail_glides_between_rows_and_snaps_with_reduced_motion() {
     assert!(bounds("market-fill").unwrap().contains(&skills));
     h.window.simulate_mouse_move(installed);
     h.draw();
+    let first = bounds("market-fill").unwrap();
+    assert!(first.contains(&installed));
     h.app.advance_clock(Duration::from_millis(40));
     h.draw();
     let mid = bounds("market-fill").unwrap().center().y;
     assert!(mid > skills.y && mid < installed.y);
+    assert!(mid > first.center().y);
+    h.window.simulate_mouse_move(skills);
+    h.draw();
+    assert!(bounds("market-fill").unwrap().contains(&skills));
+    h.window.simulate_mouse_move(installed);
+    h.draw();
+    assert!(bounds("market-fill").unwrap().center().y < installed.y);
     h.update(|app, _, cx| {
         app.settings.always_reduce_motion = true;
         cx.notify();
     });
     h.draw();
-    assert!(bounds("market-fill").unwrap().contains(&installed));
+    assert_eq!(bounds("market-fill").unwrap().center().y, installed.y);
     h.window.simulate_mouse_move(skills);
     h.draw();
-    assert!(bounds("market-fill").unwrap().contains(&skills));
+    assert_eq!(bounds("market-fill").unwrap().center().y, skills.y);
 }
 
 #[test]

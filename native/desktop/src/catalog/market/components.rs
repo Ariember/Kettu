@@ -655,9 +655,8 @@ pub(crate) fn render_discover_row(
         .focusable()
         .tab_stop(true)
         .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+        .hover(|s| s.bg(t.c("bg-hover")))
         .on_click(cx.listener(move |this, _, window, cx| on_open(this, window, cx)))
-        .child(crate::ui::motion::hover_tint(t.c("bg-hover"), 11., 120., t))
         .when(show_top_divider, |el| {
             el.child(
                 div()

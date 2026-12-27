@@ -836,10 +836,10 @@ fn activity_bar_btn(
         .focus_visible(move |s| s.bg(focus_bg))
         .text_color(fg)
         .when(active, |el| el.bg(t.c("shell-select")))
-        .when(!active, |el| {
-            el.child(super::hover_tint(hover_bg, 10., 140., t))
+        .hover(move |s| {
+            let s = s.text_color(t.c("shell-ink"));
+            if active { s } else { s.bg(hover_bg) }
         })
-        .hover(move |s| s.text_color(t.c("shell-ink")))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
 }
 

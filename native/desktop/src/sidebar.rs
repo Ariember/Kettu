@@ -36,7 +36,7 @@ use gpui_component::tooltip::Tooltip;
 use crate::{
     Page, Pane, Session, Workbench,
     actions::Overlay,
-    ui::{Theme, col, icon, motion::hover_tint, row},
+    ui::{Theme, col, icon, row},
 };
 
 const IS_MAC: bool = cfg!(target_os = "macos");
@@ -122,16 +122,6 @@ impl Metrics {
     fn tool_size(self) -> (f32, f32) {
         let edge = self.sec_h.as_f32();
         (edge, edge)
-    }
-
-    fn row_tools(self, id: impl FnOnce() -> SharedString, tools: Div, t: Theme) -> AnyElement {
-        // Compact actions are always present, even on rows outside the viewport.
-        // Only a newly revealed set of actions needs an animation and a frame.
-        if self.compact_tools || t.reduce_motion {
-            tools.into_any_element()
-        } else {
-            crate::ui::motion::enter(tools, id(), (0., 0.), 150, t)
-        }
     }
 }
 
@@ -897,9 +887,8 @@ fn icon_btn(
         .focusable()
         .tab_stop(true)
         .focus_visible(move |s| s.bg(focus_bg))
-        .hover(move |s| s.text_color(t.c("shell-ink")))
+        .hover(move |s| s.bg(hover_bg).text_color(t.c("shell-ink")))
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .child(hover_tint(hover_bg, radius, 120., t))
         .child(
             icon(glyph, glyph_size, fg)
                 .group_hover("sidebar-tool", |s| s.text_color(t.c("shell-ink"))),
@@ -1003,8 +992,7 @@ fn popup_row(
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(|s| s.bg(t.c("shell-select")))
-                .hover(|s| s.text_color(t.c("shell-ink")))
-                .child(hover_tint(t.c("shell-hover"), 7., 150., t))
+                .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
         })
         .child(
             row()
@@ -2901,8 +2889,7 @@ impl Workbench {
                         }),
                 )
                 .when(show_tools, |el| {
-                    el.child(m.row_tools(
-                        || SharedString::from(format!("folder-tools:{project_key}")),
+                    el.child(
                         row()
                             .ml_auto()
                             .mr(m.snap(-2.))
@@ -2960,8 +2947,7 @@ impl Workbench {
                                     this.new_session(arg, window, cx);
                                 })),
                             ),
-                        t,
-                    ))
+                    )
                 })
                 .when(!show_tools, |el| {
                     el.child(row().w(m.sec_h * 2. + px(2.)).mr(m.snap(-2.)).flex_shrink_0()
@@ -3909,11 +3895,7 @@ impl Workbench {
                             }));
                         actions.child(button)
                     });
-                el.child(m.row_tools(
-                    || SharedString::from(format!("session-tools:{scope}:{index}")),
-                    tools,
-                    t,
-                ))
+                el.child(tools)
             })
             .when(completed_selecting, |el| {
                 el.child(row().ml(m.snap(6.0)).flex_shrink_0().child(

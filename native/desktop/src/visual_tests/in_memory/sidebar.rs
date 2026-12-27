@@ -177,6 +177,48 @@ fn sidebar_preview_waits_for_intent_and_stays_open_across_the_gap() {
 }
 
 #[test]
+fn sidebar_hover_paints_the_current_row_on_entry_and_rapid_reversals() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        add_second_folder(&mut h);
+        h.update(|app, _, cx| {
+            app.settings.set_system_motion(false);
+            app.settings.always_reduce_motion = false;
+            app.settings.background_motion = true;
+            cx.set_reduce_motion(false);
+            cx.notify();
+        });
+        h.draw();
+        let color = h.read(|app, _| {
+            assert!(!app.theme.reduce_motion);
+            gpui::Background::from(app.theme.c("shell-hover"))
+        });
+        for index in [1, 2, 1] {
+            let point = bounds(&format!("sidebar-session-{index}"))
+                .unwrap()
+                .center();
+            h.window.simulate_mouse_move(point);
+            h.draw();
+            assert!(bounds("sidebar-fill").unwrap().contains(&point));
+            h.window.update(|_, window, _| {
+                let point = point.scale(window.scale_factor());
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.background == color
+                        && quad.bounds.contains(&point)
+                        && quad.content_mask.bounds.contains(&point)
+                }));
+            });
+            h.app.advance_clock(Duration::from_millis(8));
+        }
+        h.window.simulate_mouse_move(point(px(width - 4.), px(4.)));
+        h.draw();
+        h.app.advance_clock(Duration::from_millis(50));
+        h.draw();
+        assert!(bounds("sidebar-fill").is_err());
+    }
+}
+
+#[test]
 fn compact_sidebar_actions_do_not_queue_an_animation_frame_per_row() {
     let mut h = sidebar(true, false, 680., 640.);
     h.update(|app, _, cx| {
