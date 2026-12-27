@@ -2759,7 +2759,7 @@ try {
   await verifyPhoneMessages(services.LiveClient, { ...host.default, ...host })
   await verifyLiveAttachments(services.LiveClient)
   await verifyLiveOptions(services.LiveClient)
-  await verifyLivePanels(services.LiveClient)
+  await verifyLivePanels(services.LiveClient, services.LiveMediaGrantStore)
   await verifyLivePermissions(services.LiveClient)
   await verifyLiveProjects(services.LiveClient)
   await verifyLiveSearch(services.SearchService)

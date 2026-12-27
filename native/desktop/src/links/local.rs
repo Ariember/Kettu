@@ -220,7 +220,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// Strictly decodes `%XX` bytes inside a `file://` URI while rejecting encoded separators,
 /// encoded dots, double-encoding (`%25`), control bytes, and invalid UTF-8.
-fn decode_file_uri_path(raw: &str) -> Result<String, RejectReason> {
+pub(crate) fn decode_file_uri_path(raw: &str) -> Result<String, RejectReason> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

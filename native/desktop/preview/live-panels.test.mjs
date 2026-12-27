@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict'
+import { readFile, realpath } from 'node:fs/promises'
 import { setImmediate } from 'node:timers/promises'
+import { URL } from 'node:url'
 
 // The user's real logs, prompts, accounts and tools never enter this suite.
-export async function verifyLivePanels(LiveClient) {
+export async function verifyLivePanels(LiveClient, LiveMediaGrantStore) {
   const privateText = 'private-provider-field'
+  const mediaGrants = new LiveMediaGrantStore()
+  const fixture = await realpath(new URL('../assets/kettu-apple-touch-icon.png', import.meta.url))
+  const png = await readFile(fixture)
+  const data = png.toString('base64')
+  const mimeType = 'image/png'
+  const hash = 'a'.repeat(64)
+  const token = 'b'.repeat(26)
+  const image = { type: 'ref', ref: { kind: 'image', mimeType, data } }
   const session = {
     id: 'saved',
     origin: 'user',
@@ -91,9 +101,38 @@ export async function verifyLivePanels(LiveClient) {
         case 'sessions.open':
           return {
             session: globalThis.structuredClone(session),
-            entries: [{ kind: 'user', id: 'main', content: [{ type: 'text', text: 'Hi' }] }],
+            entries: [
+              {
+                kind: 'user',
+                id: 'main',
+                content: [{ type: 'ref', ref: { kind: 'image', mimeType, blob: hash } }],
+              },
+              {
+                kind: 'tool',
+                id: 'photo',
+                title: 'Generate image',
+                toolKind: 'other',
+                status: 'completed',
+                content: [{ type: 'markdown', markdown: 'Output' }, image],
+                locations: [{ path: 'ignore.png' }],
+                permission: null,
+                permissionResult: null,
+              },
+            ],
             seq: 1,
             older: null,
+          }
+        case 'sessions.blob':
+          return { mimeType, bytes: png }
+        case 'media.open':
+          return {
+            kind: 'granted',
+            grant: {
+              url: `kettu-media://${token}/image.png`,
+              kind: 'image',
+              mimeType,
+              size: png.length,
+            },
           }
         case 'sessions.context':
           return { outsideWire: privateText }
@@ -107,10 +146,14 @@ export async function verifyLivePanels(LiveClient) {
     },
   }
   const planReady = Promise.withResolvers()
-  const client = new LiveClient(port, (frame) => {
-    frames.push(frame)
-    if (frame.op === 'thread' && frame.info.plan) planReady.resolve()
-  })
+  const client = new LiveClient(
+    port,
+    (frame) => {
+      frames.push(frame)
+      if (frame.op === 'thread' && frame.info.plan) planReady.resolve()
+    },
+    { mediaGrants },
+  )
   const send = (data) => client.processLine(JSON.stringify({ v: 1, id: 0, ...data }))
   const take = () => {
     assert(!JSON.stringify(frames).includes(privateText), 'private provider data on the pipe')
@@ -129,6 +172,51 @@ export async function verifyLivePanels(LiveClient) {
     take()
     assert.equal((await invoke(ask))[0].error, 'session_not_started')
     const [thread, side] = await invoke(open)
+    assert.equal(thread.op, 'thread')
+    assert(!JSON.stringify(thread).includes(data))
+    const [user, tool] = thread.messages
+    assert.deepEqual(user.images[0].source, { kind: 'blob', hash })
+    assert.deepEqual(tool.info.images, [
+      { source: { kind: 'entry', entry: 'photo', index: 1 }, mimeType },
+    ])
+    assert.equal(tool.info.generatedImages, true)
+    const readImage = async (source) => {
+      const [reply] = await invoke({ op: 'threadmedia', token: 27, source })
+      assert.equal(reply.op, 'threadmedia')
+      assert.equal(reply.epoch, 1)
+      assert.equal(reply.token, 27)
+      return reply.result
+    }
+    const expected = {
+      status: 'ready',
+      mimeType,
+      size: png.length,
+      width: png.readUInt32BE(16),
+      height: png.readUInt32BE(20),
+      base64: data,
+    }
+    assert.deepEqual(await readImage(user.images[0].source), expected)
+    assert.deepEqual(calls.at(-1), ['sessions.blob', { sessionId: 'saved', hash }])
+    assert.deepEqual(await readImage(tool.info.images[0].source), expected)
+    const grant = (sessionId) =>
+      mediaGrants.handle({
+        type: 'host:media-grant',
+        grant: { sessionId, token, path: fixture, mimeType },
+      })
+    // Even an existing local file needs a matching, session-scoped host grant.
+    for (const sessionId of [null, 'other']) {
+      grant(sessionId)
+      assert.equal((await readImage({ kind: 'file', path: fixture })).status, 'forbidden')
+    }
+    grant('saved')
+    const path = 'image%20one.png'
+    assert.deepEqual(await readImage({ kind: 'file', path }), expected)
+    assert.deepEqual(calls.at(-1), [
+      'media.open',
+      { sessionId: 'saved', projectPath: '/work', path },
+    ])
+    mediaGrants.clear()
+    assert.equal((await readImage({ kind: 'file', path: fixture })).status, 'forbidden')
     assert.deepEqual(thread.queue, [
       { entry: 'plain', text: 'notes.md', editable: true },
       { entry: 'file', text: 'notes.md' },
@@ -158,6 +246,7 @@ export async function verifyLivePanels(LiveClient) {
     for (const data of [
       { ...ask, agentId: 'other' },
       { ...read, sessionId: 'other' },
+      { op: 'threadmedia', token: 25, source: { kind: 'file', path: 'a.png', sessionId: 'other' } },
       { op: 'records', token: 1, turn: 'turn-1' },
       { op: 'context', force: true },
     ]) {

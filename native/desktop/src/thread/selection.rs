@@ -22,10 +22,10 @@ pub(super) struct TextPoint {
     pub byte_ix: usize,
 }
 
-/// Reserved invisible prefix inside `raw_text` where `SelectableText` paints the inline globe icon.
+/// Reserved invisible prefix inside `raw_text` where `SelectableText` paints the link icon.
 /// `\u{2003}` (EM SPACE, 1em) reserves the icon box, `\u{2060}` (WORD JOINER) glues it to
 /// `\u{00A0}` (NO-BREAK SPACE) which supplies the gap and glues to the first link character.
-const WEB_LINK_ICON_PREFIX: &str = "\u{2003}\u{2060}\u{00A0}";
+const LINK_ICON_PREFIX: &str = "\u{2003}\u{2060}\u{00A0}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum LinkIcon {
@@ -33,6 +33,7 @@ pub(super) enum LinkIcon {
     None,
     Web,
     LocalWeb,
+    Image,
 }
 
 pub(super) fn link_icon_for_url(url: &str) -> LinkIcon {
@@ -47,7 +48,7 @@ pub(super) fn link_icon_for_url(url: &str) -> LinkIcon {
 
 pub(super) fn push_link_icon_pad(buf: &mut String, pad_bytes: &mut Vec<usize>) -> Range<usize> {
     let start = buf.len();
-    for ch in WEB_LINK_ICON_PREFIX.chars() {
+    for ch in LINK_ICON_PREFIX.chars() {
         pad_bytes.push(buf.len());
         buf.push(ch);
     }
@@ -698,6 +699,7 @@ pub(super) struct SelectableText {
     link_hover_line_color: Hsla,
     link_icon_color: Hsla,
     link_local_icon_color: Hsla,
+    image_link_color: Hsla,
     clip_height: Option<Pixels>,
     selection_color: Hsla,
     selection: Rc<RefCell<SelectionState>>,
@@ -733,6 +735,7 @@ impl SelectableText {
             link_hover_line_color: gpui::transparent_black(),
             link_icon_color: gpui::transparent_black(),
             link_local_icon_color: gpui::transparent_black(),
+            image_link_color: gpui::transparent_black(),
             clip_height: None,
             selection_color,
             selection,
@@ -741,6 +744,11 @@ impl SelectableText {
 
     pub fn with_clip_height(mut self, height: Pixels) -> Self {
         self.clip_height = Some(height);
+        self
+    }
+
+    pub fn with_image_link_color(mut self, color: Hsla) -> Self {
+        self.image_link_color = color;
         self
     }
 
@@ -990,6 +998,8 @@ impl Element for SelectableText {
             if let Some(icon_range) = &link.icon_range {
                 let glyph_color = if hovered_link_ix == Some(link_ix) {
                     self.link_hover_line_color
+                } else if link.icon == LinkIcon::Image {
+                    self.image_link_color
                 } else {
                     self.link_icon_color
                 };
@@ -1050,13 +1060,18 @@ fn paint_link_icon(
     }
     match kind {
         LinkIcon::None => {}
-        LinkIcon::Web => {
+        LinkIcon::Web | LinkIcon::Image => {
+            let glyph = if kind == LinkIcon::Image {
+                "Image01Icon"
+            } else {
+                "Globe02Icon"
+            };
             let icon_size = (line_h * 0.64).clamp(px(11.5), px(14.5)).min(slot_w);
             let top = start_pos.y + (line_h - icon_size) * 0.5;
             let rect = Bounds::new(point(start_pos.x, top), size(icon_size, icon_size));
             let _ = window.paint_svg(
                 rect,
-                SharedString::from("Globe02Icon"),
+                SharedString::from(glyph),
                 None,
                 TransformationMatrix::unit(),
                 color,

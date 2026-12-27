@@ -12,6 +12,7 @@ mod routines;
 mod settings;
 mod sidebar;
 mod thread;
+mod thread_images;
 
 use super::controls::bounds;
 use crate::{

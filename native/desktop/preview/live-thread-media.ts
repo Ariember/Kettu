@@ -2,8 +2,6 @@
 // (user image attachments, carried images, tool/imageGeneration outputs, and Markdown images).
 import { constants as fsConstants } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { HostToMain } from '@shared/host-control'
 import {
@@ -407,10 +405,9 @@ export class LiveMediaGrantStore {
     return true
   }
 
-  resolve(token: string, sessionId: string | null): MediaGrantRecord | null {
+  resolve(token: string, sessionId: string): MediaGrantRecord | null {
     const grant = this.grants.get(token)
-    if (!grant) return null
-    if (grant.sessionId !== null && grant.sessionId !== sessionId) return null
+    if (!grant || grant.sessionId !== sessionId) return null
     this.grants.delete(token)
     this.grants.set(token, grant)
     return grant
@@ -552,89 +549,45 @@ function toBuffer(raw: unknown): Buffer | null {
   return null
 }
 
-function localFileCandidates(projectPath: string, written: string): string[] {
-  const trimmed = written.trim()
-  if (!trimmed) return []
-  const candidates: string[] = []
-  if (FILE_URI.test(trimmed)) {
-    try {
-      candidates.push(fileURLToPath(trimmed))
-    } catch {
-      return []
-    }
-    return candidates
-  }
-  if (HOME_REL.test(trimmed)) {
-    const rest = trimmed.slice(1).replace(/^[\\/]+/, '')
-    candidates.push(path.join(homedir(), rest))
-    return candidates
-  }
-  if (path.isAbsolute(trimmed)) {
-    candidates.push(trimmed)
-    return candidates
-  }
-  if (projectPath) {
-    candidates.push(path.resolve(projectPath, trimmed))
-  }
-  return candidates
-}
-
 async function readVerifiedLocalFile(
-  candidatePaths: readonly string[],
+  grantedPath: string,
   grant: MediaGrant,
 ): Promise<WireThreadMediaResult> {
   if (grant.kind !== 'image' || !SUPPORTED_RASTER_MIMES.has(grant.mimeType)) {
     return { status: 'not_media' }
   }
-  if (grant.tooLarge === true || grant.size > MAX_THREAD_IMAGE_BYTES) {
+  if (grant.tooLarge || grant.size > MAX_THREAD_IMAGE_BYTES) {
     return { status: 'too_large', size: grant.size }
   }
   if (grant.size <= 0) return { status: 'not_found' }
+  // The host already resolved aliases and checked the session's access to this real path.
+  if ((await realpath(grantedPath)) !== grantedPath) return { status: 'forbidden' }
   const flags =
     fsConstants.O_RDONLY |
     (process.platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
       ? fsConstants.O_NOFOLLOW
       : 0)
-  for (const candidate of candidatePaths) {
-    let real: string
-    try {
-      real = await realpath(candidate)
-    } catch {
-      continue
+  const handle = await open(grantedPath, flags)
+  try {
+    const info = await handle.stat()
+    if (
+      !info.isFile() ||
+      info.size !== grant.size ||
+      (grant.mtimeMs !== undefined && info.mtimeMs !== grant.mtimeMs)
+    ) {
+      return { status: 'not_found' }
     }
-    let handle
-    try {
-      handle = await open(real, flags)
-    } catch {
-      continue
+    const buf = Buffer.allocUnsafe(info.size)
+    let offset = 0
+    while (offset < info.size) {
+      const { bytesRead } = await handle.read(buf, offset, info.size - offset, offset)
+      if (bytesRead === 0) return { status: 'not_found' }
+      offset += bytesRead
     }
-    try {
-      const info = await handle.stat()
-      if (!info.isFile() || info.size !== grant.size) continue
-      if (
-        typeof grant.mtimeMs === 'number' &&
-        Number.isFinite(grant.mtimeMs) &&
-        Math.abs(info.mtimeMs - grant.mtimeMs) > 2
-      ) {
-        continue
-      }
-      if (info.size > MAX_THREAD_IMAGE_BYTES) {
-        return { status: 'too_large', size: info.size }
-      }
-      const buf = Buffer.allocUnsafe(info.size)
-      let offset = 0
-      while (offset < info.size) {
-        const { bytesRead } = await handle.read(buf, offset, info.size - offset, offset)
-        if (bytesRead === 0) break
-        offset += bytesRead
-      }
-      if (offset !== info.size) continue
-      return finalizeRasterBytes(buf, grant.mimeType)
-    } finally {
-      await handle.close()
-    }
+    return finalizeRasterBytes(buf, grant.mimeType)
+  } finally {
+    await handle.close()
   }
-  return { status: 'not_found' }
 }
 
 async function readRemoteMediaImage(
@@ -777,10 +730,9 @@ export async function readThreadMedia({
       const { grant } = outcome
       const token = mediaUrlToken(grant.url)
       const grantedRecord = token ? mediaGrants?.resolve(token, sessionId) : null
-      const candidates = grantedRecord
-        ? [grantedRecord.path]
-        : localFileCandidates(projectPath, source.path)
-      return await readVerifiedLocalFile(candidates, grant)
+      if (!grantedRecord || grantedRecord.mimeType !== grant.mimeType)
+        return { status: 'forbidden' }
+      return await readVerifiedLocalFile(grantedRecord.path, grant)
     }
 
     return { status: 'not_found' }

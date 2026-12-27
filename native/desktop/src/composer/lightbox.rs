@@ -1,11 +1,12 @@
-//! Fullscreen image preview lightbox for composer image attachments.
+//! Fullscreen image previews for attachments, artifacts and conversation galleries.
 use super::attachments::{ImagePreview, display_image_title};
 use crate::{
     Workbench,
     actions::Overlay,
     keys::matches_binding,
     layout::{HAS_CAPTION_BUTTONS, TITLE_ROW},
-    ui::{col, icon, row, test_target},
+    thread::images::{Picture, Preview},
+    ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
     AnyElement, ClipboardEntry, ClipboardItem, Context, CursorStyle, FontWeight, KeyDownEvent,
@@ -13,15 +14,29 @@ use gpui::{
     WindowControlArea, div, point, prelude::*, px, rgba,
 };
 use gpui_component::{Icon, IconName, Sizable as _, tooltip::Tooltip};
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::{fs, io, path::PathBuf, sync::Arc, time::Duration};
 
 const ZOOM_STEPS: &[u16] = &[25, 50, 75, 100, 125, 150, 200, 300, 400];
 const MIN_ZOOM: u16 = 25;
 const MAX_ZOOM: u16 = 400;
 
+#[derive(Clone)]
+struct Gallery {
+    session_ix: usize,
+    pictures: Arc<[Picture]>,
+    index: usize,
+}
+
+impl Gallery {
+    fn current(&self) -> &Picture {
+        &self.pictures[self.index]
+    }
+}
+
 pub(crate) struct ImageLightbox {
     pub(crate) name: String,
-    pub(crate) preview: ImagePreview,
+    image: Preview,
+    gallery: Option<Gallery>,
     pub(crate) zoom_pct: u16,
     pan: Point<Pixels>,
     dragging: Option<Point<Pixels>>,
@@ -30,10 +45,11 @@ pub(crate) struct ImageLightbox {
 }
 
 impl ImageLightbox {
-    pub(crate) fn new(name: String, preview: ImagePreview) -> Self {
+    fn new(name: String, image: Preview, gallery: Option<Gallery>) -> Self {
         Self {
             name,
-            preview,
+            image,
+            gallery,
             zoom_pct: 100,
             pan: point(px(0.), px(0.)),
             dragging: None,
@@ -42,7 +58,37 @@ impl ImageLightbox {
         }
     }
 
+    pub(crate) fn preview(&self) -> Option<&ImagePreview> {
+        match &self.image {
+            Preview::Ready(image) => Some(image),
+            _ => None,
+        }
+    }
+
+    fn step_image(&mut self, delta: isize, t: Theme) -> bool {
+        let Some(gallery) = &mut self.gallery else {
+            return false;
+        };
+        let Some(next) = gallery
+            .index
+            .checked_add_signed(delta)
+            .filter(|&next| next < gallery.pictures.len())
+        else {
+            return false;
+        };
+        gallery.index = next;
+        self.name = gallery.current().name(t);
+        self.image = Preview::Loading;
+        self.copied = false;
+        self.copied_timer = None;
+        self.reset_zoom();
+        true
+    }
+
     pub(crate) fn step_zoom(&mut self, zoom_in: bool) -> bool {
+        if self.preview().is_none() {
+            return false;
+        }
         let next = step_zoom_pct(self.zoom_pct, zoom_in);
         if next == self.zoom_pct {
             return false;
@@ -156,12 +202,49 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_lightbox(
+            ImageLightbox::new(name, Preview::Ready(preview), None),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_thread_gallery(
+        &mut self,
+        session_ix: usize,
+        pictures: Arc<[Picture]>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picture) = pictures.get(index) else {
+            return;
+        };
+        let name = picture.name(self.theme);
+        let gallery = Gallery {
+            session_ix,
+            pictures,
+            index,
+        };
+        self.show_lightbox(
+            ImageLightbox::new(name, Preview::Loading, Some(gallery)),
+            window,
+            cx,
+        );
+    }
+
+    fn show_lightbox(
+        &mut self,
+        lightbox: ImageLightbox,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.composer.open_menu = None;
         self.sidebar.close_popups();
         self.sidebar.peek.clear();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
-        self.composer.lightbox = Some(ImageLightbox::new(name, preview));
+        self.composer.lightbox = Some(lightbox);
         self.overlay = Some(Overlay::ImagePreview);
         self.focus.focus(window, cx);
         cx.notify();
@@ -169,6 +252,25 @@ impl Workbench {
 
     pub(crate) fn close_image_lightbox(&mut self) {
         self.composer.lightbox = None;
+    }
+
+    fn step_lightbox_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.composer.lightbox
+            && lb.step_image(delta, self.theme)
+        {
+            cx.notify();
+        }
+    }
+
+    fn retry_lightbox_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.composer.lightbox
+            && matches!(lb.image, Preview::Failed(_))
+            && let Some(gallery) = lb.gallery.clone()
+        {
+            lb.image = Preview::Loading;
+            self.retry_thread_image(gallery.session_ix, gallery.current(), cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn lightbox_key(
@@ -184,6 +286,12 @@ impl Workbench {
         let matches = |key| matches_binding(stroke, key);
         if matches("Esc") || matches("Mod+W") {
             self.dismiss(window, cx);
+        } else if matches("Left") {
+            self.step_lightbox_image(-1, cx);
+        } else if matches("Right") {
+            self.step_lightbox_image(1, cx);
+        } else if matches("Enter") {
+            self.retry_lightbox_image(cx);
         } else if matches("+")
             || matches("=")
             || matches("Shift+=")
@@ -221,8 +329,11 @@ impl Workbench {
         let Some(lb) = self.composer.lightbox.as_mut() else {
             return;
         };
+        let Some(preview) = lb.preview() else {
+            return;
+        };
         let item = ClipboardItem {
-            entries: vec![ClipboardEntry::Image(lb.preview.gpui_image())],
+            entries: vec![ClipboardEntry::Image(preview.gpui_image())],
         };
         cx.write_to_clipboard(item);
         lb.copied = true;
@@ -247,8 +358,11 @@ impl Workbench {
         let Some(lb) = self.composer.lightbox.as_ref() else {
             return;
         };
-        let bytes = lb.preview.bytes().clone();
-        let suggested = suggested_image_filename(&lb.name, lb.preview.extension());
+        let Some(preview) = lb.preview() else {
+            return;
+        };
+        let bytes = preview.bytes().clone();
+        let suggested = suggested_image_filename(&lb.name, preview.extension());
         let dir = std::env::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
@@ -279,15 +393,30 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        if let Some(lb) = &self.composer.lightbox
+            && matches!(lb.image, Preview::Loading)
+            && let Some(gallery) = lb.gallery.clone()
+        {
+            let image = self.thread_image_preview(gallery.session_ix, gallery.current(), cx);
+            if let Some(lb) = &mut self.composer.lightbox {
+                lb.image = image;
+            }
+        }
         let Some(lb) = self.composer.lightbox.as_ref() else {
             return gpui::Empty.into_any_element();
         };
 
+        let preview = lb.preview();
+        let gallery = lb.gallery.as_ref().filter(|g| g.pictures.len() > 1);
         let top_h = TITLE_ROW;
         let avail_w = (w - 64.).max(120.);
         let avail_h = (h - top_h - 92.).max(120.);
-        let (disp_w, disp_h) =
-            fitted_image_size(lb.preview.dimensions(), avail_w, avail_h, lb.zoom_pct);
+        let (disp_w, disp_h) = fitted_image_size(
+            preview.and_then(ImagePreview::dimensions),
+            avail_w,
+            avail_h,
+            lb.zoom_pct,
+        );
         let can_pan = disp_w > avail_w + 1. || disp_h > avail_h + 1.;
         let pan = if can_pan {
             clamp_pan(lb.pan, disp_w, disp_h, avail_w, avail_h)
@@ -297,8 +426,6 @@ impl Workbench {
         let is_dragging = lb.dragging.is_some();
 
         let title = display_image_title(&lb.name).to_owned();
-        let meta = lb.preview.meta_label();
-        let image = lb.preview.image();
         let zoom_pct = lb.zoom_pct;
         let copied = lb.copied;
         let at_min = zoom_pct <= MIN_ZOOM;
@@ -361,13 +488,13 @@ impl Workbench {
                             .text_color(fg)
                             .child(title),
                     )
-                    .when(w >= 380., |d| {
+                    .when_some(preview.filter(|_| w >= 380.), |d, preview| {
                         d.child(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(12.))
                                 .text_color(fg_muted)
-                                .child(meta),
+                                .child(preview.meta_label()),
                         )
                     }),
             )
@@ -378,26 +505,28 @@ impl Workbench {
                 row()
                     .gap(px(4.))
                     .mr(px(if HAS_CAPTION_BUTTONS { 6. } else { 12. }))
-                    .child(
-                        top_btn(
-                            "lightbox-copy",
-                            if copied { "Tick02Icon" } else { "Copy01Icon" },
-                            copy_label,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.copy_lightbox_image(cx);
-                        })),
-                    )
-                    .child(
-                        top_btn("lightbox-save", "Download04Icon", save_label).on_click(
-                            cx.listener(|this, _, _, cx| {
+                    .when(preview.is_some(), |d| {
+                        d.child(
+                            top_btn(
+                                "lightbox-copy",
+                                if copied { "Tick02Icon" } else { "Copy01Icon" },
+                                copy_label,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.save_lightbox_image(cx);
-                            }),
-                        ),
-                    )
-                    .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgba(0xffffff26)))
+                                this.copy_lightbox_image(cx);
+                            })),
+                        )
+                        .child(
+                            top_btn("lightbox-save", "Download04Icon", save_label).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.save_lightbox_image(cx);
+                                }),
+                            ),
+                        )
+                        .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgba(0xffffff26)))
+                    })
                     .child(
                         top_btn("lightbox-close", "Cancel01Icon", close_label).on_click(
                             cx.listener(|this, _, window, cx| {
@@ -467,7 +596,7 @@ impl Workbench {
             }
         }
 
-        let zoom_bar = test_target(row(), "lightbox-zoom-bar")
+        let mut controls = test_target(row(), "lightbox-zoom-bar")
             .id("lightbox-zoom-bar")
             .h(px(34.))
             .px(px(6.))
@@ -477,7 +606,69 @@ impl Workbench {
             .border_1()
             .border_color(rgba(0xffffff1f))
             .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if let Some(gallery) = gallery {
+            let arrow = |delta, enabled, id: &'static str, glyph, label: &'static str| {
+                test_target(row(), id)
+                    .id(id)
+                    .size(px(26.))
+                    .justify_center()
+                    .rounded_full()
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .when(enabled, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(rgba(0xffffff33)))
+                            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.step_lightbox_image(delta, cx);
+                            }))
+                    })
+                    .when(!enabled, |d| d.opacity(0.35))
+                    .child(icon(glyph, 15., fg))
+            };
+            let position = gallery.index + 1;
+            let total = gallery.pictures.len();
+            controls = controls
+                .child(arrow(
+                    -1,
+                    position > 1,
+                    "lightbox-previous",
+                    "ArrowLeft01Icon",
+                    t.tr("Previous image (←)", "上一张 (←)"),
+                ))
+                .child(
+                    test_target(row(), "lightbox-position")
+                        .id("lightbox-position")
+                        .role(Role::Status)
+                        .aria_label(if t.zh {
+                            format!("第 {position} 张，共 {total} 张")
+                        } else {
+                            format!("Image {position} of {total}")
+                        })
+                        .min_w(px(46.))
+                        .justify_center()
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .text_color(fg)
+                        .child(format!("{position} / {total}")),
+                )
+                .child(arrow(
+                    1,
+                    position < total,
+                    "lightbox-next",
+                    "ArrowRight01Icon",
+                    t.tr("Next image (→)", "下一张 (→)"),
+                ))
+                .when(preview.is_some(), |d| {
+                    d.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgba(0xffffff26)))
+                });
+        }
+
+        let zoom_buttons = row()
+            .gap(px(2.))
             .child(
                 test_target(row(), "lightbox-zoom-out")
                     .id("lightbox-zoom-out")
@@ -552,42 +743,87 @@ impl Workbench {
                     .child(icon("PlusSignIcon", 12., fg)),
             );
 
-        let image_card = test_target(div(), "lightbox-image")
-            .id("lightbox-image")
-            .relative()
-            .left(pan.x)
-            .top(pan.y)
-            .flex_shrink_0()
-            .rounded(px(2.))
-            .shadow_lg()
-            .cursor(if is_dragging {
-                CursorStyle::ClosedHand
-            } else if can_pan {
-                CursorStyle::OpenHand
-            } else {
-                CursorStyle::PointingHand
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 2 {
-                        if let Some(lb) = this.composer.lightbox.as_mut() {
-                            lb.toggle_zoom();
+        if preview.is_some() {
+            controls = controls.child(zoom_buttons);
+        }
+
+        let image_card = if let Some(preview) = preview {
+            test_target(div(), "lightbox-image")
+                .id("lightbox-image")
+                .relative()
+                .left(pan.x)
+                .top(pan.y)
+                .flex_shrink_0()
+                .rounded(px(2.))
+                .shadow_lg()
+                .cursor(if is_dragging {
+                    CursorStyle::ClosedHand
+                } else if can_pan {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::PointingHand
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if event.click_count == 2 {
+                            if let Some(lb) = this.composer.lightbox.as_mut() {
+                                lb.toggle_zoom();
+                                cx.notify();
+                            }
+                        } else if can_pan && let Some(lb) = this.composer.lightbox.as_mut() {
+                            lb.dragging = Some(event.position);
                             cx.notify();
                         }
-                    } else if can_pan && let Some(lb) = this.composer.lightbox.as_mut() {
-                        lb.dragging = Some(event.position);
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(
-                gpui::img(image)
-                    .w(px(disp_w))
-                    .h(px(disp_h))
-                    .object_fit(ObjectFit::Contain),
-            );
+                    }),
+                )
+                .child(
+                    gpui::img(preview.image())
+                        .w(px(disp_w))
+                        .h(px(disp_h))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        } else {
+            let error = match lb.image {
+                Preview::Failed(message) => Some(message),
+                _ => None,
+            };
+            col()
+                .items_center()
+                .gap(px(12.))
+                .text_size(px(13.))
+                .text_color(fg)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("lightbox-state")
+                        .role(Role::Status)
+                        .child(error.unwrap_or_else(|| t.tr("Loading image…", "正在加载图片…"))),
+                )
+                .when(error.is_some(), |d| {
+                    let retry = t.tr("Retry", "重试");
+                    d.child(
+                        test_target(row(), "lightbox-retry")
+                            .id("lightbox-retry")
+                            .role(Role::Button)
+                            .aria_label(retry)
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(px(7.))
+                            .bg(hover_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xffffff33)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.retry_lightbox_image(cx);
+                            }))
+                            .child(retry),
+                    )
+                })
+                .into_any_element()
+        };
 
         let stage = row()
             .id("lightbox-stage")
@@ -606,15 +842,17 @@ impl Workbench {
                 }),
             )
             .child(image_card)
-            .child(
-                row()
-                    .absolute()
-                    .bottom(px(20.))
-                    .left_0()
-                    .right_0()
-                    .justify_center()
-                    .child(zoom_bar),
-            );
+            .when(gallery.is_some() || preview.is_some(), |d| {
+                d.child(
+                    row()
+                        .absolute()
+                        .bottom(px(20.))
+                        .left_0()
+                        .right_0()
+                        .justify_center()
+                        .child(controls),
+                )
+            });
 
         col()
             .id("image-lightbox")
@@ -676,6 +914,52 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_navigation_clears_the_previous_image_and_stops_at_both_ends() {
+        let t = Theme {
+            dark: true,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let gallery = Gallery {
+            session_ix: 5,
+            pictures: Arc::from([
+                Picture::file("a.png".to_owned()),
+                Picture::file("b.png".to_owned()),
+            ]),
+            index: 0,
+        };
+        let first = ImagePreview::from_bytes(Arc::from(
+            &include_bytes!("../../assets/kettu-apple-touch-icon.png")[..],
+        ))
+        .unwrap();
+        let mut lb = ImageLightbox::new("a.png".to_owned(), Preview::Ready(first), Some(gallery));
+        assert!(lb.step_zoom(true));
+        lb.pan = point(px(10.), px(22.));
+        lb.dragging = Some(lb.pan);
+        lb.copied = true;
+        assert!(!lb.step_image(-1, t));
+        assert!(lb.preview().is_some());
+        assert!(lb.step_image(1, t));
+        assert_eq!(lb.name, "b.png");
+        assert!(matches!(lb.image, Preview::Loading));
+        assert!(lb.preview().is_none());
+        assert_eq!(lb.zoom_pct, 100);
+        assert_eq!(lb.pan, point(px(0.), px(0.)));
+        assert!(lb.dragging.is_none());
+        assert!(!lb.copied);
+        assert!(!lb.step_zoom(true));
+        assert!(!lb.step_image(1, t));
+        lb.image = Preview::Failed("Could not load image");
+        assert!(lb.preview().is_none());
+        assert!(lb.step_image(-1, t));
+        assert_eq!(lb.name, "a.png");
+        assert!(matches!(lb.image, Preview::Loading));
+    }
 
     #[test]
     fn zoom_steps_clamp_at_bounds() {

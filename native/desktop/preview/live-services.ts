@@ -107,6 +107,7 @@ export interface DesktopRuntime {
   mcpInstaller?: LiveMcpInstall
   terminalBinding?: LiveTerminalBinding
   diagnostics?: LiveDiagnostics
+  mediaGrants?: Pick<import('./live-thread-media').LiveMediaGrantStore, 'resolve'>
   rebuildSearchIndex?: () => Promise<void>
   configSync?: ReturnType<AgentHost['localConfigSync']>
   syncPlugins?: ReturnType<AgentHost['localSyncPlugins']>

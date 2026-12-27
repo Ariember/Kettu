@@ -615,6 +615,7 @@ impl Workbench {
             | Request::Retry { .. }
             | Request::Create { .. }
             | Request::Context
+            | Request::ThreadMedia { .. }
             | Request::SideAsk { .. }
             | Request::SideStop { .. }
             | Request::SideClear { .. }

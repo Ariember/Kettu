@@ -113,6 +113,7 @@ const ALLOWED_REMOTE_OPS: ReadonlySet<string> = new Set([
   'resume',
   'context',
   'requests',
+  'threadmedia',
   'sideask',
   'sidestop',
   'sideunqueue',

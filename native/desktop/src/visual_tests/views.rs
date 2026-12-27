@@ -531,11 +531,9 @@ pub(super) async fn image_attachment(
         "clicking image thumbnail opens lightbox at 100%",
         |app, _| {
             app.overlay == Some(crate::actions::Overlay::ImagePreview)
-                && app
-                    .composer
-                    .lightbox
-                    .as_ref()
-                    .is_some_and(|lb| lb.zoom_pct == 100 && lb.preview.dimensions().is_some())
+                && app.composer.lightbox.as_ref().is_some_and(|lb| {
+                    lb.zoom_pct == 100 && lb.preview().is_some_and(|p| p.dimensions().is_some())
+                })
         },
     )?;
     frame(dir, "image-lightbox", cx).await?;

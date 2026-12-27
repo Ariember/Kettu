@@ -28,6 +28,7 @@ struct Layout {
     wrap: bool,
     expand_code: bool,
     started_live: bool,
+    images: Option<u32>,
     zh: bool,
 }
 
@@ -73,6 +74,7 @@ impl Layout {
             wrap: settings.wrap_code_blocks,
             expand_code: settings.expand_long_code_blocks,
             started_live: ctx.started_live,
+            images: ctx.images.map(|images| images.revision),
             zh: ctx.theme.zh,
         })
     }
@@ -359,6 +361,7 @@ mod tests {
         let mut ctx = MarkdownRenderCtx {
             session_ix: 0,
             msg_ix: 1,
+            images: None,
             settings: &settings,
             theme: Theme {
                 dark: true,

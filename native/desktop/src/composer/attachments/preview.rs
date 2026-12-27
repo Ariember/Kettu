@@ -38,15 +38,23 @@ impl ImagePreview {
     pub(crate) fn from_bytes(bytes: Arc<[u8]>) -> Option<Self> {
         let format = detect_image_format(&bytes)?;
         let dimensions = parse_image_dimensions(&bytes);
+        Some(Self::from_raster(bytes, format, dimensions))
+    }
+
+    pub(crate) fn from_raster(
+        bytes: Arc<[u8]>,
+        format: ImageFormat,
+        dimensions: Option<(u32, u32)>,
+    ) -> Self {
         let size = bytes.len() as u64;
         let image = Arc::new(Image::from_bytes(format, bytes.to_vec()));
-        Some(Self {
+        Self {
             image,
             bytes,
             format,
             dimensions,
             size,
-        })
+        }
     }
 
     pub(crate) fn from_path(path: &Path, max_bytes: u64) -> Option<Self> {
@@ -92,15 +100,13 @@ impl ImagePreview {
 }
 
 pub(crate) fn display_image_title(name: &str) -> &str {
-    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] {
-        if let Some(prefix) = name
-            .len()
-            .checked_sub(ext.len())
-            .filter(|&n| n > 0 && name[n..].eq_ignore_ascii_case(ext))
-            .map(|n| &name[..n])
-        {
-            return prefix;
-        }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    {
+        return stem;
     }
     name
 }
@@ -281,6 +287,8 @@ mod tests {
     #[test]
     fn strips_image_extension_for_display_title() {
         assert_eq!(display_image_title("图片 1.png"), "图片 1");
+        assert_eq!(display_image_title("截图.gif"), "截图");
+        assert_eq!(display_image_title("图片"), "图片");
         assert_eq!(display_image_title("photo.JPEG"), "photo");
         assert_eq!(display_image_title(".png"), ".png");
         assert_eq!(display_image_title("readme.md"), "readme.md");

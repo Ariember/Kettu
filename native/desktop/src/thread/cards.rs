@@ -38,6 +38,7 @@ const TOOL_PREVIEW_LINES: usize = 28;
 const THOUGHT_PREVIEW_LINES: usize = 12;
 #[derive(Clone, Copy)]
 pub(super) struct CardContext<'a> {
+    pub images: Option<&'a super::images::ThreadImages>,
     pub entrance: Option<super::motion::Frame>,
     pub actions_opacity: f32,
     pub actions_focus: Option<&'a gpui::FocusHandle>,
@@ -491,6 +492,7 @@ pub(super) enum UserEditMode {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_user_message(
     text: &str,
+    pictures: &[super::images::Picture],
     card: CardContext<'_>,
     edits: &UserEdits,
     edit_mode: UserEditMode,
@@ -714,30 +716,40 @@ pub(super) fn render_user_message(
         .min_w_0()
         .relative()
         .items_end()
-        .child(
-            div()
-                .max_w(px(bubble_max))
-                .min_w_0()
-                .px(px(crate::settings::themes::length(
-                    "message-user-padding-x",
-                    14.,
-                )))
-                .py(px(crate::settings::themes::length(
-                    "message-user-padding-y",
-                    8.,
-                )))
-                .rounded(px(crate::settings::themes::radius(
-                    "message-user-radius",
-                    12.,
-                )))
-                .border(px(crate::settings::themes::length(
-                    "message-user-border-width",
-                    0.,
-                )))
-                .border_color(t.c("message-user-border"))
-                .bg(t.c("message-user-bg"))
-                .child(bubble_body),
-        )
+        .when_some(card.images.filter(|_| !pictures.is_empty()), |d, images| {
+            d.child(
+                images
+                    .gallery(session_ix, msg_ix, 0, pictures, t, cx)
+                    .max_w(px(bubble_max.min(600.)))
+                    .mb(px(6.)),
+            )
+        })
+        .when(!text.is_empty(), |d| {
+            d.child(
+                div()
+                    .max_w(px(bubble_max))
+                    .min_w_0()
+                    .px(px(crate::settings::themes::length(
+                        "message-user-padding-x",
+                        14.,
+                    )))
+                    .py(px(crate::settings::themes::length(
+                        "message-user-padding-y",
+                        8.,
+                    )))
+                    .rounded(px(crate::settings::themes::radius(
+                        "message-user-radius",
+                        12.,
+                    )))
+                    .border(px(crate::settings::themes::length(
+                        "message-user-border-width",
+                        0.,
+                    )))
+                    .border_color(t.c("message-user-border"))
+                    .bg(t.c("message-user-bg"))
+                    .child(bubble_body),
+            )
+        })
         .child(
             action_bar(card)
                 .justify_end()
@@ -746,19 +758,23 @@ pub(super) fn render_user_message(
                     edit::action(card, edit_mode, full_copy.clone(), cx)
                         .when(has_rewind_panel, |button| button.opacity(1.)),
                 )
-                .child(
-                    action_button(("usr-copy", msg_ix as u64), copy_label, card)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.write_to_clipboard(ClipboardItem::new_string(full_copy.to_string()));
-                            this.thread
-                                .mark_copied(CopiedTarget::Message(session_ix, msg_ix), cx);
-                        }))
-                        .child(super::motion::CopyGlyph {
-                            copied: msg_copied,
-                            t,
-                        }),
-                )
+                .when(!text.is_empty(), |d| {
+                    d.child(
+                        action_button(("usr-copy", msg_ix as u64), copy_label, card)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    full_copy.to_string(),
+                                ));
+                                this.thread
+                                    .mark_copied(CopiedTarget::Message(session_ix, msg_ix), cx);
+                            }))
+                            .child(super::motion::CopyGlyph {
+                                copied: msg_copied,
+                                t,
+                            }),
+                    )
+                })
                 .children(plugin_actions),
         )
         .children(rewind_panel)
@@ -1471,6 +1487,7 @@ fn file_summary_names(paths: &[String], t: Theme) -> String {
 }
 
 pub(super) struct ToolGroupSummary {
+    pictures: Vec<super::images::Picture>,
     parts: Vec<ToolPartCount>,
     current: Option<String>,
     completed_count: usize,
@@ -1650,6 +1667,7 @@ pub(super) fn summarize_tool_group<'a>(
         .then(|| current_call(run, end == messages.len(), t))
         .flatten();
     let mut summary = ToolGroupSummary {
+        pictures: Vec::new(),
         parts: Vec::new(),
         elapsed_ms: group_elapsed_ms(run, current.is_some()),
         current,
@@ -1712,6 +1730,7 @@ pub(super) fn summarize_tool_group<'a>(
         };
         let (glyph, status) = if let Some(info) = info {
             summary.tool_count += 1;
+            summary.pictures.extend_from_slice(&info.images);
             summary.completed_count += usize::from(info.status == "completed");
             let kind = ToolPart::of(info.display_kind());
             let file_kind = |path: &str| {
@@ -2036,6 +2055,12 @@ fn tool_group_header(
     let label = summary.label(t);
     let ongoing = summary.current.is_some();
     let completed = summary.completed_label(t);
+    let thumbnails = match &header {
+        GroupHeader::Inline { open: false, card } => card
+            .images
+            .and_then(|images| images.strip(*card, summary.pictures, cx)),
+        _ => None,
+    };
     let failure = (summary.failed_count > 0).then(|| {
         if t.zh {
             format!("· {} 项失败", summary.failed_count)
@@ -2155,7 +2180,8 @@ fn tool_group_header(
                                 .child(text),
                         )
                     }),
-            ),
+            )
+            .children(thumbnails),
     )
 }
 
@@ -2262,6 +2288,8 @@ pub(super) fn render_tool_message(
         None => inspect_tool(title, body, opts.is_running_step, t),
     };
     let tool_kind = opts.info.map(|info| info.kind.as_str());
+    let pictures = opts.info.map_or(&[][..], |info| info.images.as_slice());
+    let generated = opts.info.is_some_and(|info| info.generated_images);
     let matched_slot = tool_slots.and_then(|slots| slots.match_tool(title, body, tool_kind));
     let slot_show_raw = tool_slots.is_some_and(|slots| slots.is_raw_mode((session_ix, msg_ix)));
     let active_running = meta.status == ToolStatus::Running
@@ -2295,7 +2323,14 @@ pub(super) fn render_tool_message(
         )
     };
 
+    let gallery = card
+        .images
+        .filter(|_| !pictures.is_empty() && (generated || opts.expanded))
+        .map(|images| images.gallery(session_ix, msg_ix, 0, pictures, t, cx));
     let wrap_rail = |el: Div| -> Div {
+        let el = el.when_some(gallery, |el, gallery| {
+            col().w_full().min_w_0().child(el).child(gallery.mt(px(6.)))
+        });
         if !opts.on_rail {
             return el;
         }
@@ -2463,6 +2498,10 @@ pub(super) fn render_tool_message(
                 })
                 .when(opts.on_rail, |d| d.child(div().flex_1()))
                 .when_some(status_badge, |d, badge| d.child(badge))
+                .when_some(
+                    card.images.filter(|_| !generated && !opts.expanded),
+                    |d, images| d.children(images.strip(card, pictures.to_vec(), cx)),
+                )
                 .when(opts.on_rail && can_open, |d| {
                     d.child(
                         div()

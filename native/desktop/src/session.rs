@@ -521,6 +521,10 @@ pub(crate) struct ToolInfo {
     pub path: Option<String>,
     pub changes: Vec<FileChange>,
     #[serde(default)]
+    pub images: Vec<crate::thread::images::Picture>,
+    #[serde(default, rename = "generatedImages")]
+    pub generated_images: bool,
+    #[serde(default)]
     pub review: Option<crate::review_live::Review>,
 }
 

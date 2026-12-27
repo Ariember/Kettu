@@ -78,6 +78,7 @@ import {
   type TerminalCallHost,
 } from './live-terminal-binding'
 import type { DesktopRuntime } from './live-services'
+import { LiveMediaGrantStore } from './live-thread-media'
 import { PreviewError } from './protocol'
 import { AdapterPort } from './adapter-port'
 import type { HostRequester } from './replica'
@@ -222,6 +223,7 @@ export async function startLiveService(
     request: (method, params) => currentPort.request(method, params),
   }
   const artifactRuntime = new LiveArtifactRuntime()
+  const mediaGrants = new LiveMediaGrantStore()
   const decisionRenderer = new LiveDecisionRenderBridge({ port: portFacade })
   const pluginDesktop = new PluginDesktopBridge()
   let lock: ProfileLock | undefined
@@ -308,6 +310,7 @@ export async function startLiveService(
       boundSettings?.bindDesktopUpdatesRuntime(null)
       settlePendingUpdateQueries()
       artifactRuntime.close()
+      mediaGrants.clear()
       artifactImporter.close()
       decisionRenderer.close()
       pluginDesktop.close()
@@ -563,6 +566,7 @@ export async function startLiveService(
         if (!closing) pluginHost?.setWanted(message.run)
         return
       }
+      if (mediaGrants.handle(message)) return
       if (artifactRuntime.handle(message)) return
       if (artifactImporter.handleHostMessage(message)) return
       hostingNotifications?.handle(message)
@@ -599,6 +603,7 @@ export async function startLiveService(
       desktopCalls?.handle(host, message)
     }
     const handleHostExit = (): void => {
+      mediaGrants.clear()
       if (closing || !folderCoordinator.takePendingRenewal() || renewing) return
       const run = (async () => {
         try {
@@ -812,6 +817,7 @@ export async function startLiveService(
       settings,
       diagnostics,
       grantUploadPath,
+      mediaGrants,
       editors,
       hostId: resolveLocalHostId,
       flushSyncedChanges: () => host?.syncedChanges.flush(),

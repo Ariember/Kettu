@@ -254,6 +254,8 @@ export async function verifyLiveRemoteWorkspace(
               plan: null,
               seq: 1,
             }
+          case 'media.read':
+            return { kind: 'forbidden' }
           case 'files.watch':
           case 'files.unwatch':
             return
@@ -622,6 +624,30 @@ export async function verifyLiveRemoteWorkspace(
   )?.data.frame
   assert.ok(createdFrame, 'expected created frame')
   assert.ok(threadFrame, 'expected initial thread snapshot')
+
+  emitted.length = 0
+  await service.handle(0, 605, {
+    action: 'send',
+    workspaceId: linuxWsId,
+    generation: 1,
+    request: {
+      v: 1,
+      id: 1,
+      op: 'threadmedia',
+      token: 605,
+      source: { kind: 'file', path: 'sample.png' },
+    },
+  })
+  await service.drain()
+  const image = emitted.find((item) => item.data.frame?.op === 'threadmedia')?.data.frame
+  assert.equal(image?.result.status, 'forbidden')
+  assert.equal(image.epoch, 1)
+  assert.equal(image.token, 605)
+  const read = remoteCalls.find((c) => c.method === 'media.read')
+  assert.equal(read.hostId, 'host-linux')
+  assert.equal(read.params.sessionId, 'sess-linux-new')
+  assert.equal(read.params.path, 'sample.png')
+  assert.equal(localPortCalls.length, 0)
 
   // Streaming event forwarded strictly to host-linux workspace.
   emitted.length = 0

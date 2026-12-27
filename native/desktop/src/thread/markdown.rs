@@ -24,6 +24,7 @@ use super::{
 };
 
 pub(crate) mod command;
+mod media;
 pub(crate) mod plugin_slot;
 mod tail;
 
@@ -121,6 +122,7 @@ pub(super) struct RichTextData {
     pub pad_bytes: Arc<[usize]>,
     pub code_pills: Arc<[Range<usize>]>,
     pub links: Arc<[LinkSpan]>,
+    gallery: Option<usize>,
 }
 
 impl RichTextData {
@@ -209,6 +211,7 @@ impl RichTextData {
             t.c("text-tertiary"),
             t.c("thread-fox"),
         )
+        .with_image_link_color(t.c("tile-teal"))
     }
 }
 
@@ -236,6 +239,7 @@ pub(super) struct ListItemData {
 #[derive(Clone)]
 pub(super) struct TableBlockData {
     columns: Vec<TableColumn>,
+    gallery: Option<usize>,
     pub headers: Vec<RichTextData>,
     pub rows: Vec<Vec<RichTextData>>,
 }
@@ -268,12 +272,17 @@ pub(super) struct MdBlock {
 #[derive(Clone, Default)]
 pub(super) struct CachedMarkdown {
     tail: tail::Measurements,
+    galleries: Vec<media::Gallery>,
     pub source: String,
     pub blocks: Vec<MdBlock>,
     pub unclosed_fence: bool,
 }
 
 impl CachedMarkdown {
+    pub(super) fn has_images(&self) -> bool {
+        !self.galleries.is_empty()
+    }
+
     #[cfg(feature = "visual-tests")]
     pub(super) fn skipped_blocks(&self) -> usize {
         self.tail.skipped()
@@ -296,8 +305,7 @@ impl CachedMarkdown {
             let keep = self.blocks.len() - 2;
             let reparse_from = self.blocks[keep].source_range.start;
             if reparse_from <= text.len() && text.is_char_boundary(reparse_from) {
-                let tail_blocks = parse_markdown_slice(&text[reparse_from..], reparse_from);
-                self.tail.retain_prefix(keep);
+                let tail_blocks = self.parse_slice(&text[reparse_from..], reparse_from, keep);
                 self.blocks.truncate(keep);
                 self.blocks.extend(tail_blocks);
                 self.source.push_str(&text[self.source.len()..]);
@@ -306,11 +314,22 @@ impl CachedMarkdown {
             }
         }
 
-        self.tail.retain_prefix(0);
-        self.blocks = parse_markdown_slice(text, 0);
+        self.blocks = self.parse_slice(text, 0, 0);
         self.source.clear();
         self.source.push_str(text);
         self.unclosed_fence = has_unclosed_code_fence(text);
+    }
+
+    fn parse_slice(&mut self, text: &str, offset: usize, keep: usize) -> Vec<MdBlock> {
+        let old = self.galleries.len();
+        let retained = self.galleries.partition_point(|g| g.start < offset);
+        self.galleries.truncate(retained);
+        let blocks = parse_blocks(text, offset, &mut self.galleries);
+        // A new explicit image can replace a preview in an already measured block.
+        let resized = (old != retained || self.galleries.len() != retained)
+            && media::resolve(&mut self.galleries, retained);
+        self.tail.retain_prefix(if resized { 0 } else { keep });
+        blocks
     }
 
     pub fn collect_segments(&self, msg_ix: usize, out: &mut Vec<SourceSegment>) {
@@ -486,8 +505,9 @@ struct InlineAcc {
     italic_depth: usize,
     emphasis_start: (usize, usize),
     strike_depth: usize,
-    link_stack: Vec<(SharedString, bool)>,
+    link_stack: Vec<(SharedString, LinkIcon, bool)>,
     image_stack: Vec<(usize, SharedString)>,
+    media: media::Collector,
 }
 
 impl InlineAcc {
@@ -528,15 +548,14 @@ impl InlineAcc {
             return;
         }
         let (active_link_url, icon_kind, icon_range) =
-            if let Some((url, icon_emitted)) = self.link_stack.last_mut() {
-                let kind = link_icon_for_url(url.as_ref());
-                let range = if !*icon_emitted && kind != LinkIcon::None {
+            if let Some((url, kind, icon_emitted)) = self.link_stack.last_mut() {
+                let range = if !*icon_emitted && *kind != LinkIcon::None {
                     *icon_emitted = true;
                     Some(push_link_icon_pad(&mut self.buf, &mut self.pad_bytes))
                 } else {
                     None
                 };
-                (Some(url.clone()), kind, range)
+                (Some(url.clone()), *kind, range)
             } else {
                 (None, LinkIcon::None, None)
             };
@@ -617,7 +636,8 @@ impl InlineAcc {
         if label.is_empty() {
             return;
         }
-        self.link_stack.push((url.into(), false));
+        let icon = link_icon_for_url(&url);
+        self.link_stack.push((url.into(), icon, false));
         self.push_styled(label, false);
         self.link_stack.pop();
     }
@@ -645,6 +665,7 @@ impl InlineAcc {
             self.pad_bytes.retain(|ix| *ix < trimmed_len);
         }
         RichTextData {
+            gallery: std::mem::take(&mut self.media).gallery,
             raw_text: std::mem::take(&mut self.buf).into(),
             spans: std::mem::take(&mut self.spans).into(),
             pad_bytes: std::mem::take(&mut self.pad_bytes).into(),
@@ -683,6 +704,7 @@ enum ContainerFrame {
     },
     Table {
         alignments: Vec<Alignment>,
+        media: media::Collector,
         in_head: bool,
         headers: Vec<RichTextData>,
         rows: Vec<Vec<RichTextData>>,
@@ -692,6 +714,14 @@ enum ContainerFrame {
 }
 
 fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
+    parse_blocks(slice, base_offset, &mut Vec::new())
+}
+
+fn parse_blocks(
+    slice: &str,
+    base_offset: usize,
+    galleries: &mut Vec<media::Gallery>,
+) -> Vec<MdBlock> {
     let prepared = kettu_markdown::CjkEmphasisPrepared::prepare(slice);
     let mut top_blocks: Vec<MdBlock> = Vec::new();
     let mut stack: Vec<(usize, ContainerFrame)> = Vec::new();
@@ -817,6 +847,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                         range.start,
                         ContainerFrame::Table {
                             alignments,
+                            media: media::Collector::default(),
                             in_head: false,
                             headers: Vec::new(),
                             rows: Vec::new(),
@@ -843,8 +874,17 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     }
                 }
                 Tag::TableCell => {
-                    if let Some((_, ContainerFrame::Table { cur_cell, .. })) = stack.last_mut() {
-                        *cur_cell = Some(InlineAcc::default());
+                    if let Some((
+                        _,
+                        ContainerFrame::Table {
+                            cur_cell, media, ..
+                        },
+                    )) = stack.last_mut()
+                    {
+                        *cur_cell = Some(InlineAcc {
+                            media: std::mem::take(media),
+                            ..Default::default()
+                        });
                     }
                 }
                 Tag::Strong => {
@@ -869,7 +909,17 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     if let Some(inline) = active_inline(&mut stack) {
                         let normalized =
                             crate::links::autolink::normalize_markdown_link_url(&dest_url);
-                        inline.link_stack.push((normalized.into(), false));
+                        let icon = if inline.media.link(
+                            &normalized,
+                            false,
+                            base_offset + range.start,
+                            galleries,
+                        ) {
+                            LinkIcon::Image
+                        } else {
+                            link_icon_for_url(&normalized)
+                        };
+                        inline.link_stack.push((normalized.into(), icon, false));
                     }
                 }
                 Tag::Image {
@@ -878,8 +928,13 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     if let Some(inline) = active_inline(&mut stack) {
                         let url: SharedString =
                             crate::links::autolink::normalize_markdown_link_url(&dest_url).into();
+                        inline
+                            .media
+                            .link(&url, true, base_offset + range.start, galleries);
                         let start = inline.buf.len();
-                        inline.link_stack.push((url.clone(), false));
+                        inline
+                            .link_stack
+                            .push((url.clone(), link_icon_for_url(&url), false));
                         inline.image_stack.push((start, url));
                         if !title.is_empty() {
                             inline.push_styled(&format!("[Image: {title}]"), false);
@@ -987,11 +1042,15 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     if let Some((
                         _,
                         ContainerFrame::Table {
-                            cur_row, cur_cell, ..
+                            cur_row,
+                            cur_cell,
+                            media,
+                            ..
                         },
                     )) = stack.last_mut()
                         && let Some(mut cell) = cur_cell.take()
                     {
+                        *media = std::mem::take(&mut cell.media);
                         cur_row.push(cell.finish());
                     }
                 }
@@ -1035,6 +1094,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                         start,
                         ContainerFrame::Table {
                             alignments,
+                            media,
                             headers,
                             rows,
                             ..
@@ -1048,6 +1108,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                             start..range.end,
                             MdBlockKind::Table(TableBlockData {
                                 columns: table_columns(&alignments, &headers, &rows),
+                                gallery: media.gallery,
                                 headers,
                                 rows,
                             }),
@@ -1113,6 +1174,11 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     {
                         inline.push_autolink(code.trim(), web_url);
                     } else {
+                        if inline.link_stack.is_empty() {
+                            inline
+                                .media
+                                .code(&code, base_offset + range.start, galleries);
+                        }
                         inline.push_styled(&code, true);
                     }
                 }
@@ -1544,6 +1610,7 @@ fn is_keyword(w: &str) -> bool {
 pub(super) struct MarkdownRenderCtx<'a> {
     pub session_ix: usize,
     pub msg_ix: usize,
+    pub images: Option<&'a super::images::ThreadImages>,
     pub theme: Theme,
     pub settings: &'a crate::settings::Settings,
     pub is_streaming_tail: bool,
@@ -1584,6 +1651,7 @@ pub(super) fn code_block_is_folded(
 #[derive(Clone, Copy)]
 struct MarkdownExtras<'a> {
     prose: f32,
+    galleries: &'a [media::Gallery],
     reply_commands: Option<&'a command::ReplyCommandContext>,
     fence_slots: Option<&'a CodeFenceSlots>,
     list_depth: usize,
@@ -1666,6 +1734,7 @@ pub(super) fn render_markdown_doc_with_slots(
     let prose = rctx.prose_size();
     let extras = MarkdownExtras {
         prose,
+        galleries: &doc.galleries,
         reply_commands,
         fence_slots,
         list_depth: 0,
@@ -1725,7 +1794,8 @@ fn render_block_kind(
 ) -> Div {
     let t = rctx.theme;
     let prose = extras.prose;
-    match kind {
+    let first_segment = *seg_ix;
+    let block = match kind {
         MdBlockKind::Paragraph(rich) => {
             let node = SelectableId {
                 msg_ix: rctx.msg_ix,
@@ -1937,6 +2007,23 @@ fn render_block_kind(
         }
         MdBlockKind::Table(table) => render_table(table, rctx, seg_ix),
         MdBlockKind::Rule => div().w_full().h(px(1.)).bg(t.c("border-subtle")),
+    };
+    let gallery = match kind {
+        MdBlockKind::Paragraph(rich) | MdBlockKind::Heading { text: rich, .. } => rich.gallery,
+        MdBlockKind::Table(table) => table.gallery,
+        _ => None,
+    };
+    if let (Some(images), Some(index)) = (rctx.images, gallery)
+        && !extras.galleries[index].pictures.is_empty()
+    {
+        let pictures = &extras.galleries[index].pictures;
+        block.child(
+            images
+                .gallery(rctx.session_ix, rctx.msg_ix, first_segment, pictures, t, cx)
+                .mt(px(6.)),
+        )
+    } else {
+        block
     }
 }
 

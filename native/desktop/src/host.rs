@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Message, Page, Session, Workbench};
+use crate::{Message, Page, Session, Workbench, thread::images};
 
 const VERSION: u8 = 1;
 pub(crate) const MAX_PROMPT_UNITS: usize = 256 * 1024;
@@ -107,6 +107,10 @@ pub(crate) enum Request {
     },
     Watch,
     Context,
+    ThreadMedia {
+        token: u32,
+        source: images::Source,
+    },
     WorkingDiff {
         token: u32,
         path: String,
@@ -222,6 +226,12 @@ enum Update {
         session: live::Summary,
     },
     Failure(live::Failure),
+    ThreadMedia {
+        id: usize,
+        epoch: Option<u32>,
+        token: u32,
+        result: images::MediaResult,
+    },
     WorkingDiff {
         id: usize,
         token: u32,
@@ -332,6 +342,7 @@ pub(crate) struct TurnEnd {
 pub(crate) struct MessageTurnMeta {
     pub at: Option<i64>,
     pub turn_end: Option<TurnEnd>,
+    pub images: Arc<[images::Picture]>,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +350,8 @@ pub(crate) struct MessageTurnMeta {
 enum WireMessage {
     User {
         text: String,
+        #[serde(default)]
+        images: Vec<images::Picture>,
         #[serde(default, rename = "turnEnd")]
         turn_end: Option<Box<TurnEnd>>,
     },
@@ -587,12 +600,17 @@ impl RemoteSession {
             .into_iter()
             .enumerate()
             .map(|(offset, message)| match message {
-                WireMessage::User { text, turn_end } => {
-                    if let Some(end) = turn_end {
+                WireMessage::User {
+                    text,
+                    images,
+                    turn_end,
+                } => {
+                    if turn_end.is_some() || !images.is_empty() {
                         let index = from + offset;
                         let meta = MessageTurnMeta {
                             at: None,
-                            turn_end: Some(*end),
+                            turn_end: turn_end.map(|end| *end),
+                            images: images.into(),
                         };
                         let stored = prior_turn_meta
                             .get(&index)
@@ -609,6 +627,7 @@ impl RemoteSession {
                         let meta = MessageTurnMeta {
                             at,
                             turn_end: turn_end.map(|b| *b),
+                            images: Arc::default(),
                         };
                         let stored = prior_turn_meta
                             .get(&index)
@@ -1217,6 +1236,7 @@ impl Workbench {
         if self.live.is_some() {
             match &update {
                 Update::Side { id, epoch, .. }
+                | Update::ThreadMedia { id, epoch, .. }
                 | Update::SideAck { id, epoch, .. }
                 | Update::Context { id, epoch, .. }
                 | Update::Requests { id, epoch, .. } => {
@@ -1268,6 +1288,11 @@ impl Workbench {
             }
             Update::WorkingDiff { id, token, result } => {
                 self.receive_working_diff(id, token, result);
+            }
+            Update::ThreadMedia {
+                id, token, result, ..
+            } => {
+                self.receive_thread_image(id, token, result, cx);
             }
             Update::Side { id, chat, .. } => {
                 let session = self
@@ -1730,6 +1755,43 @@ mod tests {
     }
 
     #[test]
+    fn thread_images_request_only_a_reference_on_the_bound_row() {
+        let wire = serde_json::to_value(CommandLine {
+            v: VERSION,
+            id: 7,
+            request: Request::ThreadMedia {
+                token: 25,
+                source: images::Source::Entry {
+                    entry: "call".into(),
+                    index: 2,
+                },
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "v": 1, "op":"threadmedia", "id":7, "token":25,
+                "source":{"kind":"entry","entry":"call","index":2}
+            })
+        );
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "v":1, "op":"threadmedia", "id":7, "epoch":3, "token":25,
+            "result":{"status":"too_large","size":11000000}
+        }))
+        .unwrap();
+        assert!(matches!(
+            response.update,
+            Update::ThreadMedia {
+                id: 7,
+                epoch: Some(3),
+                token: 25,
+                result: images::MediaResult::TooLarge
+            }
+        ));
+    }
+
+    #[test]
     fn side_commands_are_distinct_from_main_turns() {
         let wire = |request| {
             serde_json::to_value(CommandLine {
@@ -2001,6 +2063,7 @@ mod tests {
                 vec![
                     WireMessage::User {
                         text: "earlier".into(),
+                        images: Vec::new(),
                         turn_end: None,
                     },
                     tool(),

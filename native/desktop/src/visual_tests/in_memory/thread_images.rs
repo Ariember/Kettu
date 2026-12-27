@@ -1,0 +1,208 @@
+//! The real transcript, image host requests and lightbox, without opening a native window.
+use super::{
+    CASES, Harness, MouseButton, bounds,
+    host::{CommandLine, Host, Request},
+    px,
+};
+use crate::{actions::Overlay, base64::encode_base64, thread::images::Source};
+use async_channel::Receiver;
+use serde_json::{Value, json};
+
+fn connect(h: &mut Harness, messages: Value) -> (Receiver<CommandLine>, u32) {
+    let (mut host, requests) = Host::fixture();
+    host.ready = true;
+    let epoch = h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.settings.usage_local_scan = false;
+        app.sessions[0]
+            .live
+            .bind_test_hierarchy("images", None, false);
+        app.sync_live_sessions(cx);
+        let epoch = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::Open { epoch, .. } => Some(epoch),
+                _ => None,
+            })
+            .unwrap();
+        app.fixture_update(
+            json!({
+                "op":"thread","id":0,"epoch":epoch,"from":0,"messages":messages,
+                "info":{"status":"ready","model":"Codex"},"running":false,
+                "more":false,"queue":[],"paused":false
+            }),
+            window,
+            cx,
+        );
+        cx.notify();
+        epoch
+    });
+    h.draw();
+    (requests, epoch)
+}
+
+fn pending(requests: &Receiver<CommandLine>) -> Vec<(u32, String)> {
+    std::iter::from_fn(|| requests.try_recv().ok())
+        .filter_map(|line| match line.request {
+            Request::ThreadMedia {
+                token,
+                source: Source::File { path },
+            } => {
+                assert_eq!(line.id, 0);
+                Some((token, path))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn respond(h: &mut Harness, epoch: u32, token: u32, result: Value) {
+    h.update(|app, window, cx| {
+        app.fixture_update(
+            json!({"op":"threadmedia","id":0,"epoch":epoch,"token":token,"result":result}),
+            window,
+            cx,
+        );
+    });
+    h.draw();
+}
+
+fn image() -> Value {
+    let mut output = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(80, 48, image::Rgba([0, 116, 220, 255]))
+        .write_to(&mut output, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = output.into_inner();
+    json!({"status":"ready","mimeType":"image/png","width":80,"height":48,
+        "size":bytes.len(),"base64":encode_base64(&bytes)})
+}
+
+fn load_visible(h: &mut Harness, requests: &Receiver<CommandLine>, epoch: u32) -> Vec<String> {
+    let mut loaded = Vec::new();
+    let data = image();
+    loop {
+        let batch = pending(requests);
+        if batch.is_empty() {
+            break;
+        }
+        assert!(batch.len() <= 2);
+        for (token, path) in batch {
+            assert!(!loaded.contains(&path), "duplicate request: {path}");
+            loaded.push(path);
+            respond(h, epoch, token, data.clone());
+        }
+    }
+    loaded.sort();
+    loaded
+}
+
+#[test]
+fn image_only_prompt_and_generated_output_keep_their_own_rows() {
+    let mut h = Harness::new(true, false, 1000., 800., vec![]);
+    let (requests, epoch) = connect(
+        &mut h,
+        json!([
+            {"kind":"user", "text":"", "images":[{"source":{"kind":"file","path":"input.png"}}]},
+            {"kind":"tool", "title":"Read", "body":"done"},
+            {"kind":"tool", "title":"Generate image", "body":"done",
+             "info":{"kind":"other","status":"completed","changes":[], "generatedImages":true,
+                     "images":[{"source":{"kind":"file","path":"result.png"}}]}}
+        ]),
+    );
+    assert_eq!(
+        load_visible(&mut h, &requests, epoch),
+        ["input.png", "result.png"]
+    );
+    assert!(bounds("tool-group-summary").is_err());
+    for row in [0, 2] {
+        let target = bounds(&format!("thread-image-0-{row}-0-0")).unwrap();
+        assert_eq!(target.size, gpui::size(px(80.), px(48.)));
+    }
+}
+
+#[test]
+fn folded_tools_open_the_latest_images_without_toggling_the_group() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let images = (0..12)
+            .map(|i| json!({"source":{"kind":"file","path":format!("shot-{i}.jpg")}}))
+            .collect::<Vec<_>>();
+        let (requests, epoch) = connect(
+            &mut h,
+            json!([
+                {"kind":"tool","title":"Read","body":"done","info":{"kind":"read","status":"completed","changes":[],"images":images}},
+                {"kind":"tool","title":"Test","body":"failed","info":{"kind":"execute","status":"failed","changes":[]}},
+                {"kind":"assistant","text":"Done"}
+            ]),
+        );
+        assert_eq!(
+            load_visible(&mut h, &requests, epoch),
+            ["shot-10.jpg", "shot-11.jpg", "shot-9.jpg"]
+        );
+        let first = bounds("thread-image-0-0-0-9").unwrap();
+        let last = bounds("thread-image-0-0-0-11").unwrap();
+        assert_eq!(first.size, gpui::size(px(38.), px(26.)));
+        assert!(first.right() < last.left() && last.right() <= px(width));
+        h.window.simulate_click(first.center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| {
+            assert_eq!(app.overlay, Some(Overlay::ImagePreview));
+            let lb = app.composer.lightbox.as_ref().unwrap();
+            assert_eq!(lb.name, "shot-9.jpg");
+            assert_eq!(lb.preview().unwrap().dimensions(), Some((80, 48)));
+        });
+        h.window.simulate_keystroke("left");
+        h.draw();
+        assert_eq!(load_visible(&mut h, &requests, epoch), ["shot-8.jpg"]);
+        h.read(|app, _| assert_eq!(app.composer.lightbox.as_ref().unwrap().name, "shot-8.jpg"));
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        assert!(bounds("tool-group-summary").is_ok());
+        assert!(bounds("tool-group-open").is_err());
+    }
+}
+
+#[test]
+fn linked_grid_loads_the_fourth_on_demand_and_recovers_from_failure() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (requests, epoch) = connect(
+            &mut h,
+            json!([
+                {"kind":"assistant","text":"[Lake](lake.png) · [Sun](sun.png) · [Road](road.png) · [Arch](arch.png)\n\nAfter"}
+            ]),
+        );
+        assert_eq!(
+            load_visible(&mut h, &requests, epoch),
+            ["lake.png", "road.png", "sun.png"]
+        );
+        let first = bounds("thread-image-0-0-0-0").unwrap();
+        let last = bounds("thread-image-0-0-0-2").unwrap();
+        assert_eq!(first.size.height, px(96.));
+        assert!((first.size.width - last.size.width).abs() <= px(1.));
+        assert!(first.size.width > px(40.) && last.right() - first.left() <= px(601.));
+        h.window.simulate_click(last.center(), MouseButton::Left);
+        h.draw();
+        h.window
+            .simulate_click(bounds("lightbox-next").unwrap().center(), MouseButton::Left);
+        h.draw();
+        let batch = pending(&requests);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].1, "arch.png");
+        respond(&mut h, epoch + 1, batch[0].0, image());
+        h.read(|app, _| assert!(app.composer.lightbox.as_ref().unwrap().preview().is_none()));
+        respond(&mut h, epoch, batch[0].0, json!({"status":"not_found"}));
+        h.window.simulate_click(
+            bounds("lightbox-retry").unwrap().center(),
+            MouseButton::Left,
+        );
+        h.draw();
+        assert_eq!(load_visible(&mut h, &requests, epoch), ["arch.png"]);
+        h.read(|app, _| {
+            let lb = app.composer.lightbox.as_ref().unwrap();
+            assert_eq!(lb.name, "arch.png");
+            assert!(lb.preview().is_some());
+        });
+    }
+}

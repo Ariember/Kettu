@@ -16,7 +16,7 @@ import type { HostSettingsPart } from '@shared/remote/host-admin'
 import type { SettingsPatch } from '@shared/settings'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage, type SendLiveMessageOptions } from './live-attachments'
-import { readThreadMedia, type LiveMediaGrantStore } from './live-thread-media'
+import { readThreadMedia } from './live-thread-media'
 import { ProjectDirectory, sameProjectPath } from './live-projects'
 import {
   liveProject,
@@ -49,6 +49,7 @@ export { SearchService } from './live-search'
 export { SessionsService } from './live-sessions'
 export { LiveSettings } from './live-settings'
 export { TerminalService } from './live-terminal'
+export { LiveMediaGrantStore } from './live-thread-media'
 export { signInMethods } from './live-agent-signin'
 export { UsageService } from './live-usage'
 
@@ -144,7 +145,7 @@ export class LiveClient {
   private readonly checkTasks = new Set<Promise<void>>()
   private readonly replicas: ReplicaManager
   private readonly services: LiveServices
-  private readonly mediaGrants?: LiveMediaGrantStore
+  private readonly mediaGrants?: DesktopRuntime['mediaGrants']
   private readonly projects: ProjectDirectory
   private readonly attachmentOptions: SendLiveMessageOptions
   private readonly sessions = new SessionDirectory(
@@ -185,7 +186,7 @@ export class LiveClient {
     this.attachmentOptions = this.remote
       ? { remote: true }
       : { grantUploadPath: runtime?.grantUploadPath }
-    this.mediaGrants = (runtime as { mediaGrants?: LiveMediaGrantStore } | undefined)?.mediaGrants
+    this.mediaGrants = this.remote ? undefined : runtime?.mediaGrants
     if (!this.remote && runtime?.settings) {
       this.settingsRef = runtime.settings
       this.savedModels = (id) => runtime.settings.snapshot().workflow.customModels[id] ?? []

@@ -364,6 +364,10 @@ impl Slot {
         self.current() && self.epoch == epoch
     }
 
+    pub(crate) fn media_epoch(&self) -> Option<u32> {
+        self.epoch.filter(|_| self.current() && !self.archiving())
+    }
+
     pub(super) fn disconnect(&mut self) {
         self.preview = None;
         self.clear_options();
@@ -758,6 +762,7 @@ impl Workbench {
             | Request::Detach { .. } => return Ok(request),
             Request::Page if self.sessions[id].live.synced => return Ok(request),
             Request::Context
+            | Request::ThreadMedia { .. }
             | Request::Requests { .. }
             | Request::SideAsk { .. }
             | Request::SideClear { .. }
@@ -1133,6 +1138,17 @@ impl Workbench {
                 }
             }
             "context" => row.finish_context_read(true),
+            "threadmedia" => {
+                if let Some(token) = token {
+                    self.receive_thread_image(
+                        id,
+                        token,
+                        crate::thread::images::MediaResult::Failed,
+                        cx,
+                    );
+                }
+                return Ok(());
+            }
             "requests" => {
                 if let Some(token) = token {
                     self.requests.receive(id, token, None);

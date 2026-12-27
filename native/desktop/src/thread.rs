@@ -2,6 +2,7 @@ mod cards;
 mod changes;
 pub(crate) use changes::working::WorkingDiff;
 pub(crate) mod find;
+pub(crate) mod images;
 mod markdown;
 mod motion;
 pub(crate) use markdown::command as reply_command;
@@ -219,6 +220,8 @@ struct SessionTrack {
 
 #[derive(Default)]
 pub(crate) struct ThreadState {
+    images: HashMap<usize, images::ThreadImages>,
+    image_token: u32,
     user_edits: cards::UserEdits,
     waiting: waiting::Painted,
     sticky: sticky::Header,
@@ -985,7 +988,7 @@ fn is_groupable_tool(msg: &Message) -> bool {
     match msg {
         Message::Tool {
             info: Some(info), ..
-        } => info.review.is_none(),
+        } => info.review.is_none() && (!info.generated_images || info.images.is_empty()),
         // The adapter projects plans and history dividers as untyped tool cards.
         Message::Tool { title, .. } => title != "Plan" && !title.starts_with("Compaction ("),
         _ => false,
@@ -1185,6 +1188,7 @@ impl Workbench {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.prepare_thread_images(session_ix, cx);
         let content_width = width.max(160.0);
         let t = self.theme;
         let focused = self.active == session_ix;
@@ -1799,7 +1803,7 @@ impl Workbench {
         let focused = self.active == session_ix;
         let deck_open = focused && self.pane == Some(Pane::Deck);
 
-        let tool_plan = matches!(msg, Message::Tool { .. }).then(|| {
+        let tool_plan = (matches!(msg, Message::Tool { .. }) && !is_review_tool(msg)).then(|| {
             self.thread.resolve_tool_row_in_pass(
                 session_ix,
                 &session.messages,
@@ -2010,6 +2014,7 @@ impl Workbench {
         let docs = &mut track.docs;
 
         let card = cards::CardContext {
+            images: thread.images.get(&session_ix),
             entrance,
             actions_opacity,
             actions_focus: actions.as_ref().map(|a| &a.focus),
@@ -2062,6 +2067,7 @@ impl Workbench {
                     .and_then(|end| turn_usage::render_turn_end_tag(end, t));
                 render_user_message(
                     text,
+                    turn_meta.as_ref().map_or(&[], |meta| &meta.images),
                     card,
                     &thread.user_edits,
                     edit_mode,
@@ -2089,6 +2095,7 @@ impl Workbench {
                             .is_some_and(|slots| !slots.entries.is_empty())
                 });
                 let rctx = MarkdownRenderCtx {
+                    images: card.images.filter(|_| doc.has_images()),
                     session_ix,
                     msg_ix,
                     theme: t,
