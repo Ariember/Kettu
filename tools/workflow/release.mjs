@@ -1,6 +1,32 @@
 // @ts-check
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, readdirSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
+
+/**
+ * Builds can finish before the push checks. Only the push for this exact commit can qualify it.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {(args: string[]) => string} run
+ * @param {() => Promise<void>} wait
+ */
+export async function checkCi(env, run, wait = () => delay(30_000)) {
+  const { GITHUB_SHA: sha } = env
+  if (!sha || !/^[a-f0-9]{40}$/.test(sha)) throw new Error('Missing or invalid build commit')
+  const path = 'repos/{owner}/{repo}/actions/workflows/ci.yml/runs'
+  for (;;) {
+    const response = run(['api', `${path}?branch=main&event=push&head_sha=${sha}&per_page=1`])
+    const ci = JSON.parse(response).workflow_runs[0]
+    if (ci?.head_sha !== sha || ci.head_branch !== 'main' || ci.event !== 'push') {
+      throw new Error(`No main push CI run for ${sha}`)
+    }
+    if (ci.status === 'completed') {
+      if (ci.conclusion !== 'success')
+        throw new Error(`CI ended with ${ci.conclusion}: ${ci.html_url}`)
+      return ci.html_url
+    }
+    await wait()
+  }
+}
 
 /** @param {NodeJS.ProcessEnv} env */
 export function releasePlan(env) {
@@ -106,9 +132,11 @@ if (import.meta.main) {
   if (process.argv[2] === 'plan' && GITHUB_OUTPUT) {
     const matrix = releasePlan(process.env)
     appendFileSync(GITHUB_OUTPUT, `matrix=${JSON.stringify(matrix)}\n`)
+  } else if (process.argv[2] === 'check-ci') {
+    console.log('Passed CI:', await checkCi(process.env, gh))
   } else if (process.argv[2] === 'upload') {
     uploadRelease(process.env, readdirSync('release'), gh)
   } else {
-    throw new Error('Expected plan or upload with the GitHub Actions release environment')
+    throw new Error('Expected plan, check-ci or upload with the GitHub Actions release environment')
   }
 }

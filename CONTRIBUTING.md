@@ -13,6 +13,8 @@ Use `main` for all development, commits, pull requests and releases, including R
 3. Choose `target`. The default is `win32-x64`; choose `win32-arm64` for Windows ARM64, `all` for both Windows NSIS installers (`Kettu-<version>-<arch>-setup.exe`), or `full-signed` to also include the protocol bridge and signed `native-plugins-manifest.json`. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
 4. Run the workflow. By default, review the installers and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Kettu/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
 
+Before uploading, Release waits for the `main` push CI run on the exact build commit to pass. If that run failed or was cancelled, resolve the failure and rerun CI before retrying the release.
+
 You can rerun a draft with the same targets. A run stops if the tag exists or the draft contains unexpected assets. Use a new version for a published fix.
 
 Windows desktop installers are unsigned and use the workflow's built-in GitHub token. Only `full-signed` adds the protocol bridge and signed `native-plugins-manifest.json` (requiring `UPDATE_SIGNING_KEY` matching the trusted release key). Releases do not build daemon packages or Docker images.

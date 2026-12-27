@@ -183,10 +183,15 @@ jobs:
         run: pnpm format:check --cache --cache-strategy content
 
   test:
-    name: Test
+    name: Test (${{ matrix.suite }})
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.code == 'true' }}
     runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
+    # Keep the process-heavy host tests off the unit test runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, integration]
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -197,7 +202,7 @@ jobs:
       # Vitest builds and loads the same Rust kernel as the desktop and daemon.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - name: Run tests
-        run: pnpm test
+        run: pnpm test:${{ matrix.suite }}
 
   gpui:
     name: GPUI desktop

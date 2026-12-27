@@ -40246,7 +40246,7 @@ describe('continueAfterLimit cold-cache protection and staggered wake-up (#3598)
     expect(h.promptCalls).toHaveLength(1)
   })
 
-  it('honors long cache TTL, pending post-compaction usage, delayed turnLimited, and continueAfterLimit=false (#6774)', async () => {
+  it('honors long cache TTL, pending post-compaction usage and delayed turnLimited (#6774)', async () => {
     vi.useFakeTimers()
     const repo = path.join(dir, 'repo-6774-edge-cases')
     await mkdir(repo, { recursive: true })
@@ -40396,8 +40396,14 @@ describe('continueAfterLimit cold-cache protection and staggered wake-up (#3598)
         limitResetsAt: resetsAt20m,
       },
     })
+  })
 
-    // Case D: continueAfterLimit disabled leaves continuesAt and continuePaused undefined.
+  it('leaves a heavy session unscheduled when continueAfterLimit is disabled (#6774)', async () => {
+    vi.useFakeTimers()
+    const repo = path.join(dir, 'repo-6774-disabled')
+    await mkdir(repo, { recursive: true })
+    const baseNow = 1_800_090_000_000
+    const resetsAt20m = baseNow + 20 * 60_000
     const hOff = createContinueHarness(baseNow, { continueAfterLimit: false })
     hOff.setLimits('claude-code', [
       {

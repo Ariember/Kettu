@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { installerArtifact, releasePlan, uploadRelease } from '../../../tools/workflow/release.mjs'
+import {
+  checkCi,
+  installerArtifact,
+  releasePlan,
+  uploadRelease,
+} from '../../../tools/workflow/release.mjs'
 
 const env = {
   GITHUB_REF: 'refs/heads/main',
@@ -27,6 +32,53 @@ assert.throws(() => releasePlan({ ...env, TARGET: 'invalid' }), /target/)
 assert.throws(() => releasePlan({ ...env, VERSION: '', PUBLISH: 'true' }), /version/)
 for (const VERSION of ['v1.2.3', '1.2', '01.2.3', '1.2.3\nextra']) {
   assert.throws(() => releasePlan({ ...env, VERSION }), /version/)
+}
+
+const ci = {
+  head_sha: env.GITHUB_SHA,
+  head_branch: 'main',
+  event: 'push',
+  status: 'completed',
+  conclusion: 'success',
+  html_url: 'https://github.com/owner/repo/actions/runs/1',
+}
+const runs = (...workflow_runs) => JSON.stringify({ workflow_runs })
+let pending = true
+const passed = await checkCi(
+  env,
+  (args) => {
+    assert.deepEqual(args, [
+      'api',
+      `repos/{owner}/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=${env.GITHUB_SHA}&per_page=1`,
+    ])
+    return runs(pending ? { ...ci, status: 'in_progress', conclusion: null } : ci)
+  },
+  async () => {
+    assert(pending)
+    pending = false
+  },
+)
+assert.equal(passed, ci.html_url)
+assert(!pending)
+await assert.rejects(
+  checkCi(env, () => runs()),
+  /No main push/,
+)
+for (const change of [
+  { head_sha: 'b'.repeat(40) },
+  { head_branch: 'dev' },
+  { event: 'pull_request' },
+]) {
+  await assert.rejects(
+    checkCi(env, () => runs({ ...ci, ...change })),
+    /No main push/,
+  )
+}
+for (const conclusion of ['failure', 'cancelled', 'skipped']) {
+  await assert.rejects(
+    checkCi(env, () => runs({ ...ci, conclusion })),
+    /CI ended/,
+  )
 }
 
 const files = ['Kettu-1.2.3-x64-setup.exe', 'sha256sums.txt']

@@ -171,41 +171,15 @@ jobs:
           path: protocol-bridge/kettu-protocol-bridge-*
           if-no-files-found: error
 
-  test:
-    needs: version
-    name: Test
-    runs-on: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-      - uses: actions/setup-go@v7
-        if: inputs.target == 'full-signed'
-        with:
-          go-version-file: native/bridge/go.mod
-          cache-dependency-path: native/bridge/go.sum
-      - run: pnpm install --frozen-lockfile
-      - name: Test the protocol bridge helper
-        if: inputs.target == 'full-signed'
-        working-directory: native/bridge
-        run: go test -race ./...
-      - run: pnpm test
-      - run: pnpm test:gpui
-
   publish:
-    needs: [version, build, protocol-bridge, test]
+    needs: [version, build, protocol-bridge]
     if: >-
       !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' &&
-      needs.test.result == 'success' &&
       ((inputs.target == 'full-signed' && needs.protocol-bridge.result == 'success') ||
        (inputs.target != 'full-signed' && inputs.version != '' && needs.protocol-bridge.result == 'skipped'))
     runs-on: windows-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v7
@@ -220,6 +194,12 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      # Main CI already runs Vitest, the GPUI suite and the Go race detector on every push.
+      - name: Require successful main CI for the build commit
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/workflow/release.mjs check-ci
       - uses: actions/download-artifact@v8
         with:
           path: artifacts

@@ -45,6 +45,12 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir
 }
 
+async function loadSettings(dir: string) {
+  const settings = await SettingsStore.load(dir)
+  cleanups.push(() => settings.flush())
+  return settings
+}
+
 describe('multi-relay config sync backend IDs and per-ID sync adapter (#5930)', () => {
   it('encodes, parses, and validates own-relay:<id> backend identifiers', () => {
     expect(ownRelaySyncBackendId('home')).toBe('own-relay:home')
@@ -58,7 +64,7 @@ describe('multi-relay config sync backend IDs and per-ID sync adapter (#5930)', 
 
   it('lists each enabled own relay with sync support as own-relay:<id> and binds per-ID keys strictly', async () => {
     const dir = await makeTempDir('kettu-sync-multi-backend-')
-    const settings = await SettingsStore.load(dir)
+    const settings = await loadSettings(dir)
     const home = settings.addOwnRelay({
       id: 'home',
       name: 'Home Relay',
@@ -154,8 +160,8 @@ describe('multi-relay config sync backend IDs and per-ID sync adapter (#5930)', 
   it('syncs multi-relay hosts-network prefs and per-ID service:own-relay-key:<id> secrets across machines', async () => {
     const dirA = await makeTempDir('kettu-sync-machine-a-')
     const dirB = await makeTempDir('kettu-sync-machine-b-')
-    const settingsA = await SettingsStore.load(dirA)
-    const settingsB = await SettingsStore.load(dirB)
+    const settingsA = await loadSettings(dirA)
+    const settingsB = await loadSettings(dirB)
 
     const a1 = settingsA.addOwnRelay({
       id: 'home',
@@ -339,8 +345,8 @@ describe('multi-relay config sync backend IDs and per-ID sync adapter (#5930)', 
   it('syncs concurrent ownRelays and unrelated relay-prefs edits across two devices without LWW loss', async () => {
     const dirA = await makeTempDir('kettu-sync-own-lww-a-')
     const dirB = await makeTempDir('kettu-sync-own-lww-b-')
-    const settingsA = await SettingsStore.load(dirA)
-    const settingsB = await SettingsStore.load(dirB)
+    const settingsA = await loadSettings(dirA)
+    const settingsB = await loadSettings(dirB)
 
     let keysA: Record<string, string> = {}
     let keysB: Record<string, string> = {}
@@ -614,8 +620,8 @@ describe('multi-relay config sync backend IDs and per-ID sync adapter (#5930)', 
   it('guards service:own-relay-key:* with secrets.ownRelay on decryption failure and recovers cleanly (#7538)', async () => {
     const dirA = await makeTempDir('kettu-sync-own-unavailable-a-')
     const dirB = await makeTempDir('kettu-sync-own-unavailable-b-')
-    const settingsA = await SettingsStore.load(dirA)
-    const settingsB = await SettingsStore.load(dirB)
+    const settingsA = await loadSettings(dirA)
+    const settingsB = await loadSettings(dirB)
 
     const PREFIX = Buffer.from('ENC:')
     let decryptLockedA = false

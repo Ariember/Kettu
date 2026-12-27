@@ -13,6 +13,8 @@
 3. `target` 默认是 `win32-x64`；可选择 `win32-arm64`（Windows ARM64）、`all`（同时构建两个 Windows NSIS 安装包 `Kettu-<version>-<arch>-setup.exe`）或 `full-signed`（额外附带协议桥与签名的 `native-plugins-manifest.json`）。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
 4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Kettu/releases)，核对安装包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
 
+上传前，Release 会等待本次构建对应的提交在推送到 `main` 时触发的 CI 通过。如果 CI 失败或被取消，请先解决问题并重新运行 CI，再重试发布。
+
 草稿可以用同一组目标重新构建。标签已存在或草稿中有本次构建未包含的附件时，工作流会停止。修复已发布版本时请使用新版本号。
 
 Windows 桌面安装包未经签名，发布只用工作流内置的 GitHub 令牌。仅 `full-signed` 额外构建协议桥并生成签名的 `native-plugins-manifest.json`（要求配置与受信任公钥匹配的 `UPDATE_SIGNING_KEY`）。发布流程不包含守护进程安装包或 Docker 镜像。
