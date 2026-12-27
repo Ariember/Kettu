@@ -1,19 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { haystackOf, markParts, matchesSearchWords } from './global-search'
-import {
-  buildMarkdownFindIndex,
-  findMarkdownMatches,
-  resolveMarkdownMatchRange,
-} from './markdown-find'
-import { fold, foldBulk, foldText, queryWords } from './search-fold'
+import { haystackOf, matchesSearchWords } from './global-search'
+import { fold, foldBulk, foldText, matchSpans, queryWords } from './search-fold'
 
-/** The `[start, end)` ranges of the original text a find in one chunk would step through. */
-function foundRanges(text: string, query: string): [number, number][] {
-  const index = buildMarkdownFindIndex([{ text }])
-  return findMarkdownMatches(index, query).spans.map((span) => {
-    const range = resolveMarkdownMatchRange(index, span)!
-    return [range.startOffset, range.endOffset]
-  })
+function foundRanges(text: string, query: string) {
+  const folded = fold(text)
+  return matchSpans(folded.text, queryWords(query)).map(({ start, end }) => [
+    folded.from[start],
+    folded.from[end],
+  ])
 }
 
 const matches = (text: string, query: string): boolean =>
@@ -27,7 +21,7 @@ describe('Hangul folding (#8766)', () => {
 
   it('finds and marks whole syllables', () => {
     expect(matches('서울강', '서울강')).toBe(true)
-    expect(markParts('서울강', queryWords('서울강'))).toEqual([{ text: '서울강', match: true }])
+    expect(foundRanges('서울강', '서울강')).toEqual([[0, 3]])
     expect(foundRanges('한강 서울강', '울강')).toEqual([[4, 6]])
   })
 

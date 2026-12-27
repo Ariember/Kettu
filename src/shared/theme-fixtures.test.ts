@@ -1,8 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { collectThemeCssAssetRefs, rewriteThemeCssUrls } from './theme-css'
-import { keepTextOffTrust } from './theme-css-text'
+import { collectThemeCssAssetRefs } from './theme-css'
 import { validateThemePackage, type ThemePackageFile } from './theme-package'
 import {
   contrastIssues,
@@ -38,7 +37,7 @@ function loadPackageFiles(rootDir: string): ThemePackageFile[] {
   return out
 }
 
-describe('sample theme fixtures, css url rewriting, and overlay contrast', () => {
+describe('sample theme fixtures, CSS asset references, and overlay contrast', () => {
   for (const slug of SAMPLE_THEMES) {
     it(`validates sample package fixture "${slug}" cleanly`, () => {
       const files = loadPackageFiles(join(FIXTURES_DIR, slug))
@@ -50,7 +49,6 @@ describe('sample theme fixtures, css url rewriting, and overlay contrast', () =>
       expect(result.pkg.cssText).not.toBeNull()
       expect(result.pkg.componentProblems).toEqual([])
       expect(result.pkg.componentNotes).toEqual([])
-      expect(keepTextOffTrust(result.pkg.cssText!)).toBe(result.pkg.cssText)
 
       // Check every declared variant's contrast including built-in primary hover defaults, region
       // overlays, and window translucency.
@@ -90,7 +88,7 @@ describe('sample theme fixtures, css url rewriting, and overlay contrast', () =>
     })
   }
 
-  it('rewrites relative asset URLs in theme.css and blocks built-in font hijacking', () => {
+  it('collects relative font and image references in theme.css', () => {
     const css = `
       @font-face {
         font-family: "Inter Variable";
@@ -100,16 +98,10 @@ describe('sample theme fixtures, css url rewriting, and overlay contrast', () =>
         background-image: url("./assets/bg.png");
       }
     `
-    expect(
-      collectThemeCssAssetRefs(css)
-        .map((r) => r.asset)
-        .sort(),
-    ).toEqual(['assets/bg.png', 'assets/custom.woff2'])
-    const rewritten = rewriteThemeCssUrls(css, (asset) => `kettu-theme://demo/${asset}?v=2`)
-    expect(rewritten).toContain('kettu-theme://demo/assets/bg.png?v=2')
-    expect(rewritten).toContain('kettu-theme://demo/assets/custom.woff2?v=2')
-    // Built-in font family name must be neutralized so Protected Surfaces cannot be poisoned.
-    expect(rewritten).not.toMatch(/font-family\s*:\s*['"]?Inter Variable['"]?/i)
+    expect(collectThemeCssAssetRefs(css)).toEqual([
+      { asset: 'assets/bg.png', kind: 'image' },
+      { asset: 'assets/custom.woff2', kind: 'font' },
+    ])
   })
 
   it('flags contrast issues when an opaque region overlay reduces text contrast below 4.5:1', () => {

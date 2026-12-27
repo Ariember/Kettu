@@ -7,7 +7,6 @@ import {
   type KeptPlace,
 } from './artifact-kept'
 import { applyDocKept, docKeptOf, type DocKept } from './artifact-runtime/document-sheet'
-import { applyBookKept, bookKeptOf } from './artifact-sheet-saver'
 import type { BookKept } from './artifact-runtime/workbook-sheet'
 import { RUNTIME_VERSION } from './artifact-capabilities'
 import {
@@ -68,8 +67,7 @@ describe('an edit too long for a save report', () => {
     })
     expect(applyDocKept({ version: 4, text: now }, document)).toEqual({ kind: 'already-saved' })
     expect(applyDocKept({ version: 4, text: BASE + was }, document)).toEqual({ kind: 'conflict' })
-    const book = bookKeptOf(was, now, 3, false, true)!
-    expect(applyBookKept({ version: 3, text: was }, book)).toEqual({ kind: 'patched', text: now })
+    const book: BookKept = { ...document, version: 3, hash: document.hash! }
 
     const said = message({ doc: { t: 'kept', seq: 5, kept: document } })
     expect(new TextEncoder().encode(JSON.stringify(said)).length).toBeLessThan(
@@ -86,7 +84,6 @@ describe('an edit too long for a save report', () => {
 
   it('is refused when it is malformed or longer than a version may hold', () => {
     const kept: DocKept = docKeptOf(BASE, LARGE, 3, false, true)!
-    const book: BookKept = bookKeptOf(BASE, LARGE, 3, false, true)!
     for (const bad of [
       { ...kept, cut: -1 },
       { ...kept, was: 'x' },
@@ -95,8 +92,7 @@ describe('an edit too long for a save report', () => {
       { ...kept, now: 'x'.repeat(KEPT_WHOLE_CHARS + 1) },
     ]) {
       expect(parseSelectMessage(message({ doc: { t: 'kept', seq: 1, kept: bad } }))).toBeNull()
-      const same = { ...bad, version: bad.version && book.version }
-      expect(parseSelectMessage(message({ book: { t: 'kept', seq: 1, kept: same } }))).toBeNull()
+      expect(parseSelectMessage(message({ book: { t: 'kept', seq: 1, kept: bad } }))).toBeNull()
     }
     expect(parseSelectMessage(message({ doc: { t: 'kept', seq: -1, kept } }))).toBeNull()
     // Never through a save report, whose own limit is small.

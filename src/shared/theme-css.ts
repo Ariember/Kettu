@@ -1,6 +1,5 @@
 // Checked theme CSS: enforces that theme.css (and inline SVG styles) stay data-only, referencing
-// only the package's own assets/ and never importing or hitting the network. Text it writes is kept
-// off surfaces that ask for trust when it is applied (`theme-css-text.ts`).
+// only the package's own assets/ and never importing or hitting the network.
 
 import {
   ident,
@@ -431,46 +430,9 @@ export function validateThemeCss(
   return { ok: true, assets: [...referenced].sort() }
 }
 
-const RESERVED_BUILTIN_FONT_FAMILIES = new Set([
-  'inter variable',
-  'manrope variable',
-  'jetbrains mono variable',
-  'source serif 4 variable',
-  'platform chinese',
-])
-
 export interface ThemeCssAssetRef {
   asset: string
   kind: 'image' | 'font'
-}
-
-interface TextSpanReplacement {
-  start: number
-  end: number
-  text: string
-}
-
-function escapeCssUrlString(url: string): string {
-  return url
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\r|\n|\f/g, '')
-}
-
-function fontFamilyNameFromDecl(decl: Declaration): string | null {
-  if (decl.value.type !== 'Value') return null
-  const parts: string[] = []
-  for (const child of nonWhitespaceChildren(decl.value)) {
-    if (child.type === 'String') {
-      parts.push(child.value)
-    } else if (child.type === 'Identifier') {
-      parts.push(ident.decode(child.name))
-    } else if (child.type === 'Operator' && child.value === ',') {
-      break
-    }
-  }
-  const joined = parts.join(' ').trim().toLowerCase().replace(/\s+/g, ' ')
-  return joined.length > 0 ? joined : null
 }
 
 export interface ThemeCssSvgFilterRef {
@@ -589,110 +551,4 @@ export function collectThemeCssSvgFilterRefs(css: string): ThemeCssSvgFilterRef[
     },
   })
   return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, ref]) => ref)
-}
-
-/**
- * Rewrites validated package asset URLs inside `theme.css` using `resolveAsset` and prevents
- * `@font-face` rules from shadowing Kettu's built-in font families shared with protected roots.
- */
-export function rewriteThemeCssUrls(
-  css: string,
-  resolveAsset: (assetPath: string, kind: 'image' | 'font') => string | null,
-): string {
-  const ast = parse(css, {
-    positions: true,
-    parseAtrulePrelude: true,
-    parseRulePrelude: true,
-    parseValue: true,
-    parseCustomProperty: true,
-  })
-  const replacements: TextSpanReplacement[] = []
-  const replaceSpan = (node: CssNode, text: string): void => {
-    const start = node.loc?.start.offset
-    const end = node.loc?.end.offset
-    if (start === undefined || end === undefined || end < start) return
-    replacements.push({ start, end, text })
-  }
-  const resolveUrlRef = (
-    raw: string,
-    kind: 'image' | 'font',
-    allowSvgFragment: boolean,
-  ): string => {
-    const parsed = parsePackageAssetRef(raw, { allowSvgFragment })
-    const resolved = parsed ? resolveAsset(parsed.asset, kind) : null
-    if (!resolved) return 'data:,'
-    return parsed?.fragment ? `${resolved}#${parsed.fragment}` : resolved
-  }
-
-  let imageSetDepth = 0
-  walk(ast, {
-    enter(this: WalkContext, node: CssNode) {
-      const inFontFace = this.atrule !== null && decodeIdent(this.atrule.name) === 'font-face'
-      const kind: 'image' | 'font' = inFontFace ? 'font' : 'image'
-
-      if (
-        inFontFace &&
-        node.type === 'Declaration' &&
-        decodeIdent(node.property) === 'font-family'
-      ) {
-        const family = fontFamilyNameFromDecl(node)
-        if (family && RESERVED_BUILTIN_FONT_FAMILIES.has(family)) {
-          replaceSpan(node.value, '"kettu-theme-blocked-font"')
-        }
-        return
-      }
-
-      if (node.type === 'Url') {
-        const allowSvgFragment =
-          imageSetDepth === 0 && allowsSvgFilterFragment(this.declaration, inFontFace)
-        const rewritten = resolveUrlRef(node.value, kind, allowSvgFragment)
-        replaceSpan(node, `url("${escapeCssUrlString(rewritten)}")`)
-        return
-      }
-
-      if (node.type === 'Function') {
-        const fn = decodeIdent(node.name)
-        if (IMAGE_SET_FUNCTIONS.has(fn)) {
-          imageSetDepth++
-        }
-        if (fn === 'url' || fn === 'src') {
-          const args = nonWhitespaceChildren(node)
-          if (args.length === 1 && args[0]!.type === 'String') {
-            const allowSvgFragment =
-              fn === 'url' &&
-              imageSetDepth === 0 &&
-              allowsSvgFilterFragment(this.declaration, inFontFace)
-            const rewritten = resolveUrlRef(args[0]!.value, kind, allowSvgFragment)
-            replaceSpan(args[0]!, `"${escapeCssUrlString(rewritten)}"`)
-          }
-          return
-        }
-        if (IMAGE_SET_FUNCTIONS.has(fn)) {
-          for (const child of nonWhitespaceChildren(node)) {
-            if (child.type === 'String') {
-              const rewritten = resolveUrlRef(child.value, 'image', false)
-              replaceSpan(child, `"${escapeCssUrlString(rewritten)}"`)
-            }
-          }
-        }
-      }
-    },
-    leave(node: CssNode) {
-      if (node.type === 'Function' && IMAGE_SET_FUNCTIONS.has(decodeIdent(node.name))) {
-        imageSetDepth = Math.max(0, imageSetDepth - 1)
-      }
-    },
-  })
-
-  if (replacements.length === 0) return css
-  replacements.sort((a, b) => a.start - b.start)
-  let out = ''
-  let cursor = 0
-  for (const rep of replacements) {
-    if (rep.start < cursor) continue
-    out += css.slice(cursor, rep.start) + rep.text
-    cursor = rep.end
-  }
-  out += css.slice(cursor)
-  return out
 }

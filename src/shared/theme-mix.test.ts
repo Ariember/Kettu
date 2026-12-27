@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { ComponentId } from './theme-components/catalog'
 import {
-  collectAllowedThemeIds,
   DEFAULT_THEME_MIX,
   isComponentPack,
-  packInUse,
   readThemeMix,
-  resolveMixThemeId,
+  resolveMixOwner,
   themeChoice,
 } from './theme-mix'
 import { BUILTIN_THEME_ID, type InstalledTheme } from './themes'
@@ -26,13 +24,11 @@ describe('theme-mix', () => {
     })
   })
 
-  it('takes a part from another theme, and only from one that is installed', () => {
+  it('accepts a mix override only for a known component and a valid theme id', () => {
     const mix = readThemeMix({
       themeComponents: { 'composer.foot': 'gauges', 'thread.plan': '../escape', other: 7 },
     })
     expect(mix.components).toEqual({ 'composer.foot': 'gauges' })
-    expect(collectAllowedThemeIds('plain', mix, ['plain', 'gauges']).has('gauges')).toBe(true)
-    expect(collectAllowedThemeIds('plain', mix, ['plain']).has('gauges')).toBe(false)
   })
 
   it('uses only the working parts of a component pack and leaves the colors', () => {
@@ -57,32 +53,24 @@ describe('theme-mix', () => {
     expect(themeChoice('dials', [pack, paper], { 'sidebar.nav': 'paper' })).toEqual({
       themeComponents: picks,
     })
-    expect(packInUse(pack, picks)).toBe(true)
-    expect(packInUse(pack, {})).toBe(false)
   })
 
   it('resolves mix theme ids cleanly and falls back when a mixed theme is uninstalled', () => {
     const installed = ['frosted-glass', 'paper-serif']
-    expect(resolveMixThemeId('frosted-glass', 'theme', installed)).toBe('frosted-glass')
-    expect(resolveMixThemeId('frosted-glass', 'builtin', installed)).toBe(BUILTIN_THEME_ID)
-    expect(resolveMixThemeId('frosted-glass', 'paper-serif', installed)).toBe('paper-serif')
-    expect(resolveMixThemeId('frosted-glass', 'removed-theme', installed)).toBe('frosted-glass')
+    expect(resolveMixOwner('frosted-glass', 'theme', installed).id).toBe('frosted-glass')
+    expect(resolveMixOwner('frosted-glass', 'builtin', installed).id).toBe(BUILTIN_THEME_ID)
+    expect(resolveMixOwner('frosted-glass', 'paper-serif', installed).id).toBe('paper-serif')
+    expect(resolveMixOwner('frosted-glass', 'removed-theme', installed).id).toBe('frosted-glass')
   })
 
-  it('collects only active chosen and mix theme ids, and returns empty set in safe mode', () => {
-    const installed = ['frosted-glass', 'paper-serif', 'retro-terminal']
-    const mix = readThemeMix({
-      themeMix: {
-        backgrounds: 'paper-serif',
-        sounds: 'builtin',
-        code: 'theme',
-      },
+  it('distinguishes choosing the built-in theme from forcing its untweaked defaults', () => {
+    expect(resolveMixOwner('frosted-glass', 'builtin', ['frosted-glass'])).toEqual({
+      id: BUILTIN_THEME_ID,
+      useTweaks: false,
     })
-    const allowed = collectAllowedThemeIds('frosted-glass', mix, installed, false)
-    expect([...allowed].sort()).toEqual(['frosted-glass', 'paper-serif'])
-    expect(allowed.has('retro-terminal')).toBe(false)
-
-    const safeAllowed = collectAllowedThemeIds('frosted-glass', mix, installed, true)
-    expect(safeAllowed.size).toBe(0)
+    expect(resolveMixOwner(BUILTIN_THEME_ID, 'theme', ['frosted-glass'])).toEqual({
+      id: BUILTIN_THEME_ID,
+      useTweaks: true,
+    })
   })
 })

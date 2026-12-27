@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { paramsRange, parseParams } from '@shared/artifact-params'
-import { createArtifactTweakCoordinator } from '@shared/artifact-tweak-saver'
 import { CONTENT_MISSING } from '@shared/artifacts'
 import {
   applyCanvasOps,
@@ -1618,7 +1617,9 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
     )
   }
 
-  it('reverts only frame A params to baseline without reverting interleaved updates to frame B or canvas.json', async () => {
+  const baseline = { accent: '#111111', radius: 8 }
+
+  async function createCanvas() {
     const folder = await mkdtemp(path.join(tmpdir(), 'kettu-tweak-undo-'))
     dirs.push(folder)
     const threads = threadsAt(folder)
@@ -1674,34 +1675,16 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
       note: null,
     })
 
-    const coordinator = createArtifactTweakCoordinator()
-    const baseline = { accent: '#111111', radius: 8 }
-    const sessionA = coordinator.open({
-      artifactId: id,
-      frameKey: 'params:p_a',
-      path: 'frames/a.html',
-      version: 1,
-      save: (input) => store.setParams(input),
-      isConflict: (reason) =>
-        typeof reason === 'object' &&
-        reason !== null &&
-        (reason as { code?: string }).code === 'conflict',
-      onPending: () => {},
-      onWrote: () => {},
-      onFailed: (reason) => {
-        throw reason
-      },
-      onKeepUnsaved: () => {},
-      onDropUnsaved: () => {},
-    })
-    sessionA.attach()
-
-    // 1. User tweaks Frame A accent -> v2.
-    sessionA.change({ accent: '#222222' })
-    await sessionA.flush()
+    const setFrameA = (baseVersion: number, values: Partial<typeof baseline>) =>
+      store.setParams({ id, baseVersion, path: 'frames/a.html', values })
+    await setFrameA(1, { accent: '#222222' })
     expect((await store.get(id)).artifact.head).toBe(2)
+    return { store, id, initialDoc, setFrameA }
+  }
 
-    // 2. Agent updates Frame B and canvas.json -> v3.
+  it('reverts only frame A params to baseline without reverting interleaved updates to frame B or canvas.json', async () => {
+    const { store, id, initialDoc, setFrameA } = await createCanvas()
+
     const updatedDoc: CanvasDoc = {
       ...initialDoc,
       pages: initialDoc.pages.map((p) => (p.id === 'p_b' ? { ...p, name: 'Frame B Updated' } : p)),
@@ -1721,15 +1704,10 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
       note: 'Update Frame B',
     })
     expect((await store.get(id)).artifact.head).toBe(3)
-    sessionA.setVersion(3)
 
-    // 3. User tweaks Frame A radius -> v4 (mirrors the exact #8080 multi-edit repro).
-    sessionA.change({ radius: 16 })
-    await sessionA.flush()
+    await setFrameA(3, { radius: 16 })
     expect((await store.get(id)).artifact.head).toBe(4)
-
-    // 4. User clicks Undo on Frame A -> writes v5 with Frame A back at baseline, preserving Frame B and canvas.json.
-    const undone = await sessionA.undo(baseline)
+    const undone = await setFrameA(4, baseline)
     expect(undone).toEqual({ version: 5 })
     expect(await readParams(store, id, 'frames/a.html')).toEqual({ accent: '#111111', radius: 8 })
     expect(await readText(store, id, 'frames/b.html')).toContain('<h1>Frame B v2</h1>')
@@ -1737,93 +1715,11 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
     expect(parseCanvasDoc(await readText(store, id, CANVAS_FILE)).pages[1]?.name).toBe(
       'Frame B Updated',
     )
-
-    sessionA.dispose()
   })
 
   it('undoes frame A immediately after an interleaved frame B update even with a stale viewer version, while rejecting unseen same-frame conflicts', async () => {
-    const folder = await mkdtemp(path.join(tmpdir(), 'kettu-tweak-undo-conflict-'))
-    dirs.push(folder)
-    const threads = threadsAt(folder)
-    closers.push(threads.close)
-    const store = new ArtifactStore({
-      threads: threads.store,
-      contentDir: path.join(folder, 'content'),
-      log: () => {},
-      changed: () => {},
-      version: () => {},
-      activity: () => {},
-    })
+    const { store, id, setFrameA } = await createCanvas()
 
-    const initialDoc: CanvasDoc = {
-      format: 1,
-      canvases: [{ id: 'c1', name: 'Main' }],
-      pages: [
-        {
-          id: 'p_a',
-          canvas: 'c1',
-          name: 'Frame A',
-          file: 'frames/a.html',
-          x: 0,
-          y: 0,
-          width: 400,
-          height: 300,
-          locked: false,
-        },
-        {
-          id: 'p_b',
-          canvas: 'c1',
-          name: 'Frame B',
-          file: 'frames/b.html',
-          x: 440,
-          y: 0,
-          width: 400,
-          height: 300,
-          locked: false,
-        },
-      ],
-      notes: [],
-    }
-    const { id } = await store.create({
-      project: folder,
-      sessionId: 'agent',
-      title: 'Immediate Undo Canvas',
-      files: [
-        { path: CANVAS_FILE, data: Buffer.from(stringifyCanvasDoc(initialDoc), 'utf8') },
-        { path: 'frames/a.html', data: Buffer.from(frameHtml('Frame A v1', '#111111', 8), 'utf8') },
-        { path: 'frames/b.html', data: Buffer.from(frameHtml('Frame B v1', '#0000ff', 4), 'utf8') },
-      ],
-      pages: 2,
-      note: null,
-    })
-
-    const coordinator = createArtifactTweakCoordinator()
-    const baseline = { accent: '#111111', radius: 8 }
-    const sessionA = coordinator.open({
-      artifactId: id,
-      frameKey: 'params:p_a',
-      path: 'frames/a.html',
-      version: 1,
-      save: (input) => store.setParams(input),
-      isConflict: (reason) =>
-        typeof reason === 'object' &&
-        reason !== null &&
-        (reason as { code?: string }).code === 'conflict',
-      onPending: () => {},
-      onWrote: () => {},
-      onFailed: (reason) => {
-        throw reason
-      },
-      onKeepUnsaved: () => {},
-      onDropUnsaved: () => {},
-    })
-    sessionA.attach()
-
-    // Tweak Frame A -> v2.
-    sessionA.change({ accent: '#222222' })
-    await sessionA.flush()
-
-    // Agent updates Frame B -> v3; viewer has NOT yet pushed setVersion(3) to sessionA.
     await store.write({
       id,
       baseVersion: 2,
@@ -1839,14 +1735,11 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
     })
 
     // Immediate undo of Frame A succeeds cleanly on v3 without touching Frame B.
-    await expect(sessionA.undo(baseline)).resolves.toEqual({ version: 4 })
+    await expect(setFrameA(2, baseline)).resolves.toEqual({ version: 4 })
     expect(await readParams(store, id, 'frames/a.html')).toEqual(baseline)
     expect(await readText(store, id, 'frames/b.html')).toContain('<h1>Frame B v2</h1>')
 
-    // Now tweak Frame A again -> v5, then agent modifies frames/a.html itself -> v6 (unseen by sessionA).
-    sessionA.setVersion(4)
-    sessionA.change({ accent: '#333333' })
-    await sessionA.flush()
+    await setFrameA(4, { accent: '#333333' })
     expect((await store.get(id)).artifact.head).toBe(5)
 
     await store.write({
@@ -1865,17 +1758,13 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
     expect((await store.get(id)).artifact.head).toBe(6)
 
     // Unseen edit to frames/a.html itself must surface conflict instead of silently overwriting.
-    await expect(sessionA.undo(baseline)).rejects.toMatchObject({ code: 'conflict' })
+    await expect(setFrameA(5, baseline)).rejects.toMatchObject({ code: 'conflict' })
     expect((await store.get(id)).artifact.head).toBe(6)
 
-    // Once sessionA observes v6, retrying undo reverts params to baseline while keeping agent's HTML edit.
-    sessionA.setVersion(6)
-    await expect(sessionA.undo(baseline)).resolves.toEqual({ version: 7 })
+    await expect(setFrameA(6, baseline)).resolves.toEqual({ version: 7 })
     expect(await readParams(store, id, 'frames/a.html')).toEqual(baseline)
     expect(await readText(store, id, 'frames/a.html')).toContain('<h1>Frame A agent edit</h1>')
     expect(await readText(store, id, 'frames/b.html')).toContain('<h1>Frame B v2</h1>')
-
-    sessionA.dispose()
   })
 })
 

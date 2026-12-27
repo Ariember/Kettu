@@ -38,7 +38,6 @@ import {
 } from '@shared/theme-package'
 import { classifyAssetKind, themeAssetKinds } from '@shared/theme-paths'
 import {
-  isThemePreviewAsset,
   isThemeTweakAssetPath,
   themeAssetMimeType,
   THEME_TWEAK_ASSET_PREFIX,
@@ -1991,16 +1990,6 @@ export class ThemeStore {
     return this.shown(id) ?? null
   }
 
-  /** Whether installed theme `id` names `assetPath` as a preview image; never in safe mode. */
-  isPreviewAsset(id: string, assetPath: string): boolean {
-    return !this.isSafeMode() && isThemePreviewAsset(this.shown(id)?.theme, assetPath)
-  }
-
-  /** Theme ids that currently have user tweaks stored (may include built-in `kettu`). */
-  tweakedIds(): Set<string> {
-    return new Set(this.tweaks.keys())
-  }
-
   /** Effective Theme for `id` (including built-in `kettu`), merging per-theme tweaks unless disabled. */
   effectiveTheme(id: string, options: { includeTweaks?: boolean } = {}): Theme | null {
     if (this.safeModeState?.active) return null
@@ -2041,14 +2030,6 @@ export class ThemeStore {
     if (!installed || !root) return null
     if (!installed.assets?.includes(normalized)) return null
     return resolveSafeFileInRoot(root, normalized)
-  }
-
-  /** Resolves a validated package or tweak asset inside `id` to its real on-disk file path. */
-  async resolvePackageAssetPath(id: string, assetPath: string): Promise<string | null> {
-    return this.withStableDiskRead(
-      () => this.resolvePackageAssetPathUnlocked(id, assetPath),
-      (value) => value === null,
-    )
   }
 
   private availableAssetsMap(id: string): Map<string, ThemeAssetKind> {
@@ -2180,7 +2161,7 @@ export class ThemeStore {
     )
   }
 
-  /** Reads a validated package asset's bytes and MIME type (used by IPC code themes and web host). */
+  /** Reads a validated package asset's bytes and MIME type. */
   async readPackageAssetBytes(
     id: string,
     assetPath: string,

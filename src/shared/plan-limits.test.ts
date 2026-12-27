@@ -808,6 +808,26 @@ describe('summarizeAgentPlanLimits', () => {
   })
 })
 
+it('exempts free models from shared limits but enforces their own window', () => {
+  const model = (value: string): ConfigOption => ({
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'swe', name: 'Any name', description: 'Fast coding model \u00b7 Free' },
+      { value: 'paid', name: 'Free Spirit', description: 'Not free of charge \u00b7 $$' },
+    ],
+  })
+  const daily = makeLimit({ window: '1_day', label: 'Daily', usedPercent: 100, state: 'reached' })
+  const own = makeLimit({ ...daily, window: 'seven_day_swe', label: 'Weekly \u00b7 Any name' })
+
+  expect(holdingLimit([daily], model('swe'), NOW)).toBeNull()
+  expect(holdingLimit([daily], model('paid'), NOW)?.reached).toBe(true)
+  expect(holdingLimit([daily, own], model('swe'), NOW)?.limit.window).toBe('seven_day_swe')
+})
+
 describe('per-model session limit isolation on Antigravity', () => {
   const modelOption: ConfigOption = {
     id: 'model',

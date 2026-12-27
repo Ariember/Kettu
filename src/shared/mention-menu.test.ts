@@ -15,7 +15,6 @@ import {
   topLevelWorkspaceEntries,
   workspaceEntriesInFolder,
 } from './mention-menu'
-import { resolveBotEmptyComposerTarget, resolvePromptBoxBotId } from './sidebar-drafts'
 
 describe('resolveMentionMenuLayout', () => {
   it('places Bots & Agent delegation above a visual divider and Reference files below it', () => {
@@ -733,33 +732,14 @@ describe('filterMentionableBots', () => {
     { id: 'bot-ops001', handle: 'local-ops', name: 'Local Ops' },
   ]
 
-  it('excludes the current remote Bot itself in blank main and sub-chat composers without excluding sibling or cross-host Bots', () => {
-    const mainTarget = resolveBotEmptyComposerTarget({
-      botId: `kettu-host:${HOST_A}:bot-ops001`,
-      chatId: 'chat-main',
-      isMain: true,
-      hostId: HOST_A,
-    })
-    const subTarget = resolveBotEmptyComposerTarget({
-      botId: `kettu-host:${HOST_A}:bot-ops001`,
-      chatId: 'chat-sub1',
-      isMain: false,
-      hostId: HOST_A,
-    })
-
-    for (const activeBotId of [
-      resolvePromptBoxBotId({ botId: mainTarget.botId, draft: mainTarget.draft }),
-      resolvePromptBoxBotId({ draft: mainTarget.draft }),
-      resolvePromptBoxBotId({ botId: subTarget.botId, draft: subTarget.draft }),
-      resolvePromptBoxBotId({ draft: subTarget.draft }),
-    ]) {
-      const visible = filterMentionableBots(bots, { activeBotId, query: '', limit: 6 })
-      expect(visible.map((bot) => bot.id)).toEqual([
-        `kettu-host:${HOST_A}:bot-qa0002`,
-        `kettu-host:${HOST_B}:bot-ops001`,
-        'bot-ops001',
-      ])
-    }
+  it('excludes only the active Bot on its own host', () => {
+    const activeBotId = `kettu-host:${HOST_A}:bot-ops001`
+    const visible = filterMentionableBots(bots, { activeBotId, query: '', limit: 6 })
+    expect(visible.map((bot) => bot.id)).toEqual([
+      `kettu-host:${HOST_A}:bot-qa0002`,
+      `kettu-host:${HOST_B}:bot-ops001`,
+      'bot-ops001',
+    ])
   })
 
   it('filters by query case-insensitively and honors limit bounds', () => {

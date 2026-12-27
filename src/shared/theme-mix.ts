@@ -99,12 +99,6 @@ export function workingComponents({
   return components.filter((id) => !wrong.has(id))
 }
 
-/** Whether every part a component pack draws is the one in use. */
-export function packInUse(item: InstalledTheme, picks: Readonly<Record<string, string>>): boolean {
-  const drawn = workingComponents(item)
-  return drawn.length > 0 && drawn.every((id) => picks[id] === item.id)
-}
-
 /** What using a theme changes: its own look, or for a component pack only the parts it draws. */
 export function themeChoice(
   id: string,
@@ -123,21 +117,6 @@ export function themeChoice(
 
 function toIdSet(installedIds: ReadonlySet<string> | readonly string[]): ReadonlySet<string> {
   return installedIds instanceof Set ? installedIds : new Set(installedIds)
-}
-
-/** Resolves a mix choice to an installed theme id, or `BUILTIN_THEME_ID` when built-in applies. */
-export function resolveMixThemeId(
-  chosenId: string,
-  choice: ThemeMixChoice,
-  installedIds: ReadonlySet<string> | readonly string[],
-): string {
-  const installed = toIdSet(installedIds)
-  if (choice === 'builtin' || choice === BUILTIN_THEME_ID) return BUILTIN_THEME_ID
-  if (choice === 'theme') {
-    return chosenId !== BUILTIN_THEME_ID && installed.has(chosenId) ? chosenId : BUILTIN_THEME_ID
-  }
-  if (installed.has(choice)) return choice
-  return chosenId !== BUILTIN_THEME_ID && installed.has(chosenId) ? chosenId : BUILTIN_THEME_ID
 }
 
 export interface ResolvedMixOwner {
@@ -165,35 +144,4 @@ export function resolveMixOwner(
   if (chosenId === BUILTIN_THEME_ID) return { id: BUILTIN_THEME_ID, useTweaks: true }
   if (installed.has(chosenId)) return { id: chosenId, useTweaks: true }
   return { id: BUILTIN_THEME_ID, useTweaks: false }
-}
-
-/** Collects every theme id allowed to serve assets under the current theme, mix, and active tweaks. */
-export function collectAllowedThemeIds(
-  chosenId: string,
-  mix: ThemeMixSettings,
-  installedIds: ReadonlySet<string> | readonly string[],
-  safeMode = false,
-  tweakedIds?: ReadonlySet<string> | readonly string[],
-): Set<string> {
-  const allowed = new Set<string>()
-  if (safeMode) return allowed
-  const installed = toIdSet(installedIds)
-  const tweaked = tweakedIds ? toIdSet(tweakedIds) : null
-  const addOwner = (owner: ResolvedMixOwner): void => {
-    if (owner.id === BUILTIN_THEME_ID) {
-      if (owner.useTweaks && tweaked?.has(BUILTIN_THEME_ID)) allowed.add(BUILTIN_THEME_ID)
-      return
-    }
-    if (installed.has(owner.id)) allowed.add(owner.id)
-  }
-  addOwner({
-    id: chosenId === BUILTIN_THEME_ID || installed.has(chosenId) ? chosenId : BUILTIN_THEME_ID,
-    useTweaks: chosenId === BUILTIN_THEME_ID || installed.has(chosenId),
-  })
-  addOwner(resolveMixOwner(chosenId, mix.backgrounds, installed))
-  addOwner(resolveMixOwner(chosenId, mix.fileIcons, installed))
-  addOwner(resolveMixOwner(chosenId, mix.sounds, installed))
-  addOwner(resolveMixOwner(chosenId, mix.code, installed))
-  for (const id of Object.values(mix.components)) if (installed.has(id)) allowed.add(id)
-  return allowed
 }

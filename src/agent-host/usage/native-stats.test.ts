@@ -12,6 +12,7 @@ import {
   computeDedupeDiffNative,
   discoverAntigravityDescendantsNative,
   discoverClaudeLogsNative,
+  keepsNewerNative,
   mergeProjectsNative,
   openUsageDbNative,
   priceForNative,
@@ -20,7 +21,6 @@ import {
 } from './native-stats'
 import { readAntigravitySessionUsage } from './readers/antigravity'
 import { buildTurnUsage, repriceTurnUsage } from './record'
-import { keepsNewer } from './rows'
 
 const dirs: string[] = []
 
@@ -94,7 +94,7 @@ describe('native usage statistics bridge', () => {
     expect(repriceTurnUsage(built!)).toBe(built!)
 
     expect(
-      keepsNewer(
+      keepsNewerNative(
         {
           key: 'k',
           source: 'log',

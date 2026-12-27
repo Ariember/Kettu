@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { collectAllowedThemeIds, readThemeMix, workingComponents } from '@shared/theme-mix'
+import { workingComponents } from '@shared/theme-mix'
 import { BUILTIN_THEME_ID, serializeThemeManifest, type Theme } from '@shared/themes'
 import { SettingsStore } from './settings'
 import { DesktopLocalSyncAdapter } from './sync/local-adapter'
@@ -12,7 +12,6 @@ import {
   sanitizeThemeTweakItem,
   THEME_TWEAK_SYNC_PREFIX,
 } from './sync/provider'
-import { respondThemeAsset } from './theme-protocol'
 import {
   checkThemeText,
   checkThemeZipBytes,
@@ -219,7 +218,7 @@ describe('ThemeStore per-theme tweaks', () => {
     if (badPng.status === 'failed') expect(badPng.error.code).toBe('invalid-asset')
   })
 
-  it('serves built-in kettu tweak assets on kettu-theme: only when active and not in safe mode', async () => {
+  it('reads only stored built-in tweak assets and disables tweaks in safe mode', async () => {
     const root = makeTempDir()
     const env = await createStoreEnv(root, BUILTIN_THEME_ID)
 
@@ -244,40 +243,21 @@ describe('ThemeStore per-theme tweaks', () => {
     })
     expect(saved.ok).toBe(true)
 
-    const source = {
-      allowedThemeIds: () =>
-        collectAllowedThemeIds(
-          env.store.chosenId(),
-          readThemeMix({}),
-          env.store.installedIds(),
-          env.store.isSafeMode(),
-          env.store.tweakedIds(),
-        ),
-      isPreviewAsset: (id: string, asset: string) => env.store.isPreviewAsset(id, asset),
-      resolveAssetPath: (id: string, asset: string) => env.store.resolvePackageAssetPath(id, asset),
+    expect(await env.store.readPackageAssetBytes(BUILTIN_THEME_ID, added.asset)).toEqual({
+      bytes: PNG_BYTES,
+      mimeType: 'image/png',
+    })
+    for (const asset of [
+      'assets/not-a-tweak.png',
+      'assets/tweaks/missing.png',
+      'assets/tweaks/../wall.png',
+    ]) {
+      expect(await env.store.readPackageAssetBytes(BUILTIN_THEME_ID, asset), asset).toBeNull()
     }
 
-    const ok = await respondThemeAsset(
-      new Request(`kettu-theme://kettu/${added.asset}?v=1`),
-      source,
-    )
-    expect(ok.status).toBe(200)
-    expect(ok.headers.get('content-type')).toBe('image/png')
-
-    // Non-tweak paths on built-in kettu are always blocked.
-    const blocked = await respondThemeAsset(
-      new Request('kettu-theme://kettu/assets/not-a-tweak.png'),
-      source,
-    )
-    expect(blocked.status).toBe(404)
-
-    // Safe mode blocks all tweak assets immediately.
+    expect(env.store.chosenTheme()?.dark?.backgrounds?.window?.src).toBe(added.asset)
     env.store.setSafeMode({ active: true, reason: 'shortcut' })
-    const inSafe = await respondThemeAsset(
-      new Request(`kettu-theme://kettu/${added.asset}?v=1`),
-      source,
-    )
-    expect(inSafe.status).toBe(404)
+    expect(env.store.chosenTheme()).toBeNull()
   })
 
   it('exports tweaked built-in kettu as a validated format 2 zip that re-imports cleanly', async () => {
@@ -577,7 +557,9 @@ describe('per-theme tweaks config sync', () => {
     expect(envB.store.chosenTheme()?.dark?.colors['bg-app']).toBe('#121826')
     expect(envB.store.chosenTheme()?.dark?.backgrounds?.window?.src).toBe(added.asset)
     expect(await envB.store.readTweakCss(BUILTIN_THEME_ID)).toContain('.synced-rule')
-    expect(await envB.store.resolvePackageAssetPath(BUILTIN_THEME_ID, added.asset)).not.toBeNull()
+    expect((await envB.store.readPackageAssetBytes(BUILTIN_THEME_ID, added.asset))?.bytes).toEqual(
+      PNG_BYTES,
+    )
 
     // Deleting the tweak record clears tweaks on Device B cleanly.
     await adapterB.applyRemoteChanges({

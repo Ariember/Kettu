@@ -5,7 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { holdingLimit, summarizeAgentPlanLimits, windowParts } from '@shared/plan-limits'
-import { resolveLimitReachedNotice } from '@shared/limit-reached-notice'
 import { parseCodexWhamUsage, readCodexResets } from '../vendor-usage/codex'
 import {
   chatGptPlanLabel,
@@ -848,19 +847,7 @@ describe('ChatGPT Business / Enterprise extra-credit spend controls vs included 
     expect(overageCapReached.limits[0]).toMatchObject({ usedPercent: 1, state: 'ok' })
     expect(overageCapReached.balances).toEqual([])
 
-    // Verify downstream composer/notice/summary selectors show NO warning and NO limit-reached state.
     expect(holdingLimit(overageCapReached.limits, undefined, NOW)).toBeNull()
-    expect(
-      resolveLimitReachedNotice({
-        status: 'ready',
-        origin: 'user',
-        limits: overageCapReached.limits,
-        lastTurn: { reason: 'limit', endedAt: NOW },
-        agentName: 'Codex',
-        accountLabel: 'ChatGPT Business',
-        now: NOW,
-      }),
-    ).toBeNull()
     const summary = summarizeAgentPlanLimits(overageCapReached.limits, {
       harnessId: 'codex',
       now: NOW,
@@ -1159,18 +1146,6 @@ describe('Codex credit overage coverage and limit rejection classification (#681
     ])
     expect(coveredWham.limits[0]?.extraUsage).toBeUndefined()
 
-    // Thread-end blocking card is suppressed while composer holdingLimit still exposes extraUsage.
-    expect(
-      resolveLimitReachedNotice({
-        status: 'ready',
-        origin: 'user',
-        limits: coveredWham.limits,
-        lastTurn: { reason: 'limit', endedAt: NOW },
-        agentName: 'Codex',
-        accountLabel: 'ChatGPT Pro 200',
-        now: NOW,
-      }),
-    ).toBeNull()
     expect(holdingLimit(coveredWham.limits, undefined, NOW)).toEqual({
       limit: expect.objectContaining({ window: 'seven_day', extraUsage: true }),
       reached: true,
@@ -1235,7 +1210,7 @@ describe('Codex credit overage coverage and limit rejection classification (#681
     ])
   })
 
-  it('never disables blocking notices from a credit balance alone when blocked, unconfirmed, or depleted', () => {
+  it('never treats a credit balance alone as extra usage coverage when blocked, unconfirmed, or depleted', () => {
     // Positive balance with allowed: false / limit_reached: true (e.g. overage toggle disabled).
     const blockedWithBalance = parseCodexWhamUsage(
       {
@@ -1257,17 +1232,10 @@ describe('Codex credit overage coverage and limit rejection classification (#681
     expect(blockedWithBalance.creditsAvailable).toBe(true)
     expect(blockedWithBalance.planBlocked).toBe(true)
     expect(blockedWithBalance.limits[0]?.extraUsage).toBeUndefined()
-    expect(
-      resolveLimitReachedNotice({
-        status: 'ready',
-        origin: 'user',
-        limits: blockedWithBalance.limits,
-        lastTurn: { reason: 'limit', endedAt: NOW },
-        agentName: 'Codex',
-        accountLabel: 'ChatGPT Pro 200',
-        now: NOW,
-      })?.window,
-    ).toBe('seven_day')
+    expect(holdingLimit(blockedWithBalance.limits, undefined, NOW)).toMatchObject({
+      limit: { window: 'seven_day' },
+      reached: true,
+    })
 
     // app-server snapshot without ordinaryUsageAllowed/allowed must not infer extraUsage from balance alone.
     const unconfirmed = mapRateLimitsSnapshot(

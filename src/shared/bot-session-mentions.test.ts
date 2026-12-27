@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import type { BotGrant } from './bots'
-import { resolveBotEmptyComposerTarget, resolvePromptBoxBotId } from './sidebar-drafts'
 import {
   appendSessionMentionTokens,
   botGrantForSessionCandidate,
@@ -366,15 +365,11 @@ describe('session mention tokens, serialization, and parsing', () => {
     ).toBeNull()
   })
 
-  it('resolves granted remote project sessions in remote Bot blank main and sub-chat composers', () => {
+  it('resolves project grants relative to the home host of a remote Bot', () => {
     const HOST_REMOTE = '11223344556677889900aabbccddeeff'
-    const remoteBotKey = `kettu-host:${HOST_REMOTE}:bot-alpha1`
-    const botsById: Record<string, { id: string; grants: BotGrant[] }> = {
-      [remoteBotKey]: {
-        id: remoteBotKey,
-        grants: [{ kind: 'project', hostId: null, path: '/srv/remote-app', level: 'commands' }],
-      },
-    }
+    const grants: BotGrant[] = [
+      { kind: 'project', hostId: null, path: '/srv/remote-app', level: 'commands' },
+    ]
     const candidates: BotSessionMentionCandidate[] = [
       makeCandidate({
         sessionId: 'sess_remote_granted',
@@ -397,40 +392,18 @@ describe('session mention tokens, serialization, and parsing', () => {
       }),
     ]
 
-    const mainTarget = resolveBotEmptyComposerTarget({
-      botId: remoteBotKey,
-      chatId: 'chat-main',
-      isMain: true,
-      hostId: HOST_REMOTE,
+    const rows = filterGrantedBotSessions(candidates, {
+      grants,
+      botHomeHostId: HOST_REMOTE,
+      excludeSessionId: null,
     })
-    const subTarget = resolveBotEmptyComposerTarget({
-      botId: remoteBotKey,
-      chatId: 'chat-sub7',
-      isMain: false,
-      hostId: HOST_REMOTE,
+    expect(rows.map((r) => r.sessionId)).toEqual(['sess_remote_granted'])
+    expect(rows[0]).toMatchObject({
+      sessionId: 'sess_remote_granted',
+      hostId: null,
+      clientHostId: HOST_REMOTE,
+      projectPath: '/srv/remote-app',
     })
-
-    for (const activeBotId of [
-      resolvePromptBoxBotId({ botId: mainTarget.botId, draft: mainTarget.draft }),
-      resolvePromptBoxBotId({ draft: mainTarget.draft }),
-      resolvePromptBoxBotId({ botId: subTarget.botId, draft: subTarget.draft }),
-      resolvePromptBoxBotId({ draft: subTarget.draft }),
-    ]) {
-      const bot = activeBotId ? (botsById[activeBotId] ?? null) : null
-      expect(bot?.id).toBe(remoteBotKey)
-      const rows = filterGrantedBotSessions(candidates, {
-        grants: bot!.grants,
-        botHomeHostId: HOST_REMOTE,
-        excludeSessionId: null,
-      })
-      expect(rows.map((r) => r.sessionId)).toEqual(['sess_remote_granted'])
-      expect(rows[0]).toMatchObject({
-        sessionId: 'sess_remote_granted',
-        hostId: null,
-        clientHostId: HOST_REMOTE,
-        projectPath: '/srv/remote-app',
-      })
-    }
   })
 
   it('serializes status, omits deleted sessions, parses legacy headers, and restores inline tokens', () => {

@@ -4,7 +4,6 @@ import {
   collectThemeCssSvgFilterRefs,
   normalizePackageAssetPath,
   parsePackageAssetRef,
-  rewriteThemeCssUrls,
   safeThemePackagePath,
   THEME_CSS_MAX_BYTES,
   validateThemeCss,
@@ -367,42 +366,5 @@ describe('theme CSS security validator', () => {
       ok: false,
       error: { code: 'css-url', file: 'theme.css', line: 1 },
     })
-  })
-
-  it('preserves #<id> fragments when rewriting theme.css URLs for desktop and web', () => {
-    const css = [
-      ':root { --lens: url("assets/dot.svg#refract"); }',
-      '.panel { backdrop-filter: url("./assets/dot.svg#refract") blur(8px) url(assets/dot.svg#glow); }',
-      '.bg { background-image: url("assets/bg.png"); }',
-      '.bad-ctx { background-image: url("assets/dot.svg#refract"); }',
-    ].join('\n')
-
-    const desktopRewritten = rewriteThemeCssUrls(
-      css,
-      (asset) => `kettu-theme://liquid/${asset}?v=4`,
-    )
-    expect(desktopRewritten).toContain(
-      '--lens: url("kettu-theme://liquid/assets/dot.svg?v=4#refract")',
-    )
-    expect(desktopRewritten).toContain(
-      'backdrop-filter: url("kettu-theme://liquid/assets/dot.svg?v=4#refract") blur(8px) url("kettu-theme://liquid/assets/dot.svg?v=4#glow")',
-    )
-    expect(desktopRewritten).toContain(
-      'background-image: url("kettu-theme://liquid/assets/bg.png?v=4")',
-    )
-    expect(desktopRewritten).toContain('.bad-ctx { background-image: url("data:,"); }')
-
-    const webRewritten = rewriteThemeCssUrls(css, (asset) =>
-      asset === 'assets/dot.svg' ? 'blob:https://kettu.local/abc-123' : null,
-    )
-    expect(webRewritten).toContain('url("blob:https://kettu.local/abc-123#refract")')
-    expect(webRewritten).toContain('url("blob:https://kettu.local/abc-123#glow")')
-    expect(webRewritten).toContain('.bg { background-image: url("data:,"); }')
-
-    const unresolved = rewriteThemeCssUrls(
-      '.panel { filter: url("assets/dot.svg#refract"); }',
-      () => null,
-    )
-    expect(unresolved).toBe('.panel { filter: url("data:,"); }')
   })
 })

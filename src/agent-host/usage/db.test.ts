@@ -15,9 +15,9 @@ import {
   type LogReader,
   type UsageRow,
 } from './model'
+import { keepsNewerNative } from './native-stats'
 import { claudeReader } from './readers/claude'
 import { recordRows, repriceTurnUsage } from './record'
-import { keepsNewer } from './rows'
 import { startUsageService } from './service'
 import { UsageStore } from './store'
 
@@ -803,17 +803,17 @@ describe('placeholder model overwrite and usage.db v5 migration', () => {
     ...overrides,
   })
 
-  it('keepsNewer allows resolved models to replace stale model_placeholder_* rows without downgrading', () => {
+  it('keepsNewerNative allows resolved models to replace stale model_placeholder_* rows without downgrading', () => {
     const placeholder = baseRow({ model: 'model_placeholder_m532' })
     const resolved = baseRow({ model: 'gemini-4-neon' })
     const empty = baseRow({ model: '' })
 
-    expect(keepsNewer(placeholder, resolved)).toBe(true)
-    expect(keepsNewer(resolved, placeholder)).toBe(false)
-    expect(keepsNewer(placeholder, empty)).toBe(false)
-    expect(keepsNewer(placeholder, baseRow({ model: 'model_placeholder_m532' }))).toBe(false)
-    expect(keepsNewer(empty, placeholder)).toBe(false)
-    expect(keepsNewer(empty, resolved)).toBe(true)
+    expect(keepsNewerNative(placeholder, resolved)).toBe(true)
+    expect(keepsNewerNative(resolved, placeholder)).toBe(false)
+    expect(keepsNewerNative(placeholder, empty)).toBe(false)
+    expect(keepsNewerNative(placeholder, baseRow({ model: 'model_placeholder_m532' }))).toBe(false)
+    expect(keepsNewerNative(empty, placeholder)).toBe(false)
+    expect(keepsNewerNative(empty, resolved)).toBe(true)
   })
 
   it('replaces a stored model_placeholder_* row in UsageDb.write and drops its stale bucket', () => {
@@ -2036,8 +2036,8 @@ describe('usage pricing, incremental import, and aggregation accuracy', () => {
       cacheWrite1h: 0,
       turn: 0,
     }
-    expect(keepsNewer(baseRow, { ...baseRow, cacheWrite1h: 1200 })).toBe(true)
-    expect(keepsNewer({ ...baseRow, cacheWrite1h: 1200 }, baseRow)).toBe(false)
+    expect(keepsNewerNative(baseRow, { ...baseRow, cacheWrite1h: 1200 })).toBe(true)
+    expect(keepsNewerNative({ ...baseRow, cacheWrite1h: 1200 }, baseRow)).toBe(false)
   })
 
   it('eachLine avoids quadratic buffer copying, catches split needles, and preserves incomplete tail offset (#7564)', async () => {

@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { collectAllowedThemeIds, readThemeMix, resolveMixOwner } from './theme-mix'
 import { validateThemePackage } from './theme-package'
-import { parseThemeAssetUrl, themeAssetUrl } from './theme-protocol'
 import {
   buildMergedThemePackage,
   computeDarkenOverlayFixes,
@@ -11,7 +9,7 @@ import {
   validateThemeTweak,
   type ThemeTweak,
 } from './theme-tweaks'
-import { BUILTIN_THEME_ID, contrastIssues, themePinnedMode, type Theme } from './themes'
+import { contrastIssues, themePinnedMode, type Theme } from './themes'
 
 const PNG_BYTES = Uint8Array.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -413,52 +411,5 @@ describe('buildMergedThemePackage (Save as theme)', () => {
     expect(built.pkg.assets.has('assets/base-bg.svg')).toBe(true)
     expect(built.pkg.assets.has('assets/tweaks/send.svg')).toBe(true)
     expect(built.pkg.theme.dark?.colors['bg-app']).toBe('#0a101d')
-  })
-})
-
-describe('tweak asset protocol and mix allowlist', () => {
-  it('allows built-in kettu URLs strictly under assets/tweaks/ and respects safe mode', () => {
-    expect(themeAssetUrl(BUILTIN_THEME_ID, 'assets/aura.svg', 1)).toBeNull()
-    const tweakUrl = themeAssetUrl(BUILTIN_THEME_ID, 'assets/tweaks/bg.png', 2)
-    expect(tweakUrl).toBe('kettu-theme://kettu/assets/tweaks/bg.png?v=2')
-    expect(parseThemeAssetUrl(tweakUrl!)).toEqual({
-      themeId: BUILTIN_THEME_ID,
-      assetPath: 'assets/tweaks/bg.png',
-      mimeType: 'image/png',
-    })
-
-    const mix = readThemeMix({})
-    const allowedWithTweaks = collectAllowedThemeIds(
-      BUILTIN_THEME_ID,
-      mix,
-      ['frosted-glass'],
-      false,
-      [BUILTIN_THEME_ID],
-    )
-    expect(allowedWithTweaks.has(BUILTIN_THEME_ID)).toBe(true)
-
-    const allowedOtherTheme = collectAllowedThemeIds(
-      'frosted-glass',
-      mix,
-      ['frosted-glass'],
-      false,
-      [BUILTIN_THEME_ID],
-    )
-    expect(allowedOtherTheme.has(BUILTIN_THEME_ID)).toBe(false)
-    expect(allowedOtherTheme.has('frosted-glass')).toBe(true)
-
-    const safeAllowed = collectAllowedThemeIds(BUILTIN_THEME_ID, mix, ['frosted-glass'], true, [
-      BUILTIN_THEME_ID,
-    ])
-    expect(safeAllowed.size).toBe(0)
-
-    expect(resolveMixOwner('frosted-glass', 'builtin', ['frosted-glass'])).toEqual({
-      id: BUILTIN_THEME_ID,
-      useTweaks: false,
-    })
-    expect(resolveMixOwner(BUILTIN_THEME_ID, 'theme', ['frosted-glass'])).toEqual({
-      id: BUILTIN_THEME_ID,
-      useTweaks: true,
-    })
   })
 })

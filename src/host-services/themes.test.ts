@@ -5,7 +5,6 @@ import {
   mkdtemp,
   readdir,
   readFile,
-  realpath,
   rename,
   rm,
   symlink,
@@ -188,6 +187,41 @@ describe('ThemeStore and theme package installation', () => {
     expect(env.store.state().chosen).toBe(BUILTIN_THEME_ID)
     expect(env.store.state().failed).toBeNull()
     expect(await readdir(env.dir)).toEqual(['aurora'])
+  })
+
+  it('reads only registered assets that stay inside the installed theme folder', async () => {
+    const { root, dir, store } = await makeEnv()
+    const zip = await makeZip([
+      { name: 'theme.json', content: V2_MANIFEST('Aurora') },
+      { name: 'assets/bg.png', content: PNG_BYTES },
+      { name: 'assets/font.woff2', content: WOFF2_BYTES },
+    ])
+    const file = path.join(root, 'aurora.zip')
+    await writeFile(file, zip)
+    expect(await store.add('aurora.zip', await readThemeFile(file))).toMatchObject({
+      status: 'installed',
+      id: 'aurora',
+    })
+    const asset = 'assets/bg.png'
+    expect(await store.readPackageAssetBytes('aurora', asset)).toEqual({
+      bytes: PNG_BYTES,
+      mimeType: 'image/png',
+    })
+    const outside = path.join(dir, 'outside.png')
+    await writeFile(outside, PNG_BYTES)
+    await writeFile(path.join(dir, 'aurora', 'assets/extra.png'), PNG_BYTES)
+    for (const invalid of [
+      'theme.json',
+      'assets/extra.png',
+      'assets/../../outside.png',
+      'assets/%2e%2e/%2e%2e/outside.png',
+    ]) {
+      expect(await store.readPackageAssetBytes('aurora', invalid), invalid).toBeNull()
+    }
+    const installed = path.join(dir, 'aurora', asset)
+    await rm(installed)
+    await symlink(outside, installed)
+    expect(await store.readPackageAssetBytes('aurora', asset)).toBeNull()
   })
 
   it('checks whole packages before writing anything and rejects symlinks or bad CSS in zips and folders', async () => {
@@ -1960,7 +1994,7 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const passiveRefresh = store.refresh()
     const forcedRefresh = store.refresh({ force: true })
     const cssRead = store.readPackageCss('aurora-pack')
-    const assetRead = store.resolvePackageAssetPath('aurora-pack', 'assets/bg.png')
+    const assetRead = store.readPackageAssetBytes('aurora-pack', 'assets/bg.png')
     const syncRead = store.syncInputs()
 
     // No failure state may be published while the swap is paused.
@@ -1987,7 +2021,7 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
       '2.0.0',
     )
     expect(cssRes).toContain('color: #222')
-    expect(assetRes).toBe(await realpath(path.join(dir, 'aurora-pack', 'assets', 'bg.png')))
+    expect(assetRes).toEqual({ bytes: PNG_BYTES, mimeType: 'image/png' })
     expect(syncRes.find((t) => t.id === 'aurora-pack')?.marketplace?.version).toBe('2.0.0')
   })
 

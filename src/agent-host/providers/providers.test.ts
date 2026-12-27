@@ -8,7 +8,6 @@ import { resolveProviderRoute } from '@shared/agent-providers'
 import type { HostSyncModelProviderItem } from '@shared/config-sync-bridge'
 import { redactLogText } from '@shared/log/process-log'
 import type { ProviderModel, ProviderPresetManifest } from '@shared/providers'
-import { applyProviderModelToggle, applyProviderModelUpsert } from '@shared/provider-mutation-queue'
 import { withEditedPrice } from '@shared/provider-price'
 import { sanitizeModelProviderStructure } from '../../host-services/sync/provider'
 import { matchExistingProvider } from './backup'
@@ -1197,17 +1196,16 @@ describe('a model whose details the user edited (#10042)', () => {
     const refresh = (on: ProviderLibrary) => on.refreshModels({ providerIds: [id], force: true })
     const model = (on: ProviderLibrary, modelId: string) =>
       on.get(id)!.models.find((m) => m.id === modelId)
-    const save = (on: ProviderLibrary, models: readonly ProviderModel[]) =>
-      on.update(id, validateProviderUpdate({ providerId: id, patch: { models } }).patch)
+
+    const save = (next: ProviderModel) => {
+      const models = library.get(id)!.models.map((m) => (m.id === next.id ? next : m))
+      return library.update(id, validateProviderUpdate({ providerId: id, patch: { models } }).patch)
+    }
     await refresh(library)
 
-    const edited = { ...model(library, 'edited')!, name: 'Mine', contextWindow: 9 }
-    await save(
-      library,
-      applyProviderModelUpsert(library.get(id)!.models, { ...edited, userModified: true }),
-    )
+    await save({ ...model(library, 'edited')!, name: 'Mine', contextWindow: 9, userModified: true })
     for (const enabled of [false, true]) {
-      await save(library, applyProviderModelToggle(library.get(id)!.models, 'ticked', enabled))
+      await save({ ...model(library, 'ticked')!, enabled, isNew: undefined, userModified: true })
     }
 
     upstream = ['kept']
@@ -1272,7 +1270,7 @@ describe('a price the user took out (#9904)', () => {
         id,
         validateProviderUpdate({
           providerId: id,
-          patch: { models: applyProviderModelUpsert(on.get(id)!.models, model) },
+          patch: { models: on.get(id)!.models.map((m) => (m.id === model.id ? model : m)) },
         }).patch,
       )
     await refresh(library)

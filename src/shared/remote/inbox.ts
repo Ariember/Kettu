@@ -50,14 +50,6 @@ export interface InboxOffer {
   mimeType?: string
 }
 
-/** An offer that waits for the user of the receiving computer to take or decline it. */
-export interface InboxAsk {
-  askId: string
-  filename: string
-  sizeBytes: number
-  deviceName: string
-}
-
 /** 握手阶段主机可能返回的结构化拒收错误码。 */
 export type InboxOfferErrorCode =
   'invalid_offer' | 'invalid_filename' | 'disk_full' | 'declined' | 'busy' | 'io_error'
