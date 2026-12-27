@@ -827,7 +827,7 @@ struct PlanPending {
     id: usize,
     token: u32,
     plan_id: String,
-    from_composer: bool,
+    composer_project: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -836,6 +836,7 @@ struct RoleCheckPending {
     token: u32,
     workflow_id: String,
     auto_start: bool,
+    composer: Option<ComposerPendingStart>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -860,17 +861,20 @@ struct CommunityPending {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ComposerPendingStart {
-    workflow_id: String,
-    project_path: String,
-    agent_id: String,
-    text: String,
+pub(crate) struct ComposerPendingStart {
+    pub(crate) workflow_id: String,
+    pub(crate) project_path: String,
+    pub(crate) agent_id: String,
+    pub(crate) text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MutationKind {
     Add,
-    AddCommunity { listing_id: String, update: bool },
+    AddCommunity {
+        listing_id: String,
+        update: bool,
+    },
     Save,
     Update(String),
     Approve(String),
@@ -880,7 +884,10 @@ enum MutationKind {
     Remove(String),
     SetEnabled,
     Pin,
-    Start(String),
+    Start {
+        project: String,
+        composer: Option<ComposerPendingStart>,
+    },
     AnswerSuggestion(String),
 }
 
@@ -973,8 +980,8 @@ pub(crate) struct State {
     validation: ValidationReport,
     last_plan_summary: Option<String>,
     last_plan_yaml: Option<String>,
+    last_plan_owner: Option<(usize, String)>,
     start_draft: StartDraft,
-    composer_pending_start: Option<ComposerPendingStart>,
     suggestions_by_session: HashMap<String, Vec<WireWorkflowSuggestion>>,
     suggestions_loaded_sessions: HashSet<String>,
     suggestion_permission_modes: HashMap<String, &'static str>,
@@ -1194,10 +1201,12 @@ struct ApplyEffects {
     sync_inspector_inputs: bool,
     sync_start_inputs: bool,
     open_task_id: Option<String>,
+    submitted_composer: Option<ComposerPendingStart>,
     open_read_for: Option<String>,
     open_start_for: Option<String>,
     validate_editor_yaml: bool,
     proceed_start_after_roles: bool,
+    composer_start: Option<ComposerPendingStart>,
     notice: Option<&'static str>,
 }
 
@@ -1260,6 +1269,18 @@ impl State {
 
     pub(crate) fn last_plan_yaml(&self) -> Option<&str> {
         self.last_plan_yaml.as_deref()
+    }
+
+    pub(crate) fn owns_composer_plan(&self, id: usize, project: &str) -> bool {
+        self.last_plan_owner
+            .as_ref()
+            .is_some_and(|(row, path)| *row == id && path == project && !project.is_empty())
+    }
+
+    pub(crate) fn planning_for_composer(&self, id: usize, project: &str) -> bool {
+        self.plan_pending.as_ref().is_some_and(|pending| {
+            pending.id == id && pending.composer_project.as_deref() == Some(project)
+        })
     }
 
     pub(crate) fn session_suggestions(&self, session_id: &str) -> &[WireWorkflowSuggestion] {
@@ -1332,6 +1353,22 @@ impl State {
 
     pub(crate) fn is_mutating(&self) -> bool {
         self.mutation_pending.is_some()
+    }
+
+    pub(crate) fn composer_busy(&self, row: usize) -> bool {
+        self.is_planning()
+            || self.is_mutating()
+            || self.is_checking_roles()
+            || self.detached_mutations.iter().any(|pending| {
+                pending.id == row
+                    && matches!(
+                        pending.kind,
+                        MutationKind::Start {
+                            composer: Some(_),
+                            ..
+                        }
+                    )
+            })
     }
 
     pub(super) fn selected_workflow(&self) -> Option<&WireWorkflowItem> {
@@ -2308,12 +2345,13 @@ impl State {
                     }
                 }
             },
-            MutationKind::Start(started_project) => match result {
+            MutationKind::Start { project, composer } => match result {
                 Ok(val) => match serde_json::from_value::<StartPayload>(val) {
                     Ok(started) if !started.task_id.trim().is_empty() => {
                         if !detached {
                             self.action_error = None;
-                            if self.start_draft.project_path == started_project
+                            if composer.is_none()
+                                && self.start_draft.project_path == project
                                 && self.start_draft.project_guard.is_none()
                             {
                                 self.start_draft.title.clear();
@@ -2323,6 +2361,7 @@ impl State {
                             }
                         }
                         if on_active_row {
+                            fx.submitted_composer = composer;
                             fx.open_task_id = Some(started.task_id);
                         } else {
                             fx.notice = Some("started_in_background");
@@ -2332,7 +2371,7 @@ impl State {
                         if !detached {
                             self.action_error = Some("request_failed".into());
                         }
-                        if !on_active_row {
+                        if !on_active_row || composer.is_some() {
                             fx.notice = Some("start_failed");
                         }
                     }
@@ -2341,7 +2380,7 @@ impl State {
                     if !detached {
                         self.action_error = Some(code);
                     }
-                    if !on_active_row {
+                    if !on_active_row || composer.is_some() {
                         fx.notice = Some("start_failed");
                     }
                 }
@@ -2605,6 +2644,7 @@ impl State {
             && pending.token == token
         {
             self.plan_pending = None;
+            let from_composer = pending.composer_project.is_some();
             fx.changed = true;
             match result {
                 Ok(val) => match serde_json::from_value::<PlanPayload>(val) {
@@ -2612,7 +2652,8 @@ impl State {
                         self.action_error = None;
                         self.last_plan_summary = (!plan.summary.is_empty()).then_some(plan.summary);
                         self.last_plan_yaml = Some(plan.yaml.clone());
-                        if !pending.from_composer
+                        self.last_plan_owner = pending.composer_project.map(|path| (id, path));
+                        if self.last_plan_owner.is_none()
                             && matches!(self.mode, WorkflowMode::Create | WorkflowMode::Edit(_))
                         {
                             self.push_editor_undo();
@@ -2642,6 +2683,9 @@ impl State {
                     self.action_error = Some(code);
                 }
             }
+            if self.action_error.is_some() && from_composer {
+                fx.notice = Some("plan_failed");
+            }
             return fx;
         }
 
@@ -2654,6 +2698,7 @@ impl State {
             match result {
                 Ok(val) => match serde_json::from_value::<RoleCheckPayload>(val) {
                     Ok(checked) => {
+                        self.action_error = None;
                         let has_missing = !checked.missing.is_empty();
                         let has_unchecked = !checked.unchecked.is_empty();
                         if has_missing || has_unchecked {
@@ -2684,13 +2729,22 @@ impl State {
                 },
                 Err(code) => {
                     // Older host without tasks.checkRoles: proceed with start directly.
-                    if code == "unsupported_op" && pending.auto_start && on_active_row {
+                    if code == "unsupported_op"
+                        && pending.auto_start
+                        && on_active_row
+                        && pending.composer.is_none()
+                    {
                         self.start_draft.roles_checked_for = Some(pending.workflow_id);
                         fx.proceed_start_after_roles = true;
                     } else {
                         self.action_error = Some(code);
                     }
                 }
+            }
+            if fx.proceed_start_after_roles {
+                fx.composer_start = pending.composer;
+            } else if self.action_error.is_some() && pending.composer.is_some() {
+                fx.notice = Some("roles_failed");
             }
             return fx;
         }
@@ -3028,6 +3082,14 @@ impl Workbench {
                 "planned" => self
                     .theme
                     .tr("AI workflow draft updated.", "AI 工作流草稿已生成并更新。"),
+                "plan_failed" => self.theme.tr(
+                    "Could not plan the workflow. Your draft was kept.",
+                    "工作流规划失败，已保留草稿。",
+                ),
+                "roles_failed" => self.theme.tr(
+                    "Could not check workflow roles. The task was not started.",
+                    "无法检查工作流角色，任务未启动。",
+                ),
                 "update_changed" => self.theme.tr(
                     "New workflow version fetched. Review it below before approving.",
                     "已获取工作流新版本，请在下方对比并批准。",
@@ -3120,15 +3182,18 @@ impl Workbench {
             self.ensure_live_workflows_loaded(cx);
         }
         if fx.proceed_start_after_roles && self.active == id {
-            if let Some(pending) = self.live_workflows.composer_pending_start.take() {
-                self.start_workflow_from_composer(
-                    pending.workflow_id,
-                    pending.project_path,
-                    pending.agent_id,
-                    pending.text,
-                    true,
-                    cx,
-                );
+            if let Some(pending) = fx.composer_start {
+                if self.is_current_workflow_request(&pending, cx) {
+                    self.start_workflow_from_composer(pending, true, cx);
+                } else {
+                    self.notice(
+                        self.theme.tr(
+                            "The draft changed during the role check. Submit it again to start.",
+                            "检查角色期间草稿已更改，请重新提交以启动任务。",
+                        ),
+                        cx,
+                    );
+                }
             } else {
                 self.send_live_workflow_start(true, cx);
             }
@@ -3137,6 +3202,19 @@ impl Workbench {
         if let Some(task_id) = fx.open_task_id
             && self.active == id
         {
+            if let Some(submitted) = fx.submitted_composer {
+                if !self.is_current_workflow_request(&submitted, cx) {
+                    self.notice(
+                        self.theme.tr(
+                            "Workflow task started. Open Tasks to monitor progress.",
+                            "工作流任务已启动，可在任务页查看执行进度。",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                self.clear_started_workflow_draft(window, cx);
+            }
             self.open_live_tasks(Some(task_id), window, cx);
             return;
         }
@@ -4231,7 +4309,7 @@ impl Workbench {
         }
         let current_yaml = self.live_workflows.editor_yaml.trim().to_owned();
         let current_yaml = (!current_yaml.is_empty()).then_some(current_yaml);
-        self.send_live_workflow_plan(instruction.to_owned(), current_yaml, None, false, cx);
+        self.send_live_workflow_plan(instruction.to_owned(), current_yaml, None, cx);
     }
 
     pub(super) fn save_live_workflow_as_copy(&mut self, cx: &mut Context<Self>) {
@@ -4402,20 +4480,24 @@ impl Workbench {
         }
         let current_yaml = self.live_workflows.editor_yaml.trim().to_owned();
         let current_yaml = (!current_yaml.is_empty()).then_some(current_yaml);
-        self.send_live_workflow_plan(prompt, current_yaml, None, false, cx);
+        self.send_live_workflow_plan(prompt, current_yaml, None, cx);
     }
 
     pub(crate) fn plan_workflow_from_composer(
         &mut self,
         prompt: String,
-        project_path: Option<String>,
+        project_path: String,
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none() || !self.services_ready() || self.live_workflows.is_planning() {
             return;
         }
-        let current_yaml = self.live_workflows.last_plan_yaml.clone();
-        self.send_live_workflow_plan(prompt, current_yaml, project_path, true, cx);
+        let current_yaml = self
+            .live_workflows
+            .owns_composer_plan(self.active, &project_path)
+            .then(|| self.live_workflows.last_plan_yaml.clone())
+            .flatten();
+        self.send_live_workflow_plan(prompt, current_yaml, Some(project_path), cx);
     }
 
     fn send_live_workflow_plan(
@@ -4423,7 +4505,6 @@ impl Workbench {
         prompt: String,
         current_yaml: Option<String>,
         project_path: Option<String>,
-        from_composer: bool,
         cx: &mut Context<Self>,
     ) {
         self.live_workflows.plan_seq += 1;
@@ -4435,7 +4516,7 @@ impl Workbench {
         if let Some(yaml) = current_yaml {
             payload.insert("currentYaml".into(), json!(yaml));
         }
-        if let Some(proj) = project_path.filter(|p| !p.trim().is_empty()) {
+        if let Some(proj) = &project_path {
             payload.insert("projectPath".into(), json!(proj));
         }
         let agent_id = self.live_workflows.default_selectable_agent_id();
@@ -4449,7 +4530,7 @@ impl Workbench {
                 id,
                 token,
                 plan_id,
-                from_composer,
+                composer_project: project_path,
             });
             cx.notify();
         }
@@ -5079,6 +5160,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .live_workflows
+            .owns_composer_plan(self.active, &self.sessions[self.active].project)
+        {
+            self.open_live_workflow_new(window, cx);
+            return;
+        }
         let Some(yaml) = self.live_workflows.last_plan_yaml.clone() else {
             self.open_live_workflow_new(window, cx);
             return;
@@ -5238,6 +5326,7 @@ impl Workbench {
                     token,
                     workflow_id: wf_id,
                     auto_start: true,
+                    composer: None,
                 });
                 cx.notify();
             }
@@ -5299,7 +5388,10 @@ impl Workbench {
             self.live_workflows.mutation_pending = Some(MutationPending {
                 id,
                 token,
-                kind: MutationKind::Start(started_project),
+                kind: MutationKind::Start {
+                    project: started_project,
+                    composer: None,
+                },
             });
             cx.notify();
         }
@@ -5307,8 +5399,7 @@ impl Workbench {
 
     /// Submits a live library workflow from the New Session composer, running `tasks.checkRoles`
     /// first when any agent step names a role (matching upstream `workflow-role-check.ts`).
-    /// Returns `true` if the task launch was dispatched immediately (so the caller can clear the
-    /// draft), or `false` if blocked/waiting on role verification.
+    /// Keep the draft until a matching task start is acknowledged by the host.
     pub(crate) fn submit_workflow_from_composer(
         &mut self,
         workflow_id: String,
@@ -5316,13 +5407,13 @@ impl Workbench {
         agent_id: String,
         text: String,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.live.is_none()
             || !self.services_ready()
             || self.live_workflows.is_mutating()
             || self.live_workflows.is_checking_roles()
         {
-            return false;
+            return;
         }
         let has_roles = self
             .live_workflows
@@ -5338,6 +5429,12 @@ impl Workbench {
             .composer_role_check(&workflow_id)
             .is_some_and(|rc| !rc.missing.is_empty());
 
+        let pending = ComposerPendingStart {
+            workflow_id,
+            project_path,
+            agent_id,
+            text,
+        };
         if has_roles && (!already_seen || has_missing) {
             let id = self.active;
             if let Some(token) = self.send_service(
@@ -5345,48 +5442,31 @@ impl Workbench {
                 id,
                 json!({
                     "action": "checkRoles",
-                    "workflowId": workflow_id,
+                    "workflowId": pending.workflow_id,
                 }),
                 cx,
             ) {
                 self.live_workflows.bound_row = Some(id);
                 self.live_workflows.action_error = None;
-                self.live_workflows.composer_pending_start = Some(ComposerPendingStart {
-                    workflow_id: workflow_id.clone(),
-                    project_path,
-                    agent_id,
-                    text,
-                });
                 self.live_workflows.role_check_pending = Some(RoleCheckPending {
                     id,
                     token,
-                    workflow_id,
+                    workflow_id: pending.workflow_id.clone(),
                     auto_start: true,
+                    composer: Some(pending),
                 });
                 cx.notify();
             }
-            return false;
+            return;
         }
 
-        self.live_workflows.composer_pending_start = None;
-        self.start_workflow_from_composer(
-            workflow_id,
-            project_path,
-            agent_id,
-            text,
-            already_seen,
-            cx,
-        );
-        true
+        self.start_workflow_from_composer(pending, already_seen, cx);
     }
 
     /// Launches a live library workflow directly from the New Session composer.
-    pub(crate) fn start_workflow_from_composer(
+    fn start_workflow_from_composer(
         &mut self,
-        workflow_id: String,
-        project_path: String,
-        agent_id: String,
-        text: String,
+        pending: ComposerPendingStart,
         roles_checked: bool,
         cx: &mut Context<Self>,
     ) {
@@ -5396,10 +5476,10 @@ impl Workbench {
         let id = self.active;
         let mut payload = Map::new();
         payload.insert("action".into(), json!("start"));
-        payload.insert("workflowId".into(), json!(workflow_id));
-        payload.insert("projectPath".into(), json!(project_path.clone()));
-        payload.insert("agentId".into(), json!(agent_id));
-        payload.insert("text".into(), json!(text));
+        payload.insert("workflowId".into(), json!(pending.workflow_id));
+        payload.insert("projectPath".into(), json!(pending.project_path));
+        payload.insert("agentId".into(), json!(pending.agent_id));
+        payload.insert("text".into(), json!(pending.text.trim()));
         if roles_checked {
             payload.insert("rolesChecked".into(), json!(true));
         }
@@ -5409,7 +5489,10 @@ impl Workbench {
             self.live_workflows.mutation_pending = Some(MutationPending {
                 id,
                 token,
-                kind: MutationKind::Start(project_path),
+                kind: MutationKind::Start {
+                    project: pending.project_path.clone(),
+                    composer: Some(pending),
+                },
             });
             cx.notify();
         }
@@ -5656,7 +5739,10 @@ mod tests {
             mutation_pending: Some(MutationPending {
                 id: 0,
                 token: 21,
-                kind: MutationKind::Start("/repo/kettu".into()),
+                kind: MutationKind::Start {
+                    project: "/repo/kettu".into(),
+                    composer: None,
+                },
             }),
             ..Default::default()
         };
@@ -5969,7 +6055,10 @@ mod tests {
             mutation_pending: Some(MutationPending {
                 id: 0,
                 token: 30,
-                kind: MutationKind::Start("/repo/project-a".into()),
+                kind: MutationKind::Start {
+                    project: "/repo/project-a".into(),
+                    composer: None,
+                },
             }),
             ..Default::default()
         };
@@ -6032,6 +6121,34 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_a_workflow_draft_waits_for_its_detached_start() {
+        let mut state = State {
+            bound_row: Some(0),
+            mutation_pending: Some(MutationPending {
+                id: 0,
+                token: 12,
+                kind: MutationKind::Start {
+                    project: "/one".into(),
+                    composer: Some(ComposerPendingStart {
+                        workflow_id: "build".into(),
+                        project_path: "/one".into(),
+                        agent_id: "codex".into(),
+                        text: "Draft".into(),
+                    }),
+                },
+            }),
+            ..Default::default()
+        };
+        state.switch_row(1);
+        assert!(!state.composer_busy(1));
+        state.switch_row(0);
+        assert!(state.composer_busy(0));
+        let fx = state.apply_response(0, 0, 12, Err("timeout".into()));
+        assert_eq!(fx.notice, Some("start_failed"));
+        assert!(!state.composer_busy(0));
+    }
+
+    #[test]
     fn late_a_responses_after_switch_to_b_never_clear_b_pending_or_cross_project_draft() {
         let mut state = State {
             bound_row: Some(0),
@@ -6040,7 +6157,10 @@ mod tests {
             mutation_pending: Some(MutationPending {
                 id: 0,
                 token: 12,
-                kind: MutationKind::Start("/repo/project-a".into()),
+                kind: MutationKind::Start {
+                    project: "/repo/project-a".into(),
+                    composer: None,
+                },
             }),
             ..Default::default()
         };
@@ -6109,7 +6229,7 @@ mod tests {
                 id: 0,
                 token: 60,
                 plan_id: "wfplan-1".into(),
-                from_composer: false,
+                composer_project: None,
             }),
             ..Default::default()
         };
@@ -6187,6 +6307,7 @@ mod tests {
             token: 63,
             workflow_id: "feature-flow".into(),
             auto_start: true,
+            composer: None,
         });
         let fx_roles = state.apply_response(
             0,

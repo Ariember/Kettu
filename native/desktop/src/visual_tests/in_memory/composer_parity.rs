@@ -1,12 +1,143 @@
 use super::{CASES, Harness, bounds};
 use crate::{Message, Session, composer::ComposerMenu, queue::Item};
 use gpui::{MouseButton, ScrollDelta, ScrollEvent, point, px};
+use serde_json::{Value, json};
 use std::time::Duration;
+
+type WorkflowRequests = async_channel::Receiver<super::host::CommandLine>;
+
+fn workflow_draft() -> (Harness, WorkflowRequests) {
+    let mut h = Harness::new(true, false, 960., 760., vec![]);
+    let (mut fixture, requests) = super::host::Host::fixture();
+    fixture.ready = true;
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.settings.workflow.enabled = true;
+        app.settings.send_with_enter = true;
+        app.sessions[0].project = "/one".into();
+        app.sessions[0].live.agent_id = "codex".into();
+        app.sessions[0].live.checked = Some(
+            serde_json::from_value(json!({
+                "id":"codex", "name":"Codex", "state":"available", "models":[], "modes":[]
+            }))
+            .unwrap(),
+        );
+        app.composer.set_value("Draft".into(), window, cx);
+        app.composer.focus(window, cx);
+        cx.notify();
+    });
+    h.draw();
+    let trigger = bounds("composer-mode-workflow").unwrap().center();
+    h.window.simulate_mouse_move(trigger);
+    h.window.simulate_click(trigger, MouseButton::Left);
+    h.draw();
+    assert!(bounds("composer-workflow-send").is_ok());
+    assert!(bounds("composer-send-btn").is_err());
+    (h, requests)
+}
+
+fn workflow_request(requests: &WorkflowRequests, action: &str) -> (u32, Value) {
+    use super::host::Request;
+    let mut matching =
+        std::iter::from_fn(|| requests.try_recv().ok()).filter_map(|line| match line.request {
+            Request::Service {
+                service: "workflows",
+                token,
+                data,
+            } if data["action"] == action => Some((token, data)),
+            Request::Create { .. } | Request::Prompt { .. } | Request::Queue { .. } => {
+                panic!("Workflow sent as chat")
+            }
+            _ => None,
+        });
+    let request = matching.next().expect("missing workflow request");
+    assert!(matching.next().is_none(), "duplicate workflow request");
+    request
+}
+
+#[test]
+fn live_workflow_enter_plans_once_and_a_new_project_starts_without_previous_yaml() {
+    let (mut h, requests) = workflow_draft();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    let (token, first) = workflow_request(&requests, "plan");
+    assert_eq!(first["projectPath"], "/one");
+    assert_eq!(first["prompt"], "Draft");
+    h.update(|app, window, cx| {
+        app.receive_workflows(0, token, Ok(json!({
+            "action":"plan", "yaml":"format: 2\nname: One", "summary":"First", "valid":true, "stepCount":1
+        })), window, cx);
+        assert!(app.live_workflows.owns_composer_plan(0, "/one"));
+        assert!(!app.live_workflows.owns_composer_plan(1, "/one"));
+        app.sessions[0].project = "/two".into();
+        app.composer.set_value("Next".into(), window, cx);
+        app.composer.focus(window, cx);
+        cx.notify();
+    });
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    let (_, second) = workflow_request(&requests, "plan");
+    assert_eq!(second["projectPath"], "/two");
+    assert_eq!(second["prompt"], "Next");
+    assert!(second.get("currentYaml").is_none());
+}
+
+#[test]
+fn live_workflow_start_keeps_the_draft_on_failure_and_never_clears_new_input() {
+    let (mut h, requests) = workflow_draft();
+    let (token, _) = workflow_request(&requests, "list");
+    h.update(|app, window, cx| {
+        app.receive_workflows(0, token, Ok(json!({
+            "action":"list","workflows":[{
+                "id":"wf-a","name":"Alpha","source":"user","approval":"approved","usable":true,
+                "stepCount":1,"steps":[{"id":"s","name":"Build","mode":"auto","by":"agent","handIn":"code"}]
+            }]
+        })), window, cx);
+    });
+    h.draw();
+    let card = bounds("composer-workflow-first").unwrap().center();
+    h.window.simulate_mouse_move(card);
+    h.window.simulate_click(card, MouseButton::Left);
+    h.draw();
+    let send = bounds("composer-workflow-send").unwrap().center();
+    h.window.simulate_mouse_move(send);
+    h.window.simulate_click(send, MouseButton::Left);
+    h.draw();
+    let (token, start) = workflow_request(&requests, "start");
+    assert_eq!(start["workflowId"], "wf-a");
+    assert_eq!(start["text"], "Draft");
+    h.update(|app, window, cx| {
+        assert_eq!(app.composer.value(cx), "Draft");
+        app.receive_workflows(0, token, Err("timeout".into()), window, cx);
+        assert_eq!(app.composer.value(cx), "Draft");
+        app.composer.focus(window, cx);
+    });
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    let (retry, _) = workflow_request(&requests, "start");
+    h.update(|app, window, cx| {
+        app.composer.set_value("Updated".into(), window, cx);
+        app.receive_workflows(
+            0,
+            retry,
+            Ok(json!({"action":"start","taskId":"task-a"})),
+            window,
+            cx,
+        );
+        assert_eq!(app.composer.value(cx), "Updated");
+        assert!(app.page == crate::Page::Chat);
+    });
+}
 
 #[test]
 fn model_rail_previews_until_a_model_is_confirmed_and_escape_restores_the_draft() {
     use super::host::{Host, Request};
-    use serde_json::json;
 
     for commit in [false, true] {
         let mut h = Harness::new(commit, !commit, 960., 700., vec![]);

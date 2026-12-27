@@ -12,7 +12,9 @@ use crate::{
     },
     layout::{GAP, HEADER},
     ui::{Theme, col, icon, row},
-    workflows_live::{WireWorkflowItem, step_mode_label as live_step_mode_label},
+    workflows_live::{
+        ComposerPendingStart, WireWorkflowItem, step_mode_label as live_step_mode_label,
+    },
 };
 
 use super::{ComposerMenu, LaunchMode, agent_mark_color, inset_ring};
@@ -102,8 +104,11 @@ pub(super) fn workflow_below_budget(viewport_h: f32, has_cap: bool, has_attachme
 }
 
 impl Workbench {
-    pub(super) fn activate_workflow_mode(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate_workflow_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select_workflow_mode(cx);
+        if self.composer.drafts.current.launch_mode == LaunchMode::Workflow {
+            self.composer.focus(window, cx);
+        }
     }
 
     pub(crate) fn select_workflow_mode(&mut self, cx: &mut Context<Self>) {
@@ -310,6 +315,45 @@ impl Workbench {
         cx.notify();
     }
 
+    fn workflow_agent_id(&self) -> String {
+        let selected = self.sessions[self.active].live.agent_id.trim();
+        if selected.is_empty() {
+            self.live_workflows.default_selectable_agent_id()
+        } else {
+            selected.to_owned()
+        }
+    }
+
+    pub(crate) fn is_current_workflow_request(
+        &self,
+        request: &ComposerPendingStart,
+        cx: &App,
+    ) -> bool {
+        self.page == Page::Chat
+            && self.settings.workflow.enabled
+            && self.is_workflow_text_only(self.active)
+            && !self.composer.is_composing(cx)
+            && self.sessions[self.active].project == request.project_path
+            && self.workflow_agent_id() == request.agent_id
+            && matches!(self.active_workflow_selection(), Some(WorkflowSelection::Library(id)) if id == request.workflow_id)
+            && self.composer.drafts.current.attachments.is_empty()
+            && super::draft_quotes::compose_draft_with_quotes(
+                &self.composer.value(cx),
+                self.composer.drafts.current.quotes.items(),
+            ) == request.text
+    }
+
+    pub(crate) fn clear_started_workflow_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.drafts.current.quotes.clear();
+        self.composer
+            .set_value_with_selection(String::new(), 0..0, window, cx);
+        self.sessions[self.active].draft.clear();
+    }
+
     pub(super) fn submit_workflow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let t = self.theme;
         if !self.composer.drafts.current.attachments.is_empty() {
@@ -354,47 +398,42 @@ impl Workbench {
         }
 
         if self.live.is_some() {
-            let project_path = self
-                .sessions
-                .get(self.active)
-                .map(|s| s.project.trim().to_owned())
-                .unwrap_or_default();
+            if !self.services_ready() {
+                self.notice(
+                    t.tr(
+                        "Connect to the host to run a workflow.",
+                        "请先连接主机再运行工作流。",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            if self.live_workflows.composer_busy(self.active) {
+                return;
+            }
+            let project_path = self.sessions[self.active].project.clone();
             let trimmed = composed.trim().to_owned();
-            let session_agent = self
-                .sessions
-                .get(self.active)
-                .map(|s| s.live.agent_id.trim().to_owned())
-                .unwrap_or_default();
-            let agent_id = if !session_agent.is_empty() {
-                session_agent
-            } else {
-                self.live_workflows.default_selectable_agent_id()
-            };
+            let agent_id = self.workflow_agent_id();
             match self.active_workflow_selection() {
                 Some(WorkflowSelection::Library(wf_id)) => {
                     if agent_id.is_empty() {
                         self.open_live_workflows_from_session(project_path, trimmed, window, cx);
                         self.open_live_workflow_start(wf_id, window, cx);
-                    } else if self.submit_workflow_from_composer(
-                        wf_id,
-                        project_path,
-                        agent_id,
-                        trimmed,
-                        cx,
-                    ) {
-                        self.composer.drafts.current.quotes.clear();
-                        self.composer
-                            .set_value_with_selection(String::new(), 0..0, window, cx);
-                        if let Some(session) = self.sessions.get_mut(self.active) {
-                            session.draft.clear();
-                        }
+                    } else {
+                        self.submit_workflow_from_composer(
+                            wf_id,
+                            project_path,
+                            agent_id,
+                            composed,
+                            cx,
+                        );
                     }
                 }
                 None
                 | Some(WorkflowSelection::AiDraft)
                 | Some(WorkflowSelection::Market { .. }) => {
                     self.set_workflow_selection(Some(WorkflowSelection::AiDraft));
-                    self.plan_workflow_from_composer(trimmed, Some(project_path), cx);
+                    self.plan_workflow_from_composer(trimmed, project_path, cx);
                 }
             }
             return;
@@ -523,12 +562,7 @@ impl Workbench {
         let compact = width < 380.;
         let live_checking_roles =
             self.live.is_some() && !draft_mode && self.live_workflows.is_checking_roles();
-        let live_busy = self.live.is_some()
-            && if draft_mode {
-                self.live_workflows.is_planning()
-            } else {
-                self.live_workflows.is_mutating() || live_checking_roles
-            };
+        let live_busy = self.live.is_some() && self.live_workflows.composer_busy(index);
         let can_submit = can_submit && !live_busy && (self.live.is_none() || self.services_ready());
         let (icon_name, label) = if self.live.is_some() {
             if draft_mode {
@@ -581,8 +615,10 @@ impl Workbench {
             t.c("text-tertiary")
         };
 
-        row()
+        crate::ui::test_target(row(), "composer-workflow-send")
             .id("composer-workflow-send")
+            .role(gpui::Role::Button)
+            .aria_label(label)
             .h(px(28.))
             .px(px(if compact { 10. } else { 12. }))
             .ml(px(2.))
@@ -595,11 +631,14 @@ impl Workbench {
                     .cursor_pointer()
                     .hover(|s| s.bg(t.c("primary-hover-from")))
                     .when(index == self.active, |d| {
-                        d.on_click(cx.listener(move |this, _, window, cx| {
-                            if this.active == index {
-                                this.submit_workflow(window, cx);
-                            }
-                        }))
+                        d.focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.active == index {
+                                    this.composer_submit(false, window, cx);
+                                }
+                            }))
                     })
             })
             .when(!can_submit, |d| {
@@ -2779,7 +2818,15 @@ impl Workbench {
 
             cards.push(
                 row()
+                    .when(slot == 0, |d| {
+                        crate::ui::test_target(d, "composer-workflow-first")
+                    })
                     .id(("composer-wf-live-card", slot))
+                    .role(gpui::Role::Button)
+                    .aria_label(wf_name.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("control-on"))))
                     .flex_1()
                     .min_w_0()
                     .items_start()
@@ -2878,9 +2925,17 @@ impl Workbench {
 
     fn render_live_workflow_draft_card(&self, compact_v: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let planning = self.live_workflows.is_planning();
-        let has_plan_yaml = self.live_workflows.last_plan_yaml().is_some();
-        let plan_summary = self.live_workflows.last_plan_summary().map(str::to_owned);
+        let project = &self.sessions[self.active].project;
+        let planning = self
+            .live_workflows
+            .planning_for_composer(self.active, project);
+        let has_plan_yaml = self.live_workflows.owns_composer_plan(self.active, project)
+            && self.live_workflows.last_plan_yaml().is_some();
+        let plan_summary = self
+            .live_workflows
+            .last_plan_summary()
+            .filter(|_| has_plan_yaml)
+            .map(str::to_owned);
 
         let mut card = col()
             .w_full()
@@ -2991,11 +3046,7 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.preserve_draft_for_navigation(cx);
                             this.composer.open_menu = None;
-                            if this.live_workflows.last_plan_yaml().is_some() {
-                                this.open_live_workflow_plan_in_editor(window, cx);
-                            } else {
-                                this.open_live_workflow_new(window, cx);
-                            }
+                            this.open_live_workflow_plan_in_editor(window, cx);
                         }))
                         .child(icon("PencilEdit02Icon", 12., t.c("text-primary")))
                         .child(

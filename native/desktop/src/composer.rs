@@ -2217,8 +2217,7 @@ impl Workbench {
         let Some(session) = self.sessions.get(index) else {
             return false;
         };
-        self.live.is_none()
-            && session.is_draft()
+        session.is_draft()
             && !session.project.is_empty()
             && self
                 .composer
@@ -2850,9 +2849,7 @@ impl Workbench {
         if self.composer.is_composing(cx) || self.flush_returned_draft(self.active, window, cx) {
             return;
         }
-        if self.live.is_none()
-            && self.is_new_session()
-            && self.composer.drafts.current.launch_mode == LaunchMode::Workflow
+        if self.is_new_session() && self.composer.drafts.current.launch_mode == LaunchMode::Workflow
         {
             self.submit_workflow(window, cx);
             return;
@@ -4401,18 +4398,19 @@ impl Workbench {
             t.c("segment-icon")
         };
 
-        let tooltip_text = if requires_project {
-            Some(SharedString::new(t.tr(
-                "A workflow runs in a project: choose one first",
+        let tooltip_text = match mode {
+            LaunchMode::Chat => t.tr("One agent, one conversation", "一个智能体，一段对话"),
+            LaunchMode::Workflow if requires_project => t.tr(
+                "Choose a project to run a workflow",
                 "工作流要在项目里运行，请先选一个项目",
-            )))
-        } else if !show_label {
-            Some(SharedString::new(label))
-        } else {
-            None
+            ),
+            LaunchMode::Workflow => t.tr(
+                "Agents work in steps and pause for your approval",
+                "智能体分步推进，关键处等你确认",
+            ),
         };
 
-        row()
+        test_target(row(), id)
             .id(id)
             .relative()
             .h(px(26. * t.ui_scale() - 4.))
@@ -4422,24 +4420,21 @@ impl Workbench {
             .role(Role::Button)
             .aria_selected(active)
             .aria_label(label)
-            .when_some(tooltip_text, |d, tip| {
-                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
             .when(!requires_project, |d| d.cursor_pointer())
             .when(requires_project, |d| d.opacity(0.45))
             .when(active, |d| d.child(fill.target()))
-            .when(focused, |d| {
+            .when(focused && !requires_project, |d| {
                 d.focusable()
                     .tab_stop(true)
                     .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                    .when(!active && !requires_project, |d| {
-                        d.hover(|s| s.bg(t.c("composer-hover-fill")))
-                    })
+                    .when(!active, |d| d.hover(|s| s.bg(t.c("composer-hover-fill"))))
                     .on_click(cx.listener(move |this, _, window, cx| match mode {
                         LaunchMode::Workflow => this.activate_workflow_mode(window, cx),
                         LaunchMode::Chat => {
                             this.composer.open_menu = None;
                             this.composer.drafts.current.launch_mode = LaunchMode::Chat;
+                            this.composer.focus(window, cx);
                             cx.notify();
                         }
                     }))
@@ -4670,10 +4665,7 @@ impl Workbench {
         let waiting = session.waiting;
         let project = session.project.as_str();
         let has_project = !project.is_empty();
-        let in_workflow = self.live.is_none()
-            && is_new
-            && has_project
-            && state.launch_mode == LaunchMode::Workflow;
+        let in_workflow = self.is_workflow_text_only(index);
         let composing = focused && self.composer.is_composing(cx);
         let (input_empty, has_text) = if focused {
             let input = self.composer.input.read(cx);
