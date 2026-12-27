@@ -122,6 +122,8 @@ async function isDirectory(value: string): Promise<boolean> {
 
 export class Projects {
   private records: ProjectRecord[] = []
+  private readonly primaryByPath = new Map<string, ProjectRecord>()
+  private readonly extrasByPath = new Map<string, ProjectRecord[]>()
   private groups: ProjectGroup[] = []
   private noProjectPinnedAt: number | undefined
   private noProjectPinScope: 'sidebar' | undefined
@@ -274,6 +276,7 @@ export class Projects {
         delete record.rememberedRepositories
       }
     }
+    this.indexFolders()
     this.noProjectPinnedAt = file.noProjectPinnedAt
     this.noProjectPinScope =
       file.noProjectPinnedAt !== undefined && file.noProjectPinScope === 'sidebar'
@@ -982,19 +985,32 @@ export class Projects {
     return [...out.values()]
   }
 
+  // Activity snapshots resolve the owner of every session. Normalize stored paths only when
+  // membership changes, keeping the first record for duplicates and the order of shared folders.
+  private indexFolders(): void {
+    this.primaryByPath.clear()
+    this.extrasByPath.clear()
+    for (const record of this.records) {
+      const primary = this.key(record.path)
+      if (!this.primaryByPath.has(primary)) this.primaryByPath.set(primary, record)
+      for (const folder of record.folders ?? []) {
+        const key = this.key(folder)
+        const owners = this.extrasByPath.get(key)
+        if (owners) owners.push(record)
+        else this.extrasByPath.set(key, [record])
+      }
+    }
+  }
+
   /** Matches a project strictly by its primary path. */
   findPrimary(value: string): ProjectRecord | undefined {
-    const key = this.key(value)
-    return this.records.find((record) => this.key(record.path) === key)
+    return this.primaryByPath.get(this.key(value))
   }
 
   /** Matches a project by its primary path or any of its associated source folders. */
   find(value: string): ProjectRecord | undefined {
     const key = this.key(value)
-    return (
-      this.records.find((record) => this.key(record.path) === key) ??
-      this.records.find((record) => record.folders?.some((folder) => this.key(folder) === key))
-    )
+    return this.primaryByPath.get(key) ?? this.extrasByPath.get(key)?.[0]
   }
 
   /**
@@ -1029,9 +1045,8 @@ export class Projects {
 
   /** The projects that have the folder as an extra one, when no project has it as its own. */
   private extraOwners(canonical: string): ProjectRecord[] {
-    if (this.findPrimary(canonical)) return []
     const key = this.key(canonical)
-    return this.records.filter((record) => record.folders?.some((item) => this.key(item) === key))
+    return this.primaryByPath.has(key) ? [] : (this.extrasByPath.get(key)?.slice() ?? [])
   }
 
   /**
@@ -1120,6 +1135,7 @@ export class Projects {
       ...(places.length > 0 ? { order: Math.max(...places) + 1 } : {}),
     }
     this.records.push(created)
+    this.primaryByPath.set(this.key(canonical), created)
     return created
   }
 
@@ -1371,6 +1387,7 @@ export class Projects {
       }
       if (nextFolders.length > 0) record.folders = nextFolders
       else delete record.folders
+      this.indexFolders()
       // Drop remembered absolute repositories whose owning added folder was removed.
       if (record.rememberedRepositories?.length) {
         const keptRemembered = record.rememberedRepositories.filter((entry) => {
@@ -1471,6 +1488,7 @@ export class Projects {
     const previousImageFile = record.icon?.kind === 'image' ? record.icon.value : null
     this.cancelDeepScan(record)
     this.records = this.records.filter((item) => item !== record)
+    this.indexFolders()
     this.removePinnedProjectOrderEntry(record.path)
     this.repositories.forget(record.path)
     for (const folder of this.foldersOf(record)) {

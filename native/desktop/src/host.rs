@@ -1442,6 +1442,17 @@ impl Workbench {
                     .ok_or("Unwatched test host session")?;
                 let was_in_turn = session.running || session.waiting;
                 let finished = session.running && !running;
+                let text_only = append.is_some()
+                    && messages.is_empty()
+                    && from == session.messages.len()
+                    && running
+                    && session.running
+                    && !session.waiting
+                    && state.permissions.is_empty()
+                    && (self.live.is_none() || was_synced)
+                    && info
+                        .as_ref()
+                        .is_none_or(|info| session.same_sidebar_info(info));
                 let change = state.apply_thread(
                     session,
                     ThreadFrame {
@@ -1517,6 +1528,10 @@ impl Workbench {
                 if self.live.is_some() && self.page == Page::Overview && !self.sessions[id].waiting
                 {
                     self.sync_live_sessions(cx);
+                }
+                if text_only {
+                    self.redraw_chat(cx);
+                    return Ok(());
                 }
             }
         }

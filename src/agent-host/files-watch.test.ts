@@ -1,10 +1,49 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FilesWatches } from './files-watch'
+import { answerFileList } from './files/io-helpers'
 import { createFakeNativeKernel } from './testing/native-watch'
 
 describe('FilesWatches native integration', () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('keeps the latest folder visibility for each watch even when a caller knows the digest', async () => {
+    const fake = createFakeNativeKernel()
+    const watches = new FilesWatches({
+      platform: 'linux',
+      nativeWatch: fake.kernel,
+      reconcileOnOpen: false,
+      changed: () => {},
+      log: () => {},
+    })
+    const root = '/repo'
+    const update = async (ignoredFolders: string[]) => {
+      const list = { paths: ['a/file', 'b/file'], folders: [], ignoredFolders, truncated: false }
+      const known = answerFileList(list, undefined).digest
+      const answer = answerFileList(list, known)
+      expect(answer.unchanged).toBe(true)
+      watches.listed(root, list, answer.digest)
+      await Promise.resolve()
+    }
+    watches.add(root, 'p', root)
+    await watches.ready(root)
+    await update(['a'])
+    await update(['a'])
+    watches.read(root, 'b')
+    await update(['b'])
+    await update(['a'])
+    expect(fake.handles[0]?.targetUpdates.map((targets) => targets.map((t) => t.id))).toEqual([
+      ['', 'b'],
+      ['', 'a', 'b'],
+      ['', 'b'],
+    ])
+    watches.remove(root, 'p')
+    watches.add(root, 'p', root)
+    await watches.ready(root)
+    await update(['a'])
+    expect(fake.handles[1]?.targetUpdates[0]?.map((t) => t.id)).toEqual(['', 'b'])
+    watches.stop()
   })
 
   it('uses a single native watcher on Linux and updates targets with root boundaries', async () => {

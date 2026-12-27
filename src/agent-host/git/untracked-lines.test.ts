@@ -94,6 +94,33 @@ describe('untracked file line counts across status and changes', () => {
     }
   })
 
+  it('counts beyond the visible limit without treating a rename source as another file', async () => {
+    const fixture = await createRepoFixture(null)
+    cleanups.push(() => fixture.cleanup())
+    await writeFile(path.join(fixture.repo, 'visible.txt'), 'a\nb\n')
+    const records = [
+      '2 R. N... 100644 100644 100644 0 0 R100 new.txt',
+      '? old\tname\non two lines',
+      '? visible.txt',
+      '? nested/',
+      ...Array.from({ length: UNTRACKED_LINE_COUNT_LIMIT - 1 }, (_, i) => '? hidden ' + i),
+    ]
+    const exec: Exec = async (_, args) => ({
+      code: 0,
+      failure: null,
+      message: '',
+      stderr: '',
+      stdout: args[0] === 'status' ? records.join('\0') + '\0' : '',
+    })
+    const read = () => readChanges(exec, fixture.repo, false, { limit: 2 })
+    expect((await read()).files).toMatchObject([
+      { status: 'renamed', oldPath: records[1] },
+      { path: 'visible.txt', insertions: 2 },
+    ])
+    records.push('? over budget')
+    expect((await read()).files[1]?.insertions).toBeNull()
+  })
+
   it('counts untracked text files, omits binary and >1 MiB files, and agrees between status and changes', async () => {
     const fixture = await createRepoFixture({
       'src/existing.ts': 'line 1\nline 2\n',

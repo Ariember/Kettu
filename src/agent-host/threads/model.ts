@@ -587,17 +587,25 @@ export function turnOf(
 
 /**
  * The index the page ending before index `end` of a thread in memory starts at, by the rules the
- * database pages by: back at least PAGE_ENTRIES entries to the start of their turn, at most
- * PAGE_LIMIT entries in all.
+ * database pages by. Align the requested index (by default PAGE_ENTRIES back) to its turn
+ * without scanning past the PAGE_LIMIT entries the page can hold.
  */
 export function pageStart(
   order: readonly string[],
   byId: Readonly<Record<string, ThreadEntry>>,
   end: number,
+  reach = end - PAGE_ENTRIES,
 ): number {
-  let start = Math.max(0, end - PAGE_ENTRIES)
-  while (start > 0 && !opensTurn(byId[order[start]!]!, byId[order[start - 1]!]!)) start--
-  return Math.max(start, end - PAGE_LIMIT)
+  const earliest = Math.max(0, end - PAGE_LIMIT)
+  let start = Math.max(earliest, Math.min(reach, end))
+  while (
+    start > earliest &&
+    start < order.length &&
+    !opensTurn(byId[order[start]!]!, byId[order[start - 1]!]!)
+  ) {
+    start--
+  }
+  return start
 }
 
 type Json = Record<string, unknown>

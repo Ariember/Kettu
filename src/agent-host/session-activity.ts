@@ -109,6 +109,15 @@ export class ToolActivity {
     }
   }
 
+  /** Silence checks run on every delta and never need to parse the command for display. */
+  hasRunning(thread: ThreadState): boolean {
+    for (const id of this.started.keys()) {
+      const entry = thread.byId[id]
+      if (entry?.kind === 'tool' && running(entry)) return true
+    }
+    return false
+  }
+
   /** The latest call to start of those still running, or null for none. */
   current(thread: ThreadState): SessionActivity | null {
     const ids = [...this.started.keys()]

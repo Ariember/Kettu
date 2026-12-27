@@ -12603,8 +12603,9 @@ export class AgentHost {
       'files.list': ({ projectPath, known }) =>
         this.filesCall(projectPath, async (root) => {
           const list = await this.files.list(root)
-          this.fileWatches.listed(root, list)
-          return answerFileList(list, known)
+          const answer = answerFileList(list, known)
+          this.fileWatches.listed(root, list, answer.digest)
+          return answer
         }),
       'files.watch': async ({ projectPath }, { portId }) => {
         const root = await projects.resolveDirectory(projectPath)

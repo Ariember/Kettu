@@ -4,6 +4,23 @@ import { createRedactor, REDACTED } from './redact'
 describe('createRedactor', () => {
   const redact = createRedactor({ home: '/Users/ann', platform: 'darwin' })
 
+  it('masks standalone credentials in separate fields between ordinary labels', () => {
+    const values = [
+      'sk-' + 'a'.repeat(16),
+      'ghp_' + 'b'.repeat(20),
+      'github_pat_' + 'c'.repeat(20),
+      'AKIA' + 'D'.repeat(16),
+      'ASIA' + 'E'.repeat(16),
+      'eyJabcdefgh.eyJabcdefgh.abcdefgh',
+    ]
+    for (const value of values) {
+      expect(redact('Project name')).toBe('Project name')
+      expect(redact(value)).toBe(REDACTED)
+    }
+    expect(redact('Basic abcdefgh')).toBe(`Basic ${REDACTED}`)
+    expect(redact('Bearer abcdefgh')).toBe(`Bearer ${REDACTED}`)
+  })
+
   it('masks API keys, GitHub tokens, AWS keys and JWTs', () => {
     const text = [
       'key sk-ant-api03-abcdefghijklmnopqrstuv',

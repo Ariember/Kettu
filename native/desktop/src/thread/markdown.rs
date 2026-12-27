@@ -1642,6 +1642,7 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub settings: &'a crate::settings::Settings,
     pub is_streaming_tail: bool,
     pub started_live: bool,
+    pub command_bars: bool,
     pub tail_layout: Option<(gpui::Pixels, gpui::Pixels)>,
     pub scroll_offset: Option<gpui::Pixels>,
     pub unclosed_fence: bool,
@@ -1784,11 +1785,18 @@ pub(super) fn render_markdown_doc_with_slots(
     if prefix.blocks > 0 {
         container = container.child(div().flex_none().h(prefix.height));
     }
-    for (b_idx, block) in doc.blocks[..tail.end]
-        .iter()
-        .enumerate()
-        .skip(prefix.blocks)
-    {
+    let resume = tail.resume.map_or(block_count, |p| p.blocks);
+    for b_idx in (prefix.blocks..tail.end).chain(resume..block_count) {
+        if b_idx == resume
+            && let Some(next) = tail.resume
+        {
+            seg_ix = next.segments;
+            code_ix = next.code;
+            if tail.suffix > px(0.) {
+                container = container.child(div().flex_none().h(tail.suffix));
+            }
+        }
+        let block = &doc.blocks[b_idx];
         let is_last_block = b_idx + 1 == block_count;
         let el = render_block_kind(
             &block.kind,
@@ -1804,7 +1812,7 @@ pub(super) fn render_markdown_doc_with_slots(
         tail.rendered(seg_ix, code_ix);
     }
 
-    if tail.suffix > px(0.) {
+    if tail.resume.is_none() && tail.suffix > px(0.) {
         container = container.child(div().flex_none().h(tail.suffix));
     }
     tail.measure(container)

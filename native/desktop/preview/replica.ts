@@ -1522,17 +1522,29 @@ export class ReplicaManager {
       }
       try {
         const resets = batch.patches.some((patch) => patch.op === 'thread.reset')
-        const patch = batch.patches.length === 1 ? batch.patches[0] : undefined
+        const state = slot.state
+        const tailId = state.order.at(-1)
+        const tail =
+          tailId !== undefined && Object.hasOwn(state.byId, tailId) ? state.byId[tailId] : undefined
         if (
           this.live &&
-          patch?.op === 'entry.appendText' &&
-          patch.id === slot.state.order.at(-1) &&
-          Object.hasOwn(slot.state.byId, patch.id)
+          batch.patches.every((patch) => {
+            if (patch.op === 'session.update') return !('id' in patch.changes)
+            if (patch.op === 'entry.appendOutput')
+              return patch.id === tailId && tail?.kind === 'tool'
+            return (
+              patch.op === 'entry.appendText' &&
+              patch.id === tailId &&
+              (tail?.kind === 'agent' || tail?.kind === 'thought' || tail?.kind === 'compaction')
+            )
+          })
         ) {
-          // The replica owns this index. Every other change must replace the
-          // state identity so the mapper cannot reuse a stale prefix.
-          applyPatchInPlace(slot.state, patch)
-          slot.replyAnchorState = null
+          // Only these patches leave the projected prefix intact. Keep the
+          // replica's index and state identity, replacing the session view as needed.
+          for (const patch of batch.patches) {
+            state.session = applyPatchInPlace(state, patch).session
+            if (patch.op !== 'session.update') slot.replyAnchorState = null
+          }
         } else {
           slot.state = applyPatches(slot.state, batch.patches, { partial: slot.older !== null })
         }
@@ -1594,7 +1606,9 @@ export class ReplicaManager {
     )
     const useFull = forceFull || slot.forceFullEmit
     const tail =
-      !useFull && slot.lastSent ? this.mapper.appendTail(slot.state, slot.lastSent, info) : null
+      !useFull && slot.lastSent
+        ? this.mapper.reuseThread(slot.state, slot.lastSent, info, slot.earlierPlan)
+        : null
     const nextSnapshot: SentThreadSnapshot = {
       messages:
         tail && slot.lastSent
@@ -1627,7 +1641,10 @@ export class ReplicaManager {
     }
     slot.forceFullEmit = false
 
-    const diff = tail ?? diffThreadMessages(slot.lastSent, nextSnapshot, useFull, this.live)
+    const diff =
+      tail && tail !== 'unchanged'
+        ? tail
+        : diffThreadMessages(slot.lastSent, nextSnapshot, useFull, this.live)
     if (diff || emitEvenIfUnchanged) {
       if (diff) slot.lastSent = nextSnapshot
       this.emit({

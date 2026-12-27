@@ -1685,12 +1685,15 @@ function tryTailAppend(prev: WireMessage, next: WireMessage, index: number): Thr
 
 /**
  * Memoizes entries by identity. A replica can also keep its last projection
- * when the only in-place change was appending text to the final entry.
+ * across session metadata changes and appends to the final entry.
  */
 export class MessageMapper {
   private readonly cache = new WeakMap<ThreadEntry, WireMessage | null>()
   private readonly permissionSessions = new WeakMap<ToolEntry, string>()
-  private readonly tails = new WeakMap<ThreadState, WireMessage[]>()
+  private readonly tails = new WeakMap<
+    ThreadState,
+    { messages: WireMessage[]; entry: ThreadEntry | undefined; earlierPlan: PlanEntry | null }
+  >()
 
   constructor(
     private readonly projectPath: string | null = null,
@@ -1761,16 +1764,36 @@ export class MessageMapper {
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
-  appendTail(
+  reuseThread(
     state: ThreadState,
     previous: SentThreadSnapshot,
     info: DisplayInfo,
-  ): ThreadDiff | null {
+    earlierPlan: PlanEntry | null,
+  ): ThreadDiff | 'unchanged' | null {
     const { messages } = previous
-    if (this.tails.get(state) !== messages) return null
+    const tail = this.tails.get(state)
+    // An off-page plan can change without touching the loaded thread state.
+    if (tail?.messages !== messages || tail.earlierPlan !== earlierPlan) return null
     const id = state.order.at(-1)
     const entry = id === undefined ? undefined : state.byId[id]
+    if (previous.info.taskPlan) info.taskPlan = previous.info.taskPlan
+    if (tail.entry === entry) return 'unchanged'
     const last = messages.at(-1)
+    if (
+      (entry?.kind === 'tool' || entry?.kind === 'compaction') &&
+      last?.kind === 'tool' &&
+      tail.entry?.kind === entry.kind &&
+      this.cache.get(tail.entry) === last
+    ) {
+      // The rolling tool output window can drop its prefix. Send the complete projected row.
+      const next = this.entry(entry, state.session.id)
+      if (next?.kind !== 'tool' || next.anchor !== last.anchor) return null
+      this.cache.set(entry, next)
+      tail.entry = entry
+      messages[messages.length - 1] = next
+      if (sameWireMessage(last, next)) return 'unchanged'
+      return { from: messages.length - 1, messages: [next] }
+    }
     if (!entry || !last || wireLineage.get(last) !== entryTextLineage(entry)) return null
     let next: WireMessage
     if (entry.kind === 'agent' && last.kind === 'assistant') {
@@ -1785,7 +1808,7 @@ export class MessageMapper {
     if (!append) return null
     this.cache.set(entry, next)
     messages[messages.length - 1] = next
-    if (previous.info.taskPlan) info.taskPlan = previous.info.taskPlan
+    tail.entry = entry
     return { from: messages.length, messages: [], append }
   }
 
@@ -1891,7 +1914,14 @@ export class MessageMapper {
         }
       }
     }
-    if (this.live && !dynamic) this.tails.set(state, messages)
+    if (this.live && !dynamic) {
+      const id = state.order.at(-1)
+      this.tails.set(state, {
+        messages,
+        entry: id === undefined ? undefined : state.byId[id],
+        earlierPlan: earlierPlan ?? null,
+      })
+    }
     // Keep the step text in one place. Loaded plans already have a message and a jump target.
     if (info && plan) {
       const at = plan.updatedAt
@@ -2947,7 +2977,7 @@ export function diffThreadMessages(
     return { from: 0, messages: next.messages }
   }
   const limit = Math.min(previous.messages.length, next.messages.length)
-  let common = 0
+  let common = previous.messages === next.messages ? limit : 0
   while (common < limit && sameWireMessage(previous.messages[common]!, next.messages[common]!)) {
     common++
   }

@@ -24,6 +24,14 @@ const NAMED_SECRET =
 // Values that a secret-like name may carry without being a secret: counts such as inputTokens.
 const PLAIN_VALUE = /^(?:\d+(?:\.\d+)?|true|false|null|undefined|none|\*+|<redacted>)$/i
 
+// Most strings on the desktop pipe are labels or IDs. Check all standalone
+// shapes in one pass. AUTH_HEADER, URL_PASSWORD and NAMED_SECRET require ':' or '='.
+const POSSIBLE_SECRET = new RegExp(
+  [/[:=]/, PRIVATE_KEY, BEARER, API_KEY, GITHUB_TOKEN, AWS_KEY, JWT]
+    .map((pattern) => pattern.source)
+    .join('|'),
+)
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -50,18 +58,20 @@ export function createRedactor(options: RedactorOptions = {}): Redactor {
         if (secret.length >= MIN_SECRET_LENGTH) out = out.split(secret).join(REDACTED)
       }
     }
-    out = out
-      .replace(PRIVATE_KEY, REDACTED)
-      .replace(BEARER, (_, scheme: string) => `${scheme} ${REDACTED}`)
-      .replace(AUTH_HEADER, (_, name: string) => `${name}${REDACTED}`)
-      .replace(API_KEY, REDACTED)
-      .replace(GITHUB_TOKEN, REDACTED)
-      .replace(AWS_KEY, REDACTED)
-      .replace(JWT, REDACTED)
-      .replace(URL_PASSWORD, (_, prefix: string) => `${prefix}${REDACTED}@`)
-      .replace(NAMED_SECRET, (match, name: string, value: string) =>
-        PLAIN_VALUE.test(value) ? match : `${name}${REDACTED}`,
-      )
+    if (POSSIBLE_SECRET.test(out)) {
+      out = out
+        .replace(PRIVATE_KEY, REDACTED)
+        .replace(BEARER, (_, scheme: string) => `${scheme} ${REDACTED}`)
+        .replace(AUTH_HEADER, (_, name: string) => `${name}${REDACTED}`)
+        .replace(API_KEY, REDACTED)
+        .replace(GITHUB_TOKEN, REDACTED)
+        .replace(AWS_KEY, REDACTED)
+        .replace(JWT, REDACTED)
+        .replace(URL_PASSWORD, (_, prefix: string) => `${prefix}${REDACTED}@`)
+        .replace(NAMED_SECRET, (match, name: string, value: string) =>
+          PLAIN_VALUE.test(value) ? match : `${name}${REDACTED}`,
+        )
+    }
     for (const home of homes) out = out.replace(home, '~')
     return out
   }

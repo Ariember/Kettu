@@ -156,6 +156,33 @@ describe('one project for one folder', () => {
     expect(projects.known()).toHaveLength(1)
   })
 
+  it('prefers primary folders and keeps the first remaining owner after edits and removal', async () => {
+    const shared = 'D:\\code\\Shared'
+    const projects = windows(
+      memoryFile({
+        version: 1,
+        projects: [
+          { path: 'D:\\a', name: 'A', addedAt: 1, lastOpenedAt: 1, folders: [shared] },
+          { path: 'D:\\b', name: 'B', addedAt: 2, lastOpenedAt: 2, folders: [shared] },
+          { path: shared, name: 'Shared', addedAt: 3, lastOpenedAt: 3 },
+        ],
+      }),
+    )
+    await projects.load()
+    const alternate = 'd:/CODE/shared/'
+    const primary = projects.matchPrimary(shared)
+    const first = projects.matchPrimary('D:\\a')
+    expect(projects.find(alternate)).toBe(primary)
+    projects.remove(primary)
+    expect(projects.findPrimary(alternate)).toBeUndefined()
+    expect(projects.find(alternate)).toBe(first)
+    await projects.update(first, { folders: [first.path, 'D:\\other'] })
+    expect(projects.find('d:/other')).toBe(first)
+    expect(projects.find(shared)?.name).toBe('B')
+    projects.remove(first)
+    expect(projects.find('d:/other')).toBeUndefined()
+  })
+
   it('goes on adding after one that is refused', async () => {
     let refused = false
     const projects = new Projects({

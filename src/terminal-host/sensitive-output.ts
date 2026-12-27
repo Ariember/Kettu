@@ -2,6 +2,7 @@
 // plaintext passwords or sensitive user keystrokes entered during `terminals.takeOver` or
 // password prompts, while preserving non-sensitive output and post-handover prompt continuity.
 
+import { settleTerminalLine } from '@shared/terminal-text'
 import { looksLikePasswordPrompt } from './password'
 
 /**
@@ -49,22 +50,9 @@ const SHELL_ERROR_PATTERNS: readonly RegExp[] = [
   /^(The term ')(.+?)(' is not recognized.*)$/i,
 ]
 
-function stripAnsiOnly(raw: string): string {
-  return raw
-    .replace(OSC, '')
-    .replace(CSI, '')
-    .replace(SS3, '')
-    .replace(ESCAPE, '')
-    .replace(CONTROL, '')
-}
-
-/** Plain text of one terminal line after applying `\r` overwrites and `\b` erasures. */
-function settlePlainLine(raw: string): string {
-  const text = raw.replace(OSC, '').replace(CSI, '').replace(SS3, '').replace(ESCAPE, '')
-  const shown = text.slice(text.lastIndexOf('\r') + 1)
-  let out = ''
-  for (const char of shown) out = char === '\b' ? out.slice(0, -1) : out + char
-  return out.replace(CONTROL, '').trimEnd()
+function stripEscapes(raw: string): string {
+  if (!raw.includes('\x1b')) return raw
+  return raw.replace(OSC, '').replace(CSI, '').replace(SS3, '').replace(ESCAPE, '')
 }
 
 /**
@@ -343,18 +331,15 @@ export class SensitiveOutputGuard {
       const passed = rawChunk.slice(cursor)
       this.openEscape = openSequence(this.openEscape, passed)
       const lastNewline = passed.lastIndexOf('\n')
-      if (lastNewline === -1) {
-        this.lastLinePrefix = settlePlainLine(`${this.lastLinePrefix}${passed}`).slice(
-          -MAX_PREFIX_CHARS,
-        )
-      } else {
-        this.lastLinePrefix = settlePlainLine(passed.slice(lastNewline + 1)).slice(
-          -MAX_PREFIX_CHARS,
-        )
-      }
+      const lastLine =
+        lastNewline === -1 ? this.lastLinePrefix + passed : passed.slice(lastNewline + 1)
+      this.lastLinePrefix = settleTerminalLine(stripEscapes(lastLine)).slice(-MAX_PREFIX_CHARS)
       return out + passed
     }
 
+    // The same inputs protect every line in a flush. Keep them local to this chunk.
+    let exact: string[] | undefined
+    let subs: string[] | undefined
     // Only the new output is searched: reading the staged line would copy it on every chunk.
     for (;;) {
       const nl = rawChunk.indexOf('\n', cursor)
@@ -369,7 +354,15 @@ export class SensitiveOutputGuard {
       const line = this.stagedLine + segment
       this.stagedLine = ''
       const lineEnding = line.endsWith('\r\n') ? '\r\n' : '\n'
-      out += this.scrubCompleteLine(line.slice(0, -lineEnding.length), lineEnding, now)
+      exact ??= this.allExactInputs()
+      subs ??= this.allSubstringSecrets()
+      out += this.scrubCompleteLine(
+        line.slice(0, -lineEnding.length),
+        lineEnding,
+        inWindow,
+        exact,
+        subs,
+      )
     }
 
     const rest = rawChunk.slice(cursor)
@@ -511,14 +504,21 @@ export class SensitiveOutputGuard {
     return longestFirst(all)
   }
 
-  private scrubCompleteLine(rawLine: string, lineEnding: string, now: number): string {
+  private scrubCompleteLine(
+    rawLine: string,
+    lineEnding: string,
+    inWindow: boolean,
+    exact: readonly string[],
+    subs: readonly string[],
+  ): string {
     const hadPrefix = this.lastLinePrefix.length > 0
     const prefix = this.lastLinePrefix
     this.lastLinePrefix = ''
 
-    const settledSegment = settlePlainLine(rawLine)
+    const text = stripEscapes(rawLine)
+    const settledSegment = settleTerminalLine(text)
     const fullPlain = hadPrefix ? `${prefix}${settledSegment}` : settledSegment
-    const unsettledPlain = stripAnsiOnly(rawLine)
+    const unsettledPlain = text.replace(CONTROL, '')
 
     // 1. Continuation of an incomplete password prompt line already in agentReplay.
     if (hadPrefix && looksLikePasswordPrompt(prefix)) {
@@ -536,10 +536,6 @@ export class SensitiveOutputGuard {
       }
       return hadPrefix ? lineEnding : `${promptCheck.text}${lineEnding}`
     }
-
-    const exact = this.allExactInputs()
-    const subs = this.allSubstringSecrets()
-    const inWindow = this.inTakeover || this.inPasswordInput || now <= this.echoGraceUntil
 
     // 3. Standalone echoed user input line during takeover / password / post-handover grace.
     if (
@@ -570,7 +566,7 @@ export class SensitiveOutputGuard {
     if (subCheck.redacted) {
       nextPlain = subCheck.text
       changed = true
-    } else if (containsAnySubstring(unsettledPlain, subs)) {
+    } else if (unsettledPlain !== settledSegment && containsAnySubstring(unsettledPlain, subs)) {
       changed = true
     }
 
@@ -587,9 +583,10 @@ export class SensitiveOutputGuard {
   private scrubIncompleteSegment(rest: string, now: number, commitPrefix: boolean): string {
     const hadPrefix = this.lastLinePrefix.length > 0
     const prefix = this.lastLinePrefix
-    const settled = settlePlainLine(rest)
+    const text = stripEscapes(rest)
+    const settled = settleTerminalLine(text)
     const fullPlain = hadPrefix ? `${prefix}${settled}` : settled
-    const unsettled = stripAnsiOnly(rest)
+    const unsettled = text.replace(CONTROL, '')
 
     // 1. Continuation of a password prompt line: never expose echoed chars after colon.
     if (hadPrefix && looksLikePasswordPrompt(prefix)) {

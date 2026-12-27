@@ -982,7 +982,7 @@ impl Composer {
                         this.note_live_draft_edited(this.active, cx);
                         this.on_composer_draft_changed(this.active, &text, cx);
                     }
-                    cx.notify();
+                    this.redraw_chat(cx);
                 }
                 InputEvent::PressEnter { secondary, shift } => {
                     if input.read(cx).is_composing()

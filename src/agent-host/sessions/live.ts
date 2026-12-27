@@ -415,8 +415,11 @@ export interface Live {
   thread: ThreadState
   seq: number
   queue: Patch[]
-  timer: ReturnType<typeof setTimeout> | null
-  timerMode: 'normal' | 'stream' | null
+  timer: {
+    handle: ReturnType<typeof setTimeout>
+    /** Number of patches already checked for a stream timer, or null for a normal timer. */
+    streamPrefix: number | null
+  } | null
   lastFlushAt: number
   counter: number
   scope: TurnScope

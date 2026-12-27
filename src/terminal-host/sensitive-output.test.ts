@@ -48,6 +48,18 @@ describe('stripPasswordPromptSuffix', () => {
 })
 
 describe('SensitiveOutputGuard', () => {
+  it('checks every line of a batch against the latest inputs and discards them on reset', () => {
+    const guard = new SensitiveOutputGuard()
+    const input = { inTakeover: true, isPasswordPrompt: false, now: 100 }
+    guard.recordUserInput('first-input\r', input)
+    expect(guard.ingestOutput('first-input\r\nmore\r\n', 101)).toBe('more\r\n')
+    guard.recordUserInput('second-input\r', input)
+    const output = 'open first-input\nnext second-\x1b[31minput\x1b[0m\n'
+    expect(guard.ingestOutput(output, 102)).toBe('open [redacted]\nnext [redacted]\n')
+    guard.reset()
+    expect(guard.ingestOutput(output, 103)).toBe(output)
+  })
+
   it('scrubs ANSI-split zsh-syntax-highlighting echoes, backspaced fragments, and regex metacharacters', () => {
     const guard = new SensitiveOutputGuard()
     const now = 1_000

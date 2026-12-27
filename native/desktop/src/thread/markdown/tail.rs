@@ -1,5 +1,5 @@
-//! A reply is one variable-height list item. Streaming only needs a stable
-//! prefix. After completion, keep block boundaries so readers can scroll both ways.
+//! Keep the measured block boundaries of a variable-height reply. A reader can
+//! scroll independently of the last blocks that change as more text arrives.
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -18,6 +18,13 @@ pub(super) struct Prefix {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+struct CodeLayout {
+    started_live: bool,
+    streaming: bool,
+    command_bars: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Layout {
     width: Pixels,
     viewport: Pixels,
@@ -27,7 +34,7 @@ struct Layout {
     code_ligatures: bool,
     wrap: bool,
     expand_code: bool,
-    started_live: bool,
+    code: CodeLayout,
     images: Option<u32>,
     zh: bool,
 }
@@ -73,7 +80,11 @@ impl Layout {
             code_ligatures: settings.code_ligatures,
             wrap: settings.wrap_code_blocks,
             expand_code: settings.expand_long_code_blocks,
-            started_live: ctx.started_live,
+            code: CodeLayout {
+                started_live: ctx.started_live,
+                streaming: ctx.is_streaming_tail,
+                command_bars: ctx.command_bars,
+            },
             images: ctx.images.map(|images| images.revision),
             zh: ctx.theme.zh,
         })
@@ -83,7 +94,7 @@ impl Layout {
 #[derive(Default)]
 struct Measured {
     live: Cell<Option<(Layout, Prefix)>>,
-    complete: RefCell<Option<(Layout, Vec<Prefix>)>>,
+    index: RefCell<Option<(Layout, Vec<Prefix>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -96,7 +107,9 @@ impl Measurements {
     }
 
     pub fn retain_prefix(&self, kept: usize) {
-        self.0.complete.take();
+        if let Some((_, rows)) = self.0.index.borrow_mut().as_mut() {
+            rows.truncate(kept);
+        }
         if self
             .0
             .live
@@ -108,32 +121,49 @@ impl Measurements {
     }
 
     pub fn prepare(&self, ctx: &MarkdownRenderCtx<'_>, blocks: usize) -> Pass {
-        let mut layout = Layout::for_layout(ctx).filter(|_| blocks > 2);
-        let complete = !ctx.is_streaming_tail;
-        if complete {
+        let following = ctx.is_streaming_tail && ctx.scroll_offset.is_none();
+        let layout = (blocks >= 24 || (ctx.is_streaming_tail && blocks > 2))
+            .then(|| Layout::for_layout(ctx))
+            .flatten();
+        let mut index = self.0.index.borrow_mut();
+        if let Some((old, rows)) = index.as_mut()
+            && let Some(next) = layout
+            && next.code != old.code
+        {
+            // Completing a reply or closing a fence can change wrapping and
+            // command bars. Text before the first code block is still valid.
+            rows.truncate(rows.partition_point(|row| row.code == 0));
+            old.code = next.code;
+        }
+        if index
+            .as_ref()
+            .is_some_and(|(old, rows)| Some(*old) != layout || rows.len() > blocks)
+        {
+            *index = None;
+        }
+        if !following {
             self.0.live.set(None);
-            // Short replies rarely exceed a screen. Avoid indexing them.
-            layout = layout.filter(|_| blocks >= 24);
-            if let Some(layout) = layout
-                && let Some((old, rows)) = self.0.complete.borrow().as_ref()
-                && *old == layout
-                && rows.len() == blocks
+            if let Some((layout, rows)) = index.as_ref()
+                && let Some(&last) = rows.last()
             {
                 let (prefix, end, suffix) =
                     visible_blocks(rows, layout.viewport, ctx.scroll_offset);
+                // Lay out the visible range and the changed tail in the same
+                // pass. A spacer occupies the measured blocks between them.
+                let gap = end < rows.len();
                 return Pass {
                     prefix,
-                    end,
+                    end: if gap { end } else { blocks },
                     suffix,
-                    layout: None,
-                    complete,
+                    resume: (gap && rows.len() < blocks).then_some(last),
+                    layout: (rows.len() < blocks).then_some(*layout),
+                    following,
                     measured: self.clone(),
                     counters: Vec::new(),
                 };
             }
         }
-        self.0.complete.take();
-        let prefix = self
+        let mut prefix = self
             .0
             .live
             .get()
@@ -144,12 +174,21 @@ impl Measurements {
             .unwrap_or_default();
         if prefix.blocks == 0 {
             self.0.live.set(None);
+            // Jumping back to the end can reuse the index built while reading.
+            if following && let Some((layout, rows)) = index.as_ref() {
+                let stable = rows.len().min(blocks.saturating_sub(2));
+                if stable > 0 {
+                    prefix = visible_blocks(&rows[..stable], layout.viewport, None).0;
+                    self.0.live.set(Some((*layout, prefix)));
+                }
+            }
         }
         Pass {
             prefix,
             end: blocks,
             suffix: Pixels::ZERO,
-            complete,
+            resume: None,
+            following,
             layout,
             measured: self.clone(),
             counters: Vec::new(),
@@ -177,7 +216,8 @@ pub(super) struct Pass {
     pub prefix: Prefix,
     pub end: usize,
     pub suffix: Pixels,
-    complete: bool,
+    pub resume: Option<Prefix>,
+    following: bool,
     layout: Option<Layout>,
     measured: Measurements,
     counters: Vec<(usize, usize)>,
@@ -195,28 +235,39 @@ impl Pass {
             return container;
         };
         container.on_children_prepainted(move |children, _, _| {
-            if self.complete {
-                if children.len() != self.counters.len() || children.is_empty() {
-                    return;
-                }
-                let top = children[0].top();
-                let rows = children
-                    .iter()
-                    .zip(&self.counters)
-                    .enumerate()
-                    .map(|(index, (child, &(segments, code)))| Prefix {
-                        blocks: index + 1,
-                        segments,
-                        code,
-                        height: child.bottom() - top,
-                    })
-                    .collect();
-                self.measured.0.complete.replace(Some((layout, rows)));
-            } else if let Some(next) =
-                advance(self.prefix, &children, &self.counters, layout.viewport)
+            let spacers =
+                usize::from(self.prefix.blocks > 0) + usize::from(self.suffix > Pixels::ZERO);
+            if children.len() != self.counters.len() + spacers || children.is_empty() {
+                return;
+            }
+            if self.following
+                && let Some(next) = advance(self.prefix, &children, &self.counters, layout.viewport)
             {
                 self.measured.0.live.set(Some((layout, next)));
             }
+            let (start, skipped) = match self.resume {
+                Some(resume) => (resume.blocks, self.end - self.prefix.blocks),
+                None => (self.prefix.blocks, 0),
+            };
+            let mut index = self.measured.0.index.borrow_mut();
+            let (previous, rows) = index.get_or_insert_with(|| (layout, Vec::new()));
+            if *previous != layout || rows.len() < start {
+                return;
+            }
+            rows.truncate(start);
+            let top = children[0].top();
+            rows.extend(
+                children[skipped + spacers..]
+                    .iter()
+                    .zip(&self.counters[skipped..])
+                    .enumerate()
+                    .map(|(index, (child, &(segments, code)))| Prefix {
+                        blocks: start + index + 1,
+                        segments,
+                        code,
+                        height: child.bottom() - top,
+                    }),
+            );
         })
     }
 }
@@ -373,6 +424,7 @@ mod tests {
             },
             is_streaming_tail: true,
             started_live: true,
+            command_bars: false,
             tail_layout: Some((px(470.), px(50.))),
             scroll_offset: None,
             code_wrap: &wrap_overrides,

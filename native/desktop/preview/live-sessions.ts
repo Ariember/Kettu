@@ -281,11 +281,11 @@ export class SessionDirectory {
   }
 
   private reconcileDescendantsOf(startId: string, notify: boolean): void {
+    if (!this.byRawParent.has(startId)) return
     const changed: Summary[] = []
     const visited = new Set<string>([startId])
     const queue: string[] = [startId]
-    while (queue.length > 0) {
-      const pid = queue.shift()!
+    for (const pid of queue) {
       const children = this.byRawParent.get(pid)
       if (!children) continue
       const parent = this.entries.get(pid)
@@ -379,8 +379,7 @@ export class SessionDirectory {
     const visited = new Set<string>([rootId])
     const out: string[] = []
     const queue: string[] = [rootId]
-    while (queue.length > 0) {
-      const pid = queue.shift()!
+    for (const pid of queue) {
       const parent = this.entries.get(pid)
       const children = this.byRawParent.get(pid)
       if (!children) continue
@@ -595,6 +594,11 @@ export class SessionDirectory {
     const known = this.entries.get(s.id)
     if (known) {
       if (!this.matches(s)) throw new PreviewError('invalid_session_id')
+      // The session identity check fixes its project and scratch status. Only
+      // these two changes can affect the links of existing descendants.
+      const linksChanged =
+        known.rawParentId !== rawParentId ||
+        (known.summary.archivedAt != null) !== (s.archivedAt != null)
       this.indexRawParent(known, rawParentId)
       const parentId = this.resolveVisibleParent(
         {
@@ -621,7 +625,7 @@ export class SessionDirectory {
       ) {
         known.summary.digest = { ...previous.digest, ...known.summary.digest }
       }
-      this.reconcileDescendantsOf(s.id, true)
+      if (linksChanged) this.reconcileDescendantsOf(s.id, true)
       return known.summary
     }
     if (!(source === 'link' ? linkableSession(s) : userSession(s)) || this.removed.has(s.id))

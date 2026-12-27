@@ -746,6 +746,23 @@ impl Session {
         }
     }
 
+    pub(crate) fn same_sidebar_info(&self, next: &HostInfo) -> bool {
+        // A summary can update the displayed title between thread frames.
+        let old = &self.host_info;
+        (self.generated_title.is_some()
+            || next
+                .title
+                .as_deref()
+                .is_none_or(|title| title == self.title || title.trim().is_empty()))
+            && old.status == next.status
+            && old.created_at == next.created_at
+            && old.updated_at == next.updated_at
+            && old.model == next.model
+            && old.plan == next.plan
+            && old.cache_expiry == next.cache_expiry
+            && old.interruption.is_some() == next.interruption.is_some()
+    }
+
     pub(crate) fn apply_host_info(&mut self, mut info: HostInfo) {
         if self.reading_context && info.context.is_none() {
             info.context = self.host_info.context.take();

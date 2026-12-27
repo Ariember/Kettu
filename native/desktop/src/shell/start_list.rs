@@ -3,7 +3,7 @@
 //! hides while the user has pending draft input/attachments or when vertical space
 //! is too tight for the composer, and keeps live data isolated from demo fallbacks.
 
-use std::{cell::Cell, cmp::Reverse, rc::Rc, time::Instant};
+use std::{cell::Cell, cmp::Reverse, collections::HashMap, rc::Rc, time::Instant};
 
 use gpui::{AnyElement, BoxShadow, Context, Div, SharedString, Window, div, point, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
@@ -273,6 +273,26 @@ pub(super) fn pickup_state(session: &Session) -> PickupState {
     PickupState::Finished
 }
 
+// The start list shows at most three rows, even while its reveal is animating.
+fn first_rows<T, K: Ord>(
+    items: impl Iterator<Item = T>,
+    limit: usize,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut rows = Vec::with_capacity(limit.min(MAX_START_ROWS));
+    for item in items {
+        let rank = key(&item);
+        let pos = rows.partition_point(|row| key(row) <= rank);
+        if pos < limit {
+            if rows.len() == limit {
+                rows.pop();
+            }
+            rows.insert(pos, item);
+        }
+    }
+    rows
+}
+
 pub(super) fn pickup_sessions(
     sessions: &[Session],
     archived_projects: &[ArchivedProject],
@@ -282,34 +302,36 @@ pub(super) fn pickup_sessions(
     if max_rows == 0 {
         return Vec::new();
     }
-    let mut ids: Vec<usize> = sessions
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, session)| {
-            if !session.session_available() || session.is_draft() {
-                return None;
-            }
-            if !session.live.can_pin() || session.live.parent_key().is_some() {
-                return None;
-            }
-            if !session.live.is_scratch()
-                && is_archived_project(&session.project, archived_projects)
-            {
-                return None;
-            }
-            Some(ix)
-        })
-        .collect();
-
-    if !demo
-        || ids
-            .iter()
-            .any(|&ix| sessions[ix].host_info.updated_at.is_some())
-    {
-        ids.sort_by_key(|&ix| (Reverse(session_updated_ms(&sessions[ix])), ix));
-    }
-    ids.truncate(max_rows);
-    ids
+    let mut archived = HashMap::new();
+    let mut demo_order = demo.then(Vec::new);
+    let ids = sessions.iter().enumerate().filter_map(|(ix, session)| {
+        if !session.session_available() || session.is_draft() {
+            return None;
+        }
+        if !session.live.can_pin() || session.live.parent_key().is_some() {
+            return None;
+        }
+        if !archived_projects.is_empty()
+            && !session.live.is_scratch()
+            && *archived
+                .entry(session.project.as_str())
+                .or_insert_with(|| is_archived_project(&session.project, archived_projects))
+        {
+            return None;
+        }
+        if session.host_info.updated_at.is_some() {
+            demo_order = None;
+        } else if let Some(rows) = &mut demo_order
+            && rows.len() < max_rows
+        {
+            rows.push(ix);
+        }
+        Some(ix)
+    });
+    let recent = first_rows(ids, max_rows, |&ix| {
+        (Reverse(session_updated_ms(&sessions[ix])), ix)
+    });
+    demo_order.unwrap_or(recent)
 }
 
 pub(super) fn recent_live_artifacts<'a>(
@@ -320,27 +342,20 @@ pub(super) fn recent_live_artifacts<'a>(
     if max_rows == 0 {
         return Vec::new();
     }
-    let mut out: Vec<&ArtifactSummary> = items
-        .iter()
-        .filter(|item| {
-            if item.deleted_at.is_some() {
-                return false;
-            }
-            if let Some(project) = item.project.as_deref()
-                && is_archived_project(project, archived_projects)
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.id.cmp(&b.id))
+    let visible = items.iter().filter(|item| {
+        if item.deleted_at.is_some() {
+            return false;
+        }
+        if let Some(project) = item.project.as_deref()
+            && is_archived_project(project, archived_projects)
+        {
+            return false;
+        }
+        true
     });
-    out.truncate(max_rows);
-    out
+    first_rows(visible, max_rows, |&item| {
+        (Reverse(item.updated_at), &item.id)
+    })
 }
 
 impl Workbench {
@@ -1078,6 +1093,22 @@ mod tests {
             vec![5, 6]
         );
         assert!(pickup_sessions(&sessions, &archived_projects, false, 0).is_empty());
+    }
+
+    #[test]
+    fn pickup_preserves_demo_order_until_a_dated_row_and_breaks_ties_by_index() {
+        let mut sessions: Vec<_> = (1..=6)
+            .map(|n| {
+                let mut s = sample_session("/repo", "Chat", n);
+                s.host_info.updated_at = None;
+                s.started_at = Some(OffsetDateTime::from_unix_timestamp(n).unwrap());
+                s
+            })
+            .collect();
+        assert_eq!(pickup_sessions(&sessions, &[], true, 3), [0, 1, 2]);
+        assert_eq!(pickup_sessions(&sessions, &[], false, 3), [5, 4, 3]);
+        sessions[5].host_info.updated_at = Some(4_000);
+        assert_eq!(pickup_sessions(&sessions, &[], true, 3), [4, 3, 5]);
     }
 
     #[test]

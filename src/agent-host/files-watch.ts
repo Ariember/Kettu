@@ -86,8 +86,8 @@ export class FilesWatches {
   }
 
   /** What `files.list` gave for `root`, which tells the folders the tree shows. */
-  listed(root: string, list: FileList): void {
-    this.projects.get(pathKey(root, this.options.platform))?.watch.listed(list)
+  listed(root: string, list: FileList, digest?: string): void {
+    this.projects.get(pathKey(root, this.options.platform))?.watch.listed(list, digest)
   }
 
   /** A folder read on its own, as an ignored one opened in the tree or one a file was read from. */
@@ -167,7 +167,7 @@ interface FolderWatchOptions {
 class FolderWatch {
   private nativeSession: NativeWatchSession | null = null
   private lastNativeFolders: string[] | null = null
-  private lastReadsNodeModules = false
+  private readsNodeModules = false
   private recursive: boolean
   private closed = false
   private dead = false
@@ -178,6 +178,7 @@ class FolderWatch {
   private ignored = new Set<string>()
   /** Folders the last list names or holds files in; null until a list arrives. */
   private listedFolders: Set<string> | null = null
+  private listedDigest: string | undefined
   /** Folders read on their own, whose direct entries count wherever they are. */
   private readonly readFolders = new Set<string>()
   /** What changed since the last report; null once an entry is not known or there are too many. */
@@ -202,11 +203,13 @@ class FolderWatch {
     this.ignored = before.ignored
     this.listedFolders = before.listedFolders
     for (const folder of before.readFolders) this.readFolders.add(folder)
-    this.syncNativeFilter()
+    if (before.readsNodeModules) this.includeNodeModules()
     if (!this.recursive) this.reconcile()
   }
 
-  listed(list: FileList): void {
+  listed(list: FileList, digest?: string): void {
+    // Only a digest from this watch's previous full listing can stand in for its folders.
+    if (digest !== undefined && digest === this.listedDigest) return
     this.ignored = new Set(list.ignoredFolders ?? [])
     const folders = new Set<string>()
     const addParents = (entry: string): void => {
@@ -229,15 +232,19 @@ class FolderWatch {
       addParents(folder)
     }
     this.listedFolders = folders
+    this.listedDigest = digest
     if (!this.recursive) this.reconcile()
   }
 
   read(folder: string): void {
-    const normal = folder.split(/[\\/]/).filter(Boolean).join('/')
+    const parts = folder.split(/[\\/]/).filter(Boolean)
+    const normal = parts.join('/')
     if (this.readFolders.has(normal)) return
+    const alreadyShown =
+      !this.recursive && (normal === '' || (this.listedFolders?.has(normal) && this.shows(parts)))
     this.readFolders.add(normal)
-    this.syncNativeFilter()
-    if (!this.recursive) this.reconcile()
+    if (parts.includes('node_modules')) this.includeNodeModules()
+    if (!this.recursive && !alreadyShown) this.reconcile()
   }
 
   close(): void {
@@ -248,24 +255,16 @@ class FolderWatch {
     this.nativeSession = null
   }
 
-  private readsNodeModules(): boolean {
-    for (const folder of this.readFolders) {
-      if (folder.split('/').includes('node_modules')) return true
-    }
-    return false
-  }
-
   private nativeFilter(): NativeWatchFilter {
     return {
-      ignoreDirSegments: this.readsNodeModules() ? ['.git'] : ['.git', 'node_modules'],
+      ignoreDirSegments: this.readsNodeModules ? ['.git'] : ['.git', 'node_modules'],
     }
   }
 
-  private syncNativeFilter(): void {
+  private includeNodeModules(): void {
+    if (this.readsNodeModules) return
+    this.readsNodeModules = true
     if (!this.nativeSession || this.closed || this.dead) return
-    const readsNodeModules = this.readsNodeModules()
-    if (readsNodeModules === this.lastReadsNodeModules) return
-    this.lastReadsNodeModules = readsNodeModules
     this.nativeSession.updateFilter(this.nativeFilter())
   }
 
@@ -285,7 +284,6 @@ class FolderWatch {
   private async startNative(kernel: NativeWatchKernel): Promise<void> {
     const initialFolders = this.recursive ? [] : this.wanted()
     this.lastNativeFolders = this.recursive ? null : initialFolders
-    this.lastReadsNodeModules = this.readsNodeModules()
     const session = new NativeWatchSession({
       kernel,
       watch: {
@@ -389,12 +387,21 @@ class FolderWatch {
     const candidates = new Set<string>([''])
     for (const folder of this.listedFolders ?? []) candidates.add(folder)
     for (const folder of this.readFolders) candidates.add(folder)
-    const shown = [...candidates].filter((folder) =>
-      this.shows(folder === '' ? [] : folder.split('/')),
-    )
-    const depth = (folder: string) => (folder === '' ? 0 : folder.split('/').length)
-    shown.sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : a > b ? 1 : 0))
-    return shown.slice(0, this.options.folderLimit)
+    const levels: string[][] = []
+    for (const folder of candidates) {
+      const parts = folder === '' ? [] : folder.split('/')
+      if (!this.shows(parts)) continue
+      const level = (levels[parts.length] ??= [])
+      level.push(folder)
+    }
+    const shown: string[] = []
+    for (const level of levels) {
+      if (!level) continue
+      const room = this.options.folderLimit - shown.length
+      if (room <= 0) break
+      shown.push(...level.sort().slice(0, room))
+    }
+    return shown
   }
 
   private reconcile(): void {

@@ -9787,30 +9787,32 @@ export class SessionManager {
   }
 
   private scheduleFlush(live: Live): void {
-    if (live.queue.length === 0) return
-    const { mode, intervalMs } = patchFlushPolicy(live.queue, this.timings)
-    if (live.timer) {
-      // 若当前挂起的是 32ms 流式定时器，而队列新混入了结构/状态/权限补丁，则立刻升档按 flushMs 重排。
-      if (live.timerMode === 'normal' || live.timerMode === mode) return
-      clearTimeout(live.timer)
-      live.timer = null
-      live.timerMode = null
+    const timer = live.timer
+    if (live.queue.length === 0 || timer?.streamPrefix === null) return
+    const { mode, intervalMs } = patchFlushPolicy(live.queue, this.timings, timer?.streamPrefix)
+    if (timer) {
+      if (mode === 'stream') {
+        timer.streamPrefix = live.queue.length
+        return
+      }
+      // A structural change or permission request takes priority over a pending stream.
+      clearTimeout(timer.handle)
     }
     const wait = Math.max(0, live.lastFlushAt + intervalMs - this.now())
-    live.timerMode = mode
-    live.timer = setTimeout(() => {
-      live.timer = null
-      live.timerMode = null
-      this.flushPatches(live)
-    }, wait)
+    live.timer = {
+      streamPrefix: mode === 'stream' ? live.queue.length : null,
+      handle: setTimeout(() => {
+        live.timer = null
+        this.flushPatches(live)
+      }, wait),
+    }
   }
 
   /** Every flush is one batch with the next `seq`, whether or not a port watches. */
   private flushPatches(live: Live): void {
     if (live.timer) {
-      clearTimeout(live.timer)
+      clearTimeout(live.timer.handle)
       live.timer = null
-      live.timerMode = null
     }
     if (live.queue.length === 0) return
     const patches = coalescePatches(live.queue)
@@ -10873,7 +10875,6 @@ export class SessionManager {
       seq,
       queue: [],
       timer: null,
-      timerMode: null,
       lastFlushAt: 0,
       counter: 0,
       scope: newTurnScope(),
@@ -30464,7 +30465,7 @@ export class SessionManager {
       live.fileAccessRequests.size > 0 ||
       live.ask !== null ||
       live.workRequests.size > 0 ||
-      live.activity.current(live.thread) !== null ||
+      live.activity.hasRunning(live.thread) ||
       this.workingSubagents(live).length > 0
     )
   }
@@ -30528,7 +30529,7 @@ export class SessionManager {
       live.ask !== null ||
       live.workRequests.size > 0 ||
       live.interruptibleWaits.size > 0 ||
-      live.activity.current(live.thread) !== null ||
+      live.activity.hasRunning(live.thread) ||
       hasBlockingThreadEntryForModelWait(live.thread)
     )
   }
@@ -30635,11 +30636,7 @@ export class SessionManager {
     if (options?.step === 'output') turn.lastOutputAt = turn.lastActivityAt
     else if (options?.step !== null) turn.lastOutputAt = null
     const cleared = this.setModelWait(live, null, options)
-    if (this.isBlockedFromModelWait(live)) {
-      this.disarmModelWait(turn)
-    } else {
-      this.armModelWait(live, turn)
-    }
+    this.armModelWait(live, turn)
     if (options?.skipBotWorkNotify !== true && live.record.origin === 'bot_work') {
       this.deps.onBotWorkActivity?.(live.id, 'activity')
     }

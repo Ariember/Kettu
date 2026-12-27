@@ -12,6 +12,7 @@ const PANEL_EASE: [f32; 4] = [0.28, 0.42, 0.30, 1.];
 #[derive(Default)]
 struct FrameClock {
     pending: Cell<bool>,
+    content_changed: Cell<bool>,
     delay: Cell<Duration>,
 }
 
@@ -33,6 +34,30 @@ pub(crate) struct PanelFrames {
     clock: Entity<FrameClock>,
     sidebar: Entity<SidebarView>,
     pub(super) board: RevealSurface,
+}
+
+impl Workbench {
+    // The workbench reads the clock on every regular frame. Invalidate that
+    // frame without also rebuilding every project and session in the sidebar.
+    // A concurrent workbench notification still dirties the sidebar view.
+    pub(crate) fn redraw_chat(&self, cx: &mut Context<Self>) {
+        if self.page != crate::Page::Chat
+            || self.overlay.is_some()
+            || self.onboarding.is_some()
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.startup.is_some())
+            || self.sidebar.has_popup()
+            || self.sidebar.has_session_preview()
+        {
+            cx.notify();
+            return;
+        }
+        let clock = &self.panel_frames.clock;
+        clock.read(cx).content_changed.set(true);
+        gpui::App::notify(cx, clock.entity_id());
+    }
 }
 
 impl PanelFrames {
@@ -95,7 +120,8 @@ impl PanelFrames {
         let view = self.sidebar.read(cx);
         let was_moving = view.moving.replace(moving);
         let same_header = view.hide_corner.replace(hide_corner) == hide_corner;
-        if (moving || was_moving) && same_header {
+        let content_changed = self.clock.read(cx).content_changed.replace(false);
+        if (moving || was_moving || content_changed) && same_header {
             self.sidebar
                 .clone()
                 .cached(StyleRefinement::default().size_full())

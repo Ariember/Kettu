@@ -539,7 +539,6 @@ impl Workbench {
             return;
         };
         let has_text = !text.trim().is_empty();
-        let char_count = text.chars().count();
         if session.live.is_draft() {
             if has_text && self.services_ready() {
                 self.prepare_for_draft_row(id, false, cx);
@@ -556,7 +555,7 @@ impl Workbench {
         let began = has_text && !row.has_text;
         row.has_text = has_text;
         row.while_streaming = has_text && is_streaming;
-        row.char_count = char_count;
+        row.char_count = text.chars().count();
 
         if began && !is_streaming {
             self.attach_early_session(id, false, cx);
@@ -584,7 +583,6 @@ impl Workbench {
                 }
             }
         }
-        cx.notify();
     }
 
     /// Opens the manual cross-host / cross-project delegation dialog (`sessions.dispatchRemote`).

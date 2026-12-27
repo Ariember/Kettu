@@ -1546,7 +1546,7 @@ impl Workbench {
             list_state.set_scroll_handler(move |_, _, app| {
                 let weak = weak.clone();
                 app.defer(move |app| {
-                    let _ = weak.update(app, |_, cx| cx.notify());
+                    let _ = weak.update(app, |this, cx| this.redraw_chat(cx));
                 });
             });
         }
@@ -2244,11 +2244,13 @@ impl Workbench {
                 doc.sync(raw_md);
 
                 let writing = is_last && phase == Some(turn::Phase::Writing);
-                let viewport = viewport.filter(|(_, _, following)| {
-                    (!is_streaming_tail || *following)
-                        && !fence_slots
+                let viewport = viewport.filter(|_| {
+                    !fence_slots
+                        .as_ref()
+                        .is_some_and(|slots| !slots.entries.is_empty())
+                        && !reply_commands
                             .as_ref()
-                            .is_some_and(|slots| !slots.entries.is_empty())
+                            .is_some_and(|commands| !commands.blocks.is_empty())
                 });
                 let rctx = MarkdownRenderCtx {
                     images: card.images.filter(|_| doc.has_images()),
@@ -2258,6 +2260,7 @@ impl Workbench {
                     settings: &self.settings,
                     is_streaming_tail,
                     started_live: is_streaming_tail || live_streamed,
+                    command_bars: reply_commands.is_some() && !doc.unclosed_fence,
                     tail_layout: viewport.map(|(height, _, _)| (px(width), height)),
                     scroll_offset: viewport.and_then(|(_, top, following)| {
                         if following || top.item_ix > msg_ix {

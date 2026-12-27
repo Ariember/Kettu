@@ -1095,6 +1095,22 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   assert.equal(renamedSummary.session.title, 'Renamed parent')
   assert.equal(frames.length, 0)
 
+  // A parent change can form or break a cycle even when both rows stay active.
+  for (const parentId of [waitingChild.id, null]) {
+    client.receive({
+      type: 'session.summary',
+      summary: { ...lateParent, archivedAt: null, parentId },
+    })
+    const event = frames.shift()
+    assert.equal(event.data.event, 'children')
+    assert.deepEqual(
+      event.data.sessions.map((row) => [row.id, row.parentId]),
+      [[waitingChild.id, parentId ? undefined : lateParent.id]],
+    )
+    assert.equal(frames.shift().session.id, lateParent.id)
+    assert.equal(frames.length, 0)
+  }
+
   // Worktree cwd and corrupted worktree metadata are preserved; same-worktree fork rejects corrupted metadata.
   const corruptWt = {
     branch: '',

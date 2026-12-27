@@ -24,9 +24,10 @@ export function findLocalUrl(text: string): string | null {
   return found.replace(TRAILING_PUNCTUATION, '').replace(/^(https?:\/\/)0\.0\.0\.0/i, '$1localhost')
 }
 
-/** One line as it ends up on screen: a carriage return starts it over, a backspace erases. */
-function settle(line: string): string {
+/** One line after ANSI removal: a carriage return starts it over, a backspace erases. */
+export function settleTerminalLine(line: string): string {
   const shown = line.slice(line.lastIndexOf('\r') + 1)
+  if (!shown.includes('\b')) return shown.replace(CONTROL, '').trimEnd()
   let out = ''
   for (const char of shown) out = char === '\b' ? out.slice(0, -1) : out + char
   return out.replace(CONTROL, '').trimEnd()
@@ -34,11 +35,22 @@ function settle(line: string): string {
 
 /** The last `lines` lines of `raw` output as plain text, at most 64 KiB of it. */
 export function plainTail(raw: string, lines: number): string {
-  const text = raw.replace(OSC, '').replace(CSI, '').replace(ESCAPE, '').replace(/\r\n/g, '\n')
-  const settled = text.split('\n').map(settle)
-  while (settled.length > 0 && settled[settled.length - 1] === '') settled.pop()
-  const kept = settled.slice(-lines)
-  while (kept.length > 0 && kept[0] === '') kept.shift()
-  const tail = kept.join('\n')
+  // Only OSC can span lines. Strip other escapes just from the lines that reach the tail.
+  const text = raw.includes('\x1b]') ? raw.replace(OSC, '') : raw
+  const kept: string[] = []
+  for (let end = text.length; end > 0;) {
+    const newline = text.lastIndexOf('\n', end - 1)
+    let part = text.slice(newline + 1, end)
+    if (part.includes('\x1b')) part = part.replace(CSI, '').replace(ESCAPE, '')
+    if (end < text.length && part.endsWith('\r')) part = part.slice(0, -1)
+    const line = settleTerminalLine(part)
+    if (line || kept.length > 0) {
+      kept.push(line)
+      if (kept.length === lines) break
+    }
+    end = newline
+  }
+  while (kept.length > 0 && kept[kept.length - 1] === '') kept.pop()
+  const tail = kept.reverse().join('\n')
   return tail.length > MAX_CHARS ? tail.slice(-MAX_CHARS) : tail
 }

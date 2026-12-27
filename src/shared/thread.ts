@@ -4061,9 +4061,13 @@ export const OUTPUT_FENCE_RUN = /^[^\S\n\r\u2028\u2029]*(`{3,})/gm
 /** 将命令输出包装成围栏代码块，围栏反引号数严格大于正文内最长的连续反引号。 */
 export function fenceToolOutput(text: string): string {
   let longest = 2
-  for (const match of text.matchAll(OUTPUT_FENCE_RUN)) longest = Math.max(longest, match[1]!.length)
+  if (text.includes('```')) {
+    for (const match of text.matchAll(OUTPUT_FENCE_RUN)) {
+      longest = Math.max(longest, match[1]!.length)
+    }
+  }
   const fence = '`'.repeat(longest + 1)
-  return `${fence}\n${text.replace(/\n$/, '')}\n${fence}`
+  return `${fence}\n${text.endsWith('\n') ? text.slice(0, -1) : text}\n${fence}`
 }
 
 /**
@@ -4101,6 +4105,28 @@ export function unwrapFencedOutput(markdown: string): string {
   return markdown.slice(open[0].length, markdown.length - suffix.length)
 }
 
+// Most output deltas are superseded before a snapshot, checkpoint or legacy client reads them.
+// Keep the raw tail until that first read so appends need not unwrap and fence it each time.
+const pendingToolOutput = new WeakMap<ToolContent, string>()
+
+function streamedToolOutput(raw: string, trailingNewline: boolean): ToolContent {
+  let markdown: string | undefined
+  const item: ToolContent = {
+    type: 'markdown',
+    get markdown() {
+      if (markdown === undefined) {
+        markdown = fenceToolOutput(cutToolOutput(pendingToolOutput.get(item)!))
+        pendingToolOutput.delete(item)
+      }
+      return markdown
+    },
+    ...(trailingNewline ? { trailingNewline: true } : {}),
+  }
+  // As with coalesced deltas, leave room to append before copying the tail again.
+  pendingToolOutput.set(item, raw.length > TOOL_OUTPUT_LIMIT * 2 ? trimToolOutputDelta(raw) : raw)
+  return item
+}
+
 /** 将增量命令输出片段追加到工具条目的最后一个 markdown 围栏块，维护 64 KiB 尾窗。 */
 export function appendToolOutput(entry: ThreadEntry, text: string): ThreadEntry {
   if (entry.kind !== 'tool') {
@@ -4108,23 +4134,15 @@ export function appendToolOutput(entry: ThreadEntry, text: string): ThreadEntry 
   }
   if (text === '') return entry
   const last = entry.content[entry.content.length - 1]
-  if (last?.type === 'markdown') {
-    const prev = unwrapFencedOutput(last.markdown) + (last.trailingNewline ? '\n' : '')
-    const next = cutToolOutput(prev + text)
-    const item: ToolContent = {
-      type: 'markdown',
-      markdown: fenceToolOutput(next),
-      ...(next.endsWith('\n') ? { trailingNewline: true } : {}),
-    }
-    return { ...entry, content: [...entry.content.slice(0, -1), item] }
-  }
-  const next = cutToolOutput(text)
-  const item: ToolContent = {
-    type: 'markdown',
-    markdown: fenceToolOutput(next),
-    ...(next.endsWith('\n') ? { trailingNewline: true } : {}),
-  }
-  return { ...entry, content: [...entry.content, item] }
+  const replace = last?.type === 'markdown'
+  const prev =
+    replace && text.length <= TOOL_OUTPUT_LIMIT
+      ? (pendingToolOutput.get(last) ??
+        unwrapFencedOutput(last.markdown) + (last.trailingNewline ? '\n' : ''))
+      : ''
+  const content = replace ? entry.content.slice(0, -1) : entry.content.slice()
+  content.push(streamedToolOutput(prev + text, text.endsWith('\n')))
+  return { ...entry, content }
 }
 
 const textLineages = new WeakMap<ThreadEntry, symbol>()

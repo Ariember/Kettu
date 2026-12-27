@@ -1774,7 +1774,7 @@ impl Workbench {
 
     fn valid_catalog(&self, summaries: &[Summary], archived: bool) -> bool {
         let live = self.live.as_ref().unwrap();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(summaries.len());
         summaries.iter().all(|s| {
             s.archived_at.is_some() == archived
                 && valid_live_agent_id(&s.agent_id)
@@ -1803,7 +1803,14 @@ impl Workbench {
         if !self.valid_catalog(&sessions, false) {
             return Err("invalid_session_id");
         }
-        let live = self.live.as_ref().unwrap();
+        let live = self.live.as_mut().unwrap();
+        if live.rows.is_empty() && !sessions.is_empty() {
+            // Reserve the usual growth capacity once before filling the initial
+            // catalog. Reconnects update existing rows in place.
+            live.rows.reserve(sessions.len());
+            let capacity = (self.sessions.len() + sessions.len()).next_power_of_two();
+            self.sessions.reserve(capacity - self.sessions.len());
+        }
         let reload_archives = live.archives.visible;
         let mut missing: HashSet<_> = live
             .rows

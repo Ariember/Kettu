@@ -409,12 +409,8 @@ export class ThreadPages {
   ): { start: number; end: number } {
     const { order, byId } = live.thread
     const end = this.indexAt(live, before)
-    let start = from === undefined ? pageStart(order, byId, end) : this.indexAt(live, from)
-    if (from !== undefined) {
-      start = Math.min(start, end)
-      while (start > 0 && !opensTurn(byId[order[start]!]!, byId[order[start - 1]!]!)) start--
-      if (end - start > PAGE_LIMIT) start = end - PAGE_LIMIT
-    }
+    const reach = from === undefined ? undefined : this.indexAt(live, from)
+    const start = pageStart(order, byId, end, reach)
     return { start, end }
   }
 
@@ -434,9 +430,9 @@ export class ThreadPages {
     if (targetIdx >= bound) return null
     let start = targetIdx
     if (alignTurn) {
-      while (start > 0 && !opensTurn(byId[order[start]!]!, byId[order[start - 1]!]!)) start--
       const maxBeforeTarget = Math.max(1, PAGE_LIMIT - PAGE_ENTRIES)
-      if (targetIdx - start > maxBeforeTarget) start = targetIdx - maxBeforeTarget
+      const earliest = Math.max(0, targetIdx - maxBeforeTarget)
+      while (start > earliest && !opensTurn(byId[order[start]!]!, byId[order[start - 1]!]!)) start--
     }
     const maxEnd = Math.min(bound, start + PAGE_LIMIT)
     let end = Math.min(maxEnd, Math.max(start + PAGE_ENTRIES, targetIdx + PAGE_ENTRIES))

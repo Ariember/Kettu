@@ -46,6 +46,80 @@ fn long_markdown_scroll_preserves_height_and_visible_text() {
 }
 
 #[test]
+fn reading_a_live_reply_preserves_the_anchor_across_appends_and_jump_to_latest() {
+    let mut h = Harness::new(true, false, 1160., 760., Vec::new());
+    let (_requests, epoch) = super::thread_images::connect(
+        &mut h,
+        serde_json::json!([{"kind":"user", "text":"Review"}]),
+    );
+    let text: String = (0..100)
+        .map(|i| format!("## Section {i:03}\n\nRead **item {i}**.\n\n"))
+        .collect();
+    let mut bytes = text.len();
+    let info = serde_json::json!({"status":"running", "model":"Codex", "title":"Review"});
+    let list = h.update(|app, window, cx| {
+        app.fixture_update(
+            serde_json::json!({
+                "op":"thread", "id":0, "epoch":epoch, "from":1,
+                "messages":[{"kind":"assistant", "anchor":"a", "text":text}],
+                "info":info, "running":true, "more":false, "queue":[], "paused":false
+            }),
+            window,
+            cx,
+        );
+        app.sessions[0].list.clone()
+    });
+    h.draw();
+    let height = list.bounds_for_item(1).unwrap().size.height;
+    h.update(|_, _, cx| {
+        list.pause_following_tail();
+        list.scroll_to(gpui::ListOffset {
+            item_ix: 1,
+            offset_in_item: height * 0.45,
+        });
+        cx.notify();
+    });
+    h.draw();
+    let top = list.logical_scroll_top();
+    let heading = h.read(|app, _| {
+        (0..100)
+            .map(|i| format!("Section {i:03}"))
+            .find(|label| app.thread.painted_in_thread(label))
+            .unwrap()
+    });
+    for delta in [
+        "More text",
+        " arrives.\n\n",
+        "## Latest update",
+        "\n\nEnd of reply.",
+    ] {
+        h.update(|app, window, cx| {
+            app.fixture_update(
+                serde_json::json!({
+                    "op":"thread", "id":0, "epoch":epoch, "from":2, "messages":[],
+                    "append":{"kind":"assistant", "index":1, "anchor":"a",
+                        "baseBytes":bytes, "text":delta},
+                    "info":info, "running":true, "more":false, "queue":[], "paused":false
+                }),
+                window,
+                cx,
+            );
+        });
+        bytes += delta.len();
+        assert_eq!(list.logical_scroll_top(), top);
+        h.read(|app, _| assert!(app.thread.painted_in_thread(&heading)));
+    }
+    h.draw();
+    let extended = list.bounds_for_item(1).unwrap().size.height;
+    assert!(extended > height);
+    h.update(|app, _, cx| app.jump_thread_to_bottom(cx));
+    h.draw();
+    assert!(list.is_following_tail());
+    assert!((list.bounds_for_item(1).unwrap().size.height - extended).abs() <= px(1.));
+    h.read(|app, _| assert!(app.thread.painted_in_thread("End of reply.")));
+}
+
+#[test]
 fn copy_feedback_keeps_the_adjacent_quote_button_in_place() {
     for (zh, dark, width, height) in CASES {
         let reply = if zh {

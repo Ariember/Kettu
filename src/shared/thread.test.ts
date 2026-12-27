@@ -334,18 +334,36 @@ describe('applyPatches', () => {
     expect(after.byId['c:1']).toMatchObject({ summary: 'AB' })
   })
 
+  const tool: ToolEntry = {
+    kind: 'tool',
+    id: 't:1',
+    title: 'Run',
+    toolKind: 'execute',
+    status: 'in_progress',
+    content: [],
+    locations: [],
+    permission: null,
+    permissionResult: null,
+  }
+
+  it('keeps output snapshots independent across deferred reads, cloning and replay', () => {
+    const append = (text: string): Patch => ({ op: 'entry.appendOutput', id: tool.id, text })
+    const block = 'a'.repeat(TOOL_OUTPUT_LIMIT)
+    const snapshot = applyPatches(state([tool]), [append(block), append(block), append('\n')])
+    const continued = applyPatches(snapshot, [append('``'), append('`\nmore\n')])
+    const replay = structuredClone(snapshot)
+    const tail = 'a'.repeat(TOOL_OUTPUT_LIMIT - 1)
+    expect((replay.byId[tool.id] as ToolEntry).content).toEqual([
+      { type: 'markdown', markdown: '```\n…\n' + tail + '\n```', trailingNewline: true },
+    ])
+    expect(JSON.stringify(snapshot)).toBe(JSON.stringify(replay))
+    expect(applyPatches(replay, [append('```\nmore\n')])).toEqual(continued)
+    expect(applyPatches(snapshot, [append('end')])).toEqual(
+      applyPatches(state([tool]), [append(block + '\nend')]),
+    )
+  })
+
   it('appends streaming tool output with newline preservation, nested fences, and 64 KiB window', () => {
-    const tool: ToolEntry = {
-      kind: 'tool',
-      id: 't:1',
-      title: 'Run',
-      toolKind: 'execute',
-      status: 'in_progress',
-      content: [],
-      locations: [],
-      permission: null,
-      permissionResult: null,
-    }
     // 尾换行保真与嵌套反引号围栏升级
     const streamed = applyPatches(state([tool]), [
       { op: 'entry.appendOutput', id: 't:1', text: 'line1\n' },

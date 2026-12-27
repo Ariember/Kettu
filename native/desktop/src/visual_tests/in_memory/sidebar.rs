@@ -444,6 +444,26 @@ fn add_second_folder(h: &mut Harness) {
     h.read(|app, _| assert_eq!(app.visible_sidebar_sessions(), [0, 1, 2]));
 }
 
+#[test]
+fn typing_preserves_sidebar_hit_targets_and_the_previous_draft() {
+    for (zh, dark, width, height) in [(false, false, 1380., 860.), (true, true, 1040., 690.)] {
+        let mut h = sidebar(zh, dark, width, height);
+        add_second_folder(&mut h);
+        h.update(|app, window, cx| app.reveal_composer(window, cx));
+        h.draw();
+        let center = bounds("sidebar-session-1").unwrap().center();
+        for key in ["x", "y", "z"] {
+            h.window.simulate_keystroke(key);
+        }
+        h.window.simulate_click(center, MouseButton::Left);
+        h.draw();
+        h.read(|app, _| {
+            assert_eq!(app.active, 1);
+            assert_eq!(app.sessions[0].draft, "draftxyz");
+        });
+    }
+}
+
 fn move_folder(h: &mut Harness, position: gpui::Point<gpui::Pixels>) {
     h.window.simulate_event(MouseMoveEvent {
         position,

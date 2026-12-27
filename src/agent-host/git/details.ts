@@ -100,6 +100,32 @@ export interface ReadChangesOptions {
   repoRoot?: string
 }
 
+// The displayed list can be truncated. Check its repository-wide budget without splitting
+// all the records or scanning past the first over-budget file.
+function withinUntrackedBudget(porcelain: string, submodules: ReadonlySet<string>): boolean {
+  let count = 0
+  for (let start = 0; start < porcelain.length;) {
+    const separator = porcelain.indexOf('\0', start)
+    const end = separator === -1 ? porcelain.length : separator
+    if (porcelain.startsWith('2 ', start)) {
+      // A rename or copy has a second NUL-delimited path, even if it starts with "? ".
+      const sourceEnd = porcelain.indexOf('\0', end + 1)
+      if (sourceEnd === -1) break
+      start = sourceEnd + 1
+      continue
+    }
+    if (porcelain.startsWith('? ', start)) {
+      const path = porcelain.slice(start + 2, end)
+      if (!path.endsWith('/') && !submodules.has(path)) {
+        count += 1
+        if (count > UNTRACKED_LINE_COUNT_LIMIT) return false
+      }
+    }
+    start = end + 1
+  }
+  return count > 0
+}
+
 /** The working tree's changed files against `HEAD`, at most 500 by default, and which are submodules. */
 export async function readChanges(
   exec: Exec,
@@ -141,33 +167,26 @@ export async function readChanges(
   }
 
   let resultFiles = parsed.files
-  if (includeLineCounts) {
-    let totalUntracked = 0
-    for (const record of porcelain.split('\0')) {
-      if (record.startsWith('? ')) {
-        const filePath = record.slice(2)
-        if (!parsed.submodules.has(filePath) && !filePath.endsWith('/')) {
-          totalUntracked += 1
-        }
-      }
-    }
-    if (totalUntracked > 0 && totalUntracked <= UNTRACKED_LINE_COUNT_LIMIT) {
-      const untrackedPaths = resultFiles
-        .filter(
-          (file) =>
-            file.status === 'untracked' &&
-            !parsed.submodules.has(file.path) &&
-            !file.path.endsWith('/'),
-        )
-        .map((file) => file.path)
-      if (untrackedPaths.length > 0) {
-        const counts = await countUntrackedFileLines(repoRoot, untrackedPaths)
-        resultFiles = resultFiles.map((file) => {
-          if (file.status !== 'untracked' || parsed.submodules.has(file.path)) return file
-          const lines = counts.get(file.path)
-          return typeof lines === 'number' ? { ...file, insertions: lines, deletions: 0 } : file
-        })
-      }
+  if (
+    includeLineCounts &&
+    resultFiles.some((file) => file.status === 'untracked') &&
+    withinUntrackedBudget(porcelain, parsed.submodules)
+  ) {
+    const untrackedPaths = resultFiles
+      .filter(
+        (file) =>
+          file.status === 'untracked' &&
+          !parsed.submodules.has(file.path) &&
+          !file.path.endsWith('/'),
+      )
+      .map((file) => file.path)
+    if (untrackedPaths.length > 0) {
+      const counts = await countUntrackedFileLines(repoRoot, untrackedPaths)
+      resultFiles = resultFiles.map((file) => {
+        if (file.status !== 'untracked' || parsed.submodules.has(file.path)) return file
+        const lines = counts.get(file.path)
+        return typeof lines === 'number' ? { ...file, insertions: lines, deletions: 0 } : file
+      })
     }
   }
 

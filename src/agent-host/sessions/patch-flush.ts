@@ -1,7 +1,6 @@
 import type { Patch } from '@shared/thread'
 import type { SessionTimings } from './deps'
 
-/** 会话列表增量同步保留的最大删除墓碑数；客户端落后超出该窗口时自动回退全量同步。 */
 /** 判断补丁是否属于可按低频合批的纯流式文本/输出增量。 */
 export function isStreamOnlyPatch(patch: Patch): boolean {
   return patch.op === 'entry.appendText' || patch.op === 'entry.appendOutput'
@@ -11,12 +10,13 @@ export function isStreamOnlyPatch(patch: Patch): boolean {
 export function patchFlushPolicy(
   patches: readonly Patch[],
   timings: Pick<SessionTimings, 'flushMs' | 'streamFlushMs'>,
+  streamPrefix = 0,
 ): { mode: 'normal' | 'stream'; intervalMs: number } {
-  const streamOnly =
-    timings.streamFlushMs > timings.flushMs &&
-    patches.length > 0 &&
-    patches.every(isStreamOnlyPatch)
-  return streamOnly
-    ? { mode: 'stream', intervalMs: timings.streamFlushMs }
-    : { mode: 'normal', intervalMs: timings.flushMs }
+  if (timings.streamFlushMs > timings.flushMs && patches.length > 0) {
+    for (let i = streamPrefix; i < patches.length; i++) {
+      if (!isStreamOnlyPatch(patches[i]!)) return { mode: 'normal', intervalMs: timings.flushMs }
+    }
+    return { mode: 'stream', intervalMs: timings.streamFlushMs }
+  }
+  return { mode: 'normal', intervalMs: timings.flushMs }
 }

@@ -156,6 +156,7 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
   {
     const session = makeSession()
     let reads = 0
+    let linked = false
     const history = Array.from({ length: 1000 }, (_, index) => ({
       id: 'old' + index,
       get kind() {
@@ -182,6 +183,7 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
         },
       },
       live: true,
+      isChild: (parent, child) => linked && parent === session.id && child === 'child',
       projectPath: null,
       maxCoalescedPatches: 1,
       emit(frame) {
@@ -209,10 +211,89 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
     manager.receivePatchBatch({
       sessionId: session.id,
       seq: 52,
+      patches: [
+        { op: 'entry.appendText', id: tail.id, text: 'A' },
+        { op: 'session.update', changes: { title: 'Updated' } },
+        { op: 'entry.appendText', id: tail.id, text: 'B' },
+      ],
+    })
+    assert.equal(frames.at(-1).append.text, 'AB')
+    assert.equal(frames.at(-1).append.baseBytes, 155)
+    assert.equal(frames.at(-1).info.title, 'Updated')
+    assert.deepEqual(frames.at(-1).info.taskPlan, first.info.taskPlan)
+    const count = frames.length
+    for (const seq of [53, 54]) {
+      manager.receivePatchBatch({
+        sessionId: session.id,
+        seq,
+        patches: [{ op: 'session.update', changes: { status: 'idle' } }],
+      })
+    }
+    assert.equal(frames.length, count + 1)
+    assert.equal(frames.at(-1).running, false)
+    assert.equal(frames.at(-1).from, 1001)
+    assert.deepEqual(frames.at(-1).messages, [])
+    assert.deepEqual(frames.at(-1).info.taskPlan, first.info.taskPlan)
+    assert.equal(reads, 0)
+    assert.equal(first.messages.at(-1).text, 'Start')
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 55,
       patches: [{ op: 'entry.update', id: 'old3', changes: { markdown: 'Changed' } }],
     })
     assert.equal(frames.at(-1).from, 3)
-    assert.equal(frames.at(-1).messages.at(-1).text, 'Start' + '中'.repeat(50))
+    assert.equal(frames.at(-1).messages.at(-1).text, 'Start' + '中'.repeat(50) + 'AB')
+    let seq = 55
+    const send = (...patches) =>
+      manager.receivePatchBatch({ sessionId: session.id, seq: ++seq, patches })
+    send({
+      op: 'entry.add',
+      entry: {
+        kind: 'tool',
+        id: 'cmd',
+        title: 'Run',
+        toolKind: 'execute',
+        status: 'in_progress',
+        permission: null,
+        permissionResult: null,
+        content: [],
+        locations: [],
+      },
+    })
+    reads = 0
+    send(
+      { op: 'entry.appendOutput', id: 'cmd', text: 'First line\n' },
+      { op: 'session.update', changes: { title: 'Tool' } },
+    )
+    const output = frames.at(-1)
+    send({ op: 'entry.appendOutput', id: 'cmd', text: 'Second line' })
+    assert.equal(output.info.title, 'Tool')
+    assert.equal(output.messages[0].body, 'First line')
+    assert.equal(frames.at(-1).from, 1001)
+    assert.equal(frames.at(-1).messages.length, 1)
+    assert.equal(frames.at(-1).messages[0].body, 'First line\nSecond line')
+    assert.deepEqual(frames.at(-1).info.taskPlan, first.info.taskPlan)
+    assert.equal(reads, 0)
+
+    send({ op: 'entry.add', entry: { id: 'link', kind: 'subagent', sessionId: 'child' } })
+    assert.equal(manager.showsChild(session.id, 'child'), false)
+    for (const visible of [true, false]) {
+      linked = visible
+      manager.refreshChildLinks(session.id)
+      send({ op: 'session.update', changes: { updatedAt: seq } })
+      assert.equal(manager.showsChild(session.id, 'child'), visible)
+      assert.equal(frames.at(-1).from, 1002)
+      assert.equal(frames.at(-1).messages.length, visible ? 1 : 0)
+    }
+    send({
+      op: 'entry.add',
+      entry: { kind: 'compaction', id: 'compact', status: 'in_progress', summary: 'Older' },
+    })
+    reads = 0
+    send({ op: 'entry.appendText', id: 'compact', text: ' messages' })
+    assert.equal(frames.at(-1).from, 1002)
+    assert.equal(frames.at(-1).messages[0].body, 'Older messages')
+    assert.equal(reads, 0)
     await manager.close()
   }
 
