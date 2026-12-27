@@ -9,8 +9,9 @@ pub(super) fn scroll_handle(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> ScrollHandle {
-    let state =
-        window.use_keyed_state(("files-tab-scroll", project), cx, |_, _| ScrollHandle::new());
+    let state = window.use_keyed_state(("files-tab-scroll", project), cx, |_, _| {
+        ScrollHandle::new()
+    });
     let scroll = state.read(cx).clone();
     if let Some(i) = ui.active_tab
         && let Some(tab) = ui.tabs.get(i)

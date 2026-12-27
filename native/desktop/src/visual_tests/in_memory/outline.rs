@@ -460,7 +460,10 @@ fn repeated_ctrl_f_in_the_search_dialog_selects_the_current_query() {
     h.draw();
     h.update(|app, window, cx| {
         assert_eq!(app.overlay, Some(Overlay::Find(Mode::Find)));
-        assert_eq!(window.focused_input(cx).unwrap().value(cx).as_str(), "second");
+        assert_eq!(
+            window.focused_input(cx).unwrap().value(cx).as_str(),
+            "second"
+        );
     });
 }
 

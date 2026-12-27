@@ -3973,14 +3973,15 @@ pub(crate) fn rail(
                 };
                 let chosen = cursor || multi_drag.is_some();
                 let open = current.as_deref() == Some(&*path);
-                let cut = workspace.is_some_and(|ws| {
-                    ws.operations.batch_clipboard.as_ref().is_some_and(|clip| {
-                        clip.cut && clip.paths.iter().any(|p| inside(&path, p))
-                    }) || ws
-                        .clipboard
-                        .as_ref()
-                        .is_some_and(|clip| clip.cut && inside(&path, &clip.path))
-                });
+                let cut =
+                    workspace.is_some_and(|ws| {
+                        ws.operations.batch_clipboard.as_ref().is_some_and(|clip| {
+                            clip.cut && clip.paths.iter().any(|p| inside(&path, p))
+                        }) || ws
+                            .clipboard
+                            .as_ref()
+                            .is_some_and(|clip| clip.cut && inside(&path, &clip.path))
+                    });
                 let change_status = tree_change_status(workspace, entry, true);
                 let node = entry.kind;
                 let weak = workbench.downgrade();
@@ -3988,8 +3989,7 @@ pub(crate) fn rail(
                 let line = div();
                 #[cfg(feature = "visual-tests")]
                 let line = crate::ui::test_target(line, &format!("live-file-row-{i}"));
-                line
-                    .id(("live-file", i))
+                line.id(("live-file", i))
                     .role(Role::TreeItem)
                     .aria_label(path.clone())
                     .aria_selected(chosen)
@@ -4009,7 +4009,11 @@ pub(crate) fn rail(
                         "text-primary"
                     }))
                     .when(chosen || open, |d| {
-                        d.bg(t.c(if chosen && open { "bg-selected" } else { "bg-hover" }))
+                        d.bg(t.c(if chosen && open {
+                            "bg-selected"
+                        } else {
+                            "bg-hover"
+                        }))
                     })
                     .when(keyboard && cursor, |d| {
                         d.shadow(vec![

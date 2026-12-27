@@ -295,7 +295,14 @@ impl Workbench {
         });
         options.push(add);
         selectable.push(can_add);
-        select::choices(t, "settings-host-options", options, selected, selectable, cx)
+        select::choices(
+            t,
+            "settings-host-options",
+            options,
+            selected,
+            selectable,
+            cx,
+        )
     }
 
     pub(super) fn settings_host_picker(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> Div {
