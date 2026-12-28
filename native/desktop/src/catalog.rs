@@ -131,6 +131,7 @@ pub(crate) enum MarketKindFilter {
 }
 
 impl MarketKindFilter {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 5] = [
         Self::All,
         Self::Plugins,
