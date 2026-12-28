@@ -1,5 +1,4 @@
 use super::*;
-use crate::thread::images::Picture;
 use gpui::StyledText;
 
 fn path(text: &str) -> &str {
@@ -7,14 +6,6 @@ fn path(text: &str) -> &str {
     s.rsplit_once("](")
         .and_then(|(_, target)| target.strip_suffix(')'))
         .unwrap_or(s)
-}
-
-pub(super) fn image_paths(card: &ReplyCard) -> impl Iterator<Item = &str> {
-    card.rows
-        .iter()
-        .filter_map(|r| r.first().map(|s| path(s)))
-        .chain(card.images().map(path))
-        .filter(|s| !s.is_empty())
 }
 
 fn numeric(text: &str) -> Option<f64> {
@@ -260,24 +251,9 @@ pub(super) fn code(
     body
 }
 
-pub(super) fn references(
-    card: &ReplyCard,
-    v: &View<'_>,
-    ctx: &MarkdownRenderCtx<'_>,
-    node: SelectableId,
-    pictures: &[Picture],
-    cx: &mut Context<Workbench>,
-) -> Div {
+pub(super) fn references(card: &ReplyCard, v: &View<'_>, cx: &mut Context<Workbench>) -> Div {
     let t = v.t;
     let mut body = col().w_full().min_w_0().gap(px(6.));
-    let gallery = card.kind == "gallery";
-    if gallery
-        && let Some(images) = ctx.images
-        && !pictures.is_empty()
-    {
-        body =
-            body.child(images.gallery(ctx.session_ix, node.msg_ix, node.seg_ix, pictures, t, cx));
-    }
     let files = card.kind == "files";
     let mut total = (0u64, 0u64);
     for (i, cells) in card.rows.iter().enumerate() {
@@ -363,13 +339,6 @@ pub(super) fn references(
                         .text_color(t.c("thread-del"))
                         .child(format!("−{}", total.1)),
                 ),
-        );
-    }
-    if gallery && pictures.is_empty() && card.done {
-        body = body.child(
-            div()
-                .text_color(t.c("text-secondary"))
-                .child(t.tr("No local image to preview.", "没有可预览的本地图片。")),
         );
     }
     body

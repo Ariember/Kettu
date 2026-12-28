@@ -63,22 +63,7 @@ impl Collector {
         offset: usize,
         galleries: &mut Vec<Gallery>,
     ) -> bool {
-        let path = raw.trim().split(['?', '#']).next().unwrap_or_default();
-        if path.len() > 4096
-            || !matches!(
-                path.rsplit_once('.')
-                    .map(|(_, ext)| ext.to_ascii_lowercase())
-                    .as_deref(),
-                Some("png" | "jpeg" | "jpg" | "gif" | "webp" | "bmp" | "ico")
-            )
-        {
-            return false;
-        }
-        let written = path
-            .strip_prefix('/')
-            .filter(|rest| drive_path(rest))
-            .unwrap_or(path);
-        let Some(local) = local_path(written) else {
+        let Some((written, local)) = local_image_written(raw) else {
             return false;
         };
         let index = *self.gallery.get_or_insert_with(|| {
@@ -90,12 +75,32 @@ impl Collector {
             galleries.len() - 1
         });
         galleries[index].references.push(Reference {
-            written: written.to_owned(),
+            written,
             key: file_key(&local),
             embedded,
         });
         true
     }
+}
+
+pub(super) fn local_image_written(raw: &str) -> Option<(String, String)> {
+    let path = raw.trim().split(['?', '#']).next().unwrap_or_default();
+    if path.len() > 4096
+        || !matches!(
+            path.rsplit_once('.')
+                .map(|(_, ext)| ext.to_ascii_lowercase())
+                .as_deref(),
+            Some("png" | "jpeg" | "jpg" | "gif" | "webp" | "bmp" | "ico")
+        )
+    {
+        return None;
+    }
+    let written = path
+        .strip_prefix('/')
+        .filter(|rest| drive_path(rest))
+        .unwrap_or(path);
+    let local = local_path(written)?;
+    Some((written.to_owned(), local))
 }
 
 fn drive_path(path: &str) -> bool {

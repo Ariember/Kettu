@@ -21,6 +21,23 @@ pub(super) fn inline(value: &str, t: Theme) -> gpui::StyledText {
     common::card_text(value, None, t)
 }
 
+pub(super) fn inline_weighted(
+    value: &str,
+    weight: Option<gpui::FontWeight>,
+    t: Theme,
+) -> gpui::StyledText {
+    common::card_text(value, weight, t)
+}
+
+pub(super) fn wait_bar(
+    id: impl Into<gpui::ElementId>,
+    width_px: Option<f32>,
+    height_px: f32,
+    t: Theme,
+) -> gpui::AnyElement {
+    common::wait_bar(id, width_px, height_px, t)
+}
+
 /// Renders the content body for an informational reply card.
 /// The outer frame, title, note, table toggle, copy, and expand controls are owned by the shell.
 pub(super) fn render(

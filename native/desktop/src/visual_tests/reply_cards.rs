@@ -6,15 +6,17 @@ use std::path::Path;
 
 struct Sample {
     kind: &'static str,
+    frame_name: &'static str,
     title: &'static str,
     question: &'static str,
     body: &'static str,
 }
 
-fn samples(t: Theme) -> [Sample; 19] {
+fn samples(t: Theme) -> [Sample; 20] {
     [
         Sample {
             kind: "chart",
+            frame_name: "chart",
             title: t.tr("Search latency", "搜索性能"),
             question: t.tr("Which pages load faster now?", "优化后，哪些页面加载得更快了？"),
             body: t.tr(
@@ -40,6 +42,7 @@ base: 优化前
         },
         Sample {
             kind: "stats",
+            frame_name: "stats",
             title: t.tr("Key metrics", "关键指标"),
             question: t.tr("How is search performing today?", "今天的搜索服务表现怎么样？"),
             body: t.tr(
@@ -57,6 +60,7 @@ base: 优化前
         },
         Sample {
             kind: "choice",
+            frame_name: "choice",
             title: t.tr("Test scenario", "选择回归场景"),
             question: t.tr("Which test should we run first?", "下一轮回归建议优先测什么？"),
             body: t.tr(
@@ -76,6 +80,7 @@ best: 弱网访问
         },
         Sample {
             kind: "form",
+            frame_name: "form",
             title: t.tr("Test budget", "估算测试成本"),
             question: t.tr("Let me adjust test duration and concurrency.", "把压测时长和并发数做成可调参数。"),
             body: t.tr(
@@ -97,6 +102,7 @@ note: 每个客户端每秒发送一次请求。
         },
         Sample {
             kind: "checks",
+            frame_name: "checks",
             title: t.tr("Release checks", "发布检查"),
             question: t.tr("Can we ship? Show me what needs attention.", "能发布了吗？列出需要关注的测试。"),
             body: t.tr(
@@ -118,6 +124,7 @@ time: 2 min 18 s
         },
         Sample {
             kind: "compare",
+            frame_name: "compare",
             title: t.tr("Compare options", "方案对比"),
             question: t.tr("Compare three caching options.", "对比三种缓存方案。"),
             body: t.tr(
@@ -139,6 +146,7 @@ best: 内存缓存
         },
         Sample {
             kind: "usage",
+            frame_name: "usage",
             title: t.tr("Resource usage", "资源用量"),
             question: t.tr("How much capacity is left on staging?", "检查预发布环境还有多少可用资源。"),
             body: t.tr(
@@ -156,6 +164,7 @@ best: 内存缓存
         },
         Sample {
             kind: "timeline",
+            frame_name: "timeline",
             title: t.tr("Release schedule", "上线日程"),
             question: t.tr("Show the morning release schedule.", "把上午的发布安排整理成时间轴。"),
             body: t.tr(
@@ -177,6 +186,7 @@ now: 10:15
         },
         Sample {
             kind: "steps",
+            frame_name: "steps",
             title: t.tr("Release progress", "发布进度"),
             question: t.tr("How far along is the release?", "现在进展到哪一步了？"),
             body: t.tr(
@@ -196,6 +206,7 @@ now: 10:15
         },
         Sample {
             kind: "ask",
+            frame_name: "ask",
             title: t.tr("Release choices", "确认发布选项"),
             question: t.tr("What do you need me to confirm before release?", "发布前还有什么需要我确认的？"),
             body: t.tr(
@@ -211,6 +222,7 @@ now: 10:15
         },
         Sample {
             kind: "table",
+            frame_name: "table",
             title: t.tr("API timing", "接口耗时"),
             question: t.tr("List API timing and status in a sortable table.", "按接口列出耗时和状态，方便排序。"),
             body: t.tr(
@@ -232,6 +244,7 @@ bar: P95 (ms)
         },
         Sample {
             kind: "code",
+            frame_name: "code",
             title: t.tr("Code notes", "代码标注"),
             question: t.tr("How does this avoid duplicate requests?", "解释一下这里怎么避免重复请求。"),
             body: t.tr(
@@ -263,6 +276,7 @@ return rows
         },
         Sample {
             kind: "gallery",
+            frame_name: "gallery",
             title: t.tr("Icon gallery", "图标预览"),
             question: t.tr("Show the three icon variants together.", "把三款图标排在一起看看。"),
             body: t.tr(
@@ -279,7 +293,30 @@ return rows
             ),
         },
         Sample {
+            kind: "gallery",
+            frame_name: "gallery-shots",
+            title: t.tr("Screenshot gallery", "界面截图预览"),
+            question: t.tr("Show the five desktop UI screenshots together.", "把五张桌面端界面截图排在一起看看。"),
+            body: t.tr(
+                r#"title: Desktop UI screenshots
+|File|Caption|
+|out/ui-review/workbench-light.webp|Workbench (Light)|
+|out/ui-review/marketplace-light.webp|Marketplace|
+|out/ui-review/workbench-dark.webp|Workbench (Dark)|
+|out/ui-review/workflows-light.webp|Workflows (Light)|
+|out/ui-review/workflows-dark.webp|Workflows (Dark)|"#,
+                r#"title: 原生界面实测截图
+|文件|说明|
+|out/ui-review/workbench-light.webp|工作台浅色界面|
+|out/ui-review/marketplace-light.webp|扩展市场|
+|out/ui-review/workbench-dark.webp|工作台深色界面|
+|out/ui-review/workflows-light.webp|工作流浅色|
+|out/ui-review/workflows-dark.webp|工作流深色|"#,
+            ),
+        },
+        Sample {
             kind: "files",
+            frame_name: "files",
             title: t.tr("Changed files", "文件改动"),
             question: t.tr("Which files changed?", "这次改动涉及哪些文件？"),
             body: t.tr(
@@ -297,6 +334,7 @@ return rows
         },
         Sample {
             kind: "points",
+            frame_name: "points",
             title: t.tr("Performance notes", "性能分析"),
             question: t.tr("What made the search page faster?", "为什么这次能快这么多？"),
             body: t.tr(
@@ -314,6 +352,7 @@ return rows
         },
         Sample {
             kind: "facts",
+            frame_name: "facts",
             title: t.tr("Environment details", "环境信息"),
             question: t.tr("Which environment did we test?", "确认一下这次的测试环境。"),
             body: t.tr(
@@ -337,6 +376,7 @@ return rows
         },
         Sample {
             kind: "links",
+            frame_name: "links",
             title: t.tr("References", "参考资料"),
             question: t.tr("Which cache references did you use?", "用到了哪些缓存相关文档？"),
             body: t.tr(
@@ -354,6 +394,7 @@ return rows
         },
         Sample {
             kind: "todo",
+            frame_name: "todo",
             title: t.tr("Preflight tasks", "上线前待办"),
             question: t.tr("What do I need to do before release?", "整理一下我还需要做的事。"),
             body: t.tr(
@@ -371,6 +412,7 @@ return rows
         },
         Sample {
             kind: "draft",
+            frame_name: "draft",
             title: t.tr("Release draft", "通知草稿"),
             question: t.tr("Draft a message for the test team for my review.", "帮我写一条给测试组的通知，先给我过目。"),
             body: t.tr(
@@ -415,27 +457,56 @@ pub(crate) fn sessions(t: Theme) -> Vec<Session> {
 }
 
 pub(crate) fn seed_gallery(app: &mut Workbench, cx: &mut Context<Workbench>) {
-    let Some(index) = samples(app.theme)
+    let list = samples(app.theme);
+    if let Some(index) = list
         .iter()
-        .position(|sample| sample.kind == "gallery")
-    else {
-        return;
-    };
-    for (name, png) in [
-        (
-            "orange.png",
-            include_bytes!("../../../../resources/app-icons/origami-orange.png").as_slice(),
-        ),
-        (
-            "indigo.png",
-            include_bytes!("../../../../resources/app-icons/origami-indigo.png").as_slice(),
-        ),
-        (
-            "sage.png",
-            include_bytes!("../../../../resources/app-icons/origami-sage.png").as_slice(),
-        ),
-    ] {
-        app.seed_preview_image(index, name, png, cx);
+        .position(|sample| sample.frame_name == "gallery")
+    {
+        for (name, png) in [
+            (
+                "orange.png",
+                include_bytes!("../../../../resources/app-icons/origami-orange.png").as_slice(),
+            ),
+            (
+                "indigo.png",
+                include_bytes!("../../../../resources/app-icons/origami-indigo.png").as_slice(),
+            ),
+            (
+                "sage.png",
+                include_bytes!("../../../../resources/app-icons/origami-sage.png").as_slice(),
+            ),
+        ] {
+            app.seed_preview_image(index, name, png, cx);
+        }
+    }
+    if let Some(index) = list
+        .iter()
+        .position(|sample| sample.frame_name == "gallery-shots")
+    {
+        for (name, bytes) in [
+            (
+                "out/ui-review/workbench-light.webp",
+                include_bytes!("../../../../assets/workbench-light.webp").as_slice(),
+            ),
+            (
+                "out/ui-review/marketplace-light.webp",
+                include_bytes!("../../../../assets/marketplace-light.webp").as_slice(),
+            ),
+            (
+                "out/ui-review/workbench-dark.webp",
+                include_bytes!("../../../../assets/workbench-dark.webp").as_slice(),
+            ),
+            (
+                "out/ui-review/workflows-light.webp",
+                include_bytes!("../../../../assets/workflows-light.webp").as_slice(),
+            ),
+            (
+                "out/ui-review/workflows-dark.webp",
+                include_bytes!("../../../../assets/workflows-dark.webp").as_slice(),
+            ),
+        ] {
+            app.seed_preview_image(index, name, bytes, cx);
+        }
     }
 }
 
@@ -447,9 +518,9 @@ pub(super) async fn exercise(
     let t = cx.update(|_, cx| view.read(cx).theme)?;
     for (i, sample) in samples(t).iter().enumerate() {
         cx.update(|window, cx| view.update(cx, |app, cx| app.open_session(i, window, cx)))?;
-        frame(dir, sample.kind, cx).await?;
+        frame(dir, sample.frame_name, cx).await?;
         controls::bounds(t.tr("reply-card-Copy", "reply-card-复制"))?;
-        let (button, after) = match sample.kind {
+        let (button, after) = match sample.frame_name {
             "chart" => (t.tr("Table", "表格"), t.tr("Chart", "图表")),
             "choice" => (
                 t.tr("○ Large dataset", "○ 大数据量"),
@@ -460,11 +531,13 @@ pub(super) async fn exercise(
                 t.tr("✓ Verify version", "✓ 核对版本"),
             ),
             "form" => (t.tr("On", "开启"), t.tr("Off", "关闭")),
+            "gallery-shots" => (t.tr("Enlarge", "放大"), t.tr("Restore size", "恢复大小")),
             _ => continue,
         };
         controls::hit(&format!("reply-card-{button}"), cx).await?;
-        frame(dir, &format!("{}-changed", sample.kind), cx).await?;
+        frame(dir, &format!("{}-changed", sample.frame_name), cx).await?;
         controls::bounds(&format!("reply-card-{after}"))?;
+        super::input::hover_at(10., 10., std::time::Duration::from_millis(80), cx).await?;
     }
     Ok(())
 }

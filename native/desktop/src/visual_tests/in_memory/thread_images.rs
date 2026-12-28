@@ -168,6 +168,132 @@ fn reply_cards_gallery_loads_authorized_local_files_only() {
     assert!(bounds("thread-image-0-0-0-0").is_ok());
 }
 
+fn sized_image(w: u32, h: u32) -> Value {
+    let mut output = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(w, h, image::Rgba([0, 116, 220, 255]))
+        .write_to(&mut output, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = output.into_inner();
+    json!({"status":"ready","mimeType":"image/png","width":w,"height":h,
+        "size":bytes.len(),"base64":encode_base64(&bytes)})
+}
+
+#[test]
+fn reply_cards_gallery_renders_multi_row_uncropped_grid_with_lightbox_and_enlarge() {
+    let mut h = Harness::new(true, false, 1200., 820., vec![]);
+    let card = concat!(
+        "```ui gallery\n",
+        "title: 原生界面实测截图\n",
+        "| File | Caption | Detail |\n",
+        "|---|---|---|\n",
+        "| out/start-zh.png | 新建会话 | 浅色 |\n",
+        "| out/gallery-zh.png | 基础组件库 | |\n",
+        "| out/forms-zh-dark.png | 深色表单控件 | 深色 |\n",
+        "| out/icons-zh.png | 图标库 | |\n",
+        "| out/thread-zh.png | 会话与 Git 面板 | |\n",
+        "```"
+    );
+    let (requests, epoch) = connect(&mut h, json!([{"kind":"assistant","text":card}]));
+    let data = sized_image(160, 90);
+    let mut loaded = Vec::new();
+    loop {
+        let batch = pending(&requests);
+        if batch.is_empty() {
+            break;
+        }
+        assert!(batch.len() <= 2);
+        for (token, path) in batch {
+            loaded.push(path);
+            respond(&mut h, epoch, token, data.clone());
+        }
+    }
+    loaded.sort();
+    assert_eq!(
+        loaded,
+        [
+            "out/forms-zh-dark.png",
+            "out/gallery-zh.png",
+            "out/icons-zh.png",
+            "out/start-zh.png",
+            "out/thread-zh.png",
+        ]
+    );
+    let tiles: Vec<_> = (0..5)
+        .map(|i| bounds(&format!("thread-image-0-0-0-{i}")).unwrap())
+        .collect();
+    // Row 1 holds 3 equal-height tiles; Row 2 holds 2 larger tiles below Row 1.
+    assert!((tiles[0].top() - tiles[1].top()).abs() <= px(1.));
+    assert!((tiles[1].top() - tiles[2].top()).abs() <= px(1.));
+    assert!((tiles[0].size.height - tiles[2].size.height).abs() <= px(1.));
+    assert!(tiles[0].right() < tiles[1].left() && tiles[1].right() < tiles[2].left());
+    assert!(tiles[3].top() > tiles[0].bottom() + px(10.));
+    assert!((tiles[3].top() - tiles[4].top()).abs() <= px(1.));
+    assert!(tiles[3].size.width > tiles[0].size.width + px(20.));
+    // No raw file-path action button under the gallery.
+    assert!(bounds("reply-card-out/start-zh.png").is_err());
+
+    // Clicking the 4th tile opens the lightbox on that image.
+    h.window
+        .simulate_click(tiles[3].center(), MouseButton::Left);
+    h.draw();
+    h.read(|app, _| {
+        assert_eq!(app.overlay, Some(Overlay::ImagePreview));
+        assert_eq!(app.composer.lightbox.as_ref().unwrap().name, "icons-zh.png");
+    });
+    h.window.simulate_keystroke("escape");
+    h.draw();
+
+    // Enlarging switches the gallery to larger tiles without dumping a table.
+    let enlarge = bounds("reply-card-放大").unwrap();
+    h.window.simulate_click(enlarge.center(), MouseButton::Left);
+    h.draw();
+    let enlarged_first = bounds("thread-image-0-0-0-0").unwrap();
+    assert!(enlarged_first.size.width > tiles[0].size.width + px(20.));
+    assert!(bounds("reply-card-恢复大小").is_ok());
+}
+
+#[test]
+fn reply_cards_gallery_retries_missing_and_boosts_portrait_rows() {
+    let mut h = Harness::new(false, true, 1200., 820., vec![]);
+    let card = concat!(
+        "```ui gallery\n",
+        "title: Mobile shots\n",
+        "| File | Caption |\n",
+        "|---|---|\n",
+        "| mobile-a.png | Home |\n",
+        "| mobile-b.png | Details |\n",
+        "```"
+    );
+    let (requests, epoch) = connect(&mut h, json!([{"kind":"assistant","text":card}]));
+    let batch = pending(&requests);
+    assert_eq!(batch.len(), 2);
+    let portrait = sized_image(45, 98);
+    let mut missing_idx = None;
+    for (token, path) in batch {
+        if path == "mobile-a.png" {
+            missing_idx = Some(0usize);
+            respond(&mut h, epoch, token, json!({"status":"not_found"}));
+        } else {
+            respond(&mut h, epoch, token, portrait.clone());
+        }
+    }
+    assert!(missing_idx.is_some());
+    // Clicking the missing tile triggers a retry and loads the portrait image.
+    let retry_tile = bounds("thread-image-0-0-0-0").unwrap();
+    h.window
+        .simulate_click(retry_tile.center(), MouseButton::Left);
+    h.draw();
+    let retry_batch = pending(&requests);
+    assert_eq!(retry_batch.len(), 1);
+    assert_eq!(retry_batch[0].1, "mobile-a.png");
+    respond(&mut h, epoch, retry_batch[0].0, portrait);
+    let first = bounds("thread-image-0-0-0-0").unwrap();
+    let second = bounds("thread-image-0-0-0-1").unwrap();
+    assert!((first.top() - second.top()).abs() <= px(1.));
+    // Portrait rows get extra vertical room above the 280 px landscape cap.
+    assert!(first.size.height > px(280.));
+}
+
 #[test]
 fn image_only_prompt_and_generated_output_keep_their_own_rows() {
     let mut h = Harness::new(true, false, 1000., 800., vec![]);

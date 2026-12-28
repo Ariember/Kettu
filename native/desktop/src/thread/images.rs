@@ -87,6 +87,18 @@ pub(crate) enum Preview {
     Ready(ImagePreview),
 }
 
+pub(in crate::thread) enum ThumbState {
+    Ready {
+        thumb: Arc<RenderImage>,
+        dimensions: (u32, u32),
+    },
+    Missing(&'static str),
+    Failed(&'static str),
+    Loading {
+        can_enqueue: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Problem {
     Missing,
@@ -174,8 +186,8 @@ fn decode_raster(
     limits.max_alloc = Some(4 * MAX_PIXELS);
     decoder.limits(limits);
     let image = decoder.decode().map_err(|_| Problem::Invalid)?;
-    let mut pixels = if w > 600 || h > 400 {
-        image.thumbnail(600, 400)
+    let mut pixels = if w > 960 || h > 720 {
+        image.thumbnail(960, 720)
     } else {
         image
     }
@@ -243,6 +255,21 @@ impl ThreadImages {
         Some(item.result.as_ref().map_err(|e| *e))
     }
 
+    pub(in crate::thread) fn thumb_state(&self, picture: &Picture, t: Theme) -> ThumbState {
+        match self.get(picture) {
+            Some(Ok(loaded)) => ThumbState::Ready {
+                thumb: loaded.thumb.clone(),
+                dimensions: loaded.dimensions,
+            },
+            Some(Err(Problem::Missing)) => ThumbState::Missing(Problem::Missing.label(t)),
+            Some(Err(error)) => ThumbState::Failed(error.label(t)),
+            None => ThumbState::Loading {
+                can_enqueue: self.pending.len() < MAX_PENDING
+                    && !self.pending.values().any(|pending| pending == picture),
+            },
+        }
+    }
+
     fn insert(&mut self, picture: Picture, result: Result<Loaded, Problem>, cx: &mut gpui::App) {
         let used = Cell::new(self.tick());
         if let Some(old) = self.entries.insert(picture, Cached { used, result }) {
@@ -295,6 +322,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         assert!(self.host.is_none() && self.live.is_none());
+        let mime = match image::guess_format(bytes).ok() {
+            Some(image::ImageFormat::Jpeg) => "image/jpeg",
+            Some(image::ImageFormat::WebP) => "image/webp",
+            Some(image::ImageFormat::Gif) => "image/gif",
+            Some(image::ImageFormat::Bmp) => "image/bmp",
+            Some(image::ImageFormat::Ico) => "image/x-icon",
+            _ => "image/png",
+        };
         self.thread.image_token = self.thread.image_token.wrapping_add(1).max(1);
         let token = self.thread.image_token;
         self.thread
@@ -306,7 +341,7 @@ impl Workbench {
         self.decode_thread_image(
             id,
             token,
-            move || decode_raster("image/png", bytes.to_vec(), None, None),
+            move || decode_raster(mime, bytes.to_vec(), None, None),
             cx,
         );
     }
@@ -330,7 +365,7 @@ impl Workbench {
         }
     }
 
-    fn request_thread_image(
+    pub(in crate::thread) fn request_thread_image(
         &mut self,
         id: usize,
         picture: Picture,

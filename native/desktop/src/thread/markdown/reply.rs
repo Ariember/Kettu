@@ -2,6 +2,7 @@
 mod chart;
 mod content;
 mod fields;
+mod gallery;
 mod info;
 mod interactive;
 
@@ -10,13 +11,13 @@ use crate::{
     Message, Session, Workbench,
     composer::Submission,
     reply_cards::{self, ReplyCard},
-    ui::{Theme, col, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, MouseButton, Role, SharedString, Window, div,
     prelude::*, px,
 };
-use gpui_component::{input::TextareaState, slider::SliderState};
+use gpui_component::{input::TextareaState, slider::SliderState, tooltip::Tooltip};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -32,7 +33,6 @@ fn hash(value: impl Hash) -> usize {
 pub(in crate::thread) struct Block {
     card: ReplyCard,
     pub(super) plain: SharedString,
-    gallery: Option<usize>,
     start: usize,
     len: usize,
     fingerprint: usize,
@@ -53,15 +53,14 @@ impl Block {
         let card = reply_cards::parse(meta, body, done);
         let mut media = media::Collector::default();
         if card.kind == "gallery" {
-            for path in content::image_paths(&card) {
-                media.link(path, true, start, galleries);
+            for path in gallery::image_paths(&card) {
+                media.link(&path, true, start, galleries);
             }
         }
         let plain = crate::export::reply_cards::markdown(&card).into();
         Self {
             card,
             plain,
-            gallery: media.gallery,
             start,
             len: original.len(),
             fingerprint: hash(original),
@@ -326,6 +325,14 @@ struct View<'a> {
     state: &'a mut State,
 }
 
+struct IconTool {
+    glyph: &'static str,
+    label: &'static str,
+    accent: bool,
+    pinned: bool,
+    card_group: SharedString,
+}
+
 impl View<'_> {
     fn button(
         &self,
@@ -398,6 +405,74 @@ impl View<'_> {
             }))
             .child(node)
     }
+
+    fn icon_tool(
+        &self,
+        tool: IconTool,
+        action: Action,
+        cx: &mut Context<Workbench>,
+    ) -> gpui::Stateful<Div> {
+        let IconTool {
+            glyph,
+            label,
+            accent,
+            pinned,
+            card_group,
+        } = tool;
+        let t = self.t;
+        let s = t.ui_scale();
+        let target = self.target;
+        let sequence = self.sequence.get();
+        self.sequence.set(sequence + 1);
+        let enabled = !self.state.pending;
+        let tip = SharedString::from(label);
+        let glyph_color = if accent {
+            t.c("success")
+        } else {
+            t.c("text-tertiary")
+        };
+        let slot = test_target(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px((26.0 * s).round()))
+                .child(icon(glyph, 14.5 * s, glyph_color)),
+            &format!("reply-card-{label}"),
+        );
+        div()
+            .id(("reply-tool", hash((target.id, sequence))))
+            .role(Role::Button)
+            .aria_label(label)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px((26.0 * s).round()))
+            .rounded(px((7.0 * s).round()))
+            .opacity(if pinned { 1.0 } else { 0.0 })
+            .group_hover(card_group, |st| st.opacity(1.0))
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover(|st| st.bg(t.c("bg-hover")))
+                    .focus_visible(|st| {
+                        st.opacity(1.0)
+                            .border_1()
+                            .border_color(t.c("focus-ring-color"))
+                    })
+                    .active(|st| st.opacity(0.75))
+            })
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if enabled && ev.click_count() <= 1 {
+                    target.apply(&action, this, window, cx);
+                }
+            }))
+            .child(slot)
+    }
 }
 
 fn title(card: &ReplyCard, t: Theme) -> String {
@@ -423,7 +498,7 @@ pub(super) fn render(
     node: SelectableId,
     place: &mut Place<'_>,
     ctx: &MarkdownRenderCtx<'_>,
-    galleries: &[media::Gallery],
+    _galleries: &[media::Gallery],
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = ctx.theme;
@@ -498,11 +573,20 @@ pub(super) fn render(
     } else {
         entries.get_mut(&id).unwrap_or(&mut scratch)
     };
+    let is_gallery = kind == "gallery" && !plain;
+    let scale = t.ui_scale();
+    let narrow_gallery = is_gallery && (place.width / scale) < 480.0;
+    let gallery_pad_x = if narrow_gallery { 16.0 } else { 20.0 } * scale;
+    let inner_width = if is_gallery {
+        (place.width - gallery_pad_x * 2.0 - 2.0).max(64.0)
+    } else {
+        (place.width - 30.).max(64.)
+    };
     let mut view = View {
         plain,
         target,
         t,
-        width: (place.width - 30.).max(64.),
+        width: inner_width,
         editable: place.focused
             && !place.session.archived
             && !place.session.subagent_read_only()
@@ -511,14 +595,29 @@ pub(super) fn render(
         sequence: Cell::new(0),
         state,
     };
+    let card_group: SharedString = format!("rc-card-{id}").into();
     let mut panel = col()
         .w_full()
         .min_w_0()
-        .gap(px(10.))
+        .gap(px(if is_gallery { 14.0 * scale } else { 10. }))
         .font(ctx.settings.ui_font())
         .text_size(px(t.ui))
         .line_height(px(t.ui + 7.))
-        .when(!plain, |d| {
+        .when(is_gallery, |d| {
+            d.group(card_group.clone())
+                .rounded(px((16.0 * scale).round()))
+                .px(px(gallery_pad_x.round()))
+                .pt(px(
+                    (if narrow_gallery { 15.0 } else { 17.0 } * scale).round()
+                ))
+                .pb(px(
+                    (if narrow_gallery { 16.0 } else { 19.0 } * scale).round()
+                ))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .bg(t.c("bg-surface"))
+        })
+        .when(!plain && !is_gallery, |d| {
             d.rounded(px(12.))
                 .p(px(14.))
                 .border_1()
@@ -526,15 +625,127 @@ pub(super) fn render(
                 .bg(t.c("thread-card"))
         });
     let name = title(card, t);
-    let mut head = row().w_full().min_w_0().flex_wrap().gap(px(6.)).child(
-        div()
-            .flex_1()
-            .min_w(px(60.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(t.ui + 1.))
-            .child(name.clone()),
-    );
-    if card.done && !plain {
+    let mut head = if is_gallery {
+        let count = gallery::item_count(card);
+        let copied = ctx.copied == Some(CopiedTarget::ReplyCard(id));
+        let expanded = view.state.expanded;
+        let show_tools_pinned = copied || expanded;
+        let aside_text = (card.done && count > 1).then(|| {
+            if t.zh {
+                format!("{count} 张")
+            } else {
+                format!("{count} pictures")
+            }
+        });
+        let title_node = if !card.title().is_empty() {
+            div()
+                .flex_1()
+                .min_w(px(60.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(14.0 * scale))
+                .line_height(px(20.0 * scale))
+                .text_color(t.c("text-primary"))
+                .child(info::inline_weighted(
+                    card.title(),
+                    Some(FontWeight::SEMIBOLD),
+                    t,
+                ))
+        } else if !card.done {
+            div().flex_1().min_w(px(60.)).child(info::wait_bar(
+                ("rc-gallery-title-wait", id),
+                Some(180.0 * scale),
+                16.0 * scale,
+                t,
+            ))
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(60.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(14.0 * scale))
+                .line_height(px(20.0 * scale))
+                .text_color(t.c("text-primary"))
+                .child(name.clone())
+        };
+        let mut tools = row()
+            .absolute()
+            .right(px((-4.0 * scale).round()))
+            .top(px((-3.0 * scale).round()))
+            .items_center()
+            .gap(px(2.0))
+            .pl(px(8.0 * scale))
+            .when(show_tools_pinned, |d| d.bg(t.c("bg-surface")))
+            .group_hover(card_group.clone(), |st| st.bg(t.c("bg-surface")));
+        if card.done {
+            tools = tools.child(view.icon_tool(
+                IconTool {
+                    glyph: if copied { "Tick02Icon" } else { "Copy01Icon" },
+                    label: if copied {
+                        t.tr("Copied", "已复制")
+                    } else {
+                        t.tr("Copy", "复制")
+                    },
+                    accent: copied,
+                    pinned: show_tools_pinned,
+                    card_group: card_group.clone(),
+                },
+                Action::Copy(block.plain.to_string()),
+                cx,
+            ));
+            if count > 0 {
+                tools = tools.child(view.icon_tool(
+                    IconTool {
+                        glyph: if expanded {
+                            "ArrowShrink01Icon"
+                        } else {
+                            "ArrowExpand01Icon"
+                        },
+                        label: if expanded {
+                            t.tr("Restore size", "恢复大小")
+                        } else {
+                            t.tr("Enlarge", "放大")
+                        },
+                        accent: false,
+                        pinned: show_tools_pinned,
+                        card_group: card_group.clone(),
+                    },
+                    Action::Expand,
+                    cx,
+                ));
+            }
+        }
+        row()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .min_h(px(20.0 * scale))
+            .items_center()
+            .gap(px(12.0 * scale))
+            .child(title_node)
+            .when_some(aside_text, |d, text| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.5 * scale))
+                        .line_height(px(18.0 * scale))
+                        .text_color(t.c("text-tertiary"))
+                        .opacity(if show_tools_pinned { 0.0 } else { 1.0 })
+                        .group_hover(card_group.clone(), |st| st.opacity(0.0))
+                        .child(text),
+                )
+            })
+            .when(card.done, |d| d.child(tools))
+    } else {
+        row().w_full().min_w_0().flex_wrap().gap(px(6.)).child(
+            div()
+                .flex_1()
+                .min_w(px(60.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(t.ui + 1.))
+                .child(name.clone()),
+        )
+    };
+    if card.done && !plain && !is_gallery {
         if matches!(kind, "chart" | "stats" | "table")
             && !card.rows.is_empty()
             && card.rows.len() <= 256
@@ -636,18 +847,16 @@ pub(super) fn render(
     ) && (!card.rows.is_empty() || block.is_image_compare())
     {
         info::render(card, id, view.width, ctx, cx)
-    } else if matches!(kind, "links" | "files" | "gallery") {
-        let pictures = block
-            .gallery
-            .and_then(|i| galleries.get(i))
-            .map(|g| g.pictures.as_slice())
-            .unwrap_or_default();
-        content::references(card, &view, ctx, node, pictures, cx)
+    } else if kind == "gallery" {
+        gallery::render(card, &view, ctx, node, view.state.expanded, cx)
+    } else if matches!(kind, "links" | "files") {
+        content::references(card, &view, cx)
     } else {
         content::table(card, &view, cx)
     };
     panel = panel.child(body);
     if !plain
+        && !is_gallery
         && view.state.expanded
         && !view.state.table
         && kind != "table"
@@ -671,8 +880,14 @@ pub(super) fn render(
     if !card.option("note").is_empty() {
         panel = panel.child(
             div()
-                .text_color(t.c("text-secondary"))
-                .child(card.option("note").to_owned()),
+                .text_size(px(if is_gallery { 12.0 * scale } else { t.ui }))
+                .line_height(px(if is_gallery { 18.0 * scale } else { t.ui + 7. }))
+                .text_color(t.c(if is_gallery {
+                    "text-tertiary"
+                } else {
+                    "text-secondary"
+                }))
+                .child(info::inline(card.option("note"), t)),
         );
     }
     panel
