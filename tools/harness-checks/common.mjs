@@ -5,8 +5,21 @@ import { execFile, spawn } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { loadKettu } from './kettu.mjs'
 
-const run = promisify(execFile)
+const exec = promisify(execFile)
+
+async function run(file, args, options) {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(file)) return exec(file, args, options)
+  // npm.cmd needs cmd.exe, but an unquoted npm range can redirect output or run a pipeline.
+  const { spawnWords } = await loadKettu()
+  const command = spawnWords(file, args, true)
+  return exec(command.file, command.args, {
+    ...options,
+    windowsVerbatimArguments: command.windowsVerbatimArguments,
+    windowsHide: true,
+  })
+}
 
 /** How much of a check's log its result keeps, from the end. */
 export const LOG_BYTES = 4096
@@ -101,10 +114,11 @@ export async function runProgram(file, args, { cwd, env, log, timeoutMs = 5 * 60
 /** What `npm view` prints as JSON, or null when the package or version does not exist. */
 export async function npmView(spec, fields) {
   try {
-    const { stdout } = await run('npm', ['view', spec, ...fields, '--json'], {
+    const { npm } = await loadKettu()
+    if (!npm) throw new Error('npm is not on PATH')
+    const { stdout } = await run(npm, ['view', spec, ...fields, '--json'], {
       timeout: 120_000,
       maxBuffer: 64 * 1024 * 1024,
-      shell: process.platform === 'win32',
     })
     return stdout.trim() ? JSON.parse(stdout) : null
   } catch (error) {

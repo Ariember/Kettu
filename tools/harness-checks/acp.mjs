@@ -22,8 +22,9 @@ export async function acpHandshake(file, args, { version, ctx, env }) {
       clientInfo: info,
       clientCapabilities: v1Capabilities,
     })
-    if (init.error) {
-      // Fall back to strict ACP v1 params for legacy agents that reject version 2 or extra fields.
+    if (init.error || ctx.kettu.echoesV2WithV1Fields(init.result)) {
+      // A v1-only adapter can reject the probe or echo its version with v1 fields.
+      ctx.log.add('Retrying initialize with strict ACP v1 parameters')
       init = await rpc.request('initialize', {
         protocolVersion: 1,
         clientCapabilities: v1Capabilities,
