@@ -143,6 +143,80 @@ export async function verifyLiveReview(
       ['skip', false],
     ],
   )
+  assert.deepEqual(projectMcpPending.projected.review.projectMcp, {
+    mode: 'settings',
+    decision: null,
+    files: ['.mcp.json', 'settings.json'],
+    items: [
+      { kind: 'server', name: 'internal-api', target: 'https://mcp.example.com/sse' },
+      { kind: 'server', name: 'local-cli', target: '<path>/mcp.exe --token [redacted]' },
+      { kind: 'env', name: 'GITHUB_TOKEN' },
+    ],
+  })
+
+  const projectMcpInstructions = register({
+    kind: 'project_mcp',
+    id: 'entry-pmcp-instructions',
+    files: ['AGENTS.md'],
+    servers: [],
+    items: [{ kind: 'setting', target: 'AGENTS.md' }],
+    instructions: true,
+    decision: null,
+    after: null,
+  })
+  assert.equal(projectMcpInstructions.projected.review.projectMcp?.mode, 'instructions')
+  assert.deepEqual(
+    projectMcpInstructions.projected.review.actions.map((a) => a.id),
+    ['use', 'skip'],
+  )
+
+  const projectMcpFolderTrust = register({
+    kind: 'project_mcp',
+    id: 'entry-pmcp-trust',
+    files: [],
+    servers: [],
+    items: [],
+    folderTrust: true,
+    decision: null,
+    after: null,
+  })
+  assert.equal(projectMcpFolderTrust.projected.review.unsupported, undefined)
+  assert.equal(projectMcpFolderTrust.projected.review.projectMcp?.mode, 'folder_trust')
+  assert.deepEqual(
+    projectMcpFolderTrust.projected.review.actions.map((a) => a.id),
+    ['use', 'skip'],
+  )
+
+  const projectMcpSettled = register({
+    kind: 'project_mcp',
+    id: 'entry-pmcp-settled',
+    files: ['AGENTS.md'],
+    servers: [],
+    items: [{ kind: 'setting', target: 'AGENTS.md' }],
+    decision: 'all',
+    device: { id: 'dev-1', name: 'iPad Pro' },
+    after: null,
+  })
+  assert.deepEqual(projectMcpSettled.projected.review.projectMcp, {
+    mode: 'settings',
+    decision: 'all',
+    files: ['AGENTS.md'],
+    items: [{ kind: 'setting', name: 'AGENTS.md' }],
+    deviceName: 'iPad Pro',
+  })
+
+  const projectMcpNotice = register({
+    kind: 'project_mcp',
+    id: 'entry-pmcp-notice',
+    files: ['.mcp.json'],
+    servers: [{ name: 'local', target: 'npx local-mcp' }],
+    notice: true,
+    decision: null,
+    after: null,
+  })
+  assert.equal(projectMcpNotice.projected.review.status, 'info')
+  assert.equal(projectMcpNotice.projected.review.projectMcp?.mode, 'notice')
+  assert.deepEqual(projectMcpNotice.projected.review.actions, [])
 
   // 3. Incomplete / overflowing scope must refuse grant actions while keeping safe decline.
   // Valid bodies up to MEMORY_BODY_CHARS (8,000) remain grantable; only >8,000 truncates.

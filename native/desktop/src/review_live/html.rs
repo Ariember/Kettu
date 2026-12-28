@@ -904,6 +904,7 @@ mod tests {
             work_elicitation: None,
             file_access: None,
             market_publish: None,
+            project_mcp: None,
         };
         (review, card)
     }

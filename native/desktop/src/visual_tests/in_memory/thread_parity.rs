@@ -233,3 +233,183 @@ fn background_ended_marker_renders_as_centered_separator_divider() {
         assert!(bounds("message-action-3-0").is_ok());
     }
 }
+
+#[test]
+fn project_mcp_renders_upstream_settled_and_pending_access_cards() {
+    for (zh, dark, width, height) in [(true, false, 960., 760.), (false, true, 960., 760.)] {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let settled_anchor = "1".repeat(64);
+        let pending_anchor = "2".repeat(64);
+        let trust_anchor = "3".repeat(64);
+        let notice_anchor = "4".repeat(64);
+        let settled_digest = "a".repeat(64);
+        let pending_digest = "b".repeat(64);
+        let trust_digest = "c".repeat(64);
+        let notice_digest = "d".repeat(64);
+        let (requests, _epoch) = connect(
+            &mut h,
+            json!([
+                {
+                    "kind": "tool",
+                    "anchor": settled_anchor,
+                    "title": "Project config approval",
+                    "body": "",
+                    "info": {
+                        "kind": "other",
+                        "status": "completed",
+                        "path": null,
+                        "changes": [],
+                        "review": {
+                            "kind": "project_mcp",
+                            "status": "applied",
+                            "digest": settled_digest,
+                            "risk": "info",
+                            "op": "project_config",
+                            "summary": "Decision: all",
+                            "rows": [],
+                            "actions": [],
+                            "projectMcp": {
+                                "mode": "settings",
+                                "decision": "all",
+                                "files": ["AGENTS.md"],
+                                "items": [{ "kind": "setting", "name": "AGENTS.md" }]
+                            }
+                        }
+                    }
+                },
+                {
+                    "kind": "tool",
+                    "anchor": pending_anchor,
+                    "title": "Project config approval",
+                    "body": "",
+                    "info": {
+                        "kind": "other",
+                        "status": "completed",
+                        "path": null,
+                        "changes": [],
+                        "review": {
+                            "kind": "project_mcp",
+                            "status": "pending",
+                            "digest": pending_digest,
+                            "risk": "high",
+                            "op": "project_config",
+                            "summary": "2 declared items",
+                            "rows": [],
+                            "actions": [
+                                { "id": "use", "style": "primary" },
+                                { "id": "all", "style": "danger" },
+                                { "id": "skip", "style": "secondary" }
+                            ],
+                            "projectMcp": {
+                                "mode": "settings",
+                                "decision": null,
+                                "files": [".mcp.json", "AGENTS.md"],
+                                "items": [
+                                    { "kind": "server", "name": "docs", "target": "npx docs-mcp" },
+                                    { "kind": "setting", "name": "AGENTS.md" }
+                                ]
+                            }
+                        }
+                    }
+                },
+                {
+                    "kind": "tool",
+                    "anchor": trust_anchor,
+                    "title": "Project config approval",
+                    "body": "",
+                    "info": {
+                        "kind": "other",
+                        "status": "completed",
+                        "path": null,
+                        "changes": [],
+                        "review": {
+                            "kind": "project_mcp",
+                            "status": "pending",
+                            "digest": trust_digest,
+                            "risk": "high",
+                            "op": "project_config",
+                            "summary": "1 declared item",
+                            "rows": [],
+                            "actions": [
+                                { "id": "use", "style": "primary" },
+                                { "id": "skip", "style": "secondary" }
+                            ],
+                            "projectMcp": {
+                                "mode": "instructions",
+                                "decision": null,
+                                "files": ["AGENTS.md"],
+                                "items": [{ "kind": "setting", "name": "AGENTS.md" }]
+                            }
+                        }
+                    }
+                },
+                {
+                    "kind": "tool",
+                    "anchor": notice_anchor,
+                    "title": "Project config approval",
+                    "body": "",
+                    "info": {
+                        "kind": "other",
+                        "status": "completed",
+                        "path": null,
+                        "changes": [],
+                        "review": {
+                            "kind": "project_mcp",
+                            "status": "info",
+                            "digest": notice_digest,
+                            "risk": "info",
+                            "op": "project_config",
+                            "summary": "Project config active in harness",
+                            "rows": [],
+                            "actions": [],
+                            "projectMcp": {
+                                "mode": "notice",
+                                "decision": null,
+                                "files": [".mcp.json"],
+                                "items": [{ "kind": "server", "name": "docs" }]
+                            }
+                        }
+                    }
+                }
+            ]),
+        );
+
+        let settled = bounds("access-settled-0").unwrap();
+        assert!(
+            settled.size.height <= px(64.),
+            "settled access card should fold into a compact single-row card, got {:?}",
+            settled.size.height
+        );
+        assert!(bounds("access-card-1").is_ok());
+        assert!(bounds("access-deny-1").is_ok());
+        assert!(bounds("access-allow-1").is_ok());
+        assert!(bounds("access-always-1").is_ok());
+        assert!(bounds("access-card-2").is_ok());
+        assert!(bounds("access-allow-2").is_ok());
+        assert!(bounds("access-deny-2").is_ok());
+        assert!(bounds("access-always-2").is_err());
+
+        let allow = bounds("access-allow-1").unwrap();
+        h.window.simulate_click(allow.center(), MouseButton::Left);
+        h.draw();
+        let decisions: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter_map(|line| match line.request {
+                Request::Service {
+                    service: "review",
+                    data,
+                    ..
+                } if data["action"] == "decide" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [json!({
+                "action": "decide",
+                "anchor": pending_anchor,
+                "digest": pending_digest,
+                "decision": "use"
+            })]
+        );
+    }
+}

@@ -2466,12 +2466,42 @@ impl Workbench {
                     *slot = None;
                 }
                 if let Some(review) = info.as_deref().and_then(|i| i.review.as_ref()) {
+                    let resolved_agent = session
+                        .live
+                        .checked
+                        .as_deref()
+                        .map(|a| a.name.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            self.live.as_ref().and_then(|live| {
+                                live.agents()
+                                    .iter()
+                                    .find(|a| a.id == session.live.agent_id)
+                                    .map(|a| a.name.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
+                        })
+                        .or_else(|| {
+                            self.live_settings
+                                .agents_overview
+                                .as_ref()
+                                .and_then(|overview| {
+                                    overview
+                                        .agents
+                                        .iter()
+                                        .find(|a| a.id == session.live.agent_id)
+                                        .map(|a| a.name.as_str())
+                                        .filter(|s| !s.is_empty())
+                                })
+                        });
+                    let folder = session.workspace_folder().unwrap_or(project);
                     crate::settings::themes::protected(|| {
                         render_review_message(
                             title,
                             review,
                             &self.live_review,
                             (review_anchor, review_ready),
+                            (agent_mark, resolved_agent, folder),
                             card,
                             cx,
                         )

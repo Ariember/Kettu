@@ -264,6 +264,24 @@ export interface WireMarketPublishConfig {
   maxNotesChars: number
 }
 
+export type WireProjectMcpItemKind =
+  'server' | 'hook' | 'plugin' | 'command' | 'env' | 'provider' | 'setting'
+
+export interface WireProjectMcpItem {
+  kind: WireProjectMcpItemKind
+  name: string
+  target?: string
+}
+
+export interface WireProjectMcpConfig {
+  mode: 'mcp' | 'settings' | 'instructions' | 'folder_trust' | 'notice'
+  decision: 'use' | 'all' | 'skip' | 'timeout' | null
+  files: string[]
+  items: WireProjectMcpItem[]
+  selfRun?: string[]
+  deviceName?: string
+}
+
 export type WireReviewKind =
   | 'genui'
   | 'decision'
@@ -370,6 +388,7 @@ export interface WireReview {
   workElicitation?: WireWorkElicitation
   fileAccess?: WireFileAccessConfig
   marketPublish?: WireMarketPublishConfig
+  projectMcp?: WireProjectMcpConfig
   preview?: string
   warning?: string
   actions: WireReviewAction[]
@@ -1192,25 +1211,23 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
   const items = Array.isArray(entry.items) ? entry.items : []
   const files = Array.isArray(entry.files) ? entry.files : []
   const rows: WireReviewRow[] = []
+  const sanitizedFiles = files
+    .slice(0, MAX_PROJECT_FILES)
+    .map((f) => safeRelativeFile(f))
+    .filter(Boolean)
 
-  if (files.length > 0) {
-    pushRow(
-      rows,
-      'Config files',
-      files
-        .slice(0, MAX_PROJECT_FILES)
-        .map((f) => safeRelativeFile(f))
-        .filter(Boolean)
-        .join(', '),
-      { mono: true },
-    )
+  if (sanitizedFiles.length > 0) {
+    pushRow(rows, 'Config files', sanitizedFiles.join(', '), { mono: true })
   }
 
   const totalCount = servers.length + items.length
   let incomplete =
     !entry.notice &&
-    (totalCount === 0 || totalCount > MAX_PROJECT_MCP_ITEMS || files.length > MAX_PROJECT_FILES)
+    ((!entry.folderTrust && totalCount === 0) ||
+      totalCount > MAX_PROJECT_MCP_ITEMS ||
+      files.length > MAX_PROJECT_FILES)
 
+  const structuredItems: WireProjectMcpItem[] = []
   for (const server of servers.slice(0, MAX_PROJECT_MCP_ITEMS)) {
     const name = sanitizeLine(server.name, MAX_LABEL_CHARS)
     const target = sanitizeCommandOrTarget(server.target)
@@ -1219,6 +1236,7 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
       continue
     }
     pushRow(rows, `MCP · ${name}`, target || name, { mono: true })
+    structuredItems.push({ kind: 'server', name, ...(target ? { target } : {}) })
   }
 
   const remaining = Math.max(0, MAX_PROJECT_MCP_ITEMS - servers.length)
@@ -1232,18 +1250,17 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
       continue
     }
     pushRow(rows, item.kind, target, { mono: true })
+    structuredItems.push({ kind: item.kind, name: target })
   }
 
-  if (entry.selfRun && entry.selfRun.length > 0) {
-    pushRow(
-      rows,
-      'Harness-managed',
-      entry.selfRun
-        .map((s) => sanitizeLine(s, 60))
-        .filter(Boolean)
-        .join(', '),
-    )
+  const sanitizedSelfRun = Array.isArray(entry.selfRun)
+    ? entry.selfRun.map((s) => sanitizeLine(s, 60)).filter(Boolean)
+    : []
+  if (sanitizedSelfRun.length > 0) {
+    pushRow(rows, 'Harness-managed', sanitizedSelfRun.join(', '))
   }
+
+  const deviceName = entry.device?.name ? sanitizeLine(entry.device.name, 80) : ''
 
   const pending = !entry.notice && entry.decision === null
   let status: WireReviewStatus = 'info'
@@ -1272,12 +1289,23 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
       unsupported = 'incomplete_scope'
     } else {
       actions.push({ id: 'use', style: 'primary' })
-      actions.push({ id: 'all', style: 'danger' })
+      if (!entry.folderTrust && !entry.instructions) {
+        actions.push({ id: 'all', style: 'danger' })
+      }
     }
     actions.push({ id: 'skip', style: 'secondary' })
   }
 
   const whole = entry.files !== undefined
+  const mode: WireProjectMcpConfig['mode'] = entry.notice
+    ? 'notice'
+    : entry.folderTrust
+      ? 'folder_trust'
+      : entry.instructions
+        ? 'instructions'
+        : whole
+          ? 'settings'
+          : 'mcp'
   const warning = pending
     ? whole
       ? 'Project settings and declared MCP servers run locally with your user permissions. "Allow all" trusts future changes in this folder.'
@@ -1288,12 +1316,24 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
     kind: entry.kind,
     id: entry.id,
     notice: entry.notice === true,
+    instructions: entry.instructions === true,
+    folderTrust: entry.folderTrust === true,
     decision: entry.decision,
+    deviceName: deviceName || null,
     files: entry.files ?? null,
     servers,
     items,
     selfRun: entry.selfRun ?? null,
   })
+
+  const projectMcp: WireProjectMcpConfig = {
+    mode,
+    decision: entry.decision,
+    files: sanitizedFiles,
+    items: structuredItems,
+    ...(sanitizedSelfRun.length > 0 ? { selfRun: sanitizedSelfRun } : {}),
+    ...(deviceName ? { deviceName } : {}),
+  }
 
   const review: WireReview = {
     kind: 'project_mcp',
@@ -1307,6 +1347,7 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
         ? `Decision: ${entry.decision}`
         : `${totalCount} declared item${totalCount === 1 ? '' : 's'}`,
     rows,
+    projectMcp,
     ...(warning ? { warning } : {}),
     actions,
     ...(unsupported ? { unsupported } : {}),

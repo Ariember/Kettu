@@ -21,7 +21,7 @@ use genui::{
     GenUiDraft, GenUiValue, collect_preview_state_map, collect_state_map, is_scope_active,
     is_submit_action_disabled,
 };
-pub(crate) use view::{RenderOpts, render_card};
+pub(crate) use view::{RenderOpts, error_text, render_card};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -500,6 +500,67 @@ pub(crate) struct MarketPublishConfig {
     pub max_notes_chars: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProjectMcpMode {
+    Mcp,
+    Settings,
+    Instructions,
+    FolderTrust,
+    Notice,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProjectMcpItemKind {
+    Server,
+    Hook,
+    Plugin,
+    Command,
+    Env,
+    Provider,
+    #[serde(other)]
+    Setting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProjectMcpAnswer {
+    Use,
+    All,
+    Skip,
+    Timeout,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectMcpItem {
+    pub kind: ProjectMcpItemKind,
+    pub name: String,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectMcpConfig {
+    pub mode: ProjectMcpMode,
+    #[serde(default)]
+    pub decision: Option<ProjectMcpAnswer>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<ProjectMcpItem>,
+    #[serde(default)]
+    pub self_run: Vec<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Review {
@@ -555,6 +616,8 @@ pub(crate) struct Review {
     pub file_access: Option<FileAccessConfig>,
     #[serde(default)]
     pub market_publish: Option<MarketPublishConfig>,
+    #[serde(default)]
+    pub project_mcp: Option<ProjectMcpConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -566,14 +629,14 @@ struct InFlight {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CardError {
+pub(crate) struct CardError {
     pub digest: String,
     pub code: String,
     pub decision: ReviewDecision,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AwaitingSync {
+pub(crate) struct AwaitingSync {
     pub digest: String,
     pub decision: ReviewDecision,
 }
@@ -1114,7 +1177,7 @@ impl State {
         }
     }
 
-    pub(super) fn is_in_flight(&self, row_id: usize, anchor: &str, digest: &str) -> bool {
+    pub(crate) fn is_in_flight(&self, row_id: usize, anchor: &str, digest: &str) -> bool {
         self.in_flight
             .values()
             .any(|item| item.row_id == row_id && item.anchor == anchor && item.digest == digest)
@@ -1124,7 +1187,7 @@ impl State {
                 .any(|item| item.row_id == row_id && item.anchor == anchor && item.digest == digest)
     }
 
-    pub(super) fn error_for(
+    pub(crate) fn error_for(
         &self,
         row_id: usize,
         anchor: &str,
@@ -1135,7 +1198,7 @@ impl State {
             .filter(|item| item.digest == digest)
     }
 
-    pub(super) fn awaiting_for(
+    pub(crate) fn awaiting_for(
         &self,
         row_id: usize,
         anchor: &str,

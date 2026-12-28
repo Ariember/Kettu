@@ -24,12 +24,14 @@ use super::{
     turn::Phase,
 };
 
+mod access;
 mod clamp;
 mod edit;
 mod git;
 pub(crate) mod hook_failure;
 mod permissions;
 pub(crate) mod plugin_slot;
+mod project_mcp;
 mod quote;
 mod subagent;
 use crate::host::review::{Outcome, Risk};
@@ -3283,6 +3285,16 @@ fn agent_display_name(agent_mark: &str) -> &'static str {
         "AntigravityMark" => "Google Antigravity",
         "DevinMark" => "Devin",
         "OpenCodeMark" => "OpenCode",
+        "DeepSeekMark" => "DeepSeek",
+        "GeminiMark" => "Gemini",
+        "ClineMark" => "Cline",
+        "PiMark" => "Pi",
+        "CursorMark" => "Cursor",
+        "CopilotMark" => "Copilot",
+        "KiloMark" => "Kilo",
+        "KimiMark" => "Kimi",
+        "QwenMark" => "Qwen",
+        "GooseMark" => "Goose",
         _ => "Agent",
     }
 }
@@ -3500,6 +3512,7 @@ pub(super) fn render_review_message(
     review: &crate::review_live::Review,
     state: &crate::review_live::State,
     live: (Option<&str>, bool),
+    session: (&'static str, Option<&str>, &str),
     card: CardContext<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -3507,6 +3520,22 @@ pub(super) fn render_review_message(
         && let Some(marker) = git::render(review, card, cx)
     {
         return marker;
+    }
+    if review.kind == crate::review_live::ReviewKind::ProjectMcp {
+        let (agent_mark, resolved_name, folder) = session;
+        let agent_name = resolved_name.unwrap_or_else(|| agent_display_name(agent_mark));
+        return project_mcp::render(
+            review,
+            state,
+            live,
+            project_mcp::SessionMeta {
+                agent_mark,
+                agent_name,
+                folder,
+            },
+            card,
+            cx,
+        );
     }
     let (anchor, live_ready) = live;
     crate::review_live::render_card(

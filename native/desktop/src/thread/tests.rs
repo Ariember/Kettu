@@ -1057,6 +1057,7 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
                 work_elicitation: None,
                 file_access: None,
                 market_publish: None,
+                project_mcp: None,
             }),
             ..Default::default()
         })),

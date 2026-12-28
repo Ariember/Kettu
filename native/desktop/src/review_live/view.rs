@@ -391,7 +391,7 @@ fn dynamic_action_label(
     action_label(review, decision, t).to_owned()
 }
 
-fn error_text(code: &str, t: Theme) -> &'static str {
+pub(crate) fn error_text(code: &str, t: Theme) -> &'static str {
     match code {
         "permission_already_answered" => {
             t.tr("Already answered elsewhere.", "该请求已在别处处理。")
