@@ -1,6 +1,7 @@
 mod cards;
 pub(super) mod components;
 mod home;
+mod installed;
 pub(super) mod live;
 pub(super) mod rail;
 
@@ -11,18 +12,16 @@ use gpui::{
 
 use self::cards::{MarketEntryView, card_columns, card_grid, render_entry_card};
 use self::components::{
-    KindOverviewStatusTone, infer_mcp_category, infer_skill_scenario, render_discover_section_head,
-    render_filter_chip, render_icon_refresh_button, render_import_overview_card,
-    render_kind_overview_card, render_market_page_head, render_needs_inbox_button,
-    render_needs_inbox_drawer, render_overview_cards_grid, render_sort_trigger,
+    infer_mcp_category, infer_skill_scenario, render_discover_section_head, render_filter_chip,
+    render_icon_refresh_button, render_market_page_head, render_needs_inbox_drawer,
+    render_sort_trigger,
 };
 use self::rail::{AddMenuAction, MarketLayout, RailNavTarget, render_add_menu_popover};
 use crate::Workbench;
 use crate::catalog::data::{MarketItem, MarketKind, TileBrand};
 use crate::catalog::widgets::{
-    BtnSize, BtnVariant, PillTone, agent_display_name, button_base, card_surface,
-    catalog_card_shadow, item_tile, item_tile_sized, kettu_input, status_pill, text_medium,
-    toggle_switch, ui_medium,
+    BtnSize, BtnVariant, button_base, card_surface, catalog_card_shadow, item_tile_sized,
+    kettu_input, text_medium, ui_medium,
 };
 use crate::catalog::{
     InstalledFilter, MarketKindFilter, MarketSort, MarketSpace, MarketSubView, McpCategory,
@@ -283,8 +282,9 @@ impl Workbench {
                 self.catalog.market_space = MarketSpace::Updates;
             }
             RailNavTarget::Builtin => {
-                self.catalog.market_view = MarketSubView::BuiltinKettu;
+                self.catalog.market_view = MarketSubView::Directory;
                 self.catalog.market_space = MarketSpace::Installed;
+                self.catalog.installed_filter = InstalledFilter::Builtin;
             }
             RailNavTarget::Publish => {
                 self.catalog.market_view = MarketSubView::Directory;
@@ -407,33 +407,6 @@ impl Workbench {
         }
     }
 
-    fn market_library_links(&self, updates: usize, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        row().flex_wrap().gap(px(8.)).children(
-            [RailNavTarget::Updates, RailNavTarget::Builtin]
-                .into_iter()
-                .map(|target| {
-                    let label = target.label(t);
-                    let label = if target == RailNavTarget::Updates && updates > 0 {
-                        SharedString::from(format!("{label} ({updates})"))
-                    } else {
-                        SharedString::from(label)
-                    };
-                    button_base(
-                        target.element_id("installed"),
-                        label,
-                        Some(target.icon_name()),
-                        BtnVariant::Secondary,
-                        BtnSize::Sm,
-                        t,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_market_section(target, window, cx)
-                    }))
-                }),
-        )
-    }
-
     pub(super) fn market_breadcrumb(
         &self,
         id: &'static str,
@@ -545,10 +518,14 @@ impl Workbench {
                     if this.catalog.add_menu_open
                         || this.catalog.sort_menu_open
                         || this.live_market.sort_menu_open
+                        || this.catalog.builtin_preset_menu_open
+                        || this.live_market.builtin_preset_menu_open
                     {
                         this.catalog.add_menu_open = false;
                         this.catalog.sort_menu_open = false;
                         this.live_market.sort_menu_open = false;
+                        this.catalog.builtin_preset_menu_open = false;
+                        this.live_market.builtin_preset_menu_open = false;
                         cx.notify();
                     }
                 }),
@@ -648,9 +625,10 @@ impl Workbench {
         } else {
             match space {
                 MarketSpace::Discover => self.render_discover_space(col_w, window, cx),
-                MarketSpace::Installed => self.render_installed_space(col_w, cx),
+                MarketSpace::Installed | MarketSpace::Builtin => {
+                    self.render_demo_installed_view(cx)
+                }
                 MarketSpace::Updates => self.render_demo_updates_space(cx),
-                MarketSpace::Builtin => self.render_discover_space(col_w, window, cx),
                 MarketSpace::You => self.render_account_space(cx),
             }
         };
@@ -1353,458 +1331,6 @@ impl Workbench {
                     .text_color(t.c("text-secondary"))
                     .child(body),
             )
-    }
-
-    fn render_installed_space(&mut self, col_w: f32, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let filter = self.catalog.installed_filter;
-
-        let installed_items: Vec<&MarketItem> = if self.demo {
-            self.catalog
-                .market_items
-                .iter()
-                .filter(|it| it.installed)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let plugins_cnt = installed_items
-            .iter()
-            .filter(|it| it.kind == MarketKind::Plugin)
-            .count();
-        let mcp_cnt = installed_items
-            .iter()
-            .filter(|it| it.kind == MarketKind::Mcp)
-            .count();
-        let skills_cnt = installed_items
-            .iter()
-            .filter(|it| it.kind == MarketKind::Skill)
-            .count();
-        let wf_cnt = installed_items
-            .iter()
-            .filter(|it| it.kind == MarketKind::Workflow)
-            .count();
-        let total_cnt = plugins_cnt + mcp_cnt + skills_cnt + wf_cnt;
-
-        let subtitle = if t.zh {
-            format!("这台电脑上共 {total_cnt} 项 · 刚刚检查过")
-        } else {
-            format!("{total_cnt} installed on this computer · Checked just now")
-        };
-
-        let head_end = row()
-            .gap(px(6.))
-            .child(render_needs_inbox_button(
-                "demo-inst-inbox-btn",
-                0,
-                self.catalog.inbox_drawer_open,
-                t,
-                |this, cx| {
-                    this.catalog.inbox_drawer_open = !this.catalog.inbox_drawer_open;
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(render_icon_refresh_button(
-                "demo-inst-refresh-btn",
-                false,
-                t,
-                |this, cx| {
-                    this.notice(
-                        this.theme
-                            .tr("Checked installed extensions.", "已检查已安装扩展状态。"),
-                        cx,
-                    );
-                },
-                cx,
-            ))
-            .into_any_element();
-
-        let count_for = |f: InstalledFilter| -> Option<usize> {
-            match f {
-                InstalledFilter::All => None,
-                InstalledFilter::Plugins => Some(plugins_cnt),
-                InstalledFilter::Mcp => Some(mcp_cnt),
-                InstalledFilter::Skills => Some(skills_cnt),
-                InstalledFilter::Workflows => Some(wf_cnt),
-            }
-        };
-
-        let tabs_row = row().flex_wrap().gap(px(2.)).mt(px(18.)).children(
-            InstalledFilter::ALL.into_iter().map(|f| {
-                let active = filter == f;
-                let lbl = f.label(t);
-                row()
-                    .id(("demo-inst-tab", f as usize))
-                    .role(gpui::Role::Tab)
-                    .aria_label(lbl)
-                    .h(px(30.))
-                    .px(px(11.))
-                    .gap(px(6.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .when(active, |el| {
-                        el.bg(t.c("shell-select"))
-                            .text_color(t.c("fill-ink"))
-                            .font_weight(text_medium(lbl))
-                    })
-                    .when(!active, |el| {
-                        el.text_color(t.c("text-secondary"))
-                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("fill-ink")))
-                    })
-                    .text_size(px(t.ui))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.catalog.installed_filter = f;
-                        cx.notify();
-                    }))
-                    .child(lbl)
-                    .when_some(count_for(f), |el, n| {
-                        el.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(if active {
-                                    t.c("shell-muted")
-                                } else {
-                                    t.c("shell-faint")
-                                })
-                                .child(n.to_string()),
-                        )
-                    })
-            }),
-        );
-
-        let body = col()
-            .w_full()
-            .child(render_market_page_head(
-                t.tr("Installed", "已安装"),
-                Some(SharedString::from(subtitle)),
-                Some(head_end),
-                t,
-            ))
-            .child(tabs_row)
-            .when(filter == InstalledFilter::All, |el| {
-                el.child(self.market_library_links(0, cx).mt(px(12.)))
-            });
-
-        // Overview tab (`概览`): 3-column By kind cards + dashed import card
-        if filter == InstalledFilter::All {
-            let make_stack = |kind: MarketKind| -> (Vec<AnyElement>, usize, usize) {
-                let list: Vec<&MarketItem> = installed_items
-                    .iter()
-                    .copied()
-                    .filter(|it| it.kind == kind)
-                    .collect();
-                let on = list.iter().filter(|it| it.enabled).count();
-                let tiles = list
-                    .iter()
-                    .take(5)
-                    .map(|it| item_tile_sized(it.tile, 30., t).into_any_element())
-                    .collect();
-                (tiles, list.len().saturating_sub(5), on)
-            };
-
-            let status_for = |total: usize, on: usize| -> (SharedString, KindOverviewStatusTone) {
-                if total == 0 {
-                    (
-                        SharedString::from(t.tr("None installed", "尚未安装")),
-                        KindOverviewStatusTone::Muted,
-                    )
-                } else if on == 0 {
-                    (
-                        SharedString::from(t.tr("All off", "全部关闭")),
-                        KindOverviewStatusTone::Muted,
-                    )
-                } else if on == total {
-                    (
-                        SharedString::from(t.tr("All on", "均已开启")),
-                        KindOverviewStatusTone::Ok,
-                    )
-                } else {
-                    (
-                        SharedString::from(if t.zh {
-                            format!("{on} 项已开启")
-                        } else {
-                            format!("{on} on")
-                        }),
-                        KindOverviewStatusTone::Ok,
-                    )
-                }
-            };
-
-            let (p_tiles, p_more, p_on) = make_stack(MarketKind::Plugin);
-            let (p_st, p_tone) = status_for(plugins_cnt, p_on);
-            let plugins_card = render_kind_overview_card(
-                "demo-ov-plugins",
-                "PuzzleIcon",
-                t.tr("Plugins", "插件"),
-                plugins_cnt,
-                p_tiles,
-                p_more,
-                p_st,
-                p_tone,
-                t,
-                |this, cx| {
-                    this.catalog.installed_filter = InstalledFilter::Plugins;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element();
-
-            let (m_tiles, m_more, m_on) = make_stack(MarketKind::Mcp);
-            let (m_st, m_tone) = status_for(mcp_cnt, m_on);
-            let mcp_card = render_kind_overview_card(
-                "demo-ov-mcp",
-                "PlugSocketIcon",
-                t.tr("MCP servers", "MCP 服务器"),
-                mcp_cnt,
-                m_tiles,
-                m_more,
-                m_st,
-                m_tone,
-                t,
-                |this, cx| {
-                    this.catalog.installed_filter = InstalledFilter::Mcp;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element();
-
-            let (s_tiles, s_more, s_on) = make_stack(MarketKind::Skill);
-            let (s_st, s_tone) = status_for(skills_cnt, s_on);
-            let skills_card = render_kind_overview_card(
-                "demo-ov-skills",
-                "SparklesIcon",
-                t.tr("Skills", "技能"),
-                skills_cnt,
-                s_tiles,
-                s_more,
-                s_st,
-                s_tone,
-                t,
-                |this, cx| {
-                    this.catalog.installed_filter = InstalledFilter::Skills;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element();
-
-            let (w_tiles, w_more, w_on) = make_stack(MarketKind::Workflow);
-            let (w_st, w_tone) = status_for(wf_cnt, w_on);
-            let wf_card = render_kind_overview_card(
-                "demo-ov-wf",
-                "WorkflowSquare03Icon",
-                t.tr("Workflows", "工作流"),
-                wf_cnt,
-                w_tiles,
-                w_more,
-                w_st,
-                w_tone,
-                t,
-                |this, cx| {
-                    this.catalog.installed_filter = InstalledFilter::Workflows;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element();
-
-            let import_card = render_import_overview_card(
-                "demo-ov-import",
-                if self.demo { 3 } else { 0 },
-                &["ClaudeMark", "CodexMark"],
-                SharedString::from(t.tr(
-                    "Found in Claude Code and Codex.",
-                    "发现于 Claude Code 和 Codex。",
-                )),
-                t,
-                |this, cx| {
-                    this.notice(
-                        this.theme.tr(
-                            "Connect a local host to import agent configurations.",
-                            "连接本机服务后即可导入智能体已有配置。",
-                        ),
-                        cx,
-                    );
-                },
-                cx,
-            )
-            .into_any_element();
-
-            return body.child(
-                col()
-                    .w_full()
-                    .mt(px(22.))
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("fill-ink"))
-                            .child(t.tr("By kind", "按类型")),
-                    )
-                    .child(render_overview_cards_grid(
-                        vec![plugins_card, mcp_card, skills_card, wf_card, import_card],
-                        col_w,
-                    )),
-            );
-        }
-
-        // Individual installed kind subtab
-        let matching: Vec<&MarketItem> = installed_items
-            .into_iter()
-            .filter(|it| filter.matches(it.kind))
-            .collect();
-
-        if matching.is_empty() {
-            return body.child(
-                card_surface(t)
-                    .mt(px(18.))
-                    .items_center()
-                    .py(px(36.))
-                    .px(px(24.))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("fill-ink"))
-                            .child(t.tr("Nothing installed here yet", "此分类下尚未安装")),
-                    )
-                    .child(
-                        button_base(
-                            "demo-inst-browse",
-                            t.tr("Browse Discover", "浏览发现页"),
-                            None,
-                            BtnVariant::Primary,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.catalog.market_space = MarketSpace::Discover;
-                            this.catalog.discover_kind = MarketKindFilter::All;
-                            cx.notify();
-                        })),
-                    ),
-            );
-        }
-
-        body.child(
-            div().w_full().mt(px(18.)).child(
-                card_surface(t).overflow_hidden().children(
-                    matching
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, it)| self.render_installed_row(it, idx > 0, cx)),
-                ),
-            ),
-        )
-    }
-
-    fn render_installed_row(
-        &self,
-        item: &MarketItem,
-        has_top_border: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Stateful<Div> {
-        let t = self.theme;
-        let item_id = item.id;
-        let open_id = item.id.to_owned();
-        let enabled = item.enabled;
-        let agents_text = if item.agents.is_empty() {
-            t.tr("All agents", "所有智能体").to_owned()
-        } else {
-            item.agents
-                .iter()
-                .map(|m| agent_display_name(m))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-
-        row()
-            .id(SharedString::from(format!("demo-inst-row-{}", item.id)))
-            .role(gpui::Role::Button)
-            .aria_label(item.name(t))
-            .w_full()
-            .min_h(px(60.))
-            .px(px(14.))
-            .py(px(10.))
-            .gap(px(12.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .when(has_top_border, |el| {
-                el.border_t_1().border_color(t.c("border-subtle"))
-            })
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.catalog.market_view = MarketSubView::ItemDetail(open_id.clone());
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .when(!enabled, |el| el.opacity(0.55))
-                    .child(item_tile(item.tile, false, t)),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .when(!enabled, |el| el.opacity(0.65))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.5))
-                                    .font_weight(text_medium(item.name(t)))
-                                    .text_color(t.c("fill-ink"))
-                                    .child(item.name(t)),
-                            )
-                            .when(!item.version.is_empty(), |el| {
-                                el.child(status_pill(
-                                    t,
-                                    format!("v{}", item.version),
-                                    PillTone::Neutral,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(t.c("shell-muted"))
-                            .child(format!("{} · {}", item.publisher, agents_text)),
-                    ),
-            )
-            .child(
-                toggle_switch(
-                    SharedString::from(format!("demo-inst-sw-{}", item.id)),
-                    enabled,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(it) = this
-                        .catalog
-                        .market_items
-                        .iter_mut()
-                        .find(|x| x.id == item_id)
-                    {
-                        it.enabled = !it.enabled;
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(icon("ArrowRight01Icon", 15., t.c("shell-faint")))
     }
 
     fn render_demo_updates_space(&self, cx: &mut gpui::Context<Self>) -> Div {

@@ -3,8 +3,9 @@
 // remote/slow sources (catalog, skills, ownPlugins, community) asynchronously per source
 // without blocking local management, search, or shutdown.
 import { createRedactor } from '@shared/log/redact'
-import type { HostEvent, McpStatus, McpToolSummary } from '@shared/agent-host'
+import type { AgentStatus, HostEvent, McpStatus, McpToolSummary } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
+import { isKettuBuiltinGroup } from '@shared/kettu-builtin'
 import {
   communityAbout,
   communityDescription,
@@ -348,7 +349,7 @@ type ParsedRequest =
   | { action: 'addMcp'; handle: string }
   | { action: 'manageMcp'; handle: string; operation: McpManageOperation }
   | { action: 'manualMcp' }
-  | { action: 'mcpDiscoveryNotice' | 'externalMcpStatus' | 'rotateExternalToken' }
+  | { action: 'mcpDiscoveryNotice' | 'externalMcpStatus' | 'rotateExternalToken' | 'builtinAgents' }
   | { action: 'dismissMcpNotice'; id: string }
   | { action: 'updateExternalMcp'; patch: ExternalMcpPatch }
   | { action: 'updateCliAgents'; patch: CliAgentsPatch }
@@ -506,6 +507,17 @@ export interface WireBuiltinMcpTool {
   off: boolean
   readOnly: boolean
   locked: boolean
+  bytes: number
+  alwaysLoad: boolean
+  core: boolean
+}
+
+export interface WireBuiltinMcpAgent {
+  id: string
+  name: string
+  runs: boolean
+  active: boolean | null
+  mcpHttp: boolean
 }
 
 export interface WireBuiltinMcpPlace {
@@ -524,6 +536,9 @@ export interface WireBuiltinMcp {
   tools: WireBuiltinMcpTool[]
   places: WireBuiltinMcpPlace[]
   externalEnabled: boolean
+  disabledGroups: string[]
+  disabledTools: string[]
+  offAgents: string[]
 }
 
 export interface WireMcpAgentCost {
@@ -1154,15 +1169,26 @@ function projectBuiltinTool(tool: McpToolSummary): WireBuiltinMcpTool | null {
     off: tool.off === true,
     readOnly: tool.readOnly === true,
     locked: tool.locked === true,
+    bytes: nonNegInt(tool.bytes),
+    alwaysLoad: tool.alwaysLoad === true,
+    core: tool.core === true,
   }
 }
 
-function projectBuiltinMcp(status: McpStatus | null): WireBuiltinMcp | null {
+interface BuiltinKettuSettingsSlice {
+  disabledGroups?: readonly string[]
+  disabledTools?: readonly string[]
+  off?: readonly string[]
+}
+
+function projectBuiltinMcp(
+  status: McpStatus | null,
+  kettu?: BuiltinKettuSettingsSlice | null,
+): WireBuiltinMcp | null {
   if (!status || !Array.isArray(status.servers)) return null
   const server = status.servers.find((s) => s.builtIn) ?? status.servers[0]
   if (!server) return null
   const tools = (Array.isArray(server.tools) ? server.tools : [])
-
     .map(projectBuiltinTool)
     .filter((tool): tool is WireBuiltinMcpTool => tool !== null)
   const places: WireBuiltinMcpPlace[] = (Array.isArray(status.places) ? status.places : [])
@@ -1172,6 +1198,17 @@ function projectBuiltinMcp(status: McpStatus | null): WireBuiltinMcp | null {
       exists: place.exists === true,
       listCommand: safeTokenLabel(place.listCommand, 32),
     }))
+  const disabledGroups = Array.isArray(kettu?.disabledGroups)
+    ? kettu.disabledGroups.filter((g): g is string => isKettuBuiltinGroup(g))
+    : []
+  const disabledTools = Array.isArray(kettu?.disabledTools)
+    ? kettu.disabledTools
+        .map((name) => safeTokenLabel(name, 80))
+        .filter((name): name is string => name !== null)
+    : []
+  const offAgents = Array.isArray(kettu?.off)
+    ? kettu.off.filter((id): id is string => isRealAgent(id))
+    : []
   return {
     name: safeTokenLabel(server.name, 40) ?? 'kettu',
     title: sanitizeText(server.title, 80) || 'Kettu',
@@ -1182,6 +1219,32 @@ function projectBuiltinMcp(status: McpStatus | null): WireBuiltinMcp | null {
     tools,
     places,
     externalEnabled: status.external?.enabled === true,
+    disabledGroups,
+    disabledTools,
+    offAgents,
+  }
+}
+
+function projectBuiltinAgent(status: AgentStatus): WireBuiltinMcpAgent | null {
+  if (
+    !status ||
+    !isRealAgent(status.id) ||
+    status.registered === false ||
+    status.disabled ||
+    status.hidden ||
+    status.uninstalled
+  ) {
+    return null
+  }
+  const notInstalled =
+    status.state === 'not-installed' || (status.package && !status.package.installed)
+  if (notInstalled) return null
+  return {
+    id: status.id,
+    name: sanitizeText(status.name, 80) || status.id,
+    runs: status.kettuServer?.runs !== false,
+    active: typeof status.kettuServer?.active === 'boolean' ? status.kettuServer.active : null,
+    mcpHttp: status.capabilities?.mcpHttp !== false,
   }
 }
 
@@ -1409,7 +1472,7 @@ export class MarketService {
         nonNegInt,
         projectMcpStatus,
         projectMcpTool,
-        projectBuiltinMcp,
+        projectBuiltinMcp: (status) => this.projectBuiltinWithLocalSettings(status),
         emitOAuth: (serverId, connectionState, oauth) => {
           if (!this.closing) {
             this.ctx.emit(0, { event: 'mcpOAuth', serverId, connectionState, oauth })
@@ -1831,7 +1894,8 @@ export class MarketService {
     if (
       action === 'mcpDiscoveryNotice' ||
       action === 'externalMcpStatus' ||
-      action === 'rotateExternalToken'
+      action === 'rotateExternalToken' ||
+      action === 'builtinAgents'
     ) {
       if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
       return { action }
@@ -2056,12 +2120,47 @@ export class MarketService {
         ownHasError: this.ownPluginsData.ownHasError,
       },
       mcp: {
-        builtin: projectBuiltinMcp(mcpStatusS.value),
+        builtin: projectBuiltinMcp(mcpStatusS.value, await this.readKettuSettingsSlice()),
         servers: mcpServers,
         hasError: !mcpStatusS.ok,
         insightHasError: !mcpInsightS.ok,
       },
     }
+  }
+
+  private projectBuiltinWithLocalSettings(status: McpStatus | null): WireBuiltinMcp | null {
+    return projectBuiltinMcp(status, this.settings?.snapshot().mcp?.kettu ?? null)
+  }
+
+  private async readKettuSettingsSlice(): Promise<BuiltinKettuSettingsSlice | null> {
+    if (this.settings) return this.settings.snapshot().mcp?.kettu ?? null
+    if (this.remoteAdmin) {
+      try {
+        const part = await this.remoteAdmin.getSettings()
+        return part?.mcp?.kettu ?? null
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+
+  private async loadBuiltinAgents(): Promise<{
+    action: 'builtinAgents'
+    agents: WireBuiltinMcpAgent[]
+    offAgents: string[]
+  }> {
+    const [listRes, kettu] = await Promise.all([
+      this.ctx.port.request('agents.list', undefined).catch(() => []),
+      this.readKettuSettingsSlice(),
+    ])
+    const agents = (Array.isArray(listRes) ? listRes : [])
+      .map(projectBuiltinAgent)
+      .filter((item): item is WireBuiltinMcpAgent => item !== null)
+    const offAgents = Array.isArray(kettu?.off)
+      ? kettu.off.filter((id): id is string => isRealAgent(id))
+      : []
+    return { action: 'builtinAgents', agents, offAgents }
   }
 
   /**
@@ -2323,8 +2422,11 @@ export class MarketService {
     const locale = this.ctx.locale()
 
     if (kind === 'builtin-kettu') {
-      const status = await this.ctx.port.request('mcp.status', undefined)
-      const builtin = projectBuiltinMcp(status)
+      const [status, kettu] = await Promise.all([
+        this.ctx.port.request('mcp.status', undefined),
+        this.readKettuSettingsSlice(),
+      ])
+      const builtin = projectBuiltinMcp(status, kettu)
       if (!builtin) {
         return { action: 'detail', kind, id, missing: true, detail: null }
       }
@@ -2721,6 +2823,8 @@ export class MarketService {
           return await this.mcpLifecycle.dismissMcpNotice(req.id)
         case 'externalMcpStatus':
           return await this.mcpLifecycle.loadExternalMcpStatus()
+        case 'builtinAgents':
+          return await this.loadBuiltinAgents()
         case 'rotateExternalToken':
           return await this.mcpLifecycle.rotateExternalToken()
         case 'retryBuiltinMcp':

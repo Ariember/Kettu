@@ -208,7 +208,10 @@ impl Workbench {
             )
     }
 
-    pub(super) fn render_live_manual_mcp_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub(in crate::catalog::market) fn render_live_manual_mcp_panel(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let input = self.live_market.manual_mcp.paste_input.clone();
         self.render_live_manual_mcp_panel_inner(input.as_ref(), cx)
     }

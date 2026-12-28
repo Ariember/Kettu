@@ -459,6 +459,9 @@ export async function verifyLiveMarket(MarketService) {
             off: false,
             readOnly: false,
             locked: false,
+            bytes: 1200,
+            alwaysLoad: true,
+            core: false,
           },
           {
             name: 'read_kettu_guide',
@@ -468,6 +471,9 @@ export async function verifyLiveMarket(MarketService) {
             off: false,
             readOnly: true,
             locked: true,
+            bytes: 400,
+            alwaysLoad: false,
+            core: true,
           },
         ],
       },
@@ -684,6 +690,23 @@ export async function verifyLiveMarket(MarketService) {
             return rawOwnPlugins
           case 'mcp.status':
             return rawMcpStatus
+          case 'agents.list':
+            return [
+              {
+                id: 'claude-code',
+                name: 'Claude Code',
+                state: 'ready',
+                kettuServer: { runs: true, active: true },
+                capabilities: { mcpHttp: true },
+              },
+              {
+                id: 'fake-agent',
+                name: 'Fake',
+                state: 'ready',
+                kettuServer: { runs: true, active: true },
+                capabilities: { mcpHttp: true },
+              },
+            ]
           case 'mcp.retry':
             return {
               ...rawMcpStatus,
@@ -1446,6 +1469,17 @@ export async function verifyLiveMarket(MarketService) {
   })
   assertNoCanaries(builtinDetail, 'builtin-kettu detail')
   assert.equal(builtinDetail.detail.builtin.tools.length, 2)
+  assert.equal(builtinDetail.detail.builtin.tools[0].bytes, 1200)
+  assert.equal(builtinDetail.detail.builtin.tools[0].alwaysLoad, true)
+  assert.equal(builtinDetail.detail.builtin.tools[0].core, false)
+  assert.equal(builtinDetail.detail.builtin.tools[1].core, true)
+
+  const builtinAgents = await service.handle(0, 180, { action: 'builtinAgents' })
+  assertNoCanaries(builtinAgents, 'builtinAgents')
+  assert.deepEqual(builtinAgents.agents, [
+    { id: 'claude-code', name: 'Claude Code', runs: true, active: true, mcpHttp: true },
+  ])
+  assert.deepEqual(builtinAgents.offAgents, [])
 
   const communityDetail = await service.handle(0, 19, {
     action: 'detail',

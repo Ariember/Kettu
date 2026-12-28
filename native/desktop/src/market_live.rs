@@ -419,6 +419,29 @@ pub(crate) struct LiveBuiltinMcpTool {
     pub(crate) read_only: bool,
     #[serde(default)]
     pub(crate) locked: bool,
+    #[serde(default)]
+    pub(crate) bytes: u64,
+    #[serde(default)]
+    pub(crate) always_load: bool,
+    #[serde(default)]
+    pub(crate) core: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveBuiltinMcpAgent {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default = "default_true_bool")]
+    pub(crate) runs: bool,
+    #[serde(default)]
+    pub(crate) active: Option<bool>,
+    #[serde(default = "default_true_bool")]
+    pub(crate) mcp_http: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -450,6 +473,12 @@ pub(crate) struct LiveBuiltinMcp {
     pub(crate) places: Vec<LiveBuiltinMcpPlace>,
     #[serde(default)]
     pub(crate) external_enabled: bool,
+    #[serde(default)]
+    pub(crate) disabled_groups: Vec<String>,
+    #[serde(default)]
+    pub(crate) disabled_tools: Vec<String>,
+    #[serde(default)]
+    pub(crate) off_agents: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1066,6 +1095,15 @@ struct RetryBuiltinMcpResponse {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BuiltinAgentsResponse {
+    #[serde(default)]
+    agents: Vec<LiveBuiltinMcpAgent>,
+    #[serde(default)]
+    off_agents: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ConnectMcpOAuthResponse {
     server_id: String,
     status: LiveMcpServerStatus,
@@ -1279,6 +1317,13 @@ pub(crate) struct State {
     mcp_reconnect_pending: HashMap<String, PendingSlot>,
     mcp_accept_pending: Option<PendingMcpAccept>,
     builtin_retry_pending: Option<PendingSlot>,
+    pub(crate) builtin_agents: Vec<LiveBuiltinMcpAgent>,
+    pub(crate) builtin_off_agents: Option<Vec<String>>,
+    pub(crate) builtin_agents_loaded: bool,
+    builtin_agents_pending: Option<PendingSlot>,
+    pub(crate) builtin_preset_menu_open: bool,
+    pub(crate) builtin_expanded_groups: BTreeSet<String>,
+    pub(crate) builtin_external_details_open: bool,
 
     pub(crate) mcp_oauth_states: HashMap<String, LiveMcpOAuthState>,
     pub(crate) mcp_oauth_disconnect_confirm: Option<String>,
@@ -1594,6 +1639,13 @@ impl State {
         self.mcp_oauth_disconnect_pending.clear();
         self.manual_mcp = ManualMcpState::default();
         self.builtin_retry_pending = None;
+        self.builtin_agents.clear();
+        self.builtin_off_agents = None;
+        self.builtin_agents_loaded = false;
+        self.builtin_agents_pending = None;
+        self.builtin_preset_menu_open = false;
+        self.builtin_expanded_groups.clear();
+        self.builtin_external_details_open = false;
         self.toggle_pending.clear();
     }
 
@@ -2416,6 +2468,24 @@ impl State {
                     ReceiveOutcome::McpActionFailed { code }
                 }
             };
+        }
+
+        if self
+            .builtin_agents_pending
+            .take_if(|p| p.id == id && p.token == token)
+            .is_some()
+        {
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            self.builtin_agents_loaded = true;
+            if let Ok(val) = result
+                && let Ok(resp) = serde_json::from_value::<BuiltinAgentsResponse>(val)
+            {
+                self.builtin_agents = resp.agents;
+                self.builtin_off_agents = Some(resp.off_agents);
+            }
+            return ReceiveOutcome::Updated;
         }
 
         if self
@@ -3443,6 +3513,30 @@ impl Workbench {
             cx,
         );
         cx.notify();
+    }
+
+    pub(crate) fn ensure_live_builtin_agents_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id)
+            || self.live_market.builtin_agents_loaded
+            || self.live_market.builtin_agents_pending.is_some()
+        {
+            return;
+        }
+        if let Some(token) =
+            self.send_service("market", id, json!({ "action": "builtinAgents" }), cx)
+        {
+            self.live_market.builtin_agents_pending = Some(PendingSlot { id, token });
+        }
+    }
+
+    pub(crate) fn refresh_live_builtin_agents(&mut self, cx: &mut Context<Self>) {
+        self.live_market.builtin_agents_loaded = false;
+        self.live_market.builtin_agents_pending = None;
+        self.ensure_live_builtin_agents_loaded(cx);
     }
 
     pub(crate) fn request_live_builtin_mcp_retry(&mut self, cx: &mut Context<Self>) {

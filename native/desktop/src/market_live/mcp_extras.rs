@@ -718,6 +718,299 @@ impl Workbench {
         )
     }
 
+    /// Renders the compact upstream `OtherAppsShelf` ("Other apps on this computer") tray for
+    /// Marketplace > Installed > Built in: two rows inside a quiet rounded tray
+    /// with inset divider, plus inline expandable details for external MCP connection
+    /// settings and CLI command examples.
+    pub(crate) fn render_other_apps_shelf(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self
+            .live_market
+            .mcp_extras
+            .bound_row
+            .is_some_and(|r| r != self.active)
+        {
+            self.live_market.mcp_extras.reset_for_row();
+        }
+        if !self.live_market.mcp_extras.external_loaded
+            && !self.live_market.mcp_extras.is_loading_external()
+            && self.live.is_some()
+            && self.services_ready()
+        {
+            self.refresh_external_mcp_status(cx);
+        }
+
+        let t = self.theme;
+        let scale = t.ui_scale();
+        let remote = self.is_remote_workspace();
+        let ext_enabled = self.live_market.mcp_extras.settings.enabled;
+        let ext_busy = self.live_market.mcp_extras.is_updating_external()
+            || self.live_market.mcp_extras.is_rotating();
+        let can_edit_ext = self.live_market.mcp_extras.can_edit;
+        let ext_error = self.live_market.mcp_extras.external_error.clone();
+        let details_open = self.live_market.builtin_external_details_open;
+        let copied_key = self.live_market.mcp_extras.copied_key;
+
+        let (cmd, args) = match self.live_market.mcp_extras.external.as_ref().and_then(|s| {
+            s.bridge_command
+                .as_deref()
+                .map(|c| (c, s.bridge_args.clone()))
+        }) {
+            Some((c, a)) => (c, a),
+            None => (
+                "kettu",
+                vec!["mcp".to_owned(), "connect".to_owned(), "kettu".to_owned()],
+            ),
+        };
+        let stdio_json = build_stdio_config_json(cmd, &args);
+
+        let cli_loaded = self.live_market.mcp_extras.external_loaded;
+        let cli_enabled = self.live_market.mcp_extras.cli_settings.enabled;
+        let cli_updating = self.live_market.mcp_extras.is_updating_cli();
+        let can_edit_cli = self.live_market.mcp_extras.can_edit_cli;
+        let cli_cmd = self.live_market.mcp_extras.cli.clone();
+        let cli_error = self.live_market.mcp_extras.cli_error.clone();
+        let cli_more_open = self.live_market.mcp_extras.cli_more_open;
+        let cli_disabled = !can_edit_cli || cli_updating || (cli_cmd.is_none() && !cli_enabled);
+
+        let ext_title = t.tr("Let other apps use these tools", "允许其他应用使用这些工具");
+        let ext_desc = t.tr(
+            "Claude Desktop, Cursor and other MCP clients could then drive your sessions and artifacts.",
+            "开启后，Claude Desktop、Cursor 等本机 MCP 客户端即可驱动你的会话与产物。",
+        );
+
+        let ext_row = row()
+            .w_full()
+            .min_h(px(40. * scale))
+            .px(px(14.))
+            .py(px(9.))
+            .gap(px(12.))
+            .child(row().flex_none().w(px(17.)).justify_center().child(icon(
+                "Share01Icon",
+                17.,
+                t.c("text-tertiary"),
+            )))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(13. * scale))
+                            .line_height(px(18. * scale))
+                            .font_weight(text_medium(ext_title))
+                            .text_color(t.c("text-primary"))
+                            .child(ext_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5 * scale))
+                            .line_height(px(17. * scale))
+                            .text_color(t.c("text-secondary"))
+                            .child(ext_desc),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(8.))
+                    .when(ext_enabled, |el| {
+                        el.child(
+                            button_base(
+                                "builtin-ext-mcp-details",
+                                t.tr("Connection details", "连接详情"),
+                                None,
+                                BtnVariant::Ghost,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_market.builtin_external_details_open =
+                                    !this.live_market.builtin_external_details_open;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            button_base(
+                                "builtin-ext-mcp-copy-json",
+                                if copied_key == Some("stdio-json") {
+                                    t.tr("Copied", "已复制")
+                                } else {
+                                    t.tr("Copy JSON", "复制 JSON 配置")
+                                },
+                                None,
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.copy_external_mcp_text(
+                                        "stdio-json",
+                                        stdio_json.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        toggle_switch("builtin-ext-mcp-switch", ext_enabled, t)
+                            .aria_label(ext_title)
+                            .when(!can_edit_ext || ext_busy, |s| {
+                                s.opacity(0.5).cursor_default()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if can_edit_ext
+                                    && !this.live_market.mcp_extras.is_updating_external()
+                                {
+                                    let mut patch = serde_json::Map::new();
+                                    patch.insert("enabled".into(), json!(!ext_enabled));
+                                    this.update_external_mcp(patch, cx);
+                                }
+                            })),
+                    ),
+            );
+
+        let mut tray = col()
+            .w_full()
+            .py(px(4.))
+            .rounded(px(14.))
+            .bg(t.c("bg-subtle").opacity(if t.dark { 0.62 } else { 0.72 }))
+            .child(ext_row);
+
+        if !remote {
+            let cli_title = t.tr("Command line", "命令行");
+            let cli_line: String = if let Some(err) = cli_error {
+                err
+            } else if cli_loaded && cli_cmd.is_none() {
+                t.tr(
+                    "This build of Kettu has no command line.",
+                    "这个版本的 Kettu 不带命令行。",
+                )
+                .to_owned()
+            } else {
+                t.tr(
+                    "Scripts and other tools on this computer could start sessions in your projects with a command.",
+                    "开启后，本机的脚本和其他工具可以用命令在你的项目里新建会话。",
+                )
+                .to_owned()
+            };
+
+            let cli_row = row()
+                .w_full()
+                .min_h(px(40. * scale))
+                .px(px(14.))
+                .py(px(9.))
+                .gap(px(12.))
+                .child(row().flex_none().w(px(17.)).justify_center().child(icon(
+                    "CommandLineIcon",
+                    17.,
+                    t.c("text-tertiary"),
+                )))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(13. * scale))
+                                .line_height(px(18. * scale))
+                                .font_weight(text_medium(cli_title))
+                                .text_color(t.c("text-primary"))
+                                .child(cli_title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5 * scale))
+                                .line_height(px(17. * scale))
+                                .text_color(t.c("text-secondary"))
+                                .child(cli_line),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_none()
+                        .gap(px(8.))
+                        .when(cli_enabled && cli_cmd.is_some(), |el| {
+                            el.child(
+                                button_base(
+                                    "builtin-cli-more",
+                                    t.tr("More commands", "更多命令"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.live_market.mcp_extras.cli_more_open =
+                                            !this.live_market.mcp_extras.cli_more_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            toggle_switch("builtin-cli-switch", cli_enabled, t)
+                                .aria_label(cli_title)
+                                .when(cli_disabled, |s| s.opacity(0.5).cursor_default())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !cli_disabled
+                                        && !this.live_market.mcp_extras.is_updating_cli()
+                                    {
+                                        this.update_cli_agents(!cli_enabled, cx);
+                                    }
+                                })),
+                        ),
+                );
+
+            tray = tray
+                .child(
+                    div()
+                        .ml(px(43.))
+                        .mr(px(14.))
+                        .h(px(1.))
+                        .bg(t.c("border-subtle")),
+                )
+                .child(cli_row);
+        }
+
+        let heading = t.tr("Other apps on this computer", "本机其他应用");
+        col()
+            .w_full()
+            .mt(px(34.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(16. * scale))
+                    .line_height(px(22. * scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("fill-ink"))
+                    .child(heading),
+            )
+            .child(tray)
+            .when_some(ext_error, |el, err| {
+                el.child(
+                    div()
+                        .text_size(px(12.5 * scale))
+                        .text_color(t.c("warning"))
+                        .child(err),
+                )
+            })
+            .when(ext_enabled && details_open, |el| {
+                el.child(self.render_external_mcp_section(window, cx))
+            })
+            .when(!remote && cli_enabled && cli_more_open, |el| {
+                el.children(self.render_command_line_section(window, cx))
+            })
+    }
+
     /// Renders the External Agents MCP section inside Built-in Kettu MCP detail,
     /// mirroring upstream `ExternalMcpSection`: master switch, HTTP endpoint switch,
     /// port editor, stdio/HTTP config copy, bearer token reveal/copy, and

@@ -5,8 +5,7 @@ use crate::{
     catalog::{
         data::TileBrand,
         widgets::{
-            BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, status_pill,
-            toggle_switch,
+            BtnSize, BtnVariant, PillTone, button_base, item_tile, status_pill, toggle_switch,
         },
     },
     market_live::{LiveBuiltinMcpTool, LiveBuiltinSkill, LiveDetailTarget, market_error_label},
@@ -145,7 +144,7 @@ impl Workbench {
     pub(crate) fn installed_workflow_count(&self) -> Option<usize> {
         self.installed_inventory().map(|i| i.workflows.len())
     }
-    fn can_edit_installed(&self) -> bool {
+    pub(crate) fn can_edit_installed(&self) -> bool {
         self.live.is_some()
             && self.services_ready()
             && self.page == Page::Marketplace
@@ -159,7 +158,7 @@ impl Workbench {
         }
         let builtin = matches!(
             payload["operation"].as_str(),
-            Some("preset" | "builtin" | "group" | "tool")
+            Some("preset" | "builtin" | "group" | "tool" | "agent")
         );
         let service = if builtin {
             payload["action"] = json!("editBuiltin");
@@ -174,6 +173,47 @@ impl Workbench {
             self.notice(market_error_label("request_failed", self.theme), cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn set_builtin_mcp_preset(&mut self, preset: &'static str, cx: &mut Context<Self>) {
+        self.send_installed_edit(json!({"operation":"preset","preset":preset}), cx);
+    }
+
+    pub(crate) fn toggle_builtin_mcp_group(
+        &mut self,
+        group: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_installed_edit(
+            json!({"operation":"group","group":group,"enabled":enabled}),
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_builtin_mcp_tool(
+        &mut self,
+        group: String,
+        name: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_installed_edit(
+            json!({"operation":"tool","group":group,"name":name,"enabled":enabled}),
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_builtin_mcp_agent(
+        &mut self,
+        agent_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_installed_edit(
+            json!({"operation":"agent","agentId":agent_id,"enabled":enabled}),
+            cx,
+        );
     }
 
     fn confirm_installed_edit(
@@ -266,6 +306,12 @@ impl Workbench {
         self.live_market.invalidate_installed();
         if self.page == Page::Marketplace && self.overlay.is_none() {
             self.ensure_live_market_loaded(cx);
+            if self.live_market.current_space() == crate::catalog::MarketSpace::Installed
+                && self.live_market.current_installed_filter()
+                    == crate::catalog::InstalledFilter::Builtin
+            {
+                self.refresh_live_builtin_agents(cx);
+            }
             if let Some(
                 target @ (LiveDetailTarget::BuiltinKettu | LiveDetailTarget::BuiltinSkill(_)),
             ) = self.live_market.active_detail.clone()
@@ -337,8 +383,15 @@ impl Workbench {
     }
 
     pub(crate) fn open_builtin_group(&mut self, group: &str, cx: &mut Context<Self>) {
-        self.open_live_market_detail(LiveDetailTarget::BuiltinKettu, cx);
+        self.live_market.active_detail = None;
+        self.live_market.space = Some(crate::catalog::MarketSpace::Installed);
+        self.live_market.installed_filter = Some(crate::catalog::InstalledFilter::Builtin);
+        self.live_market
+            .builtin_expanded_groups
+            .insert(group.to_owned());
         self.live_settings.system.installed.group = Some(group.to_owned());
+        self.ensure_live_builtin_agents_loaded(cx);
+        cx.notify();
     }
 
     pub(crate) fn builtin_group_switch(
@@ -411,6 +464,17 @@ impl Workbench {
     }
 
     pub(crate) fn managed_skill_rows(&self, query: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let group = self.managed_skill_list(query, cx)?;
+        let t = self.theme;
+        Some(
+            col()
+                .gap(px(10.))
+                .child(label(t, t.tr("Installed skills", "已安装技能")))
+                .child(group),
+        )
+    }
+
+    pub(crate) fn managed_skill_list(&self, query: &str, cx: &mut Context<Self>) -> Option<Div> {
         let rows = self
             .installed_inventory()?
             .skills
@@ -423,7 +487,13 @@ impl Workbench {
             return None;
         }
         let t = self.theme;
-        let mut group = card_surface(t).overflow_hidden();
+        let mut group = col()
+            .w_full()
+            .p(px(5.))
+            .rounded(px(14.))
+            .bg(t.c("bg-app"))
+            .border_1()
+            .border_color(t.c("border-subtle"));
         for (index, item) in rows.into_iter().enumerate() {
             let source = match item.source.as_str() {
                 "github" => "GitHub",
@@ -545,12 +615,7 @@ impl Workbench {
                     .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
             );
         }
-        Some(
-            col()
-                .gap(px(10.))
-                .child(label(t, t.tr("Installed skills", "已安装技能")))
-                .child(group),
-        )
+        Some(group)
     }
     fn workflow_update_control(
         &self,
@@ -624,7 +689,13 @@ impl Workbench {
             return None;
         }
         let t = self.theme;
-        let mut list = card_surface(t).overflow_hidden();
+        let mut list = col()
+            .w_full()
+            .p(px(5.))
+            .rounded(px(14.))
+            .bg(t.c("bg-app"))
+            .border_1()
+            .border_color(t.c("border-subtle"));
         for (index, item) in items.into_iter().enumerate() {
             let id = item.id.clone();
             let mut line = item_row(t, index)

@@ -2,6 +2,7 @@
 // and paired remote hosts (RemoteMarketAdmin). Preserves upstream host permission
 // boundaries by merging only the edited fields and applying presets directly without
 // extra confirmation prompts.
+import { isAgentId, type AgentId } from '@shared/agents'
 import {
   applyBuiltinPreset,
   isKettuBuiltinGroup,
@@ -56,7 +57,30 @@ export async function applyBuiltinEdit(
   store: BuiltinEditStore,
   data: Record<string, unknown>,
 ): Promise<{ changed: boolean }> {
-  const { operation, enabled, name, group, preset } = data
+  const { operation, enabled, name, group, preset, agentId } = data
+
+  if (operation === 'agent') {
+    exactKeys(data, ['agentId', 'enabled'])
+    if (typeof agentId !== 'string' || !isAgentId(agentId) || typeof enabled !== 'boolean') {
+      throw new PreviewError('invalid_request')
+    }
+    const target: AgentId = agentId
+    if (store.kind === 'local') {
+      const reviewed = await store.settings.readTrustedSnapshot()
+      await store.settings.mutate((current) => {
+        if (current.mcp !== reviewed.mcp) throw new PreviewError('conflict')
+        const prev = current.mcp.kettu.off ?? []
+        const next = enabled ? prev.filter((id) => id !== target) : uniqueStrings([...prev, target])
+        return mergeSettings(current, validateSettingsPatch({ mcp: { kettu: { off: next } } }))
+      })
+      return { changed: true }
+    }
+    const remoteCurrent = await store.remoteAdmin.getSettings()
+    const prev = remoteCurrent?.mcp?.kettu?.off ?? []
+    const next = enabled ? prev.filter((id) => id !== target) : uniqueStrings([...prev, target])
+    await store.remoteAdmin.updateSettings(validateSettingsPatch({ mcp: { kettu: { off: next } } }))
+    return { changed: true }
+  }
 
   if (operation === 'builtin') {
     exactKeys(data, ['name', 'enabled'])

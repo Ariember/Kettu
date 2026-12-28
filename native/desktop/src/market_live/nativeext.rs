@@ -472,7 +472,7 @@ struct ChangedEventPayload {
 #[derive(Default)]
 pub(crate) struct State {
     bound_row: Option<usize>,
-    pub(super) overview: Option<NativeExtOverview>,
+    pub(crate) overview: Option<NativeExtOverview>,
     pub(super) overview_error: Option<String>,
     pub(super) selected_plugin_id: Option<String>,
     pub(super) from_overview: bool,

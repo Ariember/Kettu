@@ -6,9 +6,7 @@ use gpui::{
 };
 
 use crate::catalog::data::TileBrand;
-use crate::catalog::widgets::{
-    BtnSize, BtnVariant, button_base, catalog_card_shadow, float_shadow, text_medium,
-};
+use crate::catalog::widgets::{float_shadow, text_medium};
 use crate::catalog::{MarketSort, McpCategory, SkillScenario};
 use crate::market_live::images::{ResolvedTileImage, render_market_tile_sized};
 use crate::ui::{Theme, col, icon, row};
@@ -575,12 +573,19 @@ pub(super) fn render_sort_trigger(
     anchor
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterChipDot {
+    Warn,
+    Update,
+}
+
 #[derive(IntoElement)]
 struct FilterLabel {
     id: SharedString,
     label: SharedString,
     count: Option<usize>,
     swatch: Option<Hsla>,
+    dot: Option<FilterChipDot>,
     selected: bool,
     theme: Theme,
 }
@@ -598,6 +603,11 @@ impl RenderOnce for FilterLabel {
         if moving {
             window.request_animation_frame();
         }
+        let dot_color = self.dot.map(|d| match d {
+            FilterChipDot::Warn => t.c("attention"),
+            FilterChipDot::Update => t.c("control-on"),
+        });
+        let shift = if dot_color.is_some() { -1. } else { -6. };
         let text = row()
             .min_w_0()
             .gap(px(5.))
@@ -609,15 +619,26 @@ impl RenderOnce for FilterLabel {
                 el.child(
                     div()
                         .text_size(px(12. * t.ui_scale()))
-                        .opacity(0.72)
+                        .font_weight(FontWeight::NORMAL)
+                        .opacity(if self.selected { 0.72 } else { 0.65 })
                         .child(n.to_string()),
+                )
+            })
+            .when_some(dot_color, |el, color| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(color)
+                        .opacity((1. - amount).clamp(0., 1.)),
                 )
             });
         row()
             .relative()
             .min_w_0()
             .child(crate::ui::motion::Translate {
-                offset: gpui::point(px(-6. * amount), px(0.)),
+                offset: gpui::point(px(shift * amount), px(0.)),
                 child: text.into_any_element(),
             })
             .when(amount > 0., |el| {
@@ -645,6 +666,21 @@ pub(crate) fn render_filter_chip(
     on_click: impl Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>) + 'static,
     cx: &mut gpui::Context<crate::Workbench>,
 ) -> Stateful<Div> {
+    render_filter_chip_with_dot(id, label, count, swatch, None, selected, t, on_click, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_filter_chip_with_dot(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    count: Option<usize>,
+    swatch: Option<Hsla>,
+    dot: Option<FilterChipDot>,
+    selected: bool,
+    t: Theme,
+    on_click: impl Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>) + 'static,
+    cx: &mut gpui::Context<crate::Workbench>,
+) -> Stateful<Div> {
     let id = id.into();
     let label = label.into();
     crate::ui::test_target(row(), &id)
@@ -662,15 +698,21 @@ pub(crate) fn render_filter_chip(
         .tab_stop(true)
         .border_1()
         .text_size(px(t.ui))
-        .font_weight(text_medium(&label))
+        .font_weight(if selected {
+            text_medium(&label)
+        } else {
+            FontWeight::NORMAL
+        })
         .focus_visible(move |s| s.border_color(t.c("focus")))
         .when(selected, |el| {
             el.border_color(gpui::transparent_black())
                 .bg(t.c("control-on").opacity(0.09))
                 .text_color(t.c("control-on"))
                 .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(t.tr("Clear filter", "清除筛选"))
-                        .build(window, cx)
+                    gpui_component::tooltip::Tooltip::new(
+                        t.tr("Click again to show everything", "再点一下，全都显示"),
+                    )
+                    .build(window, cx)
                 })
         })
         .when(!selected, |el| {
@@ -684,337 +726,9 @@ pub(crate) fn render_filter_chip(
             label,
             count,
             swatch,
+            dot,
             selected,
             theme: t,
-        })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KindOverviewStatusTone {
-    Ok,
-    Warn,
-    Update,
-    Muted,
-}
-
-/// Overview summary card (`mk4-kc`), matching Screenshot 3 (`插件 2 >`, `MCP 服务器 2 >`, etc.).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_kind_overview_card(
-    id: impl Into<ElementId>,
-    icon_name: &'static str,
-    title: &'static str,
-    count: usize,
-    tiles: Vec<AnyElement>,
-    more_count: usize,
-    status_text: SharedString,
-    status_tone: KindOverviewStatusTone,
-    t: Theme,
-    on_open: impl Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>) + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Stateful<Div> {
-    let card_bg = t.c("shell-card");
-    let has_tiles = !tiles.is_empty();
-    let stack = row()
-        .items_center()
-        .min_h(px(30.))
-        .children(tiles.into_iter().enumerate().map(|(i, tile)| {
-            div()
-                .flex_none()
-                .when(i > 0, |el| el.ml(px(-5.)))
-                .rounded(px(10.))
-                .bg(card_bg)
-                .p(px(2.))
-                .child(tile)
-        }))
-        .when(more_count > 0, |el| {
-            el.child(
-                row()
-                    .flex_none()
-                    .ml(px(-4.))
-                    .h(px(30.))
-                    .min_w(px(30.))
-                    .px(px(7.))
-                    .justify_center()
-                    .rounded(px(9.))
-                    .bg(t.c("bg-subtle"))
-                    .border_2()
-                    .border_color(card_bg)
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("text-secondary"))
-                    .child(format!("+{more_count}")),
-            )
-        });
-
-    let status_row = match status_tone {
-        KindOverviewStatusTone::Ok => row()
-            .gap(px(6.))
-            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(t.c("success")))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(17.))
-                    .text_color(t.c("shell-muted"))
-                    .child(status_text),
-            ),
-        KindOverviewStatusTone::Warn => row()
-            .gap(px(5.))
-            .child(icon("Alert02Icon", 13., t.c("attention")))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(17.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("attention"))
-                    .child(status_text),
-            ),
-        KindOverviewStatusTone::Update => row()
-            .gap(px(6.))
-            .child(
-                div()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(t.c("control-on")),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(17.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("control-on"))
-                    .child(status_text),
-            ),
-        KindOverviewStatusTone::Muted => row().child(
-            div()
-                .text_size(px(12.5))
-                .line_height(px(17.))
-                .text_color(t.c("shell-muted"))
-                .child(status_text),
-        ),
-    };
-
-    col()
-        .id(id.into())
-        .role(gpui::Role::Button)
-        .aria_label(title)
-        .flex_1()
-        .min_w_0()
-        .min_h(px(116.))
-        .pt(px(13.))
-        .px(px(14.))
-        .pb(px(14.))
-        .gap(px(12.))
-        .rounded(px(12.))
-        .bg(card_bg)
-        .shadow(catalog_card_shadow(t, false))
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .hover(move |s| s.shadow(catalog_card_shadow(t, true)))
-        .on_click(cx.listener(move |this, _, _, cx| on_open(this, cx)))
-        .child(
-            row()
-                .w_full()
-                .gap(px(7.))
-                .child(icon(icon_name, 16., t.c("shell-muted")))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("fill-ink"))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.c("shell-faint"))
-                        .child(count.to_string()),
-                )
-                .child(
-                    div()
-                        .ml_auto()
-                        .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
-                ),
-        )
-        .when(has_tiles, |el| el.child(stack))
-        .child(div().mt_auto().child(status_row))
-}
-
-/// Dashed 6th Overview card: "In your agents" (`在你的智能体中 N`), matching Screenshot 3.
-pub(crate) fn render_import_overview_card(
-    id: impl Into<ElementId>,
-    count: usize,
-    agent_marks: &[&'static str],
-    summary: SharedString,
-    t: Theme,
-    on_review: impl Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>) + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Div {
-    let title = t.tr("In your agents", "在你的智能体中");
-    col()
-        .flex_1()
-        .min_w_0()
-        .min_h(px(116.))
-        .pt(px(13.))
-        .px(px(14.))
-        .pb(px(14.))
-        .gap(px(10.))
-        .rounded(px(12.))
-        .border_1()
-        .border_dashed()
-        .border_color(t.c("border-strong"))
-        .child(
-            row()
-                .w_full()
-                .gap(px(7.))
-                .child(icon("FileImportIcon", 16., t.c("shell-muted")))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("fill-ink"))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.c("shell-faint"))
-                        .child(count.to_string()),
-                ),
-        )
-        .child(
-            row()
-                .items_start()
-                .gap(px(8.))
-                .when(!agent_marks.is_empty(), |el| {
-                    el.child(
-                        row().flex_none().pt(px(1.)).gap(px(3.)).children(
-                            agent_marks
-                                .iter()
-                                .take(3)
-                                .map(|&m| icon(m, 15., t.c("shell-ink"))),
-                        ),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .line_height(px(17.))
-                        .text_color(t.c("text-secondary"))
-                        .child(summary),
-                ),
-        )
-        .child(
-            row().mt_auto().child(
-                button_base(
-                    id,
-                    t.tr("Review and import", "查看并导入"),
-                    None,
-                    BtnVariant::Secondary,
-                    BtnSize::Xs,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| on_review(this, cx))),
-            ),
-        )
-}
-
-/// Arrange Overview kind cards in a 3-column grid (2 cols below 700, 1 col below 460).
-pub(crate) fn render_overview_cards_grid(cards: Vec<AnyElement>, col_w: f32) -> Div {
-    let cols = if col_w >= 700. {
-        3
-    } else if col_w >= 460. {
-        2
-    } else {
-        1
-    };
-    let mut grid = col().w_full().gap(px(12.));
-    let mut iter = cards.into_iter();
-    loop {
-        let mut line = row().w_full().items_stretch().gap(px(12.));
-        let mut filled = 0;
-        for _ in 0..cols {
-            if let Some(el) = iter.next() {
-                line = line.child(div().flex_1().min_w_0().flex().child(el));
-                filled += 1;
-            } else if filled > 0 {
-                line = line.child(div().flex_1().min_w_0());
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        grid = grid.child(line);
-    }
-    grid
-}
-
-/// Top-right `待处理` ("Needs you") button in Installed page header (Screenshot 3).
-pub(crate) fn render_needs_inbox_button(
-    id: impl Into<ElementId>,
-    count: usize,
-    open: bool,
-    t: Theme,
-    on_click: impl Fn(&mut crate::Workbench, &mut gpui::Context<crate::Workbench>) + 'static,
-    cx: &mut gpui::Context<crate::Workbench>,
-) -> Stateful<Div> {
-    let label = t.tr("Needs you", "待处理");
-    let attention = count > 0;
-    row()
-        .id(id.into())
-        .role(gpui::Role::Button)
-        .aria_label(label)
-        .flex_none()
-        .h(px(30.))
-        .px(px(9.))
-        .gap(px(6.))
-        .rounded(px(8.))
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-        .when(attention, |el| {
-            el.bg(t.c("attention-dot").opacity(if open { 0.18 } else { 0.11 }))
-                .text_color(t.c("attention"))
-                .font_weight(text_medium(label))
-                .hover(|s| s.bg(t.c("attention-dot").opacity(0.18)))
-        })
-        .when(!attention, |el| {
-            el.when(open, |e| e.bg(t.c("bg-selected")))
-                .text_color(t.c("text-primary"))
-                .hover(|s| s.bg(t.c("bg-selected")))
-        })
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-        .child(icon(
-            "InboxIcon",
-            15.,
-            if attention {
-                t.c("attention")
-            } else {
-                t.c("shell-muted")
-            },
-        ))
-        .child(div().text_size(px(t.ui)).child(label))
-        .when(count > 0, |el| {
-            el.child(
-                row()
-                    .min_w(px(18.))
-                    .h(px(18.))
-                    .px(px(5.))
-                    .justify_center()
-                    .rounded(px(999.))
-                    .bg(t.c("attention-dot"))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("on-fill"))
-                    .child(count.to_string()),
-            )
         })
 }
 
@@ -1059,7 +773,7 @@ pub(crate) struct InboxItemView {
     pub(crate) action_label: SharedString,
 }
 
-/// Right-side floating `待处理` ("Needs you") drawer (`mk-ib-drawer`) with scrim.
+/// Right-side floating "Needs you" drawer (`mk-ib-drawer`) with scrim.
 pub(crate) fn render_needs_inbox_drawer(
     id_prefix: &'static str,
     items: Vec<(InboxItemView, CxAction)>,

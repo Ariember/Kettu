@@ -318,25 +318,24 @@ impl State {
         self.epoch = None;
     }
 
-    pub(crate) fn indicator(&self, filter: InstalledFilter, t: Theme) -> Option<Div> {
+    /// Returns `Some(true)` for warning/attention dot, `Some(false)` for update dot.
+    pub(crate) fn chip_dot(&self, filter: InstalledFilter) -> Option<bool> {
         let summary = self.summary.as_ref()?;
         let key = match filter {
-            InstalledFilter::All => return None,
+            InstalledFilter::All | InstalledFilter::Cards | InstalledFilter::Builtin => {
+                return None;
+            }
             InstalledFilter::Plugins => "plugins",
             InstalledFilter::Skills => "skills",
             InstalledFilter::Mcp => "mcp",
             InstalledFilter::Workflows => "workflows",
+            InstalledFilter::Themes => "themes",
         };
         let count = summary.by_kind.get(key)?;
         if count.attention > 0 {
-            Some(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.c("warning"))
-                    .child(count.attention.to_string()),
-            )
+            Some(true)
         } else if count.updates > 0 {
-            Some(Signal::Available.render(t))
+            Some(false)
         } else {
             None
         }

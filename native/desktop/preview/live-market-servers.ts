@@ -133,11 +133,13 @@ const MAX_STAGED = 64
  */
 export interface RemoteMarketAdmin {
   getSettings(): Promise<
-    Pick<HostSettingsPart, 'marketplace'> & Partial<Pick<HostSettingsPart, 'cloud'>>
+    Pick<HostSettingsPart, 'marketplace'> & Partial<Pick<HostSettingsPart, 'cloud' | 'mcp'>>
   >
   updateSettings(
     patch: SettingsPatch,
-  ): Promise<Pick<HostSettingsPart, 'marketplace'> & Partial<Pick<HostSettingsPart, 'cloud'>>>
+  ): Promise<
+    Pick<HostSettingsPart, 'marketplace'> & Partial<Pick<HostSettingsPart, 'cloud' | 'mcp'>>
+  >
   setKeys(patch: MarketKeysPatch): Promise<MarketKeyState>
 }
 

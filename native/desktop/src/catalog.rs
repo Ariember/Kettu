@@ -196,19 +196,36 @@ impl MarketKindFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InstalledFilter {
     All,
-    Plugins,
-    Skills,
     Mcp,
+    Skills,
     Workflows,
+    Plugins,
+    Themes,
+    Cards,
+    Builtin,
 }
 
 impl InstalledFilter {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::All,
-        Self::Plugins,
+    pub(crate) const CHIPS: [Self; 7] = [
         Self::Mcp,
         Self::Skills,
         Self::Workflows,
+        Self::Plugins,
+        Self::Themes,
+        Self::Cards,
+        Self::Builtin,
+    ];
+
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 8] = [
+        Self::All,
+        Self::Mcp,
+        Self::Skills,
+        Self::Workflows,
+        Self::Plugins,
+        Self::Themes,
+        Self::Cards,
+        Self::Builtin,
     ];
 
     pub(crate) fn matches(self, kind: MarketKind) -> bool {
@@ -218,16 +235,33 @@ impl InstalledFilter {
             Self::Skills => kind == MarketKind::Skill,
             Self::Mcp => kind == MarketKind::Mcp,
             Self::Workflows => kind == MarketKind::Workflow,
+            Self::Themes | Self::Cards | Self::Builtin => false,
         }
     }
 
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
-            Self::All => t.tr("Overview", "概览"),
-            Self::Plugins => t.tr("Plugins", "插件"),
-            Self::Skills => t.tr("Skills", "技能"),
+            Self::All => t.tr("All", "全部"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
+            Self::Skills => t.tr("Skills", "技能"),
             Self::Workflows => t.tr("Workflows", "工作流"),
+            Self::Plugins => t.tr("Plugins", "插件"),
+            Self::Themes => t.tr("Appearance", "外观"),
+            Self::Cards => t.tr("Cards", "卡片"),
+            Self::Builtin => t.tr("Built in", "Kettu 内置"),
+        }
+    }
+
+    pub(crate) fn test_id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Mcp => "mcp",
+            Self::Skills => "skills",
+            Self::Workflows => "workflows",
+            Self::Plugins => "plugins",
+            Self::Themes => "themes",
+            Self::Cards => "cards",
+            Self::Builtin => "builtin",
         }
     }
 }
@@ -242,6 +276,7 @@ pub(crate) enum SmartAddKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MarketSubView {
     Directory,
+    #[allow(dead_code)]
     BuiltinKettu,
     ItemDetail(String),
     WorkflowEditor(String),
@@ -329,6 +364,11 @@ pub(crate) struct Catalog {
     pub(crate) expanded_dev: bool,
     pub(crate) market_items: Vec<MarketItem>,
     pub(crate) builtin_kettu_agents: [(&'static str, bool); 3],
+    pub(crate) builtin_preset_menu_open: bool,
+    pub(crate) builtin_expanded_groups: std::collections::BTreeSet<String>,
+    pub(crate) builtin_disabled_groups: std::collections::BTreeSet<String>,
+    pub(crate) builtin_external_enabled: bool,
+    pub(crate) builtin_cli_enabled: bool,
     pub(crate) workflows: Vec<WorkflowDoc>,
     pub(crate) wf_origin: WorkflowEntryOrigin,
     pub(crate) active_wf_id: String,
@@ -374,6 +414,11 @@ impl Default for Catalog {
                 ("CodexMark", true),
                 ("OpenCodeMark", true),
             ],
+            builtin_preset_menu_open: false,
+            builtin_expanded_groups: std::collections::BTreeSet::new(),
+            builtin_disabled_groups: std::collections::BTreeSet::from(["reports".to_owned()]),
+            builtin_external_enabled: false,
+            builtin_cli_enabled: false,
             workflows: initial_workflows(),
             wf_origin: WorkflowEntryOrigin::MarketplaceDirectory,
             active_wf_id: "wf-tdd".to_string(),

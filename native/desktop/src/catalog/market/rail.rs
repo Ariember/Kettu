@@ -81,7 +81,7 @@ impl RailNavTarget {
             Self::Workflows => t.tr("Workflows", "工作流"),
             Self::Installed => t.tr("Installed", "已安装"),
             Self::Updates => t.tr("Updates", "更新"),
-            Self::Builtin => t.tr("Built into Kettu", "Kettu 内置能力"),
+            Self::Builtin => t.tr("Built in", "Kettu 内置"),
             Self::Publish => t.tr("Publish", "发布"),
         }
     }

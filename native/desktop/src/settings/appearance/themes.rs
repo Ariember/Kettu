@@ -118,7 +118,86 @@ struct Replace {
     installed_name: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct InstalledThemeSummary {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) author: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) active: bool,
+    pub(crate) tweaked: bool,
+    pub(crate) is_builtin: bool,
+    pub(crate) light_bg: Option<u32>,
+    pub(crate) light_accent: Option<u32>,
+    pub(crate) dark_bg: Option<u32>,
+    pub(crate) dark_accent: Option<u32>,
+}
+
 impl Settings {
+    pub(crate) fn installed_theme_summaries(&self) -> Vec<InstalledThemeSummary> {
+        let state = &self.appearance.themes;
+        let manifest = &state.active.manifest;
+        let chosen = if manifest.fallback {
+            ""
+        } else {
+            manifest.chosen.as_str()
+        };
+        if manifest.installed.is_empty() {
+            return vec![InstalledThemeSummary {
+                id: "kettu".to_owned(),
+                name: "Kettu".to_owned(),
+                author: Some("Kettu".to_owned()),
+                description: None,
+                version: None,
+                active: chosen.is_empty() || chosen == "kettu",
+                tweaked: false,
+                is_builtin: true,
+                light_bg: None,
+                light_accent: None,
+                dark_bg: None,
+                dark_accent: None,
+            }];
+        }
+        manifest
+            .installed
+            .iter()
+            .map(|entry| InstalledThemeSummary {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                author: entry.author.clone(),
+                description: entry.description.clone(),
+                version: entry.version.clone(),
+                active: entry.id == chosen,
+                tweaked: entry.tweaked,
+                is_builtin: entry.id == "kettu",
+                light_bg: entry.light.get("bg-app").copied(),
+                light_accent: entry
+                    .light
+                    .get("control-on")
+                    .or_else(|| entry.light.get("primary-from"))
+                    .copied(),
+                dark_bg: entry.dark.get("bg-app").copied(),
+                dark_accent: entry
+                    .dark
+                    .get("control-on")
+                    .or_else(|| entry.dark.get("primary-from"))
+                    .copied(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn installed_user_theme_count(&self) -> usize {
+        self.appearance
+            .themes
+            .active
+            .manifest
+            .installed
+            .iter()
+            .filter(|entry| entry.id != "kettu")
+            .count()
+    }
+
     #[cfg(windows)]
     pub(crate) fn theme_app(&self, dark: bool) -> Option<Arc<image::RgbaImage>> {
         self.appearance.themes.active.art.apps[usize::from(dark)].clone()
@@ -377,6 +456,18 @@ impl Workbench {
         state.reload = false;
         state.manager = manager::Manager::default();
         state.dialog = None;
+    }
+
+    pub(crate) fn choose_installed_theme(&mut self, id: String, cx: &mut Context<Self>) {
+        self.send_theme_action(json!({"action":"themeChoose","id":id}), cx);
+    }
+
+    pub(crate) fn open_appearance_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.section = crate::settings::SectionId::Appearance;
+        self.overlay = Some(crate::actions::Overlay::Settings);
+        self.sync_native_theme(cx);
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn sync_native_theme(&mut self, cx: &mut Context<Self>) {

@@ -1141,7 +1141,14 @@ impl Workbench {
                                     this.ensure_live_market_loaded(cx);
                                     this.open_builtin_group("artifacts", cx);
                                 } else {
-                                    this.catalog.market_view = MarketSubView::BuiltinKettu;
+                                    this.catalog.market_view = MarketSubView::Directory;
+                                    this.catalog.market_space =
+                                        crate::catalog::MarketSpace::Installed;
+                                    this.catalog.installed_filter =
+                                        crate::catalog::InstalledFilter::Builtin;
+                                    this.catalog
+                                        .builtin_expanded_groups
+                                        .insert("artifacts".to_owned());
                                 }
                             },
                         )),

@@ -650,6 +650,36 @@ export async function verifyLiveMarketMcpExtras({
   )
   assert.deepEqual(currentSettings.mcp.kettu.disabledGroups, ['artifacts'])
   assert.equal(currentSettings.mcp.kettu.external.enabled, false)
+  assert.deepEqual(
+    await lifecycle.editBuiltin({
+      action: 'editBuiltin',
+      operation: 'agent',
+      agentId: 'codex',
+      enabled: false,
+    }),
+    { changed: true },
+  )
+  assert.deepEqual(currentSettings.mcp.kettu.off, ['codex'])
+  assert.deepEqual(
+    await lifecycle.editBuiltin({
+      action: 'editBuiltin',
+      operation: 'agent',
+      agentId: 'codex',
+      enabled: true,
+    }),
+    { changed: true },
+  )
+  assert.deepEqual(currentSettings.mcp.kettu.off, [])
+  await assert.rejects(
+    () =>
+      lifecycle.editBuiltin({
+        action: 'editBuiltin',
+        operation: 'agent',
+        agentId: 'not-a-real-agent',
+        enabled: false,
+      }),
+    { code: 'invalid_request' },
+  )
   await assert.rejects(
     () =>
       lifecycle.editBuiltin({
@@ -855,6 +885,18 @@ export async function verifyLiveMarketMcpExtras({
   )
   assert.deepEqual(remotePatches, [{ mcp: { kettu: { disabledGroups: [], disabledTools: [] } } }])
   assert.equal(remoteExt.port, 4999, 'preset must not overwrite external MCP settings')
+
+  remotePatches.length = 0
+  assert.deepEqual(
+    await remoteLifecycle.editBuiltin({
+      action: 'editBuiltin',
+      operation: 'agent',
+      agentId: 'codex',
+      enabled: true,
+    }),
+    { changed: true },
+  )
+  assert.deepEqual(remotePatches, [{ mcp: { kettu: { off: [] } } }])
 
   await assert.rejects(
     () =>
