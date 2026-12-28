@@ -462,7 +462,7 @@ impl BoardState {
                     Message::User(text) | Message::Assistant(text) => text.len(),
                     Message::Tool { title, body, .. } => title.len() + body.len(),
                     Message::Permission { title, detail, .. } => title.len() + detail.len(),
-                    Message::Subagent { .. } | Message::Deck => 0,
+                    Message::Marker { .. } | Message::Subagent { .. } | Message::Deck => 0,
                 })
                 .sum::<usize>()
                 <= 8192;

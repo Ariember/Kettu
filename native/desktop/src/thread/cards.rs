@@ -3,8 +3,8 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, BoxShadow, ClipboardItem, Context, Div, FontWeight,
     HighlightStyle, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WhiteSpace, div,
-    prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, WhiteSpace, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
 };
 use gpui_component::tooltip::Tooltip;
 use unicode_script::{Script, UnicodeScript as _};
@@ -4105,6 +4105,62 @@ pub(super) fn render_permission_message(
         }
     });
     wrapper
+}
+
+// ---------- Thread Separator Marker ----------
+
+pub(super) fn render_marker_message(text: &str, msg_ix: usize, t: Theme) -> AnyElement {
+    let border = t.c("border-default");
+    // Match upstream Marker(variant="separator", className="text-xs"):
+    // faded 1px rules on both sides of muted centered text.
+    let left_rule = div()
+        .h(px(1.0))
+        .min_w_0()
+        .flex_1()
+        .mr(px(4.0))
+        .bg(linear_gradient(
+            90.0,
+            linear_color_stop(border.opacity(0.0), 0.0),
+            linear_color_stop(border, 0.6),
+        ));
+    let right_rule = div()
+        .h(px(1.0))
+        .min_w_0()
+        .flex_1()
+        .ml(px(4.0))
+        .bg(linear_gradient(
+            90.0,
+            linear_color_stop(border, 0.4),
+            linear_color_stop(border.opacity(0.0), 1.0),
+        ));
+    let label = crate::ui::test_target(
+        div().min_w_0().flex_shrink(1.0).child(
+            div()
+                .min_w_0()
+                .text_center()
+                .text_size(px(12.0 * t.ui_scale()))
+                .line_height(px(16.0 * t.ui_scale()))
+                .text_color(t.c("text-tertiary"))
+                .child(text.to_owned()),
+        ),
+        &format!("thread-marker-label-{msg_ix}"),
+    );
+    crate::ui::test_target(
+        div().w_full().min_w_0().child(
+            row()
+                .id(("thread-marker", msg_ix))
+                .w_full()
+                .min_w_0()
+                .min_h(px(16.0 * t.ui_scale()))
+                .items_center()
+                .gap(px(8.0))
+                .child(left_rule)
+                .child(label)
+                .child(right_rule),
+        ),
+        &format!("thread-marker-{msg_ix}"),
+    )
+    .into_any_element()
 }
 
 // ---------- Deck Artifact Card ----------

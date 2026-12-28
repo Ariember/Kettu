@@ -285,6 +285,7 @@ export type WireMessage = { anchor?: string } & (
       turnEnd?: WireTurnEnd
     }
   | { kind: 'assistant'; text: string; at?: number; turnEnd?: WireTurnEnd }
+  | { kind: 'marker'; text: string; roundBreak?: true }
   | { kind: 'tool'; title: string; body: string; info?: WireToolInfo }
   | { kind: 'subagent'; sessionId: string }
   | {
@@ -1578,6 +1579,14 @@ function mapEntryUncached(
         : null
     case 'notice': {
       if (entry.dismissed) return null
+      if (entry.restarted || entry.backgroundEnded || entry.runsOn) {
+        const text = [entry.title, entry.description].filter(Boolean).join(' \u00b7 ')
+        return {
+          kind: 'marker',
+          text,
+          ...(entry.backgroundEnded ? { roundBreak: true as const } : {}),
+        }
+      }
       const text = entry.description ? `${entry.title}\n\n${entry.description}` : entry.title
       return { kind: 'assistant', text }
     }
@@ -1855,6 +1864,11 @@ export class MessageMapper {
         turnUserIdx = null
         turnLastAssistantIdx = null
         turnEnded = false
+      } else if (entry.kind === 'notice' && entry.backgroundEnded) {
+        // Background work ended and opens a new round; keep later turn_end off the earlier reply.
+        turnUserIdx = null
+        turnLastAssistantIdx = null
+        turnEnded = false
       } else if (
         turnEnded &&
         (entry.kind === 'agent' ||
@@ -2056,6 +2070,10 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
       const lineageA = wireLineage.get(a)
       if (lineageA !== undefined && lineageA === wireLineage.get(other)) return true
       return a.text === other.text
+    }
+    case 'marker': {
+      const other = b as typeof a
+      return a.text === other.text && a.roundBreak === other.roundBreak
     }
     case 'subagent':
       return b.kind === 'subagent' && b.sessionId === a.sessionId

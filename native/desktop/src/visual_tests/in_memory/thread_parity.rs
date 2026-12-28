@@ -198,3 +198,38 @@ fn cancelled_edit_follows_the_last_turn_and_steering_keeps_the_original_target()
         assert!(bounds("message-action-0-1").is_ok());
     }
 }
+
+#[test]
+fn background_ended_marker_renders_as_centered_separator_divider() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let label_text = if zh {
+            "后台任务结束"
+        } else {
+            "Background task ended"
+        };
+        connect(
+            &mut h,
+            json!([
+                {"kind":"user", "anchor":"1".repeat(64), "text":"Run tests"},
+                {"kind":"assistant", "anchor":"2".repeat(64), "text":"Waiting for background tests."},
+                {"kind":"marker", "anchor":"3".repeat(64), "text":label_text, "roundBreak":true},
+                {"kind":"assistant", "anchor":"4".repeat(64), "text":"All checks passed."}
+            ]),
+        );
+        let row = bounds("thread-marker-2").unwrap();
+        let label = bounds("thread-marker-label-2").unwrap();
+        assert!(row.size.width > label.size.width + px(40.));
+        assert!(row.size.height <= px(24.));
+        let left_gap = label.left() - row.left();
+        let right_gap = row.right() - label.right();
+        assert!(
+            (left_gap - right_gap).abs() <= px(2.0),
+            "expected centered marker label, left_gap={left_gap:?} right_gap={right_gap:?}"
+        );
+        // Marker row must not carry assistant reply action buttons.
+        assert!(bounds("message-action-2-0").is_err());
+        assert!(bounds("message-action-1-0").is_ok());
+        assert!(bounds("message-action-3-0").is_ok());
+    }
+}

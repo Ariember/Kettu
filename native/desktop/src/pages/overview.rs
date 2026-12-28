@@ -1360,7 +1360,7 @@ impl Workbench {
                         Message::Permission { title, detail, .. } => {
                             (t.tr("Approval", "审批"), format!("{title}: {detail}"))
                         }
-                        Message::Subagent { .. } => continue,
+                        Message::Marker { .. } | Message::Subagent { .. } => continue,
                         Message::Deck => (
                             t.tr("Artifact", "产物"),
                             t.tr(

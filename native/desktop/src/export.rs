@@ -55,7 +55,7 @@ impl Entry {
                 Some(Self::Step(title.clone(), info.clone()))
             }
             Message::Permission { title, .. } => Some(Self::Step(title.clone(), None)),
-            Message::Subagent { .. } => None,
+            Message::Marker { .. } | Message::Subagent { .. } => None,
             Message::Deck => Some(Self::Step(
                 t.tr("Q4 Retention Deck", "第四季度留存率演示文稿").into(),
                 None,

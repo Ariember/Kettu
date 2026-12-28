@@ -44,7 +44,7 @@ use crate::{Message, Pane, Workbench, settings::Settings, ui::col};
 use self::{
     cards::{
         ToolViewOpts, collect_user_segments, format_tool_body, is_thought_title,
-        render_assistant_footer, render_deck_message, render_jump_to_latest,
+        render_assistant_footer, render_deck_message, render_jump_to_latest, render_marker_message,
         render_permission_message, render_review_message, render_tool_group_open_header,
         render_tool_group_summary, render_tool_message, render_turn_progress, render_user_message,
         summarize_tool_group, tool_has_expandable_body, tool_has_real_body, tool_selectable_texts,
@@ -1113,8 +1113,17 @@ fn active_turn_start(messages: &[Message], running: bool) -> Option<usize> {
     if !running || messages.is_empty() {
         return None;
     }
-    let last_user = messages.iter().rposition(|m| matches!(m, Message::User(_)));
-    Some(last_user.map_or(0, |ix| ix + 1))
+    let last_boundary = messages.iter().rposition(|m| {
+        matches!(
+            m,
+            Message::User(_)
+                | Message::Marker {
+                    round_break: true,
+                    ..
+                }
+        )
+    });
+    Some(last_boundary.map_or(0, |ix| ix + 1))
 }
 
 fn assistant_closes_turn(
@@ -1131,12 +1140,35 @@ fn assistant_closes_turn(
     }
     for next in &messages[(msg_ix + 1)..] {
         match next {
-            Message::User(_) => return true,
+            Message::User(_)
+            | Message::Marker {
+                round_break: true, ..
+            } => return true,
             Message::Assistant(other) if !other.trim().is_empty() => return false,
             _ => {}
         }
     }
     !running && !waiting
+}
+
+fn assistant_owns_turn_changes(
+    messages: &[Message],
+    msg_ix: usize,
+    running: bool,
+    waiting: bool,
+) -> bool {
+    if !assistant_closes_turn(messages, msg_ix, running, waiting) {
+        return false;
+    }
+    for (ix, next) in messages.iter().enumerate().skip(msg_ix + 1) {
+        if matches!(next, Message::User(_)) {
+            break;
+        }
+        if assistant_closes_turn(messages, ix, running, waiting) {
+            return false;
+        }
+    }
+    true
 }
 
 fn turn_reply_text(messages: &[Message], closing_msg_ix: usize) -> String {
@@ -1145,7 +1177,16 @@ fn turn_reply_text(messages: &[Message], closing_msg_ix: usize) -> String {
     }
     let start = messages[..=closing_msg_ix]
         .iter()
-        .rposition(|m| matches!(m, Message::User(_)))
+        .rposition(|m| {
+            matches!(
+                m,
+                Message::User(_)
+                    | Message::Marker {
+                        round_break: true,
+                        ..
+                    }
+            )
+        })
         .map_or(0, |ix| ix + 1);
     let mut out = String::new();
     for msg in &messages[start..=closing_msg_ix] {
@@ -1168,7 +1209,16 @@ fn turn_changes_end(messages: &[Message], closing_msg_ix: usize) -> usize {
     }
     messages[(closing_msg_ix + 1)..]
         .iter()
-        .position(|m| matches!(m, Message::User(_)))
+        .position(|m| {
+            matches!(
+                m,
+                Message::User(_)
+                    | Message::Marker {
+                        round_break: true,
+                        ..
+                    }
+            )
+        })
         .map_or(messages.len(), |rel| closing_msg_ix + 1 + rel)
 }
 
@@ -2077,7 +2127,9 @@ impl Workbench {
         } else {
             None
         };
-        let turn_end_ix = closes_turn.then(|| turn_changes_end(&session.messages, msg_ix));
+        let owns_changes =
+            closes_turn && assistant_owns_turn_changes(&session.messages, msg_ix, running, waiting);
+        let turn_end_ix = owns_changes.then(|| turn_changes_end(&session.messages, msg_ix));
         let review_ready = self.services_ready();
         let review_anchor = self
             .host
@@ -2356,21 +2408,22 @@ impl Workbench {
                     wrapper = wrapper.child(cards);
                 }
                 if let Some(reply_markdown) = reply_text {
-                    let change_end = turn_end_ix.unwrap_or(msg_ix);
-                    let files = track
-                        .changes_by_reply
-                        .entry(msg_ix)
-                        .or_insert_with(|| turn_changes(&session.messages[..change_end]));
                     let mut footer = col().w_full().min_w_0().pt(px(6.));
-                    if !files.is_empty() {
-                        footer = footer.child(thread.changes.render(
-                            (session_ix, msg_ix),
-                            files,
-                            width,
-                            self.live.is_some(),
-                            t,
-                            cx,
-                        ));
+                    if let Some(change_end) = turn_end_ix {
+                        let files = track
+                            .changes_by_reply
+                            .entry(msg_ix)
+                            .or_insert_with(|| turn_changes(&session.messages[..change_end]));
+                        if !files.is_empty() {
+                            footer = footer.child(thread.changes.render(
+                                (session_ix, msg_ix),
+                                files,
+                                width,
+                                self.live.is_some(),
+                                t,
+                                cx,
+                            ));
+                        }
                     }
                     if let Some(end_tag) = turn_meta
                         .as_ref()
@@ -2544,6 +2597,13 @@ impl Workbench {
                 } else {
                     row.into_any_element()
                 }
+            }
+
+            Message::Marker { text, .. } => {
+                if let Some(slot) = docs.get_mut(msg_ix) {
+                    *slot = None;
+                }
+                render_marker_message(text, msg_ix, t)
             }
 
             Message::Subagent { session_id } => {

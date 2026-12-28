@@ -356,7 +356,7 @@ impl Workbench {
                                 t.tr("Approval", "审批"),
                                 format_body(&format!("{title}: {detail}")),
                             ),
-                            Message::Subagent { .. } => continue,
+                            Message::Marker { .. } | Message::Subagent { .. } => continue,
                             Message::Deck => (
                                 t.tr("Artifact", "产物"),
                                 t.tr("Artifact update", "产物更新").to_owned(),

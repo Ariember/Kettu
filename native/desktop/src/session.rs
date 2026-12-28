@@ -571,6 +571,10 @@ impl ToolInfo {
 pub(crate) enum Message {
     User(String),
     Assistant(String),
+    Marker {
+        text: String,
+        round_break: bool,
+    },
     Subagent {
         session_id: String,
     },

@@ -428,6 +428,91 @@ export function verifyStreamAppendProtocol({
     assert.equal(pr.info.review.rows[0].value, 'https://example.org/org/app/pull/42')
     assert.ok(!JSON.stringify(pr).includes('private'))
   }
+
+  // Separator notices (backgroundEnded, restarted, runsOn) project to marker dividers.
+  {
+    const mapper = new MessageMapper(null, true)
+    const entries = [
+      { kind: 'user', id: 'u1', content: [{ type: 'text', text: 'run checks' }] },
+      {
+        kind: 'agent',
+        id: 'a1',
+        markdown: 'Waiting for background tests',
+        attachments: [],
+        streaming: false,
+      },
+      {
+        kind: 'notice',
+        id: 'n-bg',
+        severity: 'info',
+        title: '后台任务结束',
+        backgroundEnded: true,
+      },
+      { kind: 'agent', id: 'a2', markdown: 'All passed', attachments: [], streaming: false },
+      { kind: 'turn_end', id: 'e2', stopReason: 'end_turn', durationMs: 1200 },
+      {
+        kind: 'notice',
+        id: 'n-restart',
+        severity: 'info',
+        title: 'Session restarted',
+        description: 'Added 2 tools',
+        restarted: true,
+      },
+      {
+        kind: 'notice',
+        id: 'n-provider',
+        severity: 'info',
+        title: 'Now runs on GLM',
+        runsOn: { providerId: 'glm' },
+      },
+      {
+        kind: 'notice',
+        id: 'n-dismissed',
+        severity: 'info',
+        title: 'Ignored',
+        backgroundEnded: true,
+        dismissed: true,
+      },
+      {
+        kind: 'notice',
+        id: 'n-plain',
+        severity: 'info',
+        title: 'Note',
+        description: 'Plain details',
+      },
+    ]
+    const projected = mapper.mapThread({
+      session: { id: 'sess-bg' },
+      order: entries.map((e) => e.id),
+      byId: Object.fromEntries(entries.map((e) => [e.id, e])),
+    })
+    assert.equal(projected.length, 7)
+    assert.equal(projected[1].kind, 'assistant')
+    assert.equal(projected[1].turnEnd, undefined)
+    assert.deepEqual(
+      { kind: projected[2].kind, text: projected[2].text, roundBreak: projected[2].roundBreak },
+      { kind: 'marker', text: '后台任务结束', roundBreak: true },
+    )
+    assert.equal(projected[3].kind, 'assistant')
+    assert.deepEqual(projected[3].turnEnd, { stopReason: 'end_turn', durationMs: 1200 })
+    assert.deepEqual(
+      { kind: projected[4].kind, text: projected[4].text, roundBreak: projected[4].roundBreak },
+      { kind: 'marker', text: 'Session restarted \u00b7 Added 2 tools', roundBreak: undefined },
+    )
+    assert.deepEqual(
+      { kind: projected[5].kind, text: projected[5].text, roundBreak: projected[5].roundBreak },
+      { kind: 'marker', text: 'Now runs on GLM', roundBreak: undefined },
+    )
+    assert.deepEqual(
+      { kind: projected[6].kind, text: projected[6].text },
+      { kind: 'assistant', text: 'Note\n\nPlain details' },
+    )
+    const before = snap([{ kind: 'marker', anchor: a1, text: '后台任务结束', roundBreak: true }])
+    const changed = snap([{ kind: 'marker', anchor: a1, text: '后台任务结束' }])
+    const diff = diffThreadMessages(before, changed, false, true)
+    assert.equal(diff.from, 0)
+    assert.deepEqual(diff.messages, changed.messages)
+  }
 }
 
 if (import.meta.main) {

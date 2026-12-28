@@ -5,15 +5,18 @@ use gpui::{Bounds, ListAlignment, ListOffset, ListState, StyledText, point, px, 
 use crate::{Message, settings::Settings, ui::Theme};
 
 use super::{
-    CopiedTarget, ThreadState, ToolRowPlan, anchor_list_before_collapse, assistant_closes_turn,
+    CopiedTarget, ThreadState, ToolRowPlan, active_turn_start, anchor_list_before_collapse,
+    assistant_closes_turn, assistant_owns_turn_changes,
     cards::{
         ToolStatus, described_tool, inspect_tool, selection_pill_origin, summarize_tool_group,
         tool_has_expandable_body, tool_has_real_body, tool_selectable_texts,
     },
+    is_groupable_tool,
     markdown::{CachedMarkdown, MdBlockKind, build_code_block_data, code_block_is_folded},
+    message_gap,
     quote::{QuoteDraftResult, format_quote_block, merge_quote_into_draft, normalize_quote_text},
     selection::{AnchorSpan, PaintedSegment, SelectableId, SelectionState, TextPoint, word_bounds},
-    sync_list_count, turn_changes_end, turn_reply_text,
+    sync_list_count, turn_changes, turn_changes_end, turn_reply_text,
 };
 
 fn test_theme() -> Theme {
@@ -877,6 +880,84 @@ fn assistant_turn_closing_and_reply_text_join_multi_segment_turns() {
     assert!(!assistant_closes_turn(&messages, 6, false, true));
     assert!(assistant_closes_turn(&messages, 6, false, false));
     assert_eq!(turn_reply_text(&messages, 6), "Streaming…");
+}
+
+#[test]
+fn background_ended_marker_splits_rounds_and_keeps_turn_changes_on_final_reply() {
+    let edit = |path: &str| Message::Tool {
+        title: format!("Edit {path}"),
+        body: String::new(),
+        info: Some(Arc::new(crate::session::ToolInfo {
+            kind: "edit".into(),
+            status: "completed".into(),
+            path: Some(path.into()),
+            changes: vec![crate::session::FileChange {
+                path: path.into(),
+                created: false,
+                additions: 1,
+                deletions: 0,
+                preview: "+line".into(),
+            }],
+            ..Default::default()
+        })),
+        expanded: false,
+    };
+    let marker = Message::Marker {
+        text: "后台任务结束".into(),
+        round_break: true,
+    };
+    let messages = vec![
+        Message::User("按推荐的".into()),
+        edit("src/a.rs"),
+        Message::Assistant("正在等待单元测试执行完成".into()),
+        marker.clone(),
+        edit("src/b.rs"),
+        Message::Assistant("校验全部通过".into()),
+    ];
+
+    assert!(!is_groupable_tool(&marker));
+    assert_eq!(
+        message_gap(&messages[2], false, &messages[3], false),
+        px(14.0)
+    );
+    assert_eq!(
+        message_gap(&messages[3], false, &messages[4], false),
+        px(14.0)
+    );
+    assert_eq!(active_turn_start(&messages, true), Some(4));
+
+    // Round 1 closes at the background-ended marker even while round 2 is running.
+    assert!(assistant_closes_turn(&messages, 2, true, false));
+    assert!(assistant_owns_turn_changes(&messages, 2, true, false));
+    assert_eq!(turn_changes_end(&messages, 2), 3);
+    assert_eq!(turn_changes(&messages[..3]).len(), 1);
+    assert_eq!(turn_reply_text(&messages, 2), "正在等待单元测试执行完成");
+
+    // Once round 2 finishes, turn changes attach only to round 2 and include both rounds.
+    assert!(assistant_closes_turn(&messages, 5, false, false));
+    assert!(!assistant_owns_turn_changes(&messages, 2, false, false));
+    assert!(assistant_owns_turn_changes(&messages, 5, false, false));
+    assert_eq!(turn_changes_end(&messages, 5), 6);
+    let paths: Vec<_> = turn_changes(&messages[..6])
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/b.rs"]);
+    assert_eq!(turn_reply_text(&messages, 5), "校验全部通过");
+
+    // Non-round-break markers (restarted / runsOn) do not split an assistant turn.
+    let restarted = vec![
+        Message::User("hi".into()),
+        Message::Assistant("before".into()),
+        Message::Marker {
+            text: "Session restarted".into(),
+            round_break: false,
+        },
+        Message::Assistant("after".into()),
+    ];
+    assert!(!assistant_closes_turn(&restarted, 1, false, false));
+    assert!(assistant_closes_turn(&restarted, 3, false, false));
+    assert_eq!(turn_reply_text(&restarted, 3), "before\n\nafter");
 }
 
 #[test]

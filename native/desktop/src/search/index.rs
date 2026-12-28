@@ -196,7 +196,7 @@ pub(super) fn index_message(msg_ix: usize, msg: &Message) -> Option<IndexedMessa
                 folded,
             })
         }
-        Message::Subagent { .. } | Message::Deck => None,
+        Message::Marker { .. } | Message::Subagent { .. } | Message::Deck => None,
     }
 }
 

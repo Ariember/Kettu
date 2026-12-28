@@ -375,6 +375,11 @@ enum WireMessage {
         #[serde(default, rename = "turnEnd")]
         turn_end: Option<Box<TurnEnd>>,
     },
+    Marker {
+        text: String,
+        #[serde(default, rename = "roundBreak")]
+        round_break: bool,
+    },
     Subagent {
         #[serde(rename = "sessionId")]
         session_id: String,
@@ -662,6 +667,7 @@ impl RemoteSession {
                     }
                     Message::Assistant(text)
                 }
+                WireMessage::Marker { text, round_break } => Message::Marker { text, round_break },
                 WireMessage::Subagent { session_id } => Message::Subagent { session_id },
                 WireMessage::Tool { title, body, info } => Message::Tool {
                     title,

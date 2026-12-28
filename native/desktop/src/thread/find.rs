@@ -281,7 +281,7 @@ fn message_match_count(msg: &Message, words: &[String], limit: usize) -> Option<
                 combined.as_str()
             }
         }
-        Message::Subagent { .. } | Message::Deck => return None,
+        Message::Marker { .. } | Message::Subagent { .. } | Message::Deck => return None,
     };
     if text.is_empty() {
         return None;
