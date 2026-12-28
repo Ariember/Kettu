@@ -11128,14 +11128,17 @@ export class SessionManager {
   ): Promise<SessionOptions> {
     if (isExternalAgent(record.agentId)) return { titled: true }
     const freshPrefix = options?.freshPrefix === true
-    if (
-      (freshPrefix || record.acpSessionId === '') &&
-      (harnessOf(record.agentId) === 'antigravity' || harnessOf(record.agentId) === 'codex') &&
-      this.isPersonalBotMain(record) &&
-      record.suggestRoute === 'off' &&
-      this.wantsPromptSuggestions(record)
-    ) {
-      delete record.suggestRoute
+    if (!options?.aside && record.suggestRoute === 'off' && this.wantsPromptSuggestions(record)) {
+      const harness = harnessOf(record.agentId)
+      if (harness === 'codex' && record.origin === 'user') {
+        // Codex takes developer instructions on resume as well as on creation.
+        record.suggestRoute = codexSuggestMode()
+      } else if (
+        (freshPrefix || record.acpSessionId === '') &&
+        (harness === 'antigravity' || harness === 'codex')
+      ) {
+        delete record.suggestRoute
+      }
     }
     const project = await this.projectGate.projectState(sessionId, record)
     const projectHooks = this.projectGate.projectHooksGate(sessionId)
@@ -12235,6 +12238,26 @@ export class SessionManager {
     return true
   }
 
+  // A connected thread may still have its original, suggestion-free instructions.
+  // Antigravity also keeps those instructions across resumes.
+  private needsTurnSuggestionMarker(live: Live): boolean {
+    const { record } = live
+    if (
+      record.suggestRoute !== 'off' ||
+      record.origin !== 'user' ||
+      !this.wantsPromptSuggestions(record) ||
+      planModeOn(live.thread.session.config) ||
+      this.deps.mcp?.builtinsOff?.(live.id)
+    ) {
+      return false
+    }
+    const harness = harnessOf(record.agentId)
+    return (
+      (harness === 'codex' && codexSuggestMode() === 'marker') ||
+      (harness === 'antigravity' && agySuggestMode() === 'marker')
+    )
+  }
+
   /** Pauses agent-side post-turn prompt suggestions while a session is not shown in front. */
   private syncPromptSuggestionsPaused(live: Live): void {
     const connection = live.connection
@@ -12242,6 +12265,33 @@ export class SessionManager {
     if (!this.wantsPromptSuggestions(live.record)) return
     const paused = this.shown.size > 0 && !this.inFront(live.id)
     void connection.setPromptSuggestionsPaused(live.record.acpSessionId, paused)
+  }
+
+  promptSuggestionsChanged(enabled: boolean): void {
+    for (const live of this.live.values()) {
+      if (!enabled) {
+        this.stopSuggesting(live.id)
+        if (live.thread.session.suggestion || live.thread.session.suggestionSkippedReason) {
+          this.update(live, { suggestion: null, suggestionSkippedReason: null })
+        }
+        if (live.record.acpSessionId) {
+          void live.connection?.setPromptSuggestionsPaused?.(live.record.acpSessionId, true)
+        }
+        continue
+      }
+      if (!live.connection || live.closing || !this.wantsPromptSuggestions(live.record)) continue
+      const runtime = this.deps.agents.runtime(live.record.agentId)
+      const route = this.suggestionRouteOf(live.record, runtime)
+      // Native Claude suggestions and the suggestion tool are negotiated at attach.
+      // Reopen on the next turn without interrupting any work in progress.
+      if (
+        (route === 'claude' || route === 'tool') &&
+        runtime?.init.capabilities.closeSession &&
+        this.canReopen(live)
+      ) {
+        live.releaseAfterIdle ??= 'prompt suggestions enabled'
+      }
+    }
   }
 
   /** The Antigravity suggestion route to persist when `session/new` creates this session. */
@@ -31011,7 +31061,10 @@ export class SessionManager {
         const plan = slash ? null : unfinishedPlan(live.thread, turn.entryId)
         const lacks =
           slash || live.record.origin === 'subagent' ? null : mcpNote(live, turn.turnId, this.deps)
+        turn.requestedSuggestionMarker =
+          !slash && isUserMessage && this.needsTurnSuggestionMarker(live)
         const notes = [lacks, plan].filter((note) => note !== null)
+        if (turn.requestedSuggestionMarker) notes.push(SUGGEST_MARKER_PROMPT)
         let wire = [
           ...notes.map((note) => ({ type: 'text' as const, text: `${note}\n\n` })),
           ...carried,
@@ -37118,7 +37171,9 @@ export class SessionManager {
     if (!this.wantsPromptSuggestions(live.record) || planModeOn(live.thread.session.config)) {
       return true
     }
-    const route = this.suggestionRouteOf(live.record, this.deps.agents.runtime(live.record.agentId))
+    const route = turn.requestedSuggestionMarker
+      ? 'marker'
+      : this.suggestionRouteOf(live.record, this.deps.agents.runtime(live.record.agentId))
     if (route === 'tool') {
       if (turn.suggestion !== null) this.update(live, { suggestion: turn.suggestion })
       return true

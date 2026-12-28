@@ -824,7 +824,6 @@ export class LiveSettings {
       continueAfterLimit: false,
       sessionTitles: false,
       localizeUpstreamTitles: false,
-      promptSuggestions: false,
     })
     this.current.agents = { codex: { enabled: true }, antigravity: { enabled: true } }
   }
@@ -848,6 +847,11 @@ export class LiveSettings {
     const hasOnboarding = Object.hasOwn(saved.value, 'onboarding')
     const patch = { ...saved.value }
     delete patch.version
+    const promptSuggestionsDefaultOn = patch.promptSuggestionsDefaultOn
+    delete patch.promptSuggestionsDefaultOn
+    if (promptSuggestionsDefaultOn !== undefined && promptSuggestionsDefaultOn !== true) {
+      throw new PreviewError('host_start_failed')
+    }
     let next = structuredClone(this.current)
     next.updates.autoUpdateSafeExtensions = false
     if (Object.hasOwn(patch, 'developerPaths')) {
@@ -958,6 +962,11 @@ export class LiveSettings {
     )
       throw new PreviewError('host_start_failed')
     next = loadStoredPreferences(next, patch)
+    // Old builds persisted false even when the user never touched this switch.
+    // The next normal save marks the profile so later opt-outs survive reloads.
+    if (!promptSuggestionsDefaultOn) {
+      next.general.promptSuggestions = DEFAULT_SETTINGS.general.promptSuggestions
+    }
     if (!hasOnboarding) {
       // Existing GPUI profiles written before onboarding support must not be re-prompted.
       next = { ...next, onboarding: { done: true, step: 'welcome' } }
@@ -1472,6 +1481,7 @@ export class LiveSettings {
       this.file,
       JSON.stringify({
         version: 1,
+        promptSuggestionsDefaultOn: true,
         ...(filter !== null && { hostFilter: filter }),
         lastSession,
         lastProject,

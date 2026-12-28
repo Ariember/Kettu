@@ -219,6 +219,8 @@ export interface Turn {
   ends: (() => void)[]
   /** The next message the agent's tool suggested in the turn, shown once it ends normally. */
   suggestion: string | null
+  /** This prompt requested a marker because the original session instructions did not. */
+  requestedSuggestionMarker?: boolean
   /** Next-message suggestion outcome extracted from a hidden reply-tail marker. */
   markerSuggestion: { text: string | null; status: MarkerSuggestStatus } | null
   /** Provider turn id reported when the turn finished (e.g. Codex turn id for `thread/sample`). */

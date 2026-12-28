@@ -6084,6 +6084,9 @@ export class AgentHost {
     if (previous.continueAfterLimit !== next.continueAfterLimit) {
       this.sessions.continueSettingChanged(next.continueAfterLimit)
     }
+    if (previous.promptSuggestions !== next.promptSuggestions) {
+      this.sessions.promptSuggestionsChanged(next.promptSuggestions)
+    }
     if (previous.autoResumeAfterUpdate !== next.autoResumeAfterUpdate) {
       this.sessions.autoResumeAfterUpdateSettingChanged(
         next.autoResumeAfterUpdate ?? DEFAULT_SETTINGS.general.autoResumeAfterUpdate,

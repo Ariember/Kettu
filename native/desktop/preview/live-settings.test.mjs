@@ -546,6 +546,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         const fresh = await open()
         assert.equal(fresh.host().autoUpdateSafeExtensions, true)
         assert.deepEqual(fresh.snapshot().onboarding, { done: false, step: 'welcome' })
+        assert.equal(fresh.host().promptSuggestions, true)
         assert.equal(
           JSON.parse(await readFile(file, 'utf8')).updates.autoUpdateSafeExtensions,
           true,
@@ -580,8 +581,27 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         lock.close()
       }
     }
-    // New profiles leave agent-managed background work disabled. An explicit
-    // local change must reach the running host and survive the next launch.
+    // Older desktop builds wrote the old default even on unrelated preference changes.
+    {
+      const dir = join(profile, 'legacy-prompt-suggestions')
+      await mkdir(dir)
+      const saved = { version: 1, general: { promptSuggestions: false, language: 'zh-CN' } }
+      await writeFile(join(dir, 'settings.json'), JSON.stringify(saved))
+      const prefs = new LiveSettings(dir, 'en')
+      await prefs.load()
+      assert.equal(prefs.host().promptSuggestions, true)
+      assert.equal(prefs.snapshot().general.language, 'zh-CN')
+      await prefs.bind(async () => {})
+      await prefs.handle(0, 1, {
+        action: 'patch',
+        patch: { general: { promptSuggestions: false } },
+      })
+      const reopened = new LiveSettings(dir, 'en')
+      await reopened.load()
+      assert.equal(reopened.host().promptSuggestions, false)
+    }
+    // Only next-message suggestions start enabled. Explicit changes must reach
+    // the running host and survive the next launch.
     {
       const dir = join(profile, 'background-options')
       await mkdir(dir)
@@ -602,7 +622,10 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         applied.push(read(value))
         if (reject && !value.continueAfterLimit) throw new Error('isolated host rejected change')
       })
-      assert.deepEqual(read(prefs.host()), current(false))
+      assert.deepEqual(
+        read(prefs.host()),
+        fields.map((key) => key === 'promptSuggestions'),
+      )
       const patch = (enabled) =>
         prefs.handle(0, 1, {
           action: 'patch',

@@ -13451,7 +13451,7 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
 
   function agyHarness(options: {
     version: string | null
-    agentId?: 'antigravity' | 'claude-code'
+    agentId?: 'antigravity' | 'claude-code' | 'codex'
     promptSuggestions?: boolean
     mode?: string
     promptResults?: Array<{
@@ -13463,6 +13463,7 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
     const mcpCalls: { kind: 'servers' | 'guide'; suggests: unknown; plan: unknown }[] = []
     const diagLogs: string[] = []
     const newSessionOptions: SessionOptions[] = []
+    const prompts: Array<readonly PromptBlock[]> = []
     let nextAcp = 0
     let promptIndex = 0
     const connection = {
@@ -13470,6 +13471,7 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
       closed: new Promise<void>(() => {}),
       allowsKettuTools: agentId === 'antigravity',
       systemPromptAppend: agentId === 'antigravity',
+      ownInstructions: agentId === 'codex',
       register: () => {},
       unregister: () => {},
       reopen: () => {},
@@ -13495,7 +13497,8 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
       resumeSession: async () => ({ config: [] }),
       loadSession: async () => ({ config: [] }),
       closeSession: async () => {},
-      prompt: async () => {
+      prompt: async (_id: string, content: readonly PromptBlock[]) => {
+        prompts.push(content)
         const next = options.promptResults?.[promptIndex++] ?? {}
         return {
           stopReason: next.stopReason ?? ('end_turn' as StopReason),
@@ -13522,7 +13525,7 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
       connection,
     }
     const agents = {
-      name: () => (agentId === 'antigravity' ? 'Google Antigravity' : 'Claude Code'),
+      name: () => agentId,
       isDisabled: () => false,
       signedIn: () => {},
       authRequired: () => {},
@@ -13565,24 +13568,87 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
       diagLogs.push(message)
       origLog(level, message)
     }
-    const { sessions, file } = manager(
-      {},
-      {
-        agents,
-        mcp,
-        settings: { promptSuggestions: options.promptSuggestions ?? true },
-        diagnostics: diag,
-      },
-    )
+    const settings = { promptSuggestions: options.promptSuggestions ?? true }
+    const { sessions, file } = manager({}, { agents, mcp, settings, diagnostics: diag })
     return {
       sessions,
       file,
+      settings,
+      prompts,
       mcpCalls,
       diagLogs,
       newSessionOptions,
       promptCount: () => promptIndex,
     }
   }
+
+  it.each(['codex', 'antigravity'] as const)(
+    'enables suggestions in an open %s session created with suggestions off',
+    async (agentId) => {
+      delete process.env.KETTU_CODEX_SUGGEST
+      delete process.env.KETTU_AGY_SUGGEST
+      const repo = path.join(dir, 'repo-suggestion-toggle')
+      await mkdir(repo, { recursive: true })
+      const markerSuggestion = { text: 'Run the checks', status: 'hit' as const }
+      const run = agyHarness({
+        agentId,
+        version: '1.5.18',
+        promptSuggestions: false,
+        promptResults: [{}, { markerSuggestion }, { markerSuggestion }],
+      })
+      await run.sessions.load()
+      const { id } = await run.sessions.create({
+        agentId,
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'First turn' }],
+      })
+      const ready = async () =>
+        expect((await run.sessions.snapshot(id)).session.status).toBe('ready')
+      await vi.waitFor(ready)
+      await run.file.flush()
+      expect((await run.file.load()).sessions.find((s) => s.id === id)?.suggestRoute).toBe('off')
+
+      run.settings.promptSuggestions = true
+      run.sessions.promptSuggestionsChanged(true)
+      await run.sessions.prompt(id, [{ type: 'text', text: 'Continue' }])
+      await vi.waitFor(ready)
+      const snapshot = await run.sessions.snapshot(id)
+      expect(snapshot.session.suggestion).toBe(markerSuggestion.text)
+      expect(JSON.stringify(run.prompts[1])).toContain('<!--kettu-next: MESSAGE-->')
+      expect(JSON.stringify(snapshot.entries)).not.toContain('<!--kettu-next:')
+      expect(run.newSessionOptions).toHaveLength(1)
+
+      run.settings.promptSuggestions = false
+      run.sessions.promptSuggestionsChanged(false)
+      expect((await run.sessions.snapshot(id)).session.suggestion).toBeNull()
+      await run.sessions.prompt(id, [{ type: 'text', text: 'Last turn' }])
+      await vi.waitFor(ready)
+      expect(JSON.stringify(run.prompts[2])).not.toContain('<!--kettu-next:')
+      expect((await run.sessions.snapshot(id)).session.suggestion).toBeNull()
+
+      await run.sessions.flush()
+      run.sessions.shutdown()
+      const resumed = agyHarness({
+        agentId,
+        version: '1.5.18',
+        promptResults: [{ markerSuggestion }],
+      })
+      await resumed.sessions.load()
+      await resumed.sessions.prompt(id, [{ type: 'text', text: 'After restart' }])
+      await vi.waitFor(async () =>
+        expect((await resumed.sessions.snapshot(id)).session.suggestion).toBe(
+          markerSuggestion.text,
+        ),
+      )
+      expect(resumed.newSessionOptions).toHaveLength(0)
+      if (agentId === 'codex') {
+        expect(resumed.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'marker', plan: true })
+        expect(JSON.stringify(resumed.prompts[0])).not.toContain('<!--kettu-next:')
+      } else {
+        expect(JSON.stringify(resumed.prompts[0])).toContain('<!--kettu-next: MESSAGE-->')
+      }
+    },
+  )
 
   it('hides set_plan for agy >= 1.5.18 while keeping fallback for agy < 1.5.18, unknown version, and other agents', async () => {
     delete process.env.KETTU_AGY_SUGGEST
@@ -15684,13 +15750,8 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
       runtime: () => runtime,
       ensureReady: vi.fn(async () => runtime),
     }
-    const { sessions } = manager(
-      {},
-      {
-        agents,
-        settings: { promptSuggestions: true },
-      },
-    )
+    const settings = { promptSuggestions: true }
+    const { sessions } = manager({}, { agents, settings })
     await sessions.load()
 
     // 1. Interactive foreground user session on official Claude gets suggestions: true.
@@ -15746,6 +15807,30 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
       expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-1', paused: true })
       expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-5', paused: false })
     })
+
+    settings.promptSuggestions = false
+    sessions.promptSuggestionsChanged(false)
+    expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-5', paused: true })
+    const disabled = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Started while disabled' }],
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(disabled.id)).session.status).toBe('ready'),
+    )
+    expect(newSessionCalls.at(-1)?.options.suggestions).toBeUndefined()
+    settings.promptSuggestions = true
+    sessions.promptSuggestionsChanged(true)
+    await sessions.prompt(disabled.id, [{ type: 'text', text: 'Continue' }])
+    await vi.waitFor(() =>
+      expect(connection.resumeSession).toHaveBeenCalledWith(
+        'claude-s-6',
+        expect.any(String),
+        expect.objectContaining({ suggestions: true }),
+      ),
+    )
+    expect(newSessionCalls).toHaveLength(6)
   })
 })
 
