@@ -200,6 +200,7 @@ fn find_code_block_command(
             None
         }
         MdBlockKind::Paragraph(_)
+        | MdBlockKind::Reply(_)
         | MdBlockKind::Heading { .. }
         | MdBlockKind::Table(_)
         | MdBlockKind::Rule => None,

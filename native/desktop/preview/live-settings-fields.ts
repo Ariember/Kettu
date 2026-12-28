@@ -18,6 +18,7 @@ export const desktopFields = {
     'confirmQuitWhileRunning',
     'sessionTitles',
     'promptSuggestions',
+    'replyCards',
     'lightModel',
     'localizeUpstreamTitles',
     'sessionTitleConstraints',

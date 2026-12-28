@@ -28,6 +28,7 @@ use super::{
 pub(crate) mod command;
 mod media;
 pub(crate) mod plugin_slot;
+pub(super) mod reply;
 mod tail;
 
 pub(super) use plugin_slot::CodeFenceSlots;
@@ -255,6 +256,7 @@ pub(super) enum MdBlockKind {
         text: RichTextData,
     },
     Code(CodeBlockData),
+    Reply(Arc<reply::Block>),
     BlockQuote {
         kind: Option<BlockQuoteKind>,
         blocks: Vec<MdBlockKind>,
@@ -284,6 +286,10 @@ pub(super) struct CachedMarkdown {
 impl CachedMarkdown {
     pub(super) fn has_images(&self) -> bool {
         !self.galleries.is_empty()
+            || self
+                .blocks
+                .iter()
+                .any(|b| matches!(&b.kind, MdBlockKind::Reply(block) if block.is_image_compare()))
     }
 
     #[cfg(feature = "visual-tests")]
@@ -393,6 +399,17 @@ fn collect_block_segments(
     out: &mut Vec<SourceSegment>,
 ) {
     match kind {
+        MdBlockKind::Reply(block) => {
+            out.push(SourceSegment {
+                node: SelectableId {
+                    msg_ix,
+                    seg_ix: *seg_ix,
+                },
+                raw_text: block.plain.clone(),
+                pad_bytes: Arc::from([]),
+            });
+            *seg_ix += 1;
+        }
         MdBlockKind::Paragraph(rich) | MdBlockKind::Heading { text: rich, .. } => {
             if !rich.is_empty() {
                 out.push(SourceSegment {
@@ -985,13 +1002,26 @@ fn parse_blocks(
                         },
                     )) = stack.pop()
                     {
-                        let data = build_code_block_data_with_fence(&info, &buf, is_fenced);
-                        push_kind(
-                            &mut stack,
-                            &mut top_blocks,
-                            start..range.end,
-                            MdBlockKind::Code(data),
-                        );
+                        let kind = if is_fenced
+                            && stack.is_empty()
+                            && let Some(meta) = crate::reply_cards::meta(&info)
+                        {
+                            let original = &slice[start..range.end];
+                            let done = !has_unclosed_code_fence(original);
+                            MdBlockKind::Reply(Arc::new(reply::Block::new(
+                                meta,
+                                &buf,
+                                done,
+                                original,
+                                base_offset + start,
+                                galleries,
+                            )))
+                        } else {
+                            MdBlockKind::Code(build_code_block_data_with_fence(
+                                &info, &buf, is_fenced,
+                            ))
+                        };
+                        push_kind(&mut stack, &mut top_blocks, start..range.end, kind);
                     }
                 }
                 TagEnd::BlockQuote(_) => {
@@ -1635,6 +1665,7 @@ fn is_keyword(w: &str) -> bool {
 }
 
 pub(super) struct MarkdownRenderCtx<'a> {
+    pub card_revision: u64,
     pub session_ix: usize,
     pub msg_ix: usize,
     pub images: Option<&'a super::images::ThreadImages>,
@@ -1754,6 +1785,7 @@ pub(super) fn thread_code_size(t: Theme, settings: &crate::settings::Settings) -
 pub(super) fn render_markdown_doc_with_slots(
     doc: &CachedMarkdown,
     rctx: &MarkdownRenderCtx<'_>,
+    place: &mut reply::Place<'_>,
     reply_commands: Option<&command::ReplyCommandContext>,
     fence_slots: Option<&CodeFenceSlots>,
     cx: &mut Context<Workbench>,
@@ -1798,15 +1830,24 @@ pub(super) fn render_markdown_doc_with_slots(
         }
         let block = &doc.blocks[b_idx];
         let is_last_block = b_idx + 1 == block_count;
-        let el = render_block_kind(
-            &block.kind,
-            rctx,
-            extras,
-            &mut seg_ix,
-            &mut code_ix,
-            is_last_block,
-            cx,
-        );
+        let el = if let MdBlockKind::Reply(card) = &block.kind {
+            let node = SelectableId {
+                msg_ix: rctx.msg_ix,
+                seg_ix,
+            };
+            seg_ix += 1;
+            reply::render(card, node, place, rctx, &doc.galleries, cx)
+        } else {
+            render_block_kind(
+                &block.kind,
+                rctx,
+                extras,
+                &mut seg_ix,
+                &mut code_ix,
+                is_last_block,
+                cx,
+            )
+        };
         let prev = b_idx.checked_sub(1).map(|ix| &doc.blocks[ix].kind);
         container = container.child(el.mt(px(block_gap(prev, &block.kind, prose))));
         tail.rendered(seg_ix, code_ix);
@@ -2040,6 +2081,7 @@ fn render_block_kind(
             }
             list_col
         }
+        MdBlockKind::Reply(_) => unreachable!("only top-level fences become cards"),
         MdBlockKind::Table(table) => render_table(table, rctx, seg_ix),
         MdBlockKind::Rule => div().w_full().h(px(1.)).bg(t.c("border-subtle")),
     };

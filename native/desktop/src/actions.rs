@@ -928,6 +928,7 @@ impl Workbench {
             );
             return false;
         }
+        let from_card = message.reply_card.is_some();
         let mut queued_live = false;
         if self.sessions[id].running
             || self.sessions[id].queue.has_messages()
@@ -944,6 +945,10 @@ impl Workbench {
             self.sessions[id].running = true;
         } else {
             self.start_preview(id, message.text, cx);
+        }
+        if from_card {
+            cx.notify();
+            return true;
         }
         self.sessions[id].draft.clear();
         self.with_suppressed_draft_change(|this| {

@@ -78,6 +78,8 @@ Install and sign in to the agent's CLI first. From the repository root run `pnpm
 4. Add files or a project folder, or paste an image to send attachments. Answer approvals, questions, decisions, structured MCP forms, review cards and declarative GenUI cards inline. Stop cancels the current turn, and switching chats leaves it running on the host.
    - URL authorization cards show only the site origin. Approving once in a local `--live` session attempts to open a validated safe URL in your system browser, while remote, unsupported or unsafe requests can still be declined.
    - Declarative GenUI cards render fields, tabs, tables and charts inline and update `visibleWhen` conditions as you edit the draft.
+   - Under **Settings > Conversation > Reply cards**, choose **Auto**, **When asked** or **Off**. The desktop reads fenced `ui <kind>` blocks in assistant Markdown, including saved replies. Choose **Off** to read their tables or text. Interactive answers go to the same session as ordinary messages and leave the composer draft in place.
+   - GPUI draws `chart`, `stats`, `usage`, `points`, `compare`, `checks`, `steps`, `facts`, `table`, `links`, `files`, `gallery`, `code`, `timeline`, `choice`, `ask`, `form`, `todo` and `draft`. HTML in a `ui app` fence never runs.
    - Open an HTML GenUI card manually in a local live session. Windows embeds the offline WebView2 surface in the conversation. Save, submit and done go directly to the pending request. If the view cannot open, use the text fallback and dismiss button.
 5. Click workspace links in Markdown (`path`, `path:line` or `file://` links inside the session workspace) to open that file and line. For links in agent replies, choose the system browser or **Ask** under **Settings › Browser**. You can require confirmation on first visits, remember a site in the prompt or remove its saved choice later. The local profile keeps up to 200 first-visit markers as host and site digests. **Clear browsing data** removes those markers after confirmation, keeping your saved choices and system browser data intact. Fetching a text summary from the prompt contacts the site. Expand turn change rows to inspect patches or open live working diffs in the **Diff** or **Git** panel.
 6. Use `Ctrl+J` or `/btw` for a side question on supported agents and **Requests** for recent model and token summaries. You can quote or fork a reply, rewind to an earlier prompt, preview and undo a turn's file edits, hand off a session, or edit and undo queued prompts.
@@ -241,6 +243,12 @@ cargo run --locked --features visual-tests -- --empty --capture-remote ../../out
 ```
 
 Run `node native/desktop/preview/verify-settings.mjs` from the repository root to exercise the settings adapters with temporary profiles, simulated peers and synthetic credentials. The individual `live-hosting.test.mjs` suite also checks the direct listener over loopback, web client consent, file inbox, forwarding permissions, mobile pairing, account approval, short-code cancellation, relay changes and device revocation.
+
+To explore the 19 native reply cards, run the following from `native/desktop`. Each sidebar session contains one example. Answers stay in memory and the gallery uses bundled app icons. Add `--capture-suite ../../out/gpui-visual/cards` to save each view and exercise the chart, choice, form and to-do controls.
+
+```sh
+cargo run --locked --features visual-tests -- --reply-cards --zh --light --size 1190x840
+```
 
 Each run stores the GPUI window's own frames in a fresh directory under `out/gpui-visual/`. The full suite dispatches events to that window, checks the resulting state, exercises side questions, panel selection and tab management, and tests workflow YAML with the existing host parser. Compare captures with reference images at the same logical size, display scale and language.
 

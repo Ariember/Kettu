@@ -398,6 +398,7 @@ describe('24-entry Settings nav regrouping, aliases, and zh-CN Model providers r
     expect(CATALOG['general.session-title-constraints'].section).toBe('conversation')
     expect(CATALOG['general.localize-upstream-titles'].section).toBe('conversation')
     expect(CATALOG['general.prompt-suggestions'].section).toBe('conversation')
+    expect(CATALOG['general.reply-cards'].section).toBe('conversation')
     expect(CATALOG['general.thinking-translation-model'].section).toBe('conversation')
     expect(CATALOG['usage.indicators'].section).toBe('conversation')
     expect(CATALOG['general.prompt-cache-drop-notice'].section).toBe('notifications')
@@ -413,7 +414,7 @@ describe('24-entry Settings nav regrouping, aliases, and zh-CN Model providers r
     expect(CATALOG['usage.clear-record'].section).toBe('storage')
 
     const openedTargets: SettingsTarget[] = []
-    const { tools } = makeTools()
+    const { tools, readFile } = makeTools()
     const spyTools = new SettingsTools({
       ...(tools as unknown as { deps: SettingsToolsDeps }).deps,
       open: (_sessionId, target) => {
@@ -426,6 +427,12 @@ describe('24-entry Settings nav regrouping, aliases, and zh-CN Model providers r
     expect(openedTargets).toEqual([
       { section: 'workflows', item: null, row: 'workflow-auto', desktop: false },
     ])
+
+    const changed = await tools.call(caller, CHANGE_SETTINGS, {
+      changes: [{ id: 'general.reply-cards', value: 'ask' }],
+    })
+    expect(changed.isError).toBeUndefined()
+    expect(readFile().general.replyCards).toBe('ask')
   })
 
   it('renames zh-CN providers label to 模型服务商 while keeping 模型 API as a search keyword only', () => {

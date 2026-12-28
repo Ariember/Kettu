@@ -170,6 +170,14 @@ export interface OnboardingState {
 export const NEW_SESSION_LISTS = ['sessions', 'artifacts', 'off'] as const
 export type NewSessionList = (typeof NEW_SESSION_LISTS)[number]
 
+/** When agents draw native reply cards in replies: automatically, only when asked, or never. */
+export const REPLY_CARD_MODES = ['auto', 'ask', 'off'] as const
+export type ReplyCardMode = (typeof REPLY_CARD_MODES)[number]
+
+export function isReplyCardMode(value: unknown): value is ReplyCardMode {
+  return typeof value === 'string' && (REPLY_CARD_MODES as readonly string[]).includes(value)
+}
+
 /** What sending while a turn runs does by default: queue it, or steer into the turn. */
 export const RUNNING_SENDS = ['queue', 'steer'] as const
 export type RunningSend = (typeof RUNNING_SENDS)[number]
@@ -306,6 +314,7 @@ export interface SettingsFile {
     trayIcon: boolean // show the icon in the menu bar, notification area or system tray
     sessionTitles: boolean // a small model titles a session its agent leaves untitled
     promptSuggestions: boolean // the agent guesses the next message after a turn, filled with Tab
+    replyCards: ReplyCardMode // when agents draw inline reply cards in replies: auto, ask, or off
     continueAfterLimit: boolean // a session carries on when the window that stopped it resets
     /** Automatically resume interrupted sessions after an app update restart (on by default). */
     autoResumeAfterUpdate: boolean
@@ -1304,6 +1313,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     trayIcon: true,
     sessionTitles: true,
     promptSuggestions: true,
+    replyCards: 'auto',
     continueAfterLimit: true,
     autoResumeAfterUpdate: true,
     autoSwitchAccountOnLimit: false,
@@ -1682,6 +1692,8 @@ export interface HostSettings {
   }
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
+  /** When agents draw inline reply cards in replies; omitted defaults to `'auto'`. */
+  replyCards?: ReplyCardMode
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets
   /** Automatically resume interrupted sessions after an app update restart; omitted/true means enabled. */
   autoResumeAfterUpdate?: boolean

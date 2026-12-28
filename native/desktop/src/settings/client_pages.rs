@@ -361,6 +361,22 @@ fn thinking_mode_options(t: Theme) -> [(usize, &'static str); 2] {
     ]
 }
 
+fn normalize_reply_cards_mode(mode: &str) -> &'static str {
+    match mode {
+        "ask" => "ask",
+        "off" => "off",
+        _ => "auto",
+    }
+}
+
+fn reply_cards_options(t: Theme) -> [(&'static str, &'static str); 3] {
+    [
+        ("auto", t.setting("general.replyCards.auto")),
+        ("ask", t.setting("general.replyCards.ask")),
+        ("off", t.setting("general.replyCards.off")),
+    ]
+}
+
 fn usage_indicators(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let mut options = row().flex_wrap().gap(px(6.));
@@ -486,6 +502,20 @@ pub(crate) fn render_conversation_page(
         cx,
         |this, val, _, cx| {
             this.settings.thinking_mode = val;
+            cx.notify();
+        },
+    );
+
+    let reply_cards_opts = reply_cards_options(t);
+    let reply_cards_seg = segmented(
+        t,
+        "seg-reply-cards",
+        normalize_reply_cards_mode(&this.settings.reply_cards),
+        &reply_cards_opts,
+        cx,
+        |this, val, _, cx| {
+            this.settings.reply_cards = val.to_owned();
+            this.sync_live_settings(cx);
             cx.notify();
         },
     );
@@ -932,6 +962,15 @@ pub(crate) fn render_conversation_page(
                 ))
                 .child(setting_row(
                     t,
+                    "conv-reply-cards",
+                    flashed,
+                    false,
+                    t.setting("general.replyCards.name"),
+                    Some(t.setting("general.replyCards.description")),
+                    reply_cards_seg,
+                ))
+                .child(setting_row(
+                    t,
                     "conv-code-layout",
                     flashed,
                     false,
@@ -1169,7 +1208,8 @@ pub(crate) use notifications::render_notifications_page;
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseBehavior, normalize_thinking_mode, sidebar_page_pill_visible, thinking_mode_options,
+        CloseBehavior, normalize_reply_cards_mode, normalize_thinking_mode, reply_cards_options,
+        sidebar_page_pill_visible, thinking_mode_options,
     };
     use crate::{Page, sidebar::SIDEBAR_PAGES, ui::Theme};
 
@@ -1261,5 +1301,30 @@ mod tests {
         assert_eq!(normalize_thinking_mode(1), 1);
         assert_eq!(normalize_thinking_mode(2), 2);
         assert_eq!(normalize_thinking_mode(usize::MAX), 2);
+    }
+
+    #[test]
+    fn reply_cards_modes_match_the_three_shared_states_in_both_languages() {
+        let t = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        assert_eq!(
+            reply_cards_options(t),
+            [("auto", "Auto"), ("ask", "When asked"), ("off", "Off")]
+        );
+        assert_eq!(
+            reply_cards_options(Theme { zh: true, ..t }),
+            [("auto", "自动"), ("ask", "按需"), ("off", "关闭")]
+        );
+        assert_eq!(normalize_reply_cards_mode("auto"), "auto");
+        assert_eq!(normalize_reply_cards_mode("ask"), "ask");
+        assert_eq!(normalize_reply_cards_mode("off"), "off");
+        assert_eq!(normalize_reply_cards_mode(""), "auto");
+        assert_eq!(normalize_reply_cards_mode("unknown"), "auto");
     }
 }

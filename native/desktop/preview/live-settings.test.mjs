@@ -547,6 +547,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         assert.equal(fresh.host().autoUpdateSafeExtensions, true)
         assert.deepEqual(fresh.snapshot().onboarding, { done: false, step: 'welcome' })
         assert.equal(fresh.host().promptSuggestions, true)
+        assert.equal(fresh.host().replyCards, 'auto')
+        assert.equal(fresh.snapshot().general.replyCards, 'auto')
         assert.equal(
           JSON.parse(await readFile(file, 'utf8')).updates.autoUpdateSafeExtensions,
           true,
@@ -3479,6 +3481,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         patch: {
           general: {
             newSessionList: 'artifacts',
+            replyCards: 'ask',
             background: true,
             trayIcon: false,
             openAtLogin: true,
@@ -3509,6 +3512,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       })
     ).data
     assert.equal(sharedPatchReply.general.newSessionList, 'artifacts')
+    assert.equal(sharedPatchReply.general.replyCards, 'ask')
+    assert.equal(applied.at(-1).replyCards, 'ask')
     assert.equal(sharedPatchReply.general.background, true)
     assert.equal(sharedPatchReply.general.trayIcon, false)
     assert.equal(sharedPatchReply.general.openAtLogin, true)
@@ -3562,6 +3567,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     await reloadedShared.load()
     const reloadedSharedWire = await reloadedShared.handle(0, 1, get)
     assert.equal(reloadedSharedWire.general.newSessionList, 'artifacts')
+    assert.equal(reloadedSharedWire.general.replyCards, 'ask')
+    assert.equal(reloadedShared.host().replyCards, 'ask')
     assert.equal(reloadedSharedWire.general.background, true)
     assert.equal(reloadedSharedWire.general.trayIcon, false)
     assert.equal(reloadedSharedWire.general.openAtLogin, true)
@@ -4475,7 +4482,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         code: 'host_start_failed',
       })
 
-      // Live IPC settings.patch remains strict against retired keys.
+      // Live IPC settings.patch remains strict against retired keys and invalid replyCards modes.
       await assert.rejects(
         () =>
           legacySettings.handle(0, 2, {
@@ -4483,6 +4490,14 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
             patch: { appearance: { sidebarPins: 'byHost' } },
           }),
         { name: 'PreviewError', code: 'unexpected_field' },
+      )
+      await assert.rejects(
+        () =>
+          legacySettings.handle(0, 3, {
+            action: 'patch',
+            patch: { general: { replyCards: 'invalid' } },
+          }),
+        { name: 'PreviewError', code: 'invalid_request' },
       )
     } finally {
       await rm(legacyProfile, { recursive: true, force: true, maxRetries: 3 })

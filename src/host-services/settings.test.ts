@@ -6856,3 +6856,56 @@ describe('where direct connections listen, on load', () => {
     expect(patch('all')).toThrow()
   })
 })
+
+describe('general.replyCards', () => {
+  it('defaults to auto, validates modes, propagates to hostSettings and remote host parts, and syncs portably', async () => {
+    expect(DEFAULT_SETTINGS.general.replyCards).toBe('auto')
+    expect(hostSettings(DEFAULT_SETTINGS, 'en').replyCards).toBe('auto')
+    expect(PORTABLE_SETTINGS_KEYS).toContain('general.replyCards')
+
+    // Valid modes persist and propagate to hostSettings and portable sync payloads.
+    const store = await SettingsStore.load(dir)
+    for (const mode of ['ask', 'off', 'auto'] as const) {
+      store.update({ general: { replyCards: mode } })
+      expect(store.get().general.replyCards).toBe(mode)
+      expect(hostSettings(store.get(), 'en').replyCards).toBe(mode)
+      expect(extractPortableSettings(store.get())['general.replyCards']).toBe(mode)
+    }
+    store.update({ general: { replyCards: 'ask' } })
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().general.replyCards).toBe('ask')
+
+    // Invalid patches fail closed; corrupt disk values fall back to 'auto'.
+    expect(() => validateSettingsPatch({ general: { replyCards: 'always' } })).toThrow()
+    await save({ version: 1, general: { replyCards: 'invalid' } })
+    expect((await SettingsStore.load(dir)).get().general.replyCards).toBe('auto')
+
+    // Remote host part carries replyCards and defaults cleanly for legacy hosts that omit it.
+    const part = hostSettingsPart(store.get())
+    expect(part.general.replyCards).toBe('ask')
+    expect(withHostSettings(DEFAULT_SETTINGS, part).general.replyCards).toBe('ask')
+    const legacyPart = structuredClone(part)
+    delete legacyPart.general.replyCards
+    expect(withHostSettings(store.get(), legacyPart).general.replyCards).toBe('auto')
+
+    // Catalog metadata and en/zh-CN product copy cover all three modes.
+    const entry = CATALOG['general.reply-cards']
+    expect(entry.section).toBe('conversation')
+    expect(entry.part).toBe('host')
+    expect(entry.access).toBe('change')
+    expect(entry.get?.(store.get(), null)).toBe('ask')
+    expect(entry.patch?.('off', store.get(), null)).toEqual({ general: { replyCards: 'off' } })
+    expect(enSettingsLocale.general.replyCards).toMatchObject({
+      name: 'Reply cards',
+      auto: 'Auto',
+      ask: 'When asked',
+      off: 'Off',
+    })
+    expect(zhSettingsLocale.general.replyCards).toMatchObject({
+      name: '回复卡片',
+      auto: '自动',
+      ask: '按需',
+      off: '关闭',
+    })
+  })
+})

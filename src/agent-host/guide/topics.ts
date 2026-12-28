@@ -4,6 +4,7 @@
 import { ARTIFACT_ENTRY, ARTIFACT_RESERVED, VERSION_FILES } from '@shared/artifact-files'
 import { BUILTIN_GROUP_SKILL, type KettuBuiltinGroup } from '@shared/kettu-builtin'
 import { CANVAS_FILE } from '@shared/canvas-doc'
+import type { ReplyCardMode } from '@shared/settings'
 import { TERMINAL_QUIET_MS, TERMINAL_WAIT_MS } from '@shared/terminal-agent'
 import { DEFAULT_SEND_BACK_LIMIT, MAX_WORKFLOW_STEPS, WORKFLOW_FILE_BYTES } from '@shared/workflow'
 import { WORKING_RUNS } from '@shared/routines'
@@ -63,6 +64,8 @@ export interface GuideFlags {
   browserNavigateOff?: boolean
   /** `request_file_access` 工具在当前主机上是否可用；省略视为可用。 */
   fileAccess?: boolean
+  /** When agents draw inline reply cards (`'auto'`, `'ask'`, or `'off'`); omitted defaults to `'off'`. */
+  replyCards?: ReplyCardMode
 }
 
 function groupOn(flags: GuideFlags, group: KettuBuiltinGroup): boolean {

@@ -19821,6 +19821,16 @@ export class SessionManager {
   }
 
   /**
+   * Reply cards mode changed: drop unused prepared sessions so new sessions attach with the
+   * updated guide instructions while active sessions keep their existing prompt prefix.
+   */
+  replyCardsChanged(): void {
+    for (const live of [...this.live.values()]) {
+      if (live.prepared) void this.dropPrepared(live)
+    }
+  }
+
+  /**
    * Kettu's memory was turned on or off: every prepared session started with the old setting, and
    * an open session that takes it ahead of its prompts gets it with its next one.
    */

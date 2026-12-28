@@ -3,7 +3,7 @@
 //! tool output, private reasoning, draft text and unsent queue entries.
 mod markdown;
 mod plugins;
-mod reply_cards;
+pub(crate) mod reply_cards;
 
 pub(crate) use markdown::{
     append_block, assistant_markdown, attachment_line, code_span, message_markdown, one_line,

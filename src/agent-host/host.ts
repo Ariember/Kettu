@@ -2949,6 +2949,7 @@ export class AgentHost {
         this.settings.marketplace.mcp.find((server) => server.id === serverId) ?? null,
       builtinFilter: () => this.settings.mcp.kettu,
       disabledBuiltinSkills: () => this.settings.marketplace.disabledBuiltinSkills,
+      replyCards: () => this.settings.replyCards ?? DEFAULT_SETTINGS.general.replyCards,
       cliAgents: {
         permissionCount: (sessionId) => this.sessions.permissionCount(sessionId),
         pendingCount: (sessionId) => this.sessions.pendingInterSessionOf(sessionId).length,
@@ -6086,6 +6087,12 @@ export class AgentHost {
     }
     if (previous.promptSuggestions !== next.promptSuggestions) {
       this.sessions.promptSuggestionsChanged(next.promptSuggestions)
+    }
+    if (
+      (previous.replyCards ?? DEFAULT_SETTINGS.general.replyCards) !==
+      (next.replyCards ?? DEFAULT_SETTINGS.general.replyCards)
+    ) {
+      this.sessions.replyCardsChanged()
     }
     if (previous.autoResumeAfterUpdate !== next.autoResumeAfterUpdate) {
       this.sessions.autoResumeAfterUpdateSettingChanged(

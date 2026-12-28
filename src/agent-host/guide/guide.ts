@@ -14,6 +14,7 @@ import { REPORT_TOOL } from '../report-tool'
 import { SERVICE_NAME } from '../service-name'
 import { LIST_SKILLS } from '../marketplace/skill-tools'
 import { GATEWAY_TOOL, type ToolListing } from '../tool-gateway'
+import { replyCardsPrompt } from './reply-cards'
 import {
   GUIDE_TOPICS,
   parts,
@@ -26,6 +27,7 @@ import {
 } from './topics'
 
 export type { GuideFlags, GuideTopic }
+export { NATIVE_REPLY_CARD_KINDS, replyCardsPrompt } from './reply-cards'
 
 export const GUIDE_TOOL = 'read_kettu_guide'
 
@@ -237,7 +239,10 @@ export function guidePrompt(
   listing: ToolListing = 'all',
   options: GuidePromptOptions = {},
 ): string {
-  if (options.hasTools === false) return DIAGRAM_HINT
+  const cards = flags.replyCards ? replyCardsPrompt(flags.replyCards) : ''
+  if (options.hasTools === false) {
+    return cards ? `${DIAGRAM_HINT}\n\n${cards}` : DIAGRAM_HINT
+  }
   const hasGatewayTools = options.hasGatewayTools !== false
   const hasSkillsTool = options.hasSkillsTool !== false
   const disabledTools = flags.disabledTools?.length ? new Set(flags.disabledTools) : null
@@ -340,7 +345,8 @@ export function guidePrompt(
     : list
       ? `${intro}, and its ${GUIDE_TOOL} tool says when and how to use them. Read the matching topic with it before you ${list}.${skillsHint}`
       : `${intro}.${skillsHint}`
-  return [head, reach, check, diagrams].filter(Boolean).join(' ')
+  const body = [head, reach, check, diagrams].filter(Boolean).join(' ')
+  return cards ? `${body}\n\n${cards}` : body
 }
 
 /** 分级列表折叠在网关后面的能力组清单（仅包含当前有效启用的分组）。 */

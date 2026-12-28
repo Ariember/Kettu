@@ -114,6 +114,8 @@ pub(super) struct General {
     confirm_quit_while_running: bool,
     session_titles: bool,
     prompt_suggestions: bool,
+    #[serde(default = "default_reply_cards")]
+    reply_cards: String,
     #[serde(default)]
     light_model: Option<WireLightModel>,
     #[serde(default)]
@@ -223,6 +225,18 @@ where
 
 fn default_new_session_list() -> String {
     "sessions".to_owned()
+}
+
+fn default_reply_cards() -> String {
+    "auto".to_owned()
+}
+
+fn normalize_reply_cards(value: &str) -> String {
+    match value {
+        "ask" => "ask".to_owned(),
+        "off" => "off".to_owned(),
+        _ => "auto".to_owned(),
+    }
 }
 
 fn default_auto_expand_depth() -> String {
@@ -527,6 +541,7 @@ impl Snapshot {
         s.confirm_quit = g.confirm_quit_while_running;
         s.auto_session_titles = g.session_titles;
         s.prompt_suggestions = g.prompt_suggestions;
+        s.reply_cards = normalize_reply_cards(&g.reply_cards);
         s.light_model = match &g.light_model {
             Some(WireLightModel::Session) => LightModelPref::Session,
             Some(WireLightModel::Pinned { agent_id, model }) => LightModelPref::Pinned {
@@ -740,6 +755,7 @@ fn capture_general(s: &Settings) -> Value {
         "confirmQuitWhileRunning": s.confirm_quit,
         "sessionTitles": s.auto_session_titles,
         "promptSuggestions": s.prompt_suggestions,
+        "replyCards": normalize_reply_cards(&s.reply_cards),
         "lightModel": light_model,
         "localizeUpstreamTitles": s.localize_upstream_titles,
         "sessionTitleConstraints": s.session_title_constraints,
@@ -2909,5 +2925,48 @@ mod tests {
         assert!(!from_legacy.effort_translated);
         assert!(from_legacy.notify_plugin_kinds.is_empty());
         assert!(from_legacy.remote_desktop.share_clipboard);
+    }
+
+    #[test]
+    fn reply_cards_round_trip_normalizes_and_patches_minimally() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.reply_cards, "auto");
+        let default_payload = capture(&settings);
+        assert_eq!(default_payload["general"]["replyCards"], json!("auto"));
+
+        for mode in ["ask", "off", "auto"] {
+            let mut payload = capture(&Settings::default());
+            payload["general"]["replyCards"] = json!(mode);
+            let saved: Snapshot = serde_json::from_value(payload).unwrap();
+            saved.install(&mut settings);
+            assert_eq!(settings.reply_cards, mode);
+            let baseline = updates::canonical_snapshot(&saved);
+            assert_eq!(delta(&baseline, &capture(&settings)), None);
+        }
+
+        // Minimal delta emits only replyCards when switched.
+        let baseline = capture(&Settings::default());
+        settings.reply_cards = "off".to_owned();
+        assert_eq!(
+            delta(&baseline, &capture(&settings)),
+            Some(json!({ "general": { "replyCards": "off" } }))
+        );
+
+        // Missing or invalid values fall back to "auto".
+        let mut legacy = capture(&Settings::default());
+        legacy["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("replyCards");
+        let parsed: Snapshot = serde_json::from_value(legacy).unwrap();
+        parsed.install(&mut settings);
+        assert_eq!(settings.reply_cards, "auto");
+
+        let mut invalid = capture(&Settings::default());
+        invalid["general"]["replyCards"] = json!("unexpected");
+        let parsed: Snapshot = serde_json::from_value(invalid).unwrap();
+        settings.reply_cards = "off".to_owned();
+        parsed.install(&mut settings);
+        assert_eq!(settings.reply_cards, "auto");
     }
 }

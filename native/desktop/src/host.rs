@@ -756,17 +756,21 @@ impl RemoteSession {
             if session.live.session_key().is_none()
                 && next.iter().any(|msg| matches!(msg, Message::User(_)))
                 && let Some(prompt) = self.prompt.take()
-                && old == 0
             {
-                session.started_at = Some(time::OffsetDateTime::now_utc());
-                session.title = prompt
-                    .text
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(64)
-                    .collect();
+                if let Some(key) = prompt.reply_card {
+                    session.reply_cards.settle(key, true);
+                }
+                if old == 0 {
+                    session.started_at = Some(time::OffsetDateTime::now_utc());
+                    session.title = prompt
+                        .text
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(64)
+                        .collect();
+                }
             }
             // Watch sends a complete snapshot, including the rows that were
             // just expanded by search. Keep the unchanged prefix and its UI
@@ -1399,6 +1403,11 @@ impl Workbench {
                     .sessions
                     .get_mut(id)
                     .ok_or("Unknown test host session")?;
+                if let Some(message) = session.queue.pending.get_mut(&token)
+                    && let Some(key) = message.reply_card.take()
+                {
+                    session.reply_cards.settle(key, true);
+                }
                 session.queue.accept(token, entry);
             }
             Update::Removed { id, entry } => {

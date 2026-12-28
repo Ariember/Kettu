@@ -135,6 +135,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.trayIcon',
   'general.sessionTitles',
   'general.promptSuggestions',
+  'general.replyCards',
   'general.continueAfterLimit',
   'general.autoResumeAfterUpdate',
   'general.autoSwitchAccountOnLimit',

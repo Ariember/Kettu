@@ -48,6 +48,7 @@ mod queue;
 mod queueundo_live;
 mod recovery_live;
 mod reminders_live;
+mod reply_cards;
 mod requests;
 mod review_live;
 mod rewind_live;
@@ -129,6 +130,8 @@ enum Pane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scene {
     Workbench,
+    #[cfg(feature = "visual-tests")]
+    ReplyCards,
     Empty,
     Welcome,
     History,
@@ -189,6 +192,7 @@ impl Options {
             if matches!(
                 arg.as_str(),
                 "--demo"
+                    | "--reply-cards"
                     | "--empty"
                     | "--welcome"
                     | "--history"
@@ -208,6 +212,8 @@ impl Options {
                 "--zh" => result.zh = Some(true),
                 "--en" => result.zh = Some(false),
                 "--demo" => result.scene = Scene::Workbench,
+                #[cfg(feature = "visual-tests")]
+                "--reply-cards" => result.scene = Scene::ReplyCards,
                 "--empty" => result.scene = Scene::Empty,
                 "--welcome" => result.scene = Scene::Welcome,
                 "--history" => result.scene = Scene::History,
@@ -315,6 +321,10 @@ impl Options {
                 "Service checks need --empty".into()
             });
         }
+        #[cfg(feature = "visual-tests")]
+        if result.scene == Scene::ReplyCards && result.suite == visual_tests::Suite::Full {
+            result.suite = visual_tests::Suite::ReplyCards;
+        }
         Ok((result, deep_link))
     }
 }
@@ -421,6 +431,8 @@ impl Workbench {
                 (vec![Session::blank(String::new(), theme)], 0)
             }
             Scene::Workbench => (session::examples(theme), 2),
+            #[cfg(feature = "visual-tests")]
+            Scene::ReplyCards => (visual_tests::reply_cards::sessions(theme), 0),
             Scene::History | Scene::Permissions => (session::examples(theme), 0),
         };
         if options.scene == Scene::History {
@@ -607,6 +619,10 @@ impl Workbench {
             next_queue_token: 0,
         };
         app.init_workspace_selection();
+        #[cfg(feature = "visual-tests")]
+        if options.scene == Scene::ReplyCards {
+            visual_tests::reply_cards::seed_gallery(&mut app, cx);
+        }
         if options.scene == Scene::Welcome {
             app.scan_commands(cx);
         }
@@ -730,7 +746,7 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-usage DIR Test the usage dashboard with --demo.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-startup DIR Test startup with --empty and isolated data.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-browser DIR Test local browser controls with --empty.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
+            "  --reply-cards       Open isolated reply card examples.\n  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-usage DIR Test the usage dashboard with --demo.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-startup DIR Test startup with --empty and isolated data.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-browser DIR Test local browser controls with --empty.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
         );
         return ExitCode::SUCCESS;
     }
@@ -973,6 +989,17 @@ mod tests {
         );
         assert_eq!(parse("--local --en").unwrap().scene, Scene::Local);
         assert!(parse("--local --demo").is_err());
+        assert!(parse("--reply-cards --live").is_err());
+        assert!(parse("--test-host --reply-cards").is_err());
+        assert_eq!(
+            parse("--reply-cards").is_ok(),
+            cfg!(feature = "visual-tests")
+        );
+        #[cfg(feature = "visual-tests")]
+        assert_eq!(
+            parse("--reply-cards --capture-suite cards").unwrap().suite,
+            visual_tests::Suite::ReplyCards
+        );
         assert!(parse("--welcome --local").is_err());
         assert!(parse("--local --capture frames").is_err());
         assert_eq!(parse("--live --zh").unwrap().scene, Scene::Live);

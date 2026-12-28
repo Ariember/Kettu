@@ -26,6 +26,8 @@ struct CodeLayout {
 
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
+    card_revision: u64,
+    cards_off: bool,
     width: Pixels,
     viewport: Pixels,
     fonts: [&'static str; 7],
@@ -59,6 +61,8 @@ impl Layout {
         }
         let settings = ctx.settings;
         Some(Self {
+            card_revision: ctx.card_revision,
+            cards_off: settings.reply_cards == "off",
             width,
             viewport,
             fonts: [
@@ -410,6 +414,7 @@ mod tests {
         let wrap_overrides = std::collections::HashSet::new();
         let fold_overrides = std::collections::HashMap::new();
         let mut ctx = MarkdownRenderCtx {
+            card_revision: 0,
             session_ix: 0,
             msg_ix: 1,
             images: None,

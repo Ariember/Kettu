@@ -125,6 +125,14 @@
       "description": "一轮结束后，空着的输入框显示你接下来可能要说的话，按 Tab 填入。由 Agent 自己看着对话来猜，大多借用它的提示词缓存；需要额外请求的智能体在上下文达到 80k tokens 或接近套餐限额时会跳过。",
       "keywords": "建议 预测 下一条 消息 补全 输入框 suggestion predict next prompt tab autocomplete"
     },
+    "replyCards": {
+      "name": "回复卡片",
+      "description": "选择智能体何时在回复中绘制图表、表格和清单。选择「按需」时，只有你明确要求才会生成卡片。关闭后以表格或文字显示。",
+      "keywords": "回复卡片 卡片 图表 表格 指标 清单 表单 摘要 自动 按需 关闭 reply cards ui card chart table",
+      "auto": "自动",
+      "ask": "按需",
+      "off": "关闭"
+    },
     "strictPermissions": {
       "name": "收紧权限",
       "description": "开启后，智能体或 Bot 创建或修改 Bot、访问未授权项目、打开新网址、修改设置，或使用标签页、终端与定时任务前，都会先弹出确认卡片。关闭时仅拦截特别危险或不可逆的操作。",

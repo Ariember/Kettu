@@ -218,6 +218,7 @@ import {
 } from '../workflow/tools'
 import { pathKey } from '../paths'
 import type { Platform } from '@shared/platform'
+import type { ReplyCardMode } from '@shared/settings'
 import {
   isReportToolName,
   REPORT_TOOL,
@@ -562,6 +563,8 @@ export interface ArtifactServiceDeps extends ArtifactToolsDeps {
   builtinFilter?(): BuiltinMcpFilter | undefined
   /** 用户在 Marketplace 中单独关闭的内置 `kettu-*` 技能名称列表（同步裁剪系统提示词）。 */
   disabledBuiltinSkills?(): readonly string[] | undefined
+  /** When agents draw inline reply cards (`'auto'`, `'ask'`, or `'off'`). */
+  replyCards?(): ReplyCardMode
   /** Optional hooks supporting local `kettu agents` CLI wait and turn accounting. */
   cliAgents?: {
     permissionCount?(sessionId: string): number
@@ -1456,6 +1459,7 @@ export class ArtifactService {
       (name) => !this.isRuntimeProtected(name, sessionId),
     )
     const disabledSkills = this.deps.disabledBuiltinSkills?.()
+    const replyCards = this.deps.replyCards?.()
     const browserNavigateOff = this.isToolDisabledForSession('browser_navigate', sessionId)
     return {
       computer: this.computerOn,
@@ -1471,6 +1475,7 @@ export class ArtifactService {
       ...(disabledGroups.length > 0 ? { disabledGroups } : {}),
       ...(disabledTools.length > 0 ? { disabledTools } : {}),
       ...(disabledSkills && disabledSkills.length > 0 ? { disabledSkills } : {}),
+      ...(replyCards !== undefined ? { replyCards } : {}),
       ...(browserNavigateOff ? { browserNavigateOff: true } : {}),
     }
   }

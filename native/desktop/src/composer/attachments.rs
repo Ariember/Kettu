@@ -66,6 +66,8 @@ fn attachment_has_content(item: &Attachment) -> bool {
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Submission {
+    #[serde(skip)]
+    pub(crate) reply_card: Option<usize>,
     pub(crate) text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<Selection>,
@@ -86,6 +88,7 @@ impl From<&str> for Submission {
 impl Submission {
     pub(crate) fn plain(text: String) -> Self {
         Self {
+            reply_card: None,
             text,
             attachments: Vec::new(),
             plugin_mentions: Vec::new(),
@@ -110,6 +113,7 @@ impl Submission {
             attachments,
             plugin_mentions: plugin_mentions.clone(),
             terminal_refs: Vec::new(),
+            reply_card: None,
             draft: Some(Box::new(ReturnedDraft {
                 text: raw,
                 items,
@@ -235,6 +239,7 @@ impl Submission {
             attachments,
             plugin_mentions: Vec::new(),
             terminal_refs: Vec::new(),
+            reply_card: None,
             draft: ((live && !items.is_empty()) || !quotes.is_empty()).then(|| {
                 Box::new(ReturnedDraft {
                     text: raw.to_owned(),
@@ -795,6 +800,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(key) = message.reply_card {
+            self.sessions[id].reply_cards.settle(key, false);
+            cx.notify();
+            return;
+        }
         let draft = if let Some(draft) = message.draft {
             *draft
         } else {

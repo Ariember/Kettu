@@ -633,6 +633,18 @@ mod tests {
                 None,
             ),
             (
+                "reply cards",
+                SectionId::Conversation,
+                "conv-reply-cards",
+                None,
+            ),
+            (
+                "回复卡片",
+                SectionId::Conversation,
+                "conv-reply-cards",
+                None,
+            ),
+            (
                 "auto resume",
                 SectionId::General,
                 "general-auto-resume",

@@ -126,6 +126,14 @@
       "description": "After a turn, the empty message box shows what you might say next; Tab fills it in. The agent guesses from the conversation, mostly from its prompt cache. Agents that need an extra request skip suggestions at 80k tokens or near a plan limit.",
       "keywords": "suggestion predict next message prompt tab autocomplete composer"
     },
+    "replyCards": {
+      "name": "Reply cards",
+      "description": "Let agents draw inline cards such as charts, tables, checklists, and summaries inside replies. Auto draws them when they fit; When asked waits for your request; Off disables reply cards.",
+      "keywords": "reply cards ui card chart table stats checklist form summary inline auto ask off",
+      "auto": "Auto",
+      "ask": "When asked",
+      "off": "Off"
+    },
     "strictPermissions": {
       "name": "Strict permissions",
       "description": "Ask for confirmation before agents or Bots create or edit Bots, access unassigned projects, open new websites, change settings, or use tabs, terminals, or Routines. When off, only high-risk or irreversible actions ask.",

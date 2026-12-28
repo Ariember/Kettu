@@ -21,6 +21,7 @@ mod in_memory;
 mod input;
 mod panel;
 mod remote;
+pub(crate) mod reply_cards;
 mod services;
 mod sidechat;
 mod startup;
@@ -61,6 +62,7 @@ pub(crate) fn record_form_control(id: (&'static str, usize), position: gpui::Poi
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Suite {
     Initial,
+    ReplyCards,
     Full,
     Settings,
     Usage,
@@ -198,6 +200,7 @@ async fn run(
     frame(path, "initial", cx).await?;
     match suite {
         Suite::Initial => return Ok(()),
+        Suite::ReplyCards => return reply_cards::exercise(path, &view, cx).await,
         Suite::Usage => {
             use crate::usage_live::{LiveMetric, LiveRange, LiveUsageView};
             cx.update(|window, cx| {

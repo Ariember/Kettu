@@ -77,6 +77,7 @@ export const rows = [
   ['general.auto-collapse-after-turn', 'conv-collapse-finished'],
   ['general.outline-summaries', 'conv-outline-summaries'],
   ['general.web-link-previews', 'conv-web-previews'],
+  ['general.reply-cards', 'conv-reply-cards'],
   ['appearance.conversation-width', 'conv-code-layout'],
   ['appearance.code-block-wrap', 'conv-wrap-code'],
   ['appearance.code-block-expand', 'conv-expand-code'],

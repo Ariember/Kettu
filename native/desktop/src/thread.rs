@@ -5,6 +5,7 @@ pub(crate) use changes::working::WorkingDiff;
 pub(crate) mod find;
 pub(crate) mod images;
 mod markdown;
+pub(crate) use markdown::reply::Memory as ReplyMemory;
 mod motion;
 pub(crate) use markdown::command as reply_command;
 mod plugin_actions;
@@ -74,6 +75,7 @@ pub(super) enum CopiedTarget {
     Selection,
     Message(usize, usize),
     CodeBlock((usize, usize, usize)),
+    ReplyCard(usize),
     GitCommit(usize, usize, usize),
     ToolBody(usize, usize),
     ToolSection(usize, usize, usize),
@@ -1134,7 +1136,7 @@ fn turn_reply_text(messages: &[Message], closing_msg_ix: usize) -> String {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
-                out.push_str(trimmed);
+                out.push_str(&crate::export::reply_cards::as_markdown(trimmed));
             }
         }
     }
@@ -1896,7 +1898,7 @@ impl Workbench {
                 }
                 match s.messages.get(msg_ix) {
                     Some(Message::Assistant(raw_md)) if raw_md.contains("https://") => {
-                        Some(raw_md.clone())
+                        Some(crate::export::reply_cards::as_markdown(raw_md).into_owned())
                     }
                     _ => None,
                 }
@@ -2253,6 +2255,7 @@ impl Workbench {
                             .is_some_and(|commands| !commands.blocks.is_empty())
                 });
                 let rctx = MarkdownRenderCtx {
+                    card_revision: session.reply_cards.revision.get(),
                     images: card.images.filter(|_| doc.has_images()),
                     session_ix,
                     msg_ix,
@@ -2281,6 +2284,13 @@ impl Workbench {
                 let md_view = render_markdown_doc_with_slots(
                     doc,
                     &rctx,
+                    &mut markdown::reply::Place {
+                        session,
+                        anchor: review_anchor,
+                        width,
+                        focused,
+                        window,
+                    },
                     reply_commands.as_ref(),
                     fence_slots.as_ref(),
                     cx,

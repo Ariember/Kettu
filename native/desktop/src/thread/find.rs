@@ -258,8 +258,13 @@ fn message_match_count(msg: &Message, words: &[String], limit: usize) -> Option<
         return None;
     }
     let combined;
+    let reply;
     let text: &str = match msg {
-        Message::User(s) | Message::Assistant(s) => s.as_str(),
+        Message::User(s) => s.as_str(),
+        Message::Assistant(s) => {
+            reply = crate::export::reply_cards::as_markdown(s);
+            reply.as_ref()
+        }
         Message::Tool { title, body, .. } => {
             if body.trim().is_empty() {
                 title.as_str()

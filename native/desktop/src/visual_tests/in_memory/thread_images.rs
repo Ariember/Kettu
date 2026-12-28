@@ -98,6 +98,77 @@ fn load_visible(h: &mut Harness, requests: &Receiver<CommandLine>, epoch: u32) -
 }
 
 #[test]
+fn reply_card_images_belong_to_the_current_session_and_epoch() {
+    let mut h = Harness::new(false, false, 1120., 820., vec![]);
+    let (requests, epoch) = connect(
+        &mut h,
+        json!([{
+            "kind":"assistant","text":"```ui compare\nimages: before.png, after.png\n```"
+        }]),
+    );
+    assert_eq!(
+        load_visible(&mut h, &requests, epoch),
+        ["after.png", "before.png"]
+    );
+    // A different session can refer to the same file names.
+    h.update(|app, window, cx| {
+        let mut session = crate::Session::new(String::new(), "Other", "CodexMark", vec![]);
+        session.live.bind_test_hierarchy("other", None, false);
+        app.sessions.push(session);
+        app.active = 1;
+        app.sync_live_sessions(cx);
+        let epoch = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::Open { epoch, .. } if line.id == 1 => Some(epoch),
+                _ => None,
+            })
+            .expect("second subscription");
+        let messages = json!([{
+            "kind": "assistant",
+            "text": "```ui compare\nimages: before.png, after.png\n```"
+        }]);
+        app.fixture_update(
+            json!({
+                "op": "thread", "id": 1, "epoch": epoch, "from": 0, "messages": messages,
+                "info": {"status": "ready", "model": "Codex"}, "running": false,
+                "more": false, "queue": [], "paused": false
+            }),
+            window,
+            cx,
+        );
+        cx.notify();
+    });
+    h.draw();
+    let mut paths: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter_map(|line| match line.request {
+            Request::ThreadMedia {
+                source: Source::File { path },
+                ..
+            } => {
+                assert_eq!(line.id, 1);
+                Some(path)
+            }
+            _ => None,
+        })
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["after.png", "before.png"]);
+}
+
+#[test]
+fn reply_cards_gallery_loads_authorized_local_files_only() {
+    let mut h = Harness::new(true, true, 1120., 820., vec![]);
+    let (requests, epoch) = connect(
+        &mut h,
+        json!([{
+            "kind":"assistant","text":"```ui gallery\n|File|Caption|\n|new.png|After|\n|https://example.org/no.png|External|\n```"
+        }]),
+    );
+    assert_eq!(load_visible(&mut h, &requests, epoch), ["new.png"]);
+    assert!(bounds("thread-image-0-0-0-0").is_ok());
+}
+
+#[test]
 fn image_only_prompt_and_generated_output_keep_their_own_rows() {
     let mut h = Harness::new(true, false, 1000., 800., vec![]);
     let (requests, epoch) = connect(

@@ -113,6 +113,7 @@ export const HOST_SETTING_KEYS = {
     'lastUsedAgent',
     'sessionTitles',
     'promptSuggestions',
+    'replyCards',
     'continueAfterLimit',
     'autoResumeAfterUpdate',
     'autoSwitchAccountOnLimit',
@@ -211,6 +212,8 @@ export interface HostSettingsPart {
   > & {
     /** Require confirmation cards for non-dangerous guardrails; absent from older hosts (defaults to false). */
     strictPermissions?: SettingsFile['general']['strictPermissions']
+    /** When agents draw inline reply cards; absent from older hosts (defaults to `'auto'`). */
+    replyCards?: SettingsFile['general']['replyCards']
     /** Absent from older hosts, which save no document into its project by themselves. */
     documentProjectFiles?: SettingsFile['general']['documentProjectFiles']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
@@ -727,6 +730,7 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
             : DEFAULT_SETTINGS.general.scratchRoot,
         scratchSessionSubdirs:
           hostGeneral.scratchSessionSubdirs ?? DEFAULT_SETTINGS.general.scratchSessionSubdirs,
+        replyCards: hostGeneral.replyCards ?? DEFAULT_SETTINGS.general.replyCards,
       }
       continue
     }

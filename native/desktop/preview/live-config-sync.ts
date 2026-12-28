@@ -239,6 +239,7 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'general.minimizeOnClose',
   'general.sessionTitles',
   'general.promptSuggestions',
+  'general.replyCards',
   'general.localizeUpstreamTitles',
   'general.autoArchiveFinishedSessions',
   'appearance.theme',

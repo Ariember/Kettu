@@ -286,6 +286,31 @@ impl Cached {
 }
 
 impl Workbench {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn seed_preview_image(
+        &mut self,
+        id: usize,
+        path: &str,
+        bytes: &'static [u8],
+        cx: &mut Context<Self>,
+    ) {
+        assert!(self.host.is_none() && self.live.is_none());
+        self.thread.image_token = self.thread.image_token.wrapping_add(1).max(1);
+        let token = self.thread.image_token;
+        self.thread
+            .images
+            .entry(id)
+            .or_default()
+            .pending
+            .insert(token, Picture::file(path.to_owned()));
+        self.decode_thread_image(
+            id,
+            token,
+            move || decode_raster("image/png", bytes.to_vec(), None, None),
+            cx,
+        );
+    }
+
     pub(super) fn prepare_thread_images(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.live.is_none() {
             return;
@@ -423,24 +448,46 @@ impl Workbench {
         let Some(cache) = self.thread.images.get(&id) else {
             return Preview::Failed(Problem::Missing.label(self.theme));
         };
-        match cache.get(picture) {
+        cache.preview(id, picture, self.theme, cx)
+    }
+}
+
+impl ThreadImages {
+    pub(in crate::thread) fn preview(
+        &self,
+        id: usize,
+        picture: &Picture,
+        t: Theme,
+        cx: &mut Context<Workbench>,
+    ) -> Preview {
+        match self.get(picture) {
             Some(Ok(loaded)) if let Some(preview) = &loaded.original => {
                 Preview::Ready(preview.clone())
             }
-            Some(Err(error)) => Preview::Failed(error.label(self.theme)),
+            Some(Err(error)) => Preview::Failed(error.label(t)),
             _ => {
                 let view = cx.weak_entity();
+                let epoch = self.epoch;
                 let picture = picture.clone();
                 cx.defer(move |cx| {
                     let _ = view.update(cx, |app, cx| {
-                        app.request_thread_image(id, picture, true, cx)
+                        if app
+                            .thread
+                            .images
+                            .get(&id)
+                            .is_some_and(|images| images.epoch == epoch)
+                        {
+                            app.request_thread_image(id, picture, true, cx)
+                        }
                     });
                 });
                 Preview::Loading
             }
         }
     }
+}
 
+impl Workbench {
     pub(crate) fn retry_thread_image(
         &mut self,
         id: usize,

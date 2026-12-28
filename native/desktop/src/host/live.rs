@@ -1061,11 +1061,17 @@ impl Workbench {
                 self.load_session_control_state(id, cx);
             }
             Update::Accepted { id } => {
-                host.sessions
+                let prompt = host
+                    .sessions
                     .get_mut(&id)
                     .ok_or("invalid_session_id")?
-                    .prompt = None;
-                self.clear_live_draft_after_submit(id, cx);
+                    .prompt
+                    .take();
+                if let Some(key) = prompt.and_then(|p| p.reply_card) {
+                    self.sessions[id].reply_cards.settle(key, true);
+                } else {
+                    self.clear_live_draft_after_submit(id, cx);
+                }
             }
             Update::Summary { session } => {
                 if !host.ready {
