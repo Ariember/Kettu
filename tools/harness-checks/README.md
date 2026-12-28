@@ -9,7 +9,7 @@ The checks load Kettu's own catalog, installers, version order and the connectio
 - **In range:** the versions the catalog's range accepts: the Claude Agent SDK's and DeepSeek Harness's update ranges, Codex from the oldest version the mapping is written against, Qoder CN, Autohand Code and Muse Code from the version Kettu bundles for them. For a preferred interface, the catalog's `checked` range, which the app takes the interface on by default, and the next major version after it, which only the manifest can let take it: OpenCode from 2.3.2 to before 4.0.0, Cline from 3.0.74 to before 5.0.0. npm decides what an npm range matches, as the app's updates do.
 - **Published 6 hours ago:** a version is checked once it was published at least 6 hours before the run, so npm has every platform package of it. Muse Code's channel gives no publish time, so its versions count from the run that first saw them.
 - **New:** newer than every version checked before, at most 3 of a harness in a run, the newest first. A harness checked for the first time gets only its newest version.
-- **Again:** a version whose one check so far failed is checked again in the next run, so a passing retry clears it and a second failure in a row marks it broken.
+- **Again:** a version whose one check so far failed is checked again in the next run, so a passing retry clears it and a second failure in a row marks it broken. Older results caused by a missing Kettu host kernel or Autohand's echoed ACP version are rechecked with a fresh failure count, even after two failures.
 
 What was checked before comes from the last successful run's artifact on the same branch. Without one, or once it has expired after 90 days, a run starts afresh.
 
@@ -31,7 +31,7 @@ What was checked before comes from the last successful run's artifact on the sam
 - **DeepSeek Harness:** `install` as the app installs it, then `models` reads dsh's models with the app's own listing, which lists none without a sign-in, so the check then takes the model dsh starts its own sessions on. `initialize` starts `dsh --profile sdk` on that model, and `session` runs `/plan` in a session, which needs no model request.
 - **OpenCode server:** `install` installs `@opencode/cli` from npm without its install script and runs the binary of the platform package that script would copy into place, checking it is the same version. `initialize` has Kettu's own connection start `opencode serve --stdio` on it and expects the server to name that version. `options` reads a folder's agents, which must include `build`, and its models, of which there are none without a sign-in. `session` makes a session in the folder and deletes it.
 - **Cline SDK:** `install` installs `cline` as the app does, which brings `@cline/sdk`. `initialize` builds Kettu's own process for the SDK (`src/agent-host/cline/cline-host.ts`) and has Kettu's own connection start it on that install, expecting the package's version and its providers. `session` asks for a session, which passes when it opens or when the SDK answers that a sign-in is needed.
-- **Qoder CN, Autohand Code and Muse Code:** `install` from npm (Autohand Code's ACP adapter, `@autohandai/autohand-acp`), or `download` of the file the vendor's release manifest names for the platform, checked by its SHA-256; then their ACP mode answers `initialize` with protocol version 1 and its version, and `session/new` either opens a session or refuses with ACP's auth_required error. Any other answer fails.
+- **Qoder CN, Autohand Code and Muse Code:** The check installs the npm package or downloads the vendor's executable and verifies its SHA-256. It negotiates ACP v2 or v1 and checks the reported agent version. If a v1 adapter such as Autohand echoes version 2 with only v1 fields, the check retries `initialize` with v1 parameters. The subsequent `session/new` must open a session or return ACP's auth_required error.
 
 ## The artifact
 
@@ -96,7 +96,7 @@ When a version has failed twice in a row, `report.mjs` opens one issue for it in
 
 ## Running it
 
-After `pnpm install`:
+Run `pnpm install` and make sure Rustup is available. Before checking any versions, the runner builds the pinned Rust host kernel with Cargo and verifies that it can probe the Node.js executable. A failure here stops the run without recording harness failures.
 
 ```sh
 # Every harness, as the workflow does; --previous takes an earlier harness-checks.json

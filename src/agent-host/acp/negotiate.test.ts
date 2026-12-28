@@ -70,6 +70,34 @@ function makeTarget(
 }
 
 describe('DualAcpConnection initialize capability parity (#6419)', () => {
+  it('negotiates v1 when a legacy agent echoes the offered version with only v1 fields', async () => {
+    const offered: number[] = []
+    const agent = v1Agent({ name: 'Autohand' })
+      .onRequest(v1Methods.agent.initialize, ({ params }) => {
+        offered.push(params.protocolVersion)
+        return {
+          protocolVersion: params.protocolVersion,
+          agentInfo: { name: '@autohandai/autohand-acp', version: '0.2.1' },
+          agentCapabilities: { loadSession: true },
+        }
+      })
+      .onRequest(v1Methods.agent.session.new, ({ params }) => {
+        expect(params.mcpServers).toEqual([])
+        return { sessionId: 'legacy' }
+      })
+    const conn = DualAcpConnection.connect(
+      inProcessTransport(agent),
+      makeHooks({ agentId: 'autohand' }),
+    )
+    try {
+      expect(await conn.initialize('1.0.0')).toMatchObject({ protocolVersion: 1, version: '0.2.1' })
+      expect(offered).toEqual([2, 1])
+      expect(await conn.newSession('/repo')).toMatchObject({ sessionId: 'legacy' })
+    } finally {
+      conn.close()
+    }
+  })
+
   it('advertises elicitation.form in both capabilities and clientCapabilities for antigravity, omp, and droid', () => {
     for (const agentId of [
       'antigravity',

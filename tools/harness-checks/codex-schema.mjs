@@ -333,11 +333,7 @@ export async function writeCut(version) {
   const target = version ?? oldestOf(def)
   if (!target) throw new Error('The catalog names no Codex version to write the cut from')
   await withTempDir('kettu-codex-schema-', async (dir) => {
-    const npm = await kettu.findCommand('npm', {
-      platform: process.platform,
-      env: process.env,
-      isExecutable: (file) => kettu.isExecutableFile(file, process.platform),
-    })
+    const { npm } = kettu
     if (!npm) throw new Error('npm is not on PATH')
     const install = await kettu.installAdapter({
       root: path.join(dir, 'installs'),

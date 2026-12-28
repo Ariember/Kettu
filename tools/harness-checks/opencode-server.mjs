@@ -61,11 +61,7 @@ export const opencodeServer = {
  * from the platform package that script would copy, checking it is the same version.
  */
 async function install(def, version, ctx) {
-  const npm = await ctx.kettu.findCommand('npm', {
-    platform: process.platform,
-    env: process.env,
-    isExecutable: (file) => ctx.kettu.isExecutableFile(file, process.platform),
-  })
+  const { npm } = ctx.kettu
   expect(npm, 'npm is not on PATH')
   const dir = path.join(ctx.dir, 'install')
   await mkdir(dir, { recursive: true })

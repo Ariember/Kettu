@@ -80,6 +80,20 @@ function responseProtocolVersion(result: unknown): number | null {
   return typeof version === 'number' ? version : null
 }
 
+// Autohand 0.2.1 echoes the offered version even though its response and session API
+// are v1. Confirm with a strict v1 handshake before selecting the delegate.
+export function echoesV2WithV1Fields(result: unknown): boolean {
+  return (
+    typeof result === 'object' &&
+    result !== null &&
+    responseProtocolVersion(result) === 2 &&
+    'agentInfo' in result &&
+    'agentCapabilities' in result &&
+    !('info' in result) &&
+    !('capabilities' in result)
+  )
+}
+
 /**
  * Wraps a live stream so the delegated SDK client can run its own standard `initialize` handshake
  * locally against the already-negotiated response without sending a second `initialize` over the
@@ -552,14 +566,14 @@ export class DualAcpConnection implements AgentConnection {
 
     try {
       const first = await sendInit(dualParams)
-      if (!first.error) {
+      if (!first.error && !echoesV2WithV1Fields(first.result)) {
         return interpretSuccess(first.result)
       }
 
       // If the peer explicitly advertises only v2, retry with strict v2 params.
-      const supported = supportedVersions(first.error.data)
+      const supported = supportedVersions(first.error?.data)
       if (
-        first.error.code === UNSUPPORTED_PROTOCOL_VERSION &&
+        first.error?.code === UNSUPPORTED_PROTOCOL_VERSION &&
         supported.includes(2) &&
         !supported.includes(1)
       ) {

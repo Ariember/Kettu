@@ -5,17 +5,20 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { build, runnerImport } from 'vite'
+import { build } from 'vite'
+import { runnerImport } from '../../native/desktop/preview/host-import.mjs'
 
 export const ROOT = path.resolve(import.meta.dirname, '../..')
 
 const MODULES = {
+  'src/agent-host/acp/negotiate.ts': ['echoesV2WithV1Fields'],
   'src/agent-host/catalog.ts': ['buildCatalog'],
   'src/agent-host/adapter-install.ts': ['installAdapter'],
   'src/agent-host/archive-install.ts': ['installArchive', 'programPath'],
   'src/agent-host/find-command.ts': ['findCommand', 'isExecutableFile'],
   'src/agent-host/shell-env.ts': ['satisfiesNode'],
   'src/agent-host/versions.ts': ['compareVersions', 'versionAtLeast'],
+  'src/agent-host/windows-batch.ts': ['spawnWords'],
   'src/agent-host/dsh/listing.ts': ['readListing', 'listingRows'],
   'src/agent-host/harness-versions.ts': ['BUNDLED'],
   'src/agent-host/opencode/connection.ts': ['OpenCodeConnection'],
@@ -24,8 +27,14 @@ const MODULES = {
 
 const ALIASES = [{ find: '@shared', replacement: path.join(ROOT, 'src/shared') }]
 
-/** The modules above, as one object. */
-export async function loadKettu() {
+let loaded
+
+/** The modules above, shared by the checks and the programs they launch. */
+export function loadKettu() {
+  return (loaded ??= importKettu())
+}
+
+async function importKettu() {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-harness-modules-'))
   const entry = path.join(dir, 'kettu.ts')
   const lines = Object.entries(MODULES).map(([file, names]) => {
@@ -40,7 +49,16 @@ export async function loadKettu() {
       logLevel: 'silent',
       resolve: { alias: ALIASES },
     })
-    return module
+    // Exercise the installer's native probe before a tooling failure can count against a version.
+    if (!(await module.isExecutableFile(process.execPath, process.platform))) {
+      throw new Error(`The host kernel could not verify Node.js at ${process.execPath}`)
+    }
+    const npm = await module.findCommand('npm', {
+      platform: process.platform,
+      env: process.env,
+      isExecutable: (file) => module.isExecutableFile(file, process.platform),
+    })
+    return { ...module, npm }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

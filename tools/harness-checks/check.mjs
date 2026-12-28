@@ -132,6 +132,28 @@ async function checkHarness(harness) {
     .slice(0, KEPT_PER_HARNESS)
 }
 
+/** Old tooling failures need a real check, even if the artifact already recorded two failures. */
+function priorFailures(result) {
+  if (result?.status !== 'fail') return 0
+  const log = result.log ?? ''
+  if (
+    result.step === 'install' &&
+    /Cannot find module '[^'\r\n]*[\\/]src[\\/]agent-host[\\/]kettu-host\.node'/.test(log)
+  ) {
+    return 0
+  }
+  if (
+    result.harness === 'autohand' &&
+    result.step === 'session' &&
+    log.includes('initialize: {"protocolVersion":2,"agentCapabilities":') &&
+    log.includes('session/new failed: {"code":-32602,') &&
+    log.includes('"mcpServers":{"_errors":["Invalid input: expected array, received undefined"]}')
+  ) {
+    return 0
+  }
+  return result.failures
+}
+
 /**
  * The versions to check: those published at least WAIT_MS ago that are newer than every version
  * checked before, at most NEW_PER_RUN, or only the newest for a harness never checked; and again
@@ -150,7 +172,7 @@ function pick(harness, prior, published) {
     (version) => newest === undefined || kettu.compareVersions(version, newest) > 0,
   )
   const retries = prior
-    .filter((result) => result.status === 'fail' && result.failures === 1)
+    .filter((result) => result.status === 'fail' && priorFailures(result) < 2)
     .map((result) => result.version)
   const picked = [
     ...new Set([...fresh.slice(0, newest === undefined ? 1 : NEW_PER_RUN), ...retries]),
@@ -198,7 +220,7 @@ async function runCheck(harness, def, version, publishedAt, before) {
     `${harness.id} ${version}: ${failure ? `fail at ${ctx.step}` : 'pass'} (${seconds} s)`,
   )
   if (failure) console.log(log.text.replace(/^/gm, '  '))
-  const failures = failure ? (before?.status === 'fail' ? before.failures : 0) + 1 : 0
+  const failures = failure ? priorFailures(before) + 1 : 0
   return {
     harness: harness.id,
     ...(harness.protocol
@@ -216,11 +238,7 @@ async function runCheck(harness, def, version, publishedAt, before) {
 
 /** Installs an npm package as the app installs a harness: no install scripts, into a folder of its own. */
 async function installPackage(ctx, name, version, { withoutCli = false } = {}) {
-  const npm = await kettu.findCommand('npm', {
-    platform: process.platform,
-    env: process.env,
-    isExecutable: (file) => kettu.isExecutableFile(file, process.platform),
-  })
+  const { npm } = kettu
   expect(npm, 'npm is not on PATH')
   ctx.log.add(`npm install ${name}@${version}${withoutCli ? ' without its optional CLI' : ''}`)
   const install = await kettu.installAdapter({

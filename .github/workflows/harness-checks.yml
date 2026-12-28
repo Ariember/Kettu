@@ -39,7 +39,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      # The packages the checks load from the repository, with Vite and Prettier; no native builds.
+      # Vite loads the host from source. The check builds its pinned Rust kernel with Cargo.
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # The last successful run's results on this branch, which say what was checked and failed
       # before. Without one, or once it has expired, the run starts afresh.
