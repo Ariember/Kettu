@@ -15,10 +15,10 @@ visual-tests = ["gpui/test-support", "gpui/profiler", "gpui_platform/test-suppor
 async-channel = "2.5"
 fastrand = "2.5"
 getrandom = "0.3.4"
-gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11", "wayland", "font-kit"] }
-gpui-base = "=0.13.0"
-gpui-component = { version = "=0.13.0", features = [
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland", "font-kit"] }
+gpui-base = "=1.2.0"
+gpui-component = { version = "=1.2.0", features = [
   "tree-sitter-bash",
   "tree-sitter-c",
   "tree-sitter-cpp",
@@ -37,7 +37,7 @@ gpui-component = { version = "=0.13.0", features = [
   "tree-sitter-typescript",
   "tree-sitter-yaml",
 ] }
-gpui-kit-assets = "=0.13.0"
+gpui-kit-assets = "=1.2.0"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 kettu-markdown = { path = "../markdown" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

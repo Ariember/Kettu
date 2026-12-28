@@ -8,6 +8,6 @@ publish = false
 description = "Native GPUI Markdown, LaTeX, code syntax highlighting, and Mermaid renderer for Kettu"
 
 [dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui-component = "=0.13.0"
+gpui = "=0.3.0"
+gpui-component = "=1.2.0"
 pulldown-cmark = { version = "0.13", default-features = false }

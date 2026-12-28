@@ -903,7 +903,6 @@ fn permission_menu_row(t: Theme, spec: PermissionRow) -> Stateful<Div> {
 }
 
 pub(crate) struct Composer {
-    // gpui-component 0.13 exposes multiline editing on TextareaState/Textarea (backed by Input).
     input: Entity<TextareaState>,
     // GPUI exposes the preedit in text() but emits Change only on commit.
     // Keep a cheap rope snapshot so switching panes also restores replaced selections.
