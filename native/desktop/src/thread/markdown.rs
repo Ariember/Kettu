@@ -27,6 +27,7 @@ use super::{
 
 pub(crate) mod command;
 mod media;
+pub(crate) mod mermaid;
 pub(crate) mod plugin_slot;
 pub(super) mod reply;
 mod tail;
@@ -357,6 +358,49 @@ impl CachedMarkdown {
             collect_matching_folded_code(&block.kind, words, &mut code_ix, &mut out);
         }
         out
+    }
+
+    /// Returns `code_ix` indices of Mermaid fences containing at least one match for `words`,
+    /// so in-page Find can switch them to Source mode when navigating to a match.
+    pub(super) fn mermaid_code_indices_matching(&self, words: &[String]) -> Vec<usize> {
+        let mut code_ix = 0;
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            collect_matching_mermaid_code(&block.kind, words, &mut code_ix, &mut out);
+        }
+        out
+    }
+}
+
+fn collect_matching_mermaid_code(
+    kind: &MdBlockKind,
+    words: &[String],
+    code_ix: &mut usize,
+    out: &mut Vec<usize>,
+) {
+    match kind {
+        MdBlockKind::Code(code) => {
+            let cur = *code_ix;
+            *code_ix += 1;
+            if mermaid::is_mermaid_fence(code)
+                && !super::find::find_match_ranges(&code.code, words, &[], 1).is_empty()
+            {
+                out.push(cur);
+            }
+        }
+        MdBlockKind::BlockQuote { blocks, .. } => {
+            for sub in blocks {
+                collect_matching_mermaid_code(sub, words, code_ix, out);
+            }
+        }
+        MdBlockKind::List { items } => {
+            for item in items {
+                for sub in &item.blocks {
+                    collect_matching_mermaid_code(sub, words, code_ix, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1421,6 +1465,10 @@ pub(super) fn highlight_code_tokens(lang: &str, code: &str) -> Vec<(Range<usize>
         return out;
     }
 
+    if matches!(lang, "mermaid" | "mmd") {
+        return mermaid::highlight_mermaid_tokens(code);
+    }
+
     if matches!(lang, "diff" | "patch") {
         let mut line_start = 0;
         for line in code.split('\n') {
@@ -1666,6 +1714,8 @@ fn is_keyword(w: &str) -> bool {
 
 pub(super) struct MarkdownRenderCtx<'a> {
     pub card_revision: u64,
+    pub mermaid_revision: u64,
+    pub stage_width: f32,
     pub session_ix: usize,
     pub msg_ix: usize,
     pub images: Option<&'a super::images::ThreadImages>,
@@ -1680,6 +1730,7 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub selection: Rc<RefCell<SelectionState>>,
     pub code_wrap: &'a std::collections::HashSet<(usize, usize, usize)>,
     pub code_fold_overrides: &'a std::collections::HashMap<(usize, usize, usize), bool>,
+    pub mermaid_source: &'a std::collections::HashSet<(usize, usize, usize)>,
     pub copied: Option<CopiedTarget>,
 }
 
@@ -2173,9 +2224,31 @@ fn render_code_frame(
         .fence_slots
         .is_some_and(|slots| slots.is_source_mode(key));
     let show_fence_preview = matched_fence.is_some() && !fence_source_mode;
+    let is_mermaid = matched_fence.is_none() && mermaid::is_mermaid_fence(code);
+    let mermaid_source_mode = is_mermaid && rctx.mermaid_source.contains(&key);
     let is_copied = rctx.copied == Some(CopiedTarget::CodeBlock(key));
+    if is_mermaid && is_incomplete && !mermaid_source_mode {
+        return mermaid::render_mermaid_streaming_placeholder(key, t, cx);
+    }
+    let mermaid_parsed = (is_mermaid && !is_incomplete)
+        .then(|| mermaid::parse_mermaid_cached(code.code.as_ref(), t.zh));
+    if let Some((source_hash, Ok(ref diagram))) = mermaid_parsed
+        && !mermaid_source_mode
+    {
+        return mermaid::render_mermaid_diagram_stage(
+            key,
+            source_hash,
+            diagram.clone(),
+            code.code.clone(),
+            is_copied,
+            rctx,
+            cx,
+        );
+    }
     let runnable_command = reply_commands
-        .filter(|_| !is_incomplete && !rctx.is_streaming_tail && !rctx.unclosed_fence)
+        .filter(|_| {
+            !is_mermaid && !is_incomplete && !rctx.is_streaming_tail && !rctx.unclosed_fence
+        })
         .and_then(|_| {
             command::extract_local_reply_command(
                 code.code.as_ref(),
@@ -2212,6 +2285,7 @@ fn render_code_frame(
         .collect();
 
     let compact = !is_runnable
+        && !is_mermaid
         && matched_fence.is_none()
         && !is_incomplete
         && code.filename.is_none()
@@ -2291,6 +2365,12 @@ fn render_code_frame(
             copied: is_copied,
             t,
         });
+
+    if let Some((_, Err(ref err))) = mermaid_parsed
+        && !mermaid_source_mode
+    {
+        return mermaid::render_mermaid_error_bar(key, &err.to_string(), copy_btn, t, cx);
+    }
 
     let wrap_btn = button("code-wrap", t.tr("Wrap lines", "自动换行"))
         .aria_toggled(wrap.into())
@@ -2481,6 +2561,24 @@ fn render_code_frame(
                         ),
                 )
             })
+            .when_some(
+                mermaid_parsed
+                    .as_ref()
+                    .and_then(|(_, res)| res.as_ref().ok()),
+                |d, diag| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(t.c("bg-subtle"))
+                            .text_size(px(10.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(mermaid::diagram_kind_label(diag.kind(), t)),
+                    )
+                },
+            )
             .when(is_incomplete, |d| {
                 d.child(
                     div()
@@ -2498,6 +2596,26 @@ fn render_code_frame(
                     cx,
                 ))
             })
+            .when(
+                is_mermaid && mermaid_parsed.as_ref().is_some_and(|(_, r)| r.is_ok()),
+                |d| {
+                    d.child(mermaid::render_mermaid_source_switch(
+                        key,
+                        mermaid_source_mode,
+                        t,
+                        cx,
+                    ))
+                },
+            )
+            .when(
+                is_mermaid
+                    && (is_incomplete || mermaid_parsed.as_ref().is_some_and(|(_, r)| r.is_err())),
+                |d| {
+                    d.child(mermaid::render_mermaid_source_toggle_button(
+                        key, true, t, cx,
+                    ))
+                },
+            )
             .when_some(run_btn, |d, btn| d.child(btn))
     });
     let stage_body = if let Some((entry, matched_lang)) = matched_fence
@@ -2508,10 +2626,15 @@ fn render_code_frame(
     } else {
         body_row.into_any_element()
     };
+    let mermaid_error_footer = mermaid_parsed
+        .as_ref()
+        .and_then(|(_, res)| res.as_ref().err())
+        .map(|err| mermaid::render_mermaid_error_banner(&err.to_string(), t));
     let mut frame = col()
         .w_full()
         .min_w_0()
         .child(stage_body)
+        .children(mermaid_error_footer)
         .children(reply_footer);
 
     if !show_fence_preview && !is_runnable && !is_incomplete && code.folded_code.is_some() {

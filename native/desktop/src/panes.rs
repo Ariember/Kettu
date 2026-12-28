@@ -3,7 +3,7 @@ mod data;
 mod files;
 mod git;
 mod local_fs;
-mod markdown;
+pub(crate) mod markdown;
 mod terminal;
 mod widgets;
 

@@ -5,7 +5,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Hsla, ScrollHandle, Subscription, Window,
 };
 use gpui_component::input::{InputEvent, InputState};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -589,6 +589,7 @@ pub(crate) enum MarkdownBlock {
     Code {
         offset: usize,
         end_offset: usize,
+        lang: Option<String>,
         text: String,
     },
     ListItem {
@@ -750,7 +751,7 @@ pub(crate) fn parse_markdown_blocks(
     let mut buf_start: Option<usize> = None;
     let mut buf_end: usize = 0;
     let mut heading: Option<(HeadingLevel, usize)> = None;
-    let mut in_code: Option<usize> = None;
+    let mut in_code: Option<(usize, Option<String>)> = None;
     let mut in_quote = false;
     let mut list_depth: usize = 0;
     let mut item_start: Option<usize> = None;
@@ -811,7 +812,7 @@ pub(crate) fn parse_markdown_blocks(
                     );
                     heading = Some((level, range.start));
                 }
-                Tag::CodeBlock(_) => {
+                Tag::CodeBlock(kind) => {
                     flush_text(
                         &mut buf,
                         &mut buf_start,
@@ -820,7 +821,15 @@ pub(crate) fn parse_markdown_blocks(
                         &mut blocks,
                         &mut truncated,
                     );
-                    in_code = Some(range.start);
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split_whitespace()
+                            .next()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty()),
+                        CodeBlockKind::Indented => None,
+                    };
+                    in_code = Some((range.start, lang));
                 }
                 Tag::BlockQuote(_) => {
                     flush_text(
@@ -901,7 +910,7 @@ pub(crate) fn parse_markdown_blocks(
                     }
                 }
                 TagEnd::CodeBlock => {
-                    let start = in_code.take().unwrap_or(range.start);
+                    let (start, lang) = in_code.take().unwrap_or((range.start, None));
                     let text = buf.trim_end().to_owned();
                     buf.clear();
                     buf_start = None;
@@ -911,6 +920,7 @@ pub(crate) fn parse_markdown_blocks(
                         MarkdownBlock::Code {
                             offset: start,
                             end_offset: range.end,
+                            lang,
                             text,
                         },
                     );
@@ -4471,6 +4481,19 @@ mod tests {
         cache.visible_limit = 1;
         cache.ensure_visible(3);
         assert!(cache.visible_limit >= 4);
+
+        let with_mermaid = CachedMarkdown::from_markdown(
+            "```Mermaid\nflowchart TD\n  A --> B\n```\n\n    indented code\n",
+        );
+        assert!(matches!(
+            &with_mermaid.blocks[0],
+            MarkdownBlock::Code { lang: Some(lang), text, .. }
+                if lang == "mermaid" && text.contains("A --> B")
+        ));
+        assert!(matches!(
+            &with_mermaid.blocks[1],
+            MarkdownBlock::Code { lang: None, .. }
+        ));
     }
 
     #[test]

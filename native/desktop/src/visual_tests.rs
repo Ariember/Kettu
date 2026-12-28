@@ -19,6 +19,7 @@ mod host;
 #[cfg(test)]
 mod in_memory;
 mod input;
+pub(crate) mod mermaid;
 mod panel;
 mod remote;
 pub(crate) mod reply_cards;
@@ -63,6 +64,7 @@ pub(crate) fn record_form_control(id: (&'static str, usize), position: gpui::Poi
 pub(crate) enum Suite {
     Initial,
     ReplyCards,
+    Mermaid,
     Full,
     Settings,
     Usage,
@@ -201,6 +203,7 @@ async fn run(
     match suite {
         Suite::Initial => return Ok(()),
         Suite::ReplyCards => return reply_cards::exercise(path, &view, cx).await,
+        Suite::Mermaid => return mermaid::exercise(path, &view, cx).await,
         Suite::Usage => {
             use crate::usage_live::{LiveMetric, LiveRange, LiveUsageView};
             cx.update(|window, cx| {

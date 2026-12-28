@@ -132,6 +132,8 @@ enum Scene {
     Workbench,
     #[cfg(feature = "visual-tests")]
     ReplyCards,
+    #[cfg(feature = "visual-tests")]
+    Mermaid,
     Empty,
     Welcome,
     History,
@@ -193,6 +195,7 @@ impl Options {
                 arg.as_str(),
                 "--demo"
                     | "--reply-cards"
+                    | "--mermaid"
                     | "--empty"
                     | "--welcome"
                     | "--history"
@@ -214,6 +217,8 @@ impl Options {
                 "--demo" => result.scene = Scene::Workbench,
                 #[cfg(feature = "visual-tests")]
                 "--reply-cards" => result.scene = Scene::ReplyCards,
+                #[cfg(feature = "visual-tests")]
+                "--mermaid" => result.scene = Scene::Mermaid,
                 "--empty" => result.scene = Scene::Empty,
                 "--welcome" => result.scene = Scene::Welcome,
                 "--history" => result.scene = Scene::History,
@@ -325,6 +330,10 @@ impl Options {
         if result.scene == Scene::ReplyCards && result.suite == visual_tests::Suite::Full {
             result.suite = visual_tests::Suite::ReplyCards;
         }
+        #[cfg(feature = "visual-tests")]
+        if result.scene == Scene::Mermaid && result.suite == visual_tests::Suite::Full {
+            result.suite = visual_tests::Suite::Mermaid;
+        }
         Ok((result, deep_link))
     }
 }
@@ -433,6 +442,8 @@ impl Workbench {
             Scene::Workbench => (session::examples(theme), 2),
             #[cfg(feature = "visual-tests")]
             Scene::ReplyCards => (visual_tests::reply_cards::sessions(theme), 0),
+            #[cfg(feature = "visual-tests")]
+            Scene::Mermaid => (visual_tests::mermaid::sessions(theme), 0),
             Scene::History | Scene::Permissions => (session::examples(theme), 0),
         };
         if options.scene == Scene::History {

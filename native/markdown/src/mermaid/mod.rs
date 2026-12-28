@@ -220,4 +220,18 @@ flowchart RL
             MermaidDisplayMode::Source
         );
     }
+
+    #[test]
+    fn mermaid_theme_fingerprint_changes_on_font_or_palette_updates() {
+        let base = crate::theme::MermaidTheme::light();
+        let mut font_changed = base.clone();
+        font_changed.font_family = "Inter".into();
+        let mut color_changed = base.clone();
+        color_changed.node_bg = gpui::rgb(0xEEF4FE).into();
+        let dark = crate::theme::MermaidTheme::dark();
+
+        assert_ne!(base.fingerprint(), font_changed.fingerprint());
+        assert_ne!(base.fingerprint(), color_changed.fingerprint());
+        assert_ne!(base.fingerprint(), dark.fingerprint());
+    }
 }

@@ -5,6 +5,9 @@
 //! soft lavender metadata pills, pastel tinted callout families, authentic TeX
 //! math styling, and custom-crafted code syntax highlight palettes.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use gpui::{FontWeight, Hsla, SharedString, rgb, rgba};
 
 /// Unified corner-radius scale shared by the Markdown kit and the Weftleaf
@@ -304,6 +307,59 @@ impl MermaidTheme {
                 rgb(0x475569).into(),
             ],
         }
+    }
+
+    /// Stable hash covering theme polarity, fonts, and every color token so cached
+    /// canvases invalidate immediately when switching custom themes or fonts.
+    pub fn fingerprint(&self) -> u64 {
+        fn hash_hsla(h: &mut DefaultHasher, c: Hsla) {
+            c.h.to_bits().hash(h);
+            c.s.to_bits().hash(h);
+            c.l.to_bits().hash(h);
+            c.a.to_bits().hash(h);
+        }
+
+        let mut h = DefaultHasher::new();
+        self.is_dark.hash(&mut h);
+        self.font_family.as_ref().hash(&mut h);
+        self.mono_font_family.as_ref().hash(&mut h);
+        for c in [
+            self.canvas_bg,
+            self.title_text,
+            self.node_bg,
+            self.node_border,
+            self.node_text,
+            self.decision_bg,
+            self.decision_border,
+            self.cylinder_bg,
+            self.cylinder_border,
+            self.subgraph_bg,
+            self.subgraph_border,
+            self.subgraph_title,
+            self.header_accent_bg,
+            self.edge_stroke,
+            self.edge_label_bg,
+            self.edge_label_border,
+            self.edge_label_text,
+            self.note_bg,
+            self.note_border,
+            self.note_text,
+            self.seq_lifeline,
+            self.seq_activation_bg,
+            self.seq_activation_border,
+            self.seq_block_bg,
+            self.seq_block_border,
+            self.seq_block_badge_bg,
+            self.seq_block_badge_text,
+            self.start_end_fill,
+            self.grid_line,
+        ] {
+            hash_hsla(&mut h, c);
+        }
+        for c in self.palette {
+            hash_hsla(&mut h, c);
+        }
+        h.finish()
     }
 }
 

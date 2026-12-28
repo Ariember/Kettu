@@ -4,7 +4,7 @@ mod changes;
 pub(crate) use changes::working::WorkingDiff;
 pub(crate) mod find;
 pub(crate) mod images;
-mod markdown;
+pub(crate) mod markdown;
 pub(crate) use markdown::reply::Memory as ReplyMemory;
 mod motion;
 pub(crate) use markdown::command as reply_command;
@@ -242,6 +242,8 @@ pub(crate) struct ThreadState {
     entrance: Option<motion::Entrance>,
     pub(crate) code_wrap: HashSet<(usize, usize, usize)>,
     pub(super) code_fold_overrides: HashMap<(usize, usize, usize), bool>,
+    pub(crate) mermaid_source: HashSet<(usize, usize, usize)>,
+    pub(super) mermaid_revision: u64,
     pub(super) live_streamed_msgs: HashSet<(usize, usize)>,
     pub(super) tool_show_all: HashMap<(usize, usize), bool>,
     pub(super) manual_tools: HashMap<(usize, usize), bool>,
@@ -383,6 +385,19 @@ impl ThreadState {
                     .collect();
             }
 
+            if !self.mermaid_source.is_empty() {
+                self.mermaid_source = std::mem::take(&mut self.mermaid_source)
+                    .into_iter()
+                    .map(|(s, m, c)| {
+                        if s == session_ix && m >= from {
+                            (s, m + prepended, c)
+                        } else {
+                            (s, m, c)
+                        }
+                    })
+                    .collect();
+            }
+
             if !self.live_streamed_msgs.is_empty() {
                 self.live_streamed_msgs = std::mem::take(&mut self.live_streamed_msgs)
                     .into_iter()
@@ -472,6 +487,8 @@ impl ThreadState {
             .retain(|&(s, m, _)| s != session_ix || m <= from);
         self.code_fold_overrides
             .retain(|&(s, m, _), _| s != session_ix || m <= from);
+        self.mermaid_source
+            .retain(|&(s, m, _)| s != session_ix || m <= from);
         self.live_streamed_msgs
             .retain(|&(s, m)| s != session_ix || m <= from);
         self.tool_show_all
@@ -1501,20 +1518,29 @@ impl Workbench {
                     let doc = docs[ix].get_or_insert_with(CachedMarkdown::default);
                     doc.sync(raw_md);
                     let code_indices = doc.folded_code_indices_matching(&fr.words);
-                    if !code_indices.is_empty() {
-                        for code_ix in code_indices {
-                            if self
-                                .thread
-                                .code_fold_overrides
-                                .insert((session_ix, ix, code_ix), false)
-                                != Some(false)
-                            {
-                                unfolded_for_find = true;
-                            }
+                    let mermaid_indices = doc.mermaid_code_indices_matching(&fr.words);
+                    let mut changed_for_find = false;
+                    for code_ix in code_indices {
+                        if self
+                            .thread
+                            .code_fold_overrides
+                            .insert((session_ix, ix, code_ix), false)
+                            != Some(false)
+                        {
+                            unfolded_for_find = true;
+                            changed_for_find = true;
                         }
-                        if ix < list_state.item_count() {
-                            list_state.remeasure_items(ix..ix + 1);
+                    }
+                    for code_ix in mermaid_indices {
+                        if self.thread.mermaid_source.insert((session_ix, ix, code_ix)) {
+                            self.thread.mermaid_revision =
+                                self.thread.mermaid_revision.wrapping_add(1);
+                            unfolded_for_find = true;
+                            changed_for_find = true;
                         }
+                    }
+                    if changed_for_find && ix < list_state.item_count() {
+                        list_state.remeasure_items(ix..ix + 1);
                     }
                 }
                 _ => {}
@@ -2156,6 +2182,8 @@ impl Workbench {
         };
         let code_wrap = &thread.code_wrap;
         let code_fold_overrides = &thread.code_fold_overrides;
+        let mermaid_source = &thread.mermaid_source;
+        let mermaid_revision = thread.mermaid_revision;
         let live_streamed = thread.live_streamed_msgs.contains(&(session_ix, msg_ix));
         let show_all = thread.effective_tool_show_all(
             session_ix,
@@ -2270,6 +2298,8 @@ impl Workbench {
                 });
                 let rctx = MarkdownRenderCtx {
                     card_revision: session.reply_cards.revision.get(),
+                    mermaid_revision,
+                    stage_width: width,
                     images: card.images.filter(|_| doc.has_images()),
                     session_ix,
                     msg_ix,
@@ -2292,6 +2322,7 @@ impl Workbench {
                     selection: selection.clone(),
                     code_wrap,
                     code_fold_overrides,
+                    mermaid_source,
                     copied,
                 };
 
@@ -2953,6 +2984,37 @@ impl Workbench {
         {
             session.list.remeasure_items(msg_ix..(msg_ix + 1));
         }
+    }
+
+    pub(super) fn set_mermaid_source(
+        &mut self,
+        key: (usize, usize, usize),
+        show_source: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if show_source {
+            self.thread.mermaid_source.insert(key)
+        } else {
+            self.thread.mermaid_source.remove(&key)
+        };
+        if changed {
+            self.thread.mermaid_revision = self.thread.mermaid_revision.wrapping_add(1);
+            if let Some(session) = self.sessions.get(key.0)
+                && key.1 < session.list.item_count()
+            {
+                session.list.remeasure_items(key.1..(key.1 + 1));
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_mermaid_source(
+        &mut self,
+        key: (usize, usize, usize),
+        cx: &mut Context<Self>,
+    ) {
+        let show_source = !self.thread.mermaid_source.contains(&key);
+        self.set_mermaid_source(key, show_source, cx);
     }
 
     pub(super) fn toggle_code_block_folded(

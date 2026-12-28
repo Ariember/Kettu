@@ -36,7 +36,7 @@ pub fn layout_mermaid_with<S: TextShaper + ?Sized>(
     scale: f32,
     shaper: &S,
 ) -> MermaidCanvas<S::Line> {
-    let scale = scale.clamp(0.5, 2.5);
+    let scale = scale.clamp(0.25, 4.0);
     match diagram {
         MermaidDiagram::Flowchart(d) => layout_flowchart(d, theme, scale, shaper),
         MermaidDiagram::Sequence(d) => layout_sequence(d, theme, scale, shaper),

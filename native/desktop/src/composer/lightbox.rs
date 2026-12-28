@@ -10,10 +10,11 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardEntry, ClipboardItem, Context, CursorStyle, FontWeight, KeyDownEvent,
-    MouseButton, ObjectFit, Pixels, Point, Role, ScrollDelta, ScrollEvent, Task, Window,
-    WindowControlArea, div, point, prelude::*, px, rgba,
+    MouseButton, ObjectFit, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Task,
+    Window, WindowControlArea, div, point, prelude::*, px, rgba,
 };
 use gpui_component::{Icon, IconName, Sizable as _, tooltip::Tooltip};
+use kettu_markdown::{MermaidDiagram, MermaidDiagramView, layout_mermaid};
 use std::{fs, io, path::PathBuf, sync::Arc, time::Duration};
 
 const ZOOM_STEPS: &[u16] = &[25, 50, 75, 100, 125, 150, 200, 300, 400];
@@ -33,9 +34,24 @@ impl Gallery {
     }
 }
 
+#[derive(Clone)]
+struct MermaidLightboxData {
+    source_hash: u64,
+    source: SharedString,
+    diagram: Arc<MermaidDiagram>,
+}
+
+struct MermaidNaturalSizeCache {
+    source_hash: u64,
+    theme_hash: u64,
+    width: f32,
+    height: f32,
+}
+
 pub(crate) struct ImageLightbox {
     pub(crate) name: String,
     image: Preview,
+    mermaid: Option<MermaidLightboxData>,
     gallery: Option<Gallery>,
     pub(crate) zoom_pct: u16,
     pan: Point<Pixels>,
@@ -49,7 +65,31 @@ impl ImageLightbox {
         Self {
             name,
             image,
+            mermaid: None,
             gallery,
+            zoom_pct: 100,
+            pan: point(px(0.), px(0.)),
+            dragging: None,
+            copied: false,
+            copied_timer: None,
+        }
+    }
+
+    fn new_mermaid(
+        name: String,
+        source_hash: u64,
+        source: SharedString,
+        diagram: Arc<MermaidDiagram>,
+    ) -> Self {
+        Self {
+            name,
+            image: Preview::Loading,
+            mermaid: Some(MermaidLightboxData {
+                source_hash,
+                source,
+                diagram,
+            }),
+            gallery: None,
             zoom_pct: 100,
             pan: point(px(0.), px(0.)),
             dragging: None,
@@ -63,6 +103,10 @@ impl ImageLightbox {
             Preview::Ready(image) => Some(image),
             _ => None,
         }
+    }
+
+    fn has_content(&self) -> bool {
+        self.preview().is_some() || self.mermaid.is_some()
     }
 
     fn step_image(&mut self, delta: isize, t: Theme) -> bool {
@@ -86,7 +130,7 @@ impl ImageLightbox {
     }
 
     pub(crate) fn step_zoom(&mut self, zoom_in: bool) -> bool {
-        if self.preview().is_none() {
+        if !self.has_content() {
             return false;
         }
         let next = step_zoom_pct(self.zoom_pct, zoom_in);
@@ -204,6 +248,22 @@ impl Workbench {
     ) {
         self.show_lightbox(
             ImageLightbox::new(name, Preview::Ready(preview), None),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_mermaid_lightbox(
+        &mut self,
+        name: String,
+        source_hash: u64,
+        source: SharedString,
+        diagram: Arc<MermaidDiagram>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_lightbox(
+            ImageLightbox::new_mermaid(name, source_hash, source, diagram),
             window,
             cx,
         );
@@ -329,11 +389,20 @@ impl Workbench {
         let Some(lb) = self.composer.lightbox.as_mut() else {
             return;
         };
-        let Some(preview) = lb.preview() else {
+        let (item, notice) = if let Some(mermaid) = lb.mermaid.as_ref() {
+            (
+                ClipboardItem::new_string(mermaid.source.to_string()),
+                t.tr("Mermaid copied", "已复制 Mermaid"),
+            )
+        } else if let Some(preview) = lb.preview() {
+            (
+                ClipboardItem {
+                    entries: vec![ClipboardEntry::Image(preview.gpui_image())],
+                },
+                t.tr("Image copied", "已复制图片"),
+            )
+        } else {
             return;
-        };
-        let item = ClipboardItem {
-            entries: vec![ClipboardEntry::Image(preview.gpui_image())],
         };
         cx.write_to_clipboard(item);
         lb.copied = true;
@@ -349,7 +418,7 @@ impl Workbench {
                 }
             });
         }));
-        self.notice(t.tr("Image copied", "已复制图片"), cx);
+        self.notice(notice, cx);
         cx.notify();
     }
 
@@ -358,11 +427,23 @@ impl Workbench {
         let Some(lb) = self.composer.lightbox.as_ref() else {
             return;
         };
-        let Some(preview) = lb.preview() else {
+        let (bytes, suggested, ok_msg, err_msg) = if let Some(mermaid) = lb.mermaid.as_ref() {
+            (
+                Arc::<[u8]>::from(mermaid.source.as_bytes()),
+                suggested_image_filename(&lb.name, "mmd"),
+                t.tr("Mermaid saved", "已保存 Mermaid"),
+                t.tr("Could not save the diagram.", "保存图表失败。"),
+            )
+        } else if let Some(preview) = lb.preview() {
+            (
+                preview.bytes().clone(),
+                suggested_image_filename(&lb.name, preview.extension()),
+                t.tr("Image saved", "已保存图片"),
+                t.tr("Could not save the image.", "保存图片失败。"),
+            )
+        } else {
             return;
         };
-        let bytes = preview.bytes().clone();
-        let suggested = suggested_image_filename(&lb.name, preview.extension());
         let dir = std::env::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
@@ -378,8 +459,8 @@ impl Workbench {
                 _ => Err(io::Error::other("File dialog unavailable")),
             };
             let _ = this.update(cx, |app, cx| match result {
-                Ok(()) => app.notice(t.tr("Image saved", "已保存图片"), cx),
-                Err(_) => app.notice(t.tr("Could not save the image.", "保存图片失败。"), cx),
+                Ok(()) => app.notice(ok_msg, cx),
+                Err(_) => app.notice(err_msg, cx),
             });
         })
         .detach();
@@ -407,16 +488,65 @@ impl Workbench {
         };
 
         let preview = lb.preview();
+        let mermaid = lb.mermaid.clone();
+        let has_content = lb.has_content();
         let gallery = lb.gallery.as_ref().filter(|g| g.pictures.len() > 1);
         let top_h = TITLE_ROW;
         let avail_w = (w - 64.).max(120.);
         let avail_h = (h - top_h - 92.).max(120.);
-        let (disp_w, disp_h) = fitted_image_size(
-            preview.and_then(ImagePreview::dimensions),
-            avail_w,
-            avail_h,
-            lb.zoom_pct,
-        );
+
+        let (disp_w, disp_h, mermaid_render) = if let Some(ref m) = mermaid {
+            let mermaid_theme = crate::panes::markdown::build_mermaid_theme(
+                t,
+                self.settings.prose_family(),
+                self.settings.code_family(),
+                t.c("bg-surface"),
+            );
+            let theme_hash = mermaid_theme.fingerprint();
+            let nat_cache =
+                window.use_keyed_state(("lightbox-mmd-natural", m.source_hash), cx, |window, _| {
+                    let c = layout_mermaid(&m.diagram, &mermaid_theme, 1.0, window);
+                    MermaidNaturalSizeCache {
+                        source_hash: m.source_hash,
+                        theme_hash,
+                        width: c.width.max(1.0),
+                        height: c.height.max(1.0),
+                    }
+                });
+            let needs_measure = {
+                let s = nat_cache.read(cx);
+                s.source_hash != m.source_hash || s.theme_hash != theme_hash
+            };
+            if needs_measure {
+                let c = layout_mermaid(&m.diagram, &mermaid_theme, 1.0, window);
+                nat_cache.update(cx, |s, _| {
+                    s.source_hash = m.source_hash;
+                    s.theme_hash = theme_hash;
+                    s.width = c.width.max(1.0);
+                    s.height = c.height.max(1.0);
+                });
+            }
+            let (nat_w, nat_h) = {
+                let s = nat_cache.read(cx);
+                (s.width, s.height)
+            };
+            let card_pad = 32.0;
+            let fit = ((avail_w - card_pad).max(120.) / nat_w)
+                .min((avail_h - card_pad).max(120.) / nat_h)
+                .min(1.0);
+            let eff_scale = (fit * (f32::from(lb.zoom_pct) / 100.0)).clamp(0.25, 4.0);
+            let dw = (nat_w * eff_scale + card_pad).round().max(64.);
+            let dh = (nat_h * eff_scale + card_pad).round().max(64.);
+            (dw, dh, Some((mermaid_theme, eff_scale)))
+        } else {
+            let (dw, dh) = fitted_image_size(
+                preview.and_then(ImagePreview::dimensions),
+                avail_w,
+                avail_h,
+                lb.zoom_pct,
+            );
+            (dw, dh, None)
+        };
         let can_pan = disp_w > avail_w + 1. || disp_h > avail_h + 1.;
         let pan = if can_pan {
             clamp_pan(lb.pan, disp_w, disp_h, avail_w, avail_h)
@@ -425,7 +555,17 @@ impl Workbench {
         };
         let is_dragging = lb.dragging.is_some();
 
-        let title = display_image_title(&lb.name).to_owned();
+        let title = if mermaid.is_some() {
+            lb.name.clone()
+        } else {
+            display_image_title(&lb.name).to_owned()
+        };
+        let meta_label = if let Some(ref m) = mermaid {
+            let kind = crate::thread::markdown::mermaid::diagram_kind_label(m.diagram.kind(), t);
+            (title.trim() != kind).then(|| kind.to_owned())
+        } else {
+            preview.map(ImagePreview::meta_label)
+        };
         let zoom_pct = lb.zoom_pct;
         let copied = lb.copied;
         let at_min = zoom_pct <= MIN_ZOOM;
@@ -443,10 +583,16 @@ impl Workbench {
 
         let copy_label = if copied {
             t.tr("Copied", "已复制")
+        } else if mermaid.is_some() {
+            t.tr("Copy Mermaid", "复制 Mermaid")
         } else {
             t.tr("Copy image", "复制图片")
         };
-        let save_label = t.tr("Save image", "保存图片");
+        let save_label = if mermaid.is_some() {
+            t.tr("Save Mermaid (.mmd)", "保存 Mermaid (.mmd)")
+        } else {
+            t.tr("Save image", "保存图片")
+        };
         let close_label = t.tr("Close (Esc)", "关闭 (Esc)");
         let zoom_out_label = t.tr("Zoom out", "缩小");
         let zoom_in_label = t.tr("Zoom in", "放大");
@@ -488,13 +634,13 @@ impl Workbench {
                             .text_color(fg)
                             .child(title),
                     )
-                    .when_some(preview.filter(|_| w >= 380.), |d, preview| {
+                    .when_some(meta_label.filter(|_| w >= 380.), |d, meta| {
                         d.child(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(12.))
                                 .text_color(fg_muted)
-                                .child(preview.meta_label()),
+                                .child(meta),
                         )
                     }),
             )
@@ -505,7 +651,7 @@ impl Workbench {
                 row()
                     .gap(px(4.))
                     .mr(px(if HAS_CAPTION_BUTTONS { 6. } else { 12. }))
-                    .when(preview.is_some(), |d| {
+                    .when(has_content, |d| {
                         d.child(
                             top_btn(
                                 "lightbox-copy",
@@ -743,87 +889,134 @@ impl Workbench {
                     .child(icon("PlusSignIcon", 12., fg)),
             );
 
-        if preview.is_some() {
+        if has_content {
             controls = controls.child(zoom_buttons);
         }
 
-        let image_card = if let Some(preview) = preview {
-            test_target(div(), "lightbox-image")
-                .id("lightbox-image")
-                .relative()
-                .left(pan.x)
-                .top(pan.y)
-                .flex_shrink_0()
-                .rounded(px(2.))
-                .shadow_lg()
-                .cursor(if is_dragging {
-                    CursorStyle::ClosedHand
-                } else if can_pan {
-                    CursorStyle::OpenHand
-                } else {
-                    CursorStyle::PointingHand
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        if event.click_count == 2 {
-                            if let Some(lb) = this.composer.lightbox.as_mut() {
-                                lb.toggle_zoom();
+        let image_card =
+            if let (Some(m), Some((mermaid_theme, eff_scale))) = (mermaid.as_ref(), mermaid_render)
+            {
+                test_target(div(), "lightbox-image")
+                    .id("lightbox-image")
+                    .relative()
+                    .left(pan.x)
+                    .top(pan.y)
+                    .flex_shrink_0()
+                    .p(px(16.))
+                    .rounded(px(12.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .shadow_lg()
+                    .cursor(if is_dragging {
+                        CursorStyle::ClosedHand
+                    } else if can_pan {
+                        CursorStyle::OpenHand
+                    } else {
+                        CursorStyle::PointingHand
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 2 {
+                                if let Some(lb) = this.composer.lightbox.as_mut() {
+                                    lb.toggle_zoom();
+                                    cx.notify();
+                                }
+                            } else if can_pan && let Some(lb) = this.composer.lightbox.as_mut() {
+                                lb.dragging = Some(event.position);
                                 cx.notify();
                             }
-                        } else if can_pan && let Some(lb) = this.composer.lightbox.as_mut() {
-                            lb.dragging = Some(event.position);
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(
-                    gpui::img(preview.image())
-                        .w(px(disp_w))
-                        .h(px(disp_h))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
-        } else {
-            let error = match lb.image {
-                Preview::Failed(message) => Some(message),
-                _ => None,
-            };
-            col()
-                .items_center()
-                .gap(px(12.))
-                .text_size(px(13.))
-                .text_color(fg)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .id("lightbox-state")
-                        .role(Role::Status)
-                        .child(error.unwrap_or_else(|| t.tr("Loading image…", "正在加载图片…"))),
-                )
-                .when(error.is_some(), |d| {
-                    let retry = t.tr("Retry", "重试");
-                    d.child(
-                        test_target(row(), "lightbox-retry")
-                            .id("lightbox-retry")
-                            .role(Role::Button)
-                            .aria_label(retry)
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(px(7.))
-                            .bg(hover_bg)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xffffff33)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.retry_lightbox_image(cx);
-                            }))
-                            .child(retry),
+                        }),
                     )
-                })
-                .into_any_element()
-        };
+                    .child(
+                        MermaidDiagramView::from_parsed(
+                            ("lightbox-mmd", m.source_hash),
+                            m.source_hash,
+                            m.diagram.clone(),
+                            mermaid_theme,
+                        )
+                        .scale(eff_scale)
+                        .scrollable(false),
+                    )
+                    .into_any_element()
+            } else if let Some(preview) = preview {
+                test_target(div(), "lightbox-image")
+                    .id("lightbox-image")
+                    .relative()
+                    .left(pan.x)
+                    .top(pan.y)
+                    .flex_shrink_0()
+                    .rounded(px(2.))
+                    .shadow_lg()
+                    .cursor(if is_dragging {
+                        CursorStyle::ClosedHand
+                    } else if can_pan {
+                        CursorStyle::OpenHand
+                    } else {
+                        CursorStyle::PointingHand
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 2 {
+                                if let Some(lb) = this.composer.lightbox.as_mut() {
+                                    lb.toggle_zoom();
+                                    cx.notify();
+                                }
+                            } else if can_pan && let Some(lb) = this.composer.lightbox.as_mut() {
+                                lb.dragging = Some(event.position);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        gpui::img(preview.image())
+                            .w(px(disp_w))
+                            .h(px(disp_h))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            } else {
+                let error = match lb.image {
+                    Preview::Failed(message) => Some(message),
+                    _ => None,
+                };
+                col()
+                    .items_center()
+                    .gap(px(12.))
+                    .text_size(px(13.))
+                    .text_color(fg)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div().id("lightbox-state").role(Role::Status).child(
+                            error.unwrap_or_else(|| t.tr("Loading image…", "正在加载图片…")),
+                        ),
+                    )
+                    .when(error.is_some(), |d| {
+                        let retry = t.tr("Retry", "重试");
+                        d.child(
+                            test_target(row(), "lightbox-retry")
+                                .id("lightbox-retry")
+                                .role(Role::Button)
+                                .aria_label(retry)
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(7.))
+                                .bg(hover_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff33)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.retry_lightbox_image(cx);
+                                }))
+                                .child(retry),
+                        )
+                    })
+                    .into_any_element()
+            };
 
         let stage = row()
             .id("lightbox-stage")
@@ -842,7 +1035,7 @@ impl Workbench {
                 }),
             )
             .child(image_card)
-            .when(gallery.is_some() || preview.is_some(), |d| {
+            .when(gallery.is_some() || has_content, |d| {
                 d.child(
                     row()
                         .absolute()
@@ -991,5 +1184,27 @@ mod tests {
         assert_eq!(suggested_image_filename("shot", "png"), "shot.png");
         assert_eq!(suggested_image_filename("a/b:c.jpg", "jpg"), "a_b_c.jpg");
         assert_eq!(suggested_image_filename("...", "webp"), "image.webp");
+    }
+
+    #[test]
+    fn mermaid_lightbox_supports_zoom_toggle_and_reset() {
+        let diag = Arc::new(kettu_markdown::parse_mermaid("flowchart LR\nA --> B").unwrap());
+        let mut lb = ImageLightbox::new_mermaid(
+            "Flowchart".to_owned(),
+            42,
+            "flowchart LR\nA --> B".into(),
+            diag,
+        );
+        assert!(lb.has_content());
+        assert!(lb.preview().is_none());
+        assert_eq!(lb.zoom_pct, 100);
+        assert!(lb.step_zoom(true));
+        assert_eq!(lb.zoom_pct, 125);
+        lb.toggle_zoom();
+        assert_eq!(lb.zoom_pct, 100);
+        lb.toggle_zoom();
+        assert_eq!(lb.zoom_pct, 200);
+        lb.reset_zoom();
+        assert_eq!(lb.zoom_pct, 100);
     }
 }

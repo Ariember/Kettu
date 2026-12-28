@@ -441,9 +441,11 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     let is_html = !is_agent_tab && !is_secondary_tab && is_html_path(&rel_path_owned);
     let is_svg = is_svg_path(&rel_path_owned) && text.is_some();
     let svg_source = ws.svg_source;
+    let is_mermaid =
+        is_mermaid_path(&rel_path_owned) && text.is_some_and(|doc| doc.size <= 64 * 1024);
     let markdown =
         is_markdown_path(&rel_path_owned) && text.is_some_and(|doc| doc.size <= 64 * 1024);
-    let preview = markdown && active.view_mode == DocViewMode::Preview;
+    let preview = (markdown || is_mermaid) && active.view_mode == DocViewMode::Preview;
     let conflict_state = ws.conflicts.get(path);
     let has_conflict = conflict_state.is_some_and(|c| c.changed_on_disk)
         || text
@@ -913,7 +915,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 })),
             )
         })
-        .when(markdown, |d| {
+        .when(markdown || is_mermaid, |d| {
             d.child(
                 tool(
                     "live-source",
@@ -1842,50 +1844,70 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 } else {
                     text.baseline.clone()
                 };
-                let image_root = local_actions
-                    .then(|| std::path::PathBuf::from(&this.panes.projects[index].key));
-                let image_dir = image_root
-                    .as_deref()
-                    .and_then(|root| root.join(path).parent().map(std::path::Path::to_path_buf));
                 let scope = preview_scope(index, path);
-                let find_bar =
-                    markdown_find::render_markdown_find_bar(this, index, path, &content, t, cx);
-                let scroll_ctrl = ws.markdown_find.scroll_controller().clone();
-                let preview_el = crate::panes::markdown::render_file_preview_scrollable(
-                    &content,
-                    FilePreviewOptions {
-                        scope,
-                        body_font: this.settings.prose_family(),
-                        mono_font: this.settings.code_family(),
-                        image_directory: image_dir.as_deref(),
-                        image_root: image_root.as_deref(),
-                    },
-                    &scroll_ctrl,
-                    t,
-                    cx,
-                );
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .bg(t.c("bg-surface"))
-                    .when_some(find_bar, |el, bar| el.child(bar))
-                    .child(
-                        div()
-                            .id(("live-markdown", index))
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(preview_el)
-                            .child(crate::ui::scrollbar(
-                                "live-markdown-sb",
-                                scroll_ctrl.scroll_handle(),
-                                t,
-                            )),
-                    )
-                    .into_any_element()
+                if is_mermaid {
+                    div()
+                        .id(("live-mermaid", index))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(t.c("bg-surface"))
+                        .overflow_y_scrollbar()
+                        .child(crate::panes::markdown::render_mermaid_file_preview(
+                            &content,
+                            scope,
+                            file_name(&rel_path_owned),
+                            this.settings.prose_family(),
+                            this.settings.code_family(),
+                            t,
+                            cx,
+                        ))
+                        .into_any_element()
+                } else {
+                    let image_root = local_actions
+                        .then(|| std::path::PathBuf::from(&this.panes.projects[index].key));
+                    let image_dir = image_root.as_deref().and_then(|root| {
+                        root.join(path).parent().map(std::path::Path::to_path_buf)
+                    });
+                    let find_bar =
+                        markdown_find::render_markdown_find_bar(this, index, path, &content, t, cx);
+                    let scroll_ctrl = ws.markdown_find.scroll_controller().clone();
+                    let preview_el = crate::panes::markdown::render_file_preview_scrollable(
+                        &content,
+                        FilePreviewOptions {
+                            scope,
+                            body_font: this.settings.prose_family(),
+                            mono_font: this.settings.code_family(),
+                            image_directory: image_dir.as_deref(),
+                            image_root: image_root.as_deref(),
+                        },
+                        &scroll_ctrl,
+                        t,
+                        cx,
+                    );
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(t.c("bg-surface"))
+                        .when_some(find_bar, |el, bar| el.child(bar))
+                        .child(
+                            div()
+                                .id(("live-markdown", index))
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(preview_el)
+                                .child(crate::ui::scrollbar(
+                                    "live-markdown-sb",
+                                    scroll_ctrl.scroll_handle(),
+                                    t,
+                                )),
+                        )
+                        .into_any_element()
+                }
             } else {
                 let gutter = GutterStyle::default()
                     .with_gap(px(10.))

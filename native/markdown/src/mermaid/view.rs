@@ -53,7 +53,7 @@ impl MermaidDisplayMode {
 /// Shared cache entry storing the most recently laid-out canvas for a card/element.
 #[derive(Default)]
 struct FittedCanvasCache {
-    key: Option<(u64, bool, u16)>,
+    key: Option<(u64, u64, u16)>,
     canvas: Option<Rc<MermaidCanvas>>,
 }
 
@@ -64,6 +64,7 @@ struct FittedCanvasCache {
 /// and narrow diagrams render centered at `1.0x`.
 struct MermaidCanvasElement {
     source_hash: u64,
+    theme_hash: u64,
     diagram: Arc<MermaidDiagram>,
     theme: MermaidTheme,
     natural_canvas: Rc<MermaidCanvas>,
@@ -101,6 +102,7 @@ impl Element for MermaidCanvasElement {
         }
 
         let source_hash = self.source_hash;
+        let theme_hash = self.theme_hash;
         let diagram = Arc::clone(&self.diagram);
         let theme = self.theme.clone();
         let fit_cache = Rc::clone(&self.shared_fit_cache);
@@ -123,7 +125,7 @@ impl Element for MermaidCanvasElement {
 
                 let fit_scale = (avail_w / natural.width).clamp(0.55, 1.0);
                 let scale_bucket = (fit_scale * 200.0).round() as u16;
-                let cache_key = (source_hash, theme.is_dark, scale_bucket);
+                let cache_key = (source_hash, theme_hash, scale_bucket);
 
                 let fitted = {
                     let cached = fit_cache.borrow();
@@ -187,34 +189,114 @@ impl Element for MermaidCanvasElement {
 // Standalone Pure-Diagram View (e.g. for `.mmd` file preview or embedding)
 // ============================================================================
 
+enum DiagramInput {
+    Source(String),
+    Parsed {
+        source_hash: u64,
+        diagram: Arc<MermaidDiagram>,
+    },
+}
+
 /// Standalone GPUI component that parses and renders a Mermaid diagram directly
 /// (or displays an honest error notice if parsing fails).
 pub struct MermaidDiagramView {
     id: ElementId,
-    code: String,
+    input: DiagramInput,
     theme: MermaidTheme,
     scale: f32,
+    fit_width: Option<f32>,
+    min_fit_scale: f32,
+    scrollable: bool,
+    center_when_fits: bool,
+    pad_x: Pixels,
+    pad_top: Pixels,
+    pad_bottom: Pixels,
 }
 
 impl MermaidDiagramView {
     pub fn new(id: impl Into<ElementId>, code: impl Into<String>, theme: MermaidTheme) -> Self {
         Self {
             id: id.into(),
-            code: code.into(),
+            input: DiagramInput::Source(code.into()),
             theme,
             scale: 1.0,
+            fit_width: None,
+            min_fit_scale: 0.75,
+            scrollable: true,
+            center_when_fits: true,
+            pad_x: px(12.0),
+            pad_top: px(12.0),
+            pad_bottom: px(16.0),
+        }
+    }
+
+    /// Creates a diagram view from an already parsed [`MermaidDiagram`] without re-parsing.
+    pub fn from_parsed(
+        id: impl Into<ElementId>,
+        source_hash: u64,
+        diagram: Arc<MermaidDiagram>,
+        theme: MermaidTheme,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            input: DiagramInput::Parsed {
+                source_hash,
+                diagram,
+            },
+            theme,
+            scale: 1.0,
+            fit_width: None,
+            min_fit_scale: 0.75,
+            scrollable: true,
+            center_when_fits: true,
+            pad_x: px(12.0),
+            pad_top: px(12.0),
+            pad_bottom: px(16.0),
         }
     }
 
     pub fn scale(mut self, scale: f32) -> Self {
-        self.scale = scale.clamp(0.5, 2.5);
+        self.scale = scale.clamp(0.25, 4.0);
+        self
+    }
+
+    /// Scales wide diagrams down smoothly to fit inside `width` (down to [`Self::min_fit_scale`])
+    /// before engaging horizontal scrolling.
+    pub fn fit_width(mut self, width: f32) -> Self {
+        if width.is_finite() && width > 0.0 {
+            self.fit_width = Some(width);
+        }
+        self
+    }
+
+    pub fn min_fit_scale(mut self, min_scale: f32) -> Self {
+        self.min_fit_scale = min_scale.clamp(0.25, 1.0);
+        self
+    }
+
+    /// Controls whether the diagram is wrapped in [`HorizontalScrollBox`].
+    /// Set to `false` inside custom pan/zoom surfaces such as a fullscreen lightbox.
+    pub fn scrollable(mut self, scrollable: bool) -> Self {
+        self.scrollable = scrollable;
+        self
+    }
+
+    pub fn center_when_fits(mut self, center: bool) -> Self {
+        self.center_when_fits = center;
+        self
+    }
+
+    pub fn padding(mut self, pad_x: Pixels, pad_top: Pixels, pad_bottom: Pixels) -> Self {
+        self.pad_x = pad_x;
+        self.pad_top = pad_top;
+        self.pad_bottom = pad_bottom;
         self
     }
 }
 
 struct StandaloneCanvasCache {
     source_hash: u64,
-    is_dark: bool,
+    theme_hash: u64,
     scale_pct: u16,
     result: Result<(Arc<MermaidDiagram>, Rc<MermaidCanvas>), MermaidParseError>,
     fit_cache: Rc<RefCell<FittedCanvasCache>>,
@@ -222,41 +304,50 @@ struct StandaloneCanvasCache {
 
 impl RenderOnce for MermaidDiagramView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let source_hash = hash_str(&self.code);
-        let scale_pct = (self.scale * 100.0).round().clamp(50.0, 250.0) as u16;
+        let source_hash = match &self.input {
+            DiagramInput::Source(code) => hash_str(code),
+            DiagramInput::Parsed { source_hash, .. } => *source_hash,
+        };
+        let scale_pct = (self.scale * 100.0).round().clamp(25.0, 400.0) as u16;
         let is_dark = self.theme.is_dark;
+        let theme_hash = self.theme.fingerprint();
         let state_key = ElementId::Name(SharedString::from(format!("{}-mmd-standalone", self.id)));
 
-        let cache = window.use_keyed_state(state_key, cx, |window, _| {
-            let result = parse_mermaid(&self.code).map(|diag| {
-                let diag = Arc::new(diag);
-                let canvas = Rc::new(layout_mermaid(&diag, &self.theme, self.scale, window));
-                (diag, canvas)
-            });
-            StandaloneCanvasCache {
-                source_hash,
-                is_dark,
-                scale_pct,
-                result,
-                fit_cache: Rc::new(RefCell::new(FittedCanvasCache::default())),
-            }
+        let build_result =
+            |input: &DiagramInput, theme: &MermaidTheme, scale: f32, window: &mut Window| {
+                match input {
+                    DiagramInput::Source(code) => parse_mermaid(code).map(|diag| {
+                        let diag = Arc::new(diag);
+                        let canvas = Rc::new(layout_mermaid(&diag, theme, scale, window));
+                        (diag, canvas)
+                    }),
+                    DiagramInput::Parsed { diagram, .. } => {
+                        let canvas = Rc::new(layout_mermaid(diagram, theme, scale, window));
+                        Ok((Arc::clone(diagram), canvas))
+                    }
+                }
+            };
+
+        let cache = window.use_keyed_state(state_key, cx, |window, _| StandaloneCanvasCache {
+            source_hash,
+            theme_hash,
+            scale_pct,
+            result: build_result(&self.input, &self.theme, self.scale, window),
+            fit_cache: Rc::new(RefCell::new(FittedCanvasCache::default())),
         });
 
         let needs_rebuild = {
             let s = cache.read(cx);
-            s.source_hash != source_hash || s.is_dark != is_dark || s.scale_pct != scale_pct
+            s.source_hash != source_hash || s.theme_hash != theme_hash || s.scale_pct != scale_pct
         };
         if needs_rebuild {
-            let result = parse_mermaid(&self.code).map(|diag| {
-                let diag = Arc::new(diag);
-                let canvas = Rc::new(layout_mermaid(&diag, &self.theme, self.scale, window));
-                (diag, canvas)
-            });
+            let result = build_result(&self.input, &self.theme, self.scale, window);
             cache.update(cx, |s, _| {
                 s.source_hash = source_hash;
-                s.is_dark = is_dark;
+                s.theme_hash = theme_hash;
                 s.scale_pct = scale_pct;
                 s.result = result;
+                s.fit_cache.borrow_mut().key = None;
             });
         }
 
@@ -265,24 +356,60 @@ impl RenderOnce for MermaidDiagramView {
             (s.result.clone(), Rc::clone(&s.fit_cache))
         };
         match res {
-            Ok((diagram, natural_canvas)) => HorizontalScrollBox::new(
-                self.id,
-                MermaidCanvasElement {
+            Ok((diagram, natural_canvas)) => {
+                let active_canvas = if let Some(fit_w) = self.fit_width {
+                    let inner_w = (fit_w - f32::from(self.pad_x) * 2.0).max(160.0);
+                    if natural_canvas.width > inner_w + 0.5 {
+                        let min_s = self.min_fit_scale.min(self.scale);
+                        let fit_scale = (self.scale * (inner_w / natural_canvas.width))
+                            .clamp(min_s, self.scale);
+                        let bucket = (fit_scale * 200.0).round() as u16;
+                        let key = (source_hash, theme_hash, bucket);
+                        let cached = {
+                            let guard = fit_cache.borrow();
+                            if guard.key == Some(key) {
+                                guard.canvas.clone()
+                            } else {
+                                None
+                            }
+                        };
+                        cached.unwrap_or_else(|| {
+                            let c =
+                                Rc::new(layout_mermaid(&diagram, &self.theme, fit_scale, window));
+                            let mut guard = fit_cache.borrow_mut();
+                            guard.key = Some(key);
+                            guard.canvas = Some(Rc::clone(&c));
+                            c
+                        })
+                    } else {
+                        natural_canvas
+                    }
+                } else {
+                    natural_canvas
+                };
+
+                let canvas_el = MermaidCanvasElement {
                     source_hash,
+                    theme_hash,
                     diagram,
                     theme: self.theme,
-                    natural_canvas,
+                    natural_canvas: active_canvas,
                     auto_fit: false,
                     shared_fit_cache: fit_cache,
                     active_canvas: Rc::new(RefCell::new(None)),
-                },
-                is_dark,
-            )
-            .center_when_fits(true)
-            .pad_x(px(12.0))
-            .pad_top(px(12.0))
-            .pad_bottom(px(16.0))
-            .into_any_element(),
+                };
+
+                if !self.scrollable {
+                    return canvas_el.into_any_element();
+                }
+
+                HorizontalScrollBox::new(self.id, canvas_el, is_dark)
+                    .center_when_fits(self.center_when_fits)
+                    .pad_x(self.pad_x)
+                    .pad_top(self.pad_top)
+                    .pad_bottom(self.pad_bottom)
+                    .into_any_element()
+            }
             Err(err) => div()
                 .id(self.id)
                 .p(px(16.0))
@@ -315,7 +442,7 @@ struct MermaidBlockState {
     synced_generation: u64,
     source_hash: u64,
     parsed: Result<Arc<MermaidDiagram>, MermaidParseError>,
-    cached_canvas: Option<(bool, Rc<MermaidCanvas>)>,
+    cached_canvas: Option<(u64, Rc<MermaidCanvas>)>,
     fit_cache: Rc<RefCell<FittedCanvasCache>>,
 }
 
@@ -440,12 +567,13 @@ impl RenderOnce for MermaidBlockView {
         let can_render_diagram = parsed_res.is_ok();
         let effective_mode = selected_mode.effective(can_render_diagram);
 
-        // Diagram mode: render purely as a frameless diagram without code-block chrome.
+        // Diagram mode: render as a frameless diagram with a hover-revealed Source/Copy bar.
         if effective_mode == MermaidDisplayMode::Diagram
             && let Ok(ref diag) = parsed_res
         {
-            let existing = state.read(cx).cached_canvas.as_ref().and_then(|(d, c)| {
-                if *d == t.mermaid.is_dark {
+            let theme_hash = t.mermaid.fingerprint();
+            let existing = state.read(cx).cached_canvas.as_ref().and_then(|(h, c)| {
+                if *h == theme_hash {
                     Some(Rc::clone(c))
                 } else {
                     None
@@ -456,13 +584,14 @@ impl RenderOnce for MermaidBlockView {
             } else {
                 let laid_out = Rc::new(layout_mermaid(diag, &t.mermaid, 1.0, window));
                 state.update(cx, |s, _| {
-                    s.cached_canvas = Some((t.mermaid.is_dark, Rc::clone(&laid_out)));
+                    s.cached_canvas = Some((theme_hash, Rc::clone(&laid_out)));
                 });
                 laid_out
             };
 
             let canvas_el = MermaidCanvasElement {
                 source_hash,
+                theme_hash,
                 diagram: Arc::clone(diag),
                 theme: t.mermaid.clone(),
                 natural_canvas,
@@ -473,7 +602,6 @@ impl RenderOnce for MermaidBlockView {
 
             let mut scroll_box = HorizontalScrollBox::new(self.id.clone(), canvas_el, t.is_dark)
                 .center_when_fits(true)
-                .my(px(8.0))
                 .pad_x(px(8.0))
                 .pad_top(px(6.0))
                 .pad_bottom(px(14.0))
@@ -486,7 +614,92 @@ impl RenderOnce for MermaidBlockView {
                     .on_click(click_cb);
             }
 
-            return scroll_box.into_any_element();
+            let hover_bg = t.code_copy_hover_bg;
+            let state_src = state.clone();
+            let src_btn_id = ElementId::Name(SharedString::from(format!("{}-float-src", self.id)));
+            let copy_btn_id =
+                ElementId::Name(SharedString::from(format!("{}-float-copy", self.id)));
+            let copy_payload = self.code.trim_end_matches(['\r', '\n']).to_string();
+            let copy_cb = self.on_copy.clone();
+
+            let float_tools = div()
+                .absolute()
+                .top(px(4.0))
+                .right(px(6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(radius::SM)
+                .bg(t.code_header_bg)
+                .border_1()
+                .border_color(t.code_border)
+                .opacity(0.0)
+                .group_hover("mmd-block", |s| s.opacity(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id(src_btn_id)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(radius::XS)
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            state_src.update(cx, |s, cx| {
+                                if s.mode != MermaidDisplayMode::Source {
+                                    s.mode = MermaidDisplayMode::Source;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .child(crate::i18n::tr!("editor.markdown.mermaid_tab_source")),
+                )
+                .child(
+                    div()
+                        .id(copy_btn_id)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(radius::XS)
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                            if let Some(cb) = &copy_cb {
+                                cb(copy_payload.clone(), window, cx);
+                            }
+                        })
+                        .child(MdIcon::Copy.render(13.0, t.text_secondary)),
+                );
+
+            return div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .my(px(8.0))
+                .group("mmd-block")
+                .child(scroll_box)
+                .child(float_tools)
+                .into_any_element();
         }
 
         let line_count = self

@@ -162,21 +162,50 @@ impl Workbench {
                     .text_color(t.c("text-secondary"))
                     .child(text.clone())
                     .into_any_element(),
-                MarkdownBlock::Code { text, .. } => div()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(t.c("bg-subtle"))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .font_family("JetBrains Mono")
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .text_color(t.c("text-primary"))
-                    .whitespace_normal()
-                    .child(text.clone())
-                    .into_any_element(),
+                MarkdownBlock::Code { lang, text, .. } => {
+                    if matches!(lang.as_deref(), Some("mermaid" | "mmd")) {
+                        let scope = crate::panes::markdown::preview_scope(
+                            bidx,
+                            self.live_artifacts.selected_id.as_deref().unwrap_or("doc"),
+                        );
+                        let theme = crate::panes::markdown::build_theme(
+                            t,
+                            self.settings.prose_family(),
+                            self.settings.code_family(),
+                        );
+                        let wb_copy = cx.entity().downgrade();
+                        kettu_markdown::MermaidBlockView::new(
+                            ("live-doc-mermaid", bidx),
+                            text.clone(),
+                            &theme,
+                        )
+                        .state_scope(scope)
+                        .on_copy(std::rc::Rc::new(move |_, _, cx| {
+                            if let Some(entity) = wb_copy.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.notice(this.theme.tr("Code copied", "已复制代码"), cx);
+                                });
+                            }
+                        }))
+                        .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(t.c("bg-subtle"))
+                            .border_1()
+                            .border_color(t.c("border-subtle"))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(t.c("text-primary"))
+                            .whitespace_normal()
+                            .child(text.clone())
+                            .into_any_element()
+                    }
+                }
                 MarkdownBlock::ListItem { depth, text, .. } => div()
                     .w_full()
                     .min_w_0()

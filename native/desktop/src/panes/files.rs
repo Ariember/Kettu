@@ -7,7 +7,9 @@ use super::{
     local_fs::{
         self, FsErrorKind, LocalFilePreview, LocalFolderSnapshot, LocalScanSnapshot, format_bytes,
     },
-    markdown::{FilePreviewOptions, preview_scope, render_file_preview},
+    markdown::{
+        FilePreviewOptions, preview_scope, render_file_preview, render_mermaid_file_preview,
+    },
     widgets::{
         DiffLayout, MONO_FONT, change_badge, file_kind_icon, file_name, icon_tool_btn,
         is_double_click, isolation_badge, line_counts, pane_btn, parent_folder, readonly_badge,
@@ -281,7 +283,7 @@ impl FilesPaneState {
                 .find(|f| !f.ignored)
                 .map(|f| f.path.clone());
             if let Some(ref p) = first_path {
-                let mode = if is_markdown_path(p) {
+                let mode = if is_markdown_path(p) || is_mermaid_path(p) {
                     DocViewMode::Preview
                 } else {
                     DocViewMode::Code
@@ -548,7 +550,7 @@ fn select_tab(ui: &mut ProjectFilesUi, path: &str, pin: bool, show_diff: bool) {
 
     let default_mode = if show_diff {
         DocViewMode::Diff
-    } else if is_markdown_path(path) {
+    } else if is_markdown_path(path) || is_mermaid_path(path) {
         DocViewMode::Preview
     } else {
         DocViewMode::Code
@@ -1983,6 +1985,7 @@ fn render_local_file_stage(
 
     let path_str = tab.path.clone();
     let is_markdown = is_markdown_path(&path_str);
+    let is_mermaid = is_mermaid_path(&path_str);
     let is_copied = this.panes.files.per_project[proj_idx]
         .copied_path
         .as_deref()
@@ -2059,7 +2062,7 @@ fn render_local_file_stage(
                 )),
         )
         .child(div().flex_1())
-        .when(is_markdown && is_text_loaded, |d| {
+        .when((is_markdown || is_mermaid) && is_text_loaded, |d| {
             let in_source = !matches!(tab.view_mode, DocViewMode::Preview);
             d.child(segmented_pair(
                 "local-md-preview",
@@ -2172,25 +2175,29 @@ fn render_local_file_stage(
                 t.tr("lines", "行"),
                 format_bytes(size)
             );
-            if matches!(tab.view_mode, DocViewMode::Preview) && is_markdown {
-                let image_root = this.panes.files.per_project[proj_idx]
-                    .local
-                    .as_ref()
-                    .and_then(|l| l.canonical_root.clone());
-                let image_dir = image_root.as_deref().and_then(|root| {
-                    root.join(&path_str)
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                });
+            if matches!(tab.view_mode, DocViewMode::Preview) && (is_markdown || is_mermaid) {
                 let scope = preview_scope(proj_idx, &path_str);
-                div()
-                    .id(("local-md-preview-scroll", active_idx))
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .bg(t.c("bg-surface"))
-                    .overflow_y_scrollbar()
-                    .child(render_file_preview(
+                let content_el = if is_mermaid {
+                    render_mermaid_file_preview(
+                        &text,
+                        scope,
+                        file_name(&path_str),
+                        this.settings.prose_family(),
+                        this.settings.code_family(),
+                        t,
+                        cx,
+                    )
+                } else {
+                    let image_root = this.panes.files.per_project[proj_idx]
+                        .local
+                        .as_ref()
+                        .and_then(|l| l.canonical_root.clone());
+                    let image_dir = image_root.as_deref().and_then(|root| {
+                        root.join(&path_str)
+                            .parent()
+                            .map(std::path::Path::to_path_buf)
+                    });
+                    render_file_preview(
                         &text,
                         FilePreviewOptions {
                             scope,
@@ -2201,7 +2208,16 @@ fn render_local_file_stage(
                         },
                         t,
                         cx,
-                    ))
+                    )
+                };
+                div()
+                    .id(("local-md-preview-scroll", active_idx))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .bg(t.c("bg-surface"))
+                    .overflow_y_scrollbar()
+                    .child(content_el)
                     .into_any_element()
             } else if let Some(editor) = this.panes.files.per_project[proj_idx]
                 .editors
@@ -2497,6 +2513,7 @@ fn render_synthetic_file_stage(
 
     let path_str = file_snapshot.path.clone();
     let is_markdown = is_markdown_path(&path_str);
+    let is_mermaid = is_mermaid_path(&path_str);
     let has_diff = !file_snapshot.hunks.is_empty() || file_snapshot.is_dirty();
     let dirty = file_snapshot.is_dirty();
     let is_copied = this.panes.files.per_project[proj_idx]
@@ -2583,7 +2600,7 @@ fn render_synthetic_file_stage(
             )
         })
         .child(div().flex_1())
-        .when(is_markdown, |d| {
+        .when(is_markdown || is_mermaid, |d| {
             let in_edit = !matches!(tab.view_mode, DocViewMode::Preview);
             d.child(segmented_pair(
                 "md-mode-preview",
@@ -2612,7 +2629,7 @@ fn render_synthetic_file_stage(
                 }),
             ))
         })
-        .when(!is_markdown && has_diff, |d| {
+        .when(!is_markdown && !is_mermaid && has_diff, |d| {
             let in_diff = matches!(tab.view_mode, DocViewMode::Diff);
             d.child(segmented_pair(
                 "doc-mode-code",
@@ -2772,14 +2789,18 @@ fn render_synthetic_file_stage(
     let main_content: AnyElement = match tab.view_mode {
         DocViewMode::Preview => {
             let scope = preview_scope(proj_idx, &path_str);
-            div()
-                .id(("md-preview-scroll", active_idx))
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                .bg(t.c("bg-surface"))
-                .overflow_y_scrollbar()
-                .child(render_file_preview(
+            let content_el = if is_mermaid {
+                render_mermaid_file_preview(
+                    &file_snapshot.current_content,
+                    scope,
+                    file_name(&path_str),
+                    this.settings.prose_family(),
+                    this.settings.code_family(),
+                    t,
+                    cx,
+                )
+            } else {
+                render_file_preview(
                     &file_snapshot.current_content,
                     FilePreviewOptions {
                         scope,
@@ -2790,7 +2811,16 @@ fn render_synthetic_file_stage(
                     },
                     t,
                     cx,
-                ))
+                )
+            };
+            div()
+                .id(("md-preview-scroll", active_idx))
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .bg(t.c("bg-surface"))
+                .overflow_y_scrollbar()
+                .child(content_el)
                 .into_any_element()
         }
         DocViewMode::Diff => {
@@ -4899,6 +4929,11 @@ fn is_markdown_path(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }
 
+pub(super) fn is_mermaid_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".mmd") || lower.ends_with(".mermaid")
+}
+
 fn tsx_language() -> &'static str {
     use gpui_component::highlighter::LanguageRegistry;
 
@@ -4957,6 +4992,14 @@ mod tests {
         super::local_fs::{ExternalLinkEntry, LocalFileItem, LocalFolderItem},
         *,
     };
+
+    #[test]
+    fn detects_mermaid_file_extensions_case_insensitively() {
+        assert!(is_mermaid_path("docs/flow.mmd"));
+        assert!(is_mermaid_path("ARCH.MERMAID"));
+        assert!(!is_mermaid_path("README.md"));
+        assert!(!is_mermaid_path("src/main.rs"));
+    }
 
     #[test]
     fn file_editor_languages_have_grammars() {

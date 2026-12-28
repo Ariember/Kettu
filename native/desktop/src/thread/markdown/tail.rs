@@ -27,6 +27,7 @@ struct CodeLayout {
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     card_revision: u64,
+    mermaid_revision: u64,
     cards_off: bool,
     width: Pixels,
     viewport: Pixels,
@@ -38,6 +39,7 @@ struct Layout {
     expand_code: bool,
     code: CodeLayout,
     images: Option<u32>,
+    dark: bool,
     zh: bool,
 }
 
@@ -62,6 +64,7 @@ impl Layout {
         let settings = ctx.settings;
         Some(Self {
             card_revision: ctx.card_revision,
+            mermaid_revision: ctx.mermaid_revision,
             cards_off: settings.reply_cards == "off",
             width,
             viewport,
@@ -90,6 +93,7 @@ impl Layout {
                 command_bars: ctx.command_bars,
             },
             images: ctx.images.map(|images| images.revision),
+            dark: ctx.theme.dark,
             zh: ctx.theme.zh,
         })
     }
@@ -413,8 +417,11 @@ mod tests {
         let settings = Settings::default();
         let wrap_overrides = std::collections::HashSet::new();
         let fold_overrides = std::collections::HashMap::new();
+        let mermaid_source = std::collections::HashSet::new();
         let mut ctx = MarkdownRenderCtx {
             card_revision: 0,
+            mermaid_revision: 0,
+            stage_width: 470.,
             session_ix: 0,
             msg_ix: 1,
             images: None,
@@ -434,6 +441,7 @@ mod tests {
             scroll_offset: None,
             code_wrap: &wrap_overrides,
             code_fold_overrides: &fold_overrides,
+            mermaid_source: &mermaid_source,
             unclosed_fence: false,
             selection: Default::default(),
             copied: None,

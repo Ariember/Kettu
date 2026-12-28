@@ -163,7 +163,7 @@ impl Workbench {
         };
         let index = self.panes.ensure_project(&root);
         let ui = &mut self.panes.files.per_project[index];
-        if is_markdown_path(&rel)
+        if (is_markdown_path(&rel) || is_mermaid_path(&rel))
             && let Some(tab) = ui.tabs.iter_mut().find(|tab| tab.path == rel)
         {
             tab.view_mode = DocViewMode::Code;
