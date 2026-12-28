@@ -740,6 +740,7 @@ fn capture_general(s: &Settings) -> Value {
         "language": s.language,
         "defaultAgent": s.default_agent_id,
         "defaultAgentUnset": if s.use_last_agent { "last" } else { "ask" },
+        "lastUsedAgent": s.last_used_agent,
         "sendKey": if s.send_with_enter { "enter" } else { "mod-enter" },
         "runningSend": if s.queue_while_running { "queue" } else { "steer" },
         "restoreLastSession": s.restore_last_session,

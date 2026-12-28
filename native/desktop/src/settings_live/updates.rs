@@ -277,6 +277,50 @@ mod tests {
     }
 
     #[test]
+    fn last_used_agent_survives_a_pending_default_agent_change() {
+        let mut settings = settings_with(|s| {
+            s.default_agent_id = Some("codex".into());
+            s.last_used_agent = Some("codex".into());
+        });
+        let mut state = loaded_state(&settings, 1);
+        let mut host = capture(&settings);
+        settings.default_agent_id = None;
+        settings.use_last_agent = true;
+        let sent = capture(&settings);
+        let patch = delta(state.baseline.as_ref().unwrap(), &sent).unwrap();
+        state.pending = Some(Pending {
+            token: 7,
+            patch: Some(patch.clone()),
+            sent: Some(sent),
+        });
+        host["general"]["lastUsedAgent"] = json!("claude-code");
+        let event = json!({"event":"updated","revision":2,"settings":host});
+        apply_external_update(&mut state, &mut settings, &event);
+        assert_eq!(settings.last_used_agent.as_deref(), Some("claude-code"));
+        assert!(settings.default_agent_id.is_none() && settings.use_last_agent);
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            Some(patch.clone())
+        );
+
+        let mut ack = overlay_patch(&host, &patch);
+        ack["revision"] = json!(3);
+        let pending = state.pending.take().unwrap();
+        apply_patch_ack(
+            &mut state,
+            &mut settings,
+            pending.sent.as_ref().unwrap(),
+            pending.patch.as_ref(),
+            &serde_json::from_value(ack).unwrap(),
+        );
+        assert_eq!(settings.last_used_agent.as_deref(), Some("claude-code"));
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
+        );
+    }
+
+    #[test]
     fn only_a_fresh_marketplace_commit_refreshes_private_views() {
         let mut settings = Settings::default();
         let mut state = loaded_state(&settings, 7);

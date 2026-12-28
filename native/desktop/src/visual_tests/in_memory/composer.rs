@@ -486,6 +486,54 @@ fn project_search_keeps_the_draft_and_reveals_the_keyboard_choice_beyond_the_fir
     }
 }
 
+#[test]
+fn new_session_uses_the_last_used_agent_without_restarting() {
+    use super::host::Request;
+    use serde_json::json;
+
+    let mut h = Harness::new(true, false, 960., 760., vec![Message::User("Test".into())]);
+    let requests = connect_session_fixture(&mut h);
+    h.update(|app, window, cx| {
+        app.load_live_settings(cx);
+        let token = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::Service {
+                    service: "settings",
+                    token,
+                    data,
+                } if data["action"] == "get" => Some(token),
+                _ => None,
+            })
+            .expect("load settings");
+        let mut saved = crate::settings_live::capture(&app.settings);
+        saved["general"]["defaultAgent"] = json!(null);
+        saved["general"]["defaultAgentUnset"] = json!("last");
+        saved["general"]["lastUsedAgent"] = json!("codex");
+        app.receive_settings(0, token, Ok(saved.clone()), window, cx);
+        app.fixture_update(
+            json!({"op":"agents","agents":[
+                {"id":"codex","name":"Codex","state":"available","models":[],"modes":[]},
+                {"id":"claude-code","name":"Claude Code","state":"available","models":[],"modes":[]}
+            ]}),
+            window,
+            cx,
+        );
+
+        saved["general"]["lastUsedAgent"] = json!("claude-code");
+        app.receive_settings(
+            0,
+            0,
+            Ok(json!({"event":"updated","revision":2,"settings":saved})),
+            window,
+            cx,
+        );
+        app.new_session(None, window, cx);
+        assert!(app.composer.open_menu.is_none());
+        assert_eq!(app.sessions[app.active].live.agent_id, "claude-code");
+        assert!(app.sessions[app.active].live.checking.is_some());
+    });
+}
+
 fn next_option_request(
     requests: &async_channel::Receiver<super::host::CommandLine>,
 ) -> (u32, serde_json::Value) {
