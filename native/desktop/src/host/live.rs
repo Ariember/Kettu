@@ -285,6 +285,8 @@ pub(crate) struct Slot {
     options: Option<Box<options::State>>,
     epoch: Option<u32>,
     synced: bool,
+    launching: bool,
+    launching_worktree: bool,
     pub error: Option<String>,
     pub permissions: usize,
     pub(crate) project_pinned_at: Option<i64>,
@@ -363,6 +365,26 @@ impl Slot {
     pub(super) fn begin_creation(&mut self, epoch: u32) {
         self.epoch = Some(epoch);
         self.synced = false;
+        self.launching = true;
+        self.launching_worktree = false;
+    }
+
+    pub(super) fn set_launching_worktree(&mut self, creating_worktree: bool) {
+        self.launching_worktree = self.launching && creating_worktree;
+    }
+
+    pub(crate) fn is_launching(&self) -> bool {
+        self.launching && self.epoch.is_some() && !self.synced && self.error.is_none()
+    }
+
+    pub(crate) fn is_launching_worktree(&self) -> bool {
+        self.is_launching() && self.launching_worktree
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_launching(&mut self, epoch: u32, worktree: bool) {
+        self.begin_creation(epoch);
+        self.set_launching_worktree(worktree);
     }
 
     pub fn is_draft(&self) -> bool {
@@ -392,6 +414,8 @@ impl Slot {
         self.checking = None;
         self.epoch = None;
         self.synced = false;
+        self.launching = false;
+        self.launching_worktree = false;
         self.error = None;
         self.handle = None;
         self.change = None;
@@ -409,6 +433,8 @@ impl Slot {
             return Err("snapshot_failed");
         }
         self.synced = true;
+        self.launching = false;
+        self.launching_worktree = false;
         self.error = None;
         Ok(true)
     }
@@ -465,6 +491,8 @@ impl Session {
             .filter(|_| summary.pin_scope.as_deref() == Some("project"));
         if self.archived || summary.archived_at.is_some() {
             self.live.synced = false;
+            self.live.launching = false;
+            self.live.launching_worktree = false;
             self.live.error = None;
         }
         self.archived = summary.archived_at.is_some();
@@ -892,6 +920,8 @@ impl Workbench {
             {
                 self.sessions[id].live.epoch = None;
                 self.sessions[id].live.synced = false;
+                self.sessions[id].live.launching = false;
+                self.sessions[id].live.launching_worktree = false;
                 self.sessions[id].finish_context_read(false);
                 self.sessions[id].side_chat.detached();
                 self.live_drafts.drop_row(id);
@@ -1133,6 +1163,8 @@ impl Workbench {
                     return Ok(());
                 }
                 row.live.synced = false;
+                row.live.launching = false;
+                row.live.launching_worktree = false;
                 row.live.error = Some(error.clone());
                 row.finish_context_read(true);
                 row.side_chat.detached();
@@ -1144,6 +1176,8 @@ impl Workbench {
                     return Ok(());
                 }
                 row.live.epoch = None;
+                row.live.launching = false;
+                row.live.launching_worktree = false;
                 if matches!(
                     error.as_str(),
                     "agent_unavailable" | "auth_required" | "project_unavailable"
@@ -1239,6 +1273,8 @@ impl Workbench {
             row.live.error = None;
             row.live.epoch = None;
             row.live.synced = false;
+            row.live.launching = false;
+            row.live.launching_worktree = false;
             self.sync_live_sessions(cx);
             cx.notify();
         }
@@ -1815,5 +1851,51 @@ mod tests {
             label("select_worktree_repo", zh),
             "请至少选择一个要创建工作树的仓库。"
         );
+    }
+
+    #[test]
+    fn launching_state_spans_create_to_first_snapshot_and_clears_on_sync_or_disconnect() {
+        let mut row = draft();
+        assert!(!row.is_starting());
+        assert!(!row.is_preparing_worktree());
+
+        row.live.begin_creation(4);
+        row.live.set_launching_worktree(true);
+        assert!(row.live.is_launching());
+        assert!(row.is_starting());
+        assert!(row.is_preparing_worktree());
+
+        // `Update::Created` delivers a summary before `open()` finishes syncing.
+        let summary: Summary = from_value(json!({
+            "id": "created-1",
+            "agentId": "codex",
+            "projectPath": "/project",
+            "title": "New task",
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "permissionCount": 0,
+            "status": "starting"
+        }))
+        .unwrap();
+        row.apply_summary(summary, "Untitled session");
+        assert!(row.live.is_launching());
+        assert!(row.is_starting());
+
+        // Accepting the initial thread snapshot clears the creation flag; host `Starting` still counts.
+        assert_eq!(row.live.accept(Some(4), 0), Ok(true));
+        assert!(!row.live.is_launching());
+        assert!(!row.is_preparing_worktree());
+        assert!(row.is_starting());
+
+        row.host_info.status = Some(Status::Running);
+        assert!(!row.is_starting());
+
+        // Disconnect or error clears launching state cleanly.
+        row.live.begin_creation(5);
+        row.live.set_launching_worktree(true);
+        assert!(row.is_starting());
+        row.live.disconnect();
+        assert!(!row.live.is_launching());
+        assert!(!row.is_preparing_worktree());
     }
 }

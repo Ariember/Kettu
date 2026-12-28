@@ -561,3 +561,62 @@ fn tool_group_opens_from_summary_and_collapses_from_footer_at_larger_text_size()
         assert_eq!(bounds("tool-group-summary").unwrap(), summary);
     }
 }
+
+#[test]
+fn session_launching_shows_centered_card_and_transitions_to_inline_progress() {
+    use crate::host::live::Status;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        h.update(|app, _, cx| {
+            let session = &mut app.sessions[0];
+            session.agent = "CodexMark";
+            session.running = true;
+            session.live.set_test_launching(1, false);
+            cx.notify();
+        });
+        h.draw();
+        let launch_card = bounds("session-launching").unwrap();
+        assert!(launch_card.size.width > px(160.));
+        assert!(launch_card.size.height > px(64.));
+        assert!(launch_card.center().y < px(height * 0.7));
+        assert!(bounds("turn-progress").is_err());
+        assert!(bounds("composer-starting-btn").is_ok());
+
+        // Reduced motion still renders the launch card cleanly without animation.
+        h.update(|app, _, cx| {
+            app.theme.reduce_motion = true;
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("session-launching").is_ok());
+
+        // Once the first message arrives while the agent is still starting, switch to inline progress.
+        h.update(|app, _, cx| {
+            app.theme.reduce_motion = false;
+            let session = &mut app.sessions[0];
+            session.live = Default::default();
+            session.host_info.status = Some(Status::Starting);
+            session.running = false;
+            session.append([Message::User("Hello".into())]);
+            app.thread.changed(0, 0, 0);
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("session-launching").is_err());
+        assert!(bounds("turn-progress").is_ok());
+        assert!(bounds("composer-starting-btn").is_ok());
+
+        // Once the agent transitions to running, the starting button hands off cleanly.
+        h.update(|app, _, cx| {
+            let session = &mut app.sessions[0];
+            session.host_info.status = Some(Status::Running);
+            session.running = true;
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("session-launching").is_err());
+        assert!(bounds("turn-progress").is_ok());
+        assert!(bounds("composer-starting-btn").is_err());
+    }
+}

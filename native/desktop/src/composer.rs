@@ -4660,6 +4660,7 @@ impl Workbench {
             .get(self.active, index)
             .unwrap_or(&default_state);
         let is_new = session.is_draft();
+        let starting = session.is_starting();
         let running = session.running;
         let waiting = session.waiting;
         let project = session.project.as_str();
@@ -4713,6 +4714,8 @@ impl Workbench {
         {
             t.tr("Answer in the form above", "请在上方表单中回答")
                 .into()
+        } else if starting && !waiting {
+            t.tr("Starting session…", "正在拉起会话…").into()
         } else {
             reply_placeholder(t, waiting, running, queue_reply).into()
         };
@@ -4954,6 +4957,29 @@ impl Workbench {
                     && !composing,
                 cx,
             )
+        } else if starting && !has_content {
+            let label = t.tr("Starting session…", "正在拉起会话…");
+            row()
+                .when(focused, |d| test_target(d, "composer-starting-btn"))
+                .id("composer-starting-btn")
+                .size(px(28. * t.ui_scale()))
+                .ml(px(2.))
+                .rounded_full()
+                .justify_center()
+                .flex_shrink_0()
+                .bg(t.c("composer-chip-hover"))
+                .when(focused, |d| {
+                    d.role(gpui::Role::Status)
+                        .aria_label(label)
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                })
+                .child(crate::thread::render_starting_dots(
+                    ("composer-starting-dots", index),
+                    t,
+                    12.,
+                    t.c("thread-fox"),
+                ))
+                .into_any_element()
         } else if running && !has_content {
             row()
                 .id("composer-stop-btn")

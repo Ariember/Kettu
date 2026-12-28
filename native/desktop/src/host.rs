@@ -1650,7 +1650,9 @@ impl Workbench {
             return false;
         }
         let creating = match &request {
-            Request::Create { epoch, .. } => Some(*epoch),
+            Request::Create {
+                epoch, worktree, ..
+            } => Some((*epoch, worktree.is_some())),
             _ => None,
         };
         let prompt = if let Request::Prompt { text } | Request::Create { text, .. } = &request {
@@ -1687,8 +1689,11 @@ impl Workbench {
             return false;
         }
         let state = host.sessions.entry(id).or_default();
-        if let Some(epoch) = creating {
+        if let Some((epoch, creating_worktree)) = creating {
             self.sessions[id].live.begin_creation(epoch);
+            self.sessions[id]
+                .live
+                .set_launching_worktree(creating_worktree);
         }
         if let Some((entry, request)) = answering {
             state.answering.insert(entry, request);

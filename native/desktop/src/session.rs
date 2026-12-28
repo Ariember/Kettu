@@ -686,6 +686,22 @@ impl Session {
         self.messages.is_empty() && self.live.is_draft()
     }
 
+    /// True while a new session is being created/opened or its agent process is still booting.
+    pub(crate) fn is_starting(&self) -> bool {
+        !self.archived
+            && self.live.error.is_none()
+            && (self.live.is_launching()
+                || self.host_info.status == Some(crate::host::live::Status::Starting))
+    }
+
+    pub(crate) fn is_preparing_worktree(&self) -> bool {
+        self.live.is_launching_worktree()
+            || self
+                .worktree
+                .as_ref()
+                .is_some_and(|w| matches!(w.state.as_str(), "creating" | "setup"))
+    }
+
     /// Active working directory for Files, Git, and Terminal panes.
     /// Keeps `self.project` for sidebar grouping and new-session defaults.
     /// Non-ready or corrupted worktrees return `None` and never fall back to `self.project`.

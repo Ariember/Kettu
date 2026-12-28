@@ -15,7 +15,9 @@ mod sticky;
 #[cfg(test)]
 mod tests;
 mod turn;
-pub(crate) use turn::{render_edit_dots, render_thinking_dots, render_working_dots};
+pub(crate) use turn::{
+    render_edit_dots, render_starting_dots, render_thinking_dots, render_working_dots,
+};
 mod turn_usage;
 pub(crate) use turn_usage::{format_came_at, format_full_time};
 mod waiting;
@@ -1334,6 +1336,18 @@ impl Workbench {
                 let mut sel = self.thread.selection.borrow_mut();
                 sel.begin_frame();
                 sel.find_marks = None;
+            }
+            if phase == Some(turn::Phase::Starting) {
+                let agent_name = crate::terminal_live::reply::session_agent_label(self, session_ix);
+                let preparing_worktree = session.is_preparing_worktree();
+                return turn::render_session_starting(
+                    session_ix,
+                    session.agent,
+                    agent_name,
+                    preparing_worktree,
+                    content_width,
+                    t,
+                );
             }
             return div()
                 .size_full()

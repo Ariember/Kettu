@@ -1090,7 +1090,12 @@ impl Workbench {
                 let failed = live.error.is_some()
                     || session.live.error.is_some()
                     || matches!(code, "auth_required" | "session_failed");
-                let status = crate::host::live::label(code, t);
+                let status =
+                    if code == "starting" || (code == "opening" && session.live.is_launching()) {
+                        t.tr("Starting session…", "正在拉起会话…")
+                    } else {
+                        crate::host::live::label(code, t)
+                    };
                 head = head.child(
                     row()
                         .id("local-service-status")
