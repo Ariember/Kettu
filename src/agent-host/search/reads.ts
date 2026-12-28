@@ -97,6 +97,12 @@ export class IndexReads {
     }
   }
 
+  shrinkMemory(): void {
+    // Do not open a reader just to evict its cache.
+    const index = this.indexer?.current() ?? this.opened?.index
+    index?.shrinkMemory()
+  }
+
   close(): void {
     this.opened?.index.close()
     this.opened = null

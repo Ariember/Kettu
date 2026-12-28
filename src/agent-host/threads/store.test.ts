@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ThreadEntry } from '@shared/thread'
+import { SearchIndex } from '../search/index'
 import { inThreadWorker } from '../testing/thread-worker'
 import { ThreadDb } from './db'
 import { EMPTY_SESSION, type ThreadWrite } from './model'
@@ -87,6 +88,77 @@ function open(createWorker: (data: ThreadWorkerData) => ThreadWorker): ThreadSto
   stores.push(store)
   return store
 }
+
+it('releases only open caches once per idle worker and keeps pages and search usable', async () => {
+  holdTimeouts()
+  const file = tempFile()
+  const replies: ThreadReply[] = []
+  const reply = (message: ThreadReply) => replies.push(message)
+  const threads = vi.spyOn(ThreadDb.prototype, 'shrinkMemory')
+  const search = vi.spyOn(SearchIndex.prototype, 'shrinkMemory')
+  const writer = startThreadService({ file, contentDir: null }, reply)
+  const reader = startThreadService({ file, contentDir: null, reader: true }, reply)
+  try {
+    writer({ id: 1, op: 'write', sessionId: 's1', change: change('fixture') })
+    await vi.advanceTimersByTimeAsync(45_000)
+    reader({ id: 2, op: 'page', sessionId: 's1', before: null, from: null })
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(threads).toHaveBeenCalledTimes(1)
+    expect(search).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(threads).toHaveBeenCalledTimes(2)
+    expect(search).toHaveBeenCalledTimes(1)
+
+    reader({ id: 3, op: 'search', words: ['fixture'] })
+    expect(replies.at(-1)).toMatchObject({
+      type: 'result',
+      value: { candidates: [{ sessionId: 's1' }] },
+    })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(threads).toHaveBeenCalledTimes(3)
+    expect(search).toHaveBeenCalledTimes(2)
+    reader({ id: 4, op: 'page', sessionId: 's1', before: null, from: null })
+    expect(replies.at(-1)).toMatchObject({
+      type: 'result',
+      value: { entries: [{ id: 'fixture' }] },
+    })
+    expect(replies.filter((reply) => reply.type === 'error' || reply.type === 'log')).toEqual([])
+  } finally {
+    reader({ id: 5, op: 'close' })
+    writer({ id: 6, op: 'close' })
+    threads.mockRestore()
+    search.mockRestore()
+  }
+})
+
+it('defers cache eviction across an index rebuild and cancels it on close', async () => {
+  holdTimeouts()
+  const replies: ThreadReply[] = []
+  const shrink = vi.spyOn(SearchIndex.prototype, 'shrinkMemory')
+  onTestFinished(() => shrink.mockRestore())
+  const writer = startThreadService(
+    { file: tempFile(), contentDir: null },
+    (reply) => replies.push(reply),
+    undefined,
+    { sliceRestMs: 70_000 },
+  )
+  try {
+    writer({ id: 1, op: 'write', sessionId: 's1', change: change('fixture') })
+    writer({ id: 2, op: 'rebuildSearchIndex' })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(shrink).not.toHaveBeenCalled()
+    expect(replies).not.toContainEqual(expect.objectContaining({ id: 2 }))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(replies).toContainEqual({ type: 'result', id: 2, value: null })
+    expect(shrink).toHaveBeenCalledTimes(1)
+    writer({ id: 3, op: 'search', words: ['fixture'] })
+  } finally {
+    writer({ id: 4, op: 'close' })
+  }
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(shrink).toHaveBeenCalledTimes(1)
+  expect(replies.filter((reply) => reply.type === 'error' || reply.type === 'log')).toEqual([])
+})
 
 it('starts its workers again after they exit, and answers the requests after that', async () => {
   const workers: Crashable[] = []

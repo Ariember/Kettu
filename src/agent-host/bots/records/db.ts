@@ -234,6 +234,10 @@ export class BotRecordsDb {
     return this.db ? foldWal(this.db, this.file, minBytes) : true
   }
 
+  shrinkMemory(): void {
+    this.db?.exec('PRAGMA shrink_memory')
+  }
+
   close(): void {
     const { db } = this
     this.db = null

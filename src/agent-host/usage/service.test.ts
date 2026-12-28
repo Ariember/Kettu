@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentId } from '@shared/thread'
 import { inUsageWorker } from '../testing/usage-worker'
 import { UsageManager } from './manager'
@@ -42,6 +42,156 @@ function makeRow(
     ...overrides,
   }
 }
+
+describe('idle usage workers', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function open(readers: LogReader[] = [], beforeExit?: Promise<void>) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const home = tempDir()
+    const retiring = Promise.withResolvers<void>()
+    const stopped = Promise.withResolvers<void>()
+    const log = vi.fn()
+    const onStatus = vi.fn()
+    const terminate = vi.fn()
+    const createWorker = vi.fn((file: string) => {
+      const worker = inUsageWorker(file, readers)
+      return {
+        ...worker,
+        async terminate() {
+          terminate()
+          retiring.resolve()
+          try {
+            await beforeExit
+          } finally {
+            await worker.terminate()
+            stopped.resolve()
+          }
+        },
+      }
+    })
+    const store = new UsageStore({
+      file: path.join(home, 'usage.db'),
+      createWorker,
+      log,
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus,
+    })
+    return { store, home, createWorker, terminate, retiring, stopped, log, onStatus }
+  }
+
+  it('keeps a long scan alive, then releases its worker and reads the saved rows on demand', async () => {
+    const scanning = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const reader: LogReader = {
+      agentId: 'codex',
+      locations: () => [],
+      async scan(ctx) {
+        scanning.resolve()
+        await finish.promise
+        ctx.commit([makeRow({ key: 'log', agentId: 'codex', source: 'log' })], {
+          id: 'rollout',
+          agentId: 'codex',
+          size: 10,
+          mtimeNs: 1n,
+          offset: 10,
+          tail: null,
+          state: null,
+        })
+        return true
+      },
+    }
+    const { store, home, createWorker, terminate, stopped, log } = open([reader])
+    try {
+      await store.ready
+      const scan = store.scan({ agents: ['codex'], envs: {}, home, platform: process.platform })
+      await scanning.promise
+      await store.stats()
+      await vi.advanceTimersByTimeAsync(300_000)
+      expect(terminate).not.toHaveBeenCalled()
+      finish.resolve()
+      expect((await scan).results).toEqual([{ agentId: 'codex', found: true, error: null }])
+      await vi.advanceTimersByTimeAsync(149_999)
+      expect(terminate).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await stopped.promise
+      await store.cancel()
+      expect(createWorker).toHaveBeenCalledTimes(1)
+      const [projects, stats] = await Promise.all([store.projects(), store.stats()])
+      expect(projects).toContain('/repo/demo')
+      expect(stats).toHaveLength(1)
+      expect(createWorker).toHaveBeenCalledTimes(2)
+    } finally {
+      finish.resolve()
+      await store.close()
+    }
+    expect(terminate).toHaveBeenCalledTimes(2)
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  it('finishes a checkpoint before waking and drains accepted writes on shutdown', async () => {
+    const release = Promise.withResolvers<void>()
+    const { store, createWorker, retiring } = open([], release.promise)
+    try {
+      await store.ready
+      await vi.advanceTimersByTimeAsync(150_000)
+      await retiring.promise
+      const write = store.write([makeRow({ key: 'turn', agentId: 'codex', source: 'kettu' })])
+      const projects = store.projects()
+      const closing = store.close()
+      await expect(store.stats()).rejects.toThrow('closed')
+      expect(createWorker).toHaveBeenCalledTimes(1)
+      release.resolve()
+      expect(await write).toBe(1)
+      expect(await projects).toContain('/repo/demo')
+      await closing
+      await vi.advanceTimersByTimeAsync(300_000)
+      expect(createWorker).toHaveBeenCalledTimes(2)
+    } finally {
+      release.resolve()
+      await store.close()
+    }
+  })
+
+  it('warns once on a stalled checkpoint and still wakes for the next request', async () => {
+    const { store, createWorker, stopped, log } = open()
+    try {
+      await store.ready
+      const worker = createWorker.mock.results[0]!.value
+      const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => {})
+      await vi.advanceTimersByTimeAsync(150_000)
+      expect(post).toHaveBeenCalledWith(expect.objectContaining({ op: 'close' }))
+      const projects = store.projects()
+      await vi.advanceTimersByTimeAsync(2_000)
+      await stopped.promise
+      expect(await projects).toEqual([])
+      expect(log).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('did not close in time'))
+      expect(createWorker).toHaveBeenCalledTimes(2)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('reports a failed termination without opening another writer', async () => {
+    const release = Promise.withResolvers<void>()
+    const { store, createWorker, retiring, log, onStatus } = open([], release.promise)
+    await store.ready
+    await vi.advanceTimersByTimeAsync(150_000)
+    await retiring.promise
+    const query = store.projects()
+    release.reject(new Error('termination failed'))
+    await expect(query).rejects.toThrow('termination failed')
+    expect(onStatus).toHaveBeenCalledWith('unavailable')
+    expect(log).toHaveBeenCalledWith('error', expect.stringContaining('idle usage worker'))
+    await expect(store.stats()).rejects.toThrow('idle usage worker')
+    await expect(store.close()).rejects.toThrow('termination failed')
+    expect(createWorker).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('usage log scan error handling (#7697)', () => {
   it('returns found: null instead of found: true when reader.scan throws', async () => {

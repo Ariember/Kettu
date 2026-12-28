@@ -49,6 +49,10 @@ export class BotRecordsService {
     return db
   }
 
+  shrinkMemory(): void {
+    this.db?.shrinkMemory()
+  }
+
   close(): void {
     this.stopFolding?.()
     this.stopFolding = null

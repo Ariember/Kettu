@@ -66,6 +66,10 @@ export class Indexer {
     return this.index
   }
 
+  get busy(): boolean {
+    return this.working || this.rebuilding !== null
+  }
+
   /** Whether `sessionId` is currently excluded from the search index. */
   isExcluded(sessionId: string): boolean {
     return this.excluded.has(sessionId)

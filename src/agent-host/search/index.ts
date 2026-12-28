@@ -413,6 +413,10 @@ export class SearchIndex {
     }
   }
 
+  shrinkMemory(): void {
+    this.db.exec('PRAGMA shrink_memory')
+  }
+
   close(): void {
     this.db.close()
   }

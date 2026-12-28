@@ -43,6 +43,12 @@ test(
       const host = bundle.output.find((file) => file.fileName === 'live-host.cjs')
       // Worker paths are resolved relative to the service's __dirname.
       assert.ok(Object.keys(host.modules).some((id) => id.endsWith('/preview/live-service.ts')))
+      // Test the emitted source, including bundled translations, without dumping it on failure.
+      assert.equal(
+        /[\u0100-\uffff]/.test(host.code),
+        false,
+        'host source fits a one-byte V8 string',
+      )
       // Reject the locale before any profile or agent can start.
       const boot = async (override, warning = false) => {
         await assert.rejects(

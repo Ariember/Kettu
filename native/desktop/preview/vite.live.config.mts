@@ -96,6 +96,9 @@ export default defineConfig(({ mode }) => {
         external: [/^node:/, /^node-datachannel(\/|$)/],
         output: {
           format: 'cjs',
+          // One non-Latin-1 character makes V8 retain the whole host script as two-byte text.
+          charset: 'ascii',
+          comments: { jsdoc: false },
           ...(packaged ? { minify: { compress: false, mangle: false, codegen: true } } : {}),
           entryFileNames: '[name].cjs',
           chunkFileNames: 'chunks/[name]-[hash].cjs',

@@ -3814,6 +3814,10 @@ export class ThreadDb {
     }, undefined)
   }
 
+  shrinkMemory(): void {
+    this.db?.exec('PRAGMA shrink_memory')
+  }
+
   /** Folds the WAL into the file once it is over `minBytes`; false when a reader is in the way. */
   foldWal(minBytes?: number): boolean {
     if (this.reader) return true

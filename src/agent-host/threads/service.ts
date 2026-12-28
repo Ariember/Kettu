@@ -12,6 +12,8 @@ import { DiffCompactor, type DiffCompactorOptions } from './diff-compactor'
 import type { ThreadReply, ThreadRequest, ThreadWorkerData } from './protocol'
 import { prepareTransferable } from './transfer'
 
+const IDLE_CACHE_MS = 60_000
+
 /**
  * Opens the database at `file`, reports how with a `ready` reply, and returns the handler that
  * answers each request in the order it arrives.
@@ -73,7 +75,24 @@ export function startThreadService(
   }
   let recoveries = db?.recoveries ?? 0
   const bots = reader ? null : new BotRecordsService(path.dirname(file), log)
+  // Each worker owns its connections. Reads need not keep the writer's caches warm or vice versa.
+  const idle = setTimeout(() => {
+    if (indexer?.busy || diffCompactor?.busy) {
+      idle.refresh()
+      return
+    }
+    for (const store of [db, reads, bots]) {
+      try {
+        store?.shrinkMemory()
+      } catch {
+        log('warn', 'Could not release an idle SQLite page cache')
+      }
+    }
+  }, IDLE_CACHE_MS)
+  idle.unref()
   return (request) => {
+    if (request.op === 'close') clearTimeout(idle)
+    else idle.refresh()
     if (request.op === 'bots') {
       reply(
         bots?.answer(request.id, request.call) ?? {

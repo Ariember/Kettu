@@ -239,6 +239,10 @@ export class DiffCompactor {
     this.schedule(this.options.startDelayMs ?? DEFAULT_START_DELAY_MS)
   }
 
+  get busy(): boolean {
+    return this.activeRun !== null
+  }
+
   stop(): void {
     this.stopped = true
     if (this.timer) {
