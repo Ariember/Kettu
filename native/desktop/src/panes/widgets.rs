@@ -370,7 +370,7 @@ pub(super) fn segmented_pair(
         )
 }
 
-pub(super) fn file_kind_icon(path: &str, t: Theme) -> crate::ui::Glyph {
+pub(crate) fn file_kind_icon(path: &str, t: Theme) -> crate::ui::Glyph {
     let lower = path.to_ascii_lowercase();
     let (glyph, color) = if lower.ends_with(".rs") {
         ("CodeIcon", t.c("syntax-number"))

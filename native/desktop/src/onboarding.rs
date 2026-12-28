@@ -14,7 +14,10 @@ use crate::{
     Workbench,
     settings::LanguagePref,
     shell::glide::bezier,
-    ui::{Theme, col, icon, motion::Translate, row, test_target},
+    ui::{
+        Theme, append_centered_rounded_rect, col, icon, motion::Translate,
+        paint_rotated_rounded_rect, row, test_target,
+    },
 };
 
 mod live;
@@ -3243,58 +3246,6 @@ fn render_gemini_mark(size: f32, turn_deg: f32, t: Theme) -> AnyElement {
     .size(px(box_sz))
     .flex_none()
     .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_rotated_rounded_rect(
-    window: &mut Window,
-    center: Point<Pixels>,
-    width: f32,
-    height: f32,
-    radius: f32,
-    turn_deg: f32,
-    fill: Hsla,
-    stroke: Option<(f32, Hsla)>,
-) {
-    let mut b = PathBuilder::fill();
-    append_centered_rounded_rect(&mut b, width, height, radius);
-    if turn_deg.abs() > 0.01 {
-        b.rotate(turn_deg);
-    }
-    b.translate(center);
-    if let Ok(path) = b.build() {
-        window.paint_path(path, fill);
-    }
-    if let Some((sw, sc)) = stroke {
-        let mut sb = PathBuilder::stroke(px(sw.max(0.5)));
-        append_centered_rounded_rect(&mut sb, width, height, radius);
-        if turn_deg.abs() > 0.01 {
-            sb.rotate(turn_deg);
-        }
-        sb.translate(center);
-        if let Ok(path) = sb.build() {
-            window.paint_path(path, sc);
-        }
-    }
-}
-
-fn append_centered_rounded_rect(b: &mut PathBuilder, width: f32, height: f32, radius: f32) {
-    let hw = width * 0.5;
-    let hh = height * 0.5;
-    let r = radius.min(hw).min(hh).max(0.0);
-    let k = 0.552_284_8 * r;
-    let pt = |x: f32, y: f32| point(px(x), px(y));
-
-    b.move_to(pt(-hw + r, -hh));
-    b.line_to(pt(hw - r, -hh));
-    b.cubic_bezier_to(pt(hw, -hh + r), pt(hw - r + k, -hh), pt(hw, -hh + r - k));
-    b.line_to(pt(hw, hh - r));
-    b.cubic_bezier_to(pt(hw - r, hh), pt(hw, hh - r + k), pt(hw - r + k, hh));
-    b.line_to(pt(-hw + r, hh));
-    b.cubic_bezier_to(pt(-hw, hh - r), pt(-hw + r - k, hh), pt(-hw, hh - r + k));
-    b.line_to(pt(-hw, -hh + r));
-    b.cubic_bezier_to(pt(-hw + r, -hh), pt(-hw, -hh + r - k), pt(-hw + r - k, -hh));
-    b.close();
 }
 
 // ---- Elevation helpers derived from theme tokens

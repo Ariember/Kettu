@@ -8,6 +8,7 @@ mod terminal;
 mod widgets;
 
 pub(crate) use markdown::render_embedded as side_markdown;
+pub(crate) use widgets::file_kind_icon;
 
 use crate::{Page, Pane, Workbench};
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};

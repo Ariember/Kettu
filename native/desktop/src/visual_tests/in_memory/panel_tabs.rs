@@ -7,6 +7,52 @@ use crate::{
 use gpui::{MouseButton, px};
 
 #[test]
+fn surfaces_resize_in_place_and_open_files_by_click() {
+    for (zh, dark) in [(false, true), (true, false)] {
+        let mut h = Harness::new(zh, dark, 1440., 760., vec![]);
+        h.update(|app, window, cx| {
+            app.sessions[0].project = "fixture".into();
+            app.layout.panel_width = Some(360.);
+            app.toggle_panel(window, cx);
+        });
+        h.draw();
+        let terminal = bounds("surface-terminal").unwrap();
+        let files = bounds("surface-files").unwrap();
+        let git = bounds("surface-git").unwrap();
+        assert_eq!(terminal.top(), files.top());
+        assert_eq!(terminal.left(), git.left());
+        assert!(terminal.bottom() < git.top());
+        assert!(terminal.right() < files.left());
+        h.window.simulate_click(
+            bounds("surface-devices").unwrap().center(),
+            MouseButton::Left,
+        );
+        h.draw();
+        h.read(|app, _| assert_eq!(app.pane, Some(Pane::Surfaces)));
+        h.update(|app, _, cx| {
+            app.layout.panel_width = Some(650.);
+            cx.notify();
+        });
+        h.draw();
+        assert_eq!(
+            bounds("surface-terminal").unwrap().top(),
+            bounds("surface-git").unwrap().top()
+        );
+        h.window
+            .simulate_click(bounds("surface-files").unwrap().center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert_eq!(app.pane, Some(Pane::Files)));
+        h.window
+            .simulate_click(bounds("add-pane").unwrap().center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("surface-computer").is_ok());
+        h.window.simulate_keystroke("g");
+        h.draw();
+        h.read(|app, _| assert_eq!(app.pane, Some(Pane::Git)));
+    }
+}
+
+#[test]
 fn file_editor_keeps_verbatim_source_through_edit_and_save() {
     use crate::{
         files_live::Document,

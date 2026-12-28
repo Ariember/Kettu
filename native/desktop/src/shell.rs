@@ -1851,31 +1851,17 @@ impl Workbench {
             .focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-        headed_sheet(
-            t,
-            self.tabs(pane, width, h, edges, window, cx),
-            div()
-                .relative()
-                .size_full()
-                .overflow_hidden()
-                .child(content),
-            false,
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(HEADER))
-                .left(px(1.))
-                .right(px(1.))
-                .h(px(1.))
-                .bg(t.c("border-subtle")),
-        )
-        .track_focus(&focus)
-        .capture_any_mouse_down(cx.listener(|this, _, _, _| {
-            this.tab_strip.used = true;
-            this.layout.bottom_terminal_used = false;
-        }))
-        .into_any_element()
+        // The tab strip sits on the title bar, above the rounded panel body.
+        col()
+            .size_full()
+            .child(self.tabs(pane, width, h, edges, window, cx))
+            .child(ui::sheet(t).relative().flex_1().h_auto().child(content))
+            .track_focus(&focus)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.tab_strip.used = true;
+                this.layout.bottom_terminal_used = false;
+            }))
+            .into_any_element()
     }
 }
 

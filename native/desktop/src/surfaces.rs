@@ -1,5 +1,8 @@
 //! The empty side panel and its + menu share the same available actions.
-//! A disabled row is still visible, but is not a keyboard destination.
+//! Cards and rows share one keyboard focus. Arrow keys skip unavailable tools.
+
+mod cards;
+use cards::{Grid, Launcher, arrange_launcher, row_height};
 
 use crate::{
     Page, Pane, Workbench,
@@ -7,9 +10,8 @@ use crate::{
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
-    Anchor, AnyElement, App, BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, Role, ScrollHandle, SharedString, Window, anchored, deferred, div, point,
-    prelude::*, px, relative,
+    Anchor, AnyElement, App, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, Role,
+    ScrollHandle, SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -18,6 +20,7 @@ pub(crate) struct Surfaces {
     focus: Option<FocusHandle>,
     selected: Option<Pane>,
     scroll: ScrollHandle,
+    columns: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -212,10 +215,12 @@ impl Surfaces {
         self.focus.get_or_insert_with(|| cx.focus_handle()).clone()
     }
 
-    fn select(&mut self, tab: Pane, items: &[Item]) {
+    fn select(&mut self, tab: Pane, items: &[Item], grid: Option<Grid>) {
         self.selected = Some(tab);
         if let Some(index) = items.iter().position(|item| item.available() == Some(tab)) {
-            self.scroll.scroll_to_item(child_index(items, index));
+            let line =
+                grid.map_or_else(|| child_index(items, index), |grid| grid.position(index).0);
+            self.scroll.scroll_to_item(line);
         }
     }
 }
@@ -230,7 +235,7 @@ impl Workbench {
         }
     }
 
-    fn surface_items(&self) -> Vec<Item> {
+    fn surface_items(&self, menu: bool) -> Vec<Item> {
         let session = &self.sessions[self.active];
         let live = self.live.is_some();
         let remote = live && self.is_remote_workspace();
@@ -241,7 +246,7 @@ impl Workbench {
         } else {
             self.demo && session.example_artifact() == Some(ExampleArtifact::RetentionDeck)
         };
-        Availability {
+        let mut items = Availability {
             project: !session.project.trim().is_empty(),
             started: !session.messages.is_empty(),
             live,
@@ -260,11 +265,15 @@ impl Workbench {
             swarm_present,
             deck,
         }
-        .items()
+        .items();
+        if !menu {
+            arrange_launcher(&mut items);
+        }
+        items
     }
 
     pub(crate) fn focus_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.surface_items();
+        let items = self.surface_items(self.layout.tabs_menu);
         self.surfaces.selected = items.iter().copied().find_map(Item::available);
         self.surfaces.scroll.set_offset(point(px(0.), px(0.)));
         self.surfaces.handle(cx).focus(window, cx);
@@ -274,7 +283,7 @@ impl Workbench {
     fn choose_surface(&mut self, tab: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Chat
             || !self
-                .surface_items()
+                .surface_items(self.layout.tabs_menu)
                 .iter()
                 .any(|item| item.available() == Some(tab))
         {
@@ -339,17 +348,23 @@ impl Workbench {
                 self.composer.focus(window, cx);
             }
         } else {
-            let items = self.surface_items();
+            let items = self.surface_items(menu);
             let key = match key {
                 "tab" if menu && modifiers.shift => "up",
                 "tab" if menu => "down",
                 other => other,
             };
-            let Some(tab) = selection(&items, self.surfaces.selected, key) else {
+            let grid = (!menu).then(|| Grid::new(self.surfaces.columns.max(1), &items));
+            let selected = self.surfaces.selected;
+            let next = match grid {
+                Some(grid) => grid.navigate(&items, selected, key),
+                None => selection(&items, selected, key),
+            };
+            let Some(tab) = next else {
                 return false;
             };
-            if matches!(key, "up" | "down" | "home" | "end") {
-                self.surfaces.select(tab, &items);
+            if matches!(key, "up" | "down" | "left" | "right" | "home" | "end") {
+                self.surfaces.select(tab, &items, grid);
             } else {
                 self.choose_surface(tab, window, cx);
             }
@@ -367,67 +382,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
-        let card_width = (width - 24.).clamp(1., 300.);
-        let description = if t.zh {
-            "会话旁边打开的东西都排在一排\n标签里，智能体打开的也在这里。"
-        } else {
-            "Everything open beside the session\nsits in one row of tabs. What the agent\nopens shows here too."
-        };
-        // Preserve access to every action on a short or zoomed-in window.
-        let show_title = height >= 265.;
-        let show_copy = height >= 370. && card_width >= 250.;
-        let heading_height = if show_title { 76. } else { 0. }
-            + if show_copy {
-                if t.zh { 42. } else { 61. }
-            } else {
-                0.
-            };
-        let mut body = col()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .overflow_hidden();
-        if show_title {
-            body = body
-                .child(
-                    row()
-                        .justify_center()
-                        .h(px(24.))
-                        .mb(px(12.))
-                        .flex_shrink_0()
-                        .child(icon("SidebarRightIcon", 20., t.c("text-disabled"))),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.ui))
-                        .line_height(px(20.))
-                        .text_color(t.c("text-primary"))
-                        .when(!t.zh, |d| d.font_weight(FontWeight::MEDIUM))
-                        .child(t.tr("Open in the side panel", "在侧边面板里打开")),
-                );
-            if show_copy {
-                body = body.child(
-                    div()
-                        .mt(px(4.))
-                        .max_w(px(280.))
-                        .text_center()
-                        .text_color(t.c("text-tertiary"))
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
-                        .child(description),
-                );
-            }
-            body = body.child(div().h(px(20.)).flex_shrink_0());
-        }
-        body.child(self.surface_list(
-            false,
-            card_width,
-            (height - heading_height - 32.).max(1.),
-            window,
-            cx,
-        ))
-        .into_any_element()
+        self.surface_list(false, width, height, window, cx)
     }
 
     pub(crate) fn surface_menu(
@@ -475,13 +430,20 @@ impl Workbench {
         }
         let focus = self.surfaces.handle(cx);
         let focused = focus.is_focused(window) && (menu || window.last_input_was_keyboard());
-        let items = self.surface_items();
+        let items = self.surface_items(menu);
         if !items
             .iter()
             .any(|item| item.available().is_some() && Some(item.tab) == self.surfaces.selected)
         {
             self.surfaces.selected = items.iter().copied().find_map(Item::available);
         }
+        let plugins = if self.live.is_some() {
+            self.plugin_pane_candidates()
+        } else {
+            Vec::new()
+        };
+        let launcher =
+            (!menu).then(|| Launcher::new(&items, plugins.len(), width, height, t.ui_scale()));
         let id = if menu { "surface-menu" } else { "surface-list" };
         let ink = t.c("canvas-ink");
         let mut picker = col()
@@ -492,32 +454,40 @@ impl Workbench {
             .track_focus(&focus)
             .tab_stop(true)
             .flex_shrink_0()
-            .w(px(width))
-            .max_h(px(height))
-            .p(px(5.))
-            .rounded(px(12.))
-            .bg(t.c("popover"))
-            .text_color(t.c(if menu {
-                "popover-foreground"
-            } else {
-                "text-tertiary"
-            }))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(0.), t.c("border-subtle")).spread_radius(px(0.75)),
-                BoxShadow::new(
-                    px(0.),
-                    px(12.),
-                    ink.opacity(if t.dark { 0.50 } else { 0.16 }),
-                )
-                .blur_radius(px(14.))
-                .spread_radius(px(-10.)),
-                BoxShadow::new(
-                    px(0.),
-                    px(1.),
-                    ink.opacity(if t.dark { 0.40 } else { 0.05 }),
-                )
-                .blur_radius(px(1.)),
-            ])
+            .when(menu, |d| {
+                d.w(px(width))
+                    .max_h(px(height))
+                    .p(px(5.))
+                    .rounded(px(12.))
+                    .bg(t.c("popover"))
+                    .text_color(t.c("popover-foreground"))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), t.c("border-subtle"))
+                            .spread_radius(px(0.75)),
+                        BoxShadow::new(
+                            px(0.),
+                            px(12.),
+                            ink.opacity(if t.dark { 0.50 } else { 0.16 }),
+                        )
+                        .blur_radius(px(14.))
+                        .spread_radius(px(-10.)),
+                        BoxShadow::new(
+                            px(0.),
+                            px(1.),
+                            ink.opacity(if t.dark { 0.40 } else { 0.05 }),
+                        )
+                        .blur_radius(px(1.)),
+                    ])
+            })
+            .when_some(launcher.as_ref(), |d, layout| {
+                d.mx_auto()
+                    .w(px(layout.width + 40.))
+                    .h_full()
+                    .px(px(20.))
+                    .pt(px(layout.top))
+                    .pb(px(24.))
+                    .text_color(t.c("shell-row"))
+            })
             .text_size(px(t.ui))
             .line_height(px(18.))
             .track_scroll(&self.surfaces.scroll)
@@ -544,23 +514,44 @@ impl Workbench {
                         }
                     }))
             });
-        for (index, &item) in items.iter().enumerate() {
+        let mut rows = &items[..];
+        if let Some(layout) = launcher {
+            self.surfaces.columns = layout.grid.columns;
+            let (cards, rest) = items.split_at(layout.grid.cards);
+            rows = rest;
+            for (line, chunk) in cards.chunks(layout.grid.columns).enumerate() {
+                picker = picker.child(
+                    row()
+                        .w_full()
+                        .flex_none()
+                        .gap(px(cards::GAP))
+                        .when(line > 0, |r| r.mt(px(cards::GAP)))
+                        .when(
+                            (line + 1) * layout.grid.columns >= cards.len()
+                                && (!rows.is_empty() || !plugins.is_empty()),
+                            |r| r.mb(px(12.)),
+                        )
+                        .children(
+                            chunk
+                                .iter()
+                                .map(|&item| self.surface_card(item, &layout, focused, cx)),
+                        ),
+                );
+            }
+        }
+        for (index, &item) in rows.iter().enumerate() {
             let artifact = item.tab == Pane::Deck;
-            if has_divider_before(&items, index) {
+            if menu && has_divider_before(&items, index) {
                 picker = picker.child(
                     div()
                         .flex_shrink_0()
                         .my(px(5.))
                         .h(px(1.))
-                        .when(menu, |d| d.mx(px(3.)))
-                        .bg(t.c(if menu {
-                            "border-subtle"
-                        } else {
-                            "border-default"
-                        })),
+                        .mx(px(3.))
+                        .bg(t.c("border-subtle")),
                 );
             }
-            if artifact {
+            if menu && artifact {
                 picker = picker.child(
                     div()
                         .px(px(9.))
@@ -574,21 +565,16 @@ impl Workbench {
             }
             picker = picker.child(self.surface_row(item, menu, focused, cx));
         }
-        if self.live.is_some() {
-            let plugin_panes = self.plugin_pane_candidates();
-            if !plugin_panes.is_empty() {
+        if !plugins.is_empty() {
+            if menu {
                 picker = picker
                     .child(
                         div()
                             .flex_shrink_0()
                             .my(px(5.))
                             .h(px(1.))
-                            .when(menu, |d| d.mx(px(3.)))
-                            .bg(t.c(if menu {
-                                "border-subtle"
-                            } else {
-                                "border-default"
-                            })),
+                            .mx(px(3.))
+                            .bg(t.c("border-subtle")),
                     )
                     .child(
                         div()
@@ -600,70 +586,70 @@ impl Workbench {
                             .text_size(px(11.5))
                             .child(t.tr("Plugin panels", "插件面板")),
                     );
-                for (p_idx, cand) in plugin_panes.into_iter().enumerate() {
-                    let opened = self.sessions[self.active]
-                        .panel
-                        .has_plugin_pane(&cand.plugin_id, &cand.view_id);
-                    let pid = cand.plugin_id.clone();
-                    let vid = cand.view_id.clone();
-                    let caption: SharedString = if opened {
-                        t.tr("Opened", "已打开").into()
-                    } else {
-                        cand.plugin_title.clone().into()
-                    };
-                    let row_id = SharedString::from(format!(
-                        "surface-plugin-{}-{}-{}",
-                        if menu { "m" } else { "p" },
-                        p_idx,
-                        cand.view_id
-                    ));
-                    picker = picker.child(
-                        row()
-                            .id(row_id)
-                            .role(Role::MenuItem)
-                            .aria_label(format!("{} · {}", cand.view_title, caption))
-                            .w_full()
-                            .flex_shrink_0()
-                            .h(px(if menu { 32. } else { 34. }))
-                            .px(px(if menu { 8. } else { 9. }))
-                            .gap(px(10.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.c("bg-hover")))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.layout.tabs_menu = false;
-                                this.open_plugin_side_pane(
-                                    pid.clone(),
-                                    vid.clone(),
-                                    std::collections::BTreeMap::new(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(icon(
-                                cand.icon_glyph,
-                                if menu { 15. } else { 16. },
-                                t.c("icon-default"),
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(t.c("text-primary"))
-                                    .child(cand.view_title),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .max_w(px(92.))
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(caption),
-                            ),
-                    );
-                }
+            }
+            for (p_idx, cand) in plugins.into_iter().enumerate() {
+                let opened = self.sessions[self.active]
+                    .panel
+                    .has_plugin_pane(&cand.plugin_id, &cand.view_id);
+                let pid = cand.plugin_id.clone();
+                let vid = cand.view_id.clone();
+                let caption: SharedString = if opened {
+                    t.tr("Opened", "已打开").into()
+                } else {
+                    cand.plugin_title.clone().into()
+                };
+                let row_id = SharedString::from(format!(
+                    "surface-plugin-{}-{}-{}",
+                    if menu { "m" } else { "p" },
+                    p_idx,
+                    cand.view_id
+                ));
+                picker = picker.child(
+                    row()
+                        .id(row_id)
+                        .role(Role::MenuItem)
+                        .aria_label(format!("{} · {}", cand.view_title, caption))
+                        .w_full()
+                        .flex_shrink_0()
+                        .h(px(if menu { 32. } else { row_height(t.ui_scale()) }))
+                        .px(px(if menu { 8. } else { 9. }))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.layout.tabs_menu = false;
+                            this.open_plugin_side_pane(
+                                pid.clone(),
+                                vid.clone(),
+                                std::collections::BTreeMap::new(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(icon(
+                            cand.icon_glyph,
+                            if menu { 15. } else { 16. },
+                            t.c("icon-default"),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("text-primary"))
+                                .child(cand.view_title),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(92.))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(caption),
+                        ),
+                );
             }
         }
         picker.into_any_element()
@@ -726,7 +712,7 @@ impl Workbench {
             .aria_label(accessible)
             .w_full()
             .flex_shrink_0()
-            .h(px(if menu { 32. } else { 34. }))
+            .h(px(if menu { 32. } else { row_height(t.ui_scale()) }))
             .px(px(if menu { 8. } else { 9. }))
             .gap(px(10.))
             .rounded(px(8.))
@@ -791,7 +777,7 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .text_right()
-                    .text_size(px(12.))
+                    .text_size(px(if menu { 12. } else { 12. * t.ui_scale() }))
                     .text_color(t.c("text-disabled"))
                     .child(caption),
             );
@@ -804,19 +790,13 @@ impl Workbench {
                     .ml_auto()
                     .justify_center()
                     .flex_shrink_0()
-                    .text_color(t.c(if menu || t.dark {
+                    .text_color(t.c(if menu {
                         "text-secondary"
                     } else {
                         "text-disabled"
                     }))
-                    .text_size(px(12.))
-                    .when(!menu, |d| {
-                        d.min_w(px(19.))
-                            .h(px(19.))
-                            .rounded(px(5.))
-                            .px(px(5.))
-                            .bg(t.c("bg-selected"))
-                    })
+                    .text_size(px(if menu { 12. } else { 11. * t.ui_scale() }))
+                    .when(!menu, |d| d.font(self.settings.code_font()))
                     .child(key),
             );
         }
@@ -856,6 +836,85 @@ mod tests {
         swarm_present: false,
         deck: false,
     };
+
+    #[test]
+    fn launcher_follows_the_grid_and_skips_disabled_cards() {
+        let mut items = Availability {
+            live: true,
+            project: true,
+            browser: true,
+            ..EMPTY
+        }
+        .items();
+        arrange_launcher(&mut items);
+        use Pane::*;
+        assert_eq!(
+            items.iter().map(|i| i.tab).collect::<Vec<_>>(),
+            [
+                Terminal, Browser, Files, Git, Artifacts, Devices, Board, Requests
+            ]
+        );
+        let grid = Grid::new(2, &items);
+        let next = |tab, key| grid.navigate(&items, Some(tab), key);
+        assert_eq!(next(Terminal, "right"), Some(Browser));
+        assert_eq!(next(Browser, "down"), Some(Git));
+        assert_eq!(next(Git, "down"), Some(Artifacts));
+        assert_eq!(next(Board, "up"), Some(Artifacts));
+        assert_eq!(next(Board, "down"), Some(Terminal));
+        assert_eq!(next(Terminal, "left"), Some(Board));
+        assert_eq!(next(Artifacts, "d"), None);
+        let wide = Grid::new(3, &items);
+        assert_eq!(wide.navigate(&items, Some(Files), "down"), Some(Artifacts));
+        assert_eq!(wide.navigate(&items, Some(Git), "up"), Some(Terminal));
+        assert_eq!(grid.position(6), (3, 0));
+        assert_eq!(wide.position(6), (2, 0));
+    }
+
+    #[test]
+    fn launcher_preserves_remote_restrictions_and_session_tools() {
+        let mut remote = Availability {
+            live: true,
+            remote: true,
+            project: true,
+            started: true,
+            requests: true,
+            ..EMPTY
+        }
+        .items();
+        arrange_launcher(&mut remote);
+        assert_eq!(
+            remote.iter().map(|i| i.tab).collect::<Vec<_>>(),
+            [
+                Pane::Terminal,
+                Pane::Files,
+                Pane::Git,
+                Pane::SideChat,
+                Pane::Requests
+            ]
+        );
+        let grid = Grid::new(2, &remote);
+        assert_eq!(
+            grid.navigate(&remote, Some(Pane::Files), "down"),
+            Some(Pane::Git)
+        );
+        assert_eq!(
+            grid.navigate(&remote, Some(Pane::Git), "down"),
+            Some(Pane::SideChat)
+        );
+        let mut active = Availability {
+            live: true,
+            project: true,
+            started: true,
+            computer: true,
+            deck: true,
+            ..EMPTY
+        }
+        .items();
+        arrange_launcher(&mut active);
+        let active_grid = Grid::new(2, &active);
+        assert_eq!(active[active_grid.cards].tab, Pane::Computer);
+        assert_eq!(active_grid.navigate(&active, None, "end"), Some(Pane::Deck));
+    }
 
     #[test]
     fn local_draft_groups_project_tools_and_skips_inactive_rows() {

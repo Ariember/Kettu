@@ -34,17 +34,45 @@ pub(super) async fn exercise(
     wait_for_frame("local draft", cx).await?;
     hit("toggle-panel", cx).await?;
     frame(path, "surfaces-draft", cx).await?;
-    bounds("surface-browser")?;
-    bounds("surface-computer")?;
+    let terminal = bounds("surface-terminal")?;
+    let browser = bounds("surface-browser")?;
+    let files = bounds("surface-files")?;
+    assert_eq!(terminal.top(), browser.top());
+    assert!(terminal.right() < browser.left());
+    assert!(bounds("surface-computer").is_err());
     assert!(bounds("surface-board").is_err());
-    key("down", cx).await?;
+    key("right", cx).await?;
     check(view, cx, "page follows terminal", |app, _| {
         app.surface_selected() == Some(Pane::Browser)
     })?;
-    key("down", cx).await?;
-    check(view, cx, "skip mobile device on draft", |app, _| {
+    key("right", cx).await?;
+    check(view, cx, "files follows page in the grid", |app, _| {
         app.surface_selected() == Some(Pane::Files)
     })?;
+    key("end", cx).await?;
+    key("right", cx).await?;
+    check(view, cx, "wrap past unavailable draft tools", |app, _| {
+        app.surface_selected() == Some(Pane::Terminal)
+    })?;
+    key("down", cx).await?;
+    let below = if files.top() == terminal.top() {
+        Pane::Git
+    } else {
+        Pane::Files
+    };
+    check(view, cx, "down keeps the column", |app, _| {
+        app.surface_selected() == Some(below)
+    })?;
+    if bounds("expand-pane").is_ok() {
+        hit("expand-pane", cx).await?;
+        frame(path, "surfaces-wide", cx).await?;
+        assert_eq!(
+            bounds("surface-terminal")?.top(),
+            bounds("surface-files")?.top()
+        );
+        hit("expand-pane", cx).await?;
+        hit("add-pane", cx).await?;
+    }
     key("p", cx).await?;
     check(view, cx, "open a page before sending", |app, _| {
         app.pane == Some(Pane::Browser) && app.sessions[id].is_draft()

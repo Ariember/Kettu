@@ -7,8 +7,8 @@ pub(crate) use disclosure::{
 };
 
 use gpui::{
-    App, AssetSource, Div, Hsla, SharedString, Svg, WindowAppearance, div, prelude::*, px, rgba,
-    svg,
+    App, AssetSource, Div, Hsla, PathBuilder, Pixels, Point, SharedString, Svg, Window,
+    WindowAppearance, div, point, prelude::*, px, rgba, svg,
 };
 use gpui_base::{Scrollbar, ScrollbarHandle, ScrollbarMode, ScrollbarMotion, ScrollbarStyles};
 use gpui_component::{Theme as Components, ThemeMode};
@@ -387,6 +387,63 @@ pub(crate) fn icon(name: &'static str, size: f32, color: Hsla) -> Glyph {
             .or_else(|| crate::settings::themes::agent_icon(name, size)),
         grayscale: false,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_rotated_rounded_rect(
+    window: &mut Window,
+    center: Point<Pixels>,
+    width: f32,
+    height: f32,
+    radius: f32,
+    turn_deg: f32,
+    fill: Hsla,
+    stroke: Option<(f32, Hsla)>,
+) {
+    let mut b = PathBuilder::fill();
+    append_centered_rounded_rect(&mut b, width, height, radius);
+    if turn_deg.abs() > 0.01 {
+        b.rotate(turn_deg);
+    }
+    b.translate(center);
+    if let Ok(path) = b.build() {
+        window.paint_path(path, fill);
+    }
+    if let Some((sw, sc)) = stroke {
+        let mut sb = PathBuilder::stroke(px(sw.max(0.5)));
+        append_centered_rounded_rect(&mut sb, width, height, radius);
+        if turn_deg.abs() > 0.01 {
+            sb.rotate(turn_deg);
+        }
+        sb.translate(center);
+        if let Ok(path) = sb.build() {
+            window.paint_path(path, sc);
+        }
+    }
+}
+
+pub(crate) fn append_centered_rounded_rect(
+    b: &mut PathBuilder,
+    width: f32,
+    height: f32,
+    radius: f32,
+) {
+    let hw = width * 0.5;
+    let hh = height * 0.5;
+    let r = radius.min(hw).min(hh).max(0.0);
+    let k = 0.552_284_8 * r;
+    let pt = |x: f32, y: f32| point(px(x), px(y));
+
+    b.move_to(pt(-hw + r, -hh));
+    b.line_to(pt(hw - r, -hh));
+    b.cubic_bezier_to(pt(hw, -hh + r), pt(hw - r + k, -hh), pt(hw, -hh + r - k));
+    b.line_to(pt(hw, hh - r));
+    b.cubic_bezier_to(pt(hw - r, hh), pt(hw, hh - r + k), pt(hw - r + k, hh));
+    b.line_to(pt(-hw + r, hh));
+    b.cubic_bezier_to(pt(-hw, hh - r), pt(-hw + r - k, hh), pt(-hw, hh - r + k));
+    b.line_to(pt(-hw, -hh + r));
+    b.cubic_bezier_to(pt(-hw + r, -hh), pt(-hw, -hh + r - k), pt(-hw + r - k, -hh));
+    b.close();
 }
 
 pub(crate) fn sheet(t: Theme) -> Div {
