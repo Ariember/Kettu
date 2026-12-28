@@ -13,7 +13,7 @@ use crate::{
     },
     worktrees_live::icons::{ProjectIcon, decode_project_icon_image},
 };
-use gpui::Context;
+use gpui::{Context, PathPromptOptions};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -904,6 +904,7 @@ impl Workbench {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_live_session_sort(
         &mut self,
         target: SortTarget,
@@ -1216,6 +1217,112 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn request_project_editors_list(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.is_remote_workspace() || !self.services_ready() {
+            return;
+        }
+        if self.live_files.editors.loading || (!force && self.live_files.editors.loaded) {
+            return;
+        }
+        let Some(token) = self.send_service("projects", 0, json!({ "action": "editorsList" }), cx)
+        else {
+            return;
+        };
+        self.live_files.editors.loading = true;
+        self.sidebar
+            .projects
+            .meta
+            .pending_ops
+            .insert(token, PendingOp::EditorsList);
+        cx.notify();
+    }
+
+    pub(crate) fn open_project_in_editor(
+        &mut self,
+        project_path: &str,
+        editor_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() || !self.services_ready() {
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(project_path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let payload = json!({
+            "action": "editorsOpen",
+            "handle": handle,
+            "editorId": editor_id,
+        });
+        let Some(token) = self.send_service("projects", 0, payload, cx) else {
+            return;
+        };
+        self.sidebar
+            .projects
+            .meta
+            .pending_ops
+            .insert(token, PendingOp::EditorsOpen);
+        cx.notify();
+    }
+
+    pub(crate) fn choose_project_editor_app(
+        &mut self,
+        project_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() || !self.services_ready() {
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(&project_path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: cfg!(target_os = "macos"),
+            multiple: false,
+            prompt: Some(
+                self.theme
+                    .tr("Choose an application", "选择应用程序")
+                    .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(picked) = paths.into_iter().next()
+                    && !this.is_remote_workspace()
+                    && this.services_ready()
+                {
+                    let payload = json!({
+                        "action": "editorsChoose",
+                        "handle": handle,
+                        "programPath": picked.to_string_lossy().into_owned(),
+                    });
+                    if let Some(token) = this.send_service("projects", 0, payload, cx) {
+                        this.sidebar
+                            .projects
+                            .meta
+                            .pending_ops
+                            .insert(token, PendingOp::EditorsChoose);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn receive_projects_meta(
         &mut self,
         id: usize,
@@ -1326,6 +1433,46 @@ impl Workbench {
                         Err(code) => {
                             dialog.mcp.error =
                                 Some(project_error_label(&code, self.theme).to_owned());
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            PendingOp::EditorsList | PendingOp::EditorsOpen | PendingOp::EditorsChoose => {
+                #[derive(Deserialize)]
+                struct ProjectEditorsReply {
+                    action: String,
+                    #[serde(default)]
+                    editors: Option<Vec<crate::files_live::ExternalEditor>>,
+                    #[serde(default)]
+                    last: Option<String>,
+                }
+                let expected = op.expected_action();
+                if matches!(op, PendingOp::EditorsList) {
+                    self.live_files.editors.loading = false;
+                }
+                match result {
+                    Ok(value) => {
+                        if let Ok(reply) = serde_json::from_value::<ProjectEditorsReply>(value)
+                            && reply.action == expected
+                        {
+                            if let Some(editors) = reply.editors {
+                                self.live_files.editors.editors = editors;
+                                self.live_files.editors.loaded = true;
+                            }
+                            if reply.last.is_some() || matches!(op, PendingOp::EditorsList) {
+                                self.live_files.editors.last = reply.last;
+                            }
+                        } else if matches!(op, PendingOp::EditorsList) {
+                            self.live_files.editors.loaded = true;
+                        }
+                    }
+                    Err(code) => {
+                        if matches!(op, PendingOp::EditorsList) {
+                            self.live_files.editors.loaded = true;
+                        } else {
+                            self.notice(crate::host::live::label(&code, self.theme), cx);
                         }
                     }
                 }

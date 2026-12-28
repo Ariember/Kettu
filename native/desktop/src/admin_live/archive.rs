@@ -59,6 +59,8 @@ struct Catalog {
     more: bool,
     total: usize,
     total_archived: usize,
+    #[serde(default)]
+    selected_project: Option<usize>,
     projects: Vec<Facet>,
     agents: Vec<Facet>,
     items: Vec<Item>,
@@ -102,6 +104,7 @@ pub(super) struct Library {
     agent: usize,
     project_label: Option<String>,
     agent_label: Option<String>,
+    pending_project_handle: Option<Option<String>>,
     picker: Option<filter::Picker>,
     catalog: Catalog,
     collapsed: HashSet<String>,
@@ -208,6 +211,9 @@ impl Library {
             self.projects.clear();
             self.transcript = None;
             self.content = None;
+        }
+        if !more && let Some(selected) = page.selected_project {
+            self.project = selected;
         }
         self.selected.retain(|k| keys.contains(k));
         self.catalog = page;
@@ -543,8 +549,56 @@ impl Workbench {
         };
         let query = search.input.read(cx).value().to_string();
         library.dirty = false;
-        let request = json!({"request":"list","query":query,"project":library.project,"agent":library.agent,"more":more});
+        let pending_handle = if !more && library.project == 0 {
+            library.pending_project_handle.take()
+        } else {
+            None
+        };
+        let mut request = json!({"request":"list","query":query,"project":library.project,"agent":library.agent,"more":more});
+        if let Some(handle) = pending_handle {
+            request["projectHandle"] = match handle {
+                Some(h) => json!(h),
+                None => Value::Null,
+            };
+        }
         self.archive_request(Request::List(more), request, cx);
+    }
+
+    pub(crate) fn open_archived_for_project(
+        &mut self,
+        project_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || self.is_remote_workspace() {
+            self.load_archives(0, cx);
+            self.load_live_projects_meta(cx);
+            return;
+        }
+        let (handle_opt, label) = match project_path.as_deref() {
+            Some(path) if !path.trim().is_empty() => {
+                let Some(live) = self.live.as_ref() else {
+                    return;
+                };
+                let handle = live.project_handle(path).map(str::to_owned);
+                let name = live.project_name(path).to_owned();
+                (handle.map(Some), Some(name))
+            }
+            _ => (
+                Some(None),
+                Some(self.theme.tr("No project", "无项目").to_owned()),
+            ),
+        };
+        self.leave_settings_host(window, cx);
+        self.leave_settings_archives(cx);
+        self.live_admin.library.project_label = label;
+        self.live_admin.library.pending_project_handle = handle_opt;
+        self.settings.open_section(SectionId::Storage);
+        self.settings.subpage = Some(SubPage::ArchivedSessions);
+        self.settings.scroll_epoch += 1;
+        self.load_live_projects_meta(cx);
+        self.navigate(crate::Page::Settings, window, cx);
+        cx.notify();
     }
 
     fn open_archive_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {

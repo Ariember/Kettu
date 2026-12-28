@@ -93,6 +93,8 @@ export async function verifyArchivedSettings({
     profile,
     listed: (id) => id === 'normal',
     sessionDirectory: new SessionDirectory(() => false),
+    projectForPin: (handle) =>
+      handle === 'active-project' ? { path: project, archivedAt: null } : undefined,
     projectDirectory: {
       forUnarchive: (handle) =>
         handle === 'issued-project' && projectSaved ? { path: project, archivedAt: 42 } : undefined,
@@ -222,6 +224,16 @@ export async function verifyArchivedSettings({
     seed('first', { branch: 'docs-main' })
     seed('second', { title: 'Authorization: Bearer ' + secret })
     seed('third')
+    // Pre-filtering by authorized project handle or null (No project) works without exposing paths.
+    const byHandle = await run({ ...query, projectHandle: 'active-project' })
+    assert.equal(byHandle.selectedProject, byHandle.projects[0].key)
+    assert.equal(byHandle.total, 3)
+    assert(!JSON.stringify(byHandle).includes('private-ancestor'))
+    const byNoProject = await run({ ...query, projectHandle: null })
+    assert.equal(typeof byNoProject.selectedProject, 'number')
+    assert.equal(byNoProject.total, 0)
+    await bad({ ...query, projectHandle: 'forged-handle' }, 'operation_restricted')
+    await bad({ ...query, projectHandle: 123 }, 'invalid_request')
     const first = await run(query)
     assert.equal(first.more, true)
     assert.equal(first.totalArchived, 3)

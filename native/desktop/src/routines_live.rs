@@ -1837,6 +1837,25 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn open_new_routine_for_project(
+        &mut self,
+        project_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(Page::Routines, window, cx);
+        if self.live.is_some() {
+            self.live_routines.bot_filter = None;
+            self.start_live_new_routine_draft(None, window, cx);
+            self.live_routines.draft.project_path = Some(project_path);
+            self.sync_live_routine_inputs(window, cx);
+        } else {
+            self.start_new_routine_draft(None, window, cx);
+            self.catalog.new_routine_draft.project = Some(project_path);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn start_live_routine_from_example(
         &mut self,
         example: &RoutineExample,

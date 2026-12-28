@@ -258,10 +258,9 @@ impl Workbench {
             self.live_bots.sidebar_menu_bot = None;
             self.live_bots.sidebar_menu_chat = None;
             self.sidebar.popup = match &row.kind {
-                Kind::Project(project) => Some(SidebarPopup::Project {
-                    project: project.clone(),
-                    pos,
-                }),
+                Kind::Project(project) => Some(SidebarPopup::Project(
+                    super::project_menu::Menu::from_point(project.clone(), pos),
+                )),
                 Kind::Group(group_id) => Some(SidebarPopup::ProjectGroup {
                     group_id: group_id.clone(),
                     pos,

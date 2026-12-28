@@ -276,8 +276,17 @@ export class ArchivedLibrary {
   }
 
   private async list(request: Row) {
-    exact(request, 'query', 'project', 'agent', 'more', 'revision')
-    const { query, project, agent, more, revision } = request
+    const hasHandle = Object.hasOwn(request, 'projectHandle')
+    exact(
+      request,
+      'query',
+      'project',
+      'agent',
+      'more',
+      'revision',
+      ...(hasHandle ? ['projectHandle'] : []),
+    )
+    const { query, project, agent, more, revision, projectHandle } = request
     if (
       typeof query !== 'string' ||
       query.length > QUERY_UNITS ||
@@ -288,9 +297,29 @@ export class ArchivedLibrary {
       !validCount(revision)
     )
       throw new PreviewError('invalid_request')
-    if ((project !== 0 && !this.projects.has(project)) || (agent !== 0 && !this.agents.has(agent)))
+    let resolvedProject = project
+    if (hasHandle) {
+      if (more || project !== 0) throw new PreviewError('invalid_request')
+      if (projectHandle === null) {
+        resolvedProject = this.keyForProject(null)
+      } else if (
+        typeof projectHandle === 'string' &&
+        projectHandle.length > 0 &&
+        projectHandle.length <= 64
+      ) {
+        const row = this.ctx.projectForPin(projectHandle)
+        if (!row || row.archivedAt != null) throw new PreviewError('operation_restricted')
+        resolvedProject = this.keyForProject(row.path)
+      } else {
+        throw new PreviewError('invalid_request')
+      }
+    }
+    if (
+      (resolvedProject !== 0 && !this.projects.has(resolvedProject)) ||
+      (agent !== 0 && !this.agents.has(agent))
+    )
       throw new PreviewError('operation_restricted')
-    const filters = JSON.stringify([query, project, agent])
+    const filters = JSON.stringify([query, resolvedProject, agent])
     if (more && (!this.cursor || this.filters !== filters || revision !== this.revision))
       throw new PreviewError('conflict')
     const generation = ++this.generation
@@ -303,7 +332,7 @@ export class ArchivedLibrary {
         limit: PAGE_SIZE,
         ...(more ? { cursor: this.cursor! } : {}),
         ...(query.trim() ? { query: query.trim() } : {}),
-        ...(project !== 0 ? { projectPath: this.projects.get(project)! } : {}),
+        ...(resolvedProject !== 0 ? { projectPath: this.projects.get(resolvedProject)! } : {}),
         ...(agent !== 0 ? { agentId: this.agents.get(agent)! } : {}),
       }),
       this.loadGroup(),
@@ -362,6 +391,7 @@ export class ArchivedLibrary {
       group,
       projects,
       agents,
+      ...(hasHandle ? { selectedProject: resolvedProject } : {}),
       total: result.total,
       totalArchived: result.totalArchived,
       items: items.map((item) => item.row),

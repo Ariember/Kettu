@@ -1296,6 +1296,88 @@ export async function verifyProjectsServiceDirect(
   }
   await verifyUpstreamProjectFeatures(DirectClient, realDir)
   await verifyProjectMcpControls(ProjectsService, ProjectDirectory, realDir, defaultSettings)
+  await verifyProjectEditors(ProjectsService, ProjectDirectory, realDir)
+}
+
+async function verifyProjectEditors(ProjectsService, ProjectDirectory, realDir) {
+  const opened = []
+  const chosen = []
+  const fakeEditors = {
+    async list() {
+      return {
+        editors: [{ id: 'vscode', name: 'Visual Studio Code', kind: 'editor', icon: null }],
+        last: 'vscode',
+      }
+    },
+    async open(editorId, targetDir) {
+      opened.push([editorId, targetDir])
+      return { editorId, last: editorId }
+    },
+    async chooseApp(programPath, targetDir) {
+      chosen.push([programPath, targetDir])
+      return {
+        editors: [
+          { id: 'vscode', name: 'Visual Studio Code', kind: 'editor', icon: null },
+          { id: 'custom-1', name: 'Sublime', kind: 'editor', icon: null },
+        ],
+        last: 'custom-1',
+        editorId: 'custom-1',
+      }
+    },
+  }
+  const dir = new ProjectDirectory(process.platform, false)
+  const [listed] = dir.catalog([{ path: realDir, name: 'Demo', missing: false, pinnedAt: null }])
+  const ctx = {
+    port: {
+      async request() {
+        return []
+      },
+    },
+    projectDirectory: dir,
+    projectBusy: () => false,
+    projectForPin: (handle) => dir.forPin(handle),
+    emit: () => {},
+  }
+  const service = new ProjectsService(ctx, { editors: fakeEditors })
+  const listedReply = await service.handle(0, 1, { action: 'editorsList' })
+  assert.equal(listedReply.action, 'editorsList')
+  assert.equal(listedReply.last, 'vscode')
+  assert.equal(listedReply.editors.length, 1)
+
+  const openReply = await service.handle(0, 2, {
+    action: 'editorsOpen',
+    handle: listed.handle,
+    editorId: 'vscode',
+  })
+  assert.equal(openReply.action, 'editorsOpen')
+  assert.deepEqual(opened, [['vscode', realDir]])
+
+  const sampleProg = process.platform === 'win32' ? 'C:\\Apps\\editor.exe' : '/usr/bin/editor'
+  const chooseReply = await service.handle(0, 3, {
+    action: 'editorsChoose',
+    handle: listed.handle,
+    programPath: sampleProg,
+  })
+  assert.equal(chooseReply.action, 'editorsChoose')
+  assert.equal(chooseReply.last, 'custom-1')
+  assert.deepEqual(chosen, [[sampleProg, realDir]])
+
+  await assert.rejects(
+    () => service.handle(0, 4, { action: 'editorsOpen', handle: 'forged', editorId: 'vscode' }),
+    (err) => err?.code === 'project_unavailable',
+  )
+  await service.close()
+
+  const remoteDir = new ProjectDirectory(process.platform, true)
+  const remoteService = new ProjectsService(
+    { ...ctx, projectDirectory: remoteDir, projectForPin: (h) => remoteDir.forPin(h) },
+    { editors: fakeEditors },
+  )
+  await assert.rejects(
+    () => remoteService.handle(0, 1, { action: 'editorsList' }),
+    (err) => err?.code === 'operation_restricted',
+  )
+  await remoteService.close()
 }
 
 async function verifyProjectMcpControls(

@@ -71,6 +71,8 @@ import {
 } from '@shared/project-icon'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { RemoteMarketAdmin } from './live-market-servers'
+import type { LiveEditors } from './live-editors'
+import { validateLocalActionPath } from './live-file-actions'
 import { liveProject, projectPath } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import type { LiveSettings } from './live-settings'
@@ -448,6 +450,7 @@ export interface ProjectsServiceOptions {
   settings?: Pick<LiveSettings, 'snapshot' | 'mutate'>
   remoteAdmin?: Pick<RemoteMarketAdmin, 'getSettings' | 'updateSettings'>
   folderChangeChannel?: HostFolderChangeChannel
+  editors?: Pick<LiveEditors, 'list' | 'open' | 'chooseApp'>
 }
 
 interface Snapshot {
@@ -1798,11 +1801,61 @@ export class ProjectsService {
           return await this.handleFolderChange(raw)
         case 'cancelFolderChange':
           return await this.handleCancelFolderChange(raw)
+        case 'editorsList':
+          return await this.handleEditorsList(raw)
+        case 'editorsOpen':
+          return await this.handleEditorsOpen(raw)
+        case 'editorsChoose':
+          return await this.handleEditorsChoose(raw)
         default:
           throw new PreviewError('unsupported_op')
       }
     } finally {
       this.handling = false
+    }
+  }
+
+  private async handleEditorsList(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action'])
+    if (this.isRemote || !this.options.editors) {
+      throw new PreviewError('operation_restricted')
+    }
+    const list = await this.options.editors.list()
+    return { action: 'editorsList', ...list }
+  }
+
+  private async handleEditorsOpen(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'editorId'])
+    if (this.isRemote || !this.options.editors) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (typeof raw.editorId !== 'string' || raw.editorId.length === 0) {
+      throw new PreviewError('invalid_request')
+    }
+    const target = this.authorize(raw.handle)
+    if (this.closed) throw new PreviewError('operation_restricted')
+    try {
+      const result = await this.options.editors.open(raw.editorId, target.path)
+      return { action: 'editorsOpen', ...result }
+    } catch {
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  private async handleEditorsChoose(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'programPath'])
+    if (this.isRemote || !this.options.editors) {
+      throw new PreviewError('operation_restricted')
+    }
+    const programPath = validateLocalActionPath(raw.programPath, platform)
+    if (!programPath) throw new PreviewError('invalid_request')
+    const target = this.authorize(raw.handle)
+    if (this.closed) throw new PreviewError('operation_restricted')
+    try {
+      const result = await this.options.editors.chooseApp(programPath, target.path)
+      return { action: 'editorsChoose', ...result }
+    } catch {
+      throw new PreviewError('request_failed')
     }
   }
 

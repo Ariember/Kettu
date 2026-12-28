@@ -586,6 +586,7 @@ export class LiveServices {
         return new ProjectsService(context, {
           settings: this.remote ? undefined : runtime?.settings,
           remoteAdmin: this.remote ? this.remoteAdmin : undefined,
+          ...(this.remote || !runtime?.editors ? {} : { editors: runtime.editors }),
         })
       case 'insights':
         return new ThreadInsightsService(context)

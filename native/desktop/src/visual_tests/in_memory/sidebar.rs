@@ -1034,3 +1034,153 @@ fn sidebar_hover_archive_is_undoable_and_unavailable_during_work() {
         assert!(app.sidebar.selection.archive_undo.active().is_none());
     });
 }
+
+#[test]
+fn project_more_menu_matches_upstream_layout_and_submenus_across_themes_and_locales() {
+    use crate::{Page, files_live::ExternalEditor, host::Host};
+    use serde_json::json;
+
+    let project_path = if cfg!(windows) {
+        r"E:\code\Kettu"
+    } else {
+        "/work/Kettu"
+    };
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        let (host, _commands) = Host::fixture();
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.live_files.editors.loaded = true;
+            app.live_files.editors.editors = vec![ExternalEditor {
+                id: "vscode".into(),
+                name: "VS Code".into(),
+            }];
+            app.live_files.editors.last = Some("vscode".into());
+            app.fixture_update(
+                json!({
+                    "op": "catalog",
+                    "projects": [{
+                        "path": project_path,
+                        "name": "Kettu",
+                        "missing": false,
+                        "git": true,
+                        "handle": "proj-h1",
+                        "pinnedAt": null
+                    }],
+                    "sessions": [{
+                        "id": "sess-1",
+                        "handle": "sess-1",
+                        "title": "Done session",
+                        "projectPath": project_path,
+                        "agentId": "codex",
+                        "status": "closed",
+                        "createdAt": 100,
+                        "updatedAt": 500,
+                        "permissionCount": 0
+                    }]
+                }),
+                window,
+                cx,
+            );
+            app.sidebar.projects.meta.loaded = true;
+            app.sidebar.projects.meta.groups = vec![crate::sidebar::projects::ProjectGroup {
+                id: "grp-1".into(),
+                name: "Core".into(),
+                order: 0,
+            }];
+            if app.layout.narrow {
+                app.layout.drawer = true;
+            }
+            cx.notify();
+        });
+        h.draw();
+
+        let folder_btn = bounds(&format!("folder-btn:{project_path}")).unwrap();
+        h.window
+            .simulate_mouse_move(point(folder_btn.left() + px(8.), folder_btn.center().y));
+        h.draw();
+
+        let more = bounds(&format!("folder-more:{project_path}")).unwrap();
+        h.window.simulate_mouse_move(more.center());
+        h.window.simulate_click(more.center(), MouseButton::Left);
+        h.draw();
+
+        let menu = bounds("popup-project-menu").unwrap();
+        if more.bottom() + px(4.) + menu.size.height + px(8.) <= px(height) {
+            assert!(menu.top() >= more.bottom());
+        }
+        assert!(menu.top() >= px(0.));
+        assert!(menu.bottom() <= px(height));
+        assert!(menu.right() <= px(width));
+
+        let ordered_ids = [
+            "proj-menu-new",
+            "proj-menu-new-routine",
+            "proj-menu-pin",
+            "proj-menu-group",
+            "proj-menu-open-with",
+            "proj-menu-import-sessions",
+            "proj-menu-archive-finished",
+            "proj-menu-show-archived",
+            "proj-menu-settings",
+            "proj-menu-change-folder",
+            "proj-menu-archive",
+            "proj-menu-remove",
+        ];
+        let mut prev_bottom = menu.top();
+        for id in ordered_ids {
+            let rect = bounds(id).unwrap_or_else(|_| panic!("missing {id}"));
+            assert!(
+                rect.top() >= prev_bottom,
+                "{id} overlapped previous row ({:?} < {:?})",
+                rect.top(),
+                prev_bottom
+            );
+            assert!(rect.bottom() <= menu.bottom());
+            prev_bottom = rect.bottom();
+        }
+
+        // Hover Move to group -> opens group submenu to the right.
+        let group_row = bounds("proj-menu-group").unwrap();
+        h.window.simulate_mouse_move(group_row.center());
+        h.draw();
+        let group_sub = bounds("proj-group-submenu").unwrap();
+        assert!(group_sub.left() >= menu.right());
+        assert!(group_sub.right() <= px(width));
+
+        // Hover Open with -> closes group submenu and opens Open with submenu.
+        let open_with_row = bounds("proj-menu-open-with").unwrap();
+        h.window.simulate_mouse_move(open_with_row.center());
+        h.draw();
+        assert!(bounds("proj-group-submenu").is_err());
+        let open_sub = bounds("proj-open-with-submenu").unwrap();
+        assert!(open_sub.left() >= menu.right());
+        assert!(open_sub.right() <= px(width));
+
+        // Hover Open in editor -> opens third-level editor submenu.
+        let editor_row = bounds("proj-open-editor").unwrap();
+        h.window.simulate_mouse_move(editor_row.center());
+        h.draw();
+        let editor_sub = bounds("proj-editor-submenu").unwrap();
+        assert!(editor_sub.right() <= px(width));
+        assert!(editor_sub.bottom() <= px(height));
+
+        // Click New Routine... -> closes menu and opens a new routine draft targeting this project.
+        let routine_row = bounds("proj-menu-new-routine").unwrap();
+        h.window.simulate_mouse_move(routine_row.center());
+        h.window
+            .simulate_click(routine_row.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("popup-project-menu").is_err());
+        h.read(|app, _| {
+            assert_eq!(app.page, Page::Routines);
+            assert_eq!(
+                app.live_routines.draft.project_path.as_deref(),
+                Some(project_path)
+            );
+        });
+    }
+}

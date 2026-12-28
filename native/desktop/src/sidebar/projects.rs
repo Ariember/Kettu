@@ -18,8 +18,8 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FolderStats, HoveredItem, Metrics, ProjectSortMode, SessionSortMode, SidebarData, SidebarPopup,
-    icon_btn, menu_divider, rows,
+    FolderStats, HoveredItem, Metrics, SessionSortMode, SidebarData, SidebarPopup, icon_btn,
+    menu_divider, rows,
 };
 use crate::{
     Workbench,
@@ -166,6 +166,9 @@ pub(crate) enum PendingOp {
         name: String,
         handle: String,
     },
+    EditorsList,
+    EditorsOpen,
+    EditorsChoose,
 }
 
 impl PendingOp {
@@ -186,6 +189,9 @@ impl PendingOp {
             Self::ArchiveCheck { .. } => "archiveCheck",
             Self::ArchiveProject { .. } => "archive",
             Self::UnarchiveProject { .. } => "unarchive",
+            Self::EditorsList => "editorsList",
+            Self::EditorsOpen => "editorsOpen",
+            Self::EditorsChoose => "editorsChoose",
         }
     }
 }
@@ -220,9 +226,15 @@ impl ProjectsMetaState {
     }
 
     pub(crate) fn has_pending_write(&self) -> bool {
-        self.pending_ops
-            .values()
-            .any(|op| !matches!(op, PendingOp::LoadProjectMcp { .. }))
+        self.pending_ops.values().any(|op| {
+            !matches!(
+                op,
+                PendingOp::LoadProjectMcp { .. }
+                    | PendingOp::EditorsList
+                    | PendingOp::EditorsOpen
+                    | PendingOp::EditorsChoose
+            )
+        })
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -440,15 +452,6 @@ pub(crate) fn project_error_label(code: &str, t: Theme) -> &'static str {
     }
 }
 
-fn session_sort_label(mode: LiveSessionSort, t: Theme) -> &'static str {
-    match mode {
-        LiveSessionSort::Activity => t.tr("Recent activity", "按最近活跃"),
-        LiveSessionSort::Created => t.tr("Created", "按创建时间"),
-        LiveSessionSort::Name => t.tr("Name", "按名称排序"),
-        LiveSessionSort::Custom => t.tr("Custom", "自定义"),
-    }
-}
-
 fn pinned_sort_label(mode: LivePinnedSort, t: Theme) -> &'static str {
     match mode {
         LivePinnedSort::Pin => t.tr("Pin order", "按置顶顺序"),
@@ -552,6 +555,7 @@ impl Workbench {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(super) fn open_rename_project_editor(
         &mut self,
         path: String,
@@ -1644,469 +1648,6 @@ impl Workbench {
                 .into_any_element(),
             );
         }
-        items
-    }
-
-    pub(super) fn render_live_project_menu_extras(
-        &self,
-        project_key: &str,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(live) = &self.live else {
-            return Vec::new();
-        };
-        let t = self.theme;
-        let is_scratch = project_key.trim().is_empty();
-        let has_handle = !is_scratch && live.project_handle(project_key).is_some();
-        let meta = &self.sidebar.projects.meta;
-        let current_sort = meta.session_sort_of(project_key);
-        let current_group = meta.group_id_of(project_key).map(str::to_owned);
-        let ready = self.services_ready() && !meta.has_pending_write();
-
-        let mut items: Vec<AnyElement> = Vec::new();
-        if !self.services_ready() {
-            if is_scratch || has_handle {
-                items.push(menu_divider(t).into_any_element());
-                items.push(
-                    div()
-                        .px(px(8.))
-                        .py(px(4.))
-                        .text_size(px(11.5))
-                        .text_color(t.c("shell-faint"))
-                        .child(t.tr(
-                            "Connect to manage groups and sorting",
-                            "连接后可管理分组与排序",
-                        ))
-                        .into_any_element(),
-                );
-            }
-            return items;
-        }
-
-        if has_handle && ready {
-            let path = project_key.to_owned();
-            let path_edit = project_key.to_owned();
-            let path_settings = project_key.to_owned();
-            let path_worktrees = project_key.to_owned();
-            let path_change_folder = project_key.to_owned();
-            let current_name = live.project_name(project_key).to_owned();
-            let folder_changing = self.sidebar.projects.folder_change.is_in_progress();
-            items.push(
-                self.render_popup_item(
-                    "proj-menu-edit",
-                    "PencilEdit01Icon",
-                    t.tr("Edit project…", "编辑项目…"),
-                    None,
-                    cx.listener(move |this, _, window, cx| {
-                        this.sidebar.close_popups();
-                        this.open_edit_project_dialog(path_edit.clone(), window, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
-            items.push(
-                self.render_popup_item(
-                    "proj-menu-settings",
-                    "Settings02Icon",
-                    t.tr("Project settings…", "项目设置…"),
-                    None,
-                    cx.listener(move |this, _, window, cx| {
-                        this.sidebar.close_popups();
-                        this.open_project_config(path_settings.clone(), window, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
-            items.push(
-                self.render_popup_item(
-                    "proj-menu-change-folder",
-                    "FolderOpenIcon",
-                    if folder_changing {
-                        t.tr("Changing folder…", "正在更换文件夹…")
-                    } else {
-                        t.tr("Change folder…", "更改文件夹…")
-                    },
-                    None,
-                    cx.listener(move |this, _, window, cx| {
-                        this.sidebar.close_popups();
-                        this.pick_project_change_folder(path_change_folder.clone(), window, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
-            items.push(
-                self.render_popup_item(
-                    "proj-menu-worktree-settings",
-                    "GitForkIcon",
-                    t.tr("Worktree settings…", "工作树设置…"),
-                    None,
-                    cx.listener(move |this, _, window, cx| {
-                        this.sidebar.close_popups();
-                        this.open_project_worktree_settings(path_worktrees.clone(), window, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
-            items.push(
-                self.render_popup_item(
-                    "proj-menu-rename",
-                    "PencilEdit01Icon",
-                    t.tr("Rename project…", "重命名项目…"),
-                    None,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_rename_project_editor(
-                            path.clone(),
-                            current_name.clone(),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .into_any_element(),
-            );
-        }
-
-        // Persisted session sort section (works for both real projects with handle and No project).
-        if is_scratch || has_handle {
-            let finished_count = self.project_finished_archivable_count(project_key);
-            if ready && finished_count > 0 {
-                let archive_proj = project_key.to_owned();
-                items.push(
-                    self.render_popup_item(
-                        "proj-menu-archive-finished",
-                        "Archive01Icon",
-                        t.tr("Archive finished sessions", "归档已完成会话"),
-                        Some(finished_count.to_string()),
-                        cx.listener(move |this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.archive_finished_sessions_in_project(&archive_proj, window, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-            }
-            if ready {
-                let import_proj = (!is_scratch).then(|| project_key.to_owned());
-                items.push(
-                    self.render_popup_item(
-                        "proj-menu-import-sessions",
-                        "ComputerTerminal01Icon",
-                        t.tr("Import CLI sessions…", "导入 CLI 会话…"),
-                        None,
-                        cx.listener(move |this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.settings
-                                .open_section(crate::settings::SectionId::Storage);
-                            this.navigate(crate::Page::Settings, window, cx);
-                            this.open_migration_cli_sessions(
-                                import_proj.clone(),
-                                is_scratch,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .into_any_element(),
-                );
-            }
-            items.push(menu_divider(t).into_any_element());
-            items.push(
-                div()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("shell-faint"))
-                    .child(t.tr("Sort sessions", "会话排序"))
-                    .into_any_element(),
-            );
-            for (idx, mode) in [
-                LiveSessionSort::Activity,
-                LiveSessionSort::Created,
-                LiveSessionSort::Name,
-                LiveSessionSort::Custom,
-            ]
-            .into_iter()
-            .filter(|&mode| {
-                mode != LiveSessionSort::Custom || current_sort == LiveSessionSort::Custom
-            })
-            .enumerate()
-            {
-                let active = current_sort == mode;
-                let target = if is_scratch {
-                    SortTarget::NoProject
-                } else {
-                    SortTarget::Project(project_key.to_owned())
-                };
-                items.push(
-                    self.render_popup_item(
-                        ("proj-sort-opt", idx),
-                        if active {
-                            "Tick02Icon"
-                        } else {
-                            "ArrowUpDownIcon"
-                        },
-                        session_sort_label(mode, t),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.sidebar.close_popups();
-                            this.set_live_session_sort(target.clone(), mode, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-            }
-        }
-
-        // Group assignment & manual move section (real authorized projects only).
-        if has_handle {
-            items.push(menu_divider(t).into_any_element());
-            items.push(
-                div()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("shell-faint"))
-                    .child(t.tr("Move to group", "移入分组"))
-                    .into_any_element(),
-            );
-            for (idx, group) in meta.groups.iter().enumerate() {
-                let active = current_group.as_deref() == Some(group.id.as_str());
-                let path = project_key.to_owned();
-                let gid = group.id.clone();
-                let name = group.name.clone();
-                items.push(
-                    row()
-                        .id(("proj-group-opt", idx))
-                        .w_full()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("shell-select")))
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sidebar.close_popups();
-                            if !active {
-                                this.move_live_project(&path, None, Some(Some(&gid)), cx);
-                            }
-                        }))
-                        .child(
-                            row()
-                                .size(px(16.))
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(icon(
-                                    if active { "Tick02Icon" } else { "Layers01Icon" },
-                                    14.,
-                                    if active {
-                                        t.c("shell-ink")
-                                    } else {
-                                        t.c("shell-muted")
-                                    },
-                                )),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .into_any_element(),
-                );
-            }
-            if current_group.is_some() {
-                let path = project_key.to_owned();
-                items.push(
-                    self.render_popup_item(
-                        "proj-group-remove",
-                        "Cancel01Icon",
-                        t.tr("Remove from group", "移出分组"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.sidebar.close_popups();
-                            this.move_live_project(&path, None, Some(None), cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-            }
-            let path_for_new = project_key.to_owned();
-            items.push(
-                self.render_popup_item(
-                    "proj-group-new",
-                    "Add01Icon",
-                    t.tr("New group…", "新建分组…"),
-                    None,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_create_group_editor(Some(path_for_new.clone()), window, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
-
-            // Reorder within current manual section for unpinned projects.
-            if self.sidebar.project_sort == ProjectSortMode::Manual
-                && live
-                    .project(project_key)
-                    .is_some_and(|p| p.pinned_at().is_none())
-            {
-                let section = self.folder_order(project_key, false);
-                if let Some(pos) = section.iter().position(|&p| p == project_key) {
-                    if pos > 0 {
-                        let path = project_key.to_owned();
-                        let before = section[pos - 1].to_owned();
-                        let grp = current_group.clone();
-                        items.push(
-                            self.render_popup_item(
-                                "proj-move-up",
-                                "ArrowUp01Icon",
-                                t.tr("Move up", "上移"),
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    this.move_live_project(
-                                        &path,
-                                        Some(&before),
-                                        Some(grp.as_deref()),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    if pos + 1 < section.len() {
-                        let path = project_key.to_owned();
-                        let before = section.get(pos + 2).map(|s| (*s).to_owned());
-                        let grp = current_group;
-                        items.push(
-                            self.render_popup_item(
-                                "proj-move-down",
-                                "ArrowDown01Icon",
-                                t.tr("Move down", "下移"),
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    this.move_live_project(
-                                        &path,
-                                        before.as_deref(),
-                                        Some(grp.as_deref()),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                }
-            }
-
-            // Reorder pinned projects when pinned_projects has >= 2 entries.
-            if ready
-                && live
-                    .project(project_key)
-                    .is_some_and(|p| p.pinned_at().is_some())
-            {
-                let pinned = self.folder_order(project_key, true);
-                if let Some(pos) = pinned.iter().position(|&p| p == project_key) {
-                    if pos > 0 {
-                        let mut up: Vec<String> = pinned.iter().map(|&p| p.to_owned()).collect();
-                        up.swap(pos - 1, pos);
-                        items.push(
-                            self.render_popup_item(
-                                "proj-pin-move-up",
-                                "ArrowUp01Icon",
-                                t.tr("Move pinned up", "置顶上移"),
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    this.set_live_pinned_project_order(&up, cx);
-                                }),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    if pos + 1 < pinned.len() {
-                        let mut down: Vec<String> = pinned.iter().map(|&p| p.to_owned()).collect();
-                        down.swap(pos, pos + 1);
-                        items.push(
-                            self.render_popup_item(
-                                "proj-pin-move-down",
-                                "ArrowDown01Icon",
-                                t.tr("Move pinned down", "置顶下移"),
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    this.set_live_pinned_project_order(&down, cx);
-                                }),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                }
-            }
-
-            if ready {
-                items.push(menu_divider(t).into_any_element());
-                let path_rescan = project_key.to_owned();
-                items.push(
-                    self.render_popup_item(
-                        "proj-menu-rescan",
-                        "RefreshIcon",
-                        t.tr("Rescan repositories", "重新扫描仓库"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.sidebar.close_popups();
-                            this.rescan_live_project(&path_rescan, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-                let path_deep_scan = project_key.to_owned();
-                items.push(
-                    self.render_popup_item(
-                        "proj-menu-deepscan",
-                        "Search01Icon",
-                        t.tr("Deep scan repositories…", "深度扫描仓库…"),
-                        None,
-                        cx.listener(move |this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.open_project_deep_scan(path_deep_scan.clone(), window, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-                let path_archive = project_key.to_owned();
-                items.push(
-                    self.render_popup_item(
-                        "proj-menu-archive",
-                        "Archive01Icon",
-                        t.tr("Archive project", "归档项目"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.sidebar.close_popups();
-                            this.request_archive_live_project(&path_archive, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-                let path_remove = project_key.to_owned();
-                items.push(
-                    self.render_popup_item(
-                        "proj-menu-remove",
-                        "Delete02Icon",
-                        t.tr("Remove project…", "移除项目…"),
-                        None,
-                        cx.listener(move |this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.open_project_remove_confirm(path_remove.clone(), window, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                );
-            }
-        }
-
         items
     }
 }

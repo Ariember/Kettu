@@ -312,6 +312,7 @@ impl Workbench {
         self.open_project_config_inner(project_path, false, false, window, cx);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn open_project_deep_scan(
         &mut self,
         project_path: String,

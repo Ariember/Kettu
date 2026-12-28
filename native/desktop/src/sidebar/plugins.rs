@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use serde_json::{Value, json};
 
-use super::{HoveredItem, Metrics, ROW_RADIUS, SidebarPopup, menu_divider};
+use super::{HoveredItem, Metrics, ROW_RADIUS, SidebarPopup};
 use crate::{
     Page, Workbench,
     actions::Overlay,
@@ -559,7 +559,20 @@ impl Workbench {
         }
         let t = self.theme;
         let mut out: Vec<AnyElement> = Vec::new();
-        out.push(menu_divider(t).into_any_element());
+        out.push(
+            div()
+                .w_full()
+                .px(px(8.))
+                .my(px(5.))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.))
+                        .bg(t.c("border-subtle"))
+                        .opacity(0.7),
+                )
+                .into_any_element(),
+        );
 
         let expanded = self.sidebar.plugins.project_menu_expanded;
         if items.len() <= INLINE_MENU_FITS || expanded {
@@ -580,10 +593,10 @@ impl Workbench {
                 .aria_label(more_label)
                 .aria_expanded(false)
                 .w_full()
-                .h(px(30.))
+                .h(px((30. * t.ui_scale()).round().max(24.)))
                 .px(px(8.))
-                .gap(px(8.))
-                .rounded(px(7.))
+                .gap(px(10.))
+                .rounded(px(8.))
                 .cursor_pointer()
                 .focusable()
                 .tab_stop(true)
@@ -598,18 +611,18 @@ impl Workbench {
                         .size(px(16.))
                         .justify_center()
                         .flex_shrink_0()
-                        .child(icon("PuzzleIcon", 15., t.c("shell-muted"))),
+                        .child(icon("PuzzleIcon", 16., t.c("shell-muted"))),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(more_label))
                 .child(
                     div()
                         .ml_auto()
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .text_color(t.c("shell-faint"))
                         .child(count_text),
                 )
-                .child(icon("ArrowRight01Icon", 12., t.c("shell-faint")))
+                .child(icon("ArrowRight01Icon", 13.5, t.c("shell-faint")))
                 .into_any_element(),
         );
         out
@@ -638,10 +651,10 @@ impl Workbench {
             .role(Role::Button)
             .aria_label(title.clone())
             .w_full()
-            .h(px(30.))
+            .h(px((30. * t.ui_scale()).round().max(24.)))
             .px(px(8.))
-            .gap(px(8.))
-            .rounded(px(7.))
+            .gap(px(10.))
+            .rounded(px(8.))
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
@@ -660,7 +673,7 @@ impl Workbench {
                     .size(px(16.))
                     .justify_center()
                     .flex_shrink_0()
-                    .child(icon(glyph, 15., t.c("shell-muted"))),
+                    .child(icon(glyph, 16., t.c("shell-muted"))),
             )
             .child(div().flex_1().min_w_0().truncate().child(title))
             .child(

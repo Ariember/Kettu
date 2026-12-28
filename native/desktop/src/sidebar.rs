@@ -11,6 +11,7 @@ mod peek;
 mod pin;
 pub(crate) mod plan_ring;
 pub(crate) mod plugins;
+mod project_menu;
 pub(crate) mod projects;
 mod projects_menu;
 pub(crate) mod reorder;
@@ -234,10 +235,7 @@ enum SidebarPopup {
         group_id: String,
         pos: Point<Pixels>,
     },
-    Project {
-        project: String,
-        pos: Point<Pixels>,
-    },
+    Project(project_menu::Menu),
     Reminder {
         session_index: usize,
         pos: Point<Pixels>,
@@ -590,7 +588,7 @@ impl SidebarState {
             Some(
                 SidebarPopup::Projects(_)
                     | SidebarPopup::Pin(_)
-                    | SidebarPopup::Project { .. }
+                    | SidebarPopup::Project(_)
                     | SidebarPopup::ProjectGroup { .. }
                     | SidebarPopup::PinnedSort { .. }
                     | SidebarPopup::Reminder { .. }
@@ -2890,7 +2888,10 @@ impl Workbench {
         let open = !self.sidebar.collapsed_projects.contains(project_key);
         let hovered =
             matches!(&self.sidebar.hovered, Some(HoveredItem::Project(p)) if p == project_key);
-        let menu_open = matches!(&self.sidebar.popup, Some(SidebarPopup::Project { project, .. }) if project == project_key);
+        let menu_open = matches!(
+            &self.sidebar.popup,
+            Some(SidebarPopup::Project(menu)) if menu.project == project_key
+        );
         let show_tools = hovered || menu_open || m.compact_tools;
         let saving_pin = self
             .live
@@ -2926,100 +2927,134 @@ impl Workbench {
 
         let drag_target_ix = drag.as_ref().map(|_| *child_ix);
         let button_id = format!("folder-btn:{project_key}");
-        scroller = scroller.child(
-            row()
-                .id(SharedString::from(format!("folder-row:{project_key}")))
-                .w_full()
-                .h(m.row_h)
-                .mt(m.nav_gap)
-                .px(m.row_pad)
-                .rounded(px(crate::settings::themes::radius("sidebar-item-radius", ROW_RADIUS)))
-                .flex_shrink_0()
-                .text_color(row_fg)
-                .when(menu_open, |el| el.bg(t.c("shell-hover")))
-                .when(hovered && !menu_open, |el| el.child(self.sidebar.hover_fill.target()))
-                .on_hover(cx.listener(move |this, &hov, _, cx| {
-                    this.set_hovered(HoveredItem::Project(p_hov.clone()), hov, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.sidebar.popup = Some(SidebarPopup::Project {
-                            project: p_ctx.clone(),
-                            pos: ev.position,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    crate::ui::test_target(row(), &button_id)
-                        .id(SharedString::from(button_id))
-                        .role(Role::Button)
-                        .aria_label(display_name.clone())
-                        .aria_expanded(open)
-                        .when_some(drag, |button, drag| folder_reorder::draggable(button, drag, cx))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .gap(m.snap(8.0))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sidebar.close_popups();
-                            this.sidebar.toggle_project_collapsed(&p_click);
+        scroller =
+            scroller.child(
+                row()
+                    .id(SharedString::from(format!("folder-row:{project_key}")))
+                    .w_full()
+                    .h(m.row_h)
+                    .mt(m.nav_gap)
+                    .px(m.row_pad)
+                    .rounded(px(crate::settings::themes::radius(
+                        "sidebar-item-radius",
+                        ROW_RADIUS,
+                    )))
+                    .flex_shrink_0()
+                    .text_color(row_fg)
+                    .when(menu_open, |el| el.bg(t.c("shell-hover")))
+                    .when(hovered && !menu_open, |el| {
+                        el.child(self.sidebar.hover_fill.target())
+                    })
+                    .on_hover(cx.listener(move |this, &hov, _, cx| {
+                        this.set_hovered(HoveredItem::Project(p_hov.clone()), hov, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.close_sidebar_popups(cx);
+                            this.sidebar.popup = Some(SidebarPopup::Project(
+                                project_menu::Menu::from_point(p_ctx.clone(), ev.position),
+                            ));
                             cx.notify();
-                        }))
-                        .child(if is_scratch {
-                            row()
-                                .size(px(16.))
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(icon("NoProjectMark", 16., row_fg))
-                                .into_any_element()
-                        } else if let Some(custom) =
-                            self.render_live_custom_project_icon(project_key, 15., row_fg)
-                        {
-                            row()
-                                .size(px(16.))
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(custom)
-                                .into_any_element()
-                        } else {
-                            render_project_folder_mark(t).into_any_element()
-                        })
-                        .child(div().min_w_0().truncate().child(display_name))
-                        .children(folder.live_project.and_then(|project| self.render_project_folder_status_badge(project)))
-                        .when(saving_pin, |el| {
-                            el.child(div().flex_shrink_0().text_color(t.c("shell-faint"))
-                                .child(t.tr("Saving…", "保存中…")))
-                        })
-                        .when(!open || show_tools, |el| {
-                            el.child(div().ml(px(-4.)).flex_shrink_0().child(crate::ui::chevron(
-                                SharedString::from(format!("folder-chev:{project_key}")),
-                                open,
-                                12.5,
-                                t.c("shell-faint"),
-                                t,
-                            )))
-                        })
-                        .map(|button| self.sidebar.row_focus.row(button, FocusRow::Project(project_key.to_owned()), false, cx)),
-                )
-                .when(m.compact_tools && !open && !stats.is_empty(), |el| {
-                    el.child(self.render_collapsed_stats_indicator(
-                        SharedString::from(format!("folder-dots:{project_key}")),
-                        stats,
-                    ))
-                })
-                .when(show_tools, |el| {
-                    el.child(
+                        }),
+                    )
+                    .child(
+                        crate::ui::test_target(row(), &button_id)
+                            .id(SharedString::from(button_id))
+                            .role(Role::Button)
+                            .aria_label(display_name.clone())
+                            .aria_expanded(open)
+                            .when_some(drag, |button, drag| {
+                                folder_reorder::draggable(button, drag, cx)
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap(m.snap(8.0))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sidebar.close_popups();
+                                this.sidebar.toggle_project_collapsed(&p_click);
+                                cx.notify();
+                            }))
+                            .child(if is_scratch {
+                                row()
+                                    .size(px(16.))
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon("NoProjectMark", 16., row_fg))
+                                    .into_any_element()
+                            } else if let Some(custom) =
+                                self.render_live_custom_project_icon(project_key, 15., row_fg)
+                            {
+                                row()
+                                    .size(px(16.))
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(custom)
+                                    .into_any_element()
+                            } else {
+                                render_project_folder_mark(t).into_any_element()
+                            })
+                            .child(div().min_w_0().truncate().child(display_name))
+                            .children(folder.live_project.and_then(|project| {
+                                self.render_project_folder_status_badge(project)
+                            }))
+                            .when(saving_pin, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(t.c("shell-faint"))
+                                        .child(t.tr("Saving…", "保存中…")),
+                                )
+                            })
+                            .when(!open || show_tools, |el| {
+                                el.child(div().ml(px(-4.)).flex_shrink_0().child(
+                                    crate::ui::chevron(
+                                        SharedString::from(format!("folder-chev:{project_key}")),
+                                        open,
+                                        12.5,
+                                        t.c("shell-faint"),
+                                        t,
+                                    ),
+                                ))
+                            })
+                            .map(|button| {
+                                self.sidebar.row_focus.row(
+                                    button,
+                                    FocusRow::Project(project_key.to_owned()),
+                                    false,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .when(m.compact_tools && !open && !stats.is_empty(), |el| {
+                        el.child(self.render_collapsed_stats_indicator(
+                            SharedString::from(format!("folder-dots:{project_key}")),
+                            stats,
+                        ))
+                    })
+                    .when(show_tools, |el| {
+                        let more_anchor = Rc::new(Cell::new(gpui::Bounds::default()));
+                        let more_trigger = more_anchor.clone();
+                        #[cfg(feature = "visual-tests")]
+                        let more_target_id = format!("folder-more:{project_key}");
+                        el.child(
                         row()
                             .ml_auto()
                             .mr(m.snap(-2.))
                             .gap(px(2.))
                             .flex_shrink_0()
+                            .on_children_prepainted(move |bounds, _, _| {
+                                if let Some(&rect) = bounds.first() {
+                                    more_trigger.set(rect);
+                                    #[cfg(feature = "visual-tests")]
+                                    crate::visual_tests::record_target(&more_target_id, rect);
+                                }
+                            })
                             .child(
                                 icon_btn(
                                     SharedString::from(format!("folder-more:{project_key}")),
@@ -3033,20 +3068,22 @@ impl Workbench {
                                     t,
                                 )
                                 .tab_stop(false)
+                                .aria_expanded(menu_open)
                                 .when(menu_open, |b| b.bg(chip))
-                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     let same = matches!(
                                         &this.sidebar.popup,
-                                        Some(SidebarPopup::Project { project, .. }) if project == &p_more
+                                        Some(SidebarPopup::Project(menu)) if menu.project == p_more
                                     );
-                                    this.sidebar.popup = if same {
-                                        None
-                                    } else {
-                                        Some(SidebarPopup::Project {
-                                            project: p_more.clone(),
-                                            pos: ev.position(),
-                                        })
-                                    };
+                                    this.close_sidebar_popups(cx);
+                                    if !same {
+                                        this.sidebar.popup = Some(SidebarPopup::Project(
+                                            project_menu::Menu::from_button(
+                                                p_more.clone(),
+                                                more_anchor.get(),
+                                            ),
+                                        ));
+                                    }
                                     cx.notify();
                                 })),
                             )
@@ -3075,17 +3112,22 @@ impl Workbench {
                                 })),
                             ),
                     )
-                })
-                .when(!show_tools, |el| {
-                    el.child(row().min_w(m.sec_h * 2. + px(2.)).mr(m.snap(-2.)).flex_shrink_0()
-                        .when(!open && !stats.is_empty(), |end| {
-                            end.child(self.render_collapsed_stats_indicator(
-                                SharedString::from(format!("folder-dots:{project_key}")),
-                                stats,
-                            ))
-                        }))
-                }),
-        );
+                    })
+                    .when(!show_tools, |el| {
+                        el.child(
+                            row()
+                                .min_w(m.sec_h * 2. + px(2.))
+                                .mr(m.snap(-2.))
+                                .flex_shrink_0()
+                                .when(!open && !stats.is_empty(), |end| {
+                                    end.child(self.render_collapsed_stats_indicator(
+                                        SharedString::from(format!("folder-dots:{project_key}")),
+                                        stats,
+                                    ))
+                                }),
+                        )
+                    }),
+            );
         *child_ix += 1;
 
         scroller = self.append_project_rename_editor_if_active(scroller, project_key, child_ix, cx);
@@ -5181,146 +5223,7 @@ impl Workbench {
                     card_shell("popup-project-group-menu", 210.0, cx)
                         .children(self.render_group_popup_items(&group_id, cx)),
                 ),
-            SidebarPopup::Project { project, pos } => {
-                let is_scratch = project.trim().is_empty();
-                let pin = self.render_project_pin(&project, cx);
-                let live_extras = self.render_live_project_menu_extras(&project, cx);
-                let plugin_items = self.render_project_plugin_menu_items(&project, cx);
-                let by_title = self.sidebar.title_sorted_projects.contains(&project);
-                let demo_finished_count = if self.live.is_none() {
-                    self.project_finished_archivable_count(&project)
-                } else {
-                    0
-                };
-                let has_unread = self.sessions.iter().any(|s| {
-                    s.session_available() && !s.is_draft() && s.project == project && s.unread
-                });
-                let (p_files, p_git, p_terminal) =
-                    (project.clone(), project.clone(), project.clone());
-                let (p_new, p_sort, p_arch, p_read) =
-                    (project.clone(), project.clone(), project.clone(), project);
-
-                anchored()
-                    .position(pos)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        card_shell("popup-project-menu", 224.0, cx)
-                            .max_h(px(460.))
-                            .overflow_y_scroll()
-                            .child(self.render_popup_item(
-                                "proj-menu-new",
-                                "PencilEdit02Icon",
-                                t.tr("New session", "新建会话"),
-                                None,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.sidebar.close_popups();
-                                    let arg = (!p_new.trim().is_empty()).then(|| p_new.clone());
-                                    this.remember_live_project(arg.clone(), cx);
-                                    this.new_session(arg, window, cx);
-                                }),
-                            ))
-                            .children(pin)
-                            .when(self.live.is_none(), |el| {
-                                el.child(self.render_popup_item(
-                                    "proj-menu-sort",
-                                    "ArrowUpDownIcon",
-                                    if by_title {
-                                        t.tr("Sort by recent activity", "按最近活跃排序")
-                                    } else {
-                                        t.tr("Sort by name", "按名称排序")
-                                    },
-                                    None,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.sidebar.reorder.local_custom_projects.remove(&p_sort);
-                                        if !this.sidebar.title_sorted_projects.remove(&p_sort) {
-                                            this.sidebar
-                                                .title_sorted_projects
-                                                .insert(p_sort.clone());
-                                        }
-                                        this.sidebar.close_popups();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .when(
-                                    demo_finished_count > 0,
-                                    |el| {
-                                        el.child(self.render_popup_item(
-                                            "proj-menu-archive-finished",
-                                            "Archive01Icon",
-                                            t.tr("Archive finished sessions", "归档已完成会话"),
-                                            Some(demo_finished_count.to_string()),
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.sidebar.close_popups();
-                                                this.archive_finished_sessions_in_project(
-                                                    &p_arch, window, cx,
-                                                );
-                                            }),
-                                        ))
-                                    },
-                                )
-                            })
-                            .children(live_extras)
-                            .when(!is_scratch, |el| {
-                                el.child(menu_divider(t))
-                                    .child(self.render_popup_item(
-                                        "proj-menu-files",
-                                        "Folder01Icon",
-                                        t.tr("Open Files", "打开文件面板"),
-                                        None,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_project_pane(
-                                                &p_files,
-                                                Pane::Files,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    ))
-                                    .child(self.render_popup_item(
-                                        "proj-menu-git",
-                                        "GitBranchIcon",
-                                        t.tr("Open Git", "打开 Git 面板"),
-                                        None,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_project_pane(&p_git, Pane::Git, window, cx)
-                                        }),
-                                    ))
-                                    .child(self.render_popup_item(
-                                        "proj-menu-term",
-                                        "ComputerTerminal01Icon",
-                                        t.tr("Open in terminal", "在终端中打开"),
-                                        None,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_project_pane(
-                                                &p_terminal,
-                                                Pane::Terminal,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    ))
-                            })
-                            .when(has_unread, |el| {
-                                el.child(menu_divider(t)).child(self.render_popup_item(
-                                    "proj-menu-read",
-                                    "Tick02Icon",
-                                    t.tr("Mark all read", "全部标为已读"),
-                                    None,
-                                    cx.listener(move |this, _, _, cx| {
-                                        for s in &mut this.sessions {
-                                            if s.session_available() && s.project == p_read {
-                                                s.unread = false;
-                                            }
-                                        }
-                                        this.sidebar.close_popups();
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .children(plugin_items),
-                    )
-            }
+            SidebarPopup::Project(menu) => self.render_project_menu(menu, cx),
             SidebarPopup::Reminder { session_index, pos } => {
                 let sess = self.sessions.get(session_index)?;
                 let session_key = sess.live.session_key().map(str::to_owned)?;
@@ -5481,63 +5384,6 @@ impl Workbench {
         self.live.as_ref().map_or_else(
             || self.sidebar.is_project_pinned(path),
             |live| live.project(path).is_some_and(|p| p.pinned_at().is_some()),
-        )
-    }
-
-    fn render_project_pin(&self, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if path.trim().is_empty() {
-            return None;
-        }
-        let t = self.theme;
-        let target = if let Some(live) = &self.live {
-            let pending = live.project_pin_pending(path);
-            if pending || !self.services_ready() {
-                if !live.project(path)?.supports_pin() {
-                    return None;
-                }
-                let label = if pending {
-                    t.tr("Saving pin…", "正在保存置顶状态…")
-                } else {
-                    t.tr("Connect to pin projects", "连接后可更改项目置顶")
-                };
-                return Some(
-                    row()
-                        .id("proj-menu-pin")
-                        .w_full()
-                        .h(px(30.))
-                        .px(px(8.))
-                        .text_color(t.c("shell-faint"))
-                        .child(label)
-                        .into_any_element(),
-                );
-            }
-            Some(live.project_pin_target(path)?)
-        } else {
-            None
-        };
-        let is_pinned = self.project_is_pinned(path);
-        let project = path.to_owned();
-        Some(
-            self.render_popup_item(
-                "proj-menu-pin",
-                if is_pinned { "PinOffIcon" } else { "PinIcon" },
-                if is_pinned {
-                    t.tr("Unpin project", "取消置顶项目")
-                } else {
-                    t.tr("Pin project", "置顶项目")
-                },
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    this.sidebar.close_popups();
-                    if let Some(target) = &target {
-                        this.change_project_pin(target, cx);
-                    } else if this.live.is_none() {
-                        this.sidebar.toggle_project_pinned(&project);
-                    }
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
         )
     }
 
