@@ -716,6 +716,62 @@ fn running_model_picker_sends_the_clicked_effort_for_the_open_session() {
 }
 
 #[test]
+fn model_picker_effort_and_fast_mode_labels_align_across_ui_sizes() {
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        for ui in [13_f32, 16_f32] {
+            let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+            let requests = connect_session_fixture(&mut h);
+            h.update(|app, _, cx| {
+                app.settings.ui_size = ui as u8;
+                app.theme.ui = ui;
+                app.theme.install(&app.settings, cx);
+                app.sessions[0].live.agent_id = "codex".into();
+                cx.notify();
+            });
+            h.draw();
+            let trigger = bounds("composer-model-btn").unwrap().center();
+            h.window.simulate_mouse_move(trigger);
+            h.window.simulate_click(trigger, MouseButton::Left);
+            h.draw();
+            let (load, list) = next_option_request(&requests);
+            assert_eq!(list["action"], "list");
+            h.update(|app, window, cx| {
+                app.receive_options(
+                    0,
+                    load,
+                    Ok(json!({"revision":"live","groups":[
+                        {"kind":"model","disabled":false,"choices":[
+                            {"name":"Codex","selected":true,"pending":false}
+                        ]},
+                        {"kind":"effort","disabled":false,"choices":[
+                            {"name":"High","selected":false,"pending":false},
+                            {"name":"Xhigh","selected":true,"pending":false}
+                        ]},
+                        {"kind":"speed","toggle":false,"disabled":false,"choices":[
+                            {"name":"Standard","selected":true,"pending":false},
+                            {"name":"Fast","selected":false,"pending":false}
+                        ]}
+                    ]})),
+                    window,
+                    cx,
+                );
+            });
+            h.draw();
+            let effort = bounds("live-effort-label").unwrap();
+            let speed = bounds("live-speed-label").unwrap();
+            assert!((effort.left() - speed.left()).abs() <= px(0.5));
+            assert!((effort.size.height - speed.size.height).abs() <= px(0.5));
+            assert!(
+                bounds("live-effort-row").unwrap().bottom()
+                    <= bounds("live-speed-toggle").unwrap().top() + px(1.)
+            );
+        }
+    }
+}
+
+#[test]
 fn collaboration_picker_changes_only_the_draft_option_and_keeps_focus() {
     use crate::host::live::options::Collaboration;
     use serde_json::json;

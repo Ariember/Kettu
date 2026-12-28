@@ -318,7 +318,7 @@ fn model_row(
                                     .bg(t.c("control-on-tint"))
                                     .text_size(px(10.5))
                                     .line_height(px(16.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(crate::ui::ui_medium(t))
                                     .text_color(t.c("control-on"))
                                     .child(t.tr("Queued", "待切换")),
                             )
@@ -1104,7 +1104,7 @@ impl Workbench {
                         div()
                             .flex_shrink_0()
                             .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(crate::ui::text_medium(tag))
                             .text_color(color)
                             .child(tag.clone()),
                     )
@@ -1220,7 +1220,7 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(crate::ui::ui_medium(t))
                             .text_color(t.c("text-secondary"))
                             .text_center()
                             .child(t.tr("Using the host default model", "使用主机默认模型")),
@@ -1747,7 +1747,7 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(t.ui))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(crate::ui::text_medium(display))
                                     .text_color(t.c("text-primary"))
                                     .child(display.to_owned()),
                             )
@@ -1831,7 +1831,7 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(t.ui))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(crate::ui::text_medium(&choice.name))
                                     .text_color(t.c("text-primary"))
                                     .child(choice.name.clone()),
                             )
@@ -1906,7 +1906,7 @@ impl Workbench {
             .child(
                 div()
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::text_medium(model))
                     .text_color(t.c("text-primary"))
                     .text_center()
                     .child(model.to_owned()),
@@ -1963,7 +1963,7 @@ impl Workbench {
                     .bg(t.c("primary-from"))
                     .text_color(t.c("primary-foreground"))
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::ui_medium(t))
                     .role(gpui::Role::Button)
                     .aria_label(action_label)
                     .focusable()
@@ -2009,7 +2009,7 @@ impl Workbench {
                     .bg(t.c("bg-selected"))
                     .text_color(t.c("text-primary"))
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::ui_medium(t))
                     .role(gpui::Role::Button)
                     .aria_label(settings_label)
                     .focusable()
@@ -2045,7 +2045,7 @@ impl Workbench {
             .child(
                 div()
                     .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::ui_medium(t))
                     .text_color(t.c("text-primary"))
                     .text_center()
                     .whitespace_normal()
@@ -2148,7 +2148,7 @@ impl Workbench {
                                     .rounded(px(5.))
                                     .bg(t.c("bg-selected"))
                                     .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(crate::ui::ui_medium(t))
                                     .text_color(t.c("text-primary"))
                                     .role(gpui::Role::Button)
                                     .aria_label(retry)
@@ -2393,20 +2393,22 @@ impl Workbench {
                         },
                     )),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(t.ui))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if ultra {
+            .child({
+                let text = crate::settings::setting_row_label(
+                    t,
+                    label,
+                    if ultra {
                         t.c("composer-ultra-text")
                     } else {
                         t.c("text-primary")
-                    })
-                    .child(label),
-            )
+                    },
+                );
+                if group.kind == Kind::Speed {
+                    crate::ui::test_target(text, "live-speed-label")
+                } else {
+                    text
+                }
+            })
             .child(
                 row()
                     .w(px(26.))
@@ -2524,7 +2526,7 @@ impl Workbench {
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(crate::ui::text_medium(&choice.name))
                             .text_color(fg)
                             .child(choice.name.clone()),
                     )

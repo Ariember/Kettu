@@ -3,7 +3,7 @@ use super::*;
 use crate::settings::{EffortLevel, EffortStyle};
 use crate::ui::motion::{Fill, GlideFill, PICKER_EASE, Tween};
 use gpui::{
-    Animation, AnimationExt, Empty, KeyDownEvent, PathBuilder, canvas, linear_color_stop,
+    Animation, AnimationExt, Empty, Hsla, KeyDownEvent, PathBuilder, canvas, linear_color_stop,
     linear_gradient, point, relative,
 };
 use std::{
@@ -274,6 +274,17 @@ impl RenderOnce for Dial {
     }
 }
 
+pub(crate) fn setting_row_label(t: Theme, label: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(px(t.ui))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(color)
+        .child(label)
+}
+
 pub(crate) fn effort_control(
     t: Theme,
     style: EffortStyle,
@@ -300,13 +311,7 @@ pub(crate) fn effort_control(
         t.c("effort-accent")
     };
     let morph = style == EffortStyle::Dial;
-    let title = div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_size(px(13.))
-        .text_color(t.c("composer-ink"))
-        .child(label);
+    let title = setting_row_label(t, label, t.c("text-primary"));
     let mut group = crate::ui::test_target(col(), id)
         .id(id)
         .aria_label(label)
@@ -368,7 +373,7 @@ pub(crate) fn effort_control(
             .rounded(px(5.))
             .text_size(px(if morph { 11.5 } else { 12. }))
             .text_color(color)
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(crate::ui::text_medium(name))
             .when(checked, |el| {
                 el.child(thumb.target())
                     .when(style == EffortStyle::Vernier, |el| {
@@ -421,18 +426,22 @@ pub(crate) fn effort_control(
         track = track.child(button);
     }
     if morph {
-        let line = row()
-            .gap(px(8.))
-            .h(px(24.))
-            .child(row().w(px(20.)).justify_center().child(icon(
-                "BulbIcon",
-                16.,
-                t.c(if expanded {
-                    "composer-ink"
-                } else {
-                    "composer-muted"
-                }),
-            )));
+        let line = row().gap(px(10.)).h(px(24.)).child(
+            row()
+                .w(px(20.))
+                .h(px(20.))
+                .flex_shrink_0()
+                .justify_center()
+                .child(icon(
+                    "BulbIcon",
+                    16.,
+                    t.c(if expanded {
+                        "text-primary"
+                    } else {
+                        "icon-default"
+                    }),
+                )),
+        );
         let compact = row()
             .id("effort-compact")
             .h(px(24.))
@@ -452,9 +461,15 @@ pub(crate) fn effort_control(
             .child(
                 div()
                     .text_size(px(12.))
+                    .font_weight(crate::ui::text_medium(level))
                     .text_color(t.c("composer-text"))
                     .child(level.to_owned()),
             );
+        let title = if id == "live-effort-row" {
+            crate::ui::test_target(title, "live-effort-label")
+        } else {
+            title
+        };
         return group.child(line.child(Dial {
             expanded,
             title,
@@ -464,11 +479,11 @@ pub(crate) fn effort_control(
         }));
     }
     let mut head = row()
-        .h(px(17.))
+        .min_h(px(17.))
         .gap(px(6.))
         .text_color(accent)
         .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(crate::ui::ui_medium(t))
         .child(title);
     match style {
         EffortStyle::Vernier => {
@@ -753,8 +768,8 @@ fn scene(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     row()
                         .gap(px(4.))
                         .line_height(px(18.))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(t.ui))
+                        .font_weight(crate::ui::text_medium(model))
                         .text_color(t.c("composer-strong"))
                         .child(model)
                         .child(icon("Tick02Icon", 12., t.c("control-on"))),
@@ -806,8 +821,6 @@ fn scene(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .px(px(8.))
         .gap(px(10.))
         .rounded(px(6.))
-        .text_size(px(13.))
-        .text_color(t.c("composer-ink"))
         .cursor_pointer()
         .focusable()
         .tab_stop(true)
@@ -817,16 +830,23 @@ fn scene(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             this.settings.appearance.preview_fast = !this.settings.appearance.preview_fast;
             cx.notify();
         }))
-        .child(row().w(px(20.)).justify_center().child(icon(
-            "FlashIcon",
-            15.,
-            if fast {
-                t.c("control-on")
-            } else {
-                t.c("composer-muted")
-            },
-        )))
-        .child(div().flex_1().min_w_0().truncate().child(fast_label))
+        .child(
+            row()
+                .w(px(20.))
+                .h(px(20.))
+                .flex_shrink_0()
+                .justify_center()
+                .child(icon(
+                    "FlashIcon",
+                    16.,
+                    if fast {
+                        t.c("control-on")
+                    } else {
+                        t.c("icon-default")
+                    },
+                )),
+        )
+        .child(setting_row_label(t, fast_label, t.c("text-primary")))
         .child(
             row()
                 .w(px(26.))
@@ -888,7 +908,7 @@ fn scene(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(icon("SparklesIcon", 14., t.c("control-on")))
         .child(
             div()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(crate::ui::text_medium(model))
                 .text_size(px(12.5))
                 .child(model),
         )
@@ -922,7 +942,7 @@ fn scene(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     .bg(t.c("shell-card"))
                     .line_height(px(15.))
                     .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(crate::ui::ui_medium(t))
                     .text_color(t.c("shell-muted"))
                     .child(t.setting("appearance.effortStyle.previewBadge")),
             ),
@@ -1061,5 +1081,23 @@ mod tests {
             ["Low", "Medium", "High", "Max"]
         );
         assert_eq!(preview_effort_levels(zh, true), ["低", "中", "高", "最高"]);
+    }
+
+    #[test]
+    fn setting_row_label_follows_ui_size_with_normal_weight() {
+        for ui in [12., 13., 15., 16.] {
+            let t = Theme {
+                dark: false,
+                zh: true,
+                ui,
+                prose: 14.,
+                reduce_motion: false,
+                reduce_transparency: false,
+            };
+            let mut label = setting_row_label(t, "思考强度", t.c("text-primary"));
+            let text = &label.style().text;
+            assert_eq!(text.font_size, Some(gpui::AbsoluteLength::Pixels(px(ui))));
+            assert_eq!(text.font_weight, Some(FontWeight::NORMAL));
+        }
     }
 }

@@ -24,7 +24,7 @@ use crate::{
     Workbench,
     ui::{Theme, col, icon, row},
 };
-pub(crate) use effort::{EffortOptions, effort_control, effort_glow};
+pub(crate) use effort::{EffortOptions, effort_control, effort_glow, setting_row_label};
 pub(crate) use icons::{AppIcon, TrayStyle, render_icon};
 pub(crate) use layout::{SidebarPage, Toolbar, ToolbarItem};
 

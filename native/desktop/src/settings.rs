@@ -38,7 +38,7 @@ use crate::{
 pub(crate) use appearance::themes;
 pub(crate) use appearance::{
     AppIcon, EffortOptions, SidebarPage, Toolbar, ToolbarItem, TrayStyle, effort_control,
-    effort_glow,
+    effort_glow, setting_row_label,
 };
 pub(crate) use bots::BotPolicy;
 use catalog::{
