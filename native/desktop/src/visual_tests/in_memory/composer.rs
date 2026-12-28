@@ -223,6 +223,115 @@ fn connect_session_fixture(h: &mut Harness) -> async_channel::Receiver<super::ho
 }
 
 #[test]
+fn ctrl_enter_sends_the_draft_then_one_queued_message_per_press() {
+    use super::host::Request;
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let requests = connect_session_fixture(&mut h);
+        let next = || {
+            std::iter::from_fn(|| requests.try_recv().ok())
+                .map(|line| line.request)
+                .find(|request| match request {
+                    Request::Service { service, .. } => *service == "queueundo",
+                    Request::Queue { .. } | Request::SendNow { .. } | Request::Prompt { .. } => {
+                        true
+                    }
+                    _ => false,
+                })
+        };
+        let reply = |h: &mut Harness, token, data| {
+            h.update(|app, window, cx| app.receive_queueundo(0, token, Ok(data), window, cx));
+            h.draw();
+        };
+        let enter = |is_held| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-enter").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        };
+        h.update(|app, window, cx| {
+            let session = &mut app.sessions[0];
+            session.running = true;
+            session.live.agent_id = "codex".into();
+            session.host_info.status = Some(crate::host::live::Status::Running);
+            session.queue.items = ["first", "second"]
+                .map(|entry| crate::queue::Item {
+                    entry: entry.into(),
+                    text: entry.into(),
+                    editable: true,
+                })
+                .into();
+            app.settings.send_with_enter = true;
+            app.settings.queue_while_running = true;
+            app.composer.set_value("Draft".into(), window, cx);
+            app.composer.focus(window, cx);
+            cx.notify();
+        });
+        h.draw();
+        for entry in ["first", "second"] {
+            let Some(Request::Service { token, data, .. }) = next() else {
+                panic!("expected queue capabilities");
+            };
+            assert_eq!(data["action"], "capabilities");
+            reply(
+                &mut h,
+                token,
+                json!({
+                    "kind":"capabilities", "agentId":"codex", "steering":true,
+                    "canInterruptOrSteer":true, "activeRunning":true, "firstSendableEntry":entry
+                }),
+            );
+            if entry == "first" {
+                h.window.simulate_event(enter(false));
+                h.draw();
+                let Some(Request::Queue { text, now, token }) = next() else {
+                    panic!("expected the draft");
+                };
+                assert!(now);
+                assert_eq!(text.text, "Draft");
+                h.update(|app, _, cx| {
+                    assert!(app.composer.value(cx).is_empty());
+                    app.sessions[0].queue.accept(token, None);
+                });
+            } else {
+                h.update(|app, window, cx| {
+                    app.sessions[0].draft = "Saved before switching sessions".into();
+                    app.composer.set_value("Keep for later".into(), window, cx);
+                    app.stash_shortcut(window, cx);
+                });
+                h.draw();
+            }
+            h.window.simulate_event(enter(true));
+            h.draw();
+            assert!(next().is_none());
+            h.window.simulate_event(enter(false));
+            h.draw();
+            let Some(Request::Service { token, data, .. }) = next() else {
+                panic!("expected the first queued message");
+            };
+            assert_eq!(
+                data,
+                json!({"action":"sendFirst", "expectedEntry":entry, "mode":"steer"})
+            );
+            assert!(next().is_none());
+            reply(&mut h, token, json!({"kind":"steered", "entry":entry}));
+            h.update(|app, _, _| assert_eq!(app.sessions[0].queue.items.remove(0).entry, entry));
+            reply(&mut h, 0, json!({"kind":"capabilitiesChanged"}));
+        }
+        h.window.simulate_event(enter(false));
+        h.draw();
+        assert!(next().is_none());
+        h.read(|app, _| {
+            assert_eq!(
+                app.sessions[0].stash.manual_plain_texts(),
+                ["Keep for later"]
+            )
+        });
+    }
+}
+
+#[test]
 fn dropping_mixed_attachments_keeps_large_video_and_allows_individual_removal() {
     use std::fs;
 

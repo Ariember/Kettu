@@ -231,11 +231,13 @@ impl Stash {
     }
 
     pub(crate) fn has_unsent_draft(&self) -> bool {
-        self.items.iter().any(|prompt| !prompt.empty())
-            || self
-                .interrupted
-                .as_ref()
-                .is_some_and(|prompt| !prompt.empty())
+        self.items.iter().any(|prompt| !prompt.empty()) || self.has_pending_restore()
+    }
+
+    pub(crate) fn has_pending_restore(&self) -> bool {
+        self.interrupted
+            .as_ref()
+            .is_some_and(|prompt| !prompt.empty())
             || self
                 .deferred_return
                 .as_deref()
@@ -820,6 +822,7 @@ mod tests {
 
         s.items.push(draft("stashed"));
         assert!(s.has_unsent_draft());
+        assert!(!s.has_pending_restore());
         s.items.clear();
 
         let mut attachment_only = Prompt::default();
@@ -832,10 +835,12 @@ mod tests {
         });
         s.interrupted = Some(attachment_only);
         assert!(s.has_unsent_draft());
+        assert!(s.has_pending_restore());
         s.interrupted = None;
 
         s.deferred_return = Some("returned".into());
         assert!(s.has_unsent_draft());
+        assert!(s.has_pending_restore());
     }
 
     #[test]

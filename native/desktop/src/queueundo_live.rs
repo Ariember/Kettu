@@ -1201,8 +1201,9 @@ impl Workbench {
             || session.messages.iter().any(crate::Message::pending)
             || !session.queue.pending.is_empty()
             || !session.queue.editing.is_empty()
-            || !session.draft.is_empty()
-            || session.stash.has_unsent_draft()
+            // The active editor was checked by the caller. Its saved copy
+            // can be stale, and stashed prompts are separate from the editor.
+            || session.stash.has_pending_restore()
         {
             return false;
         }

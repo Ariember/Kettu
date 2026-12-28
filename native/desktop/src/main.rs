@@ -679,8 +679,8 @@ impl Workbench {
 
 fn init_components(cx: &mut App) {
     gpui_component::init(cx);
-    // While a review owns an empty composer, let raw key events
-    // (including the OS repeat flag) reach the workbench first.
+    // Textarea submit actions run before raw key events. Empty composers
+    // need the raw event (including OS repeat) for reviews and queue sends.
     let confirm = if cx.platform_info().is_mac() {
         "cmd-enter"
     } else {
@@ -691,6 +691,11 @@ fn init_components(cx: &mut App) {
             gpui::KeyBinding::new(key, gpui::NoAction {}, Some("WaitingComposer > Input"))
         }),
     );
+    cx.bind_keys([gpui::KeyBinding::new(
+        confirm,
+        gpui::NoAction {},
+        Some("QueuedComposer > Input"),
+    )]);
     // The window owns focus for the lifetime of the confirmation.
     // Keep Tab out of the workbench's normal focus traversal.
     cx.bind_keys(

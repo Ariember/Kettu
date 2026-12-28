@@ -5552,10 +5552,15 @@ impl Workbench {
                         cx.listener(move |this, _, window, cx| this.focus_split(index, window, cx)),
                     )
             })
-            .when(
-                focused && waiting && !self.composer.has_pending_input(cx),
-                |d| d.key_context("WaitingComposer"),
-            )
+            .when(focused && !self.composer.has_pending_input(cx), |d| {
+                if waiting {
+                    d.key_context("WaitingComposer")
+                } else if running && self.live.is_some() && !session.queue.items.is_empty() {
+                    d.key_context("QueuedComposer")
+                } else {
+                    d
+                }
+            })
             .when(focused, |d| {
                 d.capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
