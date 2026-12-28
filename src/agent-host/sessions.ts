@@ -14376,8 +14376,8 @@ export class SessionManager {
         : null
     if (preparedCandidate) {
       const adopted = await this.adopt({
+        ...preparedCandidate,
         agentId: params.agentId,
-        preparedId: preparedCandidate.preparedId,
         parentId: params.parentId,
         prompt,
         device: params.device,
@@ -14386,9 +14386,6 @@ export class SessionManager {
           params.from === undefined &&
           params.startedBy === undefined &&
           params.remoteStartedBy === undefined,
-        ...(preparedCandidate.explicit || preparedCandidate.options === undefined
-          ? {}
-          : { options: preparedCandidate.options }),
       })
       if (adopted) return adopted
     }
@@ -16878,10 +16875,7 @@ export class SessionManager {
       authorizedRoots?: string[]
     },
     portId?: string,
-  ):
-    | { preparedId: string; explicit: true }
-    | { preparedId: string; explicit: false; options?: Record<string, string | boolean> }
-    | null {
+  ): { preparedId: string; options: Record<string, string | boolean> } | null {
     if (
       params.worktree !== undefined ||
       params.existingWorktree !== undefined ||
@@ -16907,7 +16901,7 @@ export class SessionManager {
       ) {
         return null
       }
-      return { preparedId: params.preparedId, explicit: true }
+      return { preparedId: params.preparedId, options: resolved.options }
     }
     if (
       portId === undefined ||
@@ -16931,11 +16925,7 @@ export class SessionManager {
     if (!candidate?.prepared || candidate.prepared.adopting || candidate.prepared.key !== key) {
       return null
     }
-    return {
-      preparedId: candidate.id,
-      explicit: false,
-      ...(params.options ? { options: resolved.options } : {}),
-    }
+    return { preparedId: candidate.id, options: resolved.options }
   }
 
   /**
@@ -16953,7 +16943,7 @@ export class SessionManager {
     language?: string
     /** The prompt is the user's own message, not another session's or a plugin's. */
     user: boolean
-    options?: Record<string, string | boolean>
+    options: Record<string, string | boolean>
   }): Promise<SessionSummary | null> {
     const asked = this.live.get(params.preparedId)
     if (!asked?.prepared || asked.prepared.bot || asked.record.agentId !== params.agentId) {
@@ -16986,11 +16976,10 @@ export class SessionManager {
       await this.configQueues.get(live.id)
       if (!live.prepared || this.live.get(live.id) !== live || !live.connection) return null
       if (live.thread.session.status !== 'ready') return null
-      const requestedOptions = params.options ?? {}
-      if (Object.keys(requestedOptions).length > 0) {
+      if (Object.keys(params.options).length > 0) {
         const effectiveOptions = await this.effectivePrepareOptions(
           live,
-          requestedOptions,
+          params.options,
           live.thread.session.config,
         )
         if (
@@ -17042,12 +17031,16 @@ export class SessionManager {
     } finally {
       releaseAdopting()
     }
-    const requestedOptions = params.options ?? {}
     const ownConfig = live.thread.session.config
     const changedOptions: Record<string, string | boolean> = {}
-    for (const [id, value] of Object.entries(requestedOptions)) {
+    for (const [id, value] of Object.entries(params.options)) {
       const resolved = resolveStartOption(ownConfig, id, value)
-      if (!resolved || resolved.option.value !== resolved.value) {
+      // Only applyStartOptions can compare effort after the selected model is active.
+      if (
+        !resolved ||
+        resolved.option.category === 'thought_level' ||
+        resolved.option.value !== resolved.value
+      ) {
         changedOptions[id] = value
       }
     }
@@ -17075,6 +17068,8 @@ export class SessionManager {
     else delete live.record.projectOwner
     const now = this.now()
     Object.assign(live.record, { createdAt: now, updatedAt: now, lastViewedAt: now })
+    // The desktop matches the opened thread to its summary by creation time.
+    this.update(live, { createdAt: now, updatedAt: now })
     live.used = true
     live.hiddenSince = this.inFront(live.id) ? null : now
     const { prompt } = params

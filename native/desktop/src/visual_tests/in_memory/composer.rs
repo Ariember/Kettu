@@ -502,6 +502,63 @@ fn next_option_request(
 }
 
 #[test]
+fn running_model_picker_sends_the_clicked_effort_for_the_open_session() {
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let requests = connect_session_fixture(&mut h);
+        h.update(|app, _, cx| {
+            let session = &mut app.sessions[0];
+            session.running = true;
+            session.live.agent_id = "codex".into();
+            session.host_info.status = Some(crate::host::live::Status::Running);
+            session.host_info.effort = Some("Persistent".into());
+            cx.notify();
+        });
+        h.draw();
+        let trigger = bounds("composer-model-btn").unwrap().center();
+        h.window.simulate_mouse_move(trigger);
+        h.window.simulate_click(trigger, MouseButton::Left);
+        h.draw();
+        let (load, list) = next_option_request(&requests);
+        assert_eq!(list["action"], "list");
+        h.update(|app, window, cx| {
+            app.receive_options(
+                0,
+                load,
+                Ok(json!({"revision":"live","groups":[
+                    {"kind":"model","disabled":false,"choices":[
+                        {"name":"Codex","selected":true,"pending":false}
+                    ]},
+                    {"kind":"effort","disabled":false,"choices":[
+                        {"name":"High","selected":false,"pending":false},
+                        {"name":"Persistent","selected":true,"pending":false}
+                    ]}
+                ]})),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        let row = bounds("live-effort-row").unwrap();
+        h.window.simulate_mouse_move(row.center());
+        h.draw();
+        let thumb = bounds("effort-thumb").unwrap();
+        assert!(thumb.center().x > row.center().x);
+        let high = point(thumb.center().x - thumb.size.width, thumb.center().y);
+        h.window.simulate_mouse_move(high);
+        h.window.simulate_click(high, MouseButton::Left);
+        h.draw();
+        let (_, pick) = next_option_request(&requests);
+        assert_eq!(
+            pick,
+            json!({"action":"set","epoch":list["epoch"],"revision":"live","kind":"effort","index":0})
+        );
+    }
+}
+
+#[test]
 fn collaboration_picker_changes_only_the_draft_option_and_keeps_focus() {
     use crate::host::live::options::Collaboration;
     use serde_json::json;

@@ -114,9 +114,11 @@ export async function verifyLiveOptions(LiveClient) {
         case 'sessions.setConfigOption':
           writes.push(params)
           return onWrite(params)
+        case 'sessions.prepare':
+          return { ...saved, id: 'prepared', prepared: { openedAt: 1, config: [model, effort] } }
         case 'sessions.create': {
           creates.push(params)
-          const session = { ...saved, id: 'new' }
+          const session = { ...saved, id: params.preparedId ?? 'new', agentId: params.agentId }
           sessions.push(session)
           return session
         }
@@ -244,6 +246,25 @@ export async function verifyLiveOptions(LiveClient) {
     assert.equal(groups[0].choices[0].selected, true)
   }
 
+  publish(
+    [
+      model,
+      mode,
+      select('reasoning_effort', 'thought_level', 'persistent', ['high', 'persistent']),
+    ],
+    'running',
+  )
+  assert.deepEqual((await choose('effort', 0)).data, { queued: false })
+  assert.deepEqual(writes.pop(), {
+    sessionId: 'saved',
+    optionId: 'reasoning_effort',
+    value: 'high',
+  })
+  const running = (await options(list)).data
+  assert.deepEqual(
+    running.groups[2].choices.filter((c) => c.selected).map((c) => c.name),
+    ['HIGH'],
+  )
   publish([model, mode, { ...effort, idleOnly: true }], 'running')
   assert.equal((await choose('effort', 1)).error, 'session_busy')
   onWrite = ({ value }) => publish([{ ...model, pending: { value, wait: 'turn' } }, mode])
@@ -322,6 +343,12 @@ export async function verifyLiveOptions(LiveClient) {
   assert.ok((await options(draft, 0)).error)
   await client.loadAgents()
   await send(check)
+  await send({
+    op: 'service',
+    service: 'sessions',
+    token: ++token,
+    data: { action: 'prepare', agentId: 'codex', projectPath: project },
+  })
   const levels = (await options(draft, 2)).data
   assert.deepEqual(
     levels.groups[0].choices.map((c) => c.name),
@@ -372,6 +399,7 @@ export async function verifyLiveOptions(LiveClient) {
   assert.equal((await options(override, 2)).data.groups[1].toggle, false)
   assert.equal((await options(draft, 2)).data.groups[1].choices[2].selected, true)
   await send({ op: 'create', id: 2, epoch: 9, agent: 'codex', model: 'two', project, text: 'hi' })
+  assert.equal(creates[0].preparedId, 'prepared')
   assert.deepEqual(creates[0].options, {
     engine: 'two',
     level: 'max',

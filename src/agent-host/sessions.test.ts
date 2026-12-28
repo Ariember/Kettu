@@ -18457,8 +18457,82 @@ describe('Codex missing speed option and child sub-session auto-start (#3399)', 
       ensureReady: async () => runtime,
       offersFullAccess: () => true,
     }
-    return { agents, prompted, setCalls, configs }
+    return { agents, connection, prompted, setCalls, configs }
   }
+
+  it('opens an adopted Codex session with the draft effort and the first send timestamp', async () => {
+    const projectPath = path.join(dir, 'prepared-codex')
+    await mkdir(projectPath, { recursive: true })
+    const effort = effortOption('persistent')
+    effort.choices!.push({ value: 'persistent', name: 'Persistent' })
+    const fake = makeCodexRuntime(() => [modeOption(), modelOption(), effort])
+    let now = 100
+    const { sessions } = manager({}, { agents: fake.agents, now: () => now })
+    await sessions.load()
+    const target = { agentId: 'codex' as const, projectPath }
+    const prepared = await sessions.prepare(target, 'window')
+    expect(prepared.createdAt).toBe(100)
+    now = 200
+    const turn = Promise.withResolvers<void>()
+    let effortAtSend: ConfigOption['value'] | undefined
+    vi.spyOn(fake.connection, 'prompt').mockImplementationOnce(async (id) => {
+      effortAtSend = fake.configs.get(id)?.find((o) => o.id === 'reasoning_effort')?.value
+      await turn.promise
+      return { stopReason: 'end_turn', tokens: null, models: [] }
+    })
+    try {
+      const created = await sessions.create(
+        {
+          ...target,
+          preparedId: prepared.id,
+          options: { model: 'gpt-6-luna', reasoning_effort: 'high' },
+          prompt: [{ type: 'text', text: 'First turn' }],
+        },
+        'window',
+      )
+      expect(created.id).toBe(prepared.id)
+      expect(created.createdAt).toBe(200)
+      await vi.waitFor(() => expect(fake.connection.prompt).toHaveBeenCalledOnce())
+      const { session } = await sessions.open(created.id)
+      expect(session.status).toBe('running')
+      expect(session.createdAt).toBe(created.createdAt)
+      expect(effortAtSend).toBe('high')
+      expect(created.effort).toBe('high')
+      await sessions.setConfigOption(created.id, 'reasoning_effort', 'low')
+      const updated = await sessions.snapshot(created.id)
+      expect(updated.session.config.find((o) => o.id === 'reasoning_effort')?.value).toBe('low')
+    } finally {
+      turn.resolve()
+    }
+  })
+
+  it('checks the draft effort against the selected model when adopting a prepared session', async () => {
+    const projectPath = path.join(dir, 'prepared-model-switch')
+    await mkdir(projectPath, { recursive: true })
+    const initial = effortOption('medium')
+    initial.choices = initial.choices!.filter((c) => c.value !== 'high')
+    const fake = makeCodexRuntime(() => [modeOption(), modelOption(), initial])
+    const { sessions } = manager({}, { agents: fake.agents })
+    await sessions.load()
+    const target = { agentId: 'codex' as const, projectPath }
+    const prepared = await sessions.prepare(target, 'window')
+    vi.spyOn(fake.connection, 'setConfigOption').mockImplementationOnce(async (id, _key, value) => {
+      const config = [modeOption(), modelOption(String(value)), effortOption()]
+      fake.configs.set(id, config)
+      return config
+    })
+    const created = await sessions.create(
+      {
+        ...target,
+        preparedId: prepared.id,
+        options: { reasoning_effort: 'high', model: 'gpt-6.1-sol' },
+      },
+      'window',
+    )
+    expect(created.id).toBe(prepared.id)
+    expect(created.model).toBe('gpt-6.1-sol')
+    expect(created.effort).toBe('high')
+  })
 
   it('auto-starts a Codex child sub-session without holding when remembered service-tier is unavailable', async () => {
     const repo = path.join(dir, 'repo-3399-child')
