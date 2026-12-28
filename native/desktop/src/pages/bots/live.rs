@@ -2,6 +2,7 @@
 //! Never synthesizes placeholder Bots or falls back to demo state when loading, empty, or failed.
 mod chat;
 mod chat_cards;
+mod external;
 mod form;
 mod overview;
 mod routines;
@@ -17,12 +18,13 @@ use crate::{
     Workbench,
     bots_live::{
         BotTakeoverConfirm, LiveBot, LiveBotMode, LiveDetailTab, MoveHomeConfirm, MutationKind,
-        bot_status_label, bots_error_label, slugify_bot_handle,
+        bot_status_label, bots_error_label,
+        external::{ExternalProvider, role_summary, sanitize_bot_handle_input},
+        slugify_bot_handle,
     },
     host::live as host_live,
     pages::kit::{
-        action_btn, empty_card, kettu_checkbox, pill_badge, seg_btn, seg_track, status_dot,
-        surface_card,
+        action_btn, empty_card, kettu_checkbox, pill_badge, seg_btn, seg_track, surface_card,
     },
     sidebar::agent_mark_color,
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
@@ -46,8 +48,12 @@ impl Workbench {
                 window,
                 |this, state, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if !val.trim().is_empty() {
+                            this.live_bots.new_bot_ui.name_touched = true;
+                        }
                         if !this.live_bots.form.handle_touched {
-                            let slug = slugify_bot_handle(&state.read(cx).value());
+                            let slug = slugify_bot_handle(&val);
                             if let Some(h_inp) = this.live_bots.handle_input.clone() {
                                 h_inp.update(cx, |st, cx| st.set_value(slug, window, cx));
                             }
@@ -61,13 +67,18 @@ impl Workbench {
         }
 
         if self.live_bots.handle_input.is_none() {
-            let handle_ent = cx
-                .new(|cx| InputState::new(window, cx).placeholder(t.tr("bot-handle", "bot-代号")));
+            let handle_ent = cx.new(|cx| InputState::new(window, cx).placeholder("bot"));
             let sub = cx.subscribe_in(
                 &handle_ent,
                 window,
-                |_this, _state, event: &InputEvent, _window, cx| {
+                |this, state, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
+                        let raw = state.read(cx).value().to_string();
+                        let cleaned = sanitize_bot_handle_input(&raw);
+                        if cleaned != raw {
+                            state.update(cx, |st, cx| st.set_value(cleaned, window, cx));
+                        }
+                        this.live_bots.new_bot_ui.server_handle_error = None;
                         cx.notify();
                     }
                 },
@@ -79,14 +90,18 @@ impl Workbench {
         if self.live_bots.description_input.is_none() {
             let desc_ent = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(t.tr("Short summary (optional)", "一句话简介（可选）"))
+                    .placeholder(t.tr("One line on what it handles", "用一句话写它负责什么"))
             });
             let sub = cx.subscribe_in(
                 &desc_ent,
                 window,
                 |this, state, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.live_bots.form.description = state.read(cx).value().to_string();
+                        let val = state.read(cx).value().to_string();
+                        this.live_bots.form.description = val;
+                        if !this.live_bots.new_bot_ui.syncing_description {
+                            this.live_bots.new_bot_ui.description_touched = true;
+                        }
                         cx.notify();
                     }
                 },
@@ -246,6 +261,52 @@ impl Workbench {
             let sub = cx.subscribe_in(
                 &role_ent,
                 window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        if this.live_bots.mode == LiveBotMode::Create
+                            && !this.live_bots.new_bot_ui.description_touched
+                        {
+                            let draft = role_summary(&state.read(cx).value());
+                            this.live_bots.form.description = draft.clone();
+                            if let Some(d_inp) = this.live_bots.description_input.clone() {
+                                this.live_bots.new_bot_ui.syncing_description = true;
+                                d_inp.update(cx, |st, cx| st.set_value(draft, window, cx));
+                                this.live_bots.new_bot_ui.syncing_description = false;
+                            }
+                        }
+                        cx.notify();
+                    }
+                },
+            );
+            self.live_bots.subscriptions.push(sub);
+            self.live_bots.role_input = Some(role_ent);
+        }
+
+        if self.live_bots.external_connect.api_key_input.is_none() {
+            let key_ent = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-…"));
+            let sub = cx.subscribe_in(
+                &key_ent,
+                window,
+                |this, state, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.start_live_external_connect(ExternalProvider::Cue, false, cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.live_bots.subscriptions.push(sub);
+            self.live_bots.external_connect.api_key_input = Some(key_ent);
+        }
+
+        if self.live_bots.external_connect.name_input.is_none() {
+            let ext_name_ent =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t.tr("Bot name", "Bot 名称")));
+            let sub = cx.subscribe_in(
+                &ext_name_ent,
+                window,
                 |_this, _state, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
                         cx.notify();
@@ -253,7 +314,23 @@ impl Workbench {
                 },
             );
             self.live_bots.subscriptions.push(sub);
-            self.live_bots.role_input = Some(role_ent);
+            self.live_bots.external_connect.name_input = Some(ext_name_ent);
+        }
+
+        if self.live_bots.external_connect.grant_search_input.is_none() {
+            let grant_search_ent =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t.tr("Search…", "搜索…")));
+            let sub = cx.subscribe_in(
+                &grant_search_ent,
+                window,
+                |_this, _state, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            );
+            self.live_bots.subscriptions.push(sub);
+            self.live_bots.external_connect.grant_search_input = Some(grant_search_ent);
         }
 
         if self.live_bots.chat_input.is_none() {
@@ -453,10 +530,10 @@ impl Workbench {
         {
             let content = col()
                 .w_full()
-                .max_w(px(1160.0))
+                .max_w(px(704.0))
                 .mx_auto()
+                .pt(px(28.0))
                 .gap(px(12.0))
-                .child(self.render_live_bots_top_bar(false, cx))
                 .child(self.render_live_bots_notice_card(
                     t.tr("Local services unavailable", "本机服务不可用"),
                     host_live::label(reason, t),
@@ -473,10 +550,10 @@ impl Workbench {
         if disconnected && !remote_offline_cached {
             let content = col()
                 .w_full()
-                .max_w(px(1160.0))
+                .max_w(px(704.0))
                 .mx_auto()
+                .pt(px(28.0))
                 .gap(px(12.0))
-                .child(self.render_live_bots_top_bar(false, cx))
                 .child(self.render_live_bots_notice_card(
                     t.tr("Host disconnected", "主机已断开"),
                     t.tr(
@@ -496,10 +573,10 @@ impl Workbench {
         if !ready && !remote_offline_cached {
             let content = col()
                 .w_full()
-                .max_w(px(1160.0))
+                .max_w(px(704.0))
                 .mx_auto()
+                .pt(px(28.0))
                 .gap(px(12.0))
-                .child(self.render_live_bots_top_bar(true, cx))
                 .child(render_live_bots_skeleton(t));
             return page
                 .id("live-bots-connecting")
@@ -528,10 +605,10 @@ impl Workbench {
             };
             let content = col()
                 .w_full()
-                .max_w(px(1160.0))
+                .max_w(px(704.0))
                 .mx_auto()
+                .pt(px(28.0))
                 .gap(px(12.0))
-                .child(self.render_live_bots_top_bar(self.live_bots.is_loading(), cx))
                 .child(body);
             return page
                 .id("live-bots-loading")
@@ -540,12 +617,44 @@ impl Workbench {
                 .into_any_element();
         }
 
+        if self.live_bots.bots.is_empty()
+            && self.live_bots.mode == LiveBotMode::Browse
+            && self.live_bots.error.is_none()
+        {
+            self.open_live_bot_create(window, cx);
+        }
+
+        // Full-page centered New Bot / Connect External / Edit Bot canvas (no top bar or left list).
+        if !matches!(self.live_bots.mode, LiveBotMode::Browse) {
+            let form_pad_x = if container_w < 680.0 { 16.0 } else { 32.0 };
+            let inner = match self.live_bots.mode.clone() {
+                LiveBotMode::Create => self.render_live_bot_form(None, narrow, cx),
+                LiveBotMode::ConnectExternal(step) => {
+                    self.render_live_bot_external_connect(step, cx)
+                }
+                LiveBotMode::Edit(bot_id) => self.render_live_bot_form(Some(bot_id), narrow, cx),
+                LiveBotMode::Browse => unreachable!(),
+            };
+            return div()
+                .id("live-bots-main-scroll")
+                .w(px(width.max(0.0)))
+                .h(px(height.max(0.0)))
+                .bg(t.c("bg-app"))
+                .overflow_y_scrollbar()
+                .pl(px(form_pad_x))
+                .pr(px(form_pad_x + SCROLLBAR_WIDTH))
+                .pt(px(28.0))
+                .pb(px(56.0))
+                .child(col().w_full().max_w(px(704.0)).mx_auto().child(inner))
+                .into_any_element();
+        }
+
         let mut stack = col()
             .w_full()
             .max_w(px(1160.0))
             .mx_auto()
-            .gap(px(12.0))
-            .child(self.render_live_bots_top_bar(self.live_bots.is_loading(), cx));
+            .pt(px(16.0))
+            .gap(px(12.0));
 
         if let Some(code) = self.live_bots.error.as_deref() {
             stack = stack.child(self.render_live_bots_notice_card(
@@ -752,130 +861,12 @@ impl Workbench {
             stack = stack.child(idle_card);
         }
 
-        let body = if self.live_bots.bots.is_empty() && self.live_bots.mode == LiveBotMode::Browse {
-            self.render_live_bots_empty(cx)
-        } else if narrow {
-            if self.live_bots.mode != LiveBotMode::Browse || self.live_bots.narrow_detail_open {
-                self.render_live_bots_right_pane(true, window, cx)
-            } else {
-                self.render_live_bots_list_pane(cx)
-            }
-        } else {
-            let list_pane = self.render_live_bots_list_pane(cx);
-            let right_pane = self.render_live_bots_right_pane(false, window, cx);
-            row()
-                .items_start()
-                .gap(px(14.0))
-                .child(div().w(px(300.0)).flex_none().child(list_pane))
-                .child(div().flex_1().min_w_0().child(right_pane))
-        };
+        let body = self.render_live_bots_right_pane(narrow, window, cx);
 
         page.id("live-bots-main-scroll")
             .overflow_y_scrollbar()
             .child(stack.child(body))
             .into_any_element()
-    }
-
-    fn render_live_bots_top_bar(&self, loading: bool, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let ready = self.services_ready();
-        let count = self.live_bots.bots.len();
-        let is_creating = self.live_bots.mode == LiveBotMode::Create;
-
-        row()
-            .flex_wrap()
-            .justify_between()
-            .min_h(px(52.0))
-            .gap(px(10.0))
-            .child(
-                row()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("fill-ink"))
-                            .child(t.tr("Bots", "Bots")),
-                    )
-                    .when(self.live_bots.is_loaded_for(self.active), |el| {
-                        el.child(pill_badge(
-                            count.to_string(),
-                            t.c("bg-subtle"),
-                            t.c("text-secondary"),
-                        ))
-                    })
-                    .when(loading, |el| {
-                        el.child(pill_badge(
-                            t.tr("Loading…", "载入中…"),
-                            t.c("bg-subtle"),
-                            t.c("text-tertiary"),
-                        ))
-                    }),
-            )
-            .when(ready, |el| {
-                let can_import = self.services_ready();
-                el.child(
-                    row()
-                        .gap(px(8.0))
-                        .child(
-                            action_btn(
-                                "live-bots-refresh",
-                                Some("RefreshIcon"),
-                                t.tr("Refresh", "刷新"),
-                                false,
-                                t,
-                            )
-                            .role(gpui::Role::Button)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.live_bots.is_loading() {
-                                    this.refresh_live_bots(cx);
-                                }
-                            })),
-                        )
-                        .when(can_import, |r| {
-                            r.child(
-                                action_btn(
-                                    "live-bots-import-btn",
-                                    Some("InboxDownloadIcon"),
-                                    t.tr("Import Bot…", "导入 Bot…"),
-                                    false,
-                                    t,
-                                )
-                                .role(gpui::Role::Button)
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_migration_bot_import_entry(window, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            action_btn(
-                                "live-bots-new-btn",
-                                Some("Add01Icon"),
-                                t.tr("New Bot", "新建 Bot"),
-                                !is_creating,
-                                t,
-                            )
-                            .role(gpui::Role::Button)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.open_live_bot_create(window, cx);
-                                },
-                            )),
-                        ),
-                )
-            })
     }
 
     fn render_live_bots_notice_card(
@@ -989,213 +980,6 @@ impl Workbench {
             )
     }
 
-    fn render_live_bots_empty(&self, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let can_import = self.services_ready();
-        empty_card(
-            "Message01Icon",
-            t.tr("No Bots on this computer yet", "这台电脑上还没有 Bot"),
-            t.tr(
-                "Create a persistent Bot with its own role, model, limits and project grants, then chat with it or track its work here.",
-                "创建一个常驻 Bot，配置职责、模型、限额与项目授权，随后可在这里与它对话或管理它的工作。",
-            ),
-            t,
-        )
-        .child(
-            row()
-                .mt(px(8.0))
-                .gap(px(8.0))
-                .flex_wrap()
-                .justify_center()
-                .child(
-                    action_btn(
-                        "live-bots-empty-create",
-                        Some("Add01Icon"),
-                        t.tr("New Bot", "新建 Bot"),
-                        true,
-                        t,
-                    )
-                    .role(gpui::Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_live_bot_create(window, cx);
-                    })),
-                )
-                .when(can_import, |r| {
-                    r.child(
-                        action_btn(
-                            "live-bots-empty-import",
-                            Some("InboxDownloadIcon"),
-                            t.tr("Import Bot…", "导入 Bot…"),
-                            false,
-                            t,
-                        )
-                        .role(gpui::Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_migration_bot_import_entry(window, cx);
-                        })),
-                    )
-                }),
-        )
-    }
-
-    fn render_live_bots_list_pane(&self, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let selected_id = self.live_bots.selected_bot_id.as_deref();
-        let sorted = self.live_bots.sorted_bots();
-        let mut list = col().w_full().gap(px(8.0));
-
-        for (i, bot) in sorted.into_iter().enumerate() {
-            let selected =
-                self.live_bots.mode == LiveBotMode::Browse && selected_id == Some(bot.id.as_str());
-            let bot_id = bot.id.clone();
-            let mark = host_live::mark(&bot.agent_id);
-            let agent_name = self.live_bot_agent_label(&bot.agent_id);
-            let engine_label = match bot.model.as_deref() {
-                Some(m) => format!("{agent_name} · {m}"),
-                None => agent_name,
-            };
-            let (badge_bg, badge_fg, dot_color) = bot_status_colors(&bot.status, bot.paused, t);
-
-            let mut meta_badges = row().flex_wrap().gap(px(5.0)).child(pill_badge(
-                bot_status_label(&bot.status, bot.paused, t),
-                badge_bg,
-                badge_fg,
-            ));
-            if bot.needs_you_count > 0 {
-                let lbl: SharedString = if t.zh {
-                    format!("{} 待处理", bot.needs_you_count).into()
-                } else {
-                    format!("{} needs you", bot.needs_you_count).into()
-                };
-                meta_badges = meta_badges.child(pill_badge(lbl, t.c("danger-tint"), t.c("danger")));
-            } else if bot.active_count > 0 {
-                let lbl: SharedString = if t.zh {
-                    format!("{} 进行中", bot.active_count).into()
-                } else {
-                    format!("{} working", bot.active_count).into()
-                };
-                meta_badges =
-                    meta_badges.child(pill_badge(lbl, t.c("warning-tint"), t.c("warning")));
-            }
-            if !bot.grant_holds.is_empty() {
-                meta_badges = meta_badges.child(pill_badge(
-                    t.tr("Confirm grant", "待确认权限"),
-                    t.c("warning-tint"),
-                    t.c("warning"),
-                ));
-            }
-            if bot.pending_host_count > 0 {
-                let lbl: SharedString = if t.zh {
-                    format!("{} 离线待办", bot.pending_host_count).into()
-                } else {
-                    format!("{} offline", bot.pending_host_count).into()
-                };
-                meta_badges =
-                    meta_badges.child(pill_badge(lbl, t.c("bg-subtle"), t.c("text-secondary")));
-            }
-
-            list = list.child(
-                col()
-                    .id(("live-bot-row", i))
-                    .role(gpui::Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                    .w_full()
-                    .p(px(12.0))
-                    .gap(px(8.0))
-                    .rounded(px(11.0))
-                    .border_1()
-                    .cursor_pointer()
-                    .border_color(if selected {
-                        t.c("border-strong")
-                    } else {
-                        t.c("border-subtle")
-                    })
-                    .bg(if selected {
-                        t.c("bg-selected")
-                    } else {
-                        t.c("bg-surface")
-                    })
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_live_bot(bot_id.clone(), window, cx);
-                    }))
-                    .child(
-                        row()
-                            .gap(px(10.0))
-                            .child(self.render_live_bot_avatar(bot, 36.0))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.0))
-                                    .child(
-                                        row()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(t.c("text-primary"))
-                                                    .child(bot.name.clone()),
-                                            )
-                                            .when(bot.collab.private, |el| {
-                                                el.child(icon(
-                                                    "SquareLock02Icon",
-                                                    12.0,
-                                                    t.c("text-tertiary"),
-                                                ))
-                                            })
-                                            .when(bot.unread, |el| {
-                                                el.child(status_dot(t.c("control-on"), 6.0))
-                                            }),
-                                    )
-                                    .child(
-                                        row().gap(px(6.0)).child(status_dot(dot_color, 6.0)).child(
-                                            div()
-                                                .truncate()
-                                                .font_family("JetBrains Mono")
-                                                .text_size(px(11.0))
-                                                .text_color(t.c("text-tertiary"))
-                                                .child(format!("@{}", bot.handle)),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(meta_badges)
-                    .child(
-                        row()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-tertiary"))
-                            .child(
-                                row()
-                                    .gap(px(5.0))
-                                    .min_w_0()
-                                    .child(icon(mark, 12.5, agent_mark_color(mark, t)))
-                                    .child(div().truncate().child(engine_label)),
-                            )
-                            .child(if t.zh {
-                                format!("今日 {} 件", bot.today_count)
-                            } else {
-                                format!("{} today", bot.today_count)
-                            }),
-                    ),
-            );
-        }
-
-        list
-    }
-
     fn render_live_bots_right_pane(
         &mut self,
         narrow: bool,
@@ -1204,17 +988,23 @@ impl Workbench {
     ) -> Div {
         match self.live_bots.mode.clone() {
             LiveBotMode::Create => self.render_live_bot_form(None, narrow, cx),
+            LiveBotMode::ConnectExternal(step) => self.render_live_bot_external_connect(step, cx),
             LiveBotMode::Edit(bot_id) => self.render_live_bot_form(Some(bot_id), narrow, cx),
             LiveBotMode::Browse => {
-                if let Some(bot) = self.live_bots.selected_bot().cloned() {
+                let selected = self
+                    .live_bots
+                    .selected_bot()
+                    .cloned()
+                    .or_else(|| self.live_bots.sorted_bots().first().copied().cloned());
+                if let Some(bot) = selected {
                     self.render_live_bot_detail(&bot, narrow, window, cx)
                 } else {
                     empty_card(
                         "Message01Icon",
                         self.theme.tr("Select a Bot", "选择一个 Bot"),
                         self.theme.tr(
-                            "Pick a Bot from the list to inspect its settings, view its work, or start a conversation.",
-                            "从左侧选择一个 Bot 查看配置、工作记录或发起对话。",
+                            "Pick a Bot from the sidebar to inspect its settings, view its work, or start a conversation.",
+                            "从侧边栏选择一个 Bot 查看配置、工作记录或发起对话。",
                         ),
                         self.theme,
                     )
@@ -1288,23 +1078,6 @@ impl Workbench {
                         row()
                             .gap(px(10.0))
                             .min_w_0()
-                            .when(narrow, |el| {
-                                el.child(
-                                    action_btn(
-                                        "live-bot-back-list",
-                                        Some("ArrowLeft01Icon"),
-                                        t.tr("Bots", "列表"),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.live_bots.narrow_detail_open = false;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
                             .child(self.render_live_bot_avatar(bot, 44.0))
                             .child(
                                 col()
@@ -1322,6 +1095,13 @@ impl Workbench {
                                                     .text_color(t.c("text-primary"))
                                                     .child(bot.name.clone()),
                                             )
+                                            .when(bot.is_external(), |el| {
+                                                el.child(pill_badge(
+                                                    t.tr("External", "外部"),
+                                                    t.c("bg-subtle"),
+                                                    t.c("text-secondary"),
+                                                ))
+                                            })
                                             .child(pill_badge(
                                                 bot_status_label(&bot.status, bot.paused, t),
                                                 badge_bg,
@@ -1330,6 +1110,20 @@ impl Workbench {
                                             .when(bot.collab.private, |el| {
                                                 el.child(pill_badge(
                                                     t.tr("Private", "仅自己可用"),
+                                                    t.c("bg-subtle"),
+                                                    t.c("text-secondary"),
+                                                ))
+                                            })
+                                            .when(bot.pending_host_count > 0, |el| {
+                                                let lbl: SharedString = if t.zh {
+                                                    format!("{} 离线待办", bot.pending_host_count)
+                                                        .into()
+                                                } else {
+                                                    format!("{} offline", bot.pending_host_count)
+                                                        .into()
+                                                };
+                                                el.child(pill_badge(
+                                                    lbl,
                                                     t.c("bg-subtle"),
                                                     t.c("text-secondary"),
                                                 ))
@@ -1354,16 +1148,18 @@ impl Workbench {
                                                     .text_color(t.c("text-tertiary"))
                                                     .child(format!("@{}", bot.handle)),
                                             )
-                                            .child(
-                                                row()
-                                                    .gap(px(4.0))
-                                                    .child(icon(
-                                                        mark,
-                                                        13.0,
-                                                        agent_mark_color(mark, t),
-                                                    ))
-                                                    .child(engine_line),
-                                            ),
+                                            .when(!bot.is_external(), |el| {
+                                                el.child(
+                                                    row()
+                                                        .gap(px(4.0))
+                                                        .child(icon(
+                                                            mark,
+                                                            13.0,
+                                                            agent_mark_color(mark, t),
+                                                        ))
+                                                        .child(engine_line),
+                                                )
+                                            }),
                                     ),
                             ),
                     )
@@ -1371,6 +1167,23 @@ impl Workbench {
                         row()
                             .flex_wrap()
                             .gap(px(6.0))
+                            .when(bot.external_away(), |el| {
+                                let bid_retry = bot.id.clone();
+                                el.child(
+                                    action_btn(
+                                        "live-bot-external-retry",
+                                        Some("RefreshIcon"),
+                                        t.tr("Reconnect", "重试连接"),
+                                        true,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.retry_live_external_bot(bid_retry.clone(), cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 action_btn(
                                     "live-bot-toggle-pause",

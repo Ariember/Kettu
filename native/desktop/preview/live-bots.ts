@@ -83,6 +83,16 @@ import {
   type BotTargetAccessDecision,
   type BotView,
 } from '@shared/bots'
+import {
+  EXTERNAL_KEY_CHARS,
+  isExternalColor,
+  isExternalProvider,
+  type ExternalColor,
+  type ExternalConnectOptions,
+  type ExternalConnectRequest,
+  type ExternalConnectState,
+  type ExternalProvider,
+} from '@shared/external-bots'
 import { createRedactor, REDACTED } from '@shared/log/redact'
 import { botModeAllowedByCeiling, isRankedHarness, rankedModesOf } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
@@ -347,6 +357,18 @@ const REORDER_GROUPS_KEYS = new Set(['action', 'ids'])
 const SET_GROUP_KEYS = new Set(['action', 'botId', 'groupId'])
 const PIN_BOT_KEYS = new Set(['action', 'botId', 'pinned'])
 const PIN_GROUP_KEYS = new Set(['action', 'id', 'pinned'])
+const EXTERNAL_OPTIONS_KEYS = new Set(['action', 'provider'])
+const EXTERNAL_CONNECT_KEYS = new Set([
+  'action',
+  'provider',
+  'botId',
+  'name',
+  'color',
+  'apiKey',
+  'ownSignIn',
+])
+const EXTERNAL_CONNECT_CANCEL_KEYS = new Set(['action', 'connectId'])
+const EXTERNAL_RETRY_KEYS = new Set(['action', 'botId'])
 const UNKNOWN_METHOD_RE = /unknown method|not implemented|unsupported method/i
 const CREATED_BY_KEYS = new Set([
   'kind',
@@ -535,6 +557,13 @@ export interface WireBotExternalSummary {
   receiveOff?: boolean
 }
 
+export interface WireBotExternalState {
+  state: 'ready' | 'signed_out' | 'unreachable'
+  detail: string | null
+  accountName: string | null
+  syncedAt: number | null
+}
+
 export interface WireBot {
   id: string
   name: string
@@ -584,6 +613,7 @@ export interface WireBot {
   ownTools?: WireBotToolSummary[]
   useInstalledTools?: boolean
   external?: WireBotExternalSummary | null
+  externalState?: WireBotExternalState | null
   lastActivityAt: number | null
   createdAt: number
   updatedAt: number
@@ -1026,6 +1056,18 @@ type ParsedRequest =
   | { action: 'setGroup'; botId: string; groupId: string | null }
   | { action: 'pin'; botId: string; pinned: boolean }
   | { action: 'pinGroup'; id: string; pinned: boolean }
+  | { action: 'externalOptions'; provider: ExternalProvider }
+  | {
+      action: 'externalConnect'
+      provider: ExternalProvider
+      botId?: string
+      name?: string
+      color?: ExternalColor
+      apiKey?: string
+      ownSignIn?: true
+    }
+  | { action: 'externalConnectCancel'; connectId: string }
+  | { action: 'externalRetry'; botId: string }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -2241,6 +2283,19 @@ function projectBot(
         ...(bot.external.receiveOff ? { receiveOff: true } : {}),
       }
     : null
+  const externalState: WireBotExternalState | null = bot.externalState
+    ? {
+        state:
+          bot.externalState.state === 'signed_out' || bot.externalState.state === 'unreachable'
+            ? bot.externalState.state
+            : 'ready',
+        detail: bot.externalState.detail ? cleanSingleLine(bot.externalState.detail, 240) : null,
+        accountName: bot.externalState.accountName
+          ? cleanSingleLine(bot.externalState.accountName, 120)
+          : null,
+        syncedAt: optNonNegInt(bot.externalState.syncedAt),
+      }
+    : null
 
   return {
     id: bot.id,
@@ -2300,6 +2355,7 @@ function projectBot(
     ...(ownTools.length > 0 ? { ownTools } : {}),
     ...(bot.installedTools === false ? { useInstalledTools: false } : {}),
     ...(external ? { external } : {}),
+    ...(externalState ? { externalState } : {}),
     lastActivityAt: optNonNegInt(bot.lastActivityAt),
     createdAt: nonNegInt(bot.createdAt),
     updatedAt: nonNegInt(bot.updatedAt),
@@ -4409,6 +4465,57 @@ export class BotsService {
           action: 'pinGroup',
           id: parseBotGroupId(data.id),
           pinned: data.pinned,
+        }
+      case 'externalOptions':
+        assertAllowedKeys(data, EXTERNAL_OPTIONS_KEYS)
+        if (!isExternalProvider(data.provider)) throw new PreviewError('invalid_request')
+        return { action: 'externalOptions', provider: data.provider }
+      case 'externalConnect': {
+        assertAllowedKeys(data, EXTERNAL_CONNECT_KEYS)
+        if (!isExternalProvider(data.provider)) throw new PreviewError('invalid_request')
+        const botId = data.botId === undefined ? undefined : safeId(data.botId)
+        const name = data.name === undefined ? undefined : parseName(data.name)
+        const color =
+          data.color === undefined
+            ? undefined
+            : isExternalColor(data.color)
+              ? data.color
+              : (() => {
+                  throw new PreviewError('invalid_request')
+                })()
+        let apiKey: string | undefined
+        if (data.apiKey !== undefined) {
+          if (typeof data.apiKey !== 'string') throw new PreviewError('invalid_request')
+          const trimmed = data.apiKey.trim()
+          if (!trimmed || trimmed.length > EXTERNAL_KEY_CHARS || hasControlOrSurrogate(trimmed)) {
+            throw new PreviewError('invalid_request')
+          }
+          apiKey = trimmed
+        }
+        if (data.ownSignIn !== undefined && typeof data.ownSignIn !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
+        return {
+          action: 'externalConnect',
+          provider: data.provider,
+          ...(botId !== undefined ? { botId } : {}),
+          ...(name !== undefined ? { name } : {}),
+          ...(color !== undefined ? { color } : {}),
+          ...(apiKey !== undefined ? { apiKey } : {}),
+          ...(data.ownSignIn === true ? { ownSignIn: true as const } : {}),
+        }
+      }
+      case 'externalConnectCancel':
+        assertAllowedKeys(data, EXTERNAL_CONNECT_CANCEL_KEYS)
+        return {
+          action: 'externalConnectCancel',
+          connectId: safeId(data.connectId),
+        }
+      case 'externalRetry':
+        assertAllowedKeys(data, EXTERNAL_RETRY_KEYS)
+        return {
+          action: 'externalRetry',
+          botId: safeId(data.botId),
         }
       default:
         throw new PreviewError('unsupported_op')
@@ -6547,6 +6654,147 @@ export class BotsService {
     return { action: 'setGroup', botId, groupId, state }
   }
 
+  private sanitizeExternalConnectState(raw: ExternalConnectState): ExternalConnectState | null {
+    if (
+      !raw ||
+      typeof raw.connectId !== 'string' ||
+      !raw.connectId ||
+      hasControlOrSurrogate(raw.connectId)
+    ) {
+      return null
+    }
+    const connectId = raw.connectId
+    switch (raw.phase) {
+      case 'preparing':
+        return {
+          connectId,
+          phase: 'preparing',
+          percent:
+            typeof raw.percent === 'number' && Number.isFinite(raw.percent)
+              ? Math.max(0, Math.min(100, Math.round(raw.percent)))
+              : null,
+        }
+      case 'waiting': {
+        let safeUrl: string | null = null
+        if (typeof raw.url === 'string' && raw.url.length <= 2048) {
+          try {
+            const parsed = new URL(raw.url)
+            if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+              safeUrl = parsed.toString()
+            }
+          } catch {
+            safeUrl = null
+          }
+        }
+        return { connectId, phase: 'waiting', url: safeUrl }
+      }
+      case 'checking':
+        return { connectId, phase: 'checking' }
+      case 'connected':
+        if (typeof raw.botId !== 'string' || !raw.botId || hasControlOrSurrogate(raw.botId)) {
+          return null
+        }
+        return { connectId, phase: 'connected', botId: raw.botId }
+      case 'duplicate':
+        if (typeof raw.botId !== 'string' || !raw.botId || hasControlOrSurrogate(raw.botId)) {
+          return null
+        }
+        return { connectId, phase: 'duplicate', botId: raw.botId }
+      case 'failed':
+        return {
+          connectId,
+          phase: 'failed',
+          reason: raw.reason,
+          message: cleanSingleLine(raw.message, 320),
+        }
+      case 'cancelled':
+        return { connectId, phase: 'cancelled' }
+      default:
+        return null
+    }
+  }
+
+  private async handleExternalOptions(provider: ExternalProvider): Promise<{
+    action: 'externalOptions'
+    provider: ExternalProvider
+    options: ExternalConnectOptions
+  }> {
+    let raw: ExternalConnectOptions
+    try {
+      raw = await this.ctx.port.request('bots.externalOptions', { provider })
+    } catch (error) {
+      if (isUnknownMethodError(error)) throw new PreviewError('unsupported_op')
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const options: ExternalConnectOptions = {}
+    if (raw.muse) {
+      options.muse = {
+        available: raw.muse.available === true,
+        installed: raw.muse.installed === true,
+        version: cleanSingleLine(raw.muse.version, 40),
+      }
+    }
+    if (raw.dots) {
+      options.dots = {
+        codex:
+          raw.dots.codex === 'signed_in' || raw.dots.codex === 'signed_out'
+            ? raw.dots.codex
+            : 'missing',
+        email: raw.dots.email ? cleanSingleLine(raw.dots.email, 160) : null,
+      }
+    }
+    return { action: 'externalOptions', provider, options }
+  }
+
+  private async handleExternalConnect(
+    req: Extract<ParsedRequest, { action: 'externalConnect' }>,
+  ): Promise<{ action: 'externalConnect'; provider: ExternalProvider; connectId: string }> {
+    const payload: ExternalConnectRequest = {
+      provider: req.provider,
+      ...(req.botId !== undefined ? { botId: req.botId } : {}),
+      ...(req.name !== undefined ? { name: req.name } : {}),
+      ...(req.color !== undefined ? { color: req.color } : {}),
+      ...(req.apiKey !== undefined ? { apiKey: req.apiKey } : {}),
+      ...(req.ownSignIn === true ? { ownSignIn: true as const } : {}),
+    }
+    let res: { connectId: string }
+    try {
+      res = await this.ctx.port.request('bots.externalConnect', payload)
+    } catch (error) {
+      if (isUnknownMethodError(error)) throw new PreviewError('unsupported_op')
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    if (!res || typeof res.connectId !== 'string' || !res.connectId) {
+      throw new PreviewError('request_failed')
+    }
+    return { action: 'externalConnect', provider: req.provider, connectId: res.connectId }
+  }
+
+  private async handleExternalConnectCancel(
+    connectId: string,
+  ): Promise<{ action: 'externalConnectCancel'; connectId: string }> {
+    try {
+      await this.ctx.port.request('bots.externalConnectCancel', { connectId })
+    } catch (error) {
+      if (!isUnknownMethodError(error)) {
+        throw new PreviewError(classifyBotError(error, 'request_failed'))
+      }
+    }
+    return { action: 'externalConnectCancel', connectId }
+  }
+
+  private async handleExternalRetry(
+    botId: string,
+  ): Promise<{ action: 'externalRetry'; botId: string }> {
+    try {
+      await this.ctx.port.request('bots.externalRetry', { botId })
+    } catch (error) {
+      if (isUnknownMethodError(error)) throw new PreviewError('unsupported_op')
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    return { action: 'externalRetry', botId }
+  }
+
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
     if (isRecord(data) && isBotAvatarAction(data.action)) {
@@ -6692,6 +6940,14 @@ export class BotsService {
         })
         return { action: 'pinGroup', group }
       }
+      case 'externalOptions':
+        return this.handleExternalOptions(req.provider)
+      case 'externalConnect':
+        return this.handleExternalConnect(req)
+      case 'externalConnectCancel':
+        return this.handleExternalConnectCancel(req.connectId)
+      case 'externalRetry':
+        return this.handleExternalRetry(req.botId)
     }
   }
 
@@ -6794,6 +7050,11 @@ export class BotsService {
       }
       case 'bot.groupsChanged': {
         this.ctx.emit(0, { event: 'botGroupsChanged', state: parseBotGroups(event.state) })
+        break
+      }
+      case 'bot.externalConnect': {
+        const state = this.sanitizeExternalConnectState(event.state)
+        if (state) this.ctx.emit(0, { event: 'externalConnect', state })
         break
       }
       default:

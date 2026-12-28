@@ -189,6 +189,9 @@ for (const name of [
   'WindowsMark',
   'LinuxMark',
   'AppleMark',
+  'MuseMark',
+  'CueMark',
+  'DotsMark',
 ]) {
   const svg = readFileSync('assets/marks/' + name + '.svg', 'utf8').trim()
   entries.push(JSON.stringify(name) + ' => Some(br##"' + svg + '"##),')

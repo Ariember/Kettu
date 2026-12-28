@@ -1,6 +1,7 @@
 //! Live Bots state, host service responses, and pure validation helpers for GPUI `--live`.
 pub(crate) mod avatar;
 mod channels;
+pub(crate) mod external;
 pub(crate) mod groups;
 pub(crate) mod space;
 
@@ -70,6 +71,7 @@ impl BotLevel {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn next(self) -> Self {
         match self {
             Self::Read => Self::Write,
@@ -993,6 +995,7 @@ pub(crate) struct LiveBot {
     #[serde(default)]
     pub(crate) pending_host_count: usize,
     #[serde(default)]
+    #[allow(dead_code)]
     pub(crate) today_count: usize,
     #[serde(default)]
     pub(crate) memory_count: usize,
@@ -1007,12 +1010,38 @@ pub(crate) struct LiveBot {
     #[serde(default = "default_sync_mode")]
     pub(crate) sync_mode: String,
     #[serde(default)]
+    pub(crate) external: Option<external::LiveBotExternalSummary>,
+    #[serde(default)]
+    pub(crate) external_state: Option<external::LiveBotExternalState>,
+    #[serde(default)]
     last_activity_at: Option<u64>,
     #[serde(default)]
     created_at: u64,
 }
 
 impl LiveBot {
+    pub(crate) fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+
+    pub(crate) fn external_provider(&self) -> Option<external::ExternalProvider> {
+        self.external.as_ref().and_then(|e| e.provider())
+    }
+
+    pub(crate) fn external_away(&self) -> bool {
+        self.external_state.as_ref().is_some_and(|st| {
+            matches!(
+                st.state.as_str(),
+                "disconnected" | "needs_sign_in" | "error"
+            )
+        })
+    }
+
+    pub(crate) fn external_can_start_chat(&self) -> bool {
+        self.external_provider()
+            .is_none_or(external::ExternalProvider::can_start_chat)
+    }
+
     pub(crate) fn active_chats(&self) -> impl Iterator<Item = &LiveBotChat> {
         self.chats.iter().filter(|c| !c.archived)
     }
@@ -1817,6 +1846,7 @@ pub(crate) enum LiveBotMode {
     #[default]
     Browse,
     Create,
+    ConnectExternal(external::NewBotConnectStep),
     Edit(String),
 }
 
@@ -2841,6 +2871,7 @@ pub(crate) enum MutationKind {
     UnarchiveRequests(String),
     DeleteRequests(String),
     CopyAsMySession(String),
+    ExternalRetry(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3043,6 +3074,18 @@ struct CopyWorkSessionResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalOptionsResponse {
+    options: external::ExternalConnectOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalConnectResponse {
+    connect_id: String,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
     MentionTargets {
@@ -3079,6 +3122,9 @@ enum PushEvent {
     BotGroupsChanged {
         state: groups::BotGroupsSnapshot,
     },
+    ExternalConnect {
+        state: external::ExternalConnectState,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3114,6 +3160,9 @@ pub(super) enum ApplyOutcome {
     DeletedBotContinueIdle,
     ProposalSettled(Result<(), String>),
     OpenCreatePrefill(Box<BotCreatePrefill>),
+    ExternalConnected {
+        bot_id: String,
+    },
 }
 
 #[derive(Default)]
@@ -3198,6 +3247,8 @@ pub(crate) struct State {
     pub(crate) idle_dismiss_after_delete: Vec<String>,
     pub(crate) mode: LiveBotMode,
     pub(crate) form: BotFormDraft,
+    pub(crate) new_bot_ui: external::NewBotUiState,
+    pub(crate) external_connect: external::ExternalConnectRuntime,
     pub(crate) inspect_work_session_id: Option<String>,
     pub(crate) history_session_id: Option<String>,
     pub(crate) history_read_only: bool,
@@ -3387,6 +3438,7 @@ impl State {
         self.mutation_pending = None;
         self.proposal_settle_pending = None;
         self.edit_create_pending = None;
+        self.external_connect.clear_pending_for_offline();
         self.bot_groups.clear_pending_for_offline();
         self.dirty = true;
     }
@@ -3877,6 +3929,41 @@ impl State {
                 self.bot_groups.apply_snapshot(state, true);
                 ApplyOutcome::Updated
             }
+            PushEvent::ExternalConnect { state } => {
+                let matches_active = self.external_connect.connect_id.as_deref()
+                    == Some(state.connect_id.as_str())
+                    || (self.external_connect.connect_id.is_none()
+                        && self.external_connect.connect_pending.is_some());
+                if !matches_active {
+                    return ApplyOutcome::Ignored;
+                }
+                if self.external_connect.connect_id.is_none() {
+                    self.external_connect.connect_id = Some(state.connect_id.clone());
+                }
+                self.external_connect.error = None;
+                match state.phase {
+                    external::ExternalConnectPhase::Connected { bot_id } => {
+                        self.external_connect.reset_flow();
+                        self.dirty = true;
+                        ApplyOutcome::ExternalConnected { bot_id }
+                    }
+                    external::ExternalConnectPhase::Cancelled => {
+                        self.external_connect.reset_flow();
+                        ApplyOutcome::Updated
+                    }
+                    external::ExternalConnectPhase::Failed { reason, message } => {
+                        self.external_connect.connect_pending = None;
+                        self.external_connect.connect_id = None;
+                        self.external_connect.phase =
+                            Some(external::ExternalConnectPhase::Failed { reason, message });
+                        ApplyOutcome::Updated
+                    }
+                    other => {
+                        self.external_connect.phase = Some(other);
+                        ApplyOutcome::Updated
+                    }
+                }
+            }
         }
     }
 
@@ -4264,6 +4351,63 @@ impl State {
             };
         }
 
+        if let Some((slot, provider)) = self
+            .external_connect
+            .options_pending
+            .take_if(|(s, _)| s.token == token && s.id == id)
+        {
+            let _ = slot;
+            if self.external_connect.options_provider == Some(provider) {
+                match result {
+                    Ok(value) => match serde_json::from_value::<ExternalOptionsResponse>(value) {
+                        Ok(parsed) => {
+                            self.external_connect.options = Some(parsed.options);
+                            self.external_connect.options_error = None;
+                        }
+                        Err(_) => {
+                            self.external_connect.options_error = Some("invalid_response".into());
+                        }
+                    },
+                    Err(code) => {
+                        self.external_connect.options_error = Some(code);
+                    }
+                }
+                return ApplyOutcome::Updated;
+            }
+            return ApplyOutcome::Ignored;
+        }
+
+        if let Some((slot, provider)) = self
+            .external_connect
+            .connect_pending
+            .take_if(|(s, _)| s.token == token && s.id == id)
+        {
+            let _ = slot;
+            match result {
+                Ok(value) => match serde_json::from_value::<ExternalConnectResponse>(value) {
+                    Ok(parsed) => {
+                        self.external_connect.connect_id = Some(parsed.connect_id);
+                        self.external_connect.connect_provider = Some(provider);
+                        self.external_connect.error = None;
+                        if self.external_connect.phase.is_none() {
+                            self.external_connect.phase =
+                                Some(external::ExternalConnectPhase::Preparing { percent: None });
+                        }
+                        return ApplyOutcome::Updated;
+                    }
+                    Err(_) => {
+                        self.external_connect.error = Some("invalid_response".into());
+                        return ApplyOutcome::Updated;
+                    }
+                },
+                Err(code) => {
+                    self.external_connect.error = Some(code);
+                    self.external_connect.phase = None;
+                    return ApplyOutcome::Updated;
+                }
+            }
+        }
+
         if self.bot_groups.apply_pending_response(id, token, &result) {
             return ApplyOutcome::Updated;
         }
@@ -4306,6 +4450,7 @@ impl State {
                         });
                         self.narrow_detail_open = true;
                         self.clear_history_view();
+                        self.new_bot_ui = external::NewBotUiState::default();
                         self.action_error = None;
                         ApplyOutcome::Updated
                     }
@@ -4315,6 +4460,10 @@ impl State {
                     }
                 },
                 Err(code) => {
+                    if code == "conflict" {
+                        self.new_bot_ui.server_handle_error =
+                            Some((String::new(), "conflict".into()));
+                    }
                     self.action_error = Some(code);
                     ApplyOutcome::Updated
                 }
@@ -5015,6 +5164,17 @@ impl State {
                     ApplyOutcome::Updated
                 }
             },
+            MutationKind::ExternalRetry(_) => match result {
+                Ok(_) => {
+                    self.action_error = None;
+                    self.dirty = true;
+                    ApplyOutcome::Updated
+                }
+                Err(code) => {
+                    self.action_error = Some(code);
+                    ApplyOutcome::Updated
+                }
+            },
         }
     }
 }
@@ -5399,7 +5559,7 @@ impl Workbench {
         match &self.live_bots.mode {
             LiveBotMode::Browse => self.live_bots.selected_bot_id.as_deref(),
             LiveBotMode::Edit(id) => Some(id.as_str()),
-            LiveBotMode::Create => None,
+            LiveBotMode::Create | LiveBotMode::ConnectExternal(_) => None,
         }
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -5457,7 +5617,7 @@ impl Workbench {
             .map(|e| e.read(cx).value().to_string())
             .unwrap_or_default();
         match &self.live_bots.mode {
-            LiveBotMode::Browse => false,
+            LiveBotMode::Browse | LiveBotMode::ConnectExternal(_) => false,
             LiveBotMode::Create => {
                 !name.trim().is_empty()
                     || !handle.trim().is_empty()
@@ -5713,6 +5873,7 @@ impl Workbench {
     }
 
     pub(crate) fn open_live_bot_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_live_bots_loaded(cx);
         self.ensure_live_bots_inputs(window, cx);
         let default_agent = self.default_usable_bot_agent_id();
         self.live_bots.mode = LiveBotMode::Create;
@@ -5720,7 +5881,10 @@ impl Workbench {
         self.live_bots.action_error = None;
         self.live_bots.confirm_delete_bot = None;
         self.live_bots.created_bot_proposal = None;
+        self.live_bots.new_bot_ui = external::NewBotUiState::default();
         self.live_bots.form = BotFormDraft {
+            preset: BotPreset::Owl,
+            palette: BotPalette::Indigo,
             agent_id: default_agent,
             chat_level: None,
             ..BotFormDraft::default()
@@ -5735,6 +5899,330 @@ impl Workbench {
             cx,
         );
         self.ensure_live_bot_avatar_packs(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_live_bot_connect_external(
+        &mut self,
+        step: external::NewBotConnectStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_live_bots_loaded(cx);
+        self.ensure_live_bots_inputs(window, cx);
+        if self.live_bots.external_connect.is_under_way() {
+            self.cancel_live_external_connect(cx);
+        }
+        self.live_bots.external_connect.reset_flow();
+        self.live_bots.mode = LiveBotMode::ConnectExternal(step);
+        self.live_bots.narrow_detail_open = true;
+        self.live_bots.action_error = None;
+        self.live_bots.new_bot_ui.close_popups();
+
+        if let external::NewBotConnectStep::Provider(provider) = step {
+            let connected: Vec<&LiveBot> = self
+                .live_bots
+                .bots
+                .iter()
+                .filter(|b| b.external_provider() == Some(provider))
+                .collect();
+            let used_colors: Vec<external::ExternalColor> = connected
+                .iter()
+                .filter_map(|b| b.external.as_ref().and_then(|e| e.color()))
+                .collect();
+            self.live_bots.external_connect.color = if connected.is_empty() {
+                None
+            } else {
+                external::ExternalColor::ALL
+                    .iter()
+                    .copied()
+                    .find(|c| !used_colors.contains(c))
+                    .or(Some(external::ExternalColor::Teal))
+            };
+            let taken: Vec<&str> = self
+                .live_bots
+                .bots
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect();
+            let suggested_name = external::external_bot_name(provider, &taken);
+            if let Some(inp) = self.live_bots.external_connect.name_input.clone() {
+                inp.update(cx, |st, cx| st.set_value(suggested_name, window, cx));
+            }
+            if let Some(inp) = self.live_bots.external_connect.api_key_input.clone() {
+                inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+            }
+            self.fetch_live_external_options(provider, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_live_external_options(
+        &mut self,
+        provider: external::ExternalProvider,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_bots.external_connect.options_provider = Some(provider);
+        self.live_bots.external_connect.options = None;
+        self.live_bots.external_connect.options_error = None;
+        self.live_bots.external_connect.options_pending = None;
+        if provider == external::ExternalProvider::Cue {
+            return;
+        }
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "externalOptions",
+            "provider": provider.as_wire(),
+        });
+        if let Some(token) = self.send_service("bots", id, payload, cx) {
+            self.live_bots.external_connect.options_pending =
+                Some((PendingSlot { token, id }, provider));
+        }
+    }
+
+    pub(crate) fn start_live_external_connect(
+        &mut self,
+        provider: external::ExternalProvider,
+        own_sign_in: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_bots.external_connect.is_under_way()
+        {
+            return;
+        }
+        let connected_count = self
+            .live_bots
+            .bots
+            .iter()
+            .filter(|b| b.external_provider() == Some(provider))
+            .count();
+        let another = connected_count > 0;
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("externalConnect"));
+        payload.insert("provider".into(), json!(provider.as_wire()));
+        if another {
+            let taken: Vec<&str> = self
+                .live_bots
+                .bots
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect();
+            let raw_name = self
+                .live_bots
+                .external_connect
+                .name_input
+                .as_ref()
+                .map(|e| e.read(cx).value().trim().to_string())
+                .unwrap_or_default();
+            let final_name = if raw_name.is_empty() {
+                external::external_bot_name(provider, &taken)
+            } else {
+                raw_name.chars().take(MAX_NAME_CHARS).collect()
+            };
+            payload.insert("name".into(), json!(final_name));
+            if let Some(color) = self.live_bots.external_connect.color {
+                payload.insert("color".into(), json!(color.as_wire()));
+            }
+        }
+        if provider == external::ExternalProvider::Cue {
+            let key = self
+                .live_bots
+                .external_connect
+                .api_key_input
+                .as_ref()
+                .map(|e| e.read(cx).value().trim().to_string())
+                .unwrap_or_default();
+            if key.is_empty() {
+                return;
+            }
+            payload.insert("apiKey".into(), json!(key));
+        }
+        if own_sign_in || (provider == external::ExternalProvider::Dots && another) {
+            payload.insert("ownSignIn".into(), json!(true));
+        }
+
+        let id = self.active;
+        if let Some(token) = self.send_service("bots", id, Value::Object(payload), cx) {
+            self.live_bots.external_connect.connect_pending =
+                Some((PendingSlot { token, id }, provider));
+            self.live_bots.external_connect.connect_id = None;
+            self.live_bots.external_connect.connect_provider = Some(provider);
+            self.live_bots.external_connect.error = None;
+            self.live_bots.external_connect.phase =
+                Some(external::ExternalConnectPhase::Preparing { percent: None });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_live_external_connect(&mut self, cx: &mut Context<Self>) {
+        if let Some(connect_id) = self.live_bots.external_connect.connect_id.take()
+            && self.live.is_some()
+            && self.services_ready()
+        {
+            let _ = self.send_service(
+                "bots",
+                self.active,
+                json!({
+                    "action": "externalConnectCancel",
+                    "connectId": connect_id,
+                }),
+                cx,
+            );
+        }
+        self.live_bots.external_connect.reset_flow();
+        cx.notify();
+    }
+
+    pub(crate) fn retry_live_external_bot(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_bots.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "bots",
+            id,
+            json!({ "action": "externalRetry", "botId": bot_id }),
+            cx,
+        ) {
+            self.live_bots.action_error = None;
+            self.live_bots.mutation_pending = Some(MutationPending {
+                token,
+                id,
+                kind: MutationKind::ExternalRetry(bot_id),
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_live_bot_example(
+        &mut self,
+        example_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
+        self.live_bots.new_bot_ui.examples_open = false;
+        self.live_bots.new_bot_ui.server_handle_error = None;
+        let Some(id) = example_id else {
+            self.live_bots.form.preset = BotPreset::Owl;
+            self.live_bots.form.palette = BotPalette::Indigo;
+            self.live_bots.form.avatar_mode = BotAvatarMode::Preset;
+            self.live_bots.form.palette_touched = false;
+            self.live_bots.form.handle_touched = false;
+            self.live_bots.form.description.clear();
+            self.live_bots.new_bot_ui.name_touched = false;
+            self.live_bots.new_bot_ui.description_touched = false;
+            self.set_live_bot_form_inputs(
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                window,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let (ex_name, ex_handle, preset, palette, role): (
+            &str,
+            &str,
+            BotPreset,
+            BotPalette,
+            &str,
+        ) = match id {
+            "dev-manager" => (
+                t.tr("Dev Manager", "研发管家"),
+                "dev",
+                BotPreset::Fox,
+                BotPalette::Fox,
+                t.tr(
+                    "You are the user's development manager across their projects.\n\nScope:\n- Turn goals into concrete changes in the repositories you have access to.\n- Run builds and tests before handing work back.\n- Ask before deleting data, pushing to shared branches, or changing outside your grants.\n\nDelivery:\n- Report what changed, which checks ran, and any follow-up left.",
+                    "你是用户在多个项目中的研发管家。\n\n职责范围：\n- 把需求拆解并落实到已授权仓库的具体改动里。\n- 交付前运行必要的构建与测试。\n- 删除数据、推送共享分支或超出授权范围前，先向用户确认。\n\n交付方式：\n- 汇报改动点、运行过的检查以及遗留事项。",
+                ),
+            ),
+            "pr-reviewer" => (
+                t.tr("PR Reviewer", "PR 审查官"),
+                "reviewer",
+                BotPreset::Owl,
+                BotPalette::Indigo,
+                t.tr(
+                    "You review pull requests and diffs for correctness, regressions, and edge cases.\n\nScope:\n- Read diffs, related code, and tests without editing repository files unless asked.\n- Flag concrete bugs, security gaps, and missing tests with file and line references.\n\nDelivery:\n- Lead with blocking findings, followed by concise improvement suggestions.",
+                    "你负责审查 Pull Request 与代码差异，排查逻辑错误、回归风险和边界问题。\n\n职责范围：\n- 阅读改动、上下文代码和测试；未获要求时不直接修改仓库文件。\n- 给出带文件与行号的具体问题、安全隐患和缺失测试。\n\n交付方式：\n- 先列阻断性问题，再列简明的改进建议。",
+                ),
+            ),
+            "ci-oncall" => (
+                t.tr("CI On-Call", "CI 值班员"),
+                "oncall",
+                BotPreset::Penguin,
+                BotPalette::Amber,
+                t.tr(
+                    "You triage failing CI checks, diagnose root causes, and propose minimal fixes.\n\nScope:\n- Inspect failure logs, reproduce issues locally, and isolate flaky vs. real regressions.\n- Open a minimal patch or clear diagnosis without touching unrelated code.\n\nDelivery:\n- State the failing check, root cause, reproduction steps, and verified fix or next action.",
+                    "你负责值守 CI 失败检查、定位根因并给出最小修复方案。\n\n职责范围：\n- 查看失败日志并在本地复现，区分偶发抖动与真实回归。\n- 仅做最小必要改动或给出清晰诊断，不碰无关代码。\n\n交付方式：\n- 说明失败项、根因、复现方式，以及已验证的修复或下一步建议。",
+                ),
+            ),
+            _ => return,
+        };
+        let mut handle = ex_handle.to_string();
+        if self.live_bots.bots.iter().any(|b| b.handle == handle) {
+            for n in 2..=99 {
+                let candidate = format!("{ex_handle}-{n}");
+                if !self.live_bots.bots.iter().any(|b| b.handle == candidate) {
+                    handle = candidate;
+                    break;
+                }
+            }
+        }
+        let summary = external::role_summary(role);
+        let cur_name = self
+            .live_bots
+            .name_input
+            .as_ref()
+            .map(|e| e.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let next_name = if self.live_bots.new_bot_ui.name_touched && !cur_name.is_empty() {
+            cur_name
+        } else {
+            ex_name.to_string()
+        };
+        let cur_handle = self
+            .live_bots
+            .handle_input
+            .as_ref()
+            .map(|e| e.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let next_handle = if self.live_bots.form.handle_touched && !cur_handle.is_empty() {
+            cur_handle
+        } else {
+            handle
+        };
+        let next_desc = if self.live_bots.new_bot_ui.description_touched
+            && !self.live_bots.form.description.trim().is_empty()
+        {
+            self.live_bots.form.description.clone()
+        } else {
+            summary
+        };
+        if !self.live_bots.form.palette_touched {
+            self.live_bots.form.avatar_mode = BotAvatarMode::Preset;
+            self.live_bots.form.preset = preset;
+            self.live_bots.form.palette = palette;
+        }
+        self.live_bots.form.description = next_desc.clone();
+        self.set_live_bot_form_inputs(
+            next_name,
+            next_handle,
+            next_desc,
+            self.live_bots.form.monogram_text.clone(),
+            role.to_string(),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -5759,6 +6247,11 @@ impl Workbench {
         self.live_bots.confirm_move_home = None;
         self.live_bots.confirm_takeover_bot = None;
         self.live_bots.created_bot_proposal = None;
+        self.live_bots.new_bot_ui = external::NewBotUiState {
+            name_touched: !name.trim().is_empty(),
+            description_touched: !description.trim().is_empty(),
+            ..external::NewBotUiState::default()
+        };
         self.live_bots.form = draft;
         self.set_live_bot_form_inputs(name, handle, description, monogram, role, window, cx);
         self.ensure_live_bot_avatar_packs(cx);
@@ -5960,6 +6453,11 @@ impl Workbench {
         self.live_bots.action_error = None;
         self.live_bots.confirm_delete_bot = None;
         self.live_bots.confirm_move_home = None;
+        self.live_bots.new_bot_ui = external::NewBotUiState {
+            name_touched: true,
+            description_touched: true,
+            ..external::NewBotUiState::default()
+        };
         self.live_bots.form = BotFormDraft {
             draft_avatar: None,
             description: bot.description.clone(),
@@ -6182,8 +6680,18 @@ impl Workbench {
                 map.insert("action".into(), json!("create"));
                 map.insert("name".into(), json!(name));
                 map.insert("handle".into(), json!(handle));
-                if !self.live_bots.form.description.is_empty() {
-                    map.insert("description".into(), json!(self.live_bots.form.description));
+                let effective_desc: String = if !self.live_bots.form.description.is_empty() {
+                    self.live_bots.form.description.clone()
+                } else if !self.live_bots.new_bot_ui.description_touched {
+                    external::role_summary(&role)
+                        .chars()
+                        .take(MAX_DESCRIPTION_CHARS)
+                        .collect()
+                } else {
+                    String::new()
+                };
+                if !effective_desc.is_empty() {
+                    map.insert("description".into(), json!(effective_desc));
                 }
                 map.insert(
                     "palette".into(),
@@ -6300,7 +6808,7 @@ impl Workbench {
                     }
                 }
             }
-            LiveBotMode::Browse => {}
+            LiveBotMode::Browse | LiveBotMode::ConnectExternal(_) => {}
         }
     }
 
@@ -7562,6 +8070,18 @@ impl Workbench {
     }
 
     fn live_bot_avatar_tile(&self, bot: &LiveBot, size_px: f32, show_status: bool) -> Div {
+        if let Some(ext) = bot.external.as_ref()
+            && let Some(provider) = ext.provider()
+            && external::shows_external_mark(provider, &bot.avatar)
+        {
+            return external::render_external_face(
+                provider,
+                ext.color(),
+                bot.external_away(),
+                size_px,
+                self.theme,
+            );
+        }
         let allow_preview = self.live_bots.selected_bot_id.as_deref() == Some(bot.id.as_str());
         let expr = self.live_bots.bot_expression_state(bot, allow_preview);
         let raster = self
@@ -8976,6 +9496,10 @@ impl Workbench {
             }
             ApplyOutcome::OpenCreatePrefill(prefill) => {
                 self.open_live_bot_create_prefilled(*prefill, window, cx);
+            }
+            ApplyOutcome::ExternalConnected { bot_id } => {
+                self.ensure_live_bots_list(cx);
+                self.select_live_bot(bot_id, window, cx);
             }
         }
     }

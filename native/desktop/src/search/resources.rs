@@ -1199,7 +1199,7 @@ impl Workbench {
             .map(|e| e.read(cx).value().to_string())
             .unwrap_or_default();
         match &self.live_bots.mode {
-            LiveBotMode::Browse => false,
+            LiveBotMode::Browse | LiveBotMode::ConnectExternal(_) => false,
             LiveBotMode::Create => {
                 !name.trim().is_empty()
                     || !handle.trim().is_empty()

@@ -3179,5 +3179,135 @@ if (import.meta.main) {
   })
   assert.equal(copiedNoBot.sessionId, 'sess_copied_no_bot')
 
+  // Verify external Bot account RPC forwarding, validation, and push sanitization.
+  const extCalls = []
+  const extEmitted = []
+  const extSvc = new module.BotsService({
+    port: {
+      async request(method, params) {
+        extCalls.push([method, params])
+        if (method === 'bots.externalOptions') {
+          if (params.provider === 'muse') {
+            return { muse: { available: true, installed: false, version: '0.4.2' } }
+          }
+          return { dots: { codex: 'signed_in', email: 'dev@example.com' } }
+        }
+        if (method === 'bots.externalConnect') {
+          return { connectId: 'conn_ext_1' }
+        }
+        if (method === 'bots.externalConnectCancel') return undefined
+        if (method === 'bots.externalRetry') return undefined
+        throw new Error(`unexpected ${method}`)
+      },
+    },
+    emit(token, payload) {
+      extEmitted.push([token, payload])
+    },
+    resolveProject: (p) => String(p),
+  })
+  const museOpts = await extSvc.handle(0, 3001, {
+    action: 'externalOptions',
+    provider: 'muse',
+  })
+  assert.deepEqual(museOpts, {
+    action: 'externalOptions',
+    provider: 'muse',
+    options: { muse: { available: true, installed: false, version: '0.4.2' } },
+  })
+  const dotsOpts = await extSvc.handle(0, 3002, {
+    action: 'externalOptions',
+    provider: 'dots',
+  })
+  assert.deepEqual(dotsOpts, {
+    action: 'externalOptions',
+    provider: 'dots',
+    options: { dots: { codex: 'signed_in', email: 'dev@example.com' } },
+  })
+  const connRes = await extSvc.handle(0, 3003, {
+    action: 'externalConnect',
+    provider: 'cue',
+    name: 'cue 2',
+    color: 'teal',
+    apiKey: 'sk-test-key',
+  })
+  assert.deepEqual(connRes, {
+    action: 'externalConnect',
+    provider: 'cue',
+    connectId: 'conn_ext_1',
+  })
+  assert.deepEqual(extCalls[2], [
+    'bots.externalConnect',
+    { provider: 'cue', name: 'cue 2', color: 'teal', apiKey: 'sk-test-key' },
+  ])
+  await assert.rejects(
+    () =>
+      extSvc.handle(0, 3004, {
+        action: 'externalConnect',
+        provider: 'unknown',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      extSvc.handle(0, 3005, {
+        action: 'externalConnect',
+        provider: 'muse',
+        color: 'neon',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  assert.deepEqual(
+    await extSvc.handle(0, 3006, {
+      action: 'externalConnectCancel',
+      connectId: 'conn_ext_1',
+    }),
+    { action: 'externalConnectCancel', connectId: 'conn_ext_1' },
+  )
+  assert.deepEqual(
+    await extSvc.handle(0, 3007, {
+      action: 'externalRetry',
+      botId: 'bot_ext_1',
+    }),
+    { action: 'externalRetry', botId: 'bot_ext_1' },
+  )
+  extSvc.receive({
+    type: 'bot.externalConnect',
+    state: {
+      connectId: 'conn_ext_1',
+      phase: 'waiting',
+      url: 'https://auth.example.com/login',
+    },
+  })
+  extSvc.receive({
+    type: 'bot.externalConnect',
+    state: {
+      connectId: 'conn_ext_1',
+      phase: 'waiting',
+      url: 'javascript:alert(1)',
+    },
+  })
+  assert.deepEqual(extEmitted[0], [
+    0,
+    {
+      event: 'externalConnect',
+      state: {
+        connectId: 'conn_ext_1',
+        phase: 'waiting',
+        url: 'https://auth.example.com/login',
+      },
+    },
+  ])
+  assert.deepEqual(extEmitted[1], [
+    0,
+    {
+      event: 'externalConnect',
+      state: {
+        connectId: 'conn_ext_1',
+        phase: 'waiting',
+        url: null,
+      },
+    },
+  ])
+
   console.log('Live bots checks passed.')
 }

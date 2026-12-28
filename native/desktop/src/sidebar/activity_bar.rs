@@ -2110,84 +2110,96 @@ impl Workbench {
             } else {
                 let bots_active = self.page == Page::Bots;
                 let bots_hovered = self.sidebar.hovered == Some(HoveredItem::BotsHead);
-                section.child(
-                    row()
-                        .id("ab-demo-bots-head")
-                        .w_full()
-                        .h(m.row_h)
-                        .pr(m.side_pr)
-                        .rounded(px(8.))
-                        .justify_between()
-                        .flex_shrink_0()
-                        .when(bots_active, |el| el.bg(t.c("shell-select")))
-                        .on_hover(cx.listener(|this, &hov, _, cx| {
-                            this.set_hovered(HoveredItem::BotsHead, hov, cx);
-                        }))
-                        .child(
-                            row()
-                                .id("ab-demo-bots-toggle")
-                                .role(Role::Button)
-                                .aria_expanded(bots_open)
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .gap(px(2.))
-                                .cursor_pointer()
-                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_sidebar_popups(cx);
-                                    this.navigate(Page::Bots, window, cx);
-                                }))
-                                .child(row().size(px(22.)).justify_center().flex_shrink_0().child(
-                                    crate::ui::chevron(
-                                        "ab-demo-bots-chev",
-                                        bots_open,
-                                        13.,
-                                        t.c("shell-faint"),
-                                        t,
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(m.text(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if bots_active || bots_hovered {
-                                            t.c("shell-ink")
-                                        } else {
-                                            t.c("shell-muted")
-                                        })
-                                        .child(t.tr("Bots", "Bot")),
-                                )
-                                .map(|button| {
-                                    self.sidebar.row_focus.row(
-                                        button,
-                                        super::FocusRow::Fixed,
-                                        bots_active,
-                                        cx,
+                section
+                    .child(
+                        row()
+                            .id("ab-demo-bots-head")
+                            .w_full()
+                            .h(m.sec_h)
+                            .px(m.row_pad)
+                            .pr(m.side_pr)
+                            .rounded(px(6.))
+                            .justify_between()
+                            .flex_shrink_0()
+                            .on_hover(cx.listener(|this, &hov, _, cx| {
+                                this.set_hovered(HoveredItem::BotsHead, hov, cx);
+                            }))
+                            .child(
+                                row()
+                                    .id("ab-demo-bots-toggle")
+                                    .role(Role::Button)
+                                    .aria_expanded(bots_open)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .gap(px(4.))
+                                    .cursor_pointer()
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_sidebar_popups(cx);
+                                        this.sidebar.bots_collapsed = !this.sidebar.bots_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(m.text(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if bots_active || bots_hovered {
+                                                t.c("shell-ink")
+                                            } else {
+                                                t.c("shell-faint")
+                                            })
+                                            .child(t.tr("Bots", "Bot")),
                                     )
-                                }),
-                        )
-                        .child(
-                            icon_btn(
-                                "ab-demo-bots-add",
-                                (24., 24.),
-                                6.,
-                                "Add01Icon",
-                                14.,
-                                t.tr("Bots", "Bot"),
-                                t.c("shell-muted"),
-                                chip,
-                                t,
+                                    .when(bots_hovered || !bots_open, |el| {
+                                        el.child(crate::ui::chevron(
+                                            "ab-demo-bots-chev",
+                                            bots_open,
+                                            12.,
+                                            t.c("shell-faint"),
+                                            t,
+                                        ))
+                                    })
+                                    .map(|button| {
+                                        self.sidebar.row_focus.row(
+                                            button,
+                                            super::FocusRow::Fixed,
+                                            bots_active && !bots_open,
+                                            cx,
+                                        )
+                                    }),
                             )
-                            .tab_stop(false)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.close_sidebar_popups(cx);
-                                    this.navigate(Page::Bots, window, cx);
-                                },
-                            )),
-                        ),
-                )
+                            .when(!bots_open && bots_hovered, |el| {
+                                el.child(
+                                    icon_btn(
+                                        "ab-demo-bots-add",
+                                        (24., 24.),
+                                        6.,
+                                        "Add01Icon",
+                                        14.,
+                                        t.tr("New Bot", "新建 Bot"),
+                                        t.c("shell-muted"),
+                                        chip,
+                                        t,
+                                    )
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.close_sidebar_popups(cx);
+                                            this.navigate(Page::Bots, window, cx);
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .when(bots_open, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .pr(m.side_pr)
+                                .child(self.render_new_bot_slot(m, cx)),
+                        )
+                    })
             }
         });
 

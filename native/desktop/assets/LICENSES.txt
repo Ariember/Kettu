@@ -4,7 +4,7 @@ https://github.com/KettuAI/Kettu/tree/2f4d4a98e03c388f7e0931f6aa424295f120d2bc/s
 
 Claude, Antigravity, Devin and GitHub Copilot marks: ACP Registry (Apache-2.0).
 https://github.com/agentclientprotocol/registry
-Codex mark: https://github.com/lobehub/lobe-icons (MIT), Copyright (c) LobeHub.
+Codex, Muse, Manus (cue) and OpenAI (dots) marks: https://github.com/lobehub/lobe-icons (MIT), Copyright (c) LobeHub.
 OpenCode mark: https://github.com/sst/opencode (MIT), Copyright (c) SST.
 Apple, Linux and Windows marks: https://simpleicons.org (CC0-1.0), Windows from v12.0.0.
 

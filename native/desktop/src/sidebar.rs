@@ -672,6 +672,7 @@ pub(crate) fn agent_mark_color(agent: &str, t: Theme) -> Hsla {
         "ClaudeMark" => t.c("brand-claude"),
         "CodexMark" => t.c("brand-codex-2"),
         "AntigravityMark" => t.c("brand-antigravity-blue"),
+        "MuseMark" => t.c("brand-muse-chat-2"),
         _ => t.c("shell-ink"),
     }
 }
@@ -2243,6 +2244,7 @@ impl Workbench {
             scroller = self.append_bot_group(scroller, m, child_ix, window, cx);
         }
         if self.live.is_none() {
+            let bots_open = !self.sidebar.bots_collapsed;
             let bots_active = self.page == Page::Bots;
             let bots_hovered = self.sidebar.hovered == Some(HoveredItem::BotsHead);
             scroller = scroller.child(
@@ -2254,7 +2256,6 @@ impl Workbench {
                     .rounded(px(6.))
                     .justify_between()
                     .flex_shrink_0()
-                    .when(bots_active, |el| el.bg(t.c("shell-select")))
                     .on_hover(cx.listener(|this, &hov, _, cx| {
                         this.set_hovered(HoveredItem::BotsHead, hov, cx)
                     }))
@@ -2263,15 +2264,17 @@ impl Workbench {
                             .id("section-bots-toggle")
                             .role(Role::Button)
                             .aria_label(t.tr("Bots", "Bot"))
+                            .aria_expanded(bots_open)
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .cursor_pointer()
                             .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar.close_popups();
-                                this.navigate(Page::Bots, window, cx);
+                                this.sidebar.bots_collapsed = !this.sidebar.bots_collapsed;
+                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -2284,35 +2287,52 @@ impl Workbench {
                                     })
                                     .child(t.tr("Bots", "Bot")),
                             )
-                            .when(bots_hovered, |el| {
-                                el.child(icon("ArrowRight01Icon", 12., t.c("shell-faint")))
+                            .when(bots_hovered || !bots_open, |el| {
+                                el.child(crate::ui::chevron(
+                                    "section-bots-chev",
+                                    bots_open,
+                                    12.,
+                                    t.c("shell-faint"),
+                                    t,
+                                ))
                             })
                             .map(|button| {
-                                self.sidebar
-                                    .row_focus
-                                    .row(button, FocusRow::Item, bots_active, cx)
+                                self.sidebar.row_focus.row(
+                                    button,
+                                    FocusRow::Item,
+                                    bots_active && !bots_open,
+                                    cx,
+                                )
                             }),
                     )
-                    .child(
-                        icon_btn(
-                            "section-bots-add",
-                            m.tool_size(),
-                            6.,
-                            "Add01Icon",
-                            14.,
-                            t.tr("Bots", "Bot"),
-                            t.c("shell-muted"),
-                            chip,
-                            t,
+                    .when(!bots_open && bots_hovered, |el| {
+                        el.child(
+                            icon_btn(
+                                "section-bots-add",
+                                m.tool_size(),
+                                6.,
+                                "Add01Icon",
+                                14.,
+                                t.tr("New Bot", "新建 Bot"),
+                                t.c("shell-muted"),
+                                chip,
+                                t,
+                            )
+                            .tab_stop(false)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.sidebar.close_popups();
+                                    this.navigate(Page::Bots, window, cx);
+                                },
+                            )),
                         )
-                        .tab_stop(false)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.navigate(Page::Bots, window, cx);
-                        })),
-                    ),
+                    }),
             );
             *child_ix += 1;
+            if bots_open {
+                scroller = scroller.child(self.render_new_bot_slot(m, cx));
+                *child_ix += 1;
+            }
         }
 
         self.append_projects_list_body(
