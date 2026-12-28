@@ -88,6 +88,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/agent-host/mcp-router/router.test.ts',
   'src/agent-host/pi/extension.test.ts',
   'src/agent-host/process-tree.test.ts',
+  'src/agent-host/project-move/move.test.ts',
   'src/agent-host/routines/manager.test.ts',
   'src/agent-host/search/index-without-fts.test.ts',
   'src/agent-host/settings-file.test.ts',
