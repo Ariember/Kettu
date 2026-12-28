@@ -1,172 +1,337 @@
-// The Kettu icon: an orange fox's head on a rounded tile, as one SVG template. Its coordinates are
-// those of the 974 px tile the approved artwork was traced on; each framing scales them.
+// The Kettu icon: a light, leaping origami fox on a rounded tile, as one SVG template.
+// Coordinates use a 0..100 unit tile mapped onto the 974 px continuous-corner badge on a 1024 px canvas.
 
 const TILE = { x: 136.5, y: 139.75, size: 974 }
 const CANVAS = 1024
 // The shipped tile is 960 px on the 1024 px canvas.
 const TILE_INSET = 32
-// The fox is drawn about x = 620; this centres it on the tile.
-const FOX_DX = 3.5
 // Continuous corners: each side leaves the corner 221 px away, with 122 px handles.
 const CORNER = { length: 221, handle: 122 }
 
-const DEFS = `
-  <clipPath id="badgeClip"><use xlink:href="#badge"/></clipPath>
-  <linearGradient id="baseGrad" x1="248" y1="904" x2="1015" y2="199" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FE7821"/><stop offset=".40" stop-color="#FA5615"/><stop offset=".73" stop-color="#FF4315"/><stop offset="1" stop-color="#D91F0A"/>
+// Bounds of the leaping origami fox in 0..100 tile space.
+const FOX_BOUNDS = { x0: 11.4, x1: 88.6, y0: 14.5, y1: 80.5 }
+
+// Twenty-three origami paper facets tracing the approved leaping paper fox in back-to-front order.
+const LEAPING_FOX_FACETS = [
+  {
+    id: 'tail-back',
+    d: 'M 26.2 49.0 L 37.5 56.8 L 30.6 55.5 Z',
+    fill: '#FC6E08',
+    role: 'primaryLit',
+    mono: 0.84,
+    trayBrand: '#FF8638',
+  },
+  {
+    id: 'tail-orange-left',
+    d: 'M 11.4 50.6 C 14.4 56.2 19.0 61.6 24.4 63.7 L 18.7 53.0 Z',
+    fill: 'url(#gTailOrangeL)',
+    role: 'bellyLit',
+    mono: 0.86,
+    trayBrand: '#FF984B',
+  },
+  {
+    id: 'tail-orange-right',
+    d: 'M 18.7 53.0 L 24.4 63.7 C 25.5 64.2 27.6 64.0 34.4 62.6 L 37.5 56.8 L 30.6 55.5 Z',
+    fill: 'url(#gTailOrangeR)',
+    role: 'primaryDeep',
+    mono: 1.0,
+    trayBrand: '#FA5615',
+  },
+  {
+    id: 'tail-white-left',
+    d: 'M 11.4 50.6 C 12.6 45.2 14.8 40.6 18.2 38.6 C 22.0 36.5 26.6 36.4 30.5 36.6 C 25.1 38.4 20.9 42.8 17.7 52.8 Z',
+    fill: 'url(#gTailWhiteL)',
+    role: 'accentBright',
+    mono: 0.62,
+    trayBrand: '#FFF4EB',
+    whiteEdge: true,
+  },
+  {
+    id: 'tail-white-right',
+    d: 'M 17.7 52.8 C 20.9 42.8 25.1 38.4 30.5 36.6 C 25.5 40.4 24.3 45.0 26.4 49.2 L 30.6 55.5 Z',
+    fill: 'url(#gTailWhiteR)',
+    role: 'accentShade',
+    mono: 0.54,
+    trayBrand: '#FFE2CE',
+    whiteEdge: true,
+  },
+  {
+    id: 'front-leg-top',
+    d: 'M 69.5 48.2 L 78.0 42.6 L 83.2 45.0 L 88.6 47.1 L 83.0 46.2 L 78.4 46.8 L 73.2 50.6 Z',
+    fill: 'url(#gFrontTop)',
+    role: 'primaryDeep',
+    mono: 0.92,
+    trayBrand: '#E8470A',
+  },
+  {
+    id: 'front-leg-top-rim',
+    d: 'M 78.0 42.6 Q 84.8 43.3 88.6 47.1 L 83.2 45.1 Z',
+    fill: 'url(#gFrontTopRim)',
+    role: 'primaryLit',
+    mono: 0.84,
+    trayBrand: '#FF8638',
+  },
+  {
+    id: 'ear-far-orange',
+    d: 'M 68.9 14.5 L 65.5 23.8 L 67.8 25.6 L 69.8 24.6 Z',
+    fill: 'url(#gEarFarO)',
+    role: 'primaryMid',
+    mono: 0.94,
+    trayBrand: '#F55B15',
+  },
+  {
+    id: 'ear-far-white',
+    d: 'M 68.9 14.5 L 74.2 25.4 L 69.8 24.6 Z',
+    fill: '#F2E9E8',
+    role: 'accentMid',
+    mono: 0.58,
+    trayBrand: '#FFE7D6',
+    whiteEdge: true,
+  },
+  {
+    id: 'hind-shadow',
+    d: 'M 33.8 70.6 L 43.8 68.0 L 50.6 61.0 L 45.4 60.8 L 36.4 68.2 Z',
+    fill: '#D53703',
+    role: 'primaryShadow',
+    mono: 0.82,
+    trayBrand: '#D83B05',
+  },
+  {
+    id: 'hind-tip',
+    d: 'M 24.6 80.5 L 28.0 72.1 L 34.1 70.4 Z',
+    fill: 'url(#gHindTip)',
+    role: 'primaryDeep',
+    mono: 1.0,
+    trayBrand: '#EB4A0C',
+  },
+  {
+    id: 'hind-knee',
+    d: 'M 28.0 72.1 L 29.8 68.5 L 38.0 62.6 L 36.7 68.8 L 34.1 70.4 Z',
+    fill: 'url(#gHindKnee)',
+    role: 'primaryLit',
+    mono: 0.9,
+    trayBrand: '#FF7D2E',
+  },
+  {
+    id: 'hind-thigh-back',
+    d: 'M 32.6 66.4 L 40.0 51.6 L 41.2 50.0 L 38.0 62.6 Z',
+    fill: '#F55102',
+    role: 'primaryDeep',
+    mono: 0.92,
+    trayBrand: '#E8480A',
+  },
+  {
+    id: 'front-leg-bot-under',
+    d: 'M 74.0 53.7 L 78.4 53.3 L 83.1 57.9 L 78.5 55.2 Z',
+    fill: '#BD2A01',
+    role: 'primaryShadow',
+    mono: 0.82,
+    trayBrand: '#C93304',
+  },
+  {
+    id: 'front-leg-bot-arm',
+    d: 'M 62.3 56.6 L 68.0 49.3 L 74.4 50.3 L 78.4 53.6 L 74.6 53.9 Z',
+    fill: 'url(#gFrontBotArm)',
+    role: 'primaryMid',
+    mono: 0.96,
+    trayBrand: '#FA5815',
+  },
+  {
+    id: 'front-leg-bot-paw',
+    d: 'M 74.4 50.3 L 80.7 52.3 Q 82.4 55.0 83.1 57.9 L 78.2 53.6 Z',
+    fill: 'url(#gFrontBotPaw)',
+    role: 'primaryLit',
+    mono: 0.92,
+    trayBrand: '#FF7C2E',
+  },
+  {
+    id: 'torso-main',
+    d: 'M 50.7 55.0 L 59.6 42.1 L 63.6 37.6 L 67.8 36.8 L 68.0 49.3 Z',
+    fill: 'url(#gTorso)',
+    role: 'primaryDeep',
+    mono: 1.0,
+    trayBrand: '#F24D0D',
+  },
+  {
+    id: 'belly-lit',
+    d: 'M 45.5 62.3 L 50.7 55.0 L 68.0 49.3 L 60.6 58.2 Z',
+    fill: 'url(#gBelly)',
+    role: 'bellyLit',
+    mono: 0.84,
+    trayBrand: '#FF9A4D',
+  },
+  {
+    id: 'haunch-main',
+    d: 'M 41.2 50.0 L 59.6 42.1 L 45.5 62.3 L 36.7 68.8 Z',
+    fill: 'url(#gHaunch)',
+    role: 'primaryLit',
+    mono: 0.96,
+    trayBrand: '#FF7424',
+  },
+  {
+    id: 'chest-side',
+    d: 'M 73.6 35.6 L 74.8 34.8 L 73.4 44.2 L 70.0 51.5 Z',
+    fill: 'url(#gChestSide)',
+    role: 'accentShade',
+    mono: 0.56,
+    trayBrand: '#FCDDC7',
+    whiteEdge: true,
+  },
+  {
+    id: 'chest-white',
+    d: 'M 66.4 37.2 L 74.4 35.2 L 70.0 51.5 L 69.6 51.8 L 64.4 44.2 Z',
+    fill: 'url(#gChestWhite)',
+    role: 'accentBright',
+    mono: 0.66,
+    trayBrand: '#FFF4EB',
+    whiteEdge: true,
+  },
+  {
+    id: 'ear-near-orange',
+    d: 'M 57.5 17.4 L 57.1 30.8 L 60.0 36.6 L 67.8 25.5 Z',
+    fill: 'url(#gEarNearO)',
+    role: 'primaryMid',
+    mono: 1.0,
+    trayBrand: '#FA5615',
+  },
+  {
+    id: 'ear-near-white',
+    d: 'M 58.5 18.7 L 66.9 26.0 L 61.8 32.9 Z',
+    fill: 'url(#gEarNearW)',
+    role: 'accentBright',
+    mono: 0.62,
+    trayBrand: '#FFF3E8',
+    whiteEdge: true,
+  },
+  {
+    id: 'head-crown',
+    d: 'M 62.5 32.1 Q 67.2 25.0 70.2 24.4 L 77.8 26.8 L 83.5 26.5 L 72.6 29.7 Z',
+    fill: 'url(#gHeadCrown)',
+    role: 'primaryLit',
+    mono: 1.0,
+    trayBrand: '#FF7828',
+  },
+  {
+    id: 'head-cheek-orange',
+    d: 'M 58.8 39.2 L 62.5 32.1 L 72.6 29.7 L 61.2 38.4 Z',
+    fill: 'url(#gHeadCheekO)',
+    role: 'primaryDeep',
+    mono: 0.94,
+    trayBrand: '#EC490C',
+  },
+  {
+    id: 'nose-fold',
+    d: 'M 72.6 29.7 L 83.5 26.5 L 82.1 29.2 L 82.0 27.6 Z',
+    fill: '#C42800',
+    role: 'nose',
+    mono: 1.0,
+    trayBrand: '#B82800',
+  },
+  {
+    id: 'jaw-shade',
+    d: 'M 66.4 37.3 L 73.7 35.7 L 82.0 29.2 L 74.6 35.3 Z',
+    fill: '#D5BCB7',
+    role: 'accentShade',
+    mono: 0.54,
+    trayBrand: '#F5D5BE',
+    whiteEdge: true,
+  },
+  {
+    id: 'cheek-white',
+    d: 'M 61.2 38.4 L 72.6 29.7 L 82.1 27.6 L 82.0 29.2 L 73.7 35.7 Z',
+    fill: 'url(#gCheekWhite)',
+    role: 'accentMid',
+    mono: 0.68,
+    trayBrand: '#FFF3E9',
+    whiteEdge: true,
+  },
+]
+
+const BG_DEFS = `
+  <linearGradient id="bgGrad" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FEF4E9"/><stop offset=".55" stop-color="#FDEEE0"/><stop offset="1" stop-color="#FEEBDD"/>
   </linearGradient>
-  <radialGradient id="baseGlow" cx="280" cy="578" r="746" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF9D39" stop-opacity=".8"/><stop offset=".5" stop-color="#FF6120" stop-opacity=".06"/><stop offset="1" stop-color="#CD2100" stop-opacity=".10"/>
+  <radialGradient id="bgGlow" cx="47" cy="48" r="36" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFFDF5" stop-opacity=".88"/><stop offset=".55" stop-color="#FEF2DF" stop-opacity=".38"/><stop offset="1" stop-color="#FEEBDD" stop-opacity="0"/>
   </radialGradient>
-  <linearGradient id="topSheet" x1="230" y1="160" x2="670" y2="376" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFC364"/><stop offset=".38" stop-color="#FF9E34"/><stop offset=".77" stop-color="#F75A10"/><stop offset="1" stop-color="#F04C0E"/>
+  <linearGradient id="edgeLight" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity=".72"/><stop offset=".45" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="1" stop-color="#F7C7A3" stop-opacity=".28"/>
   </linearGradient>
-  <linearGradient id="midSheet" x1="252" y1="280" x2="1030" y2="690" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFAA48"/><stop offset=".27" stop-color="#FF8A26"/><stop offset=".64" stop-color="#FF6919"/><stop offset="1" stop-color="#FF9035"/>
-  </linearGradient>
-  <linearGradient id="midCenterGlow" x1="207" y1="525" x2="880" y2="880" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF7520"/><stop offset=".52" stop-color="#D93A08"/><stop offset="1" stop-color="#D83703"/>
-  </linearGradient>
-  <linearGradient id="lowerRibbon" x1="200" y1="950" x2="1030" y2="910" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF8121"/><stop offset=".23" stop-color="#FF9D2E"/><stop offset=".46" stop-color="#FD7522"/><stop offset=".74" stop-color="#F5480F"/><stop offset="1" stop-color="#FF7030"/>
-  </linearGradient>
-  <radialGradient id="lowerGlow" cx="1040" cy="709" r="383" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFE19F" stop-opacity=".95"/><stop offset=".4" stop-color="#FFB466" stop-opacity=".5"/><stop offset="1" stop-color="#FF7026" stop-opacity="0"/>
-  </radialGradient>
-  <linearGradient id="edgeLight" x1="160" y1="160" x2="1033" y2="1091" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFF1B9" stop-opacity=".68"/><stop offset=".25" stop-color="#FFFFFF" stop-opacity=".07"/><stop offset=".57" stop-color="#FFEA9A" stop-opacity="0"/><stop offset="1" stop-color="#FFF1D8" stop-opacity=".44"/>
-  </linearGradient>
-  <linearGradient id="valleyGrad" x1="450" y1="0" x2="1111" y2="0" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#A80C00" stop-opacity="0"/><stop offset=".3" stop-color="#A80C00" stop-opacity="0.6"/><stop offset=".75" stop-color="#A80C00" stop-opacity="0.6"/><stop offset="1" stop-color="#A80C00" stop-opacity="0.21"/>
-  </linearGradient>
-  <filter id="valleyBlur" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="16"/></filter>
-  <filter id="foxHalo" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="50"/><feOffset dx="0" dy="0" result="s"/><feFlood flood-color="#E00800" flood-opacity="0.7"/><feComposite in2="s" operator="in"/></filter>
-  <filter id="foxAmbient" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="24"/><feOffset dx="0" dy="4" result="s"/><feFlood flood-color="#D00800" flood-opacity="0.75"/><feComposite in2="s" operator="in"/></filter>
-  <filter id="foxCast" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="26"/><feOffset dx="18" dy="22" result="s"/><feFlood flood-color="#B80600" flood-opacity="0.75"/><feComposite in2="s" operator="in"/></filter>
-  <filter id="foxContact" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="8"/><feOffset dx="0" dy="14" result="s"/><feFlood flood-color="#980400" flood-opacity="0.85"/><feComposite in2="s" operator="in"/></filter>
-  <filter id="recessBlur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="5"/></filter>
-  <filter id="softWave" x="-15%" y="-15%" width="130%" height="140%"><feGaussianBlur stdDeviation="6"/></filter>
+  <filter id="shadowBlur" x="-30%" y="-200%" width="160%" height="500%"><feGaussianBlur stdDeviation="2.1"/></filter>
 `
 
-// What the fox itself is drawn with, which the glyph carries without the rest.
 const FOX_DEFS = `
-  <!-- Light comes from the upper left, so the right-hand parts keep their own, slightly darker stops. -->
-  <linearGradient id="earBase" x1="307" y1="336" x2="539" y2="536" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFDF2"/><stop offset=".2" stop-color="#FFE8BD"/><stop offset=".47" stop-color="#FFBD6C"/><stop offset=".75" stop-color="#FF8E24"/><stop offset="1" stop-color="#F45F12"/>
+  <linearGradient id="gTailOrangeL" x1="12" y1="50" x2="24" y2="64" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFA754"/><stop offset="1" stop-color="#FA7A26"/>
   </linearGradient>
-  <linearGradient id="earInner" x1="326" y1="360" x2="429" y2="606" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFFF0"/><stop offset=".39" stop-color="#FFE4C1"/><stop offset=".72" stop-color="#FFC29C"/><stop offset="1" stop-color="#F7854C"/>
+  <linearGradient id="gTailOrangeR" x1="20" y1="53" x2="36" y2="62" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FA5B08"/><stop offset="1" stop-color="#DF3801"/>
   </linearGradient>
-  <linearGradient id="earBaseR" x1="921" y1="338" x2="711" y2="531" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFF9E3"/><stop offset=".2" stop-color="#FFDFAC"/><stop offset=".53" stop-color="#FFAD54"/><stop offset=".75" stop-color="#FF761D"/><stop offset="1" stop-color="#E84E12"/>
+  <linearGradient id="gTailWhiteL" x1="14" y1="38" x2="19" y2="52" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F7F1F0"/>
   </linearGradient>
-  <linearGradient id="earInnerR" x1="915" y1="346" x2="824" y2="616" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFDF1"/><stop offset=".35" stop-color="#FFE5C9"/><stop offset=".7" stop-color="#FFC7AA"/><stop offset="1" stop-color="#F27B4A"/>
+  <linearGradient id="gTailWhiteR" x1="25" y1="38" x2="22" y2="54" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#DBC4BE"/><stop offset=".42" stop-color="#E9DFDD"/><stop offset="1" stop-color="#F5EEEC"/>
   </linearGradient>
-  <radialGradient id="faceFront" cx="640" cy="715" r="260" gradientUnits="userSpaceOnUse" gradientTransform="translate(640 715) scale(1.25 1) translate(-640 -715)">
-    <stop offset="0" stop-color="#FD5011"/><stop offset=".1" stop-color="#FD5412"/><stop offset=".23" stop-color="#FC5C11"/><stop offset=".37" stop-color="#FD6B16"/><stop offset=".52" stop-color="#FE7E1F"/><stop offset=".6" stop-color="#FE8D28"/><stop offset=".68" stop-color="#FC9C31"/><stop offset=".75" stop-color="#FCAE44"/><stop offset=".83" stop-color="#FDC868"/><stop offset=".9" stop-color="#FFD788"/><stop offset="1" stop-color="#FFE0A0"/>
-  </radialGradient>
-  <linearGradient id="wedgeFade" x1="620" y1="770" x2="620" y2="915" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF7A2E" stop-opacity="0"/><stop offset=".35" stop-color="#FD8F48" stop-opacity=".6"/><stop offset=".69" stop-color="#FDBC86" stop-opacity=".92"/><stop offset=".93" stop-color="#FDE4C6"/><stop offset="1" stop-color="#FEEDDC"/>
+  <linearGradient id="gHindTip" x1="33" y1="70" x2="25" y2="80" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#DC3701"/><stop offset=".45" stop-color="#FA5504"/><stop offset="1" stop-color="#FF6D14"/>
   </linearGradient>
-  <linearGradient id="cheek" x1="364" y1="622" x2="607" y2="926" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFCED"/><stop offset=".25" stop-color="#FFF1D9"/><stop offset=".53" stop-color="#FFDEC2"/><stop offset=".72" stop-color="#FFD0AD"/><stop offset=".92" stop-color="#FFF1DA"/><stop offset="1" stop-color="#FFF9EF"/>
+  <linearGradient id="gHindKnee" x1="37" y1="63" x2="28" y2="72" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FF8126"/><stop offset="1" stop-color="#FA5C06"/>
   </linearGradient>
-  <linearGradient id="cheekR" x1="871" y1="620" x2="633" y2="926" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFF9EB"/><stop offset=".28" stop-color="#FFEAD4"/><stop offset=".57" stop-color="#FFD7BC"/><stop offset=".77" stop-color="#FFD1B2"/><stop offset=".94" stop-color="#FFF0DF"/><stop offset="1" stop-color="#FFFCF1"/>
+  <linearGradient id="gHaunch" x1="56" y1="43" x2="38" y2="68" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FC6105"/><stop offset=".55" stop-color="#FD751B"/><stop offset="1" stop-color="#FE953D"/>
   </linearGradient>
-  <linearGradient id="cheekShine" x1="356" y1="600" x2="577" y2="883" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFFFF" stop-opacity=".75"/><stop offset=".33" stop-color="#FFFFFF" stop-opacity=".10"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+  <linearGradient id="gBelly" x1="47" y1="61" x2="66" y2="50" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#F7802E"/><stop offset=".5" stop-color="#FDA04E"/><stop offset="1" stop-color="#FFB263"/>
   </linearGradient>
-  <linearGradient id="cheekShineR" x1="883" y1="597" x2="658" y2="879" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFFFF" stop-opacity=".74"/><stop offset=".37" stop-color="#FFFFFF" stop-opacity=".14"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+  <linearGradient id="gTorso" x1="65" y1="38" x2="55" y2="53" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#EA4002"/><stop offset=".55" stop-color="#FA5904"/><stop offset="1" stop-color="#EB4602"/>
   </linearGradient>
-  <linearGradient id="domeEdgeLight" x1="360" y1="0" x2="880" y2="0" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFF2C8" stop-opacity=".75"/><stop offset=".5" stop-color="#FFF2C8" stop-opacity=".45"/><stop offset="1" stop-color="#FFF2C8" stop-opacity=".08"/>
+  <linearGradient id="gFrontTop" x1="72" y1="49" x2="86" y2="44" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#E23B01"/><stop offset=".55" stop-color="#FA5C05"/><stop offset="1" stop-color="#E84502"/>
   </linearGradient>
-  <filter id="earOccl" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="20"/><feOffset dx="0" dy="0" result="s"/><feFlood flood-color="#E01000" flood-opacity="0.8"/><feComposite in2="s" operator="in"/></filter>
-  <filter id="sharpGlow" x="-20%" y="-30%" width="140%" height="160%"><feGaussianBlur stdDeviation="2.3"/></filter>
-  <filter id="hairGlow" x="-20%" y="-30%" width="140%" height="160%"><feGaussianBlur stdDeviation="1.1"/></filter>
+  <linearGradient id="gFrontTopRim" x1="78" y1="42.5" x2="88.5" y2="47" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FF8B2E"/><stop offset="1" stop-color="#FA640D"/>
+  </linearGradient>
+  <linearGradient id="gFrontBotArm" x1="64" y1="55" x2="76" y2="51" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#E64202"/><stop offset=".6" stop-color="#FC6409"/><stop offset="1" stop-color="#FF781C"/>
+  </linearGradient>
+  <linearGradient id="gFrontBotPaw" x1="75" y1="50" x2="83" y2="58" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FF7F24"/><stop offset="1" stop-color="#F04802"/>
+  </linearGradient>
+  <linearGradient id="gEarFarO" x1="69" y1="15" x2="67" y2="25" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FF7614"/><stop offset="1" stop-color="#E84201"/>
+  </linearGradient>
+  <linearGradient id="gEarNearO" x1="58" y1="18" x2="60" y2="35" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FA5203"/><stop offset=".6" stop-color="#FF6D14"/><stop offset="1" stop-color="#F24F03"/>
+  </linearGradient>
+  <linearGradient id="gEarNearW" x1="59" y1="19" x2="64" y2="31" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFFFFF"/><stop offset=".6" stop-color="#F3EAE9"/><stop offset="1" stop-color="#E6D5D2"/>
+  </linearGradient>
+  <linearGradient id="gHeadCrown" x1="65" y1="28" x2="81" y2="27" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FA5B05"/><stop offset=".5" stop-color="#FF7214"/><stop offset="1" stop-color="#FE8022"/>
+  </linearGradient>
+  <linearGradient id="gHeadCheekO" x1="71" y1="30" x2="59" y2="39" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#DC3A01"/><stop offset=".55" stop-color="#FA5905"/><stop offset="1" stop-color="#FF7018"/>
+  </linearGradient>
+  <linearGradient id="gCheekWhite" x1="81" y1="28" x2="63" y2="38" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#F5ECEB"/><stop offset=".5" stop-color="#EFE5E4"/><stop offset="1" stop-color="#FFFFFF"/>
+  </linearGradient>
+  <linearGradient id="gChestWhite" x1="71" y1="35.5" x2="68" y2="51.5" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#C8AAA4"/><stop offset=".22" stop-color="#EAE0DF"/><stop offset=".62" stop-color="#F6F1F0"/><stop offset="1" stop-color="#FFFFFF"/>
+  </linearGradient>
+  <linearGradient id="gChestSide" x1="74.5" y1="35" x2="70.5" y2="51" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#D2BAB4"/><stop offset="1" stop-color="#ECE0DD"/>
+  </linearGradient>
 `
 
-const BACKGROUND = `
-  <use xlink:href="#badge" fill="url(#baseGrad)"/>
-  <use xlink:href="#badge" fill="url(#baseGlow)"/>
-  <path id="upper-fold" d="M 130 381 C 163 233 242 165 336 158 C 438 145 560 239 684 354 C 523 284 426 260 378 268 C 284 271 205 302 130 385 Z" fill="url(#topSheet)"/>
-  <path d="M 138 380 C 159 268 211 198 295 171 C 341 152 389 156 437 175" fill="none" stroke="#FFEB9E" stroke-width="5" opacity=".75" filter="url(#sharpGlow)"/>
-  <path d="M 138 380 C 154 282 214 196 296 170 C 352 149 396 162 442 179" fill="none" stroke="#FFCF79" stroke-width="2.5" opacity=".72"/>
-  <!-- Shadow in the fold above the ribbon, deepest behind the ears; the ribbon covers its lower half. -->
-  <path id="ribbon-valley" d="M 137 380 C 215 289 299 263 373 266 C 494.9 258.8 647.4 320.5 757 409 C 862.7 494.4 972.1 583.8 1111 638" fill="none" stroke="url(#valleyGrad)" stroke-width="34" filter="url(#valleyBlur)"/>
-  <path id="mid-ribbon" d="M 137 380 C 215 289 299 263 373 266 C 494.9 258.8 647.4 320.5 757 409 C 862.7 494.4 972.1 583.8 1111 638 L 1111 786 C 969 711 868 715 768 793 C 630 902 505 1019 362 992 C 254 990 177 931 136 868 Z" fill="url(#midSheet)"/>
-  <path d="M 137 380 C 215 289 299 263 373 266 C 494.9 258.8 647.4 320.5 757 409" fill="none" stroke="#FFF4C8" stroke-width="3.5" opacity=".55" filter="url(#sharpGlow)"/>
-  <path d="M 137 380 C 215 289 299 263 373 266 C 494.9 258.8 647.4 320.5 757 409" fill="none" stroke="#FFE2A1" stroke-width="1.5" opacity=".48"/>
-  <path id="recessed-crescent" d="M 360 380 C 276 483 214 591 220 716 C 218 831 282 915 370 965 C 458 1024 570 971 679 872 C 773 779 851 679 976 703 C 835 578 644 454 481 393 Z" fill="url(#midCenterGlow)" opacity="0.8" filter="url(#recessBlur)"/>
-  <path id="lower-ribbon" d="M 136 867 C 208 961 320 975 399 968 C 526 961 606 902 707 807 C 838 692 967 699 1113 710 L 1113 1120 L 135 1120 Z" fill="url(#lowerRibbon)"/>
-  <path d="M 137 866 C 209 957 321 971 400 968 C 528 960 611 893 708 804 C 829 709 967 697 1110 712" fill="none" stroke="#FFD88A" opacity=".48" stroke-width="9" filter="url(#softWave)"/>
-  <path d="M 137 867 C 208 959 318 974 399 969 C 530 961 613 898 708 806 C 839 701 969 700 1110 711" fill="none" stroke="#FFDA87" stroke-width="2.1" opacity=".77"/>
-  <path id="lower-sheet-glow" d="M 451 1114 C 564 1094 649 1014 713 917 C 821 759 916 719 1110 711 L 1110 1114 Z" fill="url(#lowerGlow)"/>
-`
-
-const EDGE_LIGHT =
-  '<use xlink:href="#badge" fill="none" stroke="url(#edgeLight)" stroke-width="6" opacity=".58" clip-path="url(#badgeClip)"/>'
-
-// The outlines of the fox's parts; the glyph is sized to their bounds.
-const SHAPES = {
-  'ear-left':
-    'M 328 324.5 C 353 323.5 493.8 388.3 559.5 494.5 C 526 560.5 425 635.5 350.5 638.5 C 311.5 583.8 292.6 489.2 300 408 C 307.2 358.1 316.5 325.1 328 324.5 Z',
-  'ear-right':
-    'M 912 324.5 C 887 323.5 746.2 388.3 680.5 494.5 C 714 560.5 815 635.5 889.5 638.5 C 928.5 583.8 947.4 489.2 940 408 C 932.8 358.1 923.5 325.1 912 324.5 Z',
-  forehead:
-    'M 362 633 C 417.3 543.8 521.9 488 620 488 C 718.1 488 822.7 543.8 878 633 C 882 651 861.6 709.9 847.6 719.9 C 786.5 754.8 730.1 804.6 687.6 847.9 C 657.2 879.4 630 928 620 928 C 610 928 582.8 879.4 552.4 847.9 C 509.9 804.6 453.5 754.8 392.4 719.9 C 378.4 709.9 358 651 362 633 Z',
-  'cheek-left':
-    'M 360.5 624.5 C 413.1 605.5 475.4 636.9 512.5 675.5 C 589.4 755.3 595 844.1 620 922 L 624 925 L 626.9 928.8 C 622.9 929.5 623 929.5 620 929.5 C 590.6 929.5 568.5 890.1 539.5 860.5 C 497.5 817.6 443.1 769.4 383.5 735.5 C 359.9 722.1 339.5 712.3 323.5 700.5 C 306.7 688.1 309.8 670 319.5 657.5 C 330.1 643.8 345.8 629.8 360.5 624.5 Z',
-  'cheek-right':
-    'M 879.5 624.5 C 826.9 605.5 764.6 636.9 727.5 675.5 C 650.6 755.3 645 844.1 620 922 L 616 925 L 613.1 928.8 C 617.1 929.5 617 929.5 620 929.5 C 649.4 929.5 671.5 890.1 700.5 860.5 C 742.5 817.6 796.9 769.4 856.5 735.5 C 880.1 722.1 900.5 712.3 916.5 700.5 C 933.3 688.1 930.2 670 920.5 657.5 C 909.9 643.8 894.2 629.8 879.5 624.5 Z',
-}
-
-// The ears' light insides.
-const EAR_INNER = {
-  left: 'M 328 324.5 C 382 369.5 426 446.5 454.5 540.5 C 425 580 380 617 350.5 638.5 C 311.5 583.8 292.6 489.2 300 408 C 307.2 358.1 316.5 325.1 328 324.5 Z',
-  right:
-    'M 912 324.5 C 858 369.5 814 446.5 785.5 540.5 C 815 580 860 617 889.5 638.5 C 928.5 583.8 947.4 489.2 940 408 C 932.8 358.1 923.5 325.1 912 324.5 Z',
-}
-
-const FOX_SHADOW = `
-  <g id="fox-shadow">
-    <g filter="url(#foxHalo)"><use xlink:href="#ear-left"/><use xlink:href="#ear-right"/><use xlink:href="#forehead"/><use xlink:href="#cheek-left"/><use xlink:href="#cheek-right"/></g>
-    <g filter="url(#foxAmbient)"><use xlink:href="#ear-left"/><use xlink:href="#ear-right"/><use xlink:href="#forehead"/><use xlink:href="#cheek-left"/><use xlink:href="#cheek-right"/></g>
-    <g filter="url(#foxCast)"><use xlink:href="#ear-left"/><use xlink:href="#ear-right"/><use xlink:href="#forehead"/><use xlink:href="#cheek-left"/><use xlink:href="#cheek-right"/></g>
-    <g filter="url(#foxContact)"><use xlink:href="#ear-left"/><use xlink:href="#ear-right"/><use xlink:href="#cheek-left"/><use xlink:href="#cheek-right"/></g>
-  </g>
-`
-
-const FOX = `
-  <clipPath id="earsClip"><use xlink:href="#ear-left"/><use xlink:href="#ear-right"/></clipPath>
-  <g id="ears">
-    <path id="ear-left" d="${SHAPES['ear-left']}" fill="url(#earBase)"/>
-    <path id="ear-left-inner" d="${EAR_INNER.left}" fill="url(#earInner)"/>
-    <path id="ear-right" d="${SHAPES['ear-right']}" fill="url(#earBaseR)"/>
-    <path id="ear-right-inner" d="${EAR_INNER.right}" fill="url(#earInnerR)"/>
-    <g clip-path="url(#earsClip)"><use xlink:href="#forehead" filter="url(#earOccl)"/></g>
-    <path d="M 328 324.5 C 353 323.5 493.8 388.3 559.5 494.5" fill="none" stroke="#FFF8EA" stroke-width="2.5" opacity=".5" filter="url(#hairGlow)"/>
-    <path d="M 912 324.5 C 887 323.5 746.2 388.3 680.5 494.5" fill="none" stroke="#FFF8EA" stroke-width="2.5" opacity=".5" filter="url(#hairGlow)"/>
-  </g>
-  <g id="fox-head">
-    <path id="forehead" d="${SHAPES['forehead']}" fill="url(#faceFront)"/>
-    <path d="M 362 633 C 417.3 543.8 521.9 488 620 488 C 718.1 488 822.7 543.8 878 633 C 882 651 861.6 709.9 847.6 719.9 C 786.5 754.8 730.1 804.6 687.6 847.9 C 657.2 879.4 630 928 620 928 C 610 928 582.8 879.4 552.4 847.9 C 509.9 804.6 453.5 754.8 392.4 719.9 C 378.4 709.9 358 651 362 633 Z" fill="url(#wedgeFade)"/>
-    <path d="M 383.9 602.4 C 442.3 531.2 533.7 488 620 488 C 706.3 488 797.7 531.2 856.1 602.4" fill="none" stroke="url(#domeEdgeLight)" stroke-width="4" filter="url(#sharpGlow)"/>
-  </g>
-  <g id="cheeks">
-    <path id="cheek-left" d="${SHAPES['cheek-left']}" fill="url(#cheek)"/>
-    <path d="M 360.5 624.5 C 413.1 605.5 475.4 636.9 512.5 675.5 C 589.4 755.3 595 844.1 620 922 C 600 846 556 795 507 735 C 441 650 404 622 360.5 624.5 Z" fill="url(#cheekShine)" opacity=".28"/>
-    <path id="cheek-right" d="${SHAPES['cheek-right']}" fill="url(#cheekR)"/>
-    <path d="M 879.5 624.5 C 826.9 605.5 764.6 636.9 727.5 675.5 C 650.6 755.3 645 844.1 620 922 C 640 846 684 795 733 735 C 799 650 836 622 879.5 624.5 Z" fill="url(#cheekShineR)" opacity=".26"/>
-    <path d="M 360.5 624.5 C 413.1 605.5 475.4 636.9 512.5 675.5" fill="none" stroke="#FFFFF4" stroke-width="2" opacity=".65" filter="url(#hairGlow)"/>
-    <path d="M 879.5 624.5 C 826.9 605.5 764.6 636.9 727.5 675.5" fill="none" stroke="#FFFFF4" stroke-width="2" opacity=".65" filter="url(#hairGlow)"/>
-  </g>
-`
+const FOX_CREASES =
+  '<path d="M 59.6 42.1 L 50.7 55.0" fill="none" stroke="#B82C00" stroke-width="0.45" opacity="0.28"/>' +
+  '<path d="M 57.5 17.4 L 67.8 25.5 M 68.9 14.5 L 74.2 25.4 M 41.2 50.0 L 36.7 68.8 M 50.7 55.0 L 68.0 49.3" fill="none" stroke="#FFF6EC" stroke-width="0.24" opacity="0.58" stroke-linecap="round"/>'
 
 const n = (v) => String(Math.round(v * 100) / 100)
+const round3 = (v) => +v.toFixed(3)
 
 function badge(corners) {
   const { x: x0, y: y0, size } = TILE
@@ -183,6 +348,33 @@ function badge(corners) {
   ].join(' ')
 }
 
+function renderFoxPaths({ edgeStroke } = {}) {
+  const facets = LEAPING_FOX_FACETS.map((f) => {
+    const stroke =
+      edgeStroke && f.whiteEdge
+        ? ` stroke="${edgeStroke}" stroke-width="0.48" stroke-linejoin="round"`
+        : ''
+    return `<path id="${f.id}" d="${f.d}" fill="${f.fill}"${stroke}/>`
+  }).join('\n  ')
+  return `${facets}\n  ${FOX_CREASES}`
+}
+
+function tileWrapper(framing, clipId, defs, body) {
+  const tile = framing === 'tile'
+  const inset = tile ? TILE_INSET : 0
+  const scale = (CANVAS - 2 * inset) / TILE.size
+  const unitScale = round3(TILE.size / 100)
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}">\n` +
+    `<defs><clipPath id="${clipId}"><path d="${badge(tile)}"/></clipPath>${defs}</defs>\n` +
+    `<g transform="translate(${inset} ${inset}) scale(${+scale.toFixed(6)}) translate(${-TILE.x} ${-TILE.y})">\n` +
+    `<g clip-path="url(#${clipId})">\n` +
+    `<g transform="translate(${TILE.x} ${TILE.y}) scale(${unitScale})">\n` +
+    `${body}\n` +
+    '</g>\n</g>\n</g>\n</svg>\n'
+  )
+}
+
 /**
  * The framings: `tile`, the icon as shipped, a rounded tile centred on the canvas with transparent
  * corners; `square`, the drawing filling the canvas with square corners, for places that round them
@@ -191,27 +383,20 @@ function badge(corners) {
 export const FRAMINGS = ['tile', 'square', 'background', 'fox']
 
 /**
- * The icon as SVG text on a 1024 px canvas. `colors` maps the drawing's `#RRGGBB` colors to others,
- * for a colorway.
+ * The flagship leaping origami fox icon as SVG text on a 1024 px canvas. `colors` maps the
+ * drawing's `#RRGGBB` colors to others, for a colorway.
  */
 export function foxSvg(framing = 'tile', { colors } = {}) {
   if (!FRAMINGS.includes(framing)) throw new Error(`Unknown framing: ${framing}`)
-  const tile = framing === 'tile'
-  const inset = tile ? TILE_INSET : 0
-  const scale = (CANVAS - 2 * inset) / TILE.size
-  const parts = [
-    framing !== 'fox' ? `<g id="background" clip-path="url(#badgeClip)">${BACKGROUND}</g>` : '',
-    tile ? EDGE_LIGHT : '',
-    framing !== 'background'
-      ? `<g id="fox" transform="translate(${FOX_DX} 0)">${FOX_SHADOW}${FOX}</g>`
-      : '',
-  ]
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}">\n` +
-    `<defs>\n<path id="badge" d="${badge(tile)}"/>${DEFS}${FOX_DEFS}</defs>\n` +
-    `<g transform="translate(${inset} ${inset}) scale(${+scale.toFixed(6)}) translate(${-TILE.x} ${-TILE.y})">\n` +
-    parts.filter(Boolean).join('\n') +
-    '\n</g>\n</svg>\n'
+  const bg =
+    '<rect width="100" height="100" fill="url(#bgGrad)"/>\n' +
+    '<rect width="100" height="100" fill="url(#bgGlow)"/>'
+  const shadow =
+    '<ellipse cx="48.5" cy="84.0" rx="22.5" ry="1.8" fill="#F07B3C" opacity="0.28" filter="url(#shadowBlur)"/>'
+  const fox = `<g id="fox">\n  ${renderFoxPaths()}\n</g>`
+  const parts = [framing !== 'fox' ? bg : '', framing !== 'background' ? `${shadow}\n${fox}` : '']
+  const defs = `${framing !== 'fox' ? BG_DEFS : ''}${framing !== 'background' ? FOX_DEFS : ''}`
+  const svg = tileWrapper(framing, 'kettuBadgeClip', defs, parts.filter(Boolean).join('\n'))
   if (!colors) return svg
   const map = new Map(Object.entries(colors).map(([from, to]) => [from.toUpperCase(), to]))
   return svg.replace(/#[0-9A-Fa-f]{6}\b/g, (c) => map.get(c.toUpperCase()) ?? c)
@@ -220,253 +405,172 @@ export function foxSvg(framing = 'tile', { colors } = {}) {
 const INK = '#1c1b18'
 const PAPER = '#f4f3ee'
 
-// The five plain app icon variants: the monochrome fox glyph in the fox's place, on either a flat
-// ground or the tile's curling sheets re-toned by slope and per-channel intercepts.
+// The five plain app icon variants: layered monochrome leaping origami fox on either a flat
+// ground or subtle diagonal folded-paper sheets.
 export const PLAIN_APP_ICONS = {
-  ink: { ground: INK, fox: '#fff', shade: 'dark' },
+  ink: { ground: INK, fox: '#ffffff', shade: 'dark' },
   paper: { ground: PAPER, fox: INK, shade: 'light' },
-  'orange-flat': { ground: '#fa5615', fox: '#fff', shade: 'dark' },
-  'ink-sheets': { fox: '#fff', shade: 'dark', tone: [0.3, 0.07, 0.068, 0.06] },
-  'paper-sheets': { fox: INK, shade: 'light', tone: [0.2, 0.78, 0.775, 0.75] },
+  'orange-flat': { ground: '#fa5615', fox: '#ffffff', shade: 'dark' },
+  'ink-sheets': {
+    ground: '#1c1b18',
+    sheets: ['#292722', '#12110f'],
+    fox: '#ffffff',
+    shade: 'dark',
+  },
+  'paper-sheets': {
+    ground: '#f3f1eb',
+    sheets: ['#fbfaf7', '#e5e2d9'],
+    fox: INK,
+    shade: 'light',
+  },
 }
 
-const mirrorOrigamiPts = (pts) =>
-  pts
-    .trim()
-    .split(/\s+/)
-    .map((pair) => {
-      const [x, y] = pair.split(',').map(Number)
-      return `${+(100 - x).toFixed(2)},${y}`
-    })
-    .join(' ')
-
-// Fourteen handcrafted origami facets anchored on the official Kettu fox silhouette in 0..100 tile
-// space: faithful 7-part proportions with crisp paper ridges along the ears, forehead and cheeks.
-const ORIGAMI_FOX_POLYS = [
-  { tone: 'earInnerL', pts: '20.0,19.0 34.4,24.8 43.8,36.4 33.0,41.4' },
-  { tone: 'earOuterL', pts: '20.0,19.0 33.0,41.4 16.9,33.2' },
-  { tone: 'earOuterL2', pts: '16.9,33.2 33.0,41.4 22.4,51.0 18.0,43.2' },
-  { tone: 'earInnerR', pts: mirrorOrigamiPts('20.0,19.0 34.4,24.8 43.8,36.4 33.0,41.4') },
-  { tone: 'earOuterR', pts: mirrorOrigamiPts('20.0,19.0 33.0,41.4 16.9,33.2') },
-  { tone: 'earOuterR2', pts: mirrorOrigamiPts('16.9,33.2 33.0,41.4 22.4,51.0 18.0,43.2') },
-  {
-    tone: 'foreheadL',
-    pts: '23.2,50.0 33.0,41.4 42.8,36.6 50.0,35.6 50.0,55.0 39.0,55.2 31.5,49.8',
-  },
-  {
-    tone: 'foreheadR',
-    pts: mirrorOrigamiPts('23.2,50.0 33.0,41.4 42.8,36.6 50.0,35.6 50.0,55.0 39.0,55.2 31.5,49.8'),
-  },
-  { tone: 'foreheadLoL', pts: '39.0,55.2 50.0,55.0 50.0,79.6 45.8,65.8' },
-  { tone: 'foreheadLoR', pts: mirrorOrigamiPts('39.0,55.2 50.0,55.0 50.0,79.6 45.8,65.8') },
-  { tone: 'cheekL', pts: '17.8,55.6 23.2,49.6 31.5,49.8 39.0,55.2 45.8,65.8 50.0,79.6 32.5,63.2' },
-  {
-    tone: 'cheekL2',
-    pts: '17.8,55.6 32.5,63.2 50.0,79.6 50.0,81.1 47.4,79.9 42.2,74.6 30.5,64.8 20.4,59.0',
-  },
-  {
-    tone: 'cheekR',
-    pts: mirrorOrigamiPts('17.8,55.6 23.2,49.6 31.5,49.8 39.0,55.2 45.8,65.8 50.0,79.6 32.5,63.2'),
-  },
-  {
-    tone: 'cheekR2',
-    pts: mirrorOrigamiPts(
-      '17.8,55.6 32.5,63.2 50.0,79.6 50.0,81.1 47.4,79.9 42.2,74.6 30.5,64.8 20.4,59.0',
-    ),
-  },
-]
-
-// Nine curated origami app icon variants: three brand oranges, three classic dark/paper tones, and
-// three Bot paper palettes (sage, indigo, rose), each with calm 5-8% facet lighting.
+// Nine curated origami app icon variants sharing the leaping origami fox silhouette across brand,
+// monochrome, dark, and botanical/jewel paper palettes.
 export const ORIGAMI_APP_ICONS = {
   'origami-kettu': {
     ground: '#fa5615',
     sheets: ['#ff7d3b', '#e03e06'],
     palette: {
-      foreheadL: '#ff7d33',
-      foreheadR: '#f25010',
-      foreheadLoL: '#ff6b21',
-      foreheadLoR: '#e6460b',
-      earInnerL: '#ff9248',
-      earInnerR: '#f2742b',
-      earOuterL: '#ffe9d2',
-      earOuterL2: '#ffdbba',
-      earOuterR: '#ffd6b4',
-      earOuterR2: '#fcc499',
-      cheekL: '#ffffff',
-      cheekL2: '#fff4ea',
-      cheekR: '#ffeadb',
-      cheekR2: '#fbdccb',
+      primaryLit: '#ff9c4a',
+      primaryMid: '#ff7d2e',
+      primaryDeep: '#d93802',
+      primaryShadow: '#a62500',
+      bellyLit: '#ffbd73',
+      accentBright: '#ffffff',
+      accentMid: '#fff3e8',
+      accentShade: '#f8d9c4',
+      nose: '#8c1d00',
       shadow: '#7a1800',
-      shadowOpacity: 0.2,
+      shadowOpacity: 0.24,
     },
   },
   'origami-warm': {
     ground: '#fff0e8',
     palette: {
-      foreheadL: '#fb6c29',
-      foreheadR: '#fa5615',
-      foreheadLoL: '#fb5f1e',
-      foreheadLoR: '#e94f14',
-      earInnerL: '#fb7131',
-      earInnerR: '#fb6423',
-      earOuterL: '#fdb492',
-      earOuterL2: '#fda982',
-      earOuterR: '#fca075',
-      earOuterR2: '#fc9566',
-      cheekL: '#ffffff',
-      cheekL2: '#fff7f0',
-      cheekR: '#fbece0',
-      cheekR2: '#f5e1d1',
-      shadow: '#9a340b',
-      shadowOpacity: 0.11,
+      primaryLit: '#ff7828',
+      primaryMid: '#fa5a14',
+      primaryDeep: '#e54408',
+      primaryShadow: '#b82d00',
+      bellyLit: '#ffa352',
+      accentBright: '#ffffff',
+      accentMid: '#f7efec',
+      accentShade: '#e3cfc8',
+      nose: '#b82800',
+      shadow: '#c9521a',
+      shadowOpacity: 0.16,
     },
   },
   'origami-orange': {
     ground: '#fa5615',
     palette: {
-      foreheadL: '#ffe8d6',
-      foreheadR: '#fbd4b8',
-      foreheadLoL: '#fcdcbf',
-      foreheadLoR: '#f2c4a4',
-      earInnerL: '#f6c19c',
-      earInnerR: '#ecaf87',
-      earOuterL: '#ffffff',
-      earOuterL2: '#ffefe2',
-      earOuterR: '#fdece0',
-      earOuterR2: '#f5dac7',
-      cheekL: '#ffffff',
-      cheekL2: '#fff7f0',
-      cheekR: '#fceee4',
-      cheekR2: '#f5dfd0',
+      primaryLit: '#ffffff',
+      primaryMid: '#fff2e8',
+      primaryDeep: '#fad7bf',
+      primaryShadow: '#edb999',
+      bellyLit: '#ffe7d4',
+      accentBright: '#ffffff',
+      accentMid: '#fff7f0',
+      accentShade: '#f5d4be',
+      nose: '#d67847',
       shadow: '#7a1800',
-      shadowOpacity: 0.18,
+      shadowOpacity: 0.2,
     },
   },
   'origami-ink': {
     ground: INK,
     palette: {
-      foreheadL: '#ff7c38',
-      foreheadR: '#fa5615',
-      foreheadLoL: '#ff6a26',
-      foreheadLoR: '#e6480c',
-      earInnerL: '#ff944d',
-      earInnerR: '#f0762e',
-      earOuterL: '#ffe6ce',
-      earOuterL2: '#ffd9b8',
-      earOuterR: '#f8d1b2',
-      earOuterR2: '#f6bf99',
-      cheekL: '#fffaf5',
-      cheekL2: '#f5eae0',
-      cheekR: '#f3e5d8',
-      cheekR2: '#e8d6c6',
+      primaryLit: '#ff8030',
+      primaryMid: '#fa5a14',
+      primaryDeep: '#df4108',
+      primaryShadow: '#9e2600',
+      bellyLit: '#ffa654',
+      accentBright: '#ffffff',
+      accentMid: '#f4ebe6',
+      accentShade: '#dfd0c8',
+      nose: '#9c2000',
       shadow: '#000000',
-      shadowOpacity: 0.32,
+      shadowOpacity: 0.42,
     },
   },
   'origami-paper': {
     ground: '#f2f0ea',
     palette: {
-      foreheadL: '#595751',
-      foreheadR: '#464540',
-      foreheadLoL: '#4f4d48',
-      foreheadLoR: '#3c3b37',
-      earInnerL: '#706e67',
-      earInnerR: '#5e5c56',
-      earOuterL: '#c2bfb5',
-      earOuterL2: '#b0aca2',
-      earOuterR: '#aea99f',
-      earOuterR2: '#9c978d',
-      cheekL: '#ffffff',
-      cheekL2: '#f4f2ec',
-      cheekR: '#eae7df',
-      cheekR2: '#dfdcd2',
+      primaryLit: '#5b5953',
+      primaryMid: '#464540',
+      primaryDeep: '#34332f',
+      primaryShadow: '#22211e',
+      bellyLit: '#75726b',
+      accentBright: '#ffffff',
+      accentMid: '#edeae2',
+      accentShade: '#d7d3c8',
+      nose: '#1c1b18',
       shadow: INK,
-      shadowOpacity: 0.13,
+      shadowOpacity: 0.14,
     },
   },
   'origami-night': {
     ground: '#1d253e',
     palette: {
-      foreheadL: '#dce7fa',
-      foreheadR: '#c5d5f2',
-      foreheadLoL: '#cfe0f7',
-      foreheadLoR: '#b4c7ea',
-      earInnerL: '#b3c6e8',
-      earInnerR: '#9bb2dc',
-      earOuterL: '#ffffff',
-      earOuterL2: '#eef4fd',
-      earOuterR: '#ecf2fd',
-      earOuterR2: '#dce6f9',
-      cheekL: '#ffffff',
-      cheekL2: '#f2f6fe',
-      cheekR: '#e4ecfa',
-      cheekR2: '#d5e1f5',
+      primaryLit: '#eaf1fe',
+      primaryMid: '#cedcf7',
+      primaryDeep: '#a9bfe8',
+      primaryShadow: '#7c96c9',
+      bellyLit: '#ffffff',
+      accentBright: '#ffffff',
+      accentMid: '#e6effd',
+      accentShade: '#c2d3f0',
+      nose: '#5a74ab',
       shadow: '#080c18',
-      shadowOpacity: 0.3,
+      shadowOpacity: 0.38,
     },
   },
   'origami-sage': {
     ground: '#eaf4ee',
     palette: {
-      foreheadL: '#3aae72',
-      foreheadR: '#2e9e64',
-      foreheadLoL: '#32a368',
-      foreheadLoR: '#258b56',
-      earInnerL: '#4fb880',
-      earInnerR: '#3ca76f',
-      earOuterL: '#bbe5ce',
-      earOuterL2: '#aadfc2',
-      earOuterR: '#a5d9bc',
-      earOuterR2: '#92d0ae',
-      cheekL: '#ffffff',
-      cheekL2: '#f4fbf7',
-      cheekR: '#e6f4ec',
-      cheekR2: '#d8ecdf',
+      primaryLit: '#44b87b',
+      primaryMid: '#2e9e64',
+      primaryDeep: '#1f7f4d',
+      primaryShadow: '#135a35',
+      bellyLit: '#7ad4a4',
+      accentBright: '#ffffff',
+      accentMid: '#eff8f3',
+      accentShade: '#cde5d7',
+      nose: '#124d2e',
       shadow: '#0e4227',
-      shadowOpacity: 0.11,
+      shadowOpacity: 0.14,
     },
   },
   'origami-indigo': {
     ground: '#eef0ff',
     palette: {
-      foreheadL: '#626eea',
-      foreheadR: '#4f5be6',
-      foreheadLoL: '#5662e6',
-      foreheadLoR: '#424dd4',
-      earInnerL: '#737eef',
-      earInnerR: '#5f6be8',
-      earOuterL: '#c5cbfa',
-      earOuterL2: '#b8bff8',
-      earOuterR: '#b0b8f5',
-      earOuterR2: '#a1aaf3',
-      cheekL: '#ffffff',
-      cheekL2: '#f5f6ff',
-      cheekR: '#e8ebff',
-      cheekR2: '#dce0fc',
+      primaryLit: '#6c78f2',
+      primaryMid: '#515ee6',
+      primaryDeep: '#3d48c9',
+      primaryShadow: '#283199',
+      bellyLit: '#9ba3fa',
+      accentBright: '#ffffff',
+      accentMid: '#f2f4ff',
+      accentShade: '#d2d7fa',
+      nose: '#232a85',
       shadow: '#171e66',
-      shadowOpacity: 0.11,
+      shadowOpacity: 0.14,
     },
   },
   'origami-rose': {
     ground: '#fdeef2',
     palette: {
-      foreheadL: '#f0598a',
-      foreheadR: '#e8457a',
-      foreheadLoL: '#e94b7e',
-      foreheadLoR: '#d4366a',
-      earInnerL: '#f06a96',
-      earInnerR: '#e85686',
-      earOuterL: '#f8bdd0',
-      earOuterL2: '#f7b0c7',
-      earOuterR: '#f2a6bf',
-      earOuterR2: '#f098b5',
-      cheekL: '#ffffff',
-      cheekL2: '#fff5f8',
-      cheekR: '#fce6ed',
-      cheekR2: '#f7d7e1',
+      primaryLit: '#f56795',
+      primaryMid: '#e8457a',
+      primaryDeep: '#c92e62',
+      primaryShadow: '#961a44',
+      bellyLit: '#fa98b7',
+      accentBright: '#ffffff',
+      accentMid: '#fdf2f6',
+      accentShade: '#f2cdd9',
+      nose: '#87163c',
       shadow: '#5c112b',
-      shadowOpacity: 0.11,
+      shadowOpacity: 0.14,
     },
   },
 }
@@ -477,64 +581,28 @@ export const APP_ICON_VARIANTS = [
   ...Object.keys(ORIGAMI_APP_ICONS),
 ]
 
-const round3 = (v) => +v.toFixed(3)
-
-function foxGlyphFor(framing, fox, shade) {
-  const full = foxSvg(framing)
-  const open = full.indexOf('<g transform=')
-  const outer = full.slice(open, full.indexOf('>', open) + 1)
-  const [inset, scale, tx, ty] = outer
-    .match(/[\d.]+/g)
-    .slice(1)
-    .map(Number)
-  const dx = +full.match(/<g id="fox" transform="translate\(([-\d.]+) 0\)">/)[1]
-  const parts = /id="(?:ear-left|ear-right|forehead|cheek-left|cheek-right)" d="([^"]+)"/g
-  const numbers = [...full.matchAll(parts)].flatMap((m) => m[1].match(/-?[\d.]+/g).map(Number))
-  const xs = numbers.filter((_, i) => i % 2 === 0)
-  const ys = numbers.filter((_, i) => i % 2 === 1)
-  const width = (Math.max(...xs) - Math.min(...xs)) * scale
-  const cx = inset + ((Math.min(...xs) + Math.max(...xs)) / 2 + dx - tx) * scale
-  const cy = inset + ((Math.min(...ys) + Math.max(...ys)) / 2 - ty) * scale
-  return glyphSvg('tray', { size: round3(width), color: fox, ground: shade }).replace(
-    '<svg ',
-    `<svg x="${round3(cx - width / 2)}" y="${round3(cy - width / 2)}" `,
+function foldedSheetsMarkup(sheets) {
+  if (!sheets) return ''
+  return (
+    `<polygon points="0,0 100,0 100,24 0,36" fill="${sheets[0]}" opacity="0.52"/>` +
+    `<polygon points="0,78 100,66 100,100 0,100" fill="${sheets[1]}" opacity="0.52"/>`
   )
-}
-
-function sheetsBody(framing, tone) {
-  const full = foxSvg(framing)
-  const open = full.indexOf('<g transform=')
-  const outer = full.slice(open, full.indexOf('>', open) + 1)
-  const defs = full.slice(full.indexOf('<defs>'), full.indexOf('</defs>'))
-  const sheets = full.slice(open + outer.length, full.indexOf('<g id="fox"'))
-  if (!tone) return `${defs}</defs>${outer}${sheets}</g>`
-  const [slope, ...intercepts] = tone
-  const funcs = ['R', 'G', 'B']
-    .map((c, i) => `<feFunc${c} type="linear" slope="${slope}" intercept="${intercepts[i]}"/>`)
-    .join('')
-  const filter = `<filter id="tone" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="0"/><feComponentTransfer>${funcs}</feComponentTransfer></filter>`
-  return `${defs}${filter}</defs>${outer.replace('<g ', '<g filter="url(#tone)" ')}${sheets}</g>`
 }
 
 /** One of the five plain app icons on the 1024 px canvas, in the `tile` or `square` framing. */
 export function plainFoxSvg(variant, framing = 'tile') {
   const spec = PLAIN_APP_ICONS[variant]
   if (!spec) throw new Error(`Unknown plain app icon variant: ${variant}`)
-  const full = foxSvg(framing)
-  const open = full.indexOf('<g transform=')
-  const outer = full.slice(open, full.indexOf('>', open) + 1)
-  let glyph = foxGlyphFor(framing, spec.fox, spec.shade)
-  let body
-  if (!spec.tone) {
-    const badgePath = full.match(/<path id="badge" d="[^"]+"\/>/)[0]
-    body = `<defs>${badgePath}</defs>${outer}<use xlink:href="#badge" fill="${spec.ground}"/></g>${glyph}`
-  } else {
-    // Avoid duplicating the fox gradients already present in the tile's <defs>.
-    const glyphDefs = glyph.slice(glyph.indexOf('<defs>') + 6, glyph.indexOf('<filter id="shade"'))
-    glyph = glyph.replace(glyphDefs, '')
-    body = sheetsBody(framing, spec.tone) + glyph
-  }
-  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}">${body}</svg>\n`
+  if (!['tile', 'square'].includes(framing)) throw new Error(`Unknown framing: ${framing}`)
+  const facets = LEAPING_FOX_FACETS.map(
+    (f) =>
+      `<path d="${f.d}" fill="${spec.fox}" fill-opacity="${f.mono}" stroke="${spec.fox}" stroke-opacity="${round3(f.mono * 0.35)}" stroke-width="0.16" stroke-linejoin="round"/>`,
+  ).join('')
+  const body =
+    `<rect width="100" height="100" fill="${spec.ground}"/>` +
+    foldedSheetsMarkup(spec.sheets) +
+    `<g transform="translate(0 1.2)">${facets}</g>`
+  return tileWrapper(framing, `plainBadgeClip-${variant}`, '', body)
 }
 
 /** One of the nine origami app icons on the 1024 px canvas, in the `tile` or `square` framing. */
@@ -542,37 +610,17 @@ export function origamiFoxSvg(variant, framing = 'tile') {
   const spec = ORIGAMI_APP_ICONS[variant]
   if (!spec) throw new Error(`Unknown origami app icon variant: ${variant}`)
   if (!['tile', 'square'].includes(framing)) throw new Error(`Unknown framing: ${framing}`)
-  const tile = framing === 'tile'
-  const inset = tile ? TILE_INSET : 0
-  const scale = (CANVAS - 2 * inset) / TILE.size
-  const clipId = `origamiBadgeClip-${variant}`
-  const badgePath = `<path id="badge" d="${badge(tile)}"/>`
-  const sheets = spec.sheets
-    ? `<polygon points="0,0 100,0 100,22 0,34" fill="${spec.sheets[0]}" opacity="0.48"/>` +
-      `<polygon points="0,78 100,66 100,100 0,100" fill="${spec.sheets[1]}" opacity="0.48"/>`
-    : ''
-  const shadow =
-    `<g opacity="${spec.palette.shadowOpacity}" transform="translate(0 1.45)">` +
-    ORIGAMI_FOX_POLYS.map(
-      (poly) => `<polygon points="${poly.pts}" fill="${spec.palette.shadow}"/>`,
-    ).join('') +
-    '</g>'
-  const facets = ORIGAMI_FOX_POLYS.map((poly) => {
-    const color = spec.palette[poly.tone]
-    return `<polygon points="${poly.pts}" fill="${color}" stroke="${color}" stroke-width="0.38" stroke-linejoin="round"/>`
+  const shadow = `<ellipse cx="48.5" cy="84.0" rx="22.0" ry="1.9" fill="${spec.palette.shadow}" opacity="${spec.palette.shadowOpacity}" filter="url(#origamiShadow-${variant})"/>`
+  const facets = LEAPING_FOX_FACETS.map((f) => {
+    const color = spec.palette[f.role]
+    return `<path d="${f.d}" fill="${color}" stroke="${color}" stroke-width="0.24" stroke-linejoin="round"/>`
   }).join('')
-  const unitScale = round3(TILE.size / 100)
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}">\n` +
-    `<defs>${badgePath}<clipPath id="${clipId}"><use xlink:href="#badge"/></clipPath></defs>\n` +
-    `<g transform="translate(${inset} ${inset}) scale(${+scale.toFixed(6)}) translate(${-TILE.x} ${-TILE.y})">\n` +
-    `<g clip-path="url(#${clipId})">\n` +
-    `<g transform="translate(${TILE.x} ${TILE.y}) scale(${unitScale})">\n` +
-    `<rect width="100" height="100" fill="${spec.ground}"/>${sheets}\n` +
-    `${shadow}\n` +
-    `${facets}\n` +
-    '</g>\n</g>\n</g>\n</svg>\n'
-  )
+  const defs = `<filter id="origamiShadow-${variant}" x="-30%" y="-200%" width="160%" height="500%"><feGaussianBlur stdDeviation="2.0"/></filter>`
+  const body =
+    `<rect width="100" height="100" fill="${spec.ground}"/>` +
+    foldedSheetsMarkup(spec.sheets) +
+    `${shadow}\n${facets}`
+  return tileWrapper(framing, `origamiBadgeClip-${variant}`, defs, body)
 }
 
 /** Any of the selectable app icons (`kettu`, plain, or origami) on the 1024 px canvas. */
@@ -582,105 +630,64 @@ export function appIconSvg(variant = 'kettu', framing = 'tile') {
   return plainFoxSvg(variant, framing)
 }
 
-// The square around the fox in the drawing's coordinates, for the mark.
-const MARK = { x: 300, y: 303, size: 648 }
-
-// Off its tile the fox's cream cheek edges, ear tips and chin fade into a white ground, leaving only
-// the round forehead. The mark's chin ends in peach, and a soft peach band runs just inside its outer
-// outline: the fox's alpha less an eroded, blurred copy, so the seams between its parts stay as drawn.
-// Moving that copy toward the light thins the band at the upper left and fills it at the lower right.
-const WEDGE_END = '<stop offset=".93" stop-color="#FDE4C6"/><stop offset="1" stop-color="#FEEDDC"/>'
-const MARK_WEDGE_END =
-  '<stop offset=".93" stop-color="#FCC9A0"/><stop offset="1" stop-color="#FBBE92"/>'
-const MARK_EDGE = `
-  <filter id="markEdge" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
-    <feMorphology in="SourceAlpha" operator="erode" radius="13" result="eroded"/>
-    <feOffset in="eroded" dx="-6" dy="-6" result="lit"/>
-    <feGaussianBlur in="lit" stdDeviation="8" result="core"/>
-    <feComposite in="SourceAlpha" in2="core" operator="out" result="band"/>
-    <feFlood flood-color="#F39256" flood-opacity=".62"/>
-    <feComposite in2="band" operator="in" result="shade"/>
-    <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="shade"/></feMerge>
-  </filter>`
-
 /**
- * The icon's fox alone, in the icon's colors: no tile, no sheets and none of the shadow it casts on
- * them, cropped to a square around it, for places that set it beside text, on light or dark grounds.
+ * The icon's leaping origami fox alone, without tile or ground shadow, cropped cleanly to a square
+ * for places that set it beside text or on light and dark backgrounds.
  */
 export function foxMarkSvg() {
-  const { x, y, size } = MARK
-  if (!FOX_DEFS.includes(WEDGE_END)) throw new Error('The chin gradient changed; update the mark')
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${size}" height="${size}" viewBox="${x} ${y} ${size} ${size}">\n` +
-    `<defs>${FOX_DEFS.replace(WEDGE_END, MARK_WEDGE_END)}${MARK_EDGE}</defs>\n` +
-    `<g filter="url(#markEdge)"><g id="fox" transform="translate(${FOX_DX} 0)">${FOX}</g></g>\n</svg>\n`
+    `<svg xmlns="http://www.w3.org/2000/svg" width="648" height="648" viewBox="6 4 88 88">\n` +
+    `<defs>${FOX_DEFS}</defs>\n` +
+    `<g id="fox">\n  ${renderFoxPaths({ edgeStroke: 'rgba(229,158,112,0.45)' })}\n</g>\n</svg>\n`
   )
 }
 
-// The flat fox's three fox-orange tones for each ground: the forehead strongest, the ears between,
-// the cheeks and the ears' insides lightest, the right-hand parts a step darker as the light comes
-// from the upper left. The dark ground's set is a step lighter, so every part holds on white and on
-// dark gray.
 const FLAT_TONES = {
   light: {
-    ear: '#F98A44',
-    earRight: '#F27434',
-    inner: '#FDC29C',
-    innerRight: '#FAB38A',
-    forehead: '#F2581B',
-    cheek: '#FDD9BF',
-    cheekRight: '#FBCDAE',
+    primaryLit: '#FF7D2E',
+    primaryMid: '#FA5815',
+    primaryDeep: '#E24108',
+    primaryShadow: '#B52B02',
+    bellyLit: '#FFA352',
+    accentBright: '#FFF4EB',
+    accentMid: '#FDE3D2',
+    accentShade: '#E8C5B0',
+    nose: '#B82800',
   },
   dark: {
-    ear: '#FF9452',
-    earRight: '#FF7F3E',
-    inner: '#FFD2B2',
-    innerRight: '#FFC29E',
-    forehead: '#FF6A2B',
-    cheek: '#FFE6D2',
-    cheekRight: '#FFDAC0',
+    primaryLit: '#FF8D40',
+    primaryMid: '#FF6924',
+    primaryDeep: '#EB4D10',
+    primaryShadow: '#BA3304',
+    bellyLit: '#FFB46B',
+    accentBright: '#FFFFFF',
+    accentMid: '#FFF0E4',
+    accentShade: '#E8CFC0',
+    nose: '#C42E04',
   },
 }
 
 export const FLAT_GROUNDS = ['light', 'dark']
 
 /**
- * The mark drawn flat, without its gradients and light, in the tones for a `light` or `dark`
- * ground, on the mark's square, for the brand's files.
+ * The mark drawn flat, without gradients, in the tones for a `light` or `dark` ground.
  */
 export function foxFlatSvg(ground = 'light') {
   const tones = FLAT_TONES[ground]
   if (!tones) throw new Error(`Unknown ground: ${ground}`)
-  const { x, y, size } = MARK
-  const parts = [
-    [SHAPES['ear-left'], tones.ear],
-    [EAR_INNER.left, tones.inner],
-    [SHAPES['ear-right'], tones.earRight],
-    [EAR_INNER.right, tones.innerRight],
-    [SHAPES.forehead, tones.forehead],
-    [SHAPES['cheek-left'], tones.cheek],
-    [SHAPES['cheek-right'], tones.cheekRight],
-  ]
+  const facets = LEAPING_FOX_FACETS.map((f) => `<path d="${f.d}" fill="${tones[f.role]}"/>\n`).join(
+    '',
+  )
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="${x} ${y} ${size} ${size}">\n` +
-    `<g transform="translate(${FOX_DX} 0)">\n` +
-    parts.map(([d, fill]) => `<path d="${d}" fill="${fill}"/>\n`).join('') +
-    '</g>\n</svg>\n'
+    `<svg xmlns="http://www.w3.org/2000/svg" width="648" height="648" viewBox="6 4 88 88">\n` +
+    `<g>\n${facets}</g>\n</svg>\n`
   )
 }
 
-// The glyph: the icon's fox without its shadow, in one color whose opacity follows the drawing's
-// luminance, so the parts stay apart by their shading; the trays use trayGlyphSvg below instead.
-// The opacity is lifted a little so the cheeks and ear tips come out solid.
-const GLYPH_SHADE = { slope: 1.25, intercept: -0.05 }
-// On a light ground the curve is inverted, so the drawing's brightest parts are the faintest ink and
-// the fox keeps its light, instead of the murky negative the dark ground's curve gives in black.
-const GLYPH_INK_SHADE = { slope: -0.95, intercept: 1.38 }
-// The menu bar's canvas in points, with the fox 16 pt wide and centred; a tray's square is cut
-// from it to the fox's width, while Linux's tray PNGs expand the canvas for transparent padding.
 export const GLYPH_CANVAS = 18
 const GLYPH_WIDTH = 16
 const LINUX_TRAY_CANVAS = 20
+const MENU_BAR_FOX_WIDTH = 18
 
 /**
  * `menubar`, the 18 pt canvas of a macOS template image; `tray`, the fox filling a square;
@@ -688,63 +695,9 @@ const LINUX_TRAY_CANVAS = 20
  */
 export const GLYPH_FRAMINGS = ['menubar', 'tray', 'linux-tray']
 
-/** The glyph as SVG text, `size` px wide, in `color`, shaded for a `dark` or `light` ground. */
-export function glyphSvg(framing = 'menubar', { size, color = '#000', ground = 'dark' } = {}) {
-  if (!GLYPH_FRAMINGS.includes(framing)) throw new Error(`Unknown framing: ${framing}`)
-  if (!['dark', 'light'].includes(ground)) throw new Error(`Unknown ground: ${ground}`)
-  const { slope, intercept } = ground === 'light' ? GLYPH_INK_SHADE : GLYPH_SHADE
-  // The paths hold only x, y pairs; their control points bound the symmetric fox.
-  const numbers = Object.values(SHAPES).flatMap((d) => d.match(/-?[\d.]+/g).map(Number))
-  const xs = numbers.filter((_, i) => i % 2 === 0)
-  const ys = numbers.filter((_, i) => i % 2 === 1)
-  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
-  const scale = GLYPH_WIDTH / (x1 - x0)
-  const c = GLYPH_CANVAS / 2
-  const transform = `translate(${c} ${c}) scale(${+scale.toFixed(6)}) translate(${-(x0 + x1) / 2} ${-(y0 + y1) / 2})`
-  // The mask reads luminance, so the shade is white at the opacity the luminance gives.
-  const shade =
-    '<filter id="shade" color-interpolation-filters="sRGB"><feColorMatrix type="luminanceToAlpha"/>' +
-    `<feComponentTransfer><feFuncA type="linear" slope="${slope}" intercept="${intercept}"/></feComponentTransfer>` +
-    '<feComposite in2="SourceAlpha" operator="in" result="opacity"/>' +
-    '<feFlood flood-color="#fff"/><feComposite in2="opacity" operator="in"/></filter>'
-  const side =
-    framing === 'tray' ? GLYPH_WIDTH : framing === 'linux-tray' ? LINUX_TRAY_CANVAS : GLYPH_CANVAS
-  const m = (GLYPH_CANVAS - side) / 2
-  const px = size ?? side
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${px}" height="${px}" viewBox="${m} ${m} ${side} ${side}">` +
-    `<defs>${FOX_DEFS}${shade}</defs>` +
-    `<mask id="glyph" maskUnits="userSpaceOnUse" x="0" y="0" width="${GLYPH_CANVAS}" height="${GLYPH_CANVAS}">` +
-    `<g transform="${transform}" filter="url(#shade)">${FOX}</g></mask>` +
-    `<rect width="${GLYPH_CANVAS}" height="${GLYPH_CANVAS}" fill="${color}" mask="url(#glyph)"/></svg>\n`
-  )
-}
-
-// The tray's glyph: the same parts, each at one flat opacity, so every edge is a hard one and the
-// parts stay apart at 16 to 48 px, where the drawing's gradients read as blur. One map serves every
-// ground: a macOS template image is tinted for each menu bar, and Windows and Linux take it in black
-// or white.
-const TRAY_LEVELS = { forehead: 1, ear: 0.85, inner: 0.55, cheek: 0.62 }
-// The menu bar's fox is as wide as its canvas, the size of the system's own icons beside it.
-const MENU_BAR_FOX_WIDTH = 18
-
-// Flat three-tone brand orange fox tuned for crisp 16–48 px tray/menu bar legibility on any bar.
-const TRAY_BRAND_COLORS = {
-  earLeft: '#FF863E',
-  innerLeft: '#FFD4B4',
-  earRight: '#F5722C',
-  innerRight: '#FFC49C',
-  forehead: '#FA5615',
-  cheekLeft: '#FFF0E2',
-  cheekRight: '#FFE0C7',
-}
-
 function trayGlyphGeometry(framing, size) {
   if (!GLYPH_FRAMINGS.includes(framing)) throw new Error(`Unknown framing: ${framing}`)
-  const numbers = Object.values(SHAPES).flatMap((d) => d.match(/-?[\d.]+/g).map(Number))
-  const xs = numbers.filter((_, i) => i % 2 === 0)
-  const ys = numbers.filter((_, i) => i % 2 === 1)
-  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
+  const { x0, x1, y0, y1 } = FOX_BOUNDS
   const side =
     framing === 'tray' ? GLYPH_WIDTH : framing === 'linux-tray' ? LINUX_TRAY_CANVAS : GLYPH_CANVAS
   const m = (GLYPH_CANVAS - side) / 2
@@ -752,7 +705,6 @@ function trayGlyphGeometry(framing, size) {
   const width = framing === 'menubar' ? MENU_BAR_FOX_WIDTH : GLYPH_WIDTH
   const scale = width / (x1 - x0)
   const c = GLYPH_CANVAS / 2
-  // Device pixels per canvas unit; the offsets move the fox's top left onto the pixel grid.
   const unit = px / side
   const top = (c - ((y1 - y0) * scale) / 2 - m) * unit
   const left = (c - width / 2 - m) * unit
@@ -762,51 +714,39 @@ function trayGlyphGeometry(framing, size) {
   return { side, m, px, transform }
 }
 
+/** The monochrome layered glyph as SVG text, `size` px wide, in `color`. */
+export function glyphSvg(framing = 'menubar', { size, color = '#000' } = {}) {
+  return trayGlyphSvg(framing, { size, color })
+}
+
 /**
- * The tray's glyph as SVG text, `size` px wide (the framing's side by default) in `color`, its top
- * and left edges on whole pixels at that size.
+ * The tray's monochrome layered glyph as SVG text, `size` px wide in `color`, pixel-aligned with
+ * flat opacity levels so origami folds stay crisp at 16 to 48 px and preserve opacity when tinted.
  */
 export function trayGlyphSvg(framing = 'menubar', { size, color = '#000' } = {}) {
   const { side, m, px, transform } = trayGlyphGeometry(framing, size)
-  // Opaque grays in a luminance mask, so a part drawn over another replaces it there.
   const gray = (level) => {
     const v = Math.round(level * 255)
     return `rgb(${v},${v},${v})`
   }
-  const parts = [
-    [SHAPES['ear-left'], TRAY_LEVELS.ear],
-    [EAR_INNER.left, TRAY_LEVELS.inner],
-    [SHAPES['ear-right'], TRAY_LEVELS.ear],
-    [EAR_INNER.right, TRAY_LEVELS.inner],
-    [SHAPES.forehead, TRAY_LEVELS.forehead],
-    [SHAPES['cheek-left'], TRAY_LEVELS.cheek],
-    [SHAPES['cheek-right'], TRAY_LEVELS.cheek],
-  ]
+  const parts = LEAPING_FOX_FACETS.map((f) => `<path d="${f.d}" fill="${gray(f.mono)}"/>`).join('')
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="${m} ${m} ${side} ${side}">` +
     `<mask id="glyph" maskUnits="userSpaceOnUse" x="${m}" y="${m}" width="${side}" height="${side}">` +
-    `<g transform="${transform}">${parts.map(([d, level]) => `<path d="${d}" fill="${gray(level)}"/>`).join('')}</g></mask>` +
+    `<g transform="${transform}">${parts}</g></mask>` +
     `<rect x="${m}" y="${m}" width="${side}" height="${side}" fill="${color}" mask="url(#glyph)"/></svg>\n`
   )
 }
 
 /**
- * Flat three-tone brand orange tray fox, pixel-aligned on the same grid as `trayGlyphSvg`, for
+ * Flat multi-tone brand orange tray fox, pixel-aligned on the same grid as `trayGlyphSvg`, for
  * high-contrast rendering on light, dark, colored accent and translucent bars.
  */
 export function trayBrandGlyphSvg(framing = 'menubar', { size } = {}) {
   const { side, m, px, transform } = trayGlyphGeometry(framing, size)
-  const parts = [
-    [SHAPES['ear-left'], TRAY_BRAND_COLORS.earLeft],
-    [EAR_INNER.left, TRAY_BRAND_COLORS.innerLeft],
-    [SHAPES['ear-right'], TRAY_BRAND_COLORS.earRight],
-    [EAR_INNER.right, TRAY_BRAND_COLORS.innerRight],
-    [SHAPES.forehead, TRAY_BRAND_COLORS.forehead],
-    [SHAPES['cheek-left'], TRAY_BRAND_COLORS.cheekLeft],
-    [SHAPES['cheek-right'], TRAY_BRAND_COLORS.cheekRight],
-  ]
+  const parts = LEAPING_FOX_FACETS.map((f) => `<path d="${f.d}" fill="${f.trayBrand}"/>`).join('')
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="${m} ${m} ${side} ${side}">` +
-    `<g transform="${transform}">${parts.map(([d, fill]) => `<path d="${d}" fill="${fill}"/>`).join('')}</g></svg>\n`
+    `<g transform="${transform}">${parts}</g></svg>\n`
   )
 }

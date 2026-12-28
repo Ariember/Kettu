@@ -19,44 +19,86 @@ export const TRAY_ICON_SWATCHES = [
 
 export type TrayIconSwatchId = (typeof TRAY_ICON_SWATCHES)[number]['id']
 
-/** Flat-layered fox glyph paths on the 1024-unit icon geometry (100 / 85 / 55 / 62% opacity). */
+/** Flat-layered leaping origami fox glyph paths on the 0..100 tile geometry. */
 export const TRAY_FOX_PATHS = {
-  earLeft:
-    'M 328 324.5 C 353 323.5 493.8 388.3 559.5 494.5 C 526 560.5 425 635.5 350.5 638.5 C 311.5 583.8 292.6 489.2 300 408 C 307.2 358.1 316.5 325.1 328 324.5 Z',
-  innerLeft:
-    'M 328 324.5 C 382 369.5 426 446.5 454.5 540.5 C 425 580 380 617 350.5 638.5 C 311.5 583.8 292.6 489.2 300 408 C 307.2 358.1 316.5 325.1 328 324.5 Z',
-  earRight:
-    'M 912 324.5 C 887 323.5 746.2 388.3 680.5 494.5 C 714 560.5 815 635.5 889.5 638.5 C 928.5 583.8 947.4 489.2 940 408 C 932.8 358.1 923.5 325.1 912 324.5 Z',
-  innerRight:
-    'M 912 324.5 C 858 369.5 814 446.5 785.5 540.5 C 815 580 860 617 889.5 638.5 C 928.5 583.8 947.4 489.2 940 408 C 932.8 358.1 923.5 325.1 912 324.5 Z',
-  forehead:
-    'M 362 633 C 417.3 543.8 521.9 488 620 488 C 718.1 488 822.7 543.8 878 633 C 882 651 861.6 709.9 847.6 719.9 C 786.5 754.8 730.1 804.6 687.6 847.9 C 657.2 879.4 630 928 620 928 C 610 928 582.8 879.4 552.4 847.9 C 509.9 804.6 453.5 754.8 392.4 719.9 C 378.4 709.9 358 651 362 633 Z',
-  cheekLeft:
-    'M 360.5 624.5 C 413.1 605.5 475.4 636.9 512.5 675.5 C 589.4 755.3 595 844.1 620 922 L 624 925 L 626.9 928.8 C 622.9 929.5 623 929.5 620 929.5 C 590.6 929.5 568.5 890.1 539.5 860.5 C 497.5 817.6 443.1 769.4 383.5 735.5 C 359.9 722.1 339.5 712.3 323.5 700.5 C 306.7 688.1 309.8 670 319.5 657.5 C 330.1 643.8 345.8 629.8 360.5 624.5 Z',
-  cheekRight:
-    'M 879.5 624.5 C 826.9 605.5 764.6 636.9 727.5 675.5 C 650.6 755.3 645 844.1 620 922 L 616 925 L 613.1 928.8 C 617.1 929.5 617 929.5 620 929.5 C 649.4 929.5 671.5 890.1 700.5 860.5 C 742.5 817.6 796.9 769.4 856.5 735.5 C 880.1 722.1 900.5 712.3 916.5 700.5 C 933.3 688.1 930.2 670 920.5 657.5 C 909.9 643.8 894.2 629.8 879.5 624.5 Z',
+  tailBack: 'M 26.2 49.0 L 37.5 56.8 L 30.6 55.5 Z',
+  tailOrangeLeft: 'M 11.4 50.6 C 14.4 56.2 19.0 61.6 24.4 63.7 L 18.7 53.0 Z',
+  tailOrangeRight:
+    'M 18.7 53.0 L 24.4 63.7 C 25.5 64.2 27.6 64.0 34.4 62.6 L 37.5 56.8 L 30.6 55.5 Z',
+  tailWhiteLeft:
+    'M 11.4 50.6 C 12.6 45.2 14.8 40.6 18.2 38.6 C 22.0 36.5 26.6 36.4 30.5 36.6 C 25.1 38.4 20.9 42.8 17.7 52.8 Z',
+  tailWhiteRight:
+    'M 17.7 52.8 C 20.9 42.8 25.1 38.4 30.5 36.6 C 25.5 40.4 24.3 45.0 26.4 49.2 L 30.6 55.5 Z',
+  frontLegTop:
+    'M 69.5 48.2 L 78.0 42.6 L 83.2 45.0 L 88.6 47.1 L 83.0 46.2 L 78.4 46.8 L 73.2 50.6 Z',
+  earFarOrange: 'M 68.9 14.5 L 65.5 23.8 L 67.8 25.6 L 69.8 24.6 Z',
+  earFarWhite: 'M 68.9 14.5 L 74.2 25.4 L 69.8 24.6 Z',
+  hindTip: 'M 24.6 80.5 L 28.0 72.1 L 34.1 70.4 Z',
+  hindKnee: 'M 28.0 72.1 L 29.8 68.5 L 38.0 62.6 L 36.7 68.8 L 34.1 70.4 Z',
+  hindThighBack: 'M 32.6 66.4 L 40.0 51.6 L 41.2 50.0 L 38.0 62.6 Z',
+  frontLegBotArm: 'M 62.3 56.6 L 68.0 49.3 L 74.4 50.3 L 78.4 53.6 L 74.6 53.9 Z',
+  frontLegBotPaw: 'M 74.4 50.3 L 80.7 52.3 Q 82.4 55.0 83.1 57.9 L 78.2 53.6 Z',
+  torsoMain: 'M 50.7 55.0 L 59.6 42.1 L 63.6 37.6 L 67.8 36.8 L 68.0 49.3 Z',
+  bellyLit: 'M 45.5 62.3 L 50.7 55.0 L 68.0 49.3 L 60.6 58.2 Z',
+  haunchMain: 'M 41.2 50.0 L 59.6 42.1 L 45.5 62.3 L 36.7 68.8 Z',
+  chestWhite: 'M 66.4 37.2 L 74.4 35.2 L 70.0 51.5 L 69.6 51.8 L 64.4 44.2 Z',
+  earNearOrange: 'M 57.5 17.4 L 57.1 30.8 L 60.0 36.6 L 67.8 25.5 Z',
+  earNearWhite: 'M 58.5 18.7 L 66.9 26.0 L 61.8 32.9 Z',
+  headCrown: 'M 62.5 32.1 Q 67.2 25.0 70.2 24.4 L 77.8 26.8 L 83.5 26.5 L 72.6 29.7 Z',
+  headCheekOrange: 'M 58.8 39.2 L 62.5 32.1 L 72.6 29.7 L 61.2 38.4 Z',
+  cheekWhite: 'M 61.2 38.4 L 72.6 29.7 L 82.1 27.6 L 82.0 29.2 L 73.7 35.7 Z',
 } as const
 
 /** Luminance mask levels for the monochrome/tinted layered tray fox. */
 export const TRAY_MONO_LAYERS: ReadonlyArray<readonly [string, string]> = [
-  [TRAY_FOX_PATHS.earLeft, 'rgb(217,217,217)'],
-  [TRAY_FOX_PATHS.innerLeft, 'rgb(140,140,140)'],
-  [TRAY_FOX_PATHS.earRight, 'rgb(217,217,217)'],
-  [TRAY_FOX_PATHS.innerRight, 'rgb(140,140,140)'],
-  [TRAY_FOX_PATHS.forehead, 'rgb(255,255,255)'],
-  [TRAY_FOX_PATHS.cheekLeft, 'rgb(158,158,158)'],
-  [TRAY_FOX_PATHS.cheekRight, 'rgb(158,158,158)'],
+  [TRAY_FOX_PATHS.tailBack, 'rgb(214,214,214)'],
+  [TRAY_FOX_PATHS.tailOrangeLeft, 'rgb(219,219,219)'],
+  [TRAY_FOX_PATHS.tailOrangeRight, 'rgb(255,255,255)'],
+  [TRAY_FOX_PATHS.tailWhiteLeft, 'rgb(158,158,158)'],
+  [TRAY_FOX_PATHS.tailWhiteRight, 'rgb(138,138,138)'],
+  [TRAY_FOX_PATHS.frontLegTop, 'rgb(235,235,235)'],
+  [TRAY_FOX_PATHS.earFarOrange, 'rgb(240,240,240)'],
+  [TRAY_FOX_PATHS.earFarWhite, 'rgb(148,148,148)'],
+  [TRAY_FOX_PATHS.hindTip, 'rgb(255,255,255)'],
+  [TRAY_FOX_PATHS.hindKnee, 'rgb(230,230,230)'],
+  [TRAY_FOX_PATHS.hindThighBack, 'rgb(235,235,235)'],
+  [TRAY_FOX_PATHS.frontLegBotArm, 'rgb(245,245,245)'],
+  [TRAY_FOX_PATHS.frontLegBotPaw, 'rgb(235,235,235)'],
+  [TRAY_FOX_PATHS.torsoMain, 'rgb(255,255,255)'],
+  [TRAY_FOX_PATHS.bellyLit, 'rgb(214,214,214)'],
+  [TRAY_FOX_PATHS.haunchMain, 'rgb(245,245,245)'],
+  [TRAY_FOX_PATHS.chestWhite, 'rgb(168,168,168)'],
+  [TRAY_FOX_PATHS.earNearOrange, 'rgb(255,255,255)'],
+  [TRAY_FOX_PATHS.earNearWhite, 'rgb(158,158,158)'],
+  [TRAY_FOX_PATHS.headCrown, 'rgb(255,255,255)'],
+  [TRAY_FOX_PATHS.headCheekOrange, 'rgb(240,240,240)'],
+  [TRAY_FOX_PATHS.cheekWhite, 'rgb(173,173,173)'],
 ]
 
-/** High-contrast flat 3-tone brand orange fox layers tuned for 16–48 px tray/menu bar clarity. */
+/** High-contrast flat multi-tone brand orange fox layers tuned for 16-48 px tray/menu bar clarity. */
 export const TRAY_BRAND_LAYERS: ReadonlyArray<readonly [string, string]> = [
-  [TRAY_FOX_PATHS.earLeft, '#FF863E'],
-  [TRAY_FOX_PATHS.innerLeft, '#FFD4B4'],
-  [TRAY_FOX_PATHS.earRight, '#F5722C'],
-  [TRAY_FOX_PATHS.innerRight, '#FFC49C'],
-  [TRAY_FOX_PATHS.forehead, '#FA5615'],
-  [TRAY_FOX_PATHS.cheekLeft, '#FFF0E2'],
-  [TRAY_FOX_PATHS.cheekRight, '#FFE0C7'],
+  [TRAY_FOX_PATHS.tailBack, '#FF8638'],
+  [TRAY_FOX_PATHS.tailOrangeLeft, '#FF984B'],
+  [TRAY_FOX_PATHS.tailOrangeRight, '#FA5615'],
+  [TRAY_FOX_PATHS.tailWhiteLeft, '#FFF4EB'],
+  [TRAY_FOX_PATHS.tailWhiteRight, '#FFE2CE'],
+  [TRAY_FOX_PATHS.frontLegTop, '#E8470A'],
+  [TRAY_FOX_PATHS.earFarOrange, '#F55B15'],
+  [TRAY_FOX_PATHS.earFarWhite, '#FFE7D6'],
+  [TRAY_FOX_PATHS.hindTip, '#EB4A0C'],
+  [TRAY_FOX_PATHS.hindKnee, '#FF7D2E'],
+  [TRAY_FOX_PATHS.hindThighBack, '#E8480A'],
+  [TRAY_FOX_PATHS.frontLegBotArm, '#FA5815'],
+  [TRAY_FOX_PATHS.frontLegBotPaw, '#FF7C2E'],
+  [TRAY_FOX_PATHS.torsoMain, '#F24D0D'],
+  [TRAY_FOX_PATHS.bellyLit, '#FF9A4D'],
+  [TRAY_FOX_PATHS.haunchMain, '#FF7424'],
+  [TRAY_FOX_PATHS.chestWhite, '#FFF4EB'],
+  [TRAY_FOX_PATHS.earNearOrange, '#FA5615'],
+  [TRAY_FOX_PATHS.earNearWhite, '#FFF3E8'],
+  [TRAY_FOX_PATHS.headCrown, '#FF7828'],
+  [TRAY_FOX_PATHS.headCheekOrange, '#EC490C'],
+  [TRAY_FOX_PATHS.cheekWhite, '#FFF3E9'],
 ]
 
 /** App icon tile luminance hints used to add a subtle 0.5 px adaptive outline on matching bars. */
@@ -69,6 +111,7 @@ export const DARK_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
 ])
 
 export const LIGHT_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
+  'kettu',
   'paper',
   'paper-sheets',
   'origami-warm',
