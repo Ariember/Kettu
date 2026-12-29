@@ -306,6 +306,9 @@ export async function verifyLiveRemoteTerminal(
     ])
     const ctx = {
       ...makeMockContext({ bindings, workspaces, summaries, frames, hiddenError: hidden }),
+      sessionDirectory: {
+        get: (session) => (session === 'sess-1' ? { origin: 'bot_main' } : undefined),
+      },
       session(id) {
         if (!bindings.has(id)) throw new PreviewError('session_not_started')
         return bindings.get(id)
@@ -335,6 +338,20 @@ export async function verifyLiveRemoteTerminal(
       )
       assert.equal(replayFrame.session, 'sess-1')
       assert.equal(acks.length, 0, 'attach replay characters must not be acknowledged')
+
+      // Broadcasts may request fresh discovery for this Bot only. Never trust broadcast
+      // data to create a tab without the normal list, scope and attachment checks.
+      const refreshes = () => frames.filter((f) => f.action === 'botTerminalRefresh')
+      const discoveryCalls = mock.calls.length
+      for (const info of [agentTab, draftTab, otherSessionTab, otherProjectTab]) {
+        mock.emitEvent({ type: 'terminal.info', info })
+      }
+      assert.equal(refreshes().length, 0)
+      mock.emitEvent({ type: 'terminal.info', info: { ...userTab, id: 'new-user-pty' } })
+      assert.deepEqual(refreshes(), [
+        { id: 0, action: 'botTerminalRefresh', project: '/remote/repo', session: 'sess-1' },
+      ])
+      assert.equal(mock.calls.length, discoveryCalls)
 
       // Forbidden & invalid actions fail explicitly without calling remote RPC.
       const callsBefore = mock.calls.length

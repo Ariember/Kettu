@@ -68,14 +68,24 @@ describe('agy-context', () => {
   })
 
   it('按工具 schema 字节数估算 MCP 工具列表 token', () => {
-    const count = estimateMcpToolList([
+    const tools = [
+      {
+        name: 'create_artifact',
+        description: 'Create an artifact with full schema.',
+        inputSchema: { type: 'object', properties: { title: { type: 'string' } } },
+        _meta: { 'antigravity/alwaysLoad': true },
+      },
       {
         name: 'read_artifact',
-        description: 'Read an artifact',
+        description: 'Read an artifact '.repeat(20),
         inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
       },
-    ])
-    expect(count).toBeGreaterThan(10)
+    ]
+    const fullCount = estimateMcpToolList(tools)
+    const lazyCount = estimateMcpToolList(tools, { lazy: true })
+    expect(fullCount).toBeGreaterThan(100)
+    expect(lazyCount).toBeGreaterThan(10)
+    expect(lazyCount!).toBeLessThan(fullCount!)
     expect(estimateMcpToolList([{ bad: true }])).toBeNull()
   })
 
@@ -172,6 +182,99 @@ describe('agy-context', () => {
     // 缓存命中时不再重复调用 agy CLI。
     await estimator.read('/repo', servers)
     expect(cliCalls).toBe(1)
+  })
+
+  it('paginates HTTP MCP tools/list safely and stops on empty pages while logging only the server name', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'agy-ctx-paged-'))
+    tempDirs.push(home)
+    const logs: string[] = []
+    let listCalls = 0
+    const fetchMock: FetchFn = vi.fn(async (_url, init) => {
+      const method = init?.method ?? 'POST'
+      if (method === 'DELETE') return new Response(null, { status: 204 })
+      const body = JSON.parse(String(init?.body)) as {
+        id: number
+        method: string
+        params?: { cursor?: string }
+      }
+      if (body.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': 'sid-paged' },
+        })
+      }
+      listCalls++
+      const cursor = body.params?.cursor
+      const result =
+        cursor === undefined
+          ? {
+              tools: [{ name: 'one', description: 'First', inputSchema: { type: 'object' } }],
+              nextCursor: 'p2',
+            }
+          : cursor === 'p2'
+            ? {
+                tools: [
+                  { name: 'one', description: 'Dup', inputSchema: { type: 'object' } },
+                  { name: 'two', description: 'Second', inputSchema: { type: 'object' } },
+                ],
+                nextCursor: 'p3',
+              }
+            : { tools: [], nextCursor: `p${listCalls + 1}` }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const estimator = new AgyContextEstimator({
+      home,
+      fetch: fetchMock,
+      log: (_level, message) => logs.push(message),
+    })
+    const result = await estimator.read('/repo', [
+      {
+        type: 'http',
+        name: 'paged-http',
+        url: 'http://127.0.0.1:9999/secret-path?key=dont-log',
+        headers: [{ name: 'Authorization', value: 'Bearer secret-hdr' }],
+      },
+    ])
+    const expected = estimateMcpToolList([
+      { name: 'one', description: 'First', inputSchema: { type: 'object' } },
+      { name: 'two', description: 'Second', inputSchema: { type: 'object' } },
+    ])
+    expect(listCalls).toBe(3)
+    expect(result.mcpServers).toEqual([{ name: 'paged-http', tokens: expected }])
+    expect(logs.some((msg) => msg.includes('paged-http'))).toBe(true)
+    expect(
+      logs.every(
+        (msg) =>
+          !msg.includes('secret-path') && !msg.includes('dont-log') && !msg.includes('secret-hdr'),
+      ),
+    ).toBe(true)
+
+    const lazyEstimator = new AgyContextEstimator({
+      home,
+      fetch: fetchMock,
+      lazyMcp: () => true,
+    })
+    const lazyResult = await lazyEstimator.read('/repo', [
+      {
+        type: 'http',
+        name: 'paged-http',
+        url: 'http://127.0.0.1:9999/lazy',
+        headers: [],
+      },
+    ])
+    const expectedLazy = estimateMcpToolList(
+      [
+        { name: 'one', description: 'First', inputSchema: { type: 'object' } },
+        { name: 'two', description: 'Second', inputSchema: { type: 'object' } },
+      ],
+      { lazy: true },
+    )
+    expect(lazyResult.mcpServers).toEqual([{ name: 'paged-http', tokens: expectedLazy }])
+    expect(expectedLazy!).toBeLessThan(expected!)
   })
 
   it('agy CLI 未登录或失败时自动回退扫描磁盘上的技能目录', async () => {

@@ -273,6 +273,40 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
             result: { session: { id: 'work-copy-1', title: 'User Copy' } },
           })
           return
+        case 'bots.list':
+          remote.send({
+            type: 'response',
+            id: msg.id,
+            result: { bots: [], requests: [], channels: [] },
+          })
+          return
+        case 'bots.agentHandoff':
+          remote.send({
+            type: 'response',
+            id: msg.id,
+            result: {
+              handoffId: 'ho-remote-1',
+              botId: 'bot-1',
+              botName: 'Helper',
+              botHandle: 'helper',
+              botSessionId: 'remote-ho-sess-1',
+            },
+          })
+          return
+        case 'bots.agentHandoffResult':
+          remote.send({
+            type: 'response',
+            id: msg.id,
+            result: { found: true, status: 'running', botSessionId: 'remote-ho-sess-1' },
+          })
+          return
+        case 'bots.agentHandoffFollowUp':
+          remote.send({
+            type: 'response',
+            id: msg.id,
+            result: { delivered: 'sent' },
+          })
+          return
         case 'sessions.botWorkDelivery':
           remote.send({
             type: 'response',
@@ -293,7 +327,7 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
     internal.receiveRemote({
       type: 'remote-host:hosts',
       hosts: [
-        makeRemoteHost(HOST_ONLINE, 'Studio Mac', 'online'),
+        { ...makeRemoteHost(HOST_ONLINE, 'Studio Mac', 'online'), version: '0.1.109' },
         makeRemoteHost(HOST_OFFLINE, 'Sleepy Mac', 'offline'),
       ],
     })
@@ -395,10 +429,40 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
         op: 'clean',
         why: 'merged',
       },
+      list_remote_bots: { kind: 'list_remote_bots' },
+      agent_handoff: {
+        kind: 'agent_handoff',
+        hostId: HOST_ONLINE,
+        payload: {
+          botId: 'bot-1',
+          sourceSessionId: 'sess-a',
+          sourceHostId: 'host-a',
+          text: 'Take over',
+          callerLevel: 'commands',
+          origin: 'owner',
+          chain: [],
+          fromBotId: null,
+        },
+      },
+      read_remote_handoff: {
+        kind: 'read_remote_handoff',
+        hostId: HOST_ONLINE,
+        handoffId: 'ho-remote-1',
+      },
+      agent_handoff_follow_up: {
+        kind: 'agent_handoff_follow_up',
+        hostId: HOST_ONLINE,
+        payload: {
+          handoffId: 'ho-remote-1',
+          sourceSessionId: 'sess-a',
+          text: 'Follow up',
+          now: false,
+        },
+      },
     }
 
     const kinds = Object.keys(allCalls) as BotRemoteCall['kind'][]
-    expect(kinds).toHaveLength(17)
+    expect(kinds).toHaveLength(21)
 
     for (const kind of kinds) {
       const answer = await hosts.runBotRemoteCall(allCalls[kind])
@@ -1654,5 +1718,65 @@ describe('Daemon Hosts terminal-host and device-host exit cleanup and call timeo
         endedSessionIds: ['s-orphan'],
       }),
     )
+  })
+
+  it('waits for a starting agent host in externalMcpStatus and never sends rotateToken on timeout', async () => {
+    const hosts = makeDaemonHosts()
+    cleanups.push(() => hosts.stop())
+    const internal = hosts as unknown as HostsTestView
+    const agentView = internal.agent as unknown as ForkedHostTestView<MainToHost, HostToMain> & {
+      waiters: Array<{ resolve: () => void; reject: (err: Error) => void }>
+    }
+    vi.spyOn(agentView, 'spawn').mockResolvedValue(undefined)
+    const startSpy = vi.spyOn(internal.agent, 'start')
+
+    // Idle host must not be started prematurely when waiting for ready.
+    expect(await hosts.externalMcpStatus(false, 200, false, 100)).toBeNull()
+    expect(startSpy).not.toHaveBeenCalled()
+
+    // Starting host that becomes ready before waitForReadyMs succeeds and replies.
+    const child = new FakeForkedChild(4601)
+    agentView.child = child
+    agentView.status = 'starting'
+    const pendingLive = hosts.externalMcpStatus(false, 500, false, 500)
+
+    await Promise.resolve()
+    agentView.status = 'ready'
+    for (const waiter of agentView.waiters.splice(0)) waiter.resolve()
+
+    await vi.waitFor(() =>
+      expect(child.sent).toContainEqual(
+        expect.objectContaining({ type: 'host:external-mcp-status-request' }),
+      ),
+    )
+    const req = child.sent.find(
+      (m) => (m as { type?: string }).type === 'host:external-mcp-status-request',
+    ) as { requestId: number }
+    const liveStatus = {
+      enabled: true,
+      httpEnabled: true,
+      configuredPort: 18998,
+      httpUrl: 'http://127.0.0.1:18998/mcp',
+      httpPort: 18998,
+      httpToken: 'tok_test',
+      httpError: null,
+      bridgeCommand: 'kettu',
+      bridgeArgs: ['mcp', 'connect', 'kettu'],
+      toolCount: 5,
+      activeConnections: 0,
+    }
+    internal.receive({
+      type: 'host:external-mcp-status',
+      requestId: req.requestId,
+      status: liveStatus,
+    })
+    await expect(pendingLive).resolves.toEqual(liveStatus)
+
+    // Starting host that times out never receives rotateToken request.
+    child.sent.length = 0
+    agentView.status = 'starting'
+    const timedOut = await hosts.externalMcpStatus(true, 500, false, 30)
+    expect(timedOut).toBeNull()
+    expect(child.sent).toEqual([])
   })
 })

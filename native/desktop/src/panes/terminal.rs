@@ -329,8 +329,19 @@ fn commit_tab_rename(this: &mut Workbench, proj_idx: usize, cx: &mut Context<Wor
 }
 
 impl Workbench {
+    pub(crate) fn render_bot_terminal_pane(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let project = self.terminal_project_index().unwrap_or(usize::MAX);
+        live::render(self, project, width, height, window, cx)
+    }
+
     fn terminal_project_index(&self) -> Option<usize> {
-        let session = self.sessions.get(self.active)?;
+        let session = self.sessions.get(self.terminal_row()?)?;
         let key = if self.live.is_some() {
             session.workspace_folder().unwrap_or("")
         } else {
@@ -353,15 +364,11 @@ impl Workbench {
 
     pub(crate) fn terminal_inner_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         if self.live.is_some() {
-            return self
-                .live_terminal
-                .panels
-                .get(&self.active)
-                .is_some_and(|panel| {
-                    panel.any_tab_focused(window)
-                        || panel.rename_focused(window, cx)
-                        || panel.search_focused(window, cx)
-                });
+            return self.current_terminal_panel().is_some_and(|panel| {
+                panel.any_tab_focused(window)
+                    || panel.rename_focused(window, cx)
+                    || panel.search_focused(window, cx)
+            });
         }
         let Some(proj_idx) = self.terminal_project_index() else {
             return false;

@@ -24,7 +24,8 @@ import {
   type ProjectNewSessionWorkspace,
   type ProjectWorktreeSettings,
 } from '@shared/git'
-import { specRuns, type MarketServer } from '@shared/marketplace'
+import { skillTitle, specRuns, type MarketServer, type MarketSkill } from '@shared/marketplace'
+import { buildProjectSkillSummary, toggleSkillForProject } from '@shared/project-skill-view'
 import { pluginItem } from '@shared/plugins'
 import { PortRequestError } from '@shared/port-rpc'
 import {
@@ -91,6 +92,7 @@ const MAX_PROJECT_FOLDERS = 64
 const MAX_IGNORED_REPOS = 128
 const MAX_DETECTED_ICONS = 32
 const MAX_DECLARED_MCP = 64
+const MAX_PROJECT_SKILLS = 512
 const MAX_WORKTREE_COPY = 128
 const MAX_WORKTREE_SETUP_CHARS = 8_000
 const MAX_BRANCH_TEMPLATE_CHARS = 200
@@ -1755,6 +1757,9 @@ export class ProjectsService {
           return await this.handleAddRepository(raw)
         case 'touch':
           return await this.handleTouch(raw)
+        case 'skills':
+        case 'toggleSkills':
+          return await this.handleProjectSkills(raw, action)
         case 'mcp':
           return await this.handleMcp(raw)
         case 'toggleMcp':
@@ -2597,6 +2602,160 @@ export class ProjectsService {
     return { action: 'touch', path: target.path }
   }
 
+  private async handleProjectSkills(
+    raw: Record<string, unknown>,
+    action: 'skills' | 'toggleSkills',
+  ): Promise<unknown> {
+    const write = action === 'toggleSkills'
+    checkFields(raw, write ? ['action', 'handle', 'ids', 'enabled'] : ['action', 'handle'])
+    const target = this.authorize(raw.handle)
+    const ids = new Set<string>()
+    if (write) {
+      if (
+        typeof raw.enabled !== 'boolean' ||
+        !Array.isArray(raw.ids) ||
+        !raw.ids.length ||
+        raw.ids.length > MAX_PROJECT_SKILLS
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      for (const id of raw.ids) {
+        if (
+          typeof id !== 'string' ||
+          !id.trim() ||
+          id.length > 512 ||
+          CONTROL_OR_SURROGATE.test(id) ||
+          ids.has(id)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        ids.add(id)
+      }
+      await this.verifyActive(target)
+    }
+    const enabled = raw.enabled === true
+    const settings = this.options.settings
+    const admin = this.options.remoteAdmin
+    const assertActive = (): void => {
+      if (this.closed || this.ctx.projectForPin(target.handle) !== target.row) {
+        throw new PreviewError('conflict')
+      }
+    }
+    const readSkills = async (): Promise<readonly MarketSkill[] | null> => {
+      if (settings) return settings.snapshot().marketplace.skills
+      if (!admin) return null
+      try {
+        return (await admin.getSettings()).marketplace?.skills ?? null
+      } catch (error) {
+        if (isUnknownMethodError(error)) return null
+        throw mapHostError(error)
+      }
+    }
+    const skills = await readSkills()
+    const disabled = new Set<string>()
+    let unknownPlugins = false
+    if (skills?.some((skill) => pluginItem(skill.id))) {
+      try {
+        const { plugins } = await this.ctx.port.request('plugins.list', undefined)
+        for (const plugin of plugins) {
+          if (plugin.enabled === false) disabled.add(plugin.id)
+        }
+      } catch (error) {
+        if (!isUnknownMethodError(error) && errorCodeOf(error) !== 'forbidden')
+          throw mapHostError(error)
+        unknownPlugins = true
+      }
+    }
+    const summarize = (items: readonly MarketSkill[]) =>
+      buildProjectSkillSummary({
+        skills: items,
+        projectPath: target.path,
+        isPluginDisabled: (id) => {
+          const plugin = pluginItem(id)
+          return plugin !== null && (unknownPlugins || disabled.has(plugin.pluginId))
+        },
+      })
+    const changed = (items: readonly MarketSkill[]): MarketSkill[] => {
+      assertActive()
+      const matches = summarize(items).managed.filter(({ skill }) => ids.has(skill.id))
+      if (matches.length !== ids.size) throw new PreviewError('not_found')
+      if (!matches.every((row) => row.canToggle)) throw new PreviewError('operation_restricted')
+      return matches.map(({ skill }) => toggleSkillForProject(skill, target.path, enabled))
+    }
+    assertActive()
+    if (write) {
+      if (settings) {
+        await settings.mutate((current) => {
+          const put = changed(current.marketplace.skills)
+          try {
+            return mergeSettings(
+              current,
+              validateSettingsPatch({ marketplace: { skillsEdit: { put } } }),
+            )
+          } catch (error) {
+            if (error instanceof SettingsError) throw new PreviewError('conflict')
+            throw error
+          }
+        })
+      } else if (admin && skills) {
+        try {
+          await admin.updateSettings({ marketplace: { skillsEdit: { put: changed(skills) } } })
+        } catch (error) {
+          throw mapHostError(error)
+        }
+      } else {
+        throw new PreviewError('operation_restricted')
+      }
+    }
+    const latest = write ? await readSkills() : skills
+    assertActive()
+    const summary = summarize(latest ?? [])
+    const managed = summary.managed
+      .slice(0, MAX_PROJECT_SKILLS)
+      .map(({ skill, active, scope, canToggle, pluginDisabled }) => ({
+        id: skill.id,
+        title: sanitizeBrowseLabel(skillTitle(skill), ''),
+        description: sanitizeBrowseLabel(skill.description, ''),
+        active,
+        scope,
+        canToggle,
+        pluginDisabled,
+      }))
+    // Project-owned skills are read-only. A switch in the library does not change the files.
+    let own: { name: string; description: string; folder: string }[] | undefined
+    let ownSupported = true
+    if (!write) {
+      try {
+        const result = await this.ctx.port.request('projects.skills', { path: target.path })
+        if (!Array.isArray(result?.skills)) throw new PreviewError('request_failed')
+        own = result.skills
+          .slice(0, MAX_PROJECT_SKILLS)
+          .map((item) => {
+            if (!isSafeRelativeRepoPath(item?.folder)) throw new PreviewError('request_failed')
+            return {
+              name: sanitizeBrowseLabel(item.name, ''),
+              description: sanitizeBrowseLabel(item.description, ''),
+              folder: sanitizeBrowseLabel(item.folder, ''),
+            }
+          })
+          .sort((a, b) => a.name.localeCompare(b.name) || a.folder.localeCompare(b.folder))
+      } catch (error) {
+        if (!isUnknownMethodError(error)) throw mapHostError(error)
+        ownSupported = false
+        own = []
+      }
+    }
+    assertActive()
+    return {
+      action,
+      path: target.path,
+      managed,
+      managedSupported: latest !== null,
+      own,
+      ownSupported,
+    }
+  }
+
   private async readProjectMcpOverview(targetPath: string): Promise<SafeProjectMcpOverview> {
     let rawOverview: unknown
     try {
@@ -2683,7 +2842,7 @@ export class ProjectsService {
 
     const disabledPlugins = new Set<string>()
     try {
-      const plugins = await this.ctx.port.request('plugins.list', undefined)
+      const { plugins } = await this.ctx.port.request('plugins.list', undefined)
       if (Array.isArray(plugins)) {
         for (const plugin of plugins) {
           if (

@@ -208,7 +208,78 @@ function makePortError(PortRequestError, error) {
   return err
 }
 
+async function verifyOverviewSteps(TasksService) {
+  const task = makeTaskView({
+    sendBackLimit: 5,
+    edges: [
+      { from: 'plan', outcome: 'accept', to: ['build', 'confirm'], taken: 1, extra: SECRET },
+      { from: 'build', outcome: 'redo', to: ['plan'], back: true, taken: 2, limit: 4 },
+      { from: 'unknown', outcome: 'invalid', to: ['build'] },
+    ],
+  })
+  task.steps[0].roundSessions = [{ sessionId: 'earlier', agentId: 'codex', secret: SECRET }]
+  task.rounds[0].state = 'working'
+  const queued = []
+  const retriggered = []
+  const service = new TasksService({
+    locale: () => 'en',
+    port: {
+      async request(method, params) {
+        switch (method) {
+          case 'tasks.list':
+            return [task]
+          case 'tasks.get':
+            return task
+          case 'sessions.queue':
+            queued.push(params)
+            return { itemId: null }
+          case 'tasks.retriggerStep':
+            retriggered.push(params)
+            return task
+          default:
+            throw new Error(`Unexpected host call: ${method}`)
+        }
+      },
+    },
+  })
+  const request = (data) => service.handle(0, 1, data)
+  const summary = (await request({ action: 'list' })).tasks[0]
+  assert.equal(summary.edges.length, 2)
+  assert.equal(summary.sendBackLimit, 5)
+  assert.equal(summary.edges[1].taken, 2)
+  assert.equal(summary.edges[1].back, true)
+  assert.deepEqual(summary.steps[0].roundSessionIds, ['earlier'])
+  assert.ok(!JSON.stringify(summary).includes(SECRET))
+  const detail = await request({ action: 'overviewDetail', taskId: task.id })
+  const step = detail.steps.find((s) => s.id === 'plan')
+  assert.equal(step.mode, 'queue')
+  assert.equal(step.document.artifactId, 'art-plan-1')
+  const message = {
+    action: 'overviewStep',
+    taskId: task.id,
+    stepId: step.id,
+    mode: step.mode,
+    roundId: step.roundId,
+    text: 'Add an example',
+  }
+  await request(message)
+  assert.equal(queued[0].sessionId, task.rounds[0].sessionId)
+  assert.ok(queued[0].requestId)
+  task.rounds[0].hostId = 'remote'
+  await assert.rejects(() => request(message), { code: 'conflict' })
+  await assert.rejects(() => request({ ...message, mode: 'retrigger', roundId: 'old' }), {
+    code: 'conflict',
+  })
+  assert.equal(queued.length, 1)
+  assert.equal(retriggered.length, 0)
+  await request({ ...message, mode: 'retrigger' })
+  assert.equal(retriggered[0].stepId, 'plan')
+  assert.ok(retriggered[0].requestId)
+  await service.close()
+}
+
 export async function verifyLiveTasks(TasksService, PortRequestError) {
+  await verifyOverviewSteps(TasksService)
   const calls = []
   const emitted = []
   let failList = false

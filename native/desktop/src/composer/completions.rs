@@ -83,6 +83,13 @@ impl Highlight {
 enum Choice {
     Slash(&'static SlashSpec),
     LiveSlash(LiveCommand),
+    Computer {
+        computer: super::host_mentions::Computer,
+        group_first: bool,
+    },
+    BrowseComputers {
+        count: usize,
+    },
     Bot {
         id: String,
         name: String,
@@ -130,11 +137,17 @@ impl Choices {
 }
 
 impl Choice {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::Computer { computer, .. } if !computer.selectable())
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     fn name(&self) -> &str {
         match self {
             Self::Slash(spec) => spec.command,
             Self::LiveSlash(cmd) => &cmd.command,
+            Self::Computer { computer, .. } => &computer.name,
+            Self::BrowseComputers { .. } => "browse-computers",
             Self::Bot { handle, .. } => handle,
             Self::File { path, .. } => path,
             Self::PluginMention { item, .. } => &item.title,
@@ -145,6 +158,11 @@ impl Choice {
         match self {
             Self::Slash(spec) => spec.command.to_owned(),
             Self::LiveSlash(cmd) => cmd.command.to_string(),
+            Self::Computer { computer, .. } => format!(
+                "computer:{}",
+                computer.host_id.as_deref().unwrap_or("local")
+            ),
+            Self::BrowseComputers { .. } => "browse-computers".to_owned(),
             Self::Bot { id, .. } => format!("bot:{id}"),
             Self::File { path, folder, .. } => {
                 if *folder {
@@ -360,6 +378,53 @@ impl Workbench {
         self.active_mention_span_at_caret(cx).map(|(_, q)| q)
     }
 
+    pub(super) fn browsing_computers(&self, cx: &App) -> bool {
+        self.composer.computer_browse.is_some_and(|(row, start)| {
+            self.active == row
+                && self
+                    .active_mention_span_at_caret(cx)
+                    .is_some_and(|(pos, _)| start == pos)
+        })
+    }
+
+    fn open_computers(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((start, _)) = self.active_mention_span_at_caret(cx) else {
+            return false;
+        };
+        self.composer.clear_mention_browse();
+        self.composer.computer_browse = Some((self.active, start));
+        self.composer.highlight.reset();
+        self.sync_market_contributions_mention_query(None, cx);
+        cx.notify();
+        true
+    }
+
+    fn computer_choices(&self, query: &str, browse: bool) -> Vec<Choice> {
+        const INLINE: usize = 4;
+        let computers = self.mentionable_computers(query);
+        let count = computers.len();
+        let visible = if browse || count <= INLINE {
+            count
+        } else if query.trim().is_empty() {
+            INLINE - 1
+        } else {
+            INLINE
+        };
+        let mut rows: Vec<_> = computers
+            .into_iter()
+            .take(visible)
+            .enumerate()
+            .map(|(i, computer)| Choice::Computer {
+                computer,
+                group_first: i == 0 && !browse,
+            })
+            .collect();
+        if visible < count {
+            rows.push(Choice::BrowseComputers { count });
+        }
+        rows
+    }
+
     pub(super) fn active_mention_browse_folder(&self, cx: &App) -> Option<String> {
         if self.composer.open_menu != Some(ComposerMenu::Mention) {
             return None;
@@ -461,6 +526,21 @@ impl Workbench {
         {
             return false;
         }
+        if self.browsing_computers(cx) {
+            self.composer.computer_browse = None;
+            let choices = self.inline_choices(cx);
+            if let Some(index) = choices
+                .rows
+                .iter()
+                .position(|row| matches!(row, Choice::BrowseComputers { .. }))
+            {
+                self.composer.highlight.select(index);
+            } else {
+                self.composer.highlight.reset();
+            }
+            cx.notify();
+            return true;
+        }
         let Some(current_folder) = self.active_mention_browse_folder(cx) else {
             return false;
         };
@@ -516,9 +596,13 @@ impl Workbench {
         let Some(span) = mentions::active_mention_in_selection(&text, selection.clone()) else {
             return false;
         };
-        let has_browse = self.active_mention_browse_folder(cx).is_some();
+        let has_browse =
+            self.active_mention_browse_folder(cx).is_some() || self.browsing_computers(cx);
         let choices = self.inline_choices(cx);
         let folder_path = match choices.rows.get(self.composer.highlight.index) {
+            Some(Choice::BrowseComputers { .. }) if forward && !self.composer.is_composing(cx) => {
+                return self.open_computers(cx);
+            }
             Some(Choice::File {
                 path, folder: true, ..
             }) => Some(path.to_string()),
@@ -569,6 +653,11 @@ impl Workbench {
             if !keep_browse {
                 self.composer.mention_browse = None;
             }
+            if self.composer.computer_browse == Some((self.active, span.start)) {
+                self.composer.highlight.reset();
+                return;
+            }
+            self.composer.computer_browse = None;
             let browse = self.active_mention_browse_folder(cx);
             if self.live.is_some() {
                 // A keyboard choice can arrive before the next paint.
@@ -604,8 +693,21 @@ impl Workbench {
                 };
                 let browse = self.active_mention_browse_folder(cx);
                 if self.live.is_some() {
+                    if self.browsing_computers(cx) {
+                        return Choices {
+                            rows: self.computer_choices(&query, true),
+                            feedback: None,
+                        };
+                    }
                     let mut choices = self.live_mention_choices(&query, browse.as_deref());
                     if browse.is_none() {
+                        let computers = self.computer_choices(&query, false);
+                        if !computers.is_empty()
+                            && matches!(choices.feedback, Some(Feedback::SelectProject))
+                        {
+                            choices.feedback = None;
+                        }
+                        choices.rows.extend(computers);
                         let bot_rows = self.mentionable_bots_for_active(&query);
                         if !bot_rows.is_empty() {
                             if matches!(choices.feedback, Some(Feedback::SelectProject)) {
@@ -686,8 +788,15 @@ impl Workbench {
 
     pub(super) fn step_inline(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
         if self.composer.editor_focused(window, cx) && self.inline_open(cx) {
-            let count = self.inline_choices(cx).rows.len();
+            let choices = self.inline_choices(cx);
+            let count = choices.rows.len();
             if self.composer.highlight.step(count, down) {
+                for _ in 1..count {
+                    if choices.rows[self.composer.highlight.index].enabled() {
+                        break;
+                    }
+                    self.composer.highlight.step(count, down);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -718,7 +827,7 @@ impl Workbench {
                     }
                     return feedback.blocks_submit();
                 }
-                if self.active_mention_browse_folder(cx).is_some() {
+                if self.active_mention_browse_folder(cx).is_some() || self.browsing_computers(cx) {
                     return true;
                 }
             }
@@ -727,6 +836,12 @@ impl Workbench {
         match choice {
             Choice::Slash(spec) => self.apply_slash_command(spec.command, window, cx),
             Choice::LiveSlash(cmd) => return self.apply_live_slash_choice(cmd, window, cx),
+            Choice::BrowseComputers { .. } => return self.open_computers(cx),
+            Choice::Computer { computer, .. } => {
+                if computer.selectable() {
+                    self.insert_computer(computer, window, cx);
+                }
+            }
             Choice::Bot { id, handle, .. } => {
                 let Some((updated, caret)) =
                     super::bot_mentions::replace_bot_mention_at(&text, selection, handle)
@@ -804,7 +919,15 @@ impl Workbench {
         } else {
             self.active_mention_query_at_caret(cx)
         };
-        let (menu_id, item_id, heading, empty) = if slash {
+        let browsing_computers = !slash && self.browsing_computers(cx);
+        let (menu_id, item_id, heading, empty) = if browsing_computers {
+            (
+                "composer-menu-mention",
+                "composer-mention-item",
+                t.tr("Computers", "电脑"),
+                t.tr("No matching computers", "没有匹配的电脑"),
+            )
+        } else if slash {
             (
                 "composer-menu-slash",
                 "composer-slash-item",
@@ -834,7 +957,7 @@ impl Workbench {
                 .any(|choice| matches!(choice, Choice::Bot { .. }));
         let show_bot_direct_hint = has_bot_rows && self.supports_bot_direct_handoff(self.active);
         let plugin_notes: Vec<(String, bool, Option<ContributionError>)> =
-            if !slash && self.live.is_some() && browse_folder.is_none() {
+            if !slash && !browsing_computers && self.live.is_some() && browse_folder.is_none() {
                 self.market_contributions_mention_groups()
                     .into_iter()
                     .filter(|g| g.items.is_empty() && (g.searching || g.error.is_some()))
@@ -854,8 +977,11 @@ impl Workbench {
             };
         let revision = self.composer.highlight.revision;
         let active = self.active;
-        let header = if let Some(folder) = browse_folder.as_deref() {
-            let crumb = SharedString::from(format!("{folder}/"));
+        let crumb = browse_folder
+            .as_ref()
+            .map(|folder| format!("{folder}/"))
+            .or_else(|| browsing_computers.then(|| heading.to_owned()));
+        let header = if let Some(crumb) = crumb {
             row()
                 .px(px(6.))
                 .py(px(3.))
@@ -866,7 +992,11 @@ impl Workbench {
                     div()
                         .id("composer-mention-back")
                         .role(Role::Button)
-                        .aria_label(t.tr("Parent folder", "返回上级目录"))
+                        .aria_label(if browsing_computers {
+                            t.tr("Back", "返回")
+                        } else {
+                            t.tr("Parent folder", "返回上级目录")
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -908,7 +1038,10 @@ impl Workbench {
             )
         };
         let mut panel = col().gap(px(2.));
-        if !has_bot_rows {
+        if !has_bot_rows
+            && (browsing_computers
+                || !matches!(choices.rows.first(), Some(Choice::Computer { .. })))
+        {
             panel = panel.child(header);
         }
         if let Some(feedback) = choices.feedback {
@@ -976,7 +1109,8 @@ impl Workbench {
             let mono = self.settings.code_family();
             let mut first_file_seen = false;
             for (idx, choice) in choices.rows.into_iter().enumerate() {
-                let selected = idx == highlight.index;
+                let enabled = choice.enabled();
+                let selected = enabled && idx == highlight.index;
                 let name = choice.click_token();
                 let line = row();
                 #[cfg(feature = "visual-tests")]
@@ -991,10 +1125,12 @@ impl Workbench {
                     .gap(px(8.))
                     .rounded(px(8.))
                     .justify_between()
-                    .cursor_pointer()
+                    .when(enabled, |d| d.cursor_pointer())
+                    .when(!enabled, |d| d.opacity(0.55))
                     .when(selected, |d| d.bg(t.c("bg-hover")).aria_active_descendant())
                     .on_mouse_move(cx.listener(move |this, _, window, cx| {
-                        if this.active == active
+                        if enabled
+                            && this.active == active
                             && this.composer.open_menu == Some(kind)
                             && this.composer.highlight.revision == revision
                             && this.composer.editor_focused(window, cx)
@@ -1031,6 +1167,9 @@ impl Workbench {
                         false
                     };
                 let group_header: Option<(String, Option<String>, bool)> = match &choice {
+                    Choice::Computer {
+                        group_first: true, ..
+                    } => Some((t.tr("Computers", "电脑").to_owned(), None, false)),
                     Choice::PluginMention {
                         plugin_title,
                         plugin_icon,
@@ -1170,6 +1309,62 @@ impl Workbench {
                                             .child(source_label),
                                     ),
                             )
+                    }
+                    Choice::Computer { computer, .. } => {
+                        let status = computer.label(t);
+                        line.h(px(30.))
+                            .aria_label(format!("{} ({status})", computer.name))
+                            .child(icon(
+                                crate::hosts_live::platform_icon(&computer.platform),
+                                16.,
+                                t.c("text-secondary"),
+                            ))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .child(computer.name),
+                                    )
+                                    .when_some(computer.host_name, |r, name| {
+                                        r.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(name),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(status),
+                            )
+                    }
+                    Choice::BrowseComputers { count } => {
+                        let label = format!("{} ({count})", t.tr("Browse computers", "浏览电脑"));
+                        line.h(px(30.))
+                            .aria_label(label.clone())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(label),
+                            )
+                            .child(icon("ArrowRight01Icon", 13., t.c("text-tertiary")))
                     }
                     Choice::Bot {
                         name: bot_name,

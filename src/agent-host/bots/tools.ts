@@ -25,17 +25,16 @@ import {
   BOT_MAX_TARGETS,
   BOT_NAME_CHARS,
   BOT_ROLE_CHARS,
-  BOT_SSH_GRANT_LEVELS,
   botProjectBasename,
   deriveLegacyTargetsFromAuthorizedHosts,
   isBotAvatarPalette,
   botAvatarPreset,
   botShowsWorkInProjects,
   isBotChangeFailReason,
-  isBotGrant,
   isBotGrantLevel,
   isBotHandle,
   isBotPlaceGrant,
+  isBotRequestWaitingLimit,
   normalizeBotLimits,
   normalizeBotProjectPath,
   resolveAuthorizedTarget,
@@ -53,6 +52,7 @@ import {
   type BotHostTarget,
   type BotLimits,
   type BotList,
+  type BotMcpToolGrant,
   type BotProposerInfo,
   type BotRequest,
   type BotRequestStatus,
@@ -60,6 +60,11 @@ import {
   type BotView,
   type BotWorkPermissionAnswer,
 } from '@shared/bots'
+import {
+  BOT_GRANT_INPUT_SCHEMA,
+  isSshReadGrantInput,
+  parseBotGrantInput,
+} from '@shared/bot-grant-schema'
 import type { BotToolLibrary } from '@shared/bot-tools'
 import { isNonPrivilegeSelfUpdate } from './self-update'
 import {
@@ -79,7 +84,10 @@ import {
 } from '@shared/bot-grants'
 import type { BotReplyFile } from '@shared/bot-reply-files'
 import { roleSummary } from '@shared/bot-role-summary'
-import { externalBot, externalBotLine, listedBots } from './external-listing'
+import { externalBot, externalBotLine } from './external-listing'
+import { executeHandoffTool, listBotsAcrossHosts } from './cross-host-handoff-tools'
+import type { RemoteHostBots } from '@shared/bot-remote-handoff'
+import type { RemoteHandoffCallParams } from './remote-handoffs'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import { isTimeLimit, TIME_LIMITS } from '@shared/routines'
 import type { BotChangeEntry, QuestionAnswer } from '@shared/thread'
@@ -298,35 +306,7 @@ const WAITS =
   'call returns saying the user has not answered yet, call it again with the same arguments to ' +
   'wait for the same card.'
 
-const GRANT_SCHEMA = {
-  type: 'object',
-  properties: {
-    kind: {
-      type: 'string',
-      enum: ['project', 'folder', 'computer', 'ssh'],
-      description:
-        'project (one project), folder (one non-project folder), computer (every project on a ' +
-        'computer, including ones added later) or ssh (one Kettu-managed SSH server).',
-    },
-    hostId: {
-      type: ['string', 'null'],
-      description: 'Computer host id from list_targets, or null for this computer (not for ssh).',
-    },
-    hostName: { type: 'string', description: 'Optional display name of the computer.' },
-    path: { type: 'string', description: 'Project or folder path (project and folder only).' },
-    name: { type: 'string', description: 'Optional display name.' },
-    serverId: { type: 'string', description: 'SSH server id (ssh only).' },
-    level: {
-      type: 'string',
-      enum: [...BOT_GRANT_LEVELS, ...BOT_SSH_GRANT_LEVELS.filter((level) => level !== 'read')],
-      description:
-        'read, write (read-write files), commands (read-write + commands) or full (full access); ' +
-        'an ssh grant takes read or exec.',
-    },
-  },
-  required: ['kind', 'level'],
-  additionalProperties: false,
-}
+const GRANT_SCHEMA = BOT_GRANT_INPUT_SCHEMA
 
 const BOT_FIELDS_SCHEMA: Record<string, object> = {
   name: {
@@ -378,8 +358,9 @@ const BOT_FIELDS_SCHEMA: Record<string, object> = {
     maxItems: BOT_MAX_GRANTS,
     description:
       'Everything the Bot may touch, each at a level: projects, folders and whole computers on ' +
-      'any paired computer, and Kettu-managed SSH servers. Replaces the whole list. Agents, MCP ' +
-      'servers, skills, network and the browser are not grants.',
+      'any paired computer, and Kettu-managed SSH servers (level "exec" only; SSH grants give ' +
+      'full access on the server). Replaces the whole list. Agents, MCP servers, skills, network ' +
+      'and the browser are not grants.',
   },
   maxConcurrent: {
     type: ['integer', 'null'],
@@ -428,9 +409,20 @@ export const BOT_TOOLS: Tool[] = [
     name: LIST_BOTS,
     title: 'List Kettu Bots',
     description:
-      'Lists all Bots on this Home Host with their ids, @handles, avatars, agents, models, ' +
-      'efforts, status, managed targets and active work counts. Call this before creating or updating a Bot.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      'Lists all visible Bots on this Home Host and paired online hosts with their ids, ' +
+      '@handles, host, avatars, agents, models, efforts, status, managed targets and active ' +
+      'work counts. Pass optional host to filter to one computer. Call this before creating, ' +
+      'updating, or handing off to a Bot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: {
+          type: 'string',
+          description: 'Optional host id, host name, or "local" to list Bots on one computer.',
+        },
+      },
+      additionalProperties: false,
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
@@ -717,8 +709,9 @@ export const BOT_TOOLS: Tool[] = [
     name: HANDOFF_TO_BOT,
     title: 'Hand off work to a Bot',
     description:
-      'Hands one job from the current session or Bot chat to another Kettu Bot (by botId or ' +
-      '@handle), like a ticket: the Bot works with its own role, memory and space, and only this ' +
+      'Hands one job from the current session or Bot chat to another Kettu Bot on this computer ' +
+      'or a paired online host (by botId or @handle, with optional host to disambiguate matching ' +
+      'handles), like a ticket: the Bot works with its own role, memory and space, and only this ' +
       "job's answer and the files it hands back come back here, as a report that wakes this " +
       'session. The Bot works on each job in a session of its own; send follow-ups for a job ' +
       'with send_message to that session while it works, and hand a new job off again. ' +
@@ -734,6 +727,12 @@ export const BOT_TOOLS: Tool[] = [
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Target Bot id or @handle.' },
+        host: {
+          type: 'string',
+          description:
+            'Optional host id, host name, or "local" to target a Bot on a specific computer ' +
+            '(required when the same @handle exists on more than one host).',
+        },
         title: {
           type: 'string',
           maxLength: 80,
@@ -916,7 +915,7 @@ export const BOT_TOOLS: Tool[] = [
     title: 'Update a Bot',
     description:
       "Updates or proposes updating an existing Bot's configuration or ROLE.md when the user asks. " +
-      'grants replaces the whole list; limits are flat top-level arguments: maxConcurrent, ' +
+      'Supports partial updates: omitted fields (including grants) stay unchanged; passing grants replaces the whole list. Limits are flat top-level arguments: maxConcurrent, ' +
       'maxDaily, timeLimitMinutes and inactivityLimitMinutes (not nested objects). Unknown keys, invalid field types, and ' +
       'no-op updates with no effective changes are refused. In Full access and Auto every update ' +
       'applies immediately with an inline receipt. Below Auto, interactive sessions apply it ' +
@@ -1167,6 +1166,18 @@ export interface BotToolsDeps {
   }): Promise<BotTargetAccessAsk | null>
   /** Whether a session may find a Bot at all; a private Bot hides from all but a few. */
   canSeeBot?(sessionId: string, botId: string): boolean
+  listRemoteBots?(options?: { host?: string }): Promise<RemoteHostBots[]>
+  localHostRef?(): { hostId: string; hostName: string }
+  canSeeRemoteBot?(sessionId: string, bot: BotView): boolean
+  remoteHandoffAsk?(params: RemoteHandoffCallParams): Promise<BotTargetAccessAsk | null>
+  remoteHandoff?(params: RemoteHandoffCallParams): Promise<{
+    botSessionId: string | null
+    entryId: string
+    requestId?: string
+    status?: BotRequestStatus
+    hostId: string
+    hostName: string
+  }>
   countSessions(botId: string): number | Promise<number>
   allowAgentHandoff(): boolean
   /**
@@ -1544,20 +1555,32 @@ function parseRoleMarkdownArg(value: unknown): string {
   return value
 }
 
-function parseGrantsArg(value: unknown): BotGrant[] {
+function parseGrantsArg(
+  value: unknown,
+  existingMcpGrants: readonly BotMcpToolGrant[] = [],
+): BotGrant[] {
   if (!Array.isArray(value) || value.length > BOT_MAX_GRANTS) {
     throw new Refusal(`grants must be an array of at most ${BOT_MAX_GRANTS} grant objects.`)
   }
+  const parsed: BotGrant[] = []
   for (const item of value) {
-    if (!isBotGrant(item) || item.kind === 'mcp_tool') {
+    if (isSshReadGrantInput(item)) {
+      throw new Refusal(
+        'SSH grants do not support level "read" because a granted SSH server gives full command ' +
+          'access. Confirm with the user and use level "exec", or omit the SSH grant.',
+      )
+    }
+    const validated = parseBotGrantInput(item, existingMcpGrants)
+    if (!validated.ok) {
       throw new Refusal(
         'Each grant must be { kind: "project" | "folder", hostId, path, level }, ' +
           '{ kind: "computer", hostId, level } with level read, write, commands or full, or ' +
-          '{ kind: "ssh", serverId, level } with level read or exec.',
+          '{ kind: "ssh", serverId, level } with level exec (full access on the granted server).',
       )
     }
+    parsed.push(validated.grant)
   }
-  return normalizeBotGrants(value)
+  return normalizeBotGrants(parsed)
 }
 
 function parseLevelArg(value: unknown): BotGrantLevel {
@@ -1754,7 +1777,7 @@ export class BotTools {
       const o = parseToolArgs(name, input)
       switch (name) {
         case LIST_BOTS:
-          return await this.listBots(caller)
+          return await this.listBots(caller, o)
         case GET_BOT:
           return await this.getBot(caller, o)
         case REQUEST_BOT_TARGET_ACCESS:
@@ -1823,28 +1846,8 @@ export class BotTools {
     throw new Refusal('botId is required when calling outside a Bot main conversation.')
   }
 
-  private async listBots(caller: Caller): Promise<CallToolResult> {
-    const all = (await this.deps.list()).bots
-    const canSee = this.deps.canSeeBot
-    const bots = canSee ? all.filter((b) => canSee(caller.sessionId, b.id)) : all
-    if (bots.length === 0) return okResult('No Bots configured yet.', { bots: [] })
-    const lines = bots.map((b) => {
-      if (b.external) return externalBotLine(b)
-      const fields = [
-        `@${b.handle}`,
-        `id=${b.id}`,
-        `agent=${b.agentId}`,
-        ...(b.model ? [`model=${b.model}`] : []),
-        ...(b.effort ? [`effort=${b.effort}`] : []),
-        `grants=${b.grants.length}`,
-        `status=${b.status}`,
-        `active=${b.activeCount}`,
-        `needsYou=${b.needsYouCount}`,
-        `pendingHost=${b.pendingHostCount}`,
-      ]
-      return `- ${b.name} (${fields.join(', ')})`
-    })
-    return okResult(lines.join('\n'), { bots: listedBots(bots) })
+  private async listBots(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
+    return listBotsAcrossHosts(this.deps, caller.sessionId, o.host, okResult)
   }
 
   private async getBot(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
@@ -2728,6 +2731,9 @@ export class BotTools {
         `${req.targetHostName} / ${req.projectName}`,
         `agent=${req.agentId}`,
         `status=${req.status}`,
+        ...(isBotRequestWaitingLimit(req)
+          ? [`waiting_limit_reset=true`, `continuesAt=${new Date(req.continuesAt!).toISOString()}`]
+          : []),
         `level=${effectiveLevel}`,
         `scope=${req.scope.level}`,
         ...(req.requestedMode ? [`requestedMode=${req.requestedMode}`] : []),
@@ -2781,6 +2787,9 @@ export class BotTools {
       const effectiveLevel = effectiveBotRequestLevel(r)
       const meta = [
         `status=${r.status}`,
+        ...(isBotRequestWaitingLimit(r)
+          ? [`waiting_limit_reset=true`, `continuesAt=${new Date(r.continuesAt!).toISOString()}`]
+          : []),
         `level=${effectiveLevel}`,
         ...(r.requestedMode ? [`requestedMode=${r.requestedMode}`] : []),
         ...attemptMeta(r),
@@ -2909,60 +2918,41 @@ export class BotTools {
   }
 
   private async handoff(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
-    if (!this.deps.allowAgentHandoff()) {
-      throw new Refusal('Agent handoff to Bots is turned off in Settings.')
-    }
-    const target = await this.resolveBot(o.bot, caller)
-    const ownBotId = this.deps.botIdOfSession(caller.sessionId)
-    if (ownBotId && ownBotId === target.id) {
-      throw new Refusal('A Bot cannot hand off work to itself.')
-    }
-    if (typeof o.text !== 'string' || !o.text.trim()) throw new Refusal('text is required.')
-    if (o.contextSummary !== undefined && typeof o.contextSummary !== 'string') {
-      throw new Refusal('contextSummary must be a string.')
-    }
-    if (o.title !== undefined && typeof o.title !== 'string') {
-      throw new Refusal('title must be a string.')
-    }
-    let mode: string | undefined
-    if (o.mode !== undefined) {
-      if (typeof o.mode !== 'string' || !o.mode.trim() || o.mode.trim().length > START_MODE_CHARS) {
-        throw new Refusal(
-          `mode must be a non-empty string (at most ${START_MODE_CHARS} characters).`,
-        )
-      }
-      mode = o.mode.trim()
-    }
-    const job = {
-      botId: target.id,
-      sessionId:
-        caller.external?.transport === 'plugin' ? caller.external.starterId : caller.sessionId,
-      text: o.text.trim(),
-      contextSummary: typeof o.contextSummary === 'string' ? o.contextSummary.trim() : undefined,
-      ...(typeof o.title === 'string' && o.title.trim() ? { title: o.title.trim() } : {}),
-      ...(mode ? { mode } : {}),
-    }
-    const key = `handoff:${JSON.stringify(job)}`
-    // The card this call already opened answers it, whatever has changed since.
-    const open = this.targetJobs.get(caller.sessionId)
-    if (open?.key === key && !open.ended) return this.followTargetJob(caller.sessionId, open)
-    const ask = (await this.deps.handoffAsk?.(job)) ?? null
-    if (!ask) return this.startHandoff(caller, target, job)
-    const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
-    return this.runTargetAccessCard(caller, key, ask, waitMs, {
-      onApproved: ({ decision }) =>
-        this.startHandoff(caller, target, {
-          ...job,
-          allowedByOwner: true,
-          ...(decision === 'allow_permanent' ? { allowedAlways: true as const } : {}),
-        }),
-      onRejected: (decision) =>
-        errResult(
-          decision === 'decline'
-            ? `The user does not want this handed to ${target.name}. Do it here or leave it, and ` +
-                'do not ask again unless they do.'
-            : `The user did not answer whether ${target.name} may take this, so it was not handed on.`,
-        ),
+    const effectiveSessionId =
+      caller.external?.transport === 'plugin' ? caller.external.starterId : caller.sessionId
+    return executeHandoffTool({
+      deps: this.deps,
+      callerSessionId: caller.sessionId,
+      effectiveSessionId,
+      isExternalCaller: caller.external !== undefined,
+      args: o,
+      readBotWorkTool: READ_BOT_WORK,
+      okResult,
+      errResult,
+      startLocal: (target, job) => this.startHandoff(caller, target, job),
+      followOpenCard: (key) => {
+        const open = this.targetJobs.get(caller.sessionId)
+        return open?.key === key && !open.ended
+          ? this.followTargetJob(caller.sessionId, open)
+          : null
+      },
+      withCard: (key, ask, targetName, onApproved) => {
+        const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
+        return this.runTargetAccessCard(caller, key, ask, waitMs, {
+          onApproved: ({ decision }) =>
+            onApproved({
+              allowedByOwner: true,
+              ...(decision === 'allow_permanent' ? { allowedAlways: true as const } : {}),
+            }),
+          onRejected: (decision) =>
+            errResult(
+              decision === 'decline'
+                ? `The user does not want this handed to ${targetName}. Do it here or leave it, and ` +
+                    'do not ask again unless they do.'
+                : `The user did not answer whether ${targetName} may take this, so it was not handed on.`,
+            ),
+        })
+      },
     })
   }
 
@@ -3469,9 +3459,10 @@ export class BotTools {
       if (stableJson(avatar) !== stableJson(existing.avatar)) changes.avatar = avatar
     }
     if (o.grants !== undefined) {
-      const parsed = parseGrantsArg(o.grants)
-      // Preserve user-approved MCP tool grants when the Bot proposes place/SSH grant changes.
-      const existingMcp = existing.grants.filter((g) => g.kind === 'mcp_tool')
+      // Preserve user-approved MCP tool grants when the Bot proposes place/SSH grant changes,
+      // and allow unchanged existing MCP tool grants echoed back from get_bot.
+      const existingMcp = existing.grants.filter((g): g is BotMcpToolGrant => g.kind === 'mcp_tool')
+      const parsed = parseGrantsArg(o.grants, existingMcp).filter((g) => g.kind !== 'mcp_tool')
       const grants = normalizeBotGrants([...parsed, ...existingMcp])
       if (stableJson(grants) !== stableJson(normalizeBotGrants(existing.grants))) {
         changes.grants = grants

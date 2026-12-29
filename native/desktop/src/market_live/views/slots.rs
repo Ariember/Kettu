@@ -226,9 +226,16 @@ pub(super) fn normalize_slot_run_subject(
             if was_cut || clamped {
                 out.insert("cut".to_owned(), Value::Bool(true));
             }
+            let session_id = explicit_sid.or(fallback_sid);
+            if session_id.is_none()
+                && let Some(project) = obj.get("projectPath").and_then(Value::as_str)
+                && !project.trim().is_empty()
+            {
+                out.insert("projectPath".to_owned(), Value::String(project.to_owned()));
+            }
             NormalizedSlotRun {
                 subject: Value::Object(out),
-                session_id: explicit_sid.or(fallback_sid),
+                session_id,
                 is_draft_target: true,
                 is_item_click: false,
             }

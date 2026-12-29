@@ -44,6 +44,7 @@ impl Workbench {
             SectionId::Permissions if hit.row_id == "remembered-sites" => {
                 !self.settings.browser_sites.is_empty()
             }
+            SectionId::Conversation => self.settings.conversation_row_visible(hit.row_id),
             SectionId::Notifications => match hit.row_id {
                 "notify-island" => true,
                 "notify-dock-badge" => !cfg!(target_os = "linux"),

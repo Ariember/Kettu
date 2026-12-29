@@ -22,6 +22,7 @@ pub(crate) enum SectionId {
     Providers,
     Memory,
     Workflows,
+    Bots,
     Devtools,
     Artifacts,
     Remote,
@@ -52,6 +53,7 @@ pub(crate) const HOST_SECTIONS: &[SectionId] = &[
     SectionId::Providers,
     SectionId::Memory,
     SectionId::Workflows,
+    SectionId::Bots,
     SectionId::Devtools,
     SectionId::Artifacts,
     SectionId::Remote,
@@ -79,6 +81,7 @@ pub(crate) const ALL_SECTIONS: &[SectionId] = &[
     SectionId::Providers,
     SectionId::Memory,
     SectionId::Workflows,
+    SectionId::Bots,
     SectionId::Devtools,
     SectionId::Artifacts,
     SectionId::Remote,
@@ -97,32 +100,7 @@ impl SectionId {
     }
 
     pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::General => 0,
-            Self::Appearance => 1,
-            Self::Layout => 2,
-            Self::Conversation => 3,
-            Self::Notifications => 4,
-            Self::Shortcuts => 5,
-            Self::Browser => 6,
-            Self::Account => 7,
-            Self::Hosts => 8,
-            Self::Agents => 9,
-            Self::Roles => 10,
-            Self::Harnesses => 11,
-            Self::Providers => 12,
-            Self::Memory => 13,
-            Self::Workflows => 14,
-            Self::Devtools => 15,
-            Self::Artifacts => 16,
-            Self::Remote => 17,
-            Self::SshServers => 18,
-            Self::Permissions => 19,
-            Self::Storage => 20,
-            Self::Advanced => 21,
-            Self::Updates => 22,
-            Self::About => 23,
-        }
+        self as usize
     }
 
     pub(crate) const fn icon(self) -> &'static str {
@@ -142,6 +120,7 @@ impl SectionId {
             Self::Providers => "PlugSocketIcon",
             Self::Memory => "Notebook01Icon",
             Self::Workflows => "WorkflowSquare03Icon",
+            Self::Bots => "BotIcon",
             Self::Devtools => "ComputerTerminal01Icon",
             Self::Artifacts => "StackStarIcon",
             Self::Remote => "ComputerPhoneSyncIcon",
@@ -171,6 +150,7 @@ impl SectionId {
             Self::Providers => t.setting("sections.providers"),
             Self::Memory => t.setting("sections.memory"),
             Self::Workflows => t.setting("sections.workflows"),
+            Self::Bots => t.setting("sections.bots"),
             Self::Devtools => t.setting("sections.devtools"),
             Self::Artifacts => t.setting("sections.artifacts"),
             Self::Remote => t.setting("sections.remote"),
@@ -206,6 +186,7 @@ pub(crate) enum SubPage {
     AlwaysAllowSites,
     AlwaysAllowDevices,
     AlwaysAllowApps,
+    BlockedApps,
     AlwaysAllowArtifacts,
     AlwaysAllowProjectConfig,
 }
@@ -215,6 +196,7 @@ struct SearchEntry {
     section: SectionId,
     live: Option<&'static str>,
     scene: Option<&'static str>,
+    agent_detail: bool,
     part: &'static str,
     title: [&'static str; 2],
     description: [&'static str; 2],
@@ -278,6 +260,7 @@ pub(super) struct SearchItem {
 
 /// Dynamic results use the visible label and description. The identifier is
 /// an opaque navigation target and must never become searchable text.
+#[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub id: &'a str,
     pub name: &'a str,
@@ -305,11 +288,15 @@ impl SearchHit {
     pub fn subpage(&self) -> Option<SubPage> {
         if let Some(item) = &self.item {
             return match self.key {
-                "agents.agents" => Some(SubPage::AgentDetail(item.id.clone())),
+                "agents.agents"
+                | "agents.at-limit"
+                | "agents.auto-compact"
+                | "agents.antigravity-auto-compact" => Some(SubPage::AgentDetail(item.id.clone())),
                 "harnesses.installed" => Some(SubPage::HarnessDetail(item.id.clone())),
                 "hosts.hosts" => Some(SubPage::HostDetail(item.id.clone())),
                 "remote.devices" => Some(SubPage::DeviceDetail(item.id.clone())),
                 "computer-use.allowed-apps" => Some(SubPage::AlwaysAllowApps),
+                "computer-use.blocked-apps" => Some(SubPage::BlockedApps),
                 "project-config.permissions" => Some(SubPage::AlwaysAllowProjectConfig),
                 _ => None,
             };
@@ -320,6 +307,7 @@ impl SearchHit {
             }
             "devices.allowed-devices" => return Some(SubPage::AlwaysAllowDevices),
             "computer-use.allowed-apps" => return Some(SubPage::AlwaysAllowApps),
+            "computer-use.blocked-apps" => return Some(SubPage::BlockedApps),
             "artifacts.page-permissions" => return Some(SubPage::AlwaysAllowArtifacts),
             "project-config.permissions" => return Some(SubPage::AlwaysAllowProjectConfig),
             "archived.sessions" => return Some(SubPage::ArchivedSessions),
@@ -387,7 +375,50 @@ impl SearchResults {
         });
     }
 
+    pub(super) fn add_agent_details(
+        &mut self,
+        terms: &[&str],
+        agent: &Candidate<'_>,
+        at_limit: bool,
+        compact: Option<&str>,
+        live: bool,
+        zh: bool,
+    ) {
+        if terms.is_empty() || agent.id.is_empty() || agent.name.is_empty() {
+            return;
+        }
+        for entry in CATALOG.iter().filter(|entry| entry.agent_detail) {
+            if !(at_limit && entry.key == "agents.at-limit") && Some(entry.key) != compact {
+                continue;
+            }
+            let Some(row_id) = (if live { entry.live } else { entry.scene }) else {
+                continue;
+            };
+            let index = usize::from(zh);
+            let name = format!("{} · {}", agent.name, entry.title[index]);
+            let candidate =
+                Candidate::new(agent.id, &name, entry.description[index]).keywords(agent.keywords);
+            self.add_candidate(terms, entry, row_id, candidate);
+        }
+    }
+
     pub(super) fn add_item(&mut self, terms: &[&str], key: &str, candidate: Candidate<'_>) {
+        let Some(entry) = CATALOG.iter().find(|e| e.key == key) else {
+            return;
+        };
+        let Some(row_id) = entry.live.or(entry.scene) else {
+            return;
+        };
+        self.add_candidate(terms, entry, row_id, candidate);
+    }
+
+    fn add_candidate(
+        &mut self,
+        terms: &[&str],
+        entry: &SearchEntry,
+        row_id: &'static str,
+        candidate: Candidate<'_>,
+    ) {
         let Candidate {
             id,
             name,
@@ -398,12 +429,6 @@ impl SearchResults {
         if terms.is_empty() || id.is_empty() || name.is_empty() {
             return;
         }
-        let Some(entry) = CATALOG.iter().find(|e| e.key == key) else {
-            return;
-        };
-        let Some(row_id) = entry.live.or(entry.scene) else {
-            return;
-        };
         let text = format!("{name} {detail} {keywords}").to_lowercase();
         if terms
             .iter()
@@ -458,6 +483,9 @@ pub(super) fn search_catalog(raw_query: &str, live: bool) -> SearchResults {
         return result;
     }
     for entry in CATALOG {
+        if entry.agent_detail {
+            continue;
+        }
         let Some(row_id) = (if live { entry.live } else { entry.scene }) else {
             continue;
         };
@@ -595,6 +623,74 @@ mod tests {
     }
 
     #[test]
+    fn per_agent_settings_open_the_matching_detail_page_and_hide_unsupported_thresholds() {
+        let mut results = search_catalog("quota", true);
+        assert!(!results.hits.iter().any(|hit| hit.key == "agents.at-limit"));
+        let agent = super::Candidate::new("opaque-account", "Studio", "");
+        results.add_agent_details(&["studio", "quota"], &agent, false, None, true, false);
+        assert!(!results.hits.iter().any(|hit| hit.key == "agents.at-limit"));
+        results.add_agent_details(&["studio", "quota"], &agent, true, None, true, false);
+        let hit = results.hits.last().unwrap();
+        assert_eq!(hit.row_id, "agents-at-limit");
+        assert_eq!(
+            hit.subpage(),
+            Some(SubPage::AgentDetail("opaque-account".into()))
+        );
+        let mut results = super::SearchResults::default();
+        results.add_agent_details(&["studio", "compact"], &agent, true, None, true, false);
+        assert!(results.hits.is_empty());
+        results.add_agent_details(
+            &["studio", "compact"],
+            &agent,
+            true,
+            Some("agents.auto-compact"),
+            false,
+            false,
+        );
+        assert_eq!(results.hits[0].row_id, "agent-detail-compact");
+        results.add_agent_details(
+            &["studio", "compact"],
+            &agent,
+            true,
+            Some("agents.antigravity-auto-compact"),
+            true,
+            true,
+        );
+        assert_eq!(results.hits[1].row_id, "agent-detail-compact");
+        assert_eq!(results.hits[1].key, "agents.antigravity-auto-compact");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn remote_desktop_preferences_open_their_own_rows() {
+        let results = search_catalog("remote desktop", true);
+        for row in [
+            "remote-desktop-quality",
+            "remote-desktop-lock",
+            "remote-desktop-clipboard",
+            "remote-desktop-modifiers",
+        ] {
+            let key = format!("remote.{row}");
+            let hit = results.hits.iter().find(|hit| hit.key == key).unwrap();
+            assert_eq!(hit.section, SectionId::Remote);
+            assert_eq!(hit.row_id, row);
+        }
+    }
+
+    #[test]
+    fn blocked_apps_have_a_searchable_permissions_page_and_item_targets() {
+        let mut results = super::SearchResults::default();
+        results.add_item(
+            &["vault"],
+            "computer-use.blocked-apps",
+            super::Candidate::new("opaque", "Vault", "vault.exe"),
+        );
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].section, SectionId::Permissions);
+        assert_eq!(results.hits[0].subpage(), Some(SubPage::BlockedApps));
+    }
+
+    #[test]
     fn item_search_uses_visible_metadata_but_keeps_internal_targets_out_of_the_query() {
         let mut results = super::SearchResults::default();
         for (key, name, target) in [
@@ -656,7 +752,7 @@ mod tests {
                 "live-sync-key-state",
                 Some(SubPage::CloudSync),
             ),
-            ("Bot 交接", SectionId::Workflows, "bots-handoff", None),
+            ("Bot 交接", SectionId::Bots, "bots-handoff", None),
         ] {
             let results = search_catalog(query, true);
             assert_eq!(

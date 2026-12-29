@@ -263,7 +263,21 @@ impl Workbench {
         let now_ms = now_unix_ms();
         let mut root = col().w_full().gap(px(4.)).pt(px(6.));
 
-        for (host_idx, host) in remotes.iter().enumerate() {
+        let flat = super::flat_sidebar_scope(
+            self.settings.flat_sidebar,
+            WorkspaceKind::Sessions,
+            PageChannel::Background,
+            self.workspace_includes_local(),
+            remotes.len(),
+        );
+        let order = if flat {
+            super::flat_sidebar_order(remotes)
+        } else {
+            (0..remotes.len()).collect()
+        };
+
+        for host_idx in order {
+            let host = &remotes[host_idx];
             let expanded = self.live_hosts.index.is_host_expanded(
                 &host.id,
                 WorkspaceKind::Sessions,
@@ -276,7 +290,17 @@ impl Workbench {
                 PageChannel::Background,
                 "",
             );
-            let page = self.live_hosts.index.pages.get(&key);
+            let page = self
+                .live_hosts
+                .index
+                .pages
+                .get(&key)
+                .filter(|page| page.generation == host.generation);
+            if flat && host.online && page.is_some_and(|page| !page.items.is_empty()) {
+                root = root
+                    .child(self.render_sidebar_host_body(host_idx, host, page, now_ms, true, cx));
+                continue;
+            }
             let unread_count = page.map_or(0, |p| p.items.iter().filter(|i| i.unread).count());
             let state_label = host_state_text(t, host, now_ms);
             let toggle_id = host.id.clone();
@@ -310,6 +334,34 @@ impl Workbench {
             .rounded(px(5.))
             .hover(|s| s.bg(t.c("shell-hover")))
             .child(icon("ArrowUpRight01Icon", 12., t.c("shell-muted")));
+
+            if flat {
+                // Keep offline, empty and failed computers identifiable even without group heads.
+                root = root.child(
+                    row()
+                        .w_full()
+                        .px(px(8.))
+                        .min_h(px(26.))
+                        .gap(px(6.))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(host_status_dot_color(t, host)),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(host.name.clone()))
+                        .child(state_label)
+                        .when(host.online, |el| el.child(open_btn)),
+                );
+                if host.online {
+                    root = root.child(
+                        self.render_sidebar_host_body(host_idx, host, page, now_ms, true, cx),
+                    );
+                }
+                continue;
+            }
 
             let header = activate_button(
                 t,
@@ -396,8 +448,8 @@ impl Workbench {
 
             let mut group = col().w_full().child(header);
             if expanded {
-                group =
-                    group.child(self.render_sidebar_host_body(host_idx, host, page, now_ms, cx));
+                group = group
+                    .child(self.render_sidebar_host_body(host_idx, host, page, now_ms, false, cx));
             }
             root = root.child(group);
         }
@@ -411,10 +463,15 @@ impl Workbench {
         host: &ScopedRemoteHost,
         page: Option<&PageCache>,
         now_ms: i64,
+        flat: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let mut body = col().w_full().pl(px(14.)).pr(px(4.)).gap(px(1.));
+        let mut body = col()
+            .w_full()
+            .when(!flat, |el| el.pl(px(14.)))
+            .pr(px(4.))
+            .gap(px(1.));
 
         if !host.online {
             return body.child(
@@ -528,11 +585,17 @@ impl Workbench {
                 .map(ToOwned::to_owned)
                 .or_else(|| item_time_label(t, item.updated_at, now_ms));
 
+            let label = if flat {
+                format!("{} · {}", title, host.name)
+            } else {
+                title.clone()
+            };
+            let item_key = host_idx * 1_000_000 + item_idx;
             body = body.child(
                 activate_button(
                     t,
-                    ("ws-side-item", host_idx * 1_000_000 + item_idx),
-                    &title,
+                    ("ws-side-item", item_key),
+                    &label,
                     cx,
                     move |this, window, cx| {
                         this.activate_workspace_index_target(
@@ -581,10 +644,50 @@ impl Workbench {
                         .text_color(t.c("shell-ink"))
                         .child(SharedString::from(title)),
                 )
+                .when(flat, |el| {
+                    let computer = host.id.clone();
+                    let generation = host.generation;
+                    let open = format!("{} · {}", t.tr("Open computer", "打开该电脑"), host.name);
+                    el.child(
+                        activate_stop_button(
+                            t,
+                            ("ws-flat-host", item_key),
+                            &open,
+                            cx,
+                            move |this, window, cx| {
+                                this.activate_workspace_index_target(
+                                    TargetActivation {
+                                        host_id: computer.clone(),
+                                        generation,
+                                        action: TargetAction::Workspace {
+                                            kind: WorkspaceKind::Sessions.as_str().to_owned(),
+                                            id: String::new(),
+                                        },
+                                        close_find: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                        .flex_none()
+                        .max_w(px(86.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .gap(px(3.))
+                        .rounded(px(4.))
+                        .bg(t.c("shell-chip"))
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .text_color(t.c("shell-muted"))
+                        .text_size(px(t.ui - 2.))
+                        .child(icon(platform_icon(&host.platform), 11., t.c("shell-muted")))
+                        .child(div().min_w_0().truncate().child(host.name.clone())),
+                    )
+                })
                 .when_some(meta, |el, text| {
                     el.child(
                         div()
-                            .max_w(px(76.))
+                            .max_w(px(if flat { 54. } else { 76. }))
                             .flex_shrink_0()
                             .truncate()
                             .text_size(px(t.ui - 2.))
@@ -604,6 +707,11 @@ impl Workbench {
                 format!("展开其余 {hidden} 项")
             } else {
                 format!("Show {hidden} more")
+            };
+            let fold_label = if flat {
+                format!("{fold_label} · {}", host.name)
+            } else {
+                fold_label
             };
             body = body.child(row().px(px(4.)).pt(px(2.)).child(compact_ghost_action(
                 t,
@@ -626,10 +734,15 @@ impl Workbench {
             } else {
                 t.tr("Load more", "加载更多")
             };
+            let label = if flat {
+                format!("{label} · {}", host.name)
+            } else {
+                label.to_owned()
+            };
             body = body.child(row().px(px(4.)).pt(px(2.)).child(compact_ghost_action(
                 t,
                 ("ws-side-more", host_idx),
-                label,
+                &label,
                 loading_more,
                 cx,
                 move |this, _, cx| {

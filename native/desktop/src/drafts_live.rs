@@ -12,6 +12,7 @@ use crate::{
     composer::{
         attachments::{WireHostAttachment, host_sync},
         draft_quotes::DraftQuote,
+        host_mentions::{Bindings, referenced},
     },
     host::live,
     session::FAKE_AGENT,
@@ -55,6 +56,8 @@ struct LoadResponse {
     attachments: Vec<WireHostAttachment>,
     #[serde(default)]
     quoted_stash: Vec<PersistedQuotedStash>,
+    #[serde(default)]
+    computer_bindings: Bindings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +161,7 @@ enum ReceiveOutcome {
         attachments: Vec<WireHostAttachment>,
         stash: Vec<String>,
         quoted_stash: Vec<PersistedQuotedStash>,
+        computer_bindings: Bindings,
         should_flush_local: bool,
     },
     Saved {
@@ -427,6 +431,12 @@ impl State {
                         let apply_draft = if block_draft { None } else { draft };
                         let apply_quotes = if block_draft { Vec::new() } else { quotes };
                         let apply_attachments = if block_draft { Vec::new() } else { attachments };
+                        let computer_bindings = draft_bindings(
+                            &resp.computer_bindings,
+                            apply_draft.as_deref().unwrap_or_default(),
+                            &stash,
+                            &quoted_stash,
+                        );
                         row.submitted_since_load = false;
                         ReceiveOutcome::ApplyLoaded {
                             draft: apply_draft,
@@ -434,6 +444,7 @@ impl State {
                             attachments: apply_attachments,
                             stash,
                             quoted_stash,
+                            computer_bindings,
                             should_flush_local,
                         }
                     }
@@ -887,11 +898,29 @@ fn sanitize_loaded_attachments(items: Vec<WireHostAttachment>) -> Vec<WireHostAt
     out
 }
 
+fn draft_bindings(
+    bindings: &Bindings,
+    draft: &str,
+    stash: &[String],
+    quoted: &[PersistedQuotedStash],
+) -> Bindings {
+    if bindings.is_empty() {
+        return Bindings::new();
+    }
+    std::iter::once(draft)
+        .chain(stash.iter().map(String::as_str))
+        .chain(quoted.iter().map(|entry| entry.text.as_str()))
+        .flat_map(|text| referenced(bindings, text))
+        .map(|(marker, id)| (marker.clone(), id.clone()))
+        .collect()
+}
+
 fn fingerprint_with_attachments(
     base: (u64, usize),
     attachments: &[WireHostAttachment],
+    computers: &Bindings,
 ) -> (u64, usize) {
-    if attachments.is_empty() {
+    if attachments.is_empty() && computers.is_empty() {
         return base;
     }
     let (mut hash, mut total) = base;
@@ -908,6 +937,15 @@ fn fingerprint_with_attachments(
         mix(att.id.as_bytes());
         mix(att.name.as_bytes());
         total = total.saturating_add(att.id.len() + att.name.len());
+    }
+    if !computers.is_empty() {
+        mix(b"H");
+        for (marker, id) in computers {
+            let host = id.as_deref().unwrap_or_default();
+            mix(marker.as_bytes());
+            mix(host.as_bytes());
+            total = total.saturating_add(marker.len() + host.len());
+        }
     }
     (hash, total)
 }
@@ -1166,7 +1204,14 @@ impl Workbench {
 
         let prepared =
             prepare_save_payload(&raw_draft, &raw_quotes, &manual_stash, &manual_quoted_stash);
-        let fingerprint = fingerprint_with_attachments(prepared.fingerprint, &raw_attachments);
+        let computers = draft_bindings(
+            &self.sessions[id].stash.computers,
+            &prepared.draft,
+            &prepared.stash,
+            &prepared.quoted_stash,
+        );
+        let fingerprint =
+            fingerprint_with_attachments(prepared.fingerprint, &raw_attachments, &computers);
         if self
             .live_drafts
             .should_skip_unchanged(id, &session_key, fingerprint)
@@ -1196,6 +1241,9 @@ impl Workbench {
         }
         if !prepared.quoted_stash.is_empty() {
             payload["quotedStash"] = json!(prepared.quoted_stash);
+        }
+        if !computers.is_empty() {
+            payload["computerBindings"] = json!(computers);
         }
         let Some(token) = self.send_service("drafts", id, payload, cx) else {
             return;
@@ -1255,9 +1303,17 @@ impl Workbench {
                 attachments,
                 stash,
                 quoted_stash,
+                computer_bindings,
                 should_flush_local,
             } => {
                 let mut changed = false;
+                for (marker, id_value) in computer_bindings {
+                    self.sessions[id]
+                        .stash
+                        .computers
+                        .entry(marker)
+                        .or_insert(id_value);
+                }
                 if draft.is_some() || !quotes.is_empty() || !attachments.is_empty() {
                     let can_apply = if id == self.active {
                         !self.composer.is_composing(cx)
@@ -1333,6 +1389,12 @@ impl Workbench {
                         )
                         .fingerprint,
                         &cur_attachments,
+                        &draft_bindings(
+                            &self.sessions[id].stash.computers,
+                            &cur_draft,
+                            &cur_stash,
+                            &cur_quoted_stash,
+                        ),
                     );
                     if let Some(row) = self.live_drafts.rows.get_mut(&id)
                         && row.session_key == key
@@ -1531,6 +1593,7 @@ mod tests {
                 attachments: vec![],
                 stash: vec![],
                 quoted_stash: vec![qstash],
+                computer_bindings: Bindings::new(),
                 should_flush_local: false,
             }
         );
@@ -1567,6 +1630,7 @@ mod tests {
                 attachments: vec![],
                 stash: vec!["s1".into(), "s2".into()],
                 quoted_stash: vec![],
+                computer_bindings: Bindings::new(),
                 should_flush_local: false,
             }
         );
@@ -1599,6 +1663,7 @@ mod tests {
                 attachments: vec![],
                 stash: vec!["disk stash".into()],
                 quoted_stash: vec![],
+                computer_bindings: Bindings::new(),
                 should_flush_local: true,
             }
         );
@@ -1778,6 +1843,7 @@ mod tests {
                 attachments: vec![],
                 stash: vec![],
                 quoted_stash: vec![],
+                computer_bindings: Bindings::new(),
                 should_flush_local: true,
             }
         );
@@ -1972,6 +2038,7 @@ mod tests {
                 attachments: vec![],
                 stash: vec![],
                 quoted_stash: vec![],
+                computer_bindings: Bindings::new(),
                 should_flush_local: false,
             }
         );
@@ -2040,7 +2107,7 @@ mod tests {
                 assert_eq!(attachments[0].id, "att-keep-1");
                 assert_eq!(attachments[0].name, "shot.png");
                 let base = prepare_save_payload("", &[], &[], &[]).fingerprint;
-                let with_att = fingerprint_with_attachments(base, &attachments);
+                let with_att = fingerprint_with_attachments(base, &attachments, &Bindings::new());
                 assert_ne!(base, with_att);
             }
             other => panic!("expected ApplyLoaded, got {other:?}"),

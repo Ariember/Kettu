@@ -56,6 +56,9 @@ impl Workbench {
                 &draft.name,
                 false,
             ));
+        if let Some(cred) = draft.retaining() {
+            form = form.child(cred.login_details(t, self.settings.code_family(), cx));
+        }
         let options = [
             (
                 ManagedKey,
@@ -98,7 +101,7 @@ impl Workbench {
         match draft.kind {
             SshAgent => form = form.child(self.credential_agent_fields(t, draft, cx)),
             ManagedPassword => {
-                form = form.child(field_input(
+                form = form.child(super::secret_input(
                     t,
                     t.setting("sshServers.credentials.passwordLabel"),
                     &draft.secret,
@@ -477,7 +480,7 @@ impl Workbench {
             ));
         }
         if encrypted {
-            body = body.child(field_input(
+            body = body.child(super::secret_input(
                 t,
                 t.setting("sshServers.credentials.passphraseLabel"),
                 &draft.secret,

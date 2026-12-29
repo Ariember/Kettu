@@ -142,7 +142,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if text.is_empty()
-            || self.active != id
+            || self.terminal_row() != Some(id)
             || !self.terminal_visible()
             || self.overlay.is_some()
             || !self.services_ready()
@@ -191,6 +191,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.terminal_row() != Some(id) || !self.terminal_visible() {
+            return;
+        }
         let (rows, top, base, application_cursor, composing) = {
             let Some(target) = self
                 .live_terminal

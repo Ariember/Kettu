@@ -1,3 +1,4 @@
+import { isLatestLimitContinueNotice } from './limit-reached-notice'
 import { describe, expect, it } from 'vitest'
 import {
   applyPatchInPlace,
@@ -14,7 +15,6 @@ import {
   isAttachment,
   isDiffHunk,
   isKettuDividerEvent,
-  isLatestLimitContinueNotice,
   isMemoryProposal,
   isMemoryStep,
   isOptimisticSendingId,

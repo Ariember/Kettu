@@ -799,6 +799,104 @@ impl Workbench {
         true
     }
 
+    pub(crate) fn request_dialog_worktrees(
+        &mut self,
+        path: &str,
+        changes: Option<serde_json::Map<String, Value>>,
+        cx: &mut Context<Self>,
+    ) {
+        let write = changes.is_some();
+        let token = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(path))
+            .filter(|_| self.services_ready())
+            .map(str::to_owned)
+            .and_then(|handle| {
+                let payload = match changes {
+                    Some(changes) => {
+                        json!({"action":"updateWorktreeSettings","handle":handle,"changes":changes})
+                    }
+                    None => json!({"action":"worktreeSettings","handle":handle}),
+                };
+                self.send_service("projects", 0, payload, cx)
+            });
+        if let Some(d) = self
+            .sidebar
+            .projects
+            .edit_dialog
+            .as_mut()
+            .filter(|d| d.path == path)
+            && let Some(state) = &mut d.worktrees
+        {
+            if write {
+                state.saving_token = token;
+                d.saving = token.is_some();
+                d.submit_error = token
+                    .is_none()
+                    .then(|| project_error_label("request_failed", self.theme).to_owned());
+            } else {
+                state.loading_token = token;
+                state.load_error = token.is_none().then(|| "request_failed".to_owned());
+            }
+        }
+        if let Some(token) = token {
+            self.sidebar.projects.meta.pending_ops.insert(
+                token,
+                PendingOp::ProjectWorktrees {
+                    path: path.to_owned(),
+                    write,
+                },
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_live_project_skills(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.request_live_project_skills(path, None, cx);
+    }
+
+    pub(crate) fn request_live_project_skills(
+        &mut self,
+        path: &str,
+        change: Option<(&[String], bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .sidebar
+            .projects
+            .edit_dialog
+            .as_ref()
+            .is_some_and(|d| d.path == path && d.skills.token.is_none())
+        {
+            return;
+        }
+        let token = self.live.as_ref().and_then(|live| live.project_handle(path))
+            .filter(|_|self.services_ready()).map(str::to_owned).and_then(|handle| {
+                let payload = match change {
+                    None => json!({ "action": "skills", "handle": handle }),
+                    Some((ids, enabled)) => json!({ "action":"toggleSkills", "handle":handle,"ids":ids,"enabled":enabled }),
+                };
+                self.send_service("projects", 0, payload, cx)
+            });
+        if let Some(d) = &mut self.sidebar.projects.edit_dialog {
+            d.skills.token = token;
+            d.skills.error = token
+                .is_none()
+                .then(|| project_error_label("request_failed", self.theme).to_owned());
+        }
+        if let Some(token) = token {
+            self.sidebar.projects.meta.pending_ops.insert(
+                token,
+                PendingOp::ProjectSkills {
+                    path: path.to_owned(),
+                    write: change.is_some(),
+                },
+            );
+        }
+        cx.notify();
+    }
+
     pub(crate) fn load_live_project_mcp(&mut self, path: &str, cx: &mut Context<Self>) {
         if !self.services_ready() {
             return;
@@ -1383,6 +1481,80 @@ impl Workbench {
             return;
         };
         match &op {
+            PendingOp::ProjectWorktrees { path, write } => {
+                #[derive(Deserialize)]
+                struct Reply {
+                    path: String,
+                    action: String,
+                    #[serde(default)]
+                    unsupported: bool,
+                    settings: Option<crate::worktrees_live::settings::ProjectWorktreeSettings>,
+                }
+                let Some(d) = self
+                    .sidebar
+                    .projects
+                    .edit_dialog
+                    .as_mut()
+                    .filter(|d| d.path == *path)
+                else {
+                    return;
+                };
+                let Some(s) = d.worktrees.as_mut().filter(|state| {
+                    state.loading_token == Some(token) || state.saving_token == Some(token)
+                }) else {
+                    return;
+                };
+                if *write {
+                    s.saving_token = None;
+                    d.saving = false;
+                } else {
+                    s.loading_token = None;
+                }
+                let reply = result
+                    .and_then(|value| {
+                        serde_json::from_value::<Reply>(value)
+                            .map_err(|_| "request_failed".to_owned())
+                    })
+                    .and_then(|r| {
+                        if r.action != op.expected_action() || r.path != *path {
+                            return Err("conflict".to_owned());
+                        }
+                        if !*write && r.unsupported {
+                            return Ok(None);
+                        }
+                        r.settings
+                            .map(Some)
+                            .ok_or_else(|| "request_failed".to_owned())
+                    });
+                match reply {
+                    Ok(Some(settings)) => {
+                        s.apply_loaded(settings);
+                        if *write {
+                            // Only close the dialog after the independent project edit also succeeds.
+                            self.submit_edit_project_dialog(cx);
+                        }
+                    }
+                    Ok(None) => s.unsupported = true,
+                    Err(code) if *write => {
+                        d.submit_error = Some(project_error_label(&code, self.theme).to_owned())
+                    }
+                    Err(code) => s.load_error = Some(code),
+                }
+                cx.notify();
+                return;
+            }
+            PendingOp::ProjectSkills { path, .. } => {
+                if let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+                    && dialog.path == *path
+                    && dialog.skills.token == Some(token)
+                {
+                    dialog
+                        .skills
+                        .receive(path, op.expected_action(), result, self.theme);
+                }
+                cx.notify();
+                return;
+            }
             PendingOp::LoadProjectMcp { path }
             | PendingOp::ToggleProjectMcp { path, .. }
             | PendingOp::AllowProjectMcpConfig { path } => {
@@ -1561,26 +1733,15 @@ impl Workbench {
                         path,
                         previous_folders,
                     } => {
-                        let kept_folders: Vec<String> = self
-                            .live
-                            .as_ref()
-                            .and_then(|live| live.project(&path))
-                            .map(|p| p.all_folders().into_iter().map(str::to_owned).collect())
-                            .unwrap_or_else(|| vec![path.clone()]);
-                        let removed: Vec<String> = previous_folders
-                            .into_iter()
-                            .filter(|prev| {
-                                !kept_folders
-                                    .iter()
-                                    .any(|kept| same_project_path(kept, prev))
-                            })
-                            .collect();
-                        if !removed.is_empty()
-                            && let Some(active) = self.sessions.get_mut(self.active)
+                        // A shared folder can still be a project's primary path after an edit.
+                        if let Some(active) = self.sessions.get_mut(self.active)
                             && active.is_draft()
-                            && removed
+                            && previous_folders
                                 .iter()
                                 .any(|folder| same_project_path(&active.project, folder))
+                            && self.live.as_ref().is_some_and(|live| {
+                                live.project_for_folder(&active.project).is_none()
+                            })
                         {
                             active.project = path.clone();
                         }
@@ -1641,6 +1802,7 @@ impl Workbench {
                             .is_some();
                         if refresh_mcp {
                             self.load_live_project_mcp(&path, cx);
+                            self.load_live_project_skills(&path, cx);
                         }
                         self.notice(
                             t.tr("Project repositories rescanned.", "已完成项目仓库扫描。"),

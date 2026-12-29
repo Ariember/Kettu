@@ -169,9 +169,6 @@ impl Workbench {
             })
         };
         let page = self.settings.subpage.clone();
-        let root_subtitle =
-            super::status::Counts::new(snapshot.as_ref().map_or(&[], |s| s.servers.as_slice()))
-                .subtitle(t);
         let mut root = col().child(match page {
             Some(SubPage::SshCredentials) => subpage_header(
                 t,
@@ -202,7 +199,7 @@ impl Workbench {
             _ => crate::settings::controls::page_header(
                 t,
                 t.setting("sections.ssh-servers"),
-                &root_subtitle,
+                t.setting("pages.ssh-servers"),
             ),
         });
         if let Some((ok, code)) = &ssh.notice {
@@ -268,14 +265,16 @@ impl Workbench {
             );
         };
         root.child(match page {
-            Some(SubPage::SshServers) => self.ssh_servers_page(&snap, window, cx),
             Some(SubPage::SshCredentials) => self.ssh_credentials_page(&snap, cx),
             Some(SubPage::SshAudit) => self.ssh_audit_page(&snap, window, cx),
-            _ => self.ssh_summary(&snap, cx),
+            _ => col()
+                .child(self.ssh_master_switch(&snap, cx))
+                .child(self.ssh_servers_page(&snap, window, cx))
+                .child(self.ssh_records(&snap, cx)),
         })
     }
 
-    fn ssh_summary(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+    fn ssh_master_switch(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let state = self.settings.row_state();
         let live = self.live.is_some();
@@ -296,29 +295,25 @@ impl Workbench {
             },
         )
         .into_any_element();
-        let ready = snap
-            .servers
-            .iter()
-            .filter(|s| s.check_status.as_deref() == Some("ready"))
-            .count();
-        let count = snap.servers.len();
-        let servers_meta = if ready > 0 {
-            Some(
-                t.setting("sshServers.devtools.readyCount")
-                    .replace("{{count}}", &ready.to_string()),
-            )
-        } else if count > 0 {
-            Some(
-                if count == 1 {
-                    t.setting("sshServers.devtools.serverCount_one")
-                } else {
-                    t.setting("sshServers.devtools.serverCount_other")
-                }
-                .replace("{{count}}", &count.to_string()),
-            )
+        let enabled_desc = if snap.enabled {
+            t.setting("sshServers.enabled.description")
         } else {
-            None
+            t.setting("sshServers.enabled.offDescription")
         };
+        card(t, false).child(setting_row(
+            t,
+            "devtools-ssh-enabled",
+            state,
+            true,
+            t.setting("sshServers.enabled.name"),
+            Some(enabled_desc),
+            control,
+        ))
+    }
+
+    fn ssh_records(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let state = self.settings.row_state();
         let credentials =
             (!snap.credentials.is_empty()).then(|| snap.credentials.len().to_string());
         let today = OffsetDateTime::now_local().ok().and_then(|now| {
@@ -329,23 +324,15 @@ impl Workbench {
                 .filter(|record| record.timestamp >= midnight)
                 .count();
             (count > 0).then(|| {
-                t.setting("sshServers.devtools.auditToday")
-                    .replace("{{count}}", &count.to_string())
+                t.setting(if count == 1 && !t.zh {
+                    "sshServers.list.auditToday_one"
+                } else {
+                    "sshServers.list.auditToday_other"
+                })
+                .replace("{{count}}", &count.to_string())
             })
         });
-        let server_desc = t
-            .setting("sshServers.devtools.serversDesc")
-            .replace("<code>", "")
-            .replace("</code>", "");
         let rows = [
-            (
-                "devtools-ssh-servers",
-                SubPage::SshServers,
-                "ServerStack02Icon",
-                t.setting("sshServers.devtools.serversName"),
-                server_desc.as_str(),
-                servers_meta,
-            ),
             (
                 "devtools-ssh-credentials",
                 SubPage::SshCredentials,
@@ -359,24 +346,11 @@ impl Workbench {
                 SubPage::SshAudit,
                 "File02Icon",
                 t.setting("sshServers.devtools.auditName"),
-                t.setting("sshServers.devtools.auditDesc"),
+                t.setting("sshServers.list.auditDesc"),
                 today,
             ),
         ];
-        let enabled_desc = if snap.enabled {
-            t.setting("sshServers.enabled.description")
-        } else {
-            t.setting("sshServers.enabled.offDescription")
-        };
-        let mut body = card(t, false).child(setting_row(
-            t,
-            "devtools-ssh-enabled",
-            state,
-            true,
-            t.setting("sshServers.enabled.name"),
-            Some(enabled_desc),
-            control,
-        ));
+        let mut body = card(t, false);
         for (id, target, glyph, title, desc, meta) in rows {
             let link = nav_row(
                 t,
@@ -395,7 +369,17 @@ impl Workbench {
             );
             body = body.child(state.apply(link, id, t, false, title));
         }
-        body
+        col()
+            .mt(px(14.))
+            .gap(px(8.))
+            .child(group_head(
+                t,
+                t.setting("sshServers.list.records"),
+                None,
+                None,
+                None,
+            ))
+            .child(body)
     }
 
     fn ssh_filter(
@@ -449,8 +433,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let (query, search) =
-            self.ssh_filter(t.setting("sshServers.filter.searchShort"), window, cx);
+        let (query, search) = if snap.servers.len() >= 10 {
+            let (query, field) = self.ssh_filter(t.setting("sshServers.list.search"), window, cx);
+            (query, Some(field))
+        } else {
+            (String::new(), None)
+        };
         let groups = group_values(&snap.servers);
         let group_options = std::iter::once(t.setting("sshServers.filter.allGroups"))
             .chain(groups.iter().map(|g| {
@@ -468,12 +456,15 @@ impl Workbench {
             .and_then(|current| groups.iter().position(|g| g == current))
             .map_or(0, |i| i + 1);
         let current = group.checked_sub(1).map(|i| groups[i].as_str());
-        let counts = super::status::Counts::new(&snap.servers);
+        let counts = super::status::Counts::visible(&snap.servers, &self.live_ssh.checking_ids);
         let limited = self.live_ssh.only_needs_attention && counts.attention() > 0;
         let mut servers = snap
             .servers
             .iter()
-            .filter(|s| (!limited || s.needs_attention()) && matches_server(s, &query, current))
+            .filter(|s| {
+                (!limited || (s.needs_attention() && !self.live_ssh.checking_ids.contains(&s.id)))
+                    && matches_server(s, &query, current)
+            })
             .collect::<Vec<_>>();
         servers.sort_by(|a, b| match (a.groups.first(), b.groups.first()) {
             (Some(a), Some(b)) => a.cmp(b),
@@ -482,17 +473,13 @@ impl Workbench {
             (None, None) => std::cmp::Ordering::Equal,
         });
         let mut body = col().mt(px(16.)).gap(px(10.));
-        if counts.attention() > 0 {
-            body = body.child(counts.warning(t, limited, cx));
-        }
         let open = self.settings.open_menu;
         let checking_any = !self.live_ssh.checking_ids.is_empty();
         let selecting = self.live_ssh.select_mode || !self.live_ssh.selected_ids.is_empty();
         let actions = row()
             .flex_wrap()
             .gap(px(8.))
-            .child(search)
-            .when(group_options.len() > 1, |el| {
+            .when(group_options.len() > 2, |el| {
                 el.child(select_trigger(
                     t,
                     "ssh-list-groups",
@@ -514,7 +501,11 @@ impl Workbench {
                         },
                         Some("RefreshIcon"),
                         cx,
-                        |this, _, cx| this.probe_all_ssh_servers(cx),
+                        move |this, _, cx| {
+                            if !checking_any {
+                                this.probe_all_ssh_servers(cx)
+                            }
+                        },
                     )
                     .when(checking_any, |btn| btn.opacity(0.6).cursor_default()),
                 )
@@ -545,15 +536,58 @@ impl Workbench {
                 el.child(primary_btn(
                     t,
                     "btn-ssh-add-server",
-                    t.setting("sshServers.actions.addServers"),
+                    t.setting("sshServers.list.add"),
                     Some("Add01Icon"),
                     cx,
                     |this, window, cx| {
-                        this.ssh_add_tab(crate::ssh_live::batch::AddTab::Config, window, cx)
+                        this.ssh_add_tab(crate::ssh_live::batch::AddTab::Manual, window, cx)
                     },
                 ))
             });
-        body = body.child(actions);
+        if snap.servers.is_empty() {
+            body = body.child(empty_state_card(
+                t,
+                "ServerStack02Icon",
+                t.setting("sshServers.list.emptyTitle"),
+                t.setting("sshServers.list.emptyHint"),
+                self.live.is_some().then(|| actions.into_any_element()),
+            ));
+        } else {
+            body = body.child(
+                row()
+                    .gap(px(8.))
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        col()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("shell-ink"))
+                                    .child(format!(
+                                        "{} · {}",
+                                        t.setting("sshServers.list.title"),
+                                        snap.servers.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 1.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(counts.subtitle(t)),
+                            ),
+                    )
+                    .child(actions),
+            );
+        }
+        if counts.attention() > 0 {
+            body = body.child(counts.warning(t, limited, cx));
+        }
+        if let Some(search) = search {
+            body = body.child(search);
+        }
         if selecting && self.live.is_some() {
             let visible_ids: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
             body = body.child(self.render_ssh_bulk_toolbar(t, snap, &visible_ids, window, cx));
@@ -580,39 +614,12 @@ impl Workbench {
                 },
             ));
         }
-        if let Some(tab) = self.live_ssh.add_tab() {
-            body = body.child(self.render_ssh_add_tabs(tab, snap, cx));
-        }
-        if let Some(batch) = self.live_ssh.import_batch.as_ref() {
-            body = body.child(self.render_import_panel(t, batch, cx));
-        }
-        if let Some(draft) = self.live_ssh.server_draft.as_ref() {
-            body = body.child(self.render_server_form(
-                t,
-                snap,
-                draft,
-                self.live_ssh.form_error.as_deref(),
-                window,
-                cx,
-            ));
-        }
-        if self.live_ssh.add_tab().is_some() {
-            return body;
-        }
-        if servers.is_empty() {
-            body = body.child(if snap.servers.is_empty() {
-                empty_state_card(
-                    t,
-                    "ServerStack02Icon",
-                    t.setting("sshServers.page.emptyTitle"),
-                    t.setting("sshServers.page.emptyHint"),
-                    None,
-                )
-            } else {
+        if servers.is_empty() && !snap.servers.is_empty() {
+            body = body.child(
                 div()
                     .text_color(t.c("shell-muted"))
-                    .child(t.setting("sshServers.filter.noMatches"))
-            });
+                    .child(t.setting("sshServers.list.noMatches")),
+            );
         }
         let mut previous: Option<&str> = None;
         for (index, server) in servers
@@ -621,13 +628,23 @@ impl Workbench {
             .enumerate()
         {
             let group = server.groups.first().map_or("", String::as_str);
-            if !groups.is_empty() && previous != Some(group) {
+            if groups.len() > 1 && previous != Some(group) {
                 let title = if group.is_empty() {
                     t.setting("sshServers.groups.other")
                 } else {
                     group
                 };
-                body = body.child(group_head(t, title, None, None, None));
+                let count = servers[index..]
+                    .iter()
+                    .take_while(|s| s.groups.first().map_or("", String::as_str) == group)
+                    .count();
+                body = body.child(group_head(
+                    t,
+                    &format!("{title} · {count}"),
+                    None,
+                    None,
+                    None,
+                ));
                 previous = Some(group);
             }
             body = body.child(self.render_server_row(
@@ -645,7 +662,7 @@ impl Workbench {
         let config_names: Vec<&str> = snap
             .servers
             .iter()
-            .filter(|s| s.source.as_deref() == Some("ssh_config"))
+            .filter(|s| s.sign_in == crate::ssh_live::SshSignIn::SshConfig)
             .map(|s| s.display_name())
             .take(3)
             .collect();
@@ -662,7 +679,7 @@ impl Workbench {
                     .child(SharedString::from(note)),
             );
         }
-        if !snap.leases.is_empty() {
+        if snap.enabled && !snap.leases.is_empty() {
             body = body.child(self.render_ssh_leases_section(t, &snap.leases, cx));
         }
         if !snap.forwards.is_empty() {
@@ -1144,15 +1161,6 @@ impl Workbench {
                         )),
                 );
             }
-        }
-        if let Some(draft) = &self.live_ssh.cred_draft {
-            body = body.child(self.render_cred_form(
-                t,
-                snap.encrypted_secrets,
-                draft,
-                self.live_ssh.form_error.as_deref(),
-                cx,
-            ));
         }
         if snap.credentials.is_empty() {
             body = body.child(empty_state_card(

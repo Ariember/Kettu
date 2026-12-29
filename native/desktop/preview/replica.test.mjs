@@ -476,6 +476,78 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
     await manager.close()
   }
 
+  // Directory links are authoritative, and clocks begin only on observed transitions.
+  {
+    const session = makeSession()
+    const child = makeSession({ id: 'kid', parentId: session.id, origin: 'subagent' })
+    let endedAt = 33
+    const plan = {
+      kind: 'plan',
+      id: 'p1',
+      items: [
+        {
+          content: 'Draft',
+          status: 'in_progress',
+          priority: 'high',
+          sessionIds: ['kid', 'kid', 'foreign'],
+        },
+        { content: 'Review', status: 'pending', priority: 'high' },
+      ],
+      updatedAt: 101,
+    }
+    const emitted = []
+    const manager = new ReplicaManager({
+      port: {
+        async request(method) {
+          if (method === 'sessions.open') return { session, entries: [plan], seq: 1, older: null }
+        },
+      },
+      projectPath: null,
+      live: true,
+      maxCoalescedPatches: 1,
+      planSessions: {
+        planChildren: (parentId) => (parentId === session.id ? { kid: child } : {}),
+        rawSummary: () => ({ ...session, lastTurn: { endedAt, reason: 'cancelled' } }),
+      },
+      emit: (frame) => {
+        if (frame.op === 'thread') emitted.push(frame)
+      },
+    })
+    await manager.attachNewSession(0, session.id)
+    const latest = () => emitted.at(-1).info.taskPlan
+    assert.deepEqual(latest().steps, [{ children: ['kid'] }, {}])
+    assert.equal(latest().stoppedAt, undefined)
+    const update = (seq, status) => {
+      const items = [
+        { ...plan.items[0], status: 'completed' },
+        { ...plan.items[1], status },
+      ]
+      manager.receivePatchBatch({
+        sessionId: session.id,
+        seq,
+        patches: [{ op: 'entry.update', id: plan.id, changes: { items } }],
+      })
+    }
+    update(2, 'in_progress')
+    const started = latest().steps[1].startedAt
+    assert.ok(Number.isSafeInteger(started))
+    update(3, 'completed')
+    assert.equal(latest().steps[1].startedAt, started)
+    assert.ok(latest().steps[1].durationMs >= 0)
+    assert.equal(latest().steps[0].durationMs, undefined)
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 4,
+      patches: [{ op: 'session.update', changes: { status: 'ready' } }],
+    })
+    assert.equal(latest().stoppedAt, undefined)
+    endedAt = 305
+    manager.refreshPlanTime(session.id)
+    await delay(35)
+    assert.equal(latest().stoppedAt, 305)
+    await manager.close()
+  }
+
   // A plan outside the loaded page stays in the header and accepts live updates.
   {
     const session = makeSession()

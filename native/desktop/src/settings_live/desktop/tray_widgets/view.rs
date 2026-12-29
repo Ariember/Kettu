@@ -838,7 +838,7 @@ impl Workbench {
             |this, _, cx| this.toggle_tray_remote(cx),
             |this, window, cx| {
                 this.close_tray_panel(cx);
-                this.open_host_settings(window, cx);
+                this.open_remote_access_settings(window, cx);
             },
             cx,
         )
@@ -957,7 +957,7 @@ impl Workbench {
             |this, window, cx| this.cycle_tray_prevent_sleep(window, cx),
             |this, window, cx| {
                 this.close_tray_panel(cx);
-                this.open_host_settings(window, cx);
+                this.open_remote_access_settings(window, cx);
             },
             cx,
         )

@@ -82,6 +82,7 @@ import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
 export interface DesktopRuntime {
+  remoteClipboard?: import('@shared/remote-desktop-clipboard').RemoteDesktopOwnClipboard
   onHostAccount?(
     id: string | null,
     market: import('@shared/market-publish').MarketAccount | null,
@@ -124,6 +125,7 @@ export interface DesktopRuntime {
   syncRelaySecrets?: HostingService['syncRelaySecrets']
   syncMarketSecrets?: import('./live-credentials').LiveCredentials['syncSecrets']
   setAgentEnv?: import('./live-credentials').LiveCredentials['setAgentEnv']
+  prepareAgentRemove?: (agentId: AgentId, release: boolean) => Promise<void>
   syncCloudflare?: LiveArtifactSharing['syncCloudflare']
   webRoot?: string
   browserHost?: string
@@ -137,6 +139,8 @@ interface Bindings {
   port: HostRequester
   avatarSource?: { targetHostId: string; localPort: import('./live-bot-avatar').BotAvatarPort }
   sessionDirectory: import('./live-sessions').SessionDirectory
+  limitContext?(): import('./live-limit-notice').LimitContext
+  onLimitContextChange?(listener: () => void): () => void
   projectDirectory?: ProjectDirectory
   projectBusy?: (path: string) => boolean
   projectForPin: ProjectDirectory['forPin']
@@ -149,6 +153,7 @@ interface Bindings {
   ): Pick<import('./live-agents').LiveAgents, 'draftSettings'> | undefined
   project(path: unknown): string
   workspace(id: number, path: unknown): string
+  terminalWorkspace?(id: number, path: unknown): string
   session(id: number): string
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
   recoverySession?(id: number): SessionView | undefined
@@ -325,6 +330,10 @@ export class LiveServices {
     return run
   }
 
+  announceNoticeSupport(): void {
+    if (!this.closing && !this.remote) this.runtime?.pluginDesktop?.announceSupport()
+  }
+
   resumeSync(): void {
     if (
       !this.closing &&
@@ -413,14 +422,23 @@ export class LiveServices {
     return instance as AccountService
   }
 
-  private searchArchives(query: string) {
-    if (this.closing || this.remote || !this.runtime) throw new PreviewError('operation_restricted')
+  private ensureSessions(): SessionsService {
+    if (this.closing) throw new PreviewError('session_closed')
     let instance = this.instances.get('sessions')
     if (!instance) {
       instance = this.create('sessions')
       this.instances.set('sessions', instance)
     }
-    return (instance as SessionsService).searchArchives(query)
+    return instance as SessionsService
+  }
+
+  restoreForSend(id: number, sessionId: string, current: () => boolean): Promise<void> {
+    return this.ensureSessions().restoreForSend(id, sessionId, current)
+  }
+
+  private searchArchives(query: string) {
+    if (this.closing || this.remote || !this.runtime) throw new PreviewError('operation_restricted')
+    return this.ensureSessions().searchArchives(query)
   }
 
   private ensureLocalTerminal(): TerminalAgentService | null {
@@ -565,6 +583,7 @@ export class LiveServices {
       case 'git':
         return new GitService(context)
       case 'terminal':
+        if (context.terminalWorkspace) context.workspace = context.terminalWorkspace
         if (this.remote) {
           if (!this.remoteTerminal) throw new PreviewError('operation_restricted')
           return new RemoteTerminalService(context, this.remoteTerminal)
@@ -603,7 +622,9 @@ export class LiveServices {
       case 'sessions':
         return new SessionsService(context, !this.remote ? runtime?.profile : undefined)
       case 'inbox':
-        return new InboxService(context)
+        return new InboxService(context, (sessionId, current) =>
+          this.ensureSessions().restoreForSend(null, sessionId, current),
+        )
       case 'reminders':
         return new RemindersService(context)
       case 'artifacts':
@@ -732,6 +753,7 @@ export class LiveServices {
             },
           },
           runtime.setAgentEnv,
+          runtime.prepareAgentRemove,
         )
       case 'account': {
         if (!runtime) throw new PreviewError('operation_restricted')
@@ -824,7 +846,17 @@ export class LiveServices {
         })
       case 'rd':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new RdService(context, this.ensureRemoteHub())
+        return new RdService(context, this.ensureRemoteHub(), {
+          ...(!this.remote &&
+            runtime.remoteClipboard && {
+              clipboard: {
+                own: runtime.remoteClipboard,
+                enabled: () => runtime.settings.snapshot().remoteDesktop.shareClipboard === true,
+                onChange: (listener: () => void) =>
+                  runtime.settings.onRemoteDesktopChange(listener),
+              },
+            }),
+        })
       case 'ssh':
         if (this.remote || !runtime) throw new PreviewError('operation_restricted')
         if (!runtime.ssh) throw new PreviewError('agent_unavailable')

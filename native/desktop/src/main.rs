@@ -366,6 +366,8 @@ struct Workbench {
     layout: layout::Layout,
     glide: shell::glide::Glide,
     panel_frames: shell::glide::PanelFrames,
+    stream_paint: host::live::StreamPaint,
+    stop_shortcut: keys::StopShortcut,
     header_hover: Option<(usize, &'static str)>,
     header_popup: shell::header::Popup,
     sidebar_glide: shell::glide::SidebarGlide,
@@ -505,11 +507,20 @@ impl Workbench {
             settings.launch_safe_theme();
         }
         cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.stop_shortcut = Default::default();
+            }
             this.observe_hosting_window_activation(window, cx);
+            this.overview_presence(window.is_window_active());
             cx.notify();
         })
         .detach();
         cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            this.overview_presence(visibility.is_visible() && window.is_window_active());
+            if !visibility.is_visible() {
+                this.stream_paint = Default::default();
+                this.stop_shortcut = Default::default();
+            }
             this.sync_host_visibility(visibility.is_visible(), cx);
             this.toasts.set_hidden(!visibility.is_visible(), cx);
             if visibility.is_visible() {
@@ -567,6 +578,8 @@ impl Workbench {
             layout: Default::default(),
             glide: Default::default(),
             panel_frames: shell::glide::PanelFrames::new(cx),
+            stream_paint: Default::default(),
+            stop_shortcut: Default::default(),
             header_hover: None,
             header_popup: Default::default(),
             sidebar_glide: Default::default(),

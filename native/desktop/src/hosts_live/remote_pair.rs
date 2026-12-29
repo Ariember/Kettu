@@ -127,6 +127,8 @@ pub(crate) struct RemotePairSession {
     #[serde(default)]
     pub(crate) code: Option<String>,
     #[serde(default)]
+    pub(crate) attempt: Option<String>,
+    #[serde(default)]
     pub(crate) device_name: Option<String>,
     #[serde(default)]
     pub(crate) device_kind: Option<String>,
@@ -289,14 +291,19 @@ pub(crate) fn remote_pair_answer_payload(
     code_id: u64,
     add: bool,
     name: &str,
+    attempt: Option<&str>,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "action": "remotePairAnswer",
         "hostId": host_id,
         "codeId": code_id,
         "add": add,
         "name": if add { name } else { "" },
-    })
+    });
+    if let Some(attempt) = attempt {
+        payload["attempt"] = json!(attempt);
+    }
+    payload
 }
 
 pub(crate) fn remote_pair_close_payload(host_id: &str, code_id: Option<u64>) -> Value {
@@ -348,6 +355,7 @@ impl Workbench {
                 browsers: Vec::new(),
                 can_short_code: false,
                 code: None,
+                attempt: None,
                 device_name: None,
                 device_kind: None,
                 device_platform: None,
@@ -467,7 +475,13 @@ impl Workbench {
             String::new()
         };
 
-        let payload = remote_pair_answer_payload(&session.host_id, code_id, add, &chosen_name);
+        let payload = remote_pair_answer_payload(
+            &session.host_id,
+            code_id,
+            add,
+            &chosen_name,
+            session.attempt.as_deref(),
+        );
         if let Some(token) = self.send_service("hosts", 0, payload, cx) {
             self.live_hosts.remote_pair.busy = true;
             self.live_hosts.remote_pair.pending_token = Some(token);
@@ -1178,7 +1192,7 @@ mod tests {
         assert_eq!(push.session.code.as_deref(), Some("654321"));
 
         assert_eq!(
-            remote_pair_answer_payload("host-a", 91, true, "Work iPad"),
+            remote_pair_answer_payload("host-a", 91, true, "Work iPad", None),
             json!({
                 "action": "remotePairAnswer",
                 "hostId": "host-a",
@@ -1186,6 +1200,10 @@ mod tests {
                 "add": true,
                 "name": "Work iPad"
             })
+        );
+        assert_eq!(
+            remote_pair_answer_payload("host-a", 91, false, "", Some("question-2"))["attempt"],
+            "question-2"
         );
         assert_eq!(
             remote_pair_close_payload("host-a", Some(91)),

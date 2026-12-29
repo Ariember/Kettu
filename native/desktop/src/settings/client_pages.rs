@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Div, Entity, Role, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, Focusable, Role, Window, div, prelude::*, px};
 use gpui_component::input::{Input, InputState};
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::{
-    CloseBehavior, LanguagePref,
+    CloseBehavior, LanguagePref, ModelLinePart, ModelLineSource, Settings,
     agents_page::models,
     controls::{
         card, cn_flag, first_group_head, group_head, inline_select_menu,
@@ -377,6 +377,64 @@ fn reply_cards_options(t: Theme) -> [(&'static str, &'static str); 3] {
     ]
 }
 
+impl Settings {
+    pub(super) fn client_edit_composing(&self, window: &Window, cx: &gpui::App) -> bool {
+        [self.tray_hex_input(), self.shortcuts.filter_input()]
+            .into_iter()
+            .flatten()
+            .any(|input| {
+                let field = input.read(cx);
+                field.focus_handle(cx).is_focused(window) && field.is_composing()
+            })
+    }
+
+    pub(super) fn cancel_client_edit(&mut self, window: &mut Window, cx: &mut gpui::App) -> bool {
+        if self.recording_shortcut() || self.open_menu.is_some() || self.host_picker_open {
+            return false;
+        }
+        match self.section {
+            super::SectionId::Appearance => self.cancel_tray_edit(window, cx),
+            super::SectionId::Shortcuts => {
+                let Some(input) = self.shortcuts.filter_input() else {
+                    return false;
+                };
+                let field = input.read(cx);
+                if !field.focus_handle(cx).is_focused(window) || field.value().is_empty() {
+                    return false;
+                }
+                input.update(cx, |state, cx| state.clean(window, cx));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn running_send(&self) -> &'static str {
+        if self.quick_reply_while_running {
+            "quickReply"
+        } else if self.queue_while_running {
+            "queue"
+        } else {
+            "steer"
+        }
+    }
+
+    pub(crate) fn set_running_send(&mut self, value: &str) {
+        self.quick_reply_while_running = value == "quickReply";
+        self.queue_while_running = !matches!(value, "steer" | "quickReply");
+    }
+
+    fn conversation_row_visible(&self, row: &str) -> bool {
+        match row {
+            "conv-restore-attachments" => self.restore_cancelled_prompt,
+            "conv-tool-depth" => self.auto_expand_tools_mode != 0,
+            "conv-board-autohide" => self.board_placement_floating,
+            "conv-model-line-source" => self.model_line.visible(ModelLinePart::Source),
+            _ => true,
+        }
+    }
+}
+
 fn usage_indicators(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let mut options = row().flex_wrap().gap(px(6.));
@@ -478,17 +536,25 @@ pub(crate) fn render_conversation_page(
         },
     );
 
+    let running_send = this.settings.running_send();
+    let running_desc = match running_send {
+        "quickReply" => t.setting("general.runningSend.descriptionQuickReply"),
+        "steer" => t.setting("general.runningSend.descriptionSteer"),
+        _ => t.setting("general.runningSend.descriptionQueue"),
+    };
     let running_seg = segmented(
         t,
         "seg-while-running",
-        this.settings.queue_while_running,
+        running_send,
         &[
-            (true, t.setting("general.runningSend.queue")),
-            (false, t.setting("general.runningSend.steer")),
+            ("queue", t.setting("general.runningSend.queue")),
+            ("steer", t.setting("general.runningSend.steer")),
+            ("quickReply", t.setting("general.runningSend.quickReply")),
         ],
         cx,
         |this, val, _, cx| {
-            this.settings.queue_while_running = val;
+            this.settings.set_running_send(val);
+            this.sync_live_settings(cx);
             cx.notify();
         },
     );
@@ -568,7 +634,7 @@ pub(crate) fn render_conversation_page(
         },
     );
 
-    let expand_depth_seg = super::controls::segmented_enabled(
+    let expand_depth_seg = segmented(
         t,
         "seg-auto-expand-depth",
         this.settings.auto_expand_depth,
@@ -577,7 +643,6 @@ pub(crate) fn render_conversation_page(
             (1, t.setting("general.autoExpandDepth.details")),
             (2, t.setting("general.autoExpandDepth.full")),
         ],
-        this.settings.auto_expand_tools_mode != 0,
         cx,
         |this, val, _, cx| {
             this.settings.auto_expand_depth = val;
@@ -728,7 +793,7 @@ pub(crate) fn render_conversation_page(
                     flashed,
                     false,
                     t.setting("general.runningSend.name"),
-                    Some(t.setting("general.runningSend.description")),
+                    Some(running_desc),
                     running_seg,
                 ))
                 .child(setting_row(
@@ -751,30 +816,32 @@ pub(crate) fn render_conversation_page(
                         },
                     ),
                 ))
-                .child(setting_row(
-                    t,
-                    "conv-restore-attachments",
-                    flashed,
-                    false,
-                    t.setting("conversation.restoreAttachmentsOnCancel.name"),
-                    Some(if this.settings.restore_cancelled_prompt {
-                        t.setting("conversation.restoreAttachmentsOnCancel.description")
-                    } else {
-                        t.setting("conversation.restoreAttachmentsOnCancel.descriptionDisabled")
-                    }),
-                    switch_btn(
-                        t,
-                        "sw-restore-attachments",
-                        this.settings.restore_cancelled_attachments,
-                        !this.settings.restore_cancelled_prompt,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.restore_cancelled_attachments =
-                                !this.settings.restore_cancelled_attachments;
-                            cx.notify();
-                        },
-                    ),
-                ))
+                .when(
+                    this.settings
+                        .conversation_row_visible("conv-restore-attachments"),
+                    |card| {
+                        card.child(setting_row(
+                            t,
+                            "conv-restore-attachments",
+                            flashed,
+                            false,
+                            t.setting("conversation.restoreAttachmentsOnCancel.name"),
+                            Some(t.setting("conversation.restoreAttachmentsOnCancel.description")),
+                            switch_btn(
+                                t,
+                                "sw-restore-attachments",
+                                this.settings.restore_cancelled_attachments,
+                                false,
+                                cx,
+                                |this, _, cx| {
+                                    this.settings.restore_cancelled_attachments =
+                                        !this.settings.restore_cancelled_attachments;
+                                    cx.notify();
+                                },
+                            ),
+                        ))
+                    },
+                )
                 .child(setting_row(
                     t,
                     "conv-new-session-list",
@@ -809,6 +876,42 @@ pub(crate) fn render_conversation_page(
                     Some(t.setting("usage:settings.indicators.description")),
                     usage_indicators(this, cx),
                 ))
+                .child(model_line::row_control(this, window, cx))
+                .when(
+                    this.settings
+                        .conversation_row_visible("conv-model-line-source"),
+                    |card| {
+                        card.child(setting_row(
+                            t,
+                            "conv-model-line-source",
+                            flashed,
+                            false,
+                            t.setting("conversation.modelLineSource.name"),
+                            Some(t.setting("conversation.modelLineSource.description")),
+                            segmented(
+                                t,
+                                "seg-model-line-source",
+                                this.settings.model_line.source,
+                                &[
+                                    (
+                                        ModelLineSource::Nearest,
+                                        t.setting("conversation.modelLineSource.nearest"),
+                                    ),
+                                    (
+                                        ModelLineSource::Full,
+                                        t.setting("conversation.modelLineSource.full"),
+                                    ),
+                                ],
+                                cx,
+                                |this, source, _, cx| {
+                                    this.settings.model_line.source = source;
+                                    this.sync_live_settings(cx);
+                                    cx.notify();
+                                },
+                            ),
+                        ))
+                    },
+                )
                 .child(setting_row(
                     t,
                     "agents-prompt-suggestions",
@@ -890,19 +993,20 @@ pub(crate) fn render_conversation_page(
                     Some(t.setting("general.autoExpandTools.description")),
                     expand_tools_seg,
                 ))
-                .child(setting_row(
-                    t,
-                    "conv-tool-depth",
-                    flashed,
-                    false,
-                    t.setting("general.autoExpandDepth.name"),
-                    Some(if this.settings.auto_expand_tools_mode != 0 {
-                        t.setting("general.autoExpandDepth.description")
-                    } else {
-                        t.setting("general.autoExpandDepth.descriptionDisabled")
-                    }),
-                    expand_depth_seg,
-                ))
+                .when(
+                    this.settings.conversation_row_visible("conv-tool-depth"),
+                    |card| {
+                        card.child(setting_row(
+                            t,
+                            "conv-tool-depth",
+                            flashed,
+                            false,
+                            t.setting("general.autoExpandDepth.name"),
+                            Some(t.setting("general.autoExpandDepth.description")),
+                            expand_depth_seg,
+                        ))
+                    },
+                )
                 .child(setting_row(
                     t,
                     "conv-collapse-finished",
@@ -943,6 +1047,15 @@ pub(crate) fn render_conversation_page(
                 ))
                 .child(setting_row(
                     t,
+                    "conv-reply-cards",
+                    flashed,
+                    false,
+                    t.setting("general.replyCards.name"),
+                    Some(t.setting("general.replyCards.description")),
+                    reply_cards_seg,
+                ))
+                .child(setting_row(
+                    t,
                     "conv-web-previews",
                     flashed,
                     false,
@@ -959,15 +1072,6 @@ pub(crate) fn render_conversation_page(
                             cx.notify();
                         },
                     ),
-                ))
-                .child(setting_row(
-                    t,
-                    "conv-reply-cards",
-                    flashed,
-                    false,
-                    t.setting("general.replyCards.name"),
-                    Some(t.setting("general.replyCards.description")),
-                    reply_cards_seg,
                 ))
                 .child(setting_row(
                     t,
@@ -1102,31 +1206,33 @@ pub(crate) fn render_conversation_page(
                     Some(t.setting("conversation.boardPlacement.description")),
                     board_place_seg,
                 ))
-                .child(setting_row(
-                    t,
-                    "conv-board-autohide",
-                    flashed,
-                    false,
-                    t.setting("conversation.autoHideFloatingBoard.name"),
-                    Some(if this.settings.board_placement_floating {
-                        t.setting("conversation.autoHideFloatingBoard.description")
-                    } else {
-                        t.setting("conversation.autoHideFloatingBoard.descriptionDisabled")
-                    }),
-                    switch_btn(
-                        t,
-                        "sw-board-autohide",
-                        this.settings.auto_hide_floating_board,
-                        !this.settings.board_placement_floating,
-                        cx,
-                        |this, _, cx| {
-                            this.set_auto_hide_floating_board(
-                                !this.settings.auto_hide_floating_board,
+                .when(
+                    this.settings
+                        .conversation_row_visible("conv-board-autohide"),
+                    |card| {
+                        card.child(setting_row(
+                            t,
+                            "conv-board-autohide",
+                            flashed,
+                            false,
+                            t.setting("conversation.autoHideFloatingBoard.name"),
+                            Some(t.setting("conversation.autoHideFloatingBoard.description")),
+                            switch_btn(
+                                t,
+                                "sw-board-autohide",
+                                this.settings.auto_hide_floating_board,
+                                false,
                                 cx,
-                            );
-                        },
-                    ),
-                ))
+                                |this, _, cx| {
+                                    this.set_auto_hide_floating_board(
+                                        !this.settings.auto_hide_floating_board,
+                                        cx,
+                                    );
+                                },
+                            ),
+                        ))
+                    },
+                )
                 .child(setting_row(
                     t,
                     "conv-board-new-session",
@@ -1200,6 +1306,7 @@ pub(crate) fn render_conversation_page(
         )
 }
 
+pub(crate) mod model_line;
 mod notifications;
 mod visibility;
 
@@ -1212,6 +1319,43 @@ mod tests {
         sidebar_page_pill_visible, thinking_mode_options,
     };
     use crate::{Page, sidebar::SIDEBAR_PAGES, ui::Theme};
+
+    #[test]
+    fn running_send_preserves_three_distinct_modes_when_switching() {
+        let mut settings = super::Settings::default();
+        assert_eq!(settings.running_send(), "queue");
+        for (mode, queue, quick) in [
+            ("quickReply", false, true),
+            ("steer", false, false),
+            ("quickReply", false, true),
+            ("queue", true, false),
+        ] {
+            settings.set_running_send(mode);
+            assert_eq!(settings.running_send(), mode);
+            assert_eq!(settings.queue_while_running, queue);
+            assert_eq!(settings.quick_reply_while_running, quick);
+        }
+    }
+
+    #[test]
+    fn conversation_search_and_page_share_conditional_rows() {
+        let mut settings = super::Settings::default();
+        assert!(!settings.conversation_row_visible("conv-restore-attachments"));
+        assert!(!settings.conversation_row_visible("conv-tool-depth"));
+        assert!(settings.conversation_row_visible("conv-board-autohide"));
+        assert!(settings.conversation_row_visible("conv-model-line-source"));
+        settings.restore_cancelled_prompt = true;
+        settings.auto_expand_tools_mode = 1;
+        settings.board_placement_floating = false;
+        settings
+            .model_line
+            .hidden
+            .push(super::ModelLinePart::Source);
+        assert!(settings.conversation_row_visible("conv-restore-attachments"));
+        assert!(settings.conversation_row_visible("conv-tool-depth"));
+        assert!(!settings.conversation_row_visible("conv-board-autohide"));
+        assert!(!settings.conversation_row_visible("conv-model-line-source"));
+    }
 
     #[test]
     fn close_behavior_matches_shared_three_way_semantics() {

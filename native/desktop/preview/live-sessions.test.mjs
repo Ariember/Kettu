@@ -12,7 +12,218 @@ function makePortError(PortError, code, message) {
   return error
 }
 
+async function verifyArchivedSendCompatibility(LiveClient, PortError) {
+  const saved = {
+    id: 'legacy',
+    title: 'Archived',
+    agentId: 'codex',
+    status: 'closed',
+    projectPath: '/srv/repo',
+    origin: 'user',
+    createdAt: 1,
+    updatedAt: 2,
+    pinnedAt: null,
+    archivedAt: null,
+    permissionCount: 0,
+    parentId: null,
+  }
+  const project = {
+    name: 'repo',
+    path: saved.projectPath,
+    missing: false,
+    pinnedAt: null,
+    archivedAt: null,
+  }
+  const frames = []
+  const attempts = []
+  let restores = 0
+  let changeArchive = true
+  let failure
+  let beforeRestore
+  let beforeUpload
+  let uploads = 0
+  const removed = []
+  const port = {
+    async request(method, data) {
+      switch (method) {
+        case 'agents.list':
+          return []
+        case 'projects.list':
+          return [project]
+        case 'sessions.list':
+          return [{ ...saved }]
+        case 'sessions.summary':
+          return { summary: { ...saved } }
+        case 'sessions.open':
+          return {
+            session: {
+              ...saved,
+              config: [],
+              queue: [],
+              queuePaused: false,
+              usage: null,
+              error: null,
+            },
+            entries: [],
+            older: null,
+            plan: null,
+            seq: 1,
+          }
+        case 'sessions.show':
+        case 'sessions.watch':
+        case 'sessions.unwatch':
+          return
+        case 'sessions.prompt':
+        case 'sessions.queue':
+          attempts.push(data)
+          if (data.unarchive) throw failure
+          assert.equal(saved.archivedAt, null)
+          return method === 'sessions.queue' ? { itemId: 'q-live' } : undefined
+        case 'attachments.add':
+          if (beforeUpload) await beforeUpload()
+          return {
+            id: 'att-' + ++uploads,
+            name: 'note.txt',
+            type: 'file',
+            mimeType: 'text/plain',
+            size: 2,
+            sent: null,
+          }
+        case 'attachments.remove':
+          removed.push(data.id)
+          return
+        case 'sessions.checkSend':
+          throw makePortError(PortError, 'unknown_method', 'Unsupported')
+        case 'sessions.unarchive':
+          assert.deepEqual(data, { sessionId: saved.id })
+          restores++
+          if (beforeRestore) await beforeRestore()
+          if (changeArchive) saved.archivedAt = null
+          return
+        default:
+          throw new Error('Unexpected archived-session request: ' + method)
+      }
+    },
+  }
+  const client = new LiveClient(
+    port,
+    (frame) => frames.push(frame),
+    {
+      profile: '/never-touch',
+      settings: {},
+      agentsReady: async () => {},
+    },
+    'linux',
+    true,
+  )
+  const send = (request) => client.processLine(JSON.stringify({ v: 1, id: 1, ...request }))
+  const archive = () => {
+    saved.archivedAt = 4
+    client.receive({
+      type: 'session.summary',
+      summary: { ...saved, autoArchived: { inboxId: 'private-inbox-id' } },
+    })
+    assert.equal(frames.at(-1).session.autoArchived, true)
+    assert(!JSON.stringify(frames).includes('private-inbox-id'))
+    frames.length = 0
+  }
+  await client.start()
+  send({ op: 'open', epoch: 1, session: saved.id })
+  await client.drain()
+  assert.ok(frames.some((f) => f.op === 'thread'))
+  const unknown = makePortError(PortError, 'invalid_params', 'Unknown field "unarchive"')
+  const prompt = { op: 'prompt', text: 'Restore and send', unarchive: true }
+  const attached = { ...prompt, attachments: [{ kind: 'copy', name: 'note.txt', data: 'aGk=' }] }
+  for (const req of [
+    attached,
+    { op: 'queue', token: 7, now: false, text: 'Restore and queue', unarchive: true },
+  ]) {
+    archive()
+    failure = unknown
+    attempts.length = 0
+    send(req)
+    await client.drain()
+    assert.equal(frames.at(-1).error, undefined)
+    assert.equal(frames.at(-1).op, req.op === 'queue' ? 'queued' : 'accepted')
+    assert.equal(attempts.length, 2)
+    assert.equal(attempts[0].unarchive, true)
+    const plain = { ...attempts[0] }
+    delete plain.unarchive
+    assert.ok(plain.requestId)
+    assert.deepEqual(attempts[1], plain)
+  }
+  assert.equal(restores, 2)
+  assert.equal(uploads, 1)
+  assert.deepEqual(removed, [])
+  archive()
+  attempts.length = 0
+  for (const [code, message] of [
+    ['restricted', 'Session is archived'],
+    ['invalid_params', 'unarchive is not allowed in this session'],
+    ['invalid_params', 'unarchive must be a boolean'],
+    ['invalid_params', 'Unknown field requestId'],
+    ['timeout', 'Unknown field unarchive'],
+  ]) {
+    failure = makePortError(PortError, code, message)
+    attempts.length = 0
+    send({ ...prompt, text: message })
+    await client.drain()
+    assert.ok(frames.at(-1).error)
+    assert.equal(attempts.length, 1)
+    assert.equal(restores, 2)
+  }
+  failure = unknown
+  send({ ...prompt, text: 'Unknown field unarchive' })
+  await client.drain()
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0].requestId, attempts[1].requestId)
+  attempts.length = 0
+  assert.equal(restores, 2)
+  changeArchive = false
+  send(prompt)
+  await client.drain()
+  assert.ok(frames.at(-1).error)
+  assert.equal(restores, 3)
+  assert.equal(attempts.length, 1)
+  attempts.length = 0
+  changeArchive = true
+  let release
+  beforeRestore = () =>
+    new Promise((resolve) => {
+      release = resolve
+    })
+  send(prompt)
+  await setImmediate()
+  assert.ok(release)
+  send({ op: 'detach', epoch: 1 })
+  release()
+  await client.drain()
+  assert.equal(restores, 4)
+  assert.equal(attempts.length, 1)
+  attempts.length = 0
+  send({ op: 'open', epoch: 2, session: saved.id })
+  await client.drain()
+  archive()
+  beforeRestore = undefined
+  release = undefined
+  beforeUpload = () =>
+    new Promise((resolve) => {
+      release = resolve
+    })
+  send(attached)
+  await setImmediate()
+  assert.ok(release)
+  send({ op: 'detach', epoch: 2 })
+  release()
+  await client.drain()
+  assert.equal(attempts.length, 0)
+  assert.equal(restores, 4)
+  assert.deepEqual(removed, ['att-2'])
+  await client.close()
+}
+
 export async function verifyLiveSessions(LiveClient, PortError) {
+  await verifyArchivedSendCompatibility(LiveClient, PortError)
   const hidden = 'private-host-field-041'
   const projectPath = path.resolve('session-project')
   const saved = {
@@ -168,6 +379,9 @@ export async function verifyLiveSessions(LiveClient, PortError) {
             plan: null,
             seq: 1,
           }
+        case 'sessions.prompt':
+          assert.equal(data.unarchive, true)
+          return
         case 'sessions.watch':
         case 'sessions.show':
         case 'sessions.unwatch':
@@ -453,8 +667,23 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   send({ op: 'open', session: 'saved', id: 9, epoch: 2 })
   send({ op: 'detach', epoch: 1 })
   await client.drain()
-  assert.equal(frames.shift().error, 'not_found')
+  assert.equal(frames.shift().error, 'invalid_session_id')
   assert.deepEqual(params('sessions.unwatch'), [{ sessionId: 'saved' }])
+  send({ op: 'open', session: 'saved', epoch: 3 })
+  await client.drain()
+  assert(frames.some((frame) => frame.op === 'thread' && frame.epoch === 3))
+  frames.length = 0
+  send({ op: 'prompt', text: 'not authorized to restore' })
+  await client.drain()
+  assert.equal(frames.shift().error, 'session_closed')
+  assert.equal(params('sessions.prompt').length, 0)
+  send({ op: 'prompt', text: 'restore with this message', unarchive: true })
+  await client.drain()
+  assert.equal(frames.shift().op, 'accepted')
+  assert.equal(params('sessions.prompt').length, 1)
+  assert.equal(params('sessions.prompt')[0].unarchive, true)
+  assert.equal(params('sessions.prompt')[0].sessionId, 'saved')
+  assert.equal(params('sessions.unarchive').length, 0)
   await client.close()
 
   // A fresh connection needs a new handle from the archived page before restoring.
@@ -526,7 +755,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   send({ op: 'prompt', id: 5, text: 'not sent' })
   await client.drain()
   assert.equal(frames.shift().error, 'session_closed')
-  assert.equal(params('sessions.prompt').length, 0)
+  assert.equal(params('sessions.prompt').length, 1)
   await client.close()
 
   // A failed project refresh does not conceal or roll back a confirmed restore.

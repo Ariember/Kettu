@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import type { LivePlanPanel, PlanPanelData } from './live-plan-panel'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -148,6 +149,7 @@ export type SafeErrorCode =
   | 'project_unavailable'
   | 'project_add_failed'
   | 'agent_check_failed'
+  | 'agent_trash_failed'
   | 'create_failed'
   | 'retry_failed'
   | 'cleanup_failed'
@@ -265,6 +267,24 @@ export interface WireTurnUsage {
   costUsd: number | null
   partialCost?: true
   subscription?: boolean
+}
+
+export interface WireLimitNotice {
+  kind: 'stopped' | 'other_models'
+  window: string
+  account: string
+  agent: string
+  agentId: string
+  at: number
+  resetsAt: number | null
+  continuesAt: number | null
+  next?: string
+  nextId?: string
+  coldCache?: true
+  resetPassed?: true
+  heldOutside?: true
+  canSwitch: boolean
+  backup?: { id: string; name: string }
 }
 
 export interface WireTurnEnd {
@@ -1463,7 +1483,7 @@ function planBody(entry: PlanEntry): string {
   return entry.items
     .map((item) => {
       const mark = item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '>' : ' '
-      return `[${mark}] ${item.content}`
+      return `[${mark}] ${item.content.replace(/[\r\n]+/g, ' ')}`
     })
     .join('\n')
 }
@@ -1815,7 +1835,12 @@ export class MessageMapper {
     return { from: messages.length, messages: [], append }
   }
 
-  mapThread(state: ThreadState, info?: DisplayInfo, earlierPlan?: PlanEntry | null): WireMessage[] {
+  mapThread(
+    state: ThreadState,
+    info?: DisplayInfo,
+    earlierPlan?: PlanEntry | null,
+    planPanel?: LivePlanPanel,
+  ): WireMessage[] {
     const messages: WireMessage[] = []
     let dynamic = false
     let plan = earlierPlan
@@ -1937,6 +1962,7 @@ export class MessageMapper {
         current,
         ...(typeof at === 'number' && Number.isSafeInteger(at) && at > 0 ? { updatedAt: at } : {}),
         body: planBody(plan),
+        ...planPanel?.project(state, plan),
       }
     }
     return messages
@@ -2847,7 +2873,7 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
-  taskPlan?: { current: boolean; updatedAt?: number; body: string }
+  taskPlan?: PlanPanelData & { current: boolean; updatedAt?: number; body: string }
   cacheExpiry?: ReturnType<typeof displayCacheExpiry>
   cacheDrop?: DisplayCacheDrop | null
   interruption?: WireInterruption | null

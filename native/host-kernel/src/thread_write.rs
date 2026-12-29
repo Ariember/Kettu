@@ -12,6 +12,7 @@ pub struct NativeThreadEntryWrite {
     pub steered: bool,
     pub json: String,
     pub compress: bool,
+    pub json_zstd: Option<napi::bindgen_prelude::Buffer>,
 }
 
 pub(crate) fn write_entries(
@@ -23,20 +24,27 @@ pub(crate) fn write_entries(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut update = conn.prepare_cached(
-        "UPDATE entries SET json = ? WHERE session_id = ? AND pos = ? AND entry_id = ?",
+        "UPDATE entries SET json = ?, json_zstd = ? WHERE session_id = ? AND pos = ? AND entry_id = ?",
     )?;
     let mut previous = conn.prepare_cached(
         "SELECT kind = 'turn_end', turn FROM entries WHERE session_id = ? AND pos < ? \
          ORDER BY pos DESC LIMIT 1",
     )?;
     let mut insert = conn.prepare_cached(
-        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )?;
     let mut inserted = None;
     for row in entries {
         // Only the original id at its original position can be updated. Both
         // kinds of conflict fall through to the table's unique constraints.
-        if update.execute(params![row.json, session_id, row.pos, row.id])? != 0 {
+        if update.execute(params![
+            row.json,
+            row.json_zstd.as_deref(),
+            session_id,
+            row.pos,
+            row.id
+        ])? != 0
+        {
             inserted = None;
             continue;
         }
@@ -58,7 +66,13 @@ pub(crate) fn write_entries(
             }
         };
         insert.execute(params![
-            session_id, row.pos, turn, row.id, row.kind, row.json
+            session_id,
+            row.pos,
+            turn,
+            row.id,
+            row.kind,
+            row.json,
+            row.json_zstd.as_deref()
         ])?;
         inserted = Some((row.pos.checked_add(1), row.kind == "turn_end", turn));
     }
@@ -77,6 +91,7 @@ mod tests {
             steered: false,
             json: "{}".into(),
             compress: false,
+            json_zstd: None,
         }
     }
 
@@ -85,7 +100,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE entries(session_id TEXT, pos INTEGER, turn INTEGER, entry_id TEXT,
-             kind TEXT, json TEXT, PRIMARY KEY(session_id, pos), UNIQUE(session_id, entry_id))
+             kind TEXT, json TEXT, json_zstd BLOB, PRIMARY KEY(session_id, pos), UNIQUE(session_id, entry_id))
              WITHOUT ROWID;",
         )
         .unwrap();

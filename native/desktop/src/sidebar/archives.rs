@@ -1,4 +1,4 @@
-//! Browse the host's archived rows a page at a time without opening their threads.
+//! Browse archived rows a page at a time. Reading a thread leaves it archived.
 use super::{Metrics, ROW_RADIUS, agent_mark_color, icon_btn, project_display_name};
 use crate::{
     Workbench,
@@ -336,7 +336,18 @@ impl Workbench {
             } else {
                 t.tr("Restore and open", "恢复并打开")
             };
-            let tooltip = format!("{action} · {title}\n{}", session.project);
+            let preview =
+                session.archived && !self.is_remote_workspace() && session.can_open_thread();
+            let view = if preview && !saving {
+                t.tr(
+                    "View archived session. Replying restores it.",
+                    "查看已归档会话，回复时自动恢复。",
+                )
+            } else {
+                action
+            };
+            let tooltip = format!("{view} · {title}\n{}", session.project);
+            let restore_label = format!("{action} · {title}");
             let delete_label = t.tr(
                 "Delete permanently… (Mod+Click for quick delete)",
                 "永久删除…（按住 Ctrl/Cmd 点击可快速删除）",
@@ -367,9 +378,9 @@ impl Workbench {
                     })
                     .child(
                         row()
-                            .id(("archive-restore", id))
+                            .id(("archive-view", id))
                             .role(Role::Button)
-                            .aria_label(format!("{action} · {title} · {project}"))
+                            .aria_label(format!("{view} · {title} · {project}"))
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -385,8 +396,12 @@ impl Workbench {
                                     .focusable()
                                     .tab_stop(true)
                                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.restore_live_session(id, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if preview {
+                                            this.open_session(id, window, cx);
+                                        } else {
+                                            this.restore_live_session(id, cx);
+                                        }
                                     }))
                             })
                             .child(icon(session.agent, 14., agent_mark_color(session.agent, t)))
@@ -402,18 +417,36 @@ impl Workbench {
                                             .text_color(t.c("shell-faint"))
                                             .child(project),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("shell-accent"))
-                                    .child(if saving {
-                                        action
-                                    } else {
-                                        t.tr("Restore", "恢复")
-                                    }),
                             ),
+                    )
+                    .child(
+                        row()
+                            .id(("archive-restore", id))
+                            .role(Role::Button)
+                            .aria_label(restore_label)
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .text_size(m.text(11.5))
+                            .text_color(t.c("shell-accent"))
+                            .tooltip(move |window, cx| Tooltip::new(action).build(window, cx))
+                            .when(disabled, |btn| btn.opacity(0.5))
+                            .when(!disabled, |btn| {
+                                btn.cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .hover(|s| s.bg(t.c("shell-chip")))
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.restore_live_session(id, cx);
+                                    }))
+                            })
+                            .child(if saving {
+                                action
+                            } else {
+                                t.tr("Restore", "恢复")
+                            }),
                     )
                     .child(
                         row()

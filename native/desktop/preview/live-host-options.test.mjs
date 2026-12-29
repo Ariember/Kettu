@@ -6,6 +6,7 @@ import { mock } from 'node:test'
 import { runnerImport } from 'vite'
 
 const APP = 'computer-use.allowed-apps'
+const BLOCKED = 'computer-use.blocked-apps'
 const HOST = 'one'
 const GEN = 42
 const canary = 'private-fixture-canary'
@@ -47,7 +48,14 @@ function createHost(initial) {
         update: async (patch, expectedComputerApps) => {
           calls.push(['settings.update', host, patch, expectedComputerApps])
           state.updateHook()
-          if (state.ignoreWrite !== true) state.apps = patch.computerUse.allowedApps
+          if (state.ignoreWrite !== true) {
+            if (patch.computerUse.allowedApps) state.apps = patch.computerUse.allowedApps
+            if (patch.computerUse.blockedApps) {
+              const blocked = patch.computerUse.blockedApps
+              state.initial.computerUse.blockedApps = blocked
+              state.apps = state.apps.filter((a) => !blocked.some((b) => b.id === a.id))
+            }
+          }
           return part()
         },
       }
@@ -58,7 +66,12 @@ function createHost(initial) {
         info: async () => {
           calls.push(['host.info', host])
           state.infoHook()
-          return { system: state.system, computerUse: state.supported, userDataPath: canary }
+          return {
+            system: state.system,
+            version: state.version,
+            computerUse: state.supported,
+            userDataPath: canary,
+          }
         },
       }
     },
@@ -227,6 +240,53 @@ export async function verifyHostOptions() {
       ['settings.update', HOST, { computerUse: { allowedApps: [two] } }, [one, two]],
     ])
     await assert.rejects(remove(edit), denied)
+  }
+
+  {
+    const { hub, read, calls, state } = fixture()
+    const protectedApp = { ...one, installRoot: '/opt/' + canary, publisher: canary }
+    state.apps = [protectedApp, two]
+    const update = (edit) => options.editHostBlockedApp(hub, HOST, GEN, edit)
+    state.version = '0.1.108'
+    const legacy = (await read()).find((row) => row.key === BLOCKED)
+    assert.equal(legacy.editable, false)
+    const add = {
+      generation: GEN,
+      key: BLOCKED,
+      item: legacy.item,
+      before: false,
+      value: true,
+      id: one.id.toUpperCase(),
+      name: one.name,
+    }
+    await assert.rejects(update(add), denied)
+    state.version = '0.2.0'
+    delete state.initial.computerUse.blockedApps
+    const unsupported = (await read()).find((row) => row.key === BLOCKED)
+    assert.equal(unsupported.editable, false)
+    state.initial.computerUse.blockedApps = []
+    await assert.rejects(update({ ...add, item: unsupported.item }), denied)
+    const rows = await read()
+    assert(!JSON.stringify(rows).includes(canary))
+    add.item = rows.find((row) => row.key === BLOCKED).item
+    await assert.rejects(update({ ...add, blockedApps: [] }), { code: 'unexpected_field' })
+    await assert.rejects(update({ ...add, item: rows[0].item }), denied)
+    await assert.rejects(update({ ...add, id: 'editor#1.exe' }), { code: 'invalid_request' })
+    state.initial.computerUse.blockedApps = [two]
+    await assert.rejects(update(add), denied)
+    neverWrite(calls)
+    state.initial.computerUse.blockedApps = []
+    add.item = (await read()).find((row) => row.key === BLOCKED).item
+    const saved = await update(add)
+    assert.deepEqual(saved.computerUse.blockedApps, [one])
+    assert.deepEqual(saved.computerUse.allowedApps, [two])
+    await assert.rejects(update(add), denied)
+    const item = (await read()).find((row) => row.key === BLOCKED && row.value)
+    assert.equal(item.display, one.id)
+    const remove = { generation: GEN, key: BLOCKED, item: item.item, before: true, value: false }
+    const result = await update(remove)
+    assert.deepEqual(result.computerUse.blockedApps, [])
+    assert.deepEqual(result.computerUse.allowedApps, [two])
   }
 
   for (const changed of [[two], [two, one], [one, { ...two, name: 'changed' }]]) {

@@ -318,7 +318,7 @@ impl Workbench {
         if !self
             .sessions
             .get(place.session)
-            .is_some_and(Session::session_available)
+            .is_some_and(Session::can_open_thread)
         {
             return false;
         }

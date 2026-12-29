@@ -733,7 +733,7 @@ export class FilesService {
     bytes: Uint8Array,
     replace: boolean,
     expectedStamp?: { mtime: number; size: number },
-  ): Promise<void> {
+  ): Promise<{ mtime: number; size: number }> {
     return saveBytesNative(
       {
         root,

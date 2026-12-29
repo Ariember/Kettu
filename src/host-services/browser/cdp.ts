@@ -86,7 +86,7 @@ export interface BrowserCdpDeps {
   /** A tab's CDP target (Electron WebContents or external CdpTarget), or null when unavailable. */
   tabContents(tabId: string): CdpTargetLike | null
   /** Loads a URL in the agent's tab, making a tab when the browser has none. */
-  load(sessionId: string, url: string): Promise<LoadOutcome>
+  load(sessionId: string, url: string, options?: { keepOpen?: boolean }): Promise<LoadOutcome>
   back(sessionId: string): Promise<LoadOutcome>
   reload(sessionId: string): Promise<LoadOutcome>
   /** `browser_tabs`: lists, opens, selects or closes the session's tabs. */
@@ -128,6 +128,8 @@ export interface BrowserCdpDeps {
 export interface BrowserCdpUploadContext {
   files: BrowserUploadFileInfo[]
   approvedOrigin: string
+  /** Re-verifies approved file fingerprints right before injecting files into the page. */
+  verifyFiles?: () => Promise<void>
 }
 
 /** Optional coordination hooks for a single `BrowserCdp.call` execution. */
@@ -155,6 +157,8 @@ interface CallContext {
   abortedWith: ToolFailure | null
   /** `browser_upload_file` 审批通过后的校验上下文。 */
   upload?: BrowserCdpUploadContext
+  /** Whether the call is paused waiting on the user (for example, an origin approval prompt). */
+  isWaiting?: () => boolean
   /** Origin verified during this call so same-origin `'after'` checks avoid duplicate prompts. */
   verifiedOrigin?: string | null
 }
@@ -224,6 +228,7 @@ interface PageState {
   requests: NetworkRequest[]
   snapshot: Snapshot | null
   dialogs: string[]
+  notices: string[]
   /** Input events injected right now; the page reports them as it reports the user's. */
   injecting: number
   /** The HTTP status of the main document, as the network saw it. */
@@ -829,6 +834,7 @@ export class BrowserCdp {
       requests: [],
       snapshot: null,
       dialogs: [],
+      notices: [],
       injecting: 0,
       status: null,
       frameId: null,
@@ -923,6 +929,13 @@ export class BrowserCdp {
     page.dialogs.push(`${noun} dialog was ${accepted ? 'accepted' : 'dismissed'}.`)
   }
 
+  /** A navigation notice (such as an approved form POST needing resubmission) for the current action. */
+  navigationNotice(tabId: string, message: string): void {
+    const page = this.pages.get(tabId)
+    if (!page) return
+    page.notices.push(message)
+  }
+
   /**
    * Runs a tool call on the session's page and answers its result or throws a ToolFailure. The
    * turn uses the page from the call on; while the user holds it, the call waits as `wait` says.
@@ -1015,6 +1028,7 @@ export class BrowserCdp {
       controller: new AbortController(),
       abortedWith: null,
       ...(options?.upload ? { upload: options.upload } : {}),
+      ...(options?.isWaiting ? { isWaiting: options.isWaiting } : {}),
     }
     const abort = (err: ToolFailure): void => {
       if (ctx.abortedWith) return
@@ -1578,17 +1592,26 @@ export class BrowserCdp {
   }
 
   private async settle(sessionId: string, page: PageState, stop?: () => boolean): Promise<void> {
-    const start = Date.now()
+    const ctx = this.context.getStore()
+    let elapsed = 0
+    let lastTick = Date.now()
     let idleSince: number | null = null
     for (;;) {
       await this.gate(sessionId)
       if (stop?.()) return
-      if (
-        hasSettled({ loading: page.loading, inFlight: page.inFlight.size, idleSince }, Date.now())
-      )
+      const now = Date.now()
+      if (ctx && ctx.sessionId === sessionId && ctx.isWaiting?.()) {
+        idleSince = null
+        lastTick = now
+        await sleep(POLL_MS)
+        continue
+      }
+      elapsed += Math.max(0, now - lastTick)
+      lastTick = now
+      if (hasSettled({ loading: page.loading, inFlight: page.inFlight.size, idleSince }, now))
         return
-      if (Date.now() - start >= SETTLE_MAX_MS) return
-      idleSince = page.loading || page.inFlight.size > 0 ? null : (idleSince ?? Date.now())
+      if (elapsed >= SETTLE_MAX_MS) return
+      idleSince = page.loading || page.inFlight.size > 0 ? null : (idleSince ?? now)
       await sleep(POLL_MS)
     }
   }
@@ -1665,6 +1688,10 @@ export class BrowserCdp {
     const url = contents.getURL()
     const title = contents.getTitle()
     const dialogs = page.dialogs.splice(0)
+    const notices =
+      current === page
+        ? page.notices.splice(0)
+        : [...page.notices.splice(0), ...current.notices.splice(0)]
     // A popup that closed itself is gone; its opener is the agent's tab again.
     const opened = !switched
       ? []
@@ -1672,7 +1699,7 @@ export class BrowserCdp {
         ? ['It opened a new tab, which is now your current tab.']
         : ['The page closed itself, and the tab that opened it is your current tab again.']
     return {
-      text: [text, ...dialogs, ...opened].join(' '),
+      text: [text, ...dialogs, ...notices, ...opened].join(' '),
       value: { url, title, snapshot: outline },
     }
   }
@@ -1682,9 +1709,10 @@ export class BrowserCdp {
     args: Record<string, unknown>,
   ): Promise<BrowserCallResult> {
     const url = checkAgentNavigation(String(args.url ?? ''))
+    const keepOpen = args.keep_open === true
     let outcome: LoadOutcome
     try {
-      outcome = await this.deps.load(sessionId, url)
+      outcome = await this.deps.load(sessionId, url, keepOpen ? { keepOpen: true } : undefined)
     } catch (error) {
       const failed = failure(error)
       if (failed.code === 'not_allowed') this.clearTabBuffers(sessionId)
@@ -1708,10 +1736,12 @@ export class BrowserCdp {
     const title = contents.getTitle() || outcome.title
     const shown = contents.getURL() || outcome.url
     const dialogs = page.dialogs.splice(0)
+    const notices = page.notices.splice(0)
     return {
       text: [
         `Opened ${shown}${title ? `, "${title}"` : ''}${status === null ? '' : ` (HTTP ${status})`}.`,
         ...dialogs,
+        ...notices,
       ].join(' '),
       value: { url: shown, title, status, snapshot: outline },
     }
@@ -2160,13 +2190,32 @@ export class BrowserCdp {
     return this.afterAction(sessionId, page, `Scrolled ${direction} ${amount} screen(s).`)
   }
 
-  private async viewport(sessionId: string): Promise<{ width: number; height: number }> {
+  private async viewport(
+    sessionId: string,
+  ): Promise<{ x: number; y: number; width: number; height: number }> {
     const metrics = await this.send<{
-      cssVisualViewport?: { clientWidth?: number; clientHeight?: number }
-      cssLayoutViewport?: { clientWidth?: number; clientHeight?: number }
+      cssVisualViewport?: {
+        pageX?: number
+        pageY?: number
+        clientWidth?: number
+        clientHeight?: number
+      }
+      cssLayoutViewport?: {
+        pageX?: number
+        pageY?: number
+        clientWidth?: number
+        clientHeight?: number
+      }
     }>(sessionId, 'Page.getLayoutMetrics')
     const view = metrics.cssVisualViewport ?? metrics.cssLayoutViewport ?? {}
-    return { width: view.clientWidth ?? 1280, height: view.clientHeight ?? 800 }
+    const rawX = metrics.cssVisualViewport?.pageX ?? metrics.cssLayoutViewport?.pageX ?? 0
+    const rawY = metrics.cssVisualViewport?.pageY ?? metrics.cssLayoutViewport?.pageY ?? 0
+    return {
+      x: Number.isFinite(rawX) && rawX > 0 ? rawX : 0,
+      y: Number.isFinite(rawY) && rawY > 0 ? rawY : 0,
+      width: view.clientWidth ?? 1280,
+      height: view.clientHeight ?? 800,
+    }
   }
 
   private async select(
@@ -2488,6 +2537,9 @@ export class BrowserCdp {
       false,
     )
     const filePaths = files.map((file) => file.path)
+    if (uploadCtx?.verifyFiles) {
+      await uploadCtx.verifyFiles()
+    }
     await this.send(
       sessionId,
       'DOM.setFileInputFiles',
@@ -2576,7 +2628,7 @@ export class BrowserCdp {
       const view = await this.viewport(sessionId)
       const longest = Math.max(view.width, view.height) * ratio
       if (longest > MAX_SHOT_SIDE) {
-        clip = { x: 0, y: 0, width: view.width, height: view.height }
+        clip = { x: view.x, y: view.y, width: view.width, height: view.height }
       }
     }
     const longest = clip ? Math.max(clip.width, clip.height) * ratio : 0

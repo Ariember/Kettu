@@ -6,7 +6,13 @@ import { parseCollections, type CollectionChoices } from './live-sync-domains'
 
 export const SYNC_EXTRAS = {
   layout: ['appearance.appIcon', 'appearance.sidebarArrangement', 'appearance.sidebarOrder'],
-  usage: ['usage.tokenUnit', 'usage.indicators', 'usage.sidebar', 'usage.limits'],
+  usage: [
+    'usage.tokenUnit',
+    'usage.turnDisplay',
+    'usage.indicators',
+    'usage.sidebar',
+    'usage.limits',
+  ],
   terminal: ['terminal.fontSize'],
   // These select a separate domain or resolve a reviewed conflict. They
   // deliberately do not grant access to any additional desktop settings.

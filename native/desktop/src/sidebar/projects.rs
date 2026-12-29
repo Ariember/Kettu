@@ -136,6 +136,14 @@ pub(crate) enum PendingOp {
         path: String,
         previous_folders: Vec<String>,
     },
+    ProjectWorktrees {
+        path: String,
+        write: bool,
+    },
+    ProjectSkills {
+        path: String,
+        write: bool,
+    },
     LoadProjectMcp {
         path: String,
     },
@@ -180,6 +188,20 @@ impl PendingOp {
             Self::ReorderGroups => "reorderGroups",
             Self::MoveProject { .. } => "move",
             Self::RenameProject { .. } | Self::EditProject { .. } => "update",
+            Self::ProjectWorktrees { write, .. } => {
+                if *write {
+                    "updateWorktreeSettings"
+                } else {
+                    "worktreeSettings"
+                }
+            }
+            Self::ProjectSkills { write, .. } => {
+                if *write {
+                    "toggleSkills"
+                } else {
+                    "skills"
+                }
+            }
             Self::LoadProjectMcp { .. } => "mcp",
             Self::ToggleProjectMcp { .. } => "toggleMcp",
             Self::AllowProjectMcpConfig { .. } => "allowMcpConfig",
@@ -230,6 +252,8 @@ impl ProjectsMetaState {
             !matches!(
                 op,
                 PendingOp::LoadProjectMcp { .. }
+                    | PendingOp::ProjectSkills { write: false, .. }
+                    | PendingOp::ProjectWorktrees { write: false, .. }
                     | PendingOp::EditorsList
                     | PendingOp::EditorsOpen
                     | PendingOp::EditorsChoose

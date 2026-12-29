@@ -42,6 +42,7 @@ pub(crate) struct Popup {
     hover: motion::HoverPair,
     rows: std::cell::OnceCell<gpui::ListState>,
     usage_requested: Cell<bool>,
+    plan: plan::Expansion,
 }
 
 impl Popup {
@@ -83,6 +84,8 @@ impl Chip {
         let scale = t.ui_scale();
         if let Detail::Plan(plan) = &self.detail {
             let progress = plan.progress.clone();
+            let current = plan.current;
+            let waiting = plan.waiting;
             return canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
@@ -95,8 +98,10 @@ impl Chip {
                     };
                     let arc = |start: usize, end: usize, state, window: &mut Window| {
                         let color = match state {
-                            PlanStepState::Completed => t.c("thread-trail"),
-                            PlanStepState::InProgress => t.c("thread-trail").opacity(0.45),
+                            PlanStepState::Completed => t.c("status-dot-live"),
+                            PlanStepState::InProgress if waiting => t.c("attention-dot"),
+                            PlanStepState::InProgress if current => t.c("control-on"),
+                            PlanStepState::InProgress => t.c("shell-faint"),
                             PlanStepState::Pending => t.c("shell-line-strong"),
                         };
                         paint_ring_arc(
@@ -207,19 +212,26 @@ impl Workbench {
             && let Some(plan) = Plan::get(s)
         {
             let step = plan.label();
-            let widths = if step.is_some() {
+            let widths = if plan.waiting {
+                let compact = if t.zh { 88. } else { 150. };
+                [236., 176., compact, 26.]
+            } else if step.is_some() {
                 [236., 176., 56., 26.]
             } else {
                 [56., 56., 56., 26.]
             };
-            let count = plan.count();
-            let title = format!("{} · {count}", t.tr("Task progress", "任务进度"));
+            let count = if plan.waiting {
+                t.tr("Needs your answer", "等你回答").to_owned()
+            } else {
+                plan.count()
+            };
+            let title = format!("{} · {count}", t.tr("Plan", "任务进度"));
             chips.push(Chip {
                 id: "header-plan",
                 glyph: "Task01Icon",
                 label: step.map_or(title.clone(), |text| format!("{title} · {text}")),
                 count,
-                color: t.c(if plan.current && s.waiting {
+                color: t.c(if plan.waiting {
                     "warning"
                 } else if plan.current {
                     "shell-ink"
@@ -391,12 +403,17 @@ impl Workbench {
                 });
             });
         }
-        let max_height = (440. * scale)
-            .min(f32::from(window.viewport_size().height) - 86.)
-            .max(1.);
+        let window_height = f32::from(window.viewport_size().height);
+        let max_height = if matches!(chip.detail, Detail::Plan(_)) {
+            (320. * scale).min(0.6 * window_height) + 48. * scale + 16.
+        } else {
+            440. * scale
+        }
+        .min(window_height - 86.)
+        .max(1.);
         let body = self.header_details(index, group, max_height, cx);
         let panel_width = if matches!(chip.detail, Detail::Plan(_)) {
-            352.
+            320.
         } else {
             380.
         };
@@ -587,7 +604,13 @@ impl Workbench {
                         .min_w_0()
                         .truncate()
                         .when(matches!(chip.detail, Detail::Plan(_)), |d| {
-                            d.flex_none().text_color(t.c("shell-muted"))
+                            let waiting =
+                                matches!(&chip.detail, Detail::Plan(plan) if plan.waiting);
+                            d.flex_none().text_color(t.c(if waiting {
+                                "warning"
+                            } else {
+                                "shell-muted"
+                            }))
                         })
                         .child(count.clone()),
                 );

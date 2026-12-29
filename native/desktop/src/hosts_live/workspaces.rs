@@ -1,5 +1,5 @@
 //! Client-local saved multi-host workspace state, pure scope helpers, and live
-//! settings service bridge for Settings › Remote › Workspaces.
+//! settings service bridge for Settings › Computers › Workspaces.
 //!
 //! Workspaces stay strictly local to this client (`settings.json` `hostWorkspaces`)
 //! and are driven through the `'settings'` service subdomain (`WorkspacesService`).
@@ -592,7 +592,7 @@ impl Workbench {
         true
     }
 
-    /// Opens Settings › Remote scrolled to and flashing the Workspaces card.
+    /// Opens Settings › Computers scrolled to and flashing the Workspaces card.
     pub(crate) fn open_host_workspaces_settings(
         &mut self,
         window: &mut Window,
@@ -600,7 +600,7 @@ impl Workbench {
     ) {
         self.settings.host_scope = None;
         self.settings.subpage = None;
-        self.settings.open_section(SectionId::Remote);
+        self.settings.open_section(SectionId::Hosts);
         self.overlay = Some(Overlay::Settings);
         self.flash_setting(WORKSPACES_ROW_ID, cx);
         if self.services_ready() {
@@ -610,7 +610,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Opens Settings › Remote at Workspaces and opens the New workspace dialog.
+    /// Opens Settings › Computers at Workspaces and opens the New workspace dialog.
     pub(crate) fn open_new_host_workspace_settings(
         &mut self,
         window: &mut Window,

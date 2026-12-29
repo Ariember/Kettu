@@ -2,8 +2,10 @@
 // strict parameter validation, current round/step ownership guards, full upstream recovery
 // actions (runLocal, extendSendBackLimit, extendCircuitBreaker, ignorePlanLimits, setAutoPool,
 // allowSharedReview, delete, publishWorkflow, checkRoles), and credential-free projection.
+import { randomUUID } from 'node:crypto'
 import type { HostEvent } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
+import { resolveTaskStepSendMode } from '@shared/task-workbench'
 import { isWorkflowPermissionMode, type WorkflowPermissionMode } from '@shared/permission-modes'
 import { PortRequestError } from '@shared/port-rpc'
 import {
@@ -135,6 +137,7 @@ const WORKFLOW_APPROVALS = new Set(['approved', 'pending', 'changed', 'official'
 
 const LIST_KEYS = new Set(['action'])
 const GET_KEYS = new Set(['action', 'taskId'])
+const OVERVIEW_STEP_KEYS = new Set(['action', 'taskId', 'stepId', 'mode', 'roundId', 'text'])
 const REVIEW_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'approve', 'note'])
 const ANSWER_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'outcome', 'note'])
 const TRIGGER_INPUT_KEYS = new Set([
@@ -223,6 +226,15 @@ const CHECK_ROLES_KEYS = new Set([
 type ParsedRequest =
   | { action: 'list' }
   | { action: 'get'; taskId: string }
+  | { action: 'overviewDetail'; taskId: string }
+  | {
+      action: 'overviewStep'
+      taskId: string
+      stepId: string
+      mode: 'queue' | 'retrigger'
+      roundId: string | null
+      text: string
+    }
   | {
       action: 'review'
       taskId: string
@@ -340,6 +352,9 @@ export interface WireStepPick {
 export interface WireTaskStepSummary {
   id: string
   name: string
+  displayName?: string
+  roundSessionIds?: string[]
+  roundStartedAt?: number
   prefix?: string
   mode?: StepMode
   state: StepState
@@ -349,6 +364,17 @@ export interface WireTaskStepSummary {
   sessionId?: string
   startedAt?: number
   endedAt?: number
+}
+
+export interface WireSummaryEdge {
+  from: string
+  outcome: string
+  label?: string
+  to: string[]
+  end?: TaskEnd
+  back?: boolean
+  taken?: number
+  limit?: number
 }
 
 export interface WireTaskSummary {
@@ -380,6 +406,8 @@ export interface WireTaskSummary {
   updatedAt: number
   endedAt?: number
   steps: WireTaskStepSummary[]
+  edges?: WireSummaryEdge[]
+  sendBackLimit?: number
 }
 
 export interface WireWorkflowOutcome {
@@ -966,9 +994,26 @@ function parseRequest(data: unknown): ParsedRequest {
       checkAllowedKeys(data, LIST_KEYS)
       return { action: 'list' }
     }
+    case 'overviewDetail':
     case 'get': {
       checkAllowedKeys(data, GET_KEYS)
-      return { action: 'get', taskId: parseRequiredId(data.taskId) }
+      return { action: data.action, taskId: parseRequiredId(data.taskId) }
+    }
+    case 'overviewStep': {
+      checkAllowedKeys(data, OVERVIEW_STEP_KEYS)
+      if (data.mode !== 'queue' && data.mode !== 'retrigger') {
+        throw new PreviewError('invalid_request')
+      }
+      const text = parseOptionalMultiline(data.text, TASK_TEXT_CHARS)
+      if (!text) throw new PreviewError('empty_text')
+      return {
+        action: 'overviewStep',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+        roundId: data.roundId === null ? null : parseRequiredId(data.roundId),
+        mode: data.mode,
+        text,
+      }
     }
     case 'review': {
       checkAllowedKeys(data, REVIEW_KEYS)
@@ -1415,12 +1460,26 @@ function projectStepSummary(raw: unknown): WireTaskStepSummary | null {
       ? raw.rounds
       : 0
   const agentId = sanitizeAgentId(raw.agentId)
-  const sessionId = sanitizeLine(raw.sessionId, MAX_ID_CHARS)
+  const sessionId =
+    raw.hostId || isFakeAgentId(raw.agentId) ? undefined : sanitizeLine(raw.sessionId, MAX_ID_CHARS)
+  const displayName = sanitizeLine(raw.displayName, MAX_DISPLAY_CHARS)
+  const roundStartedAt = sanitizeTimestamp(raw.roundStartedAt)
+  const roundSessionIds = new Set<string>()
+  if (Array.isArray(raw.roundSessions)) {
+    for (const round of raw.roundSessions.slice(-MAX_ROUNDS)) {
+      if (!isRecord(round) || round.hostId || isFakeAgentId(round.agentId)) continue
+      const sid = sanitizeLine(round.sessionId, MAX_ID_CHARS)
+      if (sid) roundSessionIds.add(sid)
+    }
+  }
   const startedAt = sanitizeTimestamp(raw.startedAt)
   const endedAt = sanitizeTimestamp(raw.endedAt)
   return {
     id,
     name,
+    ...(displayName ? { displayName } : {}),
+    ...(roundStartedAt !== undefined ? { roundStartedAt } : {}),
+    ...(roundSessionIds.size ? { roundSessionIds: [...roundSessionIds] } : {}),
     ...(prefix !== undefined ? { prefix } : {}),
     ...(mode !== undefined ? { mode } : {}),
     state,
@@ -1434,6 +1493,42 @@ function projectStepSummary(raw: unknown): WireTaskStepSummary | null {
 }
 
 type ProjectPathResolver = (rawPath: unknown) => string | undefined
+
+// Keep only edges that address projected steps. Legacy summaries have no topology.
+function projectSummaryEdges(
+  raw: unknown,
+  steps: WireTaskStepSummary[],
+): WireSummaryEdge[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const ids = new Set(steps.map((step) => step.id))
+  const edges: WireSummaryEdge[] = []
+  for (const edge of raw.slice(0, MAX_WORKFLOW_STEPS * MAX_WORKFLOW_STEPS)) {
+    if (!isRecord(edge) || !Array.isArray(edge.to)) continue
+    const from = sanitizeLine(edge.from, MAX_ID_CHARS)
+    const outcome = sanitizeLine(edge.outcome, MAX_OUTCOME_CHARS)
+    if (!from || !ids.has(from) || !outcome) continue
+    const label = sanitizeLine(edge.label, MAX_DISPLAY_CHARS)
+    const to: string[] = []
+    for (const target of edge.to.slice(0, MAX_WORKFLOW_STEPS)) {
+      if (typeof target === 'string' && ids.has(target) && !to.includes(target)) to.push(target)
+    }
+    const end = edge.end === 'done' || edge.end === 'dropped' ? edge.end : undefined
+    if (!to.length && !end) continue
+    const taken = sanitizeTimestamp(edge.taken)
+    const limit = sanitizeTimestamp(edge.limit)
+    edges.push({
+      from,
+      outcome,
+      to,
+      ...(label ? { label } : {}),
+      ...(end ? { end } : {}),
+      ...(typeof edge.back === 'boolean' ? { back: edge.back } : {}),
+      ...(taken !== undefined ? { taken } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    })
+  }
+  return edges
+}
 
 function projectTaskSummary(
   raw: unknown,
@@ -1476,6 +1571,8 @@ function projectTaskSummary(
     if (projected) steps.push(projected)
   }
   const stepDone = steps.filter((s) => s.state === 'done').length
+  const edges = projectSummaryEdges(raw.edges, steps)
+  const sendBackLimit = sanitizeTimestamp(raw.sendBackLimit)
   const workflowShort = sanitizeLine(raw.workflowShortName, WORKFLOW_SHORT_NAME_CHARS)
   const end =
     typeof raw.end === 'string' && TASK_ENDS.has(raw.end as TaskEnd)
@@ -1526,6 +1623,8 @@ function projectTaskSummary(
     updatedAt,
     ...(endedAt !== undefined ? { endedAt } : {}),
     steps,
+    ...(edges ? { edges } : {}),
+    ...(sendBackLimit !== undefined ? { sendBackLimit } : {}),
   }
 }
 
@@ -2353,6 +2452,7 @@ function mapHostError(error: unknown, fallback: SafeErrorCode): SafeErrorCode {
 export class TasksService {
   private closing = false
   private revision = 0
+  private readonly overviewSends = new Map<string, { text: string; requestId: string }>()
   private readonly knownSummaries = new Map<string, WireTaskSummary>()
   private readonly knownViews = new Map<string, KnownTaskView>()
   private readonly knownSavedWorkflows = new Map<string, WireSavedWorkflowRef>()
@@ -2466,6 +2566,99 @@ export class TasksService {
             tasks,
           }
           return result
+        }
+
+        case 'overviewDetail':
+        case 'overviewStep': {
+          const known = this.knownSummaries.get(req.taskId)
+          if (!known || known.archived) throw new PreviewError('not_found')
+          const raw = await this.ctx.port.request('tasks.get', { taskId: req.taskId })
+          if (this.closing || raw?.id !== req.taskId) throw new PreviewError('request_failed')
+          const task = projectTaskView(raw, this.ctx.locale(), this.authorizedProjectPath)
+          if (!task || task.archived) throw new PreviewError('not_found')
+          const current = this.knownSummaries.get(req.taskId)
+          if (!current || current.archived || current.updatedAt > task.updatedAt) {
+            throw new PreviewError('conflict')
+          }
+          const steps = task.workflowSteps.map((step) => {
+            const round = task.rounds.findLast((r) => r.stepId === step.id)
+            const source = raw.rounds?.findLast((r) => r.stepId === step.id)
+            const mode = resolveTaskStepSendMode({
+              taskStatus: current.status,
+              viewStatus: task.status,
+              round: source,
+            })
+            const blocked =
+              task.status === 'cancelled' ||
+              task.circuitBreakerTripped ||
+              source?.id !== round?.id ||
+              (mode === 'queue' &&
+                (!round?.sessionId || this.archivedStepSessions.has(round.sessionId)))
+            return {
+              id: step.id,
+              roundId: round?.id ?? null,
+              ...(!blocked ? { mode } : {}),
+              ...(round?.note ? { note: round.note } : {}),
+              ...(round?.document ? { document: round.document } : {}),
+              ...(round?.outcome ? { outcome: round.outcome } : {}),
+              ...(round?.stuck?.detail ? { problem: round.stuck.detail } : {}),
+            }
+          })
+          if (req.action === 'overviewDetail') {
+            const summary = projectTaskSummary(raw, this.authorizedProjectPath)
+            if (!summary) throw new PreviewError('request_failed')
+            // Older hosts expose topology only on the full workflow.
+            let edges = task.edges
+            if (!edges && Array.isArray(raw.arrows)) {
+              const { taskViewToSummaryEdges } = await import('@shared/overview-flow')
+              edges = projectSummaryEdges(
+                taskViewToSummaryEdges(raw, this.ctx.locale()),
+                task.steps,
+              )
+            }
+            return {
+              action: req.action,
+              task: {
+                ...summary,
+                steps: task.steps,
+                workflowName: task.workflowName,
+                ...(edges ? { edges } : {}),
+              },
+              text: task.text,
+              outputs: task.deliverables,
+              steps,
+            }
+          }
+          const step = steps.find((s) => s.id === req.stepId)
+          if (!step || step.mode !== req.mode || step.roundId !== req.roundId) {
+            throw new PreviewError('conflict')
+          }
+          const key = JSON.stringify([req.taskId, req.stepId, req.mode, req.roundId])
+          let sent = this.overviewSends.get(key)
+          if (sent?.text !== req.text) {
+            sent = { text: req.text, requestId: randomUUID() }
+            this.overviewSends.set(key, sent)
+          }
+          if (req.mode === 'queue') {
+            const sessionId = task.rounds.findLast((r) => r.stepId === req.stepId)?.sessionId
+            if (!sessionId) throw new PreviewError('conflict')
+            await this.ctx.port.request('sessions.queue', {
+              sessionId,
+              content: [{ type: 'text', text: req.text }],
+              language: this.ctx.locale(),
+              requestId: sent.requestId,
+            })
+          } else {
+            const updated = await this.ctx.port.request('tasks.retriggerStep', {
+              taskId: req.taskId,
+              stepId: req.stepId,
+              text: req.text,
+              requestId: sent.requestId,
+            })
+            this.rememberView(updated)
+          }
+          if (this.overviewSends.get(key) === sent) this.overviewSends.delete(key)
+          return { action: req.action, taskId: req.taskId, stepId: req.stepId, mode: req.mode }
         }
 
         case 'get': {
@@ -3197,6 +3390,7 @@ export class TasksService {
 
   async close(): Promise<void> {
     this.closing = true
+    this.overviewSends.clear()
     this.knownSummaries.clear()
     this.knownViews.clear()
     this.knownSavedWorkflows.clear()

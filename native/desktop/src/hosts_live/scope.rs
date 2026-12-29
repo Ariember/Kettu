@@ -32,7 +32,7 @@ impl Workbench {
         }
     }
 
-    fn save_host_filter(&mut self, filter: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn save_host_filter(&mut self, filter: Option<String>, cx: &mut Context<Self>) {
         if self.is_remote_workspace() || !self.services_ready() {
             return;
         }

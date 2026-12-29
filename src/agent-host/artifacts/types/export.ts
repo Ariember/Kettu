@@ -18,9 +18,18 @@ import {
   type ExportedFile,
   isExportFormat,
 } from '@shared/artifact-types'
+import {
+  diagramFallbackCopy,
+  diagramRefKey,
+  markdownDiagramRefs,
+  rewriteMarkdownDiagramRefs,
+  type DiagramExportPictures,
+} from '@shared/diagram-embed'
+import { currentLocale } from '../../i18n'
 import { parseDiagram } from '@shared/diagram/format'
 import { writeMermaid } from '@shared/diagram/mermaid-write'
 import { diagramSvg } from '@shared/diagram/svg'
+import { resolveEmbeddedDiagrams } from '../embedded-diagrams'
 import type { ArtifactStore, FoundVersion } from '../store'
 
 /** An export this host cannot make: of a plain artifact, or to a format the type has not. */
@@ -55,6 +64,11 @@ export async function exportVersion(
    * them.
    */
   results?: unknown,
+  /**
+   * For a document or slide deck, rendered pictures of its embedded diagrams (2x PNGs from the
+   * desktop or web client).
+   */
+  diagrams?: DiagramExportPictures,
 ): Promise<ExportedFile[]> {
   const type = found.type
   if (!type) throw new ExportError(`${found.artifact.id} is not made from a type`)
@@ -71,20 +85,61 @@ export async function exportVersion(
   const name = `${entry.slice(0, entry.lastIndexOf('.'))}.${EXPORT_EXTENSIONS[format]}`
   const title = found.artifact.title
   switch (format) {
-    case 'md':
+    case 'md': {
+      let exportedText = text
+      if (markdownDiagramRefs(text).length > 0) {
+        const resolved = await resolveEmbeddedDiagrams(store, found)
+        const svgByKey = new Map(resolved.svgs.map((entry) => [entry.key, entry]))
+        const allocated = new Map<string, string>()
+        let counter = 0
+        const takePath = (ext: 'png' | 'svg'): string => {
+          while (true) {
+            counter += 1
+            const candidate = `images/diagram-${counter}.${ext}`
+            if (!images.has(candidate)) return candidate
+          }
+        }
+        const copy = diagramFallbackCopy(currentLocale())
+        exportedText = rewriteMarkdownDiagramRefs(text, (entry) => {
+          if (!entry.ref) return `*(${entry.alt || copy.unavailable})*`
+          const key = diagramRefKey(entry.ref)
+          const existing = allocated.get(key)
+          if (existing) {
+            const label = entry.alt || resolved.snapshots[key]?.title || copy.diagram
+            return `![${label}](${existing})`
+          }
+          const pic = diagrams?.[key]
+          const svgEntry = svgByKey.get(key)
+          if (pic?.pngBase64) {
+            const target = takePath('png')
+            images.set(target, Buffer.from(pic.pngBase64, 'base64'))
+            allocated.set(key, target)
+            return `![${entry.alt || pic.title || copy.diagram}](${target})`
+          }
+          if (svgEntry) {
+            const target = takePath('svg')
+            images.set(target, Buffer.from(svgEntry.svg, 'utf8'))
+            allocated.set(key, target)
+            return `![${entry.alt || svgEntry.title || copy.diagram}](${target})`
+          }
+          const fallback = entry.alt || resolved.snapshots[key]?.title || copy.unavailable
+          return `*(${fallback})*`
+        })
+      }
       return [
-        { path: entry, bytes: Buffer.from(text, 'utf8') },
+        { path: entry, bytes: Buffer.from(exportedText, 'utf8') },
         ...[...images].map(([path, bytes]) => ({ path, bytes })),
       ]
+    }
     case 'docx': {
       const { documentDocx } = await import('./docx')
-      return [{ path: name, bytes: await documentDocx(title, text, images) }]
+      return [{ path: name, bytes: await documentDocx(title, text, images, diagrams) }]
     }
     case 'pptx': {
       const parsed = parseDeck(text)
       if ('problems' in parsed) throw new ExportError(parsed.problems.join(' '))
       const { slidesPptx } = await import('./pptx')
-      return [{ path: name, bytes: await slidesPptx(title, parsed.deck, images) }]
+      return [{ path: name, bytes: await slidesPptx(title, parsed.deck, images, diagrams) }]
     }
     case 'xlsx':
     case 'csv': {
@@ -114,8 +169,8 @@ export async function exportVersion(
 }
 
 /**
- * The version as the file it was opened from is written back. A CSV holds its hidden rows too, and
- * keeps how `file`, the one it goes over, writes what is still the same.
+ * The version as the file it was opened from is written back. A CSV holds its hidden rows and
+ * columns too, and keeps how `file`, the one it goes over, writes what is still the same.
  */
 export async function savedVersion(
   store: ArtifactStore,
@@ -123,12 +178,15 @@ export async function savedVersion(
   format: ArtifactExportFormat,
   file: Uint8Array | null,
 ): Promise<Uint8Array> {
-  const entry = found.files.find((each) => each.path === CONTENT_ENTRIES.sheet)
-  if (format !== 'csv' || !file || !entry) {
+  const entry =
+    found.type?.name === 'sheet'
+      ? found.files.find((each) => each.path === CONTENT_ENTRIES.sheet)
+      : undefined
+  if (format !== 'csv' || !entry) {
     return (await exportVersion(store, found, format))[0]!.bytes
   }
   const parsed = parseWorkbook((await store.bytes(found, entry)).toString('utf8'))
   if ('problems' in parsed) throw new ExportError(parsed.problems.join(' '))
-  const was = new TextDecoder('utf-8', { ignoreBOM: true }).decode(file)
+  const was = file ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(file) : '\uFEFF'
   return Buffer.from(csvOver(was, csvCells(parsed.book, parsed.book.sheets[0]!)), 'utf8')
 }

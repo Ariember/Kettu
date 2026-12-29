@@ -1,6 +1,7 @@
 //! Settings for connections initiated by this device. The service resolves a
 //! relay choice against the host's current revision and owns the route data.
 mod dialog;
+mod overrides;
 mod view;
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Subscription, Window, prelude::*};
@@ -72,6 +73,7 @@ pub(super) struct Dialog {
     focus: FocusHandle,
     previous: Option<FocusHandle>,
     addresses: Option<Editor>,
+    overrides: bool,
     save: Option<u32>,
 }
 
@@ -155,6 +157,7 @@ impl Workbench {
             previous,
             focus,
             addresses,
+            overrides: false,
             save: None,
         });
         cx.notify();
@@ -279,8 +282,9 @@ impl Workbench {
 
     fn send_route_change(&mut self, request: Value, close: bool, cx: &mut Context<Self>) {
         if self.live_hosts.is_busy()
-            || self.settings.section != SectionId::Remote
-            || self.settings.host_scope.is_some()
+            || !matches!(self.settings.section, SectionId::Remote | SectionId::Hosts)
+            || (self.settings.section == SectionId::Remote && self.settings.host_scope.is_some())
+            || self.is_remote_workspace()
         {
             return;
         }

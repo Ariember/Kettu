@@ -29,6 +29,8 @@ mod process_tree;
 mod profile;
 mod pty;
 mod remote;
+#[cfg(windows)]
+mod remote_clipboard;
 mod remote_codec;
 mod repositories;
 mod screen;
@@ -41,6 +43,7 @@ mod system_load;
 mod terminal;
 mod terminal_process;
 mod thread_query;
+mod thread_storage;
 mod thread_write;
 mod transfer;
 mod undo;
@@ -86,6 +89,8 @@ pub use power::{NativePowerMonitor, monitor_power, set_idle_sleep_blocked};
 pub use process_tree::*;
 pub use profile::lock_profile;
 pub use remote::{NativeStreamFramer, encode_stream_frame};
+#[cfg(windows)]
+pub use remote_clipboard::remote_desktop_clipboard;
 pub use remote_codec::{deflate_raw, inflate_raw};
 pub use search::{
     build_search_snippet, count_search_match_spans, extract_search_indexed_message,

@@ -59,6 +59,7 @@ export interface NativeRowCostEstimate {
 }
 
 export interface NativeTokenTotalsInput {
+  total?: number | null
   input: number
   output: number
   thought: number | null
@@ -162,6 +163,7 @@ export interface NativeProjectUsage {
   cacheRead: number
   cacheWrite: number
   requests: number
+  unknownRequests?: number | null
   turns: number
   cost: number | null
   unpricedTokens: number
@@ -176,6 +178,7 @@ export interface NativeAgentTokenParts {
   cacheRead: number
   cacheWrite: number
   requests: number
+  unknownRequests?: number | null
   turns: number
   cost: number | null
   unpricedTokens: number
@@ -186,6 +189,7 @@ export interface NativeUsageTotal {
   total: number
   byAgent: Record<string, number>
   requests: number
+  unknownRequests?: number | null
   turns: number
   cost: number | null
   unpricedTokens: number
@@ -419,6 +423,7 @@ export interface NativeUsageRowInput {
   cacheWriteHour: number
   turn: number
   modelTurn: number | null
+  usageUnknown?: boolean | null
   cost: number | null
   copied: boolean | null
 }
@@ -564,6 +569,7 @@ export interface NativeUsageDbHandle {
   clearRecord(nowMs: number): void
   reclaim(pages: number | null | undefined, nowMs: number): NativeUsageReclaimResult
   checkpointPassive(nowMs: number): void
+  shrinkMemory(nowMs: number): void
   foldWal(minBytes: number | null | undefined, nowMs: number): boolean
   pragmas(nowMs: number): NativeUsagePragmas
   close(checkpoint?: boolean | null): void
@@ -723,6 +729,7 @@ export function toNativeUsageRowInput(row: UsageRow): NativeUsageRowInput {
     cacheWriteHour: row.cacheWrite1h,
     turn: row.turn,
     modelTurn: row.modelTurn ?? null,
+    usageUnknown: row.usageUnknown ?? null,
     cost: row.cost ?? null,
     copied: row.copied === true ? true : null,
   }
@@ -866,6 +873,7 @@ function toNativeRowCostInput(
 
 function toNativeTokenTotals(tokens: TokenTotals): NativeTokenTotalsInput {
   return {
+    total: tokens.total ?? null,
     input: tokens.input,
     output: tokens.output,
     thought: tokens.thought ?? null,
@@ -1117,6 +1125,7 @@ export function mergeProjectsNative(
       cacheRead: row.cacheRead,
       cacheWrite: row.cacheWrite,
       requests: row.requests,
+      unknownRequests: row.unknownRequests ?? null,
       turns: row.turns,
       cost: row.cost,
       unpricedTokens: row.unpricedTokens,
@@ -1134,6 +1143,7 @@ export function mergeProjectsNative(
     cacheRead: row.cacheRead,
     cacheWrite: row.cacheWrite,
     requests: row.requests,
+    ...(row.unknownRequests && { unknownRequests: row.unknownRequests }),
     turns: row.turns,
     cost: row.cost ?? null,
     unpricedTokens: row.unpricedTokens,
@@ -1154,6 +1164,7 @@ export function aggregateTotalsNative(
       cacheRead: row.cacheRead,
       cacheWrite: row.cacheWrite,
       requests: row.requests,
+      unknownRequests: row.unknownRequests ?? null,
       turns: row.turns,
       cost: row.cost,
       unpricedTokens: row.unpricedTokens,
@@ -1164,6 +1175,7 @@ export function aggregateTotalsNative(
     total: res.total,
     byAgent: res.byAgent as UsageTotal['byAgent'],
     requests: res.requests,
+    ...(res.unknownRequests && { unknownRequests: res.unknownRequests }),
     turns: res.turns,
     cost: res.cost,
     unpricedTokens: res.unpricedTokens,
@@ -1397,15 +1409,20 @@ export function normalizeDbStatus(raw: string): UsageDbStatus {
   return 'unavailable'
 }
 
+function normalizedUsage<T extends { unknownRequests?: number; cost: number | null }>(row: T): T {
+  const result = { ...row, cost: row.cost ?? null }
+  if (!result.unknownRequests) delete result.unknownRequests
+  return result
+}
+
 export function normalizeDbSummary(raw: NativeDbSummary): DbSummary {
   return {
-    days: raw.days.map((d) => ({ ...d, cost: d.cost ?? null })),
-    clock: raw.clock.map((h) => ({ ...h, cost: h.cost ?? null })),
-    models: raw.models.map((m) => ({ ...m, cost: m.cost ?? null })),
+    days: raw.days.map(normalizedUsage),
+    clock: raw.clock.map(normalizedUsage),
+    models: raw.models.map(normalizedUsage),
     projects: raw.projects.map((p) => ({
-      ...p,
+      ...normalizedUsage(p),
       project: p.project ?? null,
-      cost: p.cost ?? null,
     })),
     pricesAsOf: raw.pricesAsOf,
   }

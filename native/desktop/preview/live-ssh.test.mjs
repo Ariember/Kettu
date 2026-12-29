@@ -576,6 +576,19 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const reference = local.credentials.find((x) => x.authType === 'key_file')
     assert.equal(reference.hasPassphrase, true)
     assert.equal(reference.hasKeyFile, true)
+    const settingsView = await svc.handle(0, 32, { action: 'get', loginDetails: true })
+    const savedKey = settingsView.credentials.find((x) => x.id === created.id)
+    assert.match(savedKey.keyFingerprint, /^SHA256:[A-Za-z0-9+/]{43}$/)
+    assert.equal(
+      settingsView.credentials.find((x) => x.id === reference.id).keyFileName,
+      'fixture-key',
+    )
+    for (const hidden of [SECRET_CANARY, 'PRIVATE KEY', keyFile, 'keyFilePath', 'agentPublicKey']) {
+      assert.equal(JSON.stringify(settingsView).includes(hidden), false)
+    }
+    await assert.rejects(svc.handle(0, 32, { action: 'get', loginDetails: 'yes' }), {
+      code: 'invalid_request',
+    })
     const kept = await command({
       id: reference.id,
       authType: 'key_file',
@@ -915,6 +928,22 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       trustedKey: { algorithm: 'ssh-ed25519', fingerprint: firstKey.fingerprint },
     })
     assert.equal(draftTyped.status, 'verified')
+    nextDraftResult = {
+      status: 'error',
+      error: `password=${SECRET_CANARY}`,
+      diagnostic: SECRET_CANARY,
+    }
+    const failedDraft = await svc.handle(0, 42, {
+      action: 'probeDraft',
+      requestId: 'draft-redacted',
+      host: '198.51.100.10',
+      username: 'ops',
+      port: 22,
+      login: { kind: 'typed', authType: 'managed_password', password: SECRET_CANARY },
+    })
+    assert.equal(failedDraft.status, 'error')
+    assert.match(failedDraft.error, /REDACTED/)
+    assert.equal(JSON.stringify(failedDraft).includes(SECRET_CANARY), false)
     await assert.rejects(
       svc.handle(0, 43, {
         action: 'probeDraft',
@@ -1254,31 +1283,24 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  // Keep the runner alive while the vault lazily imports the SSH key parser.
+  const { createServer } = await import('vite')
   const { testKernelDefines } = await import('../../host-kernel/build.mjs')
-  const dir = await mkdtemp(path.join(tmpdir(), 'kettu-live-ssh-runner-'))
+  const server = await createServer({
+    root: import.meta.dirname,
+    configFile: false,
+    define: await testKernelDefines(),
+    envDir: false,
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+    server: { middlewareMode: true, watch: null, hmr: false },
+    optimizeDeps: { noDiscovery: true },
+    appType: 'custom',
+  })
   try {
-    const entry = path.join(dir, 'entry.ts')
-    await writeFile(
-      entry,
-      `export { LiveSsh, SshService } from ${JSON.stringify(
-        path.join(import.meta.dirname, 'live-ssh.ts'),
-      )}\n`,
-    )
-    const { module } = await runnerImport(entry, {
-      configFile: false,
-      define: await testKernelDefines(),
-      envDir: false,
-      resolve: {
-        alias: {
-          '@shared': path.resolve(import.meta.dirname, '../../../src/shared'),
-        },
-      },
-      logLevel: 'silent',
-    })
-    await verifyLiveSsh(module)
+    await verifyLiveSsh(await server.ssrLoadModule('/live-ssh.ts'))
     console.log('Live SSH checks passed.')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await server.close()
   }
 }

@@ -38,6 +38,7 @@
   // The page runtime runs in an artifact's page, checked separately with DOM types.
   // The shared package's own globals are for its own check alone; Node's types replace them here.
   "exclude": [
+    "src/shared/artifact-runtime/follow-track.ts",
     "src/shared/artifact-runtime/runtime.ts",
     "src/shared/artifact-runtime/runtime.test.ts",
     "src/shared/runtime.d.ts",

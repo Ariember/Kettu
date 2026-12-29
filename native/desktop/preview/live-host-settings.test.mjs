@@ -355,11 +355,18 @@ const afterStrict = await readHostSettings(
   text,
 )
 assert.equal(afterStrict.fields.find((f) => f.key === 'general.strict-permissions')?.value, true)
+const enablePasswords = { generation, key: 'general.agent-passwords', before: false, value: true }
+for (const confirmation of [{}, { confirmed: false }, { confirmed: 'true' }]) {
+  await assert.rejects(
+    readHostSettings(hub, HOST_ID, 'permissions', { ...enablePasswords, ...confirmation }, text),
+    { code: 'operation_restricted' },
+  )
+}
 const afterPasswords = await readHostSettings(
   hub,
   HOST_ID,
   'permissions',
-  { generation, key: 'general.agent-passwords', before: false, value: true },
+  { ...enablePasswords, confirmed: true },
   text,
 )
 assert.equal(afterPasswords.fields.find((f) => f.key === 'general.agent-passwords')?.value, true)

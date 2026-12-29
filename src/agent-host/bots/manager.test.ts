@@ -3129,10 +3129,19 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       agentId: 'claude-code',
       scope: { level: 'read', web: false },
     })
+    // Its session tells of itself as it starts, which must not count as taken from the Bot (#13697).
+    await manager.onLocalSessionUpdate({
+      sessionId: 'sess-default-ok',
+      status: 'running',
+      permissionCount: 0,
+      origin: 'routine',
+    })
+    expect((await manager.workOf(bot.id))[0]?.archivedAt).toBeNull()
     await manager.onLocalSessionUpdate({
       sessionId: 'sess-default-ok',
       status: 'ready',
       permissionCount: 0,
+      origin: 'routine',
       lastTurnEndedAt: (clock += 1000),
       lastTurnReason: 'end_turn',
     })
@@ -3161,6 +3170,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       sessionId: 'sess-onerror-ok',
       status: 'ready',
       permissionCount: 0,
+      origin: 'routine',
       lastTurnEndedAt: (clock += 1000),
       lastTurnReason: 'end_turn',
     })
@@ -3186,6 +3196,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       sessionId: 'sess-onerror-fail',
       status: 'failed',
       permissionCount: 0,
+      origin: 'routine',
       error: 'Database unreachable',
       lastTurnEndedAt: (clock += 1000),
       lastTurnReason: null,
@@ -3215,6 +3226,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       sessionId: 'sess-never-ok',
       status: 'ready',
       permissionCount: 0,
+      origin: 'routine',
       lastTurnEndedAt: (clock += 1000),
       lastTurnReason: 'end_turn',
     })
@@ -3231,6 +3243,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       sessionId: 'sess-never-fail',
       status: 'failed',
       permissionCount: 0,
+      origin: 'routine',
       error: 'Silent job timeout',
       lastTurnEndedAt: (clock += 1000),
       lastTurnReason: null,
@@ -3327,6 +3340,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
         sessionId: 'sess-b1',
         status: 'ready',
         permissionCount: 0,
+        origin: 'routine',
         lastTurnEndedAt: (clock += 1000),
         lastTurnReason: 'end_turn',
       })
@@ -3334,6 +3348,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
         sessionId: 'sess-b2',
         status: 'ready',
         permissionCount: 0,
+        origin: 'routine',
         lastTurnEndedAt: (clock += 1000),
         lastTurnReason: 'end_turn',
       })
@@ -3341,6 +3356,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
         sessionId: 'sess-b3',
         status: 'failed',
         permissionCount: 0,
+        origin: 'routine',
         error: 'API 503',
         lastTurnEndedAt: (clock += 1000),
         lastTurnReason: null,
@@ -3349,6 +3365,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
         sessionId: 'sess-b4',
         status: 'ready',
         permissionCount: 0,
+        origin: 'routine',
         lastTurnEndedAt: (clock += 1000),
         lastTurnReason: 'end_turn',
       })
@@ -3356,6 +3373,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
         sessionId: regularWork.sessionId!,
         status: 'ready',
         permissionCount: 0,
+        origin: 'routine',
         lastTurnEndedAt: (clock += 1000),
         lastTurnReason: 'end_turn',
       })
@@ -3388,6 +3406,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
         sessionId: 'sess-dyn',
         status: 'ready',
         permissionCount: 0,
+        origin: 'routine',
         lastTurnEndedAt: (clock += 1000),
         lastTurnReason: 'end_turn',
       })
@@ -3503,6 +3522,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       sessionId: 'sess-perm-1',
       status: 'ready',
       permissionCount: 0,
+      origin: 'routine',
       lastTurnEndedAt: (clock += 1000),
       lastTurnReason: 'end_turn',
     })
@@ -4577,5 +4597,258 @@ describe('BotManager remote work permission answer race (#8140)', () => {
       data: { sessionId: ws7, requestId: 'perm-bot-answer-1' },
     })
     expect(settledCards.filter((c) => c.requestId === 'perm-bot-answer-1')).toEqual([])
+  })
+})
+
+describe('Global bots.maxConcurrent wake-ups and overshoot guard', () => {
+  let tmpDir: string
+  let manager: BotManager
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-global-cap-'))
+  })
+
+  afterEach(async () => {
+    await manager?.dispose()
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('wakes queued work on other Bots when one Bot finishes or global maxConcurrent rises without overshooting', async () => {
+    let globalMax: number | null = 1
+    let seq = 0
+    let activeCreates = 0
+    let maxConcurrentSeen = 0
+    const runningSessions = new Set<string>()
+    const pendingCreates: Array<() => void> = []
+
+    const bridge: BotSessionBridge = {
+      createMainSession: vi.fn(async () => ({ sessionId: `main-${++seq}` })),
+      createWorkSession: vi.fn(async () => {
+        activeCreates++
+        maxConcurrentSeen = Math.max(maxConcurrentSeen, runningSessions.size + activeCreates)
+        await new Promise<void>((resolve) => {
+          pendingCreates.push(resolve)
+        })
+        activeCreates--
+        const sessionId = `work-${++seq}`
+        runningSessions.add(sessionId)
+        maxConcurrentSeen = Math.max(maxConcurrentSeen, runningSessions.size + activeCreates)
+        return { sessionId, branch: null }
+      }),
+      sendMessage: vi.fn(async () => {}),
+      readLatestReply: vi.fn(async () => 'done'),
+      archiveSession: vi.fn(async () => {}),
+      deleteSession: vi.fn(async () => {}),
+      countBotWorkSessions: () => runningSessions.size,
+      workState: (sid) =>
+        runningSessions.has(sid)
+          ? {
+              status: 'running',
+              permissionCount: 0,
+              error: null,
+              lastTurnEndedAt: null,
+              workPending: true,
+            }
+          : null,
+      isSessionRunning: (sid) => runningSessions.has(sid),
+      upsertReceiptJob: vi.fn(),
+      upsertRequestCard: vi.fn(async () => {}),
+      addBotWorkRequestEntry: vi.fn(async () => `ask-${++seq}`),
+      addHandoffEntry: vi.fn(() => `handoff-${++seq}`),
+      updateHandoffEntry: vi.fn(),
+      addBotEvent: vi.fn(),
+    }
+
+    const flushCreates = async () => {
+      await new Promise((r) => setTimeout(r, 15))
+      while (pendingCreates.length > 0) {
+        pendingCreates.shift()!()
+        await new Promise((r) => setTimeout(r, 10))
+      }
+    }
+
+    let now = 1_000
+    manager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'Test Mac',
+      settings: () => ({
+        ...makeHostSettings(),
+        bots: { maxConcurrent: globalMax, allowAgentHandoff: true },
+      }),
+      projects: () => [],
+      agents: () => [],
+      sessions: bridge,
+      now: () => (now += 10),
+      emit: () => {},
+      log: () => {},
+      reportDebounceMs: 5,
+    })
+    await manager.load()
+
+    const botA = await manager.create({ name: 'Bot A', handle: 'bota', agentId: 'claude-code' })
+    const botB = await manager.create({ name: 'Bot B', handle: 'botb', agentId: 'claude-code' })
+    const botC = await manager.create({ name: 'Bot C', handle: 'botc', agentId: 'claude-code' })
+    await manager.update(botA.id, { limits: { maxConcurrent: null, maxDaily: null } })
+    await manager.update(botB.id, { limits: { maxConcurrent: null, maxDaily: null } })
+    await manager.update(botC.id, { limits: { maxConcurrent: null, maxDaily: null } })
+
+    const pA = manager.dispatch({
+      botId: botA.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+      title: 'A1',
+      prompt: 'A1',
+    })
+    await vi.waitFor(() => expect(pendingCreates.length).toBe(1))
+    await flushCreates()
+    const reqA = await pA
+    expect(reqA.status).toBe('running')
+
+    // Queue work on Bot B (older) and Bot C (newer) under globalMax = 1.
+    const reqB = await manager.dispatch({
+      botId: botB.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+      title: 'B1',
+      prompt: 'B1',
+    })
+    const reqC = await manager.dispatch({
+      botId: botC.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+      title: 'C1',
+      prompt: 'C1',
+    })
+    expect(reqB.status).toBe('queued')
+    expect(reqC.status).toBe('queued')
+
+    // 1. Finishing Bot A's work must wake Bot B (oldest queued) and MUST NOT wake Bot C (cap = 1).
+    runningSessions.delete(reqA.sessionId!)
+    await manager.onLocalSessionUpdate({
+      sessionId: reqA.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: now,
+      lastTurnReason: 'end_turn',
+    })
+    await vi.waitFor(() => expect(pendingCreates.length).toBe(1))
+    expect(maxConcurrentSeen).toBe(1)
+    await flushCreates()
+    await vi.waitFor(async () => {
+      const bWork = (await manager.workOf(botB.id)).find((r) => r.id === reqB.id)
+      const cWork = (await manager.workOf(botC.id)).find((r) => r.id === reqC.id)
+      expect(bWork?.status).toBe('running')
+      expect(cWork?.status).toBe('queued')
+    })
+    expect(maxConcurrentSeen).toBe(1)
+
+    // 2. Raising global maxConcurrent from 1 -> 2 must wake Bot C immediately (and stay <= 2).
+    const reqD = await manager.dispatch({
+      botId: botA.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+      title: 'A2',
+      prompt: 'A2',
+    })
+    expect(reqD.status).toBe('queued')
+
+    globalMax = 2
+    manager.concurrencyLimitChanged()
+    await vi.waitFor(() => expect(pendingCreates.length).toBe(1))
+    expect(maxConcurrentSeen).toBe(2)
+    await flushCreates()
+    await vi.waitFor(async () => {
+      const cWork = (await manager.workOf(botC.id)).find((r) => r.id === reqC.id)
+      const dWork = (await manager.workOf(botA.id)).find((r) => r.id === reqD.id)
+      expect(cWork?.status).toBe('running')
+      expect(dWork?.status).toBe('queued')
+    })
+    expect(maxConcurrentSeen).toBe(2)
+
+    // 3. Clearing global maxConcurrent to null wakes remaining queued work.
+    globalMax = null
+    manager.concurrencyLimitChanged()
+    await vi.waitFor(() => expect(pendingCreates.length).toBe(1))
+    await flushCreates()
+    await vi.waitFor(async () => {
+      const dWork = (await manager.workOf(botA.id)).find((r) => r.id === reqD.id)
+      expect(dWork?.status).toBe('running')
+    })
+
+    // 4. Completing a routine run on Bot A wakes queued work on Bot B under globalMax = 1.
+    for (const req of [
+      ...(await manager.workOf(botA.id)),
+      ...(await manager.workOf(botB.id)),
+      ...(await manager.workOf(botC.id)),
+    ]) {
+      if (req.status === 'running' && req.sessionId) {
+        runningSessions.delete(req.sessionId)
+        await manager.onLocalSessionUpdate({
+          sessionId: req.sessionId,
+          status: 'ready',
+          permissionCount: 0,
+          lastTurnEndedAt: now,
+          lastTurnReason: 'end_turn',
+        })
+      }
+    }
+    globalMax = 1
+    maxConcurrentSeen = 0
+    const routine = {
+      id: 'rt-1',
+      name: 'Nightly',
+      prompt: 'check',
+      agentId: 'claude-code',
+      options: [],
+      projectPath: '',
+      schedule: { kind: 'interval', minutes: 60 },
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    } as unknown as Routine
+    const run = {
+      id: 'run-1',
+      routineId: routine.id,
+      status: 'running',
+      startedAt: now,
+      endedAt: null,
+      sessionId: 'routine-sess-1',
+    } as unknown as RoutineRun
+    await manager.recordRoutineRun({
+      botId: botA.id,
+      routine,
+      run,
+      sessionId: 'routine-sess-1',
+      agentId: 'claude-code',
+      projectPath: '',
+      scope: { level: 'read', web: false },
+      workspace: true,
+    })
+    const reqB2 = await manager.dispatch({
+      botId: botB.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+      title: 'B2 after routine',
+      prompt: 'B2',
+    })
+    expect(reqB2.status).toBe('queued')
+    await manager.notifyRoutineRunEnded(botA.id, routine, {
+      ...run,
+      status: 'succeeded',
+      endedAt: now,
+      output: 'ok',
+    })
+    await vi.waitFor(() => expect(pendingCreates.length).toBe(1))
+    await flushCreates()
+    await vi.waitFor(async () => {
+      const b2Work = (await manager.workOf(botB.id)).find((r) => r.id === reqB2.id)
+      expect(b2Work?.status).toBe('running')
+    })
   })
 })

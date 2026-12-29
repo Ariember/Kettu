@@ -540,7 +540,7 @@ describe('Indexer streaming deferral and crash recovery', () => {
       await indexer.rebuild(['bot-work-1', 'bot-work-2'])
       expect(
         indexer
-          .current()
+          .current()!
           .find(queryWords('COMMON_EXCLUSION_TOKEN'))
           .map((c) => c.sessionId),
       ).toEqual(['user-keep'])
@@ -551,7 +551,7 @@ describe('Indexer streaming deferral and crash recovery', () => {
       await afterInclude
       expect(
         indexer
-          .current()
+          .current()!
           .find(queryWords('LATE_EXCLUDED_WRITE_TOKEN'))
           .map((c) => c.sessionId),
       ).toEqual(['bot-work-1'])
@@ -719,7 +719,7 @@ describe('Indexer streaming deferral and crash recovery', () => {
       await initialIdle
 
       const assertIndexedHits = () => {
-        const current = indexer.current()
+        const current = indexer.current()!
         expect(
           current.find(queryWords('REINDEX_AUDIO_TOKEN')).map((c) => [c.sessionId, c.pos]),
         ).toEqual([['s-media-idx', 0]])
@@ -752,8 +752,8 @@ describe('Indexer streaming deferral and crash recovery', () => {
 
       // 3) Excluded session is absent from search-*.db, so IndexReads.findIn() falls back to
       // IndexReads.findInThreadDb() -> ThreadDb.messagesIn().
-      expect(indexer.current().mark('s-media-excluded')).toBeNull()
-      expect(indexer.current().find(queryWords('FALLBACK_AUDIO_TOKEN'))).toEqual([])
+      expect(indexer.current()!.mark('s-media-excluded')).toBeNull()
+      expect(indexer.current()!.find(queryWords('FALLBACK_AUDIO_TOKEN'))).toEqual([])
       expect(
         reads.findIn('s-media-excluded', queryWords('FALLBACK_AUDIO_TOKEN'), 10).matches,
       ).toEqual([{ pos: 0, entryId: 'FALLBACK-u-audio', role: 'user', occurrences: 1 }])

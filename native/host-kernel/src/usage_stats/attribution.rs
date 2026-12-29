@@ -239,6 +239,7 @@ pub struct NativeProjectUsage {
     pub cache_read: f64,
     pub cache_write: f64,
     pub requests: f64,
+    pub unknown_requests: Option<f64>,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -255,6 +256,8 @@ pub fn usage_merge_projects(rows: Vec<NativeProjectUsage>) -> Vec<NativeProjectU
         if let Some(&idx) = index.get(&key) {
             let known = &mut merged[idx];
             known.requests += row.requests;
+            known.unknown_requests =
+                Some(known.unknown_requests.unwrap_or(0.0) + row.unknown_requests.unwrap_or(0.0));
             known.turns += row.turns;
             known.cost = match (known.cost, row.cost) {
                 (None, None) => None,
@@ -287,6 +290,7 @@ pub struct NativeAgentTokenParts {
     pub cache_read: f64,
     pub cache_write: f64,
     pub requests: f64,
+    pub unknown_requests: Option<f64>,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -299,6 +303,7 @@ pub struct NativeUsageTotal {
     pub total: f64,
     pub by_agent: HashMap<String, f64>,
     pub requests: f64,
+    pub unknown_requests: Option<f64>,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -310,6 +315,7 @@ pub fn usage_aggregate_totals(rows: Vec<NativeAgentTokenParts>) -> NativeUsageTo
     let mut by_agent: HashMap<String, f64> = HashMap::new();
     let mut total = 0.0;
     let mut requests = 0.0;
+    let mut unknown_requests = 0.0;
     let mut turns = 0.0;
     let mut cost: Option<f64> = None;
     let mut unpriced_tokens = 0.0;
@@ -320,6 +326,7 @@ pub fn usage_aggregate_totals(rows: Vec<NativeAgentTokenParts>) -> NativeUsageTo
         *by_agent.entry(row.agent_id).or_insert(0.0) += tokens;
         total += tokens;
         requests += row.requests;
+        unknown_requests += row.unknown_requests.unwrap_or(0.0);
         turns += row.turns;
         unpriced_tokens += row.unpriced_tokens;
         cache_saved += row.cache_saved;
@@ -332,6 +339,7 @@ pub fn usage_aggregate_totals(rows: Vec<NativeAgentTokenParts>) -> NativeUsageTo
         total,
         by_agent,
         requests,
+        unknown_requests: Some(unknown_requests),
         turns,
         cost,
         unpriced_tokens,

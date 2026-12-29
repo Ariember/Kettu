@@ -58,7 +58,14 @@ function materialize(
   }
   const { hunks, oldLineCount, newLineCount } = JSON.parse(result) as Edit
   const fields = hunks.length === 1 ? hunks[0]! : { oldText: '', newText: '', hunks }
-  return { type: 'diff', path: item.path, ...fields, oldLineCount, newLineCount }
+  return {
+    type: 'diff',
+    path: item.path,
+    ...(item.oldEol ? { oldEol: item.oldEol } : {}),
+    ...fields,
+    oldLineCount,
+    newLineCount,
+  }
 }
 
 export function compactHostDiff(

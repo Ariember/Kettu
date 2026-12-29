@@ -1,12 +1,11 @@
-//! Upstream-aligned Edit Project modal dialog (`edit-project.tsx` + `edit-project-mcp.tsx`).
-//!
-//! Covers display name, custom icon, primary + discovered + added (`addedFolders`) +
-//! ignored repositories, `.code-workspace` suggested folders, per-project MCP controls
-//! (live managed server toggles + read-only `.mcp.json` declared servers + `projectConfig.allow`),
-//! worktree settings link, and project removal trigger.
+//! Project settings pages share a single draft for identity, folders and repository selection.
+//! Skills and MCP switches are saved immediately through project-scoped host requests.
 // Modal renderers are wired by `shell.rs` on the coordinator thread.
 #![allow(dead_code)]
 
+use crate::worktrees_live::settings::{
+    SettingsOwner, SettingsState, workspace_field, worktree_fields,
+};
 use std::collections::HashSet;
 
 use gpui::{
@@ -41,6 +40,14 @@ use crate::{
         render_project_icon_mark,
     },
 };
+
+mod folders;
+mod pages;
+mod skills;
+
+use folders::FolderPicker;
+use pages::ProjectPage;
+pub(crate) use skills::ProjectSkills;
 
 #[derive(Default)]
 pub(crate) struct EditProjectMcpState {
@@ -131,6 +138,10 @@ pub(crate) struct EditProjectDialogState {
     pub baseline: ProjectEditBaseline,
     pub name_input: Entity<InputState>,
     pub path_input: Entity<InputState>,
+    page: ProjectPage,
+    picker: FolderPicker,
+    pub skills: ProjectSkills,
+    pub worktrees: Option<SettingsState>,
     _subs: Vec<Subscription>,
     pub icon: Option<ProjectIcon>,
     pub icon_picker_open: bool,
@@ -168,6 +179,15 @@ impl Workbench {
     }
 
     pub(crate) fn close_edit_project_dialog(&mut self, cx: &mut Context<Self>) {
+        if self
+            .sidebar
+            .projects
+            .edit_dialog
+            .as_ref()
+            .is_some_and(|d| d.saving)
+        {
+            return;
+        }
         if self.sidebar.projects.edit_dialog.take().is_some() {
             cx.notify();
         }
@@ -187,6 +207,7 @@ impl Workbench {
             return;
         };
         let path = project.path.clone();
+        let supports_worktrees = project.has_git_repository() && !project.is_folder_missing(&path);
         let meta = self.sidebar.projects.meta.by_path.get(&path);
         let current_name = meta
             .map(|m| m.name.clone())
@@ -219,6 +240,8 @@ impl Workbench {
             .theme
             .tr("Absolute path to a folder…", "输入文件夹的绝对路径…");
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(path_ph));
+        let (picker, picker_sub) = self.new_project_folder_picker(window, cx);
+        let (skills, skills_sub) = self.new_project_skills_page(window, cx);
 
         let name_sub = cx.subscribe_in(
             &name_input,
@@ -272,7 +295,15 @@ impl Workbench {
             },
             name_input,
             path_input,
-            _subs: vec![name_sub, path_sub],
+            page: ProjectPage::General,
+            picker,
+            skills,
+            worktrees: supports_worktrees.then(|| {
+                let mut state = SettingsState::default();
+                state.reset_for(path.clone());
+                state
+            }),
+            _subs: vec![name_sub, path_sub, picker_sub, skills_sub],
             icon,
             icon_picker_open: false,
             selected_color,
@@ -293,19 +324,22 @@ impl Workbench {
             self.load_live_projects_meta(cx);
         }
         self.load_live_project_mcp(&path, cx);
+        self.load_live_project_skills(&path, cx);
+        if supports_worktrees {
+            self.request_dialog_worktrees(&path, None, cx);
+        }
         cx.notify();
     }
 
     fn append_edit_project_folder(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
-        let all_projects = self
-            .live
-            .as_ref()
-            .map_or(&[][..], |live| live.projects.as_slice());
         let t = self.theme;
         let Some(dialog) = &mut self.sidebar.projects.edit_dialog else {
             return false;
         };
-        match validate_additional_folder(raw, &dialog.path, &dialog.folders, all_projects) {
+        if dialog.saving {
+            return false;
+        }
+        match validate_additional_folder(raw, &dialog.folders) {
             Ok(valid) => {
                 dialog.folders.push(valid);
                 dialog.folder_error = None;
@@ -397,6 +431,17 @@ impl Workbench {
     }
 
     pub(crate) fn submit_edit_project_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = &self.sidebar.projects.edit_dialog
+            && !d.saving
+            && let Some(state) = &d.worktrees
+        {
+            let changes = state.changes(cx);
+            if !changes.is_empty() {
+                let path = d.path.clone();
+                self.request_dialog_worktrees(&path, Some(changes), cx);
+                return;
+            }
+        }
         let Some((path, patch)) = self.sidebar.projects.edit_dialog.as_ref().and_then(|d| {
             if d.saving {
                 return None;
@@ -430,7 +475,7 @@ impl Workbench {
     /// Renders the centered Edit Project modal overlay. Wire in `shell.rs` alongside other
     /// modal dialogs (e.g., `render_session_delete_dialog`, `render_remote_folder_picker`).
     pub(crate) fn render_edit_project_dialog(
-        &self,
+        &mut self,
         w: f32,
         h: f32,
         window: &mut Window,
@@ -439,18 +484,24 @@ impl Workbench {
         if let Some(dialog) = self.render_folder_change_dialog(w, h, window, cx) {
             return Some(dialog);
         }
+        if let Some(d) = &mut self.sidebar.projects.edit_dialog
+            && let Some(state) = &mut d.worktrees
+            && state.loaded.is_some()
+        {
+            state.sync_inputs(window, cx);
+        }
         let dialog = self.sidebar.projects.edit_dialog.as_ref()?;
         let live = self.live.as_ref()?;
         let project = live.project(&dialog.path)?;
         let t = self.theme;
-        let card_w = (w - 32.).clamp(340., 560.);
-        let max_body_h = (h - 170.).clamp(220., 560.);
+        let card_w = (w - 32.).clamp(260., 790. * t.ui_scale());
+        let card_h = (h - 32.).clamp(180., 530. * t.ui_scale());
+        let compact = card_w < 645. * t.ui_scale();
         let saving = dialog.saving;
         let rescanning = dialog.rescanning;
         let default_name = path_basename(&dialog.path).to_owned();
         let path_for_rescan = dialog.path.clone();
         let path_for_remove = dialog.path.clone();
-        let path_for_worktrees = dialog.path.clone();
         let primary_missing = project.is_folder_missing(&dialog.path);
         let primary_git = project.has_git_repository();
         let discovered =
@@ -461,267 +512,153 @@ impl Workbench {
             .filter(|f| !same_project_path(f, &dialog.path))
             .cloned()
             .collect();
-        let suggestions = available_suggested_folders(
-            &dialog.path,
-            &project.suggested_folders,
-            &dialog.folders,
-            &live.projects,
-        );
+        let pages =
+            ProjectPage::available(dialog.worktrees.is_some() && primary_git && !primary_missing);
+        let page = dialog.page.or_general(pages);
+        let folder_count = dialog.folders.len() + discovered.len();
+        let navigation = self.project_settings_navigation(dialog, pages, folder_count, compact, cx);
         let name_input = dialog.name_input.clone();
         let path_input = dialog.path_input.clone();
         let typing_path = dialog.typing_path;
         let cached_icon_img = self.sidebar.projects.meta.icon_images.get(&dialog.path);
 
         let mut body = col()
-            .id("edit-project-body")
+            .id(("edit-project-body", page as usize))
             .w_full()
-            .max_h(px(max_body_h))
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .px(px(18.))
             .py(px(12.))
             .gap(px(14.));
 
-        // 1. Project name + icon picker row
-        let icon_btn_el = row()
-            .id("edit-proj-icon-btn")
-            .role(Role::Button)
-            .aria_label(t.tr("Choose project icon", "选择项目图标"))
-            .size(px(34.))
-            .justify_center()
-            .flex_shrink_0()
-            .rounded(px(8.))
-            .bg(t.c("bg-subtle"))
-            .border_1()
-            .border_color(if dialog.icon_picker_open {
-                t.c("control-on")
+        if page == ProjectPage::General {
+            let icon_btn_el = row()
+                .id("edit-proj-icon-btn")
+                .role(Role::Button)
+                .aria_label(t.tr("Choose project icon", "选择项目图标"))
+                .size(px(34.))
+                .justify_center()
+                .flex_shrink_0()
+                .rounded(px(8.))
+                .bg(t.c("bg-subtle"))
+                .border_1()
+                .border_color(if dialog.icon_picker_open {
+                    t.c("control-on")
+                } else {
+                    t.c("border-default")
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .when(!saving, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = &mut this.sidebar.projects.edit_dialog {
+                            d.icon_picker_open = !d.icon_picker_open;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(render_project_icon_mark(
+                    dialog.icon.as_ref(),
+                    cached_icon_img,
+                    primary_git,
+                    16.,
+                    t.c("project-folder-body"),
+                    t,
+                ));
+
+            let name_hint = if t.zh {
+                format!("留空则使用文件夹名（{default_name}）。")
             } else {
-                t.c("border-default")
-            })
-            .cursor_pointer()
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .when(!saving, |el| {
-                el.on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(d) = &mut this.sidebar.projects.edit_dialog {
-                        d.icon_picker_open = !d.icon_picker_open;
-                        cx.notify();
-                    }
-                }))
-            })
-            .child(render_project_icon_mark(
-                dialog.icon.as_ref(),
-                cached_icon_img,
-                primary_git,
-                16.,
-                t.c("project-folder-body"),
-                t,
-            ));
+                format!("Leave blank to use the folder name ({default_name}).")
+            };
 
-        let name_hint = if t.zh {
-            format!("留空则使用文件夹名（{default_name}）。")
-        } else {
-            format!("Leave blank to use the folder name ({default_name}).")
-        };
-
-        let mut name_section = col()
-            .w_full()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(text_medium(t.tr("Project name", "项目名称")))
-                    .text_color(t.c("shell-ink"))
-                    .child(t.tr("Project name", "项目名称")),
-            )
-            .child(
-                row().w_full().gap(px(8.)).child(icon_btn_el).child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(34.))
-                        .px(px(8.))
-                        .rounded(px(8.))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .child(
-                            Input::new(&name_input)
-                                .id("edit-proj-name-input")
-                                .aria_label(t.tr("Project name", "项目名称"))
-                                .appearance(false)
-                                .h(px(26.)),
-                        ),
-                ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.c("shell-muted"))
-                    .child(name_hint),
-            );
-
-        if dialog.icon_picker_open {
-            name_section = name_section.child(self.render_edit_project_icon_strip(dialog, cx));
-        }
-        body = body.child(name_section);
-
-        // 2. Source folders & repositories section
-        let mut folders_card = col()
-            .w_full()
-            .rounded(px(10.))
-            .bg(t.c("bg-surface"))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .overflow_hidden();
-
-        // 2a. Primary folder row
-        let primary_subtitle = if !primary_git {
-            format!("{} · {}", dialog.path, t.tr("Plain folder", "普通文件夹"))
-        } else {
-            dialog.path.clone()
-        };
-        folders_card = folders_card.child(
-            row()
+            let mut name_section = col()
                 .w_full()
-                .px(px(12.))
-                .py(px(9.))
-                .gap(px(10.))
-                .child(icon(
-                    if primary_git {
-                        "GitBranchIcon"
-                    } else {
-                        "Folder01Icon"
-                    },
-                    15.,
-                    t.c("shell-muted"),
-                ))
+                .gap(px(6.))
                 .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(text_medium(&default_name))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(default_name.clone()),
-                                )
-                                .child(status_pill(t, t.tr("Primary", "主目录"), PillTone::Neutral))
-                                .when(primary_missing, |el| {
-                                    el.child(status_pill(
-                                        t,
-                                        t.tr("Missing", "目录不存在"),
-                                        PillTone::Bad,
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(primary_subtitle),
-                        ),
-                ),
-        );
-
-        // 2b. Discovered child repositories
-        for (idx, item) in discovered.into_iter().enumerate() {
-            let rel_for_ignore = item.relative_path.clone();
-            folders_card = folders_card.child(
-                row()
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(10.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .child(icon("GitBranchIcon", 14., t.c("shell-muted")))
-                    .child(
-                        col()
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(text_medium(t.tr("Project name", "项目名称")))
+                        .text_color(t.c("shell-ink"))
+                        .child(t.tr("Project name", "项目名称")),
+                )
+                .child(
+                    row().w_full().gap(px(8.)).child(icon_btn_el).child(
+                        row()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.))
+                            .h(px(34.))
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .bg(t.c("bg-surface"))
+                            .border_1()
+                            .border_color(t.c("border-default"))
                             .child(
-                                row()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .font_weight(text_medium(&item.repo.name))
-                                            .text_color(t.c("shell-ink"))
-                                            .child(item.repo.name),
-                                    )
-                                    .child(status_pill(
-                                        t,
-                                        t.tr("Discovered", "自动发现"),
-                                        PillTone::Ok,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(item.relative_path),
+                                Input::new(&name_input)
+                                    .id("edit-proj-name-input")
+                                    .aria_label(t.tr("Project name", "项目名称"))
+                                    .appearance(false)
+                                    .h(px(26.)),
                             ),
-                    )
-                    .child(
-                        button_base(
-                            ("edit-proj-ignore", idx),
-                            t.tr("Ignore", "忽略"),
-                            None,
-                            BtnVariant::Secondary,
-                            BtnSize::Xs,
-                            t,
-                        )
-                        .when(!saving, |btn| {
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(d) = &mut this.sidebar.projects.edit_dialog {
-                                    d.ignored = ignore_repository_path(
-                                        &d.ignored,
-                                        &rel_for_ignore,
-                                        &d.path,
-                                    );
-                                    d.submit_error = None;
-                                    cx.notify();
-                                }
-                            }))
-                        }),
                     ),
-            );
-        }
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("shell-muted"))
+                        .child(name_hint),
+                );
 
-        // 2c. Added secondary folders (`addedFolders`)
-        for (idx, folder) in added_folders.into_iter().enumerate() {
-            let label = path_basename(&folder).to_owned();
-            let missing = project.is_folder_missing(&folder);
-            let is_git = project
-                .repositories
-                .iter()
-                .any(|r| same_project_path(&r.path, &folder) && r.git);
-            let compact = compact_display_path(&folder);
-            let target_remove = folder.clone();
+            if dialog.icon_picker_open {
+                name_section = name_section.child(self.render_edit_project_icon_strip(dialog, cx));
+            }
+            body = body.child(name_section);
+            if let Some(state) = dialog
+                .worktrees
+                .as_ref()
+                .filter(|s| s.loaded.is_some() && pages.contains(&ProjectPage::Worktrees))
+            {
+                body = body.child(workspace_field(
+                    state,
+                    SettingsOwner::ProjectDialog,
+                    saving || !self.services_ready(),
+                    t,
+                    cx,
+                ));
+            }
+            body = body.child(self.project_settings_summary(dialog, pages, folder_count, cx));
+        }
+        if page == ProjectPage::Folders {
+            let suggestions =
+                available_suggested_folders(&project.suggested_folders, &dialog.folders);
+            let mut folders_card = col()
+                .w_full()
+                .rounded(px(10.))
+                .bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .overflow_hidden();
+
+            // 2a. Primary folder row
+            let primary_subtitle = if !primary_git {
+                format!("{} · {}", dialog.path, t.tr("Plain folder", "普通文件夹"))
+            } else {
+                dialog.path.clone()
+            };
             folders_card = folders_card.child(
                 row()
                     .w_full()
                     .px(px(12.))
-                    .py(px(8.))
+                    .py(px(9.))
                     .gap(px(10.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
                     .child(icon(
-                        if is_git {
+                        if primary_git {
                             "GitBranchIcon"
                         } else {
                             "Folder01Icon"
                         },
-                        14.,
+                        15.,
                         t.c("shell-muted"),
                     ))
                     .child(
@@ -736,12 +673,16 @@ impl Workbench {
                                         div()
                                             .truncate()
                                             .text_size(px(12.5))
-                                            .font_weight(text_medium(&label))
+                                            .font_weight(text_medium(&default_name))
                                             .text_color(t.c("shell-ink"))
-                                            .child(label),
+                                            .child(default_name.clone()),
                                     )
-                                    .child(status_pill(t, t.tr("Added", "已添加"), PillTone::Warn))
-                                    .when(missing, |el| {
+                                    .child(status_pill(
+                                        t,
+                                        t.tr("Primary", "主目录"),
+                                        PillTone::Neutral,
+                                    ))
+                                    .when(primary_missing, |el| {
                                         el.child(status_pill(
                                             t,
                                             t.tr("Missing", "目录不存在"),
@@ -754,231 +695,395 @@ impl Workbench {
                                     .truncate()
                                     .text_size(px(11.5))
                                     .text_color(t.c("shell-muted"))
-                                    .child(compact),
+                                    .child(primary_subtitle),
                             ),
-                    )
-                    .child(
-                        row()
-                            .id(("edit-proj-rm-folder", idx))
-                            .role(Role::Button)
-                            .aria_label(t.tr("Remove folder", "移除目录"))
-                            .size(px(24.))
-                            .justify_center()
-                            .flex_shrink_0()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.c("bg-hover")))
+                    ),
+            );
+
+            // 2b. Discovered child repositories
+            for (idx, item) in discovered.into_iter().enumerate() {
+                let rel_for_ignore = item.relative_path.clone();
+                folders_card = folders_card.child(
+                    row()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(10.))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(icon("GitBranchIcon", 14., t.c("shell-muted")))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_weight(text_medium(&item.repo.name))
+                                                .text_color(t.c("shell-ink"))
+                                                .child(item.repo.name),
+                                        )
+                                        .child(status_pill(
+                                            t,
+                                            t.tr("Discovered", "自动发现"),
+                                            PillTone::Ok,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("shell-muted"))
+                                        .child(item.relative_path),
+                                ),
+                        )
+                        .child(
+                            button_base(
+                                ("edit-proj-ignore", idx),
+                                t.tr("Ignore", "忽略"),
+                                None,
+                                BtnVariant::Secondary,
+                                BtnSize::Xs,
+                                t,
+                            )
                             .when(!saving, |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(d) = &mut this.sidebar.projects.edit_dialog {
-                                        d.folders = remove_secondary_folder(
-                                            &d.folders,
+                                        d.ignored = ignore_repository_path(
+                                            &d.ignored,
+                                            &rel_for_ignore,
                                             &d.path,
-                                            &target_remove,
                                         );
-                                        d.folder_error = None;
                                         d.submit_error = None;
                                         cx.notify();
                                     }
                                 }))
-                            })
-                            .child(icon("Cancel01Icon", 13., t.c("shell-muted"))),
-                    ),
-            );
-        }
+                            }),
+                        ),
+                );
+            }
 
-        // 2d. Ignored repositories
-        for (idx, rel) in dialog.ignored.iter().enumerate() {
-            let label = path_basename(rel).to_owned();
-            let rel_for_restore = rel.clone();
-            folders_card = folders_card.child(
+            // 2c. Added secondary folders (`addedFolders`)
+            for (idx, folder) in added_folders.into_iter().enumerate() {
+                let label = path_basename(&folder).to_owned();
+                let missing = project.is_folder_missing(&folder);
+                let shared_with = live
+                    .projects
+                    .iter()
+                    .find(|other| same_project_path(&other.path, &folder))
+                    .or_else(|| {
+                        live.projects.iter().find(|other| {
+                            !same_project_path(&dialog.path, &other.path)
+                                && other
+                                    .folders
+                                    .iter()
+                                    .any(|path| same_project_path(path, &folder))
+                        })
+                    });
+                let is_git = project
+                    .repositories
+                    .iter()
+                    .any(|r| same_project_path(&r.path, &folder) && r.git);
+                let compact = compact_display_path(&folder);
+                let target_remove = folder.clone();
+                folders_card = folders_card.child(
+                    row()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(10.))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(icon(
+                            if is_git {
+                                "GitBranchIcon"
+                            } else {
+                                "Folder01Icon"
+                            },
+                            14.,
+                            t.c("shell-muted"),
+                        ))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_weight(text_medium(&label))
+                                                .text_color(t.c("shell-ink"))
+                                                .child(label),
+                                        )
+                                        .when_some(shared_with, |el, other| {
+                                            let hint = if t.zh {
+                                                format!("同属 {}", other.name)
+                                            } else {
+                                                format!("Shared with {}", other.name)
+                                            };
+                                            el.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(t.c("shell-muted"))
+                                                    .child(hint),
+                                            )
+                                        })
+                                        .when(shared_with.is_none(), |el| {
+                                            el.child(status_pill(
+                                                t,
+                                                t.tr("Added", "已添加"),
+                                                PillTone::Warn,
+                                            ))
+                                        })
+                                        .when(missing, |el| {
+                                            el.child(status_pill(
+                                                t,
+                                                t.tr("Missing", "目录不存在"),
+                                                PillTone::Bad,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("shell-muted"))
+                                        .child(compact),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .id(("edit-proj-rm-folder", idx))
+                                .role(Role::Button)
+                                .aria_label(t.tr("Remove folder", "移除目录"))
+                                .size(px(24.))
+                                .justify_center()
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .when(!saving, |btn| {
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(d) = &mut this.sidebar.projects.edit_dialog {
+                                            d.folders = remove_secondary_folder(
+                                                &d.folders,
+                                                &d.path,
+                                                &target_remove,
+                                            );
+                                            d.folder_error = None;
+                                            d.submit_error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                })
+                                .child(icon("Cancel01Icon", 13., t.c("shell-muted"))),
+                        ),
+                );
+            }
+
+            // 2d. Ignored repositories
+            for (idx, rel) in dialog.ignored.iter().enumerate() {
+                let label = path_basename(rel).to_owned();
+                let rel_for_restore = rel.clone();
+                folders_card = folders_card.child(
+                    row()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .gap(px(10.))
+                        .bg(t.c("bg-subtle"))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(icon("GitBranchIcon", 14., t.c("shell-faint")))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(t.c("shell-faint"))
+                                                .opacity(0.75)
+                                                .child(label),
+                                        )
+                                        .child(status_pill(
+                                            t,
+                                            t.tr("Ignored", "已忽略"),
+                                            PillTone::Neutral,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(t.c("shell-faint"))
+                                        .child(rel.clone()),
+                                ),
+                        )
+                        .child(
+                            button_base(
+                                ("edit-proj-restore", idx),
+                                t.tr("Restore", "恢复"),
+                                Some("Undo02Icon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Xs,
+                                t,
+                            )
+                            .when(!saving, |btn| {
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = &mut this.sidebar.projects.edit_dialog {
+                                        d.ignored = restore_repository_path(
+                                            &d.ignored,
+                                            &rel_for_restore,
+                                            &d.path,
+                                        );
+                                        d.submit_error = None;
+                                        cx.notify();
+                                    }
+                                }))
+                            }),
+                        ),
+                );
+            }
+
+            // 2e. Add folder / Enter path footer inside the folders card
+            let folder_footer = if typing_path {
+                let add_enabled = !saving && !path_input.read(cx).value().trim().is_empty();
                 row()
                     .w_full()
-                    .px(px(12.))
-                    .py(px(7.))
-                    .gap(px(10.))
-                    .bg(t.c("bg-subtle"))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .gap(px(6.))
                     .border_t_1()
                     .border_color(t.c("border-subtle"))
-                    .child(icon("GitBranchIcon", 14., t.c("shell-faint")))
                     .child(
-                        col()
+                        row()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(1.))
+                            .h(px(28.))
+                            .px(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(t.c("border-default"))
                             .child(
-                                row()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(t.c("shell-faint"))
-                                            .opacity(0.75)
-                                            .child(label),
-                                    )
-                                    .child(status_pill(
-                                        t,
-                                        t.tr("Ignored", "已忽略"),
-                                        PillTone::Neutral,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(t.c("shell-faint"))
-                                    .child(rel.clone()),
+                                Input::new(&path_input)
+                                    .id("edit-proj-path-input")
+                                    .aria_label(t.tr("Folder path", "文件夹路径"))
+                                    .appearance(false)
+                                    .h(px(22.)),
                             ),
                     )
                     .child(
                         button_base(
-                            ("edit-proj-restore", idx),
-                            t.tr("Restore", "恢复"),
-                            Some("Undo02Icon"),
-                            BtnVariant::Secondary,
+                            "edit-proj-path-add",
+                            t.tr("Add", "添加"),
+                            None,
+                            BtnVariant::Primary,
                             BtnSize::Xs,
                             t,
                         )
-                        .when(!saving, |btn| {
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                        .when(!add_enabled, |b| b.opacity(0.45))
+                        .when(add_enabled, |b| {
+                            b.on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_edit_project_typed_folder(window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        row()
+                            .id("edit-proj-path-cancel")
+                            .role(Role::Button)
+                            .aria_label(t.tr("Cancel", "取消"))
+                            .size(px(24.))
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(d) = &mut this.sidebar.projects.edit_dialog {
-                                    d.ignored = restore_repository_path(
-                                        &d.ignored,
-                                        &rel_for_restore,
-                                        &d.path,
-                                    );
-                                    d.submit_error = None;
+                                    d.typing_path = false;
+                                    d.folder_error = None;
+                                    let inp = d.path_input.clone();
+                                    inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
                                     cx.notify();
                                 }
                             }))
-                        }),
-                    ),
-            );
-        }
-
-        // 2e. Add folder / Enter path footer inside the folders card
-        let folder_footer = if typing_path {
-            let add_enabled = !saving && !path_input.read(cx).value().trim().is_empty();
-            row()
-                .w_full()
-                .px(px(10.))
-                .py(px(8.))
-                .gap(px(6.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(28.))
-                        .px(px(6.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .child(
-                            Input::new(&path_input)
-                                .id("edit-proj-path-input")
-                                .aria_label(t.tr("Folder path", "文件夹路径"))
-                                .appearance(false)
-                                .h(px(22.)),
-                        ),
-                )
-                .child(
-                    button_base(
-                        "edit-proj-path-add",
-                        t.tr("Add", "添加"),
-                        None,
-                        BtnVariant::Primary,
-                        BtnSize::Xs,
-                        t,
+                            .child(icon("Cancel01Icon", 13., t.c("shell-muted"))),
                     )
-                    .when(!add_enabled, |b| b.opacity(0.45))
-                    .when(add_enabled, |b| {
-                        b.on_click(cx.listener(|this, _, window, cx| {
-                            this.commit_edit_project_typed_folder(window, cx);
-                        }))
-                    }),
-                )
-                .child(
-                    row()
-                        .id("edit-proj-path-cancel")
-                        .role(Role::Button)
-                        .aria_label(t.tr("Cancel", "取消"))
-                        .size(px(24.))
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.c("bg-hover")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(d) = &mut this.sidebar.projects.edit_dialog {
-                                d.typing_path = false;
-                                d.folder_error = None;
-                                let inp = d.path_input.clone();
-                                inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                                cx.notify();
-                            }
-                        }))
-                        .child(icon("Cancel01Icon", 13., t.c("shell-muted"))),
-                )
-        } else {
-            let enter_input = path_input.clone();
-            row()
-                .w_full()
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    row()
-                        .id("edit-proj-pick-folder")
-                        .role(Role::Button)
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(t.c("shell-muted"))
-                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
-                        .when(!saving, |el| {
-                            el.on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_edit_project_folder(window, cx);
-                            }))
-                        })
-                        .child(icon("FolderAddIcon", 14., t.c("shell-muted")))
-                        .child(t.tr("Add folder", "添加文件夹")),
-                )
-                .when(!self.is_remote_workspace(), |el| {
-                    el.child(
+            } else {
+                let enter_input = path_input.clone();
+                row()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
                         row()
-                            .id("edit-proj-enter-path")
+                            .id("edit-proj-pick-folder")
                             .role(Role::Button)
-                            .flex_shrink_0()
+                            .flex_1()
+                            .min_w_0()
                             .px(px(12.))
                             .py(px(8.))
-                            .border_l_1()
-                            .border_color(t.c("border-subtle"))
+                            .gap(px(8.))
                             .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(t.c("shell-faint"))
+                            .text_size(px(12.))
+                            .text_color(t.c("shell-muted"))
                             .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
-                            .when(!saving, |btn| {
-                                btn.on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(d) = &mut this.sidebar.projects.edit_dialog {
-                                        d.typing_path = true;
-                                        d.folder_error = None;
-                                    }
-                                    enter_input.update(cx, |s, cx| s.focus(window, cx));
-                                    cx.notify();
+                            .when(!saving, |el| {
+                                el.on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_edit_project_folder(window, cx);
                                 }))
                             })
-                            .child(t.tr("Enter path", "输入路径")),
+                            .child(icon("FolderAddIcon", 14., t.c("shell-muted")))
+                            .child(t.tr("Add folder", "添加文件夹")),
                     )
-                })
-        };
-        folders_card = folders_card.child(folder_footer);
+                    .when(!self.is_remote_workspace(), |el| {
+                        el.child(
+                            row()
+                                .id("edit-proj-enter-path")
+                                .role(Role::Button)
+                                .flex_shrink_0()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .border_l_1()
+                                .border_color(t.c("border-subtle"))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.c("shell-faint"))
+                                .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
+                                .when(!saving, |btn| {
+                                    btn.on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(d) = &mut this.sidebar.projects.edit_dialog {
+                                            d.typing_path = true;
+                                            d.folder_error = None;
+                                        }
+                                        enter_input.update(cx, |s, cx| s.focus(window, cx));
+                                        cx.notify();
+                                    }))
+                                })
+                                .child(t.tr("Enter path", "输入路径")),
+                        )
+                    })
+            };
+            folders_card = folders_card.child(folder_footer);
 
-        body = body.child(
+            body = body.child(
             col()
                 .w_full()
                 .gap(px(6.))
@@ -1022,21 +1127,7 @@ impl Workbench {
                                         }))
                                     }),
                                 )
-                                .child(
-                                    button_base(
-                                        "edit-proj-add-top",
-                                        t.tr("Add folder", "添加目录"),
-                                        Some("PlusSignIcon"),
-                                        BtnVariant::Secondary,
-                                        BtnSize::Xs,
-                                        t,
-                                    )
-                                    .when(!saving, |b| {
-                                        b.on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_edit_project_folder(window, cx);
-                                        }))
-                                    }),
-                                ),
+                                .child(self.render_project_add_folder_menu(dialog, w, h, cx)),
                         ),
                 )
                 .child(folders_card)
@@ -1051,148 +1142,144 @@ impl Workbench {
                 ),
         );
 
-        // 3. `.code-workspace` suggested folders (never auto-authorized)
-        if !suggestions.is_empty() {
-            let mut sug_card = col()
-                .w_full()
-                .rounded(px(10.))
-                .bg(t.c("bg-subtle"))
-                .border_1()
-                .border_color(t.c("border-default"))
-                .overflow_hidden();
-            for (idx, item) in suggestions.into_iter().enumerate() {
-                let sug_path = item.path.clone();
-                let compact = compact_display_path(&item.path);
-                sug_card = sug_card.child(
-                    row()
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(10.))
-                        .when(idx > 0, |el| {
-                            el.border_t_1().border_color(t.c("border-subtle"))
-                        })
-                        .child(icon("FolderAddIcon", 14., t.c("shell-muted")))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(text_medium(&item.name))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(item.name),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .text_color(t.c("shell-muted"))
-                                        .child(compact),
-                                ),
-                        )
-                        .child(
-                            button_base(
-                                ("edit-proj-add-sug", idx),
-                                t.tr("Add", "添加"),
-                                None,
-                                BtnVariant::Secondary,
-                                BtnSize::Xs,
-                                t,
-                            )
-                            .when(!saving, |b| {
-                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = this.append_edit_project_folder(&sug_path, cx);
-                                }))
-                            }),
-                        ),
-                );
-            }
-            body = body.child(
-                col()
+            // 3. `.code-workspace` suggested folders (never auto-authorized)
+            if !suggestions.is_empty() {
+                let mut sug_card = col()
                     .w_full()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(text_medium(t.tr(
-                                "Suggested from .code-workspace",
-                                "来自 .code-workspace 的建议目录",
-                            )))
-                            .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "Suggested from .code-workspace",
-                                "来自 .code-workspace 的建议目录",
-                            )),
-                    )
-                    .child(sug_card),
-            );
-        }
-
-        // 4. MCP for this project (`edit-project-mcp.tsx` parity)
-        body = body.child(self.render_edit_project_mcp_section(dialog, cx));
-
-        // 5. Worktree settings shortcut (when project has any Git repository)
-        if primary_git {
-            body = body.child(
-                col()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(text_medium(t.tr("Worktrees", "工作树")))
-                            .text_color(t.c("shell-ink"))
-                            .child(t.tr("Worktrees", "工作树")),
-                    )
-                    .child(
+                    .rounded(px(10.))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .overflow_hidden();
+                for (idx, item) in suggestions.into_iter().enumerate() {
+                    let sug_path = item.path.clone();
+                    let compact = compact_display_path(&item.path);
+                    sug_card = sug_card.child(
                         row()
                             .w_full()
                             .px(px(12.))
-                            .py(px(10.))
+                            .py(px(8.))
                             .gap(px(10.))
-                            .rounded(px(10.))
-                            .bg(t.c("bg-surface"))
-                            .border_1()
-                            .border_color(t.c("border-default"))
-                            .child(icon("GitForkIcon", 14., t.c("shell-muted")))
+                            .when(idx > 0, |el| {
+                                el.border_t_1().border_color(t.c("border-subtle"))
+                            })
+                            .child(icon("FolderAddIcon", 14., t.c("shell-muted")))
                             .child(
-                                div()
+                                col()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(t.tr(
-                                        "Configure branch naming, setup script and repositories for new worktrees.",
-                                        "配置新建工作树的分支模板、初始化脚本和默认仓库。",
-                                    )),
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(text_medium(&item.name))
+                                            .text_color(t.c("shell-ink"))
+                                            .child(item.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(t.c("shell-muted"))
+                                            .child(compact),
+                                    ),
                             )
                             .child(
                                 button_base(
-                                    "edit-proj-worktrees",
-                                    t.tr("Worktree settings", "工作树设置"),
+                                    ("edit-proj-add-sug", idx),
+                                    t.tr("Add", "添加"),
                                     None,
                                     BtnVariant::Secondary,
                                     BtnSize::Xs,
                                     t,
                                 )
-                                .when(saving || primary_missing, |b| b.opacity(0.45))
-                                .when(!saving && !primary_missing, |b| {
-                                    b.on_click(cx.listener(move |this, _, window, cx| {
-                                        this.close_edit_project_dialog(cx);
-                                        this.open_project_worktree_settings(
-                                            path_for_worktrees.clone(),
-                                            window,
-                                            cx,
-                                        );
+                                .when(!saving, |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.append_edit_project_folder(&sug_path, cx);
                                     }))
                                 }),
                             ),
-                    ),
-            );
+                    );
+                }
+                body = body.child(
+                    col()
+                        .w_full()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(text_medium(t.tr(
+                                    "Suggested from .code-workspace",
+                                    "来自 .code-workspace 的建议目录",
+                                )))
+                                .text_color(t.c("shell-muted"))
+                                .child(t.tr(
+                                    "Suggested from .code-workspace",
+                                    "来自 .code-workspace 的建议目录",
+                                )),
+                        )
+                        .child(sug_card),
+                );
+            }
+        }
+        if page == ProjectPage::Skills {
+            body = body.child(self.render_project_skills_page(dialog, cx));
+        }
+        if page == ProjectPage::Mcp {
+            body = body.child(self.render_edit_project_mcp_section(dialog, cx));
+        }
+        if page == ProjectPage::Worktrees
+            && let Some(state) = &dialog.worktrees
+        {
+            if state.unsupported {
+                body = body.child(div().text_color(t.c("shell-muted")).child(t.tr(
+                    "This host does not support worktree settings.",
+                    "此主机不支持工作树设置。",
+                )));
+            } else if let Some(code) = &state.load_error {
+                let path = dialog.path.clone();
+                body = body.child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_color(t.c("danger"))
+                                .child(super::project_error_label(code, t)),
+                        )
+                        .child(
+                            button_base(
+                                "edit-project-worktree-retry",
+                                t.tr("Retry", "重试"),
+                                None,
+                                BtnVariant::Secondary,
+                                BtnSize::Xs,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.request_dialog_worktrees(&path, None, cx)
+                                },
+                            )),
+                        ),
+                );
+            } else if state.loaded.is_some() {
+                body = body.child(worktree_fields(
+                    state,
+                    SettingsOwner::ProjectDialog,
+                    saving || !self.services_ready(),
+                    t,
+                    cx,
+                ));
+            } else {
+                body = body.child(
+                    div()
+                        .text_color(t.c("shell-muted"))
+                        .child(t.tr("Loading worktree settings…", "正在载入工作树设置…")),
+                );
+            }
         }
 
         // 6. Validation / Submit error alert
@@ -1227,7 +1314,7 @@ impl Workbench {
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.c("shell-strong"))
-                    .child(t.tr("Edit project", "编辑项目")),
+                    .child(page.label(t)),
             )
             .child(
                 row()
@@ -1307,8 +1394,27 @@ impl Workbench {
 
         let esc_name = name_input.clone();
         let esc_path = path_input.clone();
-        let card = col()
+        let esc_picker = dialog.picker.input.clone();
+        let esc_branch = dialog
+            .worktrees
+            .as_ref()
+            .and_then(|state| state.branch_input.clone());
+        let esc_skills = dialog.skills.input.clone();
+        let panel = col()
+            .h_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(header.flex_shrink_0())
+            .child(body)
+            .child(footer.flex_shrink_0());
+        let card = div()
+            .flex()
+            .when(compact, |d| d.flex_col())
             .id("edit-project-dialog-card")
+            .role(Role::Dialog)
+            .aria_label(t.tr("Project settings", "项目设置"))
+            .h(px(card_h))
             .w(px(card_w))
             .rounded(px(14.))
             .bg(t.c("bg-surface"))
@@ -1322,11 +1428,27 @@ impl Workbench {
                 if ev.keystroke.key == "escape"
                     && !esc_name.read(cx).is_composing()
                     && !esc_path.read(cx).is_composing()
+                    && !esc_picker.read(cx).is_composing()
+                    && !esc_skills.read(cx).is_composing()
+                    && !esc_branch
+                        .as_ref()
+                        .is_some_and(|e| e.read(cx).is_composing())
                 {
                     window.prevent_default();
                     cx.stop_propagation();
                     if let Some(d) = &mut this.sidebar.projects.edit_dialog
+                        && d.picker.open
+                    {
+                        d.picker.open = false;
+                        cx.notify();
+                    } else if let Some(d) = &mut this.sidebar.projects.edit_dialog
+                        && d.icon_picker_open
+                    {
+                        d.icon_picker_open = false;
+                        cx.notify();
+                    } else if let Some(d) = &mut this.sidebar.projects.edit_dialog
                         && d.typing_path
+                        && d.page == ProjectPage::Folders
                     {
                         d.typing_path = false;
                         d.folder_error = None;
@@ -1338,9 +1460,8 @@ impl Workbench {
                     }
                 }
             }))
-            .child(header)
-            .child(body)
-            .child(footer);
+            .child(navigation)
+            .child(panel);
 
         Some(
             div()

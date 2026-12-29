@@ -80,7 +80,15 @@ fn host_meta(t: Theme, host: &HostItem, detail: bool) -> String {
 
 fn state(t: Theme, host: &HostItem) -> Div {
     let (label, tone) = host_state_badge(t, host);
-    let status = if host.state == HostConnState::Offline
+    let status = if host.state == HostConnState::Offline && host.disconnected {
+        t.setting("hosts.state.disconnected").to_owned()
+    } else if host.state == HostConnState::Offline
+        && host.wsl_paused.is_none()
+        && let Some(text) = host.ssh_status.offline_text(t)
+    {
+        text
+    } else if host.state == HostConnState::Offline
+        && host.wsl_paused.is_none()
         && let Some(at) = host.last_online_at
     {
         t.setting("hosts.state.offlineSince")
@@ -382,7 +390,7 @@ impl Workbench {
                 .border_color(t.c("border-subtle"))
                 .when(!editing, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.open_section(SectionId::Remote);
+                        this.settings.open_section(SectionId::Hosts);
                         this.settings.subpage = Some(SubPage::HostDetail(id.clone()));
                         this.ensure_remote_devices_loaded(&id, cx);
                         cx.notify();
@@ -403,12 +411,12 @@ impl Workbench {
         let mut page = col().child(row().child(ghost_btn(
             t,
             "host-detail-back",
-            t.setting("sections.remote"),
+            t.setting("sections.hosts"),
             cx,
             |this, _, cx| {
                 this.live_hosts.confirm_remove = None;
                 this.close_remote_host_pair(cx);
-                this.settings.open_section(SectionId::Remote);
+                this.settings.open_section(SectionId::Hosts);
                 cx.notify();
             },
         )));
@@ -444,6 +452,8 @@ impl Workbench {
         }
         if let Some(wsl_section) = self.render_wsl_detail_section(host, cx) {
             page = page.child(wsl_section);
+        } else if host.is_ssh {
+            page = page.child(self.render_ssh_host_section(host, cx));
         } else {
             let description = host
                 .routes
@@ -494,12 +504,7 @@ impl Workbench {
                 Some(&description),
                 end,
             ));
-            let ssh = host.is_ssh;
-            let target = if ssh {
-                let target = host.ssh_target.as_deref().unwrap_or_default();
-                host.ssh_port
-                    .map_or_else(|| target.to_owned(), |port| format!("{target} · {port}"))
-            } else if host.direct_addresses.is_empty() {
+            let target = if host.direct_addresses.is_empty() {
                 t.setting("hosts.page.noAddresses").to_owned()
             } else {
                 host.direct_addresses.join(" · ")
@@ -507,9 +512,6 @@ impl Workbench {
             let hint = if host.disconnected {
                 t.setting("remote.topology.disconnect.computerDone")
                     .to_owned()
-            } else if ssh {
-                label("hosts.page.sshNote")
-                    .replace("{{target}}", host.ssh_target.as_deref().unwrap_or_default())
             } else {
                 label("hosts.page.addressesNote")
             };
@@ -624,7 +626,7 @@ impl Workbench {
                 None,
                 cx,
                 |this, window, cx| {
-                    this.settings.open_section(SectionId::Remote);
+                    this.settings.open_section(SectionId::Hosts);
                     this.open_add_computer(window, cx);
                 },
             );
@@ -656,11 +658,24 @@ impl Workbench {
                 Some(&label("hosts.page.remove.description")),
                 remove,
             )));
+        if let Some(error) = self.ssh_remove_error(host) {
+            page = page.child(error);
+        }
         if let Some(confirm) = &self.live_hosts.confirm_remove
             && confirm.host_id == host.id
             && confirm.still_valid_for(snapshot)
         {
-            page = page.child(render_remove_confirm_banner(t, narrow, busy, confirm, cx));
+            if host.is_ssh && !host.is_removed() {
+                page = page.child(self.ssh_remove_options(host, cx));
+            }
+            page = page.child(render_remove_confirm_banner(
+                t,
+                narrow,
+                busy || self.live_hosts.ssh.checking_work(),
+                confirm,
+                self.live_hosts.ssh.uninstall,
+                cx,
+            ));
         }
         page
     }

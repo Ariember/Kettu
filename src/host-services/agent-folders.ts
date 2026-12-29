@@ -40,6 +40,46 @@ const DEFAULT_FOLDERS: Partial<Record<HarnessId, { folder: string; name: string 
   codebuddy: { folder: '.codebuddy', name: 'Codebuddy Code' },
 }
 
+/** Brief backoff delays on Windows while exiting child processes release directory handles. */
+const WINDOWS_TRASH_RETRY_DELAYS_MS: readonly number[] = [150, 300, 600, 1_200]
+
+export interface AgentFoldersOptions {
+  /** Stops active agent processes and cancels in-flight refreshes before trashing an agent folder. */
+  beforeRemove?: (agentId: AgentId) => Promise<void>
+  /** Releases any removal hold when trashing fails so the still-registered agent remains usable. */
+  onRemoveFailed?: (agentId: AgentId) => Promise<void>
+  /** Overrides permanent recursive deletion (`fs.rm`) for testing fallback behavior. */
+  permanentDelete?: (folder: string) => Promise<void>
+  /** Platform override for testing Windows retry behavior. */
+  platform?: NodeJS.Platform
+  /** Retry delays in milliseconds for Windows handle-release retries. */
+  trashRetryDelaysMs?: readonly number[]
+}
+
+function waitMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+function describeDeleteError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const parts: string[] = [error.message || error.name]
+  const details: string[] = []
+  const err = error as NodeJS.ErrnoException & { cause?: unknown }
+  if (typeof err.code === 'string' && err.code) details.push(`code=${err.code}`)
+  if (typeof err.errno === 'number') details.push(`errno=${err.errno}`)
+  if (typeof err.syscall === 'string' && err.syscall) details.push(`syscall=${err.syscall}`)
+  if (details.length > 0) parts.push(`[${details.join(', ')}]`)
+  if (err.cause !== undefined) {
+    const causeText = err.cause instanceof Error ? err.cause.message : String(err.cause)
+    if (causeText && !parts[0]!.includes(causeText)) parts.push(`cause: ${causeText}`)
+  }
+  return parts.join(' ')
+}
+
 async function resolved(folder: string): Promise<string> {
   const real = await realpath(folder).catch(() => folder)
   return process.platform === 'win32' ? real.toLowerCase() : real
@@ -58,6 +98,39 @@ async function isMissing(folder: string): Promise<boolean> {
   }
 }
 
+/** The caller validates ownership and chooses the removal mode before this operation. */
+export async function removeManagedAgentFolder(
+  folder: string,
+  permanent: boolean,
+  trash: (folder: string) => Promise<void>,
+  options: Pick<AgentFoldersOptions, 'platform' | 'trashRetryDelaysMs' | 'permanentDelete'> & {
+    beforeAttempt?: () => Promise<void>
+    retryable?: (error: unknown) => boolean
+    onRetry?: (error: unknown, attempt: number, delay: number) => void
+  },
+): Promise<void> {
+  const platform = options.platform ?? process.platform
+  const delays =
+    platform === 'win32' ? (options.trashRetryDelaysMs ?? WINDOWS_TRASH_RETRY_DELAYS_MS) : []
+  const remove = permanent
+    ? (options.permanentDelete ?? ((target) => rm(target, { recursive: true, force: true })))
+    : trash
+  for (let attempt = 0; ; attempt++) {
+    await options.beforeAttempt?.()
+    try {
+      await remove(folder)
+      return
+    } catch (error) {
+      if (await isMissing(folder)) return
+      const delay = delays[attempt]
+      if (delay === undefined || options.retryable?.(error) === false) throw error
+      options.onRetry?.(error, attempt + 1, delay)
+      await waitMs(delay)
+      if (await isMissing(folder)) return
+    }
+  }
+}
+
 export class AgentFolders {
   private readonly draft: AgentFolderDraft
 
@@ -69,6 +142,7 @@ export class AgentFolders {
     private readonly trash: (folder: string) => Promise<void>,
     private readonly log: (message: string) => void = (message) => console.warn(message),
     private readonly homeDir: string = os.homedir(),
+    private readonly options: AgentFoldersOptions = {},
   ) {
     this.draft = new AgentFolderDraft(root, homeDir)
   }
@@ -129,31 +203,84 @@ export class AgentFolders {
     this.settings.renameAgent(agentId, agentName(name))
   }
 
+  private async deleteFolder(agentId: AgentId, folder: string, permanent: boolean): Promise<void> {
+    const actionLabel = permanent ? 'permanent folder removal' : 'folder removal'
+    try {
+      await removeManagedAgentFolder(folder, permanent, this.trash, {
+        ...this.options,
+        onRetry: (error, attempt, delay) =>
+          this.log(
+            `Retrying ${actionLabel} for ${agentId} (${folder}) in ${delay} ms after attempt ${attempt} failed: ${describeDeleteError(error)}`,
+          ),
+      })
+    } catch (error) {
+      const detail = describeDeleteError(error)
+      const verb = permanent ? 'permanently delete' : 'delete'
+      this.log(`Could not ${verb} managed folder for ${agentId} (${folder}): ${detail}`)
+      throw new Error(`Could not ${verb} folder ${folder}: ${detail}`, { cause: error })
+    }
+  }
+
   /**
-   * Removes an added agent. Its folder moves to the trash only when Kettu made it and the user
+   * Removes an added agent. Its folder is removed (moved to Trash by default, or permanently
+   * deleted with `fs.rm` when `options.permanent` is true) only when Kettu made it and the user
    * chose so; a folder the user picked stays as it is.
    *
-   * Trashing runs before unregistering the agent from settings so a failed trash leaves the agent
+   * Stops active processes and cancels in-flight refreshes before removing the folder, and runs
+   * folder removal before unregistering from settings so a failed deletion leaves the agent
    * registered and retryable instead of stranding its managed folder on disk.
    */
-  async remove(agentId: unknown, trash: unknown): Promise<void> {
+  async remove(agentId: unknown, trash: unknown, options?: unknown): Promise<void> {
     if (!isAgentId(agentId)) throw new SettingsError(`Unknown agent "${String(agentId)}"`)
     if (typeof trash !== 'boolean') throw new SettingsError('"trash" must be a boolean')
+    let permanent = false
+    if (options !== undefined && options !== null) {
+      if (typeof options !== 'object' || Array.isArray(options)) {
+        throw new SettingsError('Remove agent options must be an object')
+      }
+      const rawPermanent = (options as Record<string, unknown>).permanent
+      if (rawPermanent !== undefined && typeof rawPermanent !== 'boolean') {
+        throw new SettingsError('"permanent" must be a boolean')
+      }
+      permanent = rawPermanent === true
+    }
     const agent = this.settings.get().addedAgents.find((candidate) => candidate.id === agentId)
     if (!agent && !isHarnessId(agentId)) throw new SettingsError(`No added agent "${agentId}"`)
     if (trash && agent?.created && this.inRoot(agent.configDir)) {
+      let prepared = false
+      if (this.options.beforeRemove) {
+        try {
+          await this.options.beforeRemove(agent.id)
+          prepared = true
+        } catch (error) {
+          this.log(
+            `Could not stop active processes or refreshes for ${agent.id} before deleting ${agent.configDir}: ${describeDeleteError(error)}`,
+          )
+        }
+      }
+      const releaseHold = async (): Promise<void> => {
+        if (!prepared || !this.options.onRemoveFailed) return
+        await this.options.onRemoveFailed(agent.id).catch((releaseError) => {
+          this.log(
+            `Could not release removal hold for ${agent.id}: ${describeDeleteError(releaseError)}`,
+          )
+        })
+      }
       if (!(await isMissing(agent.configDir))) {
         let detachedSharedAgyConfig = false
         if (harnessOf(agent.id) === 'antigravity') {
-          // Always unlink a shared `~/.gemini/config` symlink/junction before trashing the folder.
+          // Always unlink a shared `~/.gemini/config` symlink/junction before deleting the folder.
           try {
             detachedSharedAgyConfig = await detachSharedAgyConfig(agent.configDir)
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              await releaseHold()
+              throw error
+            }
           }
         }
         try {
-          await this.trash(agent.configDir)
+          await this.deleteFolder(agent.id, agent.configDir, permanent)
         } catch (error) {
           if (detachedSharedAgyConfig && agent.sharedConfig) {
             await ensureSharedAgyConfig(agent.configDir, { homeDir: this.homeDir }).catch(
@@ -164,6 +291,7 @@ export class AgentFolders {
               },
             )
           }
+          await releaseHold()
           throw error
         }
       }

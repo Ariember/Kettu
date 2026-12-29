@@ -16,6 +16,8 @@ const effort = (value: string, levels: readonly string[]): ConfigOption => ({
   choices: levels.map((level) => ({ value: level, name: level })),
 })
 
+const CODEX_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+
 const levelsOf = (config: readonly ConfigOption[]) =>
   config.find((o) => o.category === 'thought_level')?.choices?.map((c) => c.value)
 
@@ -31,7 +33,11 @@ function setup(agentId: AgentId = 'claude-code', model = 'relay-model') {
     thread: { session: { config: [effort('high', ['low', 'medium', 'high', 'max'])] } },
   } as unknown as Live
   let hold: string | null = null
-  const options = { providerLevelsSeen: vi.fn(), dropProviderLevels: vi.fn() }
+  const options = {
+    providerLevelsSeen: vi.fn(),
+    dropProviderLevels: vi.fn(),
+    get: () => ({ levels: { 'gpt-6.3-astra': effort('medium', CODEX_LEVELS) } }),
+  }
   const host = {
     deps: {
       options,
@@ -41,6 +47,7 @@ function setup(agentId: AgentId = 'claude-code', model = 'relay-model') {
       },
     },
     live: new Map([[live.id, live]]),
+    isOwnRecord: () => true,
     update: (target: Live, changes: Partial<SessionView>) => {
       Object.assign(target.thread.session, changes)
     },
@@ -116,6 +123,18 @@ describe('ProviderEfforts', () => {
     ])
   })
 
+  it("keeps Codex's own modes beside the levels the provider lists (#11973)", () => {
+    const { live, efforts, set } = setup('codex', 'gpt-6.3-astra')
+    set(['low', 'medium', 'high', 'xhigh', 'max'])
+    const stored = [effort('persistent', CODEX_LEVELS)]
+    expect(efforts.kept(live.record, stored)).toBe(stored)
+    expect(levelsOf(efforts.kept(live.record, [effort('max', ['low', 'max'])]))).toEqual(
+      CODEX_LEVELS,
+    )
+    set(['low', 'high'])
+    expect(efforts.kept(live.record, stored)).toMatchObject([{ value: 'high' }])
+  })
+
   it("keeps the levels OpenCode worked out for a provider's model, without the choice made", () => {
     const { live, options, efforts, set } = setup('opencode')
     const running = (model: string): ConfigOption => ({
@@ -158,5 +177,94 @@ describe('ProviderEfforts', () => {
     set(['low'], 'other')
     expect(efforts.covers(live, { providerId: 'p', model: 'same' })).toBe(true)
     expect(efforts.covers(live, { providerId: 'p', model: 'other' })).toBe(false)
+  })
+
+  it('notifies and restores original effort after a temporary provider refresh drops it', () => {
+    const { live, host, efforts, set } = setup('claude-code', 'custom/gemini-4-neon')
+    const notices: unknown[] = []
+    ;(host as Record<string, unknown>).notice = (_target: Live, entry: unknown) =>
+      notices.push(entry)
+    live.connection = null
+    live.thread.session.config = [effort('xhigh', ['high', 'xhigh', 'max'])]
+    set(['high', 'max'])
+
+    expect(live.thread.session.config).toMatchObject([{ value: 'high' }])
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'warning',
+    })
+    expect((notices[0] as { title: string }).title).toBe('Effort lowered from xhigh to high')
+    expect((notices[0] as { description?: string }).description).toContain('xhigh')
+    expect((notices[0] as { description?: string }).description).not.toContain('{{')
+
+    // Once the provider restores xhigh, the session recovers xhigh automatically.
+    set(['high', 'xhigh', 'max'])
+    expect(live.thread.session.config).toMatchObject([{ value: 'xhigh' }])
+    expect(efforts.kept(live.record, live.thread.session.config)).toMatchObject([
+      { value: 'xhigh' },
+    ])
+  })
+
+  it('uses a neutral changed notice instead of "lowered" when fallback effort is higher or unranked (#12960)', () => {
+    const { live, host, set } = setup('claude-code', 'custom/gemini-4-neon')
+    const notices: { title: string; description?: string }[] = []
+    ;(host as Record<string, unknown>).notice = (
+      _target: Live,
+      entry: { title: string; description?: string },
+    ) => notices.push(entry)
+    live.connection = null
+    live.thread.session.config = [effort('high', ['low', 'medium', 'high', 'max'])]
+    // Only `max` remains, so fallback moves upward from `high` to `max`.
+    set(['max'])
+
+    expect(live.thread.session.config).toMatchObject([{ value: 'max' }])
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.title).toBe('Effort changed from high to max')
+    expect(notices[0]!.title).not.toContain('lowered')
+    expect(notices[0]!.description).toContain('high')
+
+    // Restores `high` once the model offers it again.
+    set(['low', 'medium', 'high', 'max'])
+    expect(live.thread.session.config).toMatchObject([{ value: 'high' }])
+
+    // Unranked custom effort falling back to `low` also uses the neutral wording.
+    live.thread.session.config = [effort('turbo', ['turbo', 'low'])]
+    set(['low'])
+    expect(notices).toHaveLength(2)
+    expect(notices[1]!.title).toBe('Effort changed from turbo to low')
+  })
+
+  it('keeps kept() read-only without mutating record and emits no duplicate notices on repeated keep()', () => {
+    const { live, host, efforts, set } = setup('claude-code', 'custom/gemini-4-neon')
+    const notices: unknown[] = []
+    const saves = vi.fn()
+    ;(host as Record<string, unknown>).notice = (_target: Live, entry: unknown) =>
+      notices.push(entry)
+    ;(host as Record<string, unknown>).save = saves
+    live.connection = null
+    live.thread.session.config = [effort('xhigh', ['high', 'xhigh', 'max'])]
+    // Simulate a session not currently in `live` when provider drops xhigh.
+    host.live.clear()
+    set(['high', 'max'])
+
+    // Pure read-only kept() returns the lowered display config without mutating record or saving.
+    const viewed = efforts.kept(live.record, live.thread.session.config)
+    expect(viewed).toMatchObject([{ value: 'high' }])
+    expect(live.record.providerWantedEffort).toBeUndefined()
+    expect(notices).toHaveLength(0)
+    expect(saves).not.toHaveBeenCalled()
+
+    // Reopening (keep) lowers config, saves providerWantedEffort, and notifies once.
+    expect(efforts.keep(live)).toBe(true)
+    expect(live.thread.session.config).toMatchObject([{ value: 'high' }])
+    expect(live.record.providerWantedEffort).toBe('xhigh')
+    expect(notices).toHaveLength(1)
+    expect(saves).toHaveBeenCalledTimes(1)
+
+    // Subsequent keep() while still missing xhigh is a no-op with no duplicate notice or write.
+    expect(efforts.keep(live)).toBe(false)
+    expect(notices).toHaveLength(1)
+    expect(saves).toHaveBeenCalledTimes(1)
   })
 })

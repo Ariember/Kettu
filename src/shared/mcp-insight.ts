@@ -5,7 +5,7 @@
 import { harnessOf, type AgentId } from './agents'
 import type { McpTerminalApp } from './mcp-terminal'
 
-/** Which projects a server goes to; absent means every project. */
+/** Which projects a server or a skill goes to; absent means every project. */
 export interface McpProjects {
   mode: 'only' | 'except'
   paths: string[]
@@ -14,7 +14,7 @@ export interface McpProjects {
 export const MAX_MCP_PROJECTS = 200
 export const MAX_TOOLS_OFF = 2_000
 
-/** Whether a server set to `projects` goes to sessions of `project`, a canonical path. */
+/** Whether an item set to `projects` goes to sessions of `project`, a canonical path. */
 export function servedInProject(projects: McpProjects | undefined, project: string): boolean {
   if (!projects) return true
   const listed = projects.paths.includes(project)
@@ -277,10 +277,13 @@ export function tokensOf(bytes: number): number {
   return Math.ceil(bytes / 4)
 }
 
-/** How an agent carries a server's tools: Claude Code looks them up and holds only names. */
-export function carryOf(agentId: AgentId, gated: boolean): McpCarry {
+/**
+ * How an agent carries a server's tools: Claude Code and agents that defer MCP tools lazily
+ * (such as agy 1.5.26+) hold only names until a tool is invoked.
+ */
+export function carryOf(agentId: AgentId, gated: boolean, deferred = false): McpCarry {
   if (gated) return 'gateway'
-  return harnessOf(agentId) === 'claude-code' ? 'names' : 'full'
+  return deferred || harnessOf(agentId) === 'claude-code' ? 'names' : 'full'
 }
 
 /** The tokens a server's tools that are on take in each turn of an agent carrying them so. */

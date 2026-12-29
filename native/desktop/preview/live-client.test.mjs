@@ -2667,10 +2667,21 @@ export async function verifyAgentOrderAndRemoteClient(LiveClient, exportsObj = {
     archivedAt: null,
   }
   let attSeq = 0
+  let loseAnswer
+  let checkAnswer = false
   const remotePort = {
     async request(method, params) {
       remoteCalls.push([method, params])
+      if (loseAnswer === method) {
+        loseAnswer = undefined
+        throw Object.assign(new Error('Remote send timed out.'), { code: 'timeout' })
+      }
       switch (method) {
+        case 'sessions.checkSend':
+          if (checkAnswer === 'unknown_method') {
+            throw Object.assign(new Error('Unsupported method.'), { code: 'unknown_method' })
+          }
+          return { sent: checkAnswer }
         case 'projects.list':
           return [
             {
@@ -2720,6 +2731,7 @@ export async function verifyAgentOrderAndRemoteClient(LiveClient, exportsObj = {
             id: `att-${++attSeq}`,
             name,
             type: 'file',
+            mimeType: 'text/plain',
             size,
             sent: null,
           }
@@ -2798,6 +2810,62 @@ export async function verifyAgentOrderAndRemoteClient(LiveClient, exportsObj = {
     attAdds.some((s) => s.name === 'note.txt' && s.bytes instanceof ArrayBuffer),
     'remote queue copy attachment must pass inline bytes',
   )
+  const recent = (method) => remoteCalls.filter(([name]) => name === method).at(-1)?.[1]
+  assert.ok(recent('sessions.prompt').requestId)
+  assert.notEqual(recent('sessions.prompt').requestId, recent('sessions.queue').requestId)
+  const send = async (body) => {
+    remoteClient.processLine(JSON.stringify({ v: 1, id: 1, ...body }))
+    await remoteClient.drain()
+    return remoteFrames.at(-1)
+  }
+
+  // A positive receipt gets the original queued item ID with the same idempotency key.
+  checkAnswer = true
+  loseAnswer = 'sessions.queue'
+  assert.deepEqual(await send({ op: 'queue', token: 8, now: false, text: 'Confirm queue' }), {
+    v: 1,
+    id: 1,
+    op: 'queued',
+    token: 8,
+    entry: 'q-remote-1',
+  })
+  const recovered = remoteCalls.filter(([name]) => name === 'sessions.queue').slice(-2)
+  assert.equal(recovered[0][1].requestId, recovered[1][1].requestId)
+  assert.deepEqual(recent('sessions.checkSend'), {
+    scope: remoteSession.id,
+    requestId: recovered[0][1].requestId,
+  })
+
+  // A host without checkSend cannot confirm. Retrying reuses the upload and request ID,
+  // then the same text deliberately submitted again gets a fresh ID.
+  checkAnswer = 'unknown_method'
+  loseAnswer = 'sessions.queue'
+  const retry = {
+    op: 'queue',
+    now: false,
+    text: 'Retry queue',
+    attachments: [{ kind: 'copy', name: 'again.txt', data: 'aGk=' }],
+  }
+  const failed = await send({ ...retry, token: 9 })
+  assert.equal(failed.op, 'failure')
+  assert.equal(failed.action, 'queue')
+  const unanswered = recent('sessions.queue')
+  const uploads = attSeq
+  assert.equal((await send({ ...retry, token: 10 })).op, 'queued')
+  assert.deepEqual(recent('sessions.queue'), unanswered)
+  assert.equal(attSeq, uploads)
+  assert.equal(
+    remoteCalls.some(([name]) => name === 'attachments.remove'),
+    false,
+  )
+  assert.equal((await send({ ...retry, token: 11 })).op, 'queued')
+  assert.notEqual(recent('sessions.queue').requestId, unanswered.requestId)
+
+  checkAnswer = true
+  loseAnswer = 'sessions.prompt'
+  const prompts = remoteCalls.filter(([name]) => name === 'sessions.prompt').length
+  assert.equal((await send({ op: 'prompt', text: 'Confirm prompt' })).op, 'accepted')
+  assert.equal(remoteCalls.filter(([name]) => name === 'sessions.prompt').length, prompts + 1)
   if (exportsObj.ALLOWED_REMOTE_SERVICES && exportsObj.DESKTOP_LOCAL_SERVICES) {
     assert.equal(exportsObj.ALLOWED_REMOTE_SERVICES.has('market'), true)
     assert.equal(exportsObj.ALLOWED_REMOTE_SERVICES.has('admin'), true)
@@ -3028,6 +3096,10 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
       assert.equal(promptCall?.[1]?.content?.[2]?.ref?.kind, 'attachment')
     }
     const queueCall = calls.find(([m]) => m === 'sessions.queue')
+    for (const call of [createCall, promptCall, queueCall]) {
+      if (remote) assert.ok(call[1].requestId)
+      else assert.equal('requestId' in call[1], false)
+    }
     assert.deepEqual(queueCall?.[1]?.content, [
       { type: 'text', text: 'Queued @ENG-42' },
       expectedMentionRef,

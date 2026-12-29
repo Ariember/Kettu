@@ -2,6 +2,7 @@ use super::{CASES, Harness, Message, MouseButton, bounds, px};
 use crate::host::{CommandLine, Host, Request};
 use async_channel::Receiver;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn open_epoch(commands: &Receiver<CommandLine>, id: usize) -> u32 {
     std::iter::from_fn(|| commands.try_recv().ok())
@@ -245,7 +246,7 @@ fn opening_a_child_from_a_hovered_split_keeps_the_other_pane_and_its_draft() {
     let trigger = bounds("header-family").unwrap();
     h.window.simulate_mouse_move(trigger.center());
     h.draw();
-    h.app.advance_clock(std::time::Duration::from_millis(225));
+    h.app.advance_clock(Duration::from_millis(225));
     h.draw();
     h.read(|app, _| assert_eq!(app.active, 1));
     let child = bounds("child-session-2").unwrap().center();
@@ -303,7 +304,6 @@ fn floating_plan_folds_as_one_card_without_activating_the_thread_behind_it() {
 
 #[test]
 fn hovering_a_paged_plan_tracks_the_current_step_and_closes_on_leave() {
-    use std::time::Duration;
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(
             zh,
@@ -350,6 +350,82 @@ fn hovering_a_paged_plan_tracks_the_current_step_and_closes_on_leave() {
         assert!(bounds("header-popup").is_err());
         assert!(bounds("header-plan").is_ok());
     }
+}
+
+#[test]
+fn plan_links_show_waiting_children_across_collapsed_steps_and_jump_to_the_session() {
+    let mut h = Harness::new(false, true, 1280., 780., vec![]);
+    let (_commands, root, child) = family(&mut h);
+    h.update(|app, _, cx| {
+        app.sessions[child].waiting = true;
+        let parent = &mut app.sessions[root];
+        parent.running = true;
+        parent.apply_host_info(
+            serde_json::from_value(json!({
+                "taskPlan": {
+                    "current": true,
+                    "body": "[x] Draft\n[>] Review",
+                    "steps": [{"children":["reference"]}, {"children":["foreign"]}]
+                }
+            }))
+            .unwrap(),
+        );
+        cx.notify();
+    });
+    h.draw();
+    click(&mut h, "header-plan");
+    assert!(bounds("plan-panel-fact").is_ok());
+    assert!(bounds("plan-kid-2").is_err());
+    click(&mut h, "plan-line-0");
+    assert!(bounds("plan-kid-2").is_ok());
+    click(&mut h, "plan-kid-2");
+    h.read(|app, _| assert_eq!(app.active, child));
+    assert!(bounds("header-popup").is_err());
+}
+
+#[test]
+fn long_plan_folds_its_prefix_and_pins_when_expanded() {
+    let mut h = Harness::new(
+        true,
+        false,
+        1120.,
+        740.,
+        vec![Message::User("Review".into())],
+    );
+    let body = format!("{}[>] Review\n[ ] Finish", "[x] Done\n".repeat(7));
+    h.update(|app, _, cx| {
+        let s = &mut app.sessions[0];
+        s.running = true;
+        s.waiting = true;
+        s.set_fixture_plan(&body);
+        cx.notify();
+    });
+    h.draw();
+    h.window
+        .simulate_mouse_move(bounds("header-plan").unwrap().center());
+    h.draw();
+    h.app.advance_clock(Duration::from_millis(125));
+    h.draw();
+    assert!(bounds("plan-panel-fact").is_ok());
+    assert!(bounds("plan-line-0").is_err());
+    assert!(bounds("plan-line-6").is_ok());
+    h.window.simulate_click(
+        bounds("plan-fold-early").unwrap().center(),
+        MouseButton::Left,
+    );
+    h.draw();
+    assert!(bounds("plan-line-0").is_ok());
+    h.window.simulate_mouse_move(gpui::point(px(10.), px(720.)));
+    h.draw();
+    h.app.advance_clock(Duration::from_millis(250));
+    h.draw();
+    assert!(bounds("header-popup").is_ok());
+    h.window.simulate_click(
+        bounds("plan-fold-early").unwrap().center(),
+        MouseButton::Left,
+    );
+    h.draw();
+    assert!(bounds("plan-line-0").is_err());
 }
 
 #[test]

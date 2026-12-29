@@ -140,15 +140,16 @@ impl Workbench {
             return None;
         }
         if self.live.is_some() {
-            let row = self.sessions.get(self.active)?;
+            let id = self.terminal_row()?;
+            let row = self.sessions.get(id)?;
             let workspace = row.workspace_folder()?;
-            let panel = self.live_terminal.panels.get(&self.active)?;
+            let panel = self.current_terminal_panel()?;
             if !panel.matches(workspace, row.live.is_draft()) {
                 return None;
             }
             return Some(Owner {
                 window: window.window_handle().window_id().as_u64(),
-                session: self.active,
+                session: id,
                 project: self.terminal_project_index().unwrap_or(usize::MAX),
                 tab: panel.focused()?,
             });
@@ -171,7 +172,7 @@ impl Workbench {
             return None;
         }
         if self.live.is_some() {
-            let panel = self.live_terminal.panels.get(&self.active)?;
+            let panel = self.current_terminal_panel()?;
             if panel.confirm.is_some()
                 || panel.search_focused(window, cx)
                 || panel.rename_focused(window, cx)
@@ -231,7 +232,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.live.is_none() || self.active != id {
+        if self.live.is_none() || self.terminal_row() != Some(id) {
             return false;
         }
         let Some(owner) = self.terminal_owner(window).filter(|o| o.tab == tab) else {
@@ -297,7 +298,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.composer.is_composing(cx) {
+        if self.page != crate::Page::Chat || self.composer.is_composing(cx) {
             return false;
         }
         let Some(text) = self
@@ -546,7 +547,7 @@ impl Output {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if live {
-                        let Some(panel) = this.live_terminal.panels.get_mut(&this.active) else {
+                        let Some(panel) = this.current_terminal_panel_mut() else {
                             return;
                         };
                         panel.right = side == TermSide::Right && panel.split.is_some();
@@ -701,6 +702,7 @@ fn selection_actions(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
+    let can_ask = can_ask && this.page == crate::Page::Chat;
     let agent = this.sessions[this.active].agent;
     let label = format!("{} {}", t.tr("Ask", "询问"), agent_display_name(agent));
     let shortcut = if cfg!(target_os = "macos") {

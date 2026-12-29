@@ -155,6 +155,7 @@ impl Workbench {
                 &options,
                 cx,
                 move |this, index, _, cx| {
+                    this.cancel_ssh_draft_probe(cx);
                     if let Some(draft) = &mut this.live_ssh.server_draft
                         && let Some(id) = ids.get(index)
                     {
@@ -188,12 +189,17 @@ impl Workbench {
         };
         let mut field = col().gap(px(5.));
         if draft.sign_in == SshSignIn::Credential {
+            let summaries = snap
+                .credentials
+                .iter()
+                .map(|cred| cred.menu_summary(t, &snap.servers))
+                .collect::<Vec<_>>();
             let mut labels = vec![(0, t.setting("sshServers.fields.unboundCredential"), None)];
             labels.extend(
                 snap.credentials
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| (i + 1, c.name.as_str(), Some(super::auth_label(c, t)))),
+                    .map(|(i, c)| (i + 1, c.name.as_str(), Some(summaries[i].as_str()))),
             );
             field = field.child(row().child(select_trigger(
                 t,
@@ -212,6 +218,7 @@ impl Workbench {
                     &labels,
                     cx,
                     move |this, index, _, cx| {
+                        this.cancel_ssh_draft_probe(cx);
                         if let Some(draft) = &mut this.live_ssh.server_draft {
                             draft.credential_id =
                                 index.checked_sub(1).and_then(|i| ids.get(i).cloned());
@@ -221,6 +228,16 @@ impl Workbench {
                     },
                 ));
             }
+        }
+        if let Some(i) = current.checked_sub(1) {
+            field = field
+                .child(snap.credentials[i].login_details(t, self.settings.code_family(), cx))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("sshServers.login.savedMenuFoot")),
+                );
         }
         field.child(
             div()

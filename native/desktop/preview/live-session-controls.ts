@@ -18,8 +18,9 @@ import {
   type UserContent,
 } from '@shared/thread'
 import { isValidAttachmentId, isValidThumbDataUrl } from './live-attachments'
+import { LimitNotices } from './live-limit-notice'
 import type { ServiceContext } from './live-services'
-import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
+import { PreviewError, toSafeErrorCode, type SafeErrorCode, type WireLimitNotice } from './protocol'
 
 const MAX_HANDLE_CHARS = 64
 const MAX_ENTRY_ID_CHARS = 200
@@ -43,6 +44,7 @@ const CONTROL_ACTIONS = new Set([
   'removeEmpty',
   'takeReturned',
   'cancelContinue',
+  'limitAction',
   'dismissNotice',
   'inspectRestart',
   'restart',
@@ -104,6 +106,7 @@ export interface WireSessionControlState {
   provider: SessionProviderView | null
   pendingProvider: PendingSessionProvider | null
   continueAt: number | null
+  limitNotice?: WireLimitNotice | null
   pendingHooks: WirePendingHooks[]
   notices: WireDismissibleNotice[]
   references: WireReferenceItem[]
@@ -141,6 +144,14 @@ type ControlRequest =
   | { action: 'removeEmpty'; keepHandles: string[] }
   | { action: 'takeReturned'; scope: TakeReturnedScope; handle?: string }
   | { action: 'cancelContinue'; handle: string }
+  | {
+      action: 'limitAction'
+      handle: string
+      choice: 'cancel' | 'plan' | 'retry' | 'backup'
+      at: number
+      agent: string
+      backup?: string
+    }
   | { action: 'dismissNotice'; handle: string; entryId: string }
   | { action: 'inspectRestart'; handle: string }
   | { action: 'restart'; handle: string; when: 'now' | 'afterTurn' }
@@ -329,6 +340,35 @@ function parseControlRequest(data: unknown): ControlRequest {
       }
       if (data.handle !== undefined) throw new PreviewError('invalid_request')
       return { action: 'takeReturned', scope }
+    }
+    case 'limitAction': {
+      const { choice, at, agent, backup } = data
+      assertAllowedKeys(data, [
+        'handle',
+        'choice',
+        'at',
+        'agent',
+        ...(choice === 'backup' ? ['backup'] : []),
+      ])
+      if (
+        (choice !== 'cancel' && choice !== 'plan' && choice !== 'retry' && choice !== 'backup') ||
+        !Number.isSafeInteger(at) ||
+        typeof at !== 'number' ||
+        at < 0 ||
+        typeof agent !== 'string' ||
+        !agent ||
+        agent.length > 256 ||
+        (choice === 'backup' && (typeof backup !== 'string' || !backup || backup.length > 256))
+      )
+        throw new PreviewError('invalid_request')
+      return {
+        action: data.action,
+        handle: parseHandle(data.handle),
+        choice,
+        at,
+        agent,
+        ...(typeof backup === 'string' ? { backup } : {}),
+      }
     }
     case 'cancelContinue':
     case 'inspectRestart':
@@ -633,10 +673,15 @@ function extractReturnedText(content: readonly UserContent[]): {
 export class SessionControls {
   private readonly summaries = new Map<string, SessionSummary>()
 
-  constructor(private readonly ctx: ServiceContext) {}
+  private readonly limits: LimitNotices
+
+  constructor(private readonly ctx: ServiceContext) {
+    this.limits = new LimitNotices(ctx)
+  }
 
   close(): void {
     this.summaries.clear()
+    this.limits.close()
   }
 
   private resolveActive(handle: string): { id: string; handle: string } {
@@ -661,10 +706,19 @@ export class SessionControls {
   }
 
   receive(event: HostEvent): void {
+    if (
+      event.type === 'agent.status' ||
+      event.type === 'agent.removed' ||
+      event.type === 'agent.options'
+    ) {
+      this.limits.agentsChanged()
+      return
+    }
     if (event.type === 'session.summary') {
       const { summary } = event
       const prev = this.summaries.get(summary.id)
       this.summaries.set(summary.id, summary)
+      this.limits.summary(summary)
       const handle = this.ctx.sessionDirectory.handleOf(summary.id)
       if (!handle || summary.archivedAt != null) return
       const prevRestart = sanitizeRestartState(prev?.restart)
@@ -693,6 +747,7 @@ export class SessionControls {
     }
     if (event.type === 'session.removed') {
       this.summaries.delete(event.sessionId)
+      this.limits.forget(event.sessionId)
       return
     }
     if (event.type !== 'session.patches') return
@@ -703,6 +758,16 @@ export class SessionControls {
     for (const patch of event.batch.patches) {
       if (patch.op === 'session.update') {
         const s = patch.changes
+        if (
+          'status' in s ||
+          'config' in s ||
+          'provider' in s ||
+          'pendingProvider' in s ||
+          'agentId' in s ||
+          'heldOutside' in s ||
+          'waitingBackground' in s
+        )
+          this.limits.change(event.batch.sessionId, s)
         if ('restart' in s) {
           patchPayload.restart = sanitizeRestartState(s.restart)
           relevant = true
@@ -842,6 +907,41 @@ export class SessionControls {
           }
           return { action: 'takeReturned', scope: req.scope, messages }
         }
+        case 'limitAction': {
+          const target = this.resolveActive(req.handle)
+          const current = this.limits.current(_id, target.id, target.handle)
+          if (
+            !current ||
+            current.notice.kind !== 'stopped' ||
+            current.notice.at !== req.at ||
+            current.notice.agentId !== req.agent
+          )
+            throw new PreviewError('conflict')
+          const { notice, backup } = current
+          if (req.choice === 'backup' && backup && backup.agentId === req.backup) {
+            await this.ctx.port.request('sessions.retry', {
+              sessionId: target.id,
+              switchAgent: {
+                agentId: backup.agentId,
+                options: backup.options,
+                provider: null,
+                language: this.ctx.locale(),
+              },
+            })
+          } else if (req.choice === 'cancel' && notice.continuesAt !== null) {
+            await this.ctx.port.request('sessions.cancelContinue', { sessionId: target.id })
+          } else if (req.choice === 'retry' && notice.resetPassed && !notice.heldOutside) {
+            await this.ctx.port.request('sessions.retry', { sessionId: target.id })
+          } else if (
+            req.choice === 'plan' &&
+            notice.continuesAt === null &&
+            !notice.resetPassed &&
+            !notice.heldOutside
+          ) {
+            await this.ctx.port.request('sessions.planContinue', { sessionId: target.id })
+          } else throw new PreviewError('conflict')
+          return { action: 'limitAction', handle: target.handle, choice: req.choice }
+        }
         case 'cancelContinue': {
           const target = this.resolveActive(req.handle)
           await this.ctx.port.request('sessions.cancelContinue', { sessionId: target.id })
@@ -975,12 +1075,15 @@ export class SessionControls {
           if (!snap?.session || snap.session.id !== target.id) {
             throw new PreviewError('not_found')
           }
+          const summary =
+            this.summaries.get(target.id) ?? this.ctx.sessionDirectory.rawSummary(target.id)
           const state = projectSessionControls(
             target.handle,
             snap.session,
             Array.isArray(snap.entries) ? snap.entries : [],
-            this.summaries.get(target.id) ?? this.ctx.sessionDirectory.rawSummary(target.id),
+            summary,
           )
+          state.limitNotice = this.limits.watch(_id, target.handle, snap.session, summary)
           return { action: 'readControlState', state }
         }
       }

@@ -33,7 +33,7 @@ impl Pending {
         let reply: LinkedReply = serde_json::from_value(value.clone()).ok()?;
         (reply.action == "openLinked"
             && reply.session.id == self.session_id
-            && reply.session.archived_at.is_none())
+            && (reply.session.archived_at.is_none() || reply.session.source.listed()))
         .then_some(reply.session)
     }
 }
@@ -49,6 +49,12 @@ enum Target {
     Bot(String),
     Routine(String),
     Task(String),
+}
+
+impl super::Live {
+    pub(crate) fn linked_row(&self, session: &str) -> Option<usize> {
+        self.rows.get(session).copied()
+    }
 }
 
 impl Workbench {
@@ -134,6 +140,11 @@ impl Workbench {
         )
     }
 
+    fn linked_conversation_session_id(&self) -> Option<&str> {
+        self.live_tasks_conversation_session_id()
+            .or_else(|| self.bot_terminal_session_id())
+    }
+
     pub(crate) fn sync_linked_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(routine) = self
             .live
@@ -151,7 +162,7 @@ impl Workbench {
                 self.notice(self.theme.tr("Routine unavailable.", "例程不可用。"), cx);
             }
         }
-        let target = self.live_tasks_conversation_session_id();
+        let target = self.linked_conversation_session_id();
         if self
             .live
             .as_ref()
@@ -179,10 +190,10 @@ impl Workbench {
                 self.live.as_mut().unwrap().task_link = Some(Pending {
                     id,
                     token,
-                    page: Page::Overview,
+                    page: self.page,
                     session_id,
                 });
-            } else {
+            } else if self.page != Page::Bots {
                 self.notice(
                     self.theme.tr(
                         "Could not subscribe to task updates.",
@@ -207,7 +218,7 @@ impl Workbench {
         if let Some(index) = self
             .sessions
             .iter()
-            .position(|row| row.session_available() && row.live.session_key() == Some(session_id))
+            .position(|row| row.can_open_thread() && row.live.session_key() == Some(session_id))
         {
             if let Some(live) = self.live.as_mut() {
                 live.linked = None;
@@ -251,13 +262,19 @@ impl Workbench {
             .as_mut()
             .and_then(|live| live.task_link.take_if(|p| p.token == token && p.id == id))
         {
-            if self.live_tasks_conversation_session_id() == Some(&pending.session_id) {
+            if self.page == pending.page
+                && self.linked_conversation_session_id() == Some(&pending.session_id)
+            {
                 if let Ok(data) = result
                     && let Some(summary) = pending.resolve(data)
+                    && (self.page != Page::Bots
+                        || (summary.source.origin.as_deref() == Some("bot_main")
+                            && summary.source.bot_id.as_deref()
+                                == self.live_bots.selected_bot().map(|bot| bot.id.as_str())))
                     && self.upsert_session_summary(summary, window, cx).is_ok()
                 {
                     self.sync_live_sessions(cx);
-                } else {
+                } else if self.page != Page::Bots {
                     self.notice(
                         self.theme.tr(
                             "Could not follow the live task conversation.",
@@ -288,7 +305,7 @@ impl Workbench {
                 .as_ref()
                 .and_then(|live| live.rows.get(&key))
                 .copied()
-            && self.sessions[index].session_available()
+            && self.sessions[index].can_open_thread()
         {
             self.open_session(index, window, cx);
         } else {
@@ -323,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_session_preserves_task_context_and_rejects_different_or_archived_rows() {
+    fn linked_sessions_preserve_task_context_and_only_preview_archived_user_rows() {
         let mut value = json!({
             "action":"openLinked",
             "session":{
@@ -340,5 +357,7 @@ mod tests {
         value["session"]["id"] = json!("run-9");
         value["session"]["archivedAt"] = json!(7);
         assert!(request().resolve(&value).is_none());
+        value["session"]["origin"] = json!("user");
+        assert_eq!(request().resolve(&value).unwrap().archived_at, Some(7));
     }
 }

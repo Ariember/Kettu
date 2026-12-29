@@ -222,6 +222,10 @@ pub(super) fn render(this: &Workbench, mode: Intro, cx: &mut Context<Workbench>)
         .pb(px(16.))
         .gap(px(14.))
         .child(heading(t, mode))
+        .children(action_error(t, &this.live_account.sync, Target::Onboarding))
+        .when(this.live_account.sync.dialog.is_none(), |el| {
+            el.children(action_error(t, &this.live_account.sync, Target::Key))
+        })
         .child(actions)
         .when(mode == Intro::SignedOut, |el| {
             el.when_some(this.guest_relay_issue(), |el, reason| {

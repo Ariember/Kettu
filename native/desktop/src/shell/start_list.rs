@@ -144,14 +144,37 @@ fn project_column_width(column: f32, scale: f32, zh: bool) -> Option<f32> {
     (room >= 48. * scale).then(|| room.min(96. * scale))
 }
 
-fn project_column(name: String, width: f32, t: Theme) -> Div {
+#[derive(Clone, Copy)]
+struct PickupInk {
+    faint: gpui::Hsla,
+    muted: gpui::Hsla,
+}
+
+impl PickupInk {
+    fn new(t: Theme, glow: bool) -> Self {
+        if glow {
+            let ink = t.c("composer-ink");
+            Self {
+                faint: ink.opacity(0.60),
+                muted: ink.opacity(0.62),
+            }
+        } else {
+            Self {
+                faint: t.c("composer-faint"),
+                muted: t.c("composer-muted"),
+            }
+        }
+    }
+}
+
+fn project_column(name: String, width: f32, t: Theme, ink: PickupInk) -> Div {
     div()
         .flex_none()
         .w(px(width))
         .text_right()
         .truncate()
         .text_size(px(12. * t.ui_scale()))
-        .text_color(t.c("composer-faint"))
+        .text_color(ink.faint)
         .child(name)
 }
 
@@ -364,6 +387,7 @@ impl Workbench {
         column: f32,
         stage_height: f32,
         top_inset: f32,
+        glow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -387,12 +411,13 @@ impl Workbench {
         if !shown && !moving {
             return None;
         }
+        let ink = PickupInk::new(t, glow);
         let content = match mode {
             StartListMode::Sessions => {
-                self.render_pickup_sessions(column, max_rows, &pickup, shown, cx)?
+                self.render_pickup_sessions(column, max_rows, &pickup, shown, ink, cx)?
             }
             StartListMode::Artifacts => {
-                self.render_recent_artifacts(column, max_rows, &pickup, shown, cx)?
+                self.render_recent_artifacts(column, max_rows, &pickup, shown, ink, cx)?
             }
             StartListMode::Off => return None,
         };
@@ -463,6 +488,7 @@ impl Workbench {
         max_rows: usize,
         pickup: &Rc<Pickup>,
         interactive: bool,
+        ink: PickupInk,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let archived_projects = &self.sidebar.projects.meta.archived_projects;
@@ -486,7 +512,7 @@ impl Workbench {
                     div()
                         .text_size(px(12. * t.ui_scale()))
                         .font_weight(crate::ui::text_medium(heading))
-                        .text_color(t.c("composer-faint"))
+                        .text_color(ink.faint)
                         .child(heading),
                 ),
         );
@@ -506,6 +532,7 @@ impl Workbench {
                 now,
                 self.demo && session.host_info.updated_at.is_none(),
                 t,
+                ink,
             );
             let project_label = self.resolve_start_list_project_label(
                 Some(session.project.as_str()),
@@ -542,7 +569,7 @@ impl Workbench {
                     )
                     .when_some(status_el, |el, badge| el.child(badge))
                     .when_some(project_width, |el, w| {
-                        el.child(project_column(project_label, w, t))
+                        el.child(project_column(project_label, w, t, ink))
                     }),
             );
         }
@@ -556,6 +583,7 @@ impl Workbench {
         max_rows: usize,
         pickup: &Rc<Pickup>,
         interactive: bool,
+        ink: PickupInk,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let t = self.theme;
@@ -581,7 +609,7 @@ impl Workbench {
                             .w_full()
                             .min_w_0()
                             .gap(px(4.))
-                            .child(render_artifacts_header(false, t, cx))
+                            .child(render_artifacts_header(false, t, ink, cx))
                             .child(
                                 row()
                                     .id("start-list-artifacts-error")
@@ -645,7 +673,7 @@ impl Workbench {
                             .w_full()
                             .min_w_0()
                             .gap(px(4.))
-                            .child(render_artifacts_header(false, t, cx))
+                            .child(render_artifacts_header(false, t, ink, cx))
                             .child(
                                 row()
                                     .id("start-list-artifacts-loading")
@@ -656,8 +684,8 @@ impl Workbench {
                                     .px(px(10.))
                                     .gap(px(8.))
                                     .text_size(px(12. * t.ui_scale()))
-                                    .text_color(t.c("composer-faint"))
-                                    .child(icon("Clock01Icon", 13., t.c("composer-faint")))
+                                    .text_color(ink.faint)
+                                    .child(icon("Clock01Icon", 13., ink.faint))
                                     .child(label),
                             ),
                     );
@@ -670,7 +698,7 @@ impl Workbench {
                 .w_full()
                 .min_w_0()
                 .gap(px(2.))
-                .child(render_artifacts_header(interactive, t, cx));
+                .child(render_artifacts_header(interactive, t, ink, cx));
 
             for (ix, item) in items.into_iter().enumerate() {
                 let id = item.id.clone();
@@ -720,11 +748,11 @@ impl Workbench {
                             div()
                                 .flex_none()
                                 .text_size(px(12. * t.ui_scale()))
-                                .text_color(t.c("composer-muted"))
+                                .text_color(ink.muted)
                                 .child(ago),
                         )
                         .when_some(project_width, |el, w| {
-                            el.child(project_column(project_label, w, t))
+                            el.child(project_column(project_label, w, t, ink))
                         }),
                 );
             }
@@ -741,7 +769,7 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .gap(px(2.))
-            .child(render_artifacts_header(interactive, t, cx));
+            .child(render_artifacts_header(interactive, t, ink, cx));
 
         for (ix, item) in demo_items.into_iter().take(max_rows).enumerate() {
             let title: SharedString = item.title.into();
@@ -777,7 +805,7 @@ impl Workbench {
                         div()
                             .flex_none()
                             .text_size(px(12. * t.ui_scale()))
-                            .text_color(t.c("composer-faint"))
+                            .text_color(ink.faint)
                             .child(item.version),
                     ),
             );
@@ -838,7 +866,12 @@ impl Workbench {
     }
 }
 
-fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+fn render_artifacts_header(
+    show_view_all: bool,
+    t: Theme,
+    ink: PickupInk,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let heading = t.tr("Latest artifacts", "最近的产物");
     let view_all = t.tr("View all", "查看全部");
     row()
@@ -852,7 +885,7 @@ fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workb
             div()
                 .text_size(px(12. * t.ui_scale()))
                 .font_weight(crate::ui::text_medium(heading))
-                .text_color(t.c("composer-faint"))
+                .text_color(ink.faint)
                 .child(heading),
         )
         .when(show_view_all, |el| {
@@ -870,7 +903,7 @@ fn render_artifacts_header(show_view_all: bool, t: Theme, cx: &mut Context<Workb
                     .focus_visible(|s| s.shadow(focus_outline(t)))
                     .hover(|s| s.text_color(t.c("composer-ink")))
                     .text_size(px(12. * t.ui_scale()))
-                    .text_color(t.c("composer-faint"))
+                    .text_color(ink.faint)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_all_artifacts_from_start_list(window, cx);
                     }))
@@ -886,6 +919,7 @@ fn render_pickup_status(
     now_ms: i64,
     hide_demo_time: bool,
     t: Theme,
+    ink: PickupInk,
 ) -> Option<Div> {
     match state {
         PickupState::Waiting => Some(
@@ -914,7 +948,7 @@ fn render_pickup_status(
                 .flex_none()
                 .gap(px(6.))
                 .text_size(px(12. * t.ui_scale()))
-                .text_color(t.c("composer-muted"))
+                .text_color(ink.muted)
                 .child(crate::thread::render_working_dots(
                     ("pickup-dots", session_ix),
                     t,
@@ -946,7 +980,7 @@ fn render_pickup_status(
                 div()
                     .flex_none()
                     .text_size(px(12. * t.ui_scale()))
-                    .text_color(t.c("composer-muted"))
+                    .text_color(ink.muted)
                     .child(if t.zh {
                         format!("{ago}完成")
                     } else {

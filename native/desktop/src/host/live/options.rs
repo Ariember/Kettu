@@ -16,6 +16,7 @@ pub(crate) enum Kind {
     Speed,
     Ultracode,
     Context,
+    Preset,
     Thinking,
 }
 
@@ -57,6 +58,8 @@ impl Collaboration {
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Item {
+    #[serde(default)]
+    pub origin: Option<super::ModelOrigin>,
     pub name: String,
     pub selected: bool,
     pub pending: bool,
@@ -81,6 +84,8 @@ pub(crate) struct Group {
     pub kind: Kind,
     pub toggle: Option<bool>,
     pub disabled: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub choices: Vec<Item>,
 }
 

@@ -2,8 +2,9 @@
 // 仅直连上游（或用户自用的本地反代如 Magpie / CLIProxy），不包含内置本地网关概念。
 
 import { canonicalClaudeModel, harnessOf } from './agents'
+import { antigravityListedEffortGroup } from './antigravity-provider-models'
 import { documentedClaudeEfforts } from './claude-efforts'
-import { carriedEffort, modelHasNoLevels } from './effort'
+import { applyRememberedEffort, carriedEffort, normalizeEffortOption } from './effort'
 import {
   hasOwnLevels,
   listedByOpenCode,
@@ -117,6 +118,12 @@ export interface PendingProviderSwitch {
   target: SessionProviderTarget
   targetProviderName: string
   targetModel: string
+  /** Chosen model option value sent to the host on handoff to the agent's own account. */
+  targetModelValue?: string
+  /** Config option ID for `targetModelValue` from the options the picker showed. */
+  targetModelOptionId?: string
+  /** Non-model option edits staged while a handoff to the agent's own account is pending. */
+  targetOptions?: Record<string, string | boolean>
   mode: 'same-protocol' | 'handoff'
   reason?: 'protocol' | 'thinking-format' | 'official-boundary'
   /** 切换前的目标，便于用户在发出下一轮前撤销。 */
@@ -972,16 +979,39 @@ export function decodeProviderModelChoice(
   }
 }
 
+/** A provider that got another id, or whose models did: their new ids by the old ones. */
+export interface ProviderMoved {
+  fromId: string
+  /** `fromId` where only models moved. */
+  toId: string
+  models?: Readonly<Record<string, string>>
+}
+
+/** The fields that name a model of the provider whose `providerId` stands beside them. */
+const PROVIDER_MODEL_FIELDS: ReadonlySet<string> = new Set([
+  'model',
+  'mainModel',
+  'fastModel',
+  'subagentModel',
+])
+
 /**
  * Points every reference to a model provider in stored data at its new id: `providerId` fields and
- * encoded model choices, also those that are keys. Returns `value` itself when it holds none.
+ * encoded model choices, also those that are keys. `models` has the new ids of its models by the
+ * old ones, for when those change. Returns `value` itself when nothing in it does.
  */
-export function moveProviderRefs<T>(value: T, fromId: string, toId: string): T {
+export function moveProviderRefs<T>(
+  value: T,
+  fromId: string,
+  toId: string,
+  models: Readonly<Record<string, string>> = {},
+): T {
   const fromPrefix = encodeProviderModelChoice(fromId, '')
+  const modelNow = (id: string): string => (Object.hasOwn(models, id) ? models[id]! : id)
   const visit = (node: unknown): unknown => {
     if (typeof node === 'string') {
       return node.startsWith(fromPrefix)
-        ? encodeProviderModelChoice(toId, node.slice(fromPrefix.length))
+        ? encodeProviderModelChoice(toId, modelNow(node.slice(fromPrefix.length)))
         : node
     }
     if (Array.isArray(node)) {
@@ -991,9 +1021,18 @@ export function moveProviderRefs<T>(value: T, fromId: string, toId: string): T {
     if (typeof node !== 'object' || node === null) return node
     let changed = false
     const next: Record<string, unknown> = {}
+    const ofProvider = 'providerId' in node && node.providerId === fromId
     for (const [key, item] of Object.entries(node)) {
       const at = visit(key) as string
-      next[at] = key === 'providerId' && item === fromId ? toId : visit(item)
+      // What is kept under the new id already stands.
+      if (at !== key && Object.hasOwn(node, at)) {
+        changed = true
+        continue
+      }
+      if (ofProvider && key === 'providerId') next[at] = toId
+      else if (ofProvider && PROVIDER_MODEL_FIELDS.has(key) && typeof item === 'string') {
+        next[at] = modelNow(visit(item) as string)
+      } else next[at] = visit(item)
       if (at !== key || next[at] !== item) changed = true
     }
     return changed ? next : node
@@ -1041,7 +1080,9 @@ export function isKettuManagedModelValue(value: string): boolean {
     lower === 'custom:kettu' ||
     lower === KIMI_KETTU_MODEL ||
     lower.startsWith(HERMES_KETTU_MODEL_PREFIX) ||
-    lower.startsWith('custom:kettu-')
+    lower.startsWith('custom:kettu-') ||
+    lower.startsWith('custom_provider:kettu/') ||
+    lower.startsWith('custom_provider:kettu-')
   )
 }
 
@@ -1091,10 +1132,11 @@ const CODEX_EFFORT_LEVELS: readonly string[] = [
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ]
 const CODEX_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
 const CLAUDE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
-const CLAUDE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'max']
+const CLAUDE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
 const PI_EFFORT_LEVELS: readonly string[] = [
   'off',
   'minimal',
@@ -1126,7 +1168,7 @@ const DEEPSEEK_EFFORT_LEVELS: readonly string[] = [
   'xhigh',
   'max',
 ]
-const DEEPSEEK_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'max']
+const DEEPSEEK_DEFAULT_EFFORT_LEVELS: readonly string[] = ['off', 'low', 'high', 'max']
 const JUNIE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
 const JUNIE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
 const CODEBUDDY_EFFORT_LEVELS: readonly string[] = [
@@ -1141,6 +1183,8 @@ const CODEBUDDY_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'hi
 const QODER_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
 const QODER_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
 const DIMCODE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const KIMI_EFFORT_LEVELS: readonly string[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
+const KIMI_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
 const THREE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
 const GROK_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
 const GROK_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
@@ -1158,6 +1202,8 @@ const HERMES_EFFORT_LEVELS: readonly string[] = [
   'max',
 ]
 const HERMES_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const GOOSE_EFFORT_LEVELS: readonly string[] = ['off', 'low', 'medium', 'high', 'max']
+const GOOSE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['off', 'low', 'medium', 'high', 'max']
 
 /**
  * Built-in Antigravity (`agy`) gateway models whose `-<level>` variants `agy` groups under the
@@ -1172,6 +1218,13 @@ const ANTIGRAVITY_CATALOG_EFFORT_LEVELS: Readonly<Record<string, readonly string
   'gemini-4-argon': ['low', 'medium', 'high'],
   'gemini-3.8-flash': ['low', 'medium', 'high'],
 }
+
+export {
+  antigravityListedEffortGroup,
+  groupAntigravityProviderModels,
+  offeredProviderModelsForHarness,
+  parseAntigravityEffortVariant,
+} from './antigravity-provider-models'
 
 /**
  * Returns the ordered effort levels that Antigravity (`agy`) natively supports as `-<level>`
@@ -1198,6 +1251,7 @@ export function providerEffortOptionId(harnessId: HarnessId): string | null {
       return 'effort'
     case 'pi':
     case 'antigravity':
+    case 'goose':
       return 'thought_level'
     case 'omp':
       return 'thinking'
@@ -1364,8 +1418,15 @@ export function providerModelEffortLevels(
       if (model?.reasoning === true) return [...GROK_DEFAULT_EFFORT_LEVELS]
       return []
     }
+    case 'kimi': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, KIMI_EFFORT_LEVELS, { none: 'off' })
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...KIMI_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
     case 'minimax':
-    case 'kimi':
     case 'droid': {
       if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
         const levels = normalize(model.reasoningLevels, THREE_EFFORT_LEVELS)
@@ -1388,6 +1449,17 @@ export function providerModelEffortLevels(
         if (levels.length > 0) return levels
       }
       if (model?.reasoning === true) return [...HERMES_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'goose': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, GOOSE_EFFORT_LEVELS, {
+          none: 'off',
+          xhigh: 'max',
+        })
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...GOOSE_DEFAULT_EFFORT_LEVELS]
       return []
     }
     case 'antigravity': {
@@ -1504,6 +1576,7 @@ export interface ResolveProviderEffortParams {
   knownLevels: Readonly<Record<string, ConfigOption>> | undefined
   fallbackOption: SelectConfigOption | undefined
   pickedValue: string | undefined
+  rememberedEfforts?: Readonly<Record<string, string>>
   /**
    * The options an open session reported, when the levels are for that session as it runs. It takes
    * no other levels, so its own show whatever the provider or another session lists for the model.
@@ -1516,7 +1589,8 @@ export interface ResolveProviderEffortParams {
  * - Official/built-in models (`providerView === null`) return `fallbackOption` untouched.
  * - An open session that reported its options (`sessionConfig`) shows its own levels.
  * - Custom provider models with `reasoning: false` return `undefined`.
- * - Custom provider models with explicit `reasoningLevels` always synthesize from those levels.
+ * - Custom provider models with explicit `reasoningLevels` always synthesize from those levels, in
+ *   Codex with the modes it has of its own.
  * - Pi's come from what its launch sets, OpenCode's from its earlier session on the same model.
  * - Otherwise reuses cached `knownLevels[model]` only when it exposes usable tunable levels
  *   (ignoring empty or single-choice `none`/`off`/`default` placeholders), falling back to
@@ -1560,11 +1634,15 @@ export function resolveProviderEffortOption({
   knownLevels,
   fallbackOption,
   pickedValue,
+  rememberedEfforts,
   sessionConfig,
 }: ResolveProviderEffortParams): SelectConfigOption | undefined {
-  if (!harnessId || !providerView) return fallbackOption
+  if (!harnessId || !providerView) {
+    return fallbackOption ? normalizeEffortOption(fallbackOption) : fallbackOption
+  }
   if (sessionConfig?.some((o) => o.category === 'model' || o.category === 'thought_level')) {
-    return findSelectByCategory(sessionConfig, 'thought_level')
+    const live = findSelectByCategory(sessionConfig, 'thought_level')
+    return live ? normalizeEffortOption(live) : live
   }
   const lookupModel =
     harnessId === 'hermes' ? stripHermesKettuPrefix(providerView.model) : providerView.model
@@ -1575,9 +1653,9 @@ export function resolveProviderEffortOption({
     hasUsableEffortChoices(fallbackOption) && fallbackOption.value !== undefined
       ? String(fallbackOption.value)
       : undefined
-  const effectivePicked = pickedValue ?? fallbackValue
-  // These take the levels Kettu starts them with, so what they listed for an official model of the
-  // same name never applies.
+  const effectivePicked = pickedValue ?? (rememberedEfforts ? undefined : fallbackValue)
+  let resolved: SelectConfigOption | undefined
+  // These take the levels Kettu starts them with, not what they listed for an official model.
   if (
     harnessId !== 'claude-code' &&
     harnessId !== 'deepseek' &&
@@ -1590,26 +1668,54 @@ export function resolveProviderEffortOption({
         ? listedByOpenCode(providerView, knownLevels)
         : findKnownProviderLevels(knownLevels, harnessId, providerView.model)
     if (hasUsableEffortChoices(known)) {
-      const levels = known.choices.map((c) => c.value)
-      const carried = effectivePicked ? carriedEffort(levels, effectivePicked) : null
-      return {
-        ...known,
-        value: carried ?? String(known.value),
-      }
+      const carried = effectivePicked
+        ? carriedEffort(
+            known.choices.map((c) => c.value),
+            effectivePicked,
+          )
+        : null
+      resolved = normalizeEffortOption({ ...known, value: carried ?? String(known.value) })
     }
   }
-  const effectiveModelMeta = modelMeta ?? { id: providerView.model }
-  const built = buildProviderEffortOption(
-    harnessId,
-    effectiveModelMeta,
-    effectivePicked,
-    harnessId === 'pi'
-      ? providerStartLevels(harnessId, providerView, providerRecord, undefined)
-      : undefined,
-  )
-  return built && built.type === 'select' && built.choices
-    ? (built as SelectConfigOption)
-    : undefined
+  let groupedAntigravityBaseId: string | null = null
+  if (!resolved) {
+    const antigravityGroup =
+      harnessId === 'antigravity' && providerRecord
+        ? antigravityListedEffortGroup(providerRecord.models, providerView.model)
+        : null
+    if (antigravityGroup) {
+      groupedAntigravityBaseId = antigravityGroup.baseId
+      const built = buildProviderEffortOption(
+        harnessId,
+        modelMeta ?? { id: providerView.model },
+        effectivePicked ?? antigravityGroup.matchedLevel ?? undefined,
+        antigravityGroup.levels,
+      )
+      resolved =
+        built?.type === 'select' && built.choices ? (built as SelectConfigOption) : undefined
+    } else {
+      const startLevels =
+        harnessId === 'pi' || harnessId === 'codex'
+          ? providerStartLevels(harnessId, providerView, providerRecord, knownLevels)
+          : undefined
+      const built = buildProviderEffortOption(
+        harnessId,
+        modelMeta ?? { id: providerView.model },
+        effectivePicked,
+        startLevels,
+      )
+      resolved =
+        built?.type === 'select' && built.choices ? (built as SelectConfigOption) : undefined
+    }
+  }
+  if (pickedValue !== undefined) return resolved
+  const key = encodeProviderModelChoice(providerView.providerId, providerView.model)
+  const restored = applyRememberedEffort(resolved, rememberedEfforts, key)
+  if (groupedAntigravityBaseId && restored === resolved) {
+    const baseKey = encodeProviderModelChoice(providerView.providerId, groupedAntigravityBaseId)
+    return applyRememberedEffort(resolved, rememberedEfforts, baseKey)
+  }
+  return restored
 }
 
 export interface ResolvePickerEffortParams extends ResolveProviderEffortParams {
@@ -1617,11 +1723,7 @@ export interface ResolvePickerEffortParams extends ResolveProviderEffortParams {
   officialDisabled?: boolean
 }
 
-/**
- * Resolves the `thought_level` option shown by `AgentModelPicker` in both Bot mode (`isBotMode:
- * true`) and standard session/new-session mode so both share custom provider effort synthesis
- * without leaking stale official defaults into Bot mode or hiding official/non-reasoning rules.
- */
+/** Resolves `thought_level` for `AgentModelPicker` in both Bot and session/new-session modes. */
 export function resolvePickerEffortOption({
   isBotMode,
   harnessId,
@@ -1630,6 +1732,7 @@ export function resolvePickerEffortOption({
   knownLevels,
   fallbackOption,
   pickedValue,
+  rememberedEfforts,
   sessionConfig,
   officialDisabled = false,
 }: ResolvePickerEffortParams): SelectConfigOption | undefined {
@@ -1642,6 +1745,7 @@ export function resolvePickerEffortOption({
     knownLevels,
     fallbackOption: effectiveFallback,
     pickedValue,
+    rememberedEfforts: isBotMode ? undefined : rememberedEfforts,
     sessionConfig,
   })
 }
@@ -1684,34 +1788,6 @@ export function resolveBotPickedProviderEffort({
   return chosen.value
 }
 
-export interface ResolveSideChatEffortParams {
-  targetAgentId: AgentId | null
-  isOwnAgent: boolean
-  modelOverride: string | null
-  effortOverride?: string | null
-  sessionConfig: readonly ConfigOption[]
-  sessionProvider: SessionProviderView | null
-  targetCached:
-    | {
-        config?: readonly ConfigOption[]
-        levels?: Readonly<Record<string, ConfigOption>>
-        noLevels?: readonly string[]
-      }
-    | undefined
-  targetProviderConfig: AgentProvidersConfig | null | undefined
-  providers: readonly ProviderRouteCandidate[]
-  defaultProviderModelValue?: string | null
-}
-
-export interface ResolvedSideChatEffort {
-  /** Target `thought_level` option with `.value` reflecting the inherited or agent-default effort. */
-  option: SelectConfigOption | null
-  /** Whether `.value` is inherited/carried from the parent session's active effort. */
-  followsSession: boolean
-  /** Effective explicit effort override clamped to `option`, or null when following / unsupported. */
-  effectiveOverride: string | null
-}
-
 function isSelectOptionWithChoices(
   option: ConfigOption | null | undefined,
 ): option is SelectConfigOption {
@@ -1726,186 +1802,6 @@ function findSelectByCategory(
     (option): option is SelectConfigOption =>
       option.category === category && isSelectOptionWithChoices(option),
   )
-}
-
-function peerModelAlias(
-  modelOption: SelectConfigOption | undefined,
-  modelValue: string,
-): string | undefined {
-  if (!modelOption) return undefined
-  const choice = modelOption.choices.find((item) => item.value === modelValue)
-  return choice?.shownAs ?? modelOption.choices.find((item) => item.shownAs === modelValue)?.value
-}
-
-/**
- * Clamps an explicit side-chat effort override to `option`'s choices: preserves exact matches,
- * carries down to the nearest lower supported level when ranked, and clears unsupported overrides.
- */
-export function carrySideChatEffortOverride(
-  option: SelectConfigOption | null | undefined,
-  wantedEffort: string | null | undefined,
-): string | null {
-  if (!wantedEffort || !option) return null
-  if (option.choices.some((choice) => choice.value === wantedEffort)) return wantedEffort
-  return carriedEffort(
-    option.choices.map((choice) => choice.value),
-    wantedEffort,
-  )
-}
-
-/**
- * Resolves the side-chat `thought_level` select option, inherited effort value, and clamped
- * explicit override in lockstep with the main composer and host execution path:
- * - Custom Model API targets use `resolveProviderEffortOption` with the parent session's live
- *   effort as fallback when answering on the session's own agent (never baking `effortOverride`
- *   into the option's inherited `.value`).
- * - Official models on the session's own agent carry the parent session's active effort onto the
- *   target model's supported levels, matching host fork/hidden inheritance.
- * - Cross-agent targets and models without parent effort use the target agent/model default.
- */
-export function resolveSideChatEffort({
-  targetAgentId,
-  isOwnAgent,
-  modelOverride,
-  effortOverride = null,
-  sessionConfig,
-  sessionProvider,
-  targetCached,
-  targetProviderConfig,
-  providers,
-  defaultProviderModelValue = null,
-}: ResolveSideChatEffortParams): ResolvedSideChatEffort {
-  if (!targetAgentId) {
-    return { option: null, followsSession: false, effectiveOverride: null }
-  }
-  const targetHarness = harnessOf(targetAgentId)
-  const liveModelOpt = isOwnAgent ? findSelectByCategory(sessionConfig, 'model') : undefined
-  const liveEffortOpt = isOwnAgent
-    ? findSelectByCategory(sessionConfig, 'thought_level')
-    : undefined
-  const liveEffortVal =
-    typeof liveEffortOpt?.value === 'string' && liveEffortOpt.value.trim() !== ''
-      ? liveEffortOpt.value
-      : undefined
-
-  const explicitProvider = modelOverride ? decodeProviderModelChoice(modelOverride) : null
-  const providerTarget: SessionProviderView | null = explicitProvider
-    ? { providerId: explicitProvider.providerId, model: explicitProvider.modelId }
-    : modelOverride === null && isOwnAgent && sessionProvider
-      ? sessionProvider
-      : modelOverride === null &&
-          supportsModelProviders(targetHarness) &&
-          targetProviderConfig?.officialDisabled === true
-        ? (() => {
-            const decodedDefault = defaultProviderModelValue
-              ? decodeProviderModelChoice(defaultProviderModelValue)
-              : null
-            if (decodedDefault) {
-              return { providerId: decodedDefault.providerId, model: decodedDefault.modelId }
-            }
-            return resolveAgentDefaultProviderView({
-              harnessId: targetHarness,
-              providerConfig: targetProviderConfig,
-              providers,
-            })
-          })()
-        : null
-
-  if (providerTarget) {
-    const providerRecord = providers.find((provider) => provider.id === providerTarget.providerId)
-    const resolved = resolveProviderEffortOption({
-      harnessId: targetHarness,
-      providerView: providerTarget,
-      providerRecord,
-      knownLevels: targetCached?.levels,
-      fallbackOption: isOwnAgent ? liveEffortOpt : undefined,
-      pickedValue: undefined,
-      ...(isOwnAgent && providerTarget === sessionProvider ? { sessionConfig } : {}),
-    })
-    if (!resolved) {
-      return { option: null, followsSession: false, effectiveOverride: null }
-    }
-    const carriedSession =
-      isOwnAgent && liveEffortVal ? carrySideChatEffortOverride(resolved, liveEffortVal) : null
-    const option =
-      carriedSession !== null && carriedSession !== resolved.value
-        ? { ...resolved, value: carriedSession }
-        : resolved
-    return {
-      option,
-      followsSession: carriedSession !== null,
-      effectiveOverride: carrySideChatEffortOverride(option, effortOverride),
-    }
-  }
-
-  if (isOwnAgent && !sessionProvider) {
-    const liveActiveChoice =
-      liveModelOpt && typeof liveModelOpt.value === 'string'
-        ? liveModelOpt.choices.find((choice) => choice.value === liveModelOpt.value)
-        : undefined
-    const matchesLiveModel =
-      modelOverride === null ||
-      (liveModelOpt !== undefined &&
-        (modelOverride === liveModelOpt.value ||
-          modelOverride === liveActiveChoice?.shownAs ||
-          (liveActiveChoice?.modelId !== undefined && modelOverride === liveActiveChoice.modelId)))
-    if (matchesLiveModel) {
-      if (liveEffortOpt) {
-        return {
-          option: liveEffortOpt,
-          followsSession: true,
-          effectiveOverride: carrySideChatEffortOverride(liveEffortOpt, effortOverride),
-        }
-      }
-      if (liveModelOpt) {
-        return { option: null, followsSession: false, effectiveOverride: null }
-      }
-    }
-  }
-
-  const cachedModelOpt = findSelectByCategory(targetCached?.config, 'model')
-  const lookupModelOpt = liveModelOpt ?? cachedModelOpt
-  const effectiveOfficialModel =
-    modelOverride ?? (typeof cachedModelOpt?.value === 'string' ? cachedModelOpt.value : null)
-  const peer = effectiveOfficialModel
-    ? peerModelAlias(lookupModelOpt, effectiveOfficialModel)
-    : undefined
-
-  if (
-    modelHasNoLevels(targetCached?.noLevels, effectiveOfficialModel) ||
-    (peer !== undefined && modelHasNoLevels(targetCached?.noLevels, peer))
-  ) {
-    return { option: null, followsSession: false, effectiveOverride: null }
-  }
-
-  const perModel =
-    (effectiveOfficialModel ? targetCached?.levels?.[effectiveOfficialModel] : undefined) ??
-    (peer ? targetCached?.levels?.[peer] : undefined)
-  const baseOption =
-    (isSelectOptionWithChoices(perModel) ? perModel : undefined) ??
-    findSelectByCategory(targetCached?.config, 'thought_level') ??
-    (isOwnAgent ? liveEffortOpt : undefined)
-
-  if (!baseOption) {
-    const optionsKnown = liveModelOpt !== undefined || targetCached !== undefined
-    return {
-      option: null,
-      followsSession: false,
-      effectiveOverride: optionsKnown ? null : (effortOverride ?? null),
-    }
-  }
-
-  const carriedSession =
-    isOwnAgent && liveEffortVal ? carrySideChatEffortOverride(baseOption, liveEffortVal) : null
-  const option =
-    carriedSession !== null && carriedSession !== baseOption.value
-      ? { ...baseOption, value: carriedSession }
-      : baseOption
-  return {
-    option,
-    followsSession: carriedSession !== null,
-    effectiveOverride: carrySideChatEffortOverride(option, effortOverride),
-  }
 }
 
 type ProviderRouteCandidate = Pick<

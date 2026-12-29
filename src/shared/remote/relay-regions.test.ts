@@ -1,4 +1,4 @@
-import { createPrivateKey, sign } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import vectors from './relay-vectors.json'
 import {
@@ -1587,6 +1587,101 @@ describe('relay region groups, 48-region list capacity, and multi-relay relay.ow
     expect(communityPlan.map((r) => r.id)).toEqual(['main', 'comm-1', 'legacy-comm'])
   })
 
+  it('retains at least one active non-draining domain official node when fastest official nodes are pinned (#11361)', () => {
+    const pin = v.list.regions[1]!.pin!
+    const mk = (id: string, extra: Partial<ListedRegion> = {}): ListedRegion => ({
+      id,
+      name: id,
+      country: 'CN',
+      url: `https://${id}.relay.kettu.sh`,
+      pin: null,
+      state: 'active',
+      group: 'official',
+      penaltyMs: 0,
+      ...extra,
+    })
+    const own: RegionList = {
+      serial: 20,
+      issuedAt: 2000,
+      place: { country: 'CN', asn: 4134 },
+      regions: [
+        mk('main', { url: MAIN, group: undefined }),
+        mk('sh-ip', { url: 'https://203.0.113.1:7443', pin, country: 'CN' }),
+        mk('gz-ip', { url: 'https://203.0.113.2:7443', pin, country: 'CN' }),
+        mk('hk-ip', { url: 'https://203.0.113.3:7443', pin, country: 'HK' }),
+        mk('probe-dom', { state: 'probe', country: 'CN' }),
+        mk('hz-dom', { country: 'CN' }),
+        mk('jp-dom', { country: 'JP' }),
+        mk('comm-dom', { group: 'community', country: 'CN' }),
+        mk('untrusted', { url: 'https://evil.example.com', country: 'CN' }),
+      ],
+      stun: [],
+    }
+    const rtts: Record<string, number> = {
+      'sh-ip': 10,
+      'gz-ip': 12,
+      'hk-ip': 18,
+      'probe-dom': 5,
+      'hz-dom': 40,
+      'jp-dom': 70,
+      'comm-dom': 8,
+      untrusted: 25,
+    }
+
+    const plan = hostRegions({
+      main: MAIN,
+      own,
+      preferred: [],
+      hostRtt: (r) => rtts[r.id] ?? null,
+      group: 'official',
+      includeMain: false,
+    })
+    expect(plan.map((r) => r.id)).toEqual(['sh-ip', 'gz-ip', 'hk-ip', 'hz-dom'])
+    expect(plan.some((r) => r.id === 'main' || r.id === 'comm-dom' || r.id === 'untrusted')).toBe(
+      false,
+    )
+
+    // Draining the fallback domain official node switches to the next active domain official node.
+    const drainedPlan = hostRegions({
+      main: MAIN,
+      own,
+      preferred: [],
+      draining: new Set(['https://hz-dom.relay.kettu.sh']),
+      hostRtt: (r) => rtts[r.id] ?? null,
+      group: 'official',
+      includeMain: false,
+    })
+    expect(drainedPlan.map((r) => r.id)).toEqual(['sh-ip', 'gz-ip', 'hk-ip', 'jp-dom'])
+
+    // Even when preferred fills MAX_REGIONS with pinned nodes, one domain official node is kept.
+    const pinnedPreferred = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id, i) =>
+      mk(id, { url: `https://203.0.113.${10 + i}:7443`, pin, country: 'US' }),
+    )
+    const cappedPlan = hostRegions({
+      main: MAIN,
+      own,
+      preferred: pinnedPreferred,
+      hostRtt: (r) => rtts[r.id] ?? null,
+      group: 'official',
+      includeMain: false,
+    })
+    expect(cappedPlan).toHaveLength(8)
+    expect(cappedPlan.some((r) => r.id === 'hz-dom' && !r.pin)).toBe(true)
+
+    // When no active non-draining domain official node exists, pinned official nodes stay intact
+    // without pulling in main or community nodes.
+    const allDomDraining = hostRegions({
+      main: MAIN,
+      own,
+      preferred: [],
+      draining: new Set(['https://hz-dom.relay.kettu.sh', 'https://jp-dom.relay.kettu.sh']),
+      hostRtt: (r) => rtts[r.id] ?? null,
+      group: 'official',
+      includeMain: false,
+    })
+    expect(allDomDraining.map((r) => r.id)).toEqual(['sh-ip', 'gz-ip', 'hk-ip'])
+  })
+
   it('parses extended relay.own messages with owns[], groups[], and policy', () => {
     const parsed = parseRelayOwn(
       {
@@ -1622,5 +1717,72 @@ describe('relay region groups, 48-region list capacity, and multi-relay relay.ow
         order: ['own:https://a.example.com', 'official', 'own:https://b.example.com', 'community'],
       },
     })
+  })
+})
+
+describe('RegionSource.verifyDetailed', () => {
+  function makeSignedRegionList(
+    privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
+    keyId: string,
+    serial: number,
+    mainOrigin: string,
+  ) {
+    const body = {
+      v: 1,
+      serial,
+      issuedAt: 1_770_000_000 + serial,
+      place: { country: 'US', asn: 64512 },
+      regions: [
+        { id: 'main', name: 'Main', country: 'US', url: mainOrigin, state: 'active' },
+        {
+          id: 'hk-1',
+          name: 'Hong Kong',
+          country: 'HK',
+          url: 'https://hk-1.relay.example.test',
+          state: 'active',
+        },
+      ],
+    }
+    const payload = Buffer.from(JSON.stringify(body)).toString('base64url')
+    const signature = sign(null, Buffer.from(`kettu-regions/1\n${payload}`), privateKey).toString(
+      'base64url',
+    )
+    return { key: keyId, payload, signature }
+  }
+
+  it('distinguishes stale serials from invalid signatures while keeping verify() null', async () => {
+    const mainOrigin = 'https://relay.example.test'
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const rawPub = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)
+    const keys = { k1: rawPub.toString('base64url') }
+    const source = new RegionSource({
+      main: mainOrigin,
+      keys,
+      fetchList: async () => ({ status: 304, etag: null, body: null }),
+      changed: () => {},
+      log: () => {},
+    })
+
+    const newer = makeSignedRegionList(privateKey, 'k1', 12, mainOrigin)
+    const stale = makeSignedRegionList(privateKey, 'k1', 10, mainOrigin)
+    const badSig = { ...newer, signature: 'A'.repeat(86) }
+
+    const ok = await source.verifyDetailed(newer)
+    expect(ok.ok).toBe(true)
+    if (ok.ok) expect(ok.list.serial).toBe(12)
+
+    expect(await source.verifyDetailed(stale)).toEqual({
+      ok: false,
+      reason: 'stale',
+      serial: 10,
+      current: 12,
+    })
+    expect(await source.verify(stale)).toBeNull()
+
+    expect(await source.verifyDetailed(badSig)).toEqual({
+      ok: false,
+      reason: 'invalid',
+    })
+    expect(await source.verify(badSig)).toBeNull()
   })
 })

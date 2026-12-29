@@ -1,46 +1,6 @@
-use super::{Chip, Detail, PlanStepState, Workbench, pr_badge_color, ui};
+use super::{Chip, Detail, Workbench, plan, pr_badge_color, ui};
 use crate::ui::{col, icon, row};
 use gpui::{Context, Div, ListAlignment, ListState, Role, div, list, prelude::*, px};
-
-fn step_indicator(state: PlanStepState, running: bool, t: ui::Theme) -> Div {
-    let scale = t.ui_scale();
-    let accent = t.c("thread-trail");
-    row()
-        .mt(px(2.5 * scale))
-        .size(px(14. * scale))
-        .flex_none()
-        .justify_center()
-        .rounded_full()
-        .bg(t.c("bg-surface"))
-        .map(|d| match state {
-            PlanStepState::Completed => {
-                d.bg(accent)
-                    .child(icon("Tick02Icon", 11. * scale, t.c("bg-surface")))
-            }
-            _ if running => d.child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let arc = |sweep, color, window: &mut gpui::Window| {
-                            crate::sidebar::paint_ring_arc(
-                                window,
-                                bounds.center(),
-                                6. * scale,
-                                1.6 * scale,
-                                0.6,
-                                sweep,
-                                color,
-                            );
-                        };
-                        arc(std::f32::consts::TAU, accent.opacity(0.16), window);
-                        arc(2.2, accent, window);
-                    },
-                )
-                .size_full(),
-            ),
-            _ => d.border_1().border_color(t.c("shell-line-strong")),
-        })
-}
 
 impl Workbench {
     pub(super) fn header_details(
@@ -51,29 +11,56 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let scale = self.theme.ui_scale();
+        let plan_rows = chips.iter().find_map(|chip| {
+            let Detail::Plan(plan) = &chip.detail else {
+                return None;
+            };
+            Some(plan::Rows::build(self, index, plan, cx))
+        });
+        // Keep the meter visible while a standalone plan scrolls. The overflow
+        // popover has a single scroll container shared by all its sections.
+        let fixed_header = if chips.len() == 1
+            && let Detail::Plan(plan) = &chips[0].detail
+            && let Some(rows) = &plan_rows
+        {
+            Some(self.render_plan_row(index, plan, rows, 0, cx))
+        } else {
+            None
+        };
+        let offset = usize::from(fixed_header.is_some());
         let count = |chip: &Chip| match &chip.detail {
-            Detail::Plan(plan) => 1 + plan.progress.steps.len(),
+            Detail::Plan(_) => plan_rows.as_ref().map_or(0, |rows| rows.len() - offset),
             Detail::Family(family) => 1 + family.members.len(),
             Detail::PullRequests => self.sessions[index].live.prs().len(),
             Detail::Pane(_) => 1,
             Detail::More => 0,
         };
         let total = chips.iter().map(|chip| count(chip)).sum::<usize>();
-        let inner = (height - 16.).max(1.);
-        let body = div().max_h(px(height)).p(px(8.));
+        let inner = (height - 16. - offset as f32 * 48. * scale).max(1.);
+        let body = col().max_h(px(height)).p(px(8.)).children(fixed_header);
         // Short popovers hug their contents. Once the minimum row heights
         // fill the viewport, use a single list, including the overflow menu.
         if total as f32 * 28. * scale <= inner {
             let mut rows = col().min_w_0();
             for chip in chips {
                 for item in 0..count(chip) {
-                    rows = rows.child(self.detail_row(index, chip, item, cx));
+                    rows = rows.child(self.detail_row(
+                        index,
+                        chip,
+                        item + offset,
+                        plan_rows.as_ref(),
+                        cx,
+                    ));
                 }
             }
             return body
-                .id("header-popup-scroll")
-                .overflow_y_scroll()
-                .child(rows)
+                .child(
+                    div()
+                        .id("header-popup-scroll")
+                        .max_h(px(inner))
+                        .overflow_y_scroll()
+                        .child(rows),
+                )
                 .into_any_element();
         }
         let groups: Vec<_> = chips
@@ -89,12 +76,21 @@ impl Workbench {
             let unchanged = previous.min(total);
             state.splice(unchanged..previous, total - unchanged);
         }
+        if chips.len() == 1
+            && let Some(rows) = &plan_rows
+            && !self.header_popup.plan.scrolled.replace(true)
+            && let Some(first) = rows.first_unfinished
+        {
+            state.scroll_to_reveal_item(first.saturating_sub(offset));
+        }
         let items = list(
             state.clone(),
             cx.processor(move |this, mut item: usize, _, cx| {
                 for (chip, len) in &groups {
                     if item < *len {
-                        return this.detail_row(index, chip, item, cx).into_any_element();
+                        return this
+                            .detail_row(index, chip, item + offset, plan_rows.as_ref(), cx)
+                            .into_any_element();
                     }
                     item -= len;
                 }
@@ -113,7 +109,14 @@ impl Workbench {
         .into_any_element()
     }
 
-    fn detail_row(&self, index: usize, chip: &Chip, item: usize, cx: &mut Context<Self>) -> Div {
+    fn detail_row(
+        &self,
+        index: usize,
+        chip: &Chip,
+        item: usize,
+        plan_rows: Option<&plan::Rows>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let scale = t.ui_scale();
         let line = |id: &'static str, i: usize, label: String| {
@@ -136,111 +139,9 @@ impl Workbench {
         };
         let mut body = col().min_w_0().pb(px(2.));
         match &chip.detail {
-            Detail::Plan(plan) if item == 0 => {
-                let updated = self.sessions[index]
-                    .host_info
-                    .task_plan
-                    .as_ref()
-                    .and_then(|p| p.updated_at)
-                    .map(|at| {
-                        let age = crate::reminders_live::format_relative_ago(
-                            at,
-                            crate::reminders_live::now_millis(),
-                            t.zh,
-                        );
-                        if t.zh {
-                            format!("{age}更新")
-                        } else {
-                            format!("Updated {age}")
-                        }
-                    });
-                body = body.child(
-                    row()
-                        .px(px(7. * scale))
-                        .py(px(4. * scale))
-                        .gap(px(9. * scale))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(ui::ui_medium(t))
-                                .child(t.tr("Task progress", "任务进度")),
-                        )
-                        .when_some(updated, |d, text| {
-                            d.child(
-                                ui::test_target(div(), "plan-updated")
-                                    .text_size(px(t.ui - 1.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(text),
-                            )
-                        })
-                        .child(div().text_color(t.c("text-secondary")).child(plan.count())),
-                );
-            }
             Detail::Plan(plan) => {
-                let i = item - 1;
-                if let Some(step) = plan.progress.steps.get(i) {
-                    let running = step.state == PlanStepState::InProgress && plan.current;
-                    let status = match step.state {
-                        PlanStepState::Completed => t.tr("Completed", "已完成"),
-                        PlanStepState::InProgress if running => t.tr("In progress", "进行中"),
-                        PlanStepState::InProgress => t.tr("Unfinished", "未完成"),
-                        PlanStepState::Pending => t.tr("Pending", "未开始"),
-                    };
-                    let accent = t.c("thread-trail");
-                    let mark = step_indicator(step.state, running, t);
-                    let label = format!("{status} · {}", step.text);
-                    let step_row = row();
-                    #[cfg(feature = "visual-tests")]
-                    let step_row = ui::test_target(step_row, &format!("plan-line-{i}"));
-                    let step_row = step_row
-                        .id(("plan-line", i))
-                        .role(Role::Group)
-                        .aria_label(label)
-                        .w_full()
-                        .px(px(7. * scale))
-                        .gap(px(8.));
-                    body = body
-                        .pb(px(0.))
-                        .relative()
-                        .when(plan.progress.total > 1, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left(px(14. * scale - 0.5))
-                                    .top(px(if i == 0 { 15. * scale } else { 0. }))
-                                    .when(i + 1 == plan.progress.total, |d| d.h(px(15. * scale)))
-                                    .when(i + 1 < plan.progress.total, |d| d.bottom_0())
-                                    .w(px(1.))
-                                    .bg(t.c("shell-line-strong")),
-                            )
-                        })
-                        .child(
-                            step_row
-                                .relative()
-                                .items_start()
-                                .py(px(5.5 * scale))
-                                .child(mark)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .line_height(px(19. * scale))
-                                        .when(!running, |d| d.text_color(t.c("text-secondary")))
-                                        .child(step.text.clone()),
-                                )
-                                .when(running, |d| {
-                                    d.child(
-                                        ui::test_target(div(), "plan-running")
-                                            .flex_none()
-                                            .line_height(px(19. * scale))
-                                            .text_size(px(t.ui - 1.))
-                                            .text_color(accent)
-                                            .child(status),
-                                    )
-                                }),
-                        );
+                if let Some(rows) = plan_rows {
+                    return self.render_plan_row(index, plan, rows, item, cx);
                 }
             }
             Detail::Family(family) => {

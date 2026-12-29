@@ -861,11 +861,35 @@ impl Workbench {
             stack = stack.child(idle_card);
         }
 
+        self.sync_bot_terminal(cx);
         let body = self.render_live_bots_right_pane(narrow, window, cx);
-
-        page.id("live-bots-main-scroll")
+        let scroll = page
+            .id("live-bots-main-scroll")
             .overflow_y_scrollbar()
-            .child(stack.child(body))
+            .child(stack.child(body));
+        if !self.bot_terminal_open() {
+            return scroll.into_any_element();
+        }
+        let terminal_h = (height * 0.38)
+            .clamp(152., 480.)
+            .min((height * 0.6).max(0.));
+        col()
+            .w(px(width))
+            .h(px(height))
+            .overflow_hidden()
+            .child(scroll.h(px((height - terminal_h).max(0.))).flex_none())
+            .child(
+                div()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(self.render_bot_terminal_pane(
+                        width,
+                        (terminal_h - 1.).max(0.),
+                        window,
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 

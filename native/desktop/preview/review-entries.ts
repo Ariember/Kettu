@@ -3667,7 +3667,32 @@ function projectGit(entry: GitEntry): ProjectedReviewEntry {
 
 function projectTakeover(entry: TakeoverEntry): ProjectedReviewEntry {
   const rows: WireReviewRow[] = []
-  pushRow(rows, 'Agent', entry.agentId)
+  const limit = entry.atLimit
+  if (limit) {
+    const from = sanitizeLine(limit.fromAgentName, MAX_LABEL_CHARS) || limit.fromAgentId
+    const reason =
+      limit.reason === 'disabled'
+        ? 'Agent disabled'
+        : limit.reason === 'revoked'
+          ? 'Sign-in expired'
+          : 'Quota reached'
+    pushRow(rows, reason, entry.agentId, { before: from })
+    const before = limit.fromModelName ?? limit.fromModel
+    const model = limit.toModelName ?? limit.toModel
+    if (model) pushRow(rows, 'Model', model, before && model !== before ? { before } : undefined)
+    if (limit.toEffort)
+      pushRow(
+        rows,
+        'Effort',
+        limit.toEffort,
+        limit.fromEffort && limit.fromEffort !== limit.toEffort
+          ? { before: limit.fromEffort }
+          : undefined,
+      )
+    if (limit.droppedSubagents) pushRow(rows, 'Dropped subagents', String(limit.droppedSubagents))
+  } else {
+    pushRow(rows, 'Agent', entry.agentId)
+  }
   pushRow(rows, 'Turns carried', String(entry.turns))
   if (entry.omitted > 0) pushRow(rows, 'Omitted turns', String(entry.omitted))
   if (entry.roleTitle) pushRow(rows, 'Role', entry.roleTitle)
@@ -3677,7 +3702,9 @@ function projectTakeover(entry: TakeoverEntry): ProjectedReviewEntry {
     status: 'info',
     digest: computeDigest({ kind: entry.kind, id: entry.id, agentId: entry.agentId }),
     risk: 'info',
-    summary: `Handed over to ${entry.agentId}`,
+    summary: limit
+      ? sanitizeLine(limit.fromAgentName, MAX_LABEL_CHARS) + ' → ' + entry.agentId
+      : `Handed over to ${entry.agentId}`,
     rows,
     actions: [],
   }

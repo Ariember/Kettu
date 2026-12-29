@@ -1,4 +1,6 @@
 mod buttons;
+pub(super) mod number;
+pub(crate) use number::NumberField;
 pub(crate) mod segments;
 pub(crate) use buttons::{
     danger_btn, disabled_secondary_btn_small, ghost_btn, ghost_btn_small, primary_btn,
@@ -569,6 +571,7 @@ pub(crate) fn setting_block_row(
             .children(header_right)
     } else {
         row()
+            .min_h(px(40.))
             .justify_between()
             .gap(px(24.))
             .child(row_label(t, title, desc))
@@ -580,7 +583,9 @@ pub(crate) fn setting_block_row(
         base.py(px(12.)).px(px(14.)).child(head).child(body)
     } else {
         let (top, bottom) = row_insets(state.scale);
-        base.pt(top)
+        base.min_h(px(60. * t.ui_scale()))
+            .justify_center()
+            .pt(top)
             .pb(bottom)
             .pl(px(16.))
             .pr(px(12.))
@@ -966,9 +971,8 @@ pub(super) fn select_button(
         .rounded(px(8.))
         .bg(t.c("shell-card"))
         .shadow(borders(t.c("shell-line-strong")))
-        .hover(|s| {
-            s.shadow(borders(t.c("border-strong")))
-                .bg(t.c("shell-hover"))
+        .when(!open, |el| {
+            el.hover(|s| s.shadow(borders(t.c("border-strong"))))
         })
 }
 
@@ -980,10 +984,30 @@ pub(crate) fn select_trigger_lead(
     current_label: &str,
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
-    let is_open = open_menu == Some(menu_id);
-    super::select::trigger(
+    select_trigger_keyed(
+        t,
+        menu_id,
+        0,
+        open_menu == Some(menu_id),
+        leading,
+        current_label,
+        cx,
+    )
+}
+
+pub(super) fn select_trigger_keyed(
+    t: Theme,
+    menu_id: &'static str,
+    item: usize,
+    is_open: bool,
+    leading: Option<AnyElement>,
+    current_label: &str,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    super::select::trigger_keyed(
         select_button(t, menu_id, current_label, is_open).w(px(210. * t.ui_scale())),
         menu_id,
+        item,
         is_open,
         cx,
     )
@@ -1075,6 +1099,35 @@ pub(crate) fn inline_select_menu_enabled<V: Copy + Eq + 'static>(
     )
 }
 
+pub(super) fn menu_shadows(t: Theme) -> Vec<BoxShadow> {
+    vec![
+        css_shadow(0., 0., t.c("shell-line-strong")).spread_radius(px(0.5)),
+        css_shadow(12., 32., gpui::black().opacity(0.16)).spread_radius(px(-8.)),
+    ]
+}
+
+pub(super) fn menu_item(
+    item: Stateful<Div>,
+    t: Theme,
+    selected: bool,
+    enabled: bool,
+    rich: bool,
+) -> Stateful<Div> {
+    item.role(gpui::Role::MenuItem)
+        .aria_selected(selected)
+        .min_h(px(if rich { 44. } else { 32. } * t.ui_scale()))
+        .px(px(10.))
+        .when(rich, |el| el.py(px(6.)))
+        .gap(px(9.))
+        .rounded(px(8.))
+        .text_color(t.c(if selected { "shell-ink" } else { "shell-text" }))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
+        })
+        .when(!enabled, |el| el.opacity(0.45).cursor_default())
+}
+
 fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
     t: Theme,
     menu_id: &'static str,
@@ -1098,39 +1151,25 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
         let leading = lead_fn.as_ref().map(|f| f(t, val));
         let available = enabled(val);
         enabled_items.push(available);
-        let item = if available {
-            button(t, (menu_id, idx), label)
-        } else {
-            row()
-                .id((menu_id, idx))
-                .role(gpui::Role::Button)
-                .aria_label(label.to_owned())
-        };
-        let item = item
-            .aria_selected(active)
-            .when(!available, |s| s.opacity(0.45).cursor_default())
-            .min_h(px(if hint.is_some() { 44. } else { 32. } * t.ui_scale()))
-            .px(px(10.))
-            .when(hint.is_some(), |s| s.py(px(6.)))
-            .gap(px(9.))
-            .rounded(px(8.))
+        let item = row().id((menu_id, idx)).aria_label(label.to_owned());
+        let item = menu_item(item, t, active, available, hint.is_some())
             .justify_between()
-            .when(active, |s| s.bg(t.c("shell-select")))
+            .when_some(hint, |el, description| {
+                el.aria_description(description.to_owned())
+            })
             .when(available, |s| {
-                s.hover(|s| s.bg(t.c("bg-hover"))).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.settings.open_menu = None;
-                        this.settings.select_anchor.restore_focus(window, cx);
-                        on_pick(this, val, window, cx);
-                        cx.notify();
-                    },
-                ))
+                s.on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings.open_menu = None;
+                    this.settings.select_anchor.restore_focus(window, cx);
+                    on_pick(this, val, window, cx);
+                    cx.notify();
+                }))
             })
             .child(
                 row()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(8.))
+                    .gap(px(9.))
                     .when_some(leading, |el, lead| {
                         el.child(
                             row()
@@ -1145,6 +1184,7 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
                         col()
                             .flex_1()
                             .min_w_0()
+                            .gap(px(1.))
                             .child(
                                 div()
                                     .truncate()
@@ -1155,7 +1195,6 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(t.c("shell-ink"))
                                     .child(SharedString::from(label.to_owned())),
                             )
                             .when_some(hint, |el, h| {
@@ -1170,10 +1209,8 @@ fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
                             }),
                     ),
             )
-            .child(if active {
-                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-            } else {
-                div().w(px(14.)).h(px(14.)).into_any_element()
+            .when(active, |el| {
+                el.child(icon("Tick02Icon", 14., t.c("shell-ink")))
             });
         items.push(item);
     }

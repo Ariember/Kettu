@@ -6,6 +6,7 @@ use super::model::{
     draft_display_name, draft_model_label, model_mark, model_rating, partition_models,
     plan_header_meta, show_model_filter, speed_badge_tone, split_qualifier,
 };
+use crate::composer::model_line;
 use crate::{
     Page, Workbench,
     composer::{
@@ -188,6 +189,7 @@ struct RowStyle<'a> {
     show_mark: bool,
     dimmed: bool,
     title: &'a str,
+    whole: &'a str,
     subtitle: Option<&'a str>,
     rating: Option<ModelRating>,
     show_bars: bool,
@@ -237,7 +239,7 @@ fn model_row(
         1.
     };
     let active_bg = (style.highlighted || style.hovered) && !style.disabled;
-    let tip = model_tooltip(style.title, style.subtitle, style.rating, t);
+    let tip = model_tooltip(style.whole, style.subtitle, style.rating, t);
     row()
         .when(style.index == 0, |d| {
             crate::ui::test_target(d, "picker-first")
@@ -253,7 +255,7 @@ fn model_row(
         .py(px(4.))
         .gap(px(10.))
         .rounded(px(6.))
-        .aria_label(SharedString::new(style.title))
+        .aria_label(SharedString::new(style.whole))
         .aria_selected(style.selected)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .when(active_bg, |d| d.child(fill.target()))
@@ -1304,7 +1306,15 @@ impl Workbench {
                 let highlighted = picker.hovered_model.is_none() && self.model_highlighted(index);
                 let hovered = picker.hovered_model == Some(index);
                 let lit = lit_index == Some(index);
-                let (short_title, qualifier) = draft_model_label(choice);
+                let origin = choice.origin.as_ref();
+                let (short_title, qualifier) = if origin.is_some() {
+                    let (title, detail) = split_qualifier(draft_display_name(choice));
+                    (title, detail.map(str::to_owned))
+                } else {
+                    draft_model_label(choice)
+                };
+                let title = model_line::label(&self.settings.model_line, short_title, origin);
+                let whole = model_line::whole(short_title, None, origin);
                 let rating = model_rating(&choice.id, &choice.name);
                 let mark_name = model_mark(&choice.id, &choice.name, agent_id);
                 let key = choice.id.clone();
@@ -1316,7 +1326,8 @@ impl Workbench {
                     mark_name,
                     show_mark,
                     dimmed: pointing.is_some() && !lit,
-                    title: short_title,
+                    title: &title,
+                    whole: &whole,
                     subtitle: qualifier.as_deref(),
                     rating,
                     show_bars,
@@ -1513,6 +1524,9 @@ impl Workbench {
                 let hovered = picker.hovered_model == Some(index);
                 let lit = lit_index == Some(index);
                 let (short_title, qualifier) = split_qualifier(&choice.name);
+                let origin = choice.origin.as_ref();
+                let title = model_line::label(&self.settings.model_line, short_title, origin);
+                let whole = model_line::whole(short_title, None, origin);
                 let rating = model_rating("", &choice.name);
                 let mark_name = model_mark("", &choice.name, agent_id);
                 let style = RowStyle {
@@ -1522,7 +1536,8 @@ impl Workbench {
                     mark_name,
                     show_mark,
                     dimmed: pointing.is_some() && !lit,
-                    title: short_title,
+                    title: &title,
+                    whole: &whole,
                     subtitle: qualifier,
                     rating,
                     show_bars,
@@ -1681,9 +1696,13 @@ impl Workbench {
                     let active = self.sessions[id].live.preview.is_none()
                         && selected == Some(choice.id.as_str());
                     let mark_name = model_mark(&choice.id, &choice.name, agent_id);
-                    let display = draft_display_name(choice);
+                    let display = model_line::label(
+                        &self.settings.model_line,
+                        draft_display_name(choice),
+                        choice.origin.as_ref(),
+                    );
                     let tip = model_tooltip(
-                        &choice.name,
+                        &model_line::whole(&choice.name, None, choice.origin.as_ref()),
                         None,
                         model_rating(&choice.id, &choice.name),
                         t,
@@ -1747,9 +1766,9 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(t.ui))
-                                    .font_weight(crate::ui::text_medium(display))
+                                    .font_weight(crate::ui::text_medium(&display))
                                     .text_color(t.c("text-primary"))
-                                    .child(display.to_owned()),
+                                    .child(display),
                             )
                             .when(active, |d| {
                                 d.child(icon("Tick02Icon", 14., t.c("control-on")))
@@ -1777,7 +1796,17 @@ impl Workbench {
                     };
                     let unchanged = choice.pending || (choice.selected && !queued);
                     let mark_name = model_mark("", &choice.name, agent_id);
-                    let tip = model_tooltip(&choice.name, None, model_rating("", &choice.name), t);
+                    let display = model_line::label(
+                        &self.settings.model_line,
+                        &choice.name,
+                        choice.origin.as_ref(),
+                    );
+                    let tip = model_tooltip(
+                        &model_line::whole(&choice.name, None, choice.origin.as_ref()),
+                        None,
+                        model_rating("", &choice.name),
+                        t,
+                    );
                     list = list.child(
                         row()
                             .id(("live-more-model", index))
@@ -1833,7 +1862,7 @@ impl Workbench {
                                     .text_size(px(t.ui))
                                     .font_weight(crate::ui::text_medium(&choice.name))
                                     .text_color(t.c("text-primary"))
-                                    .child(choice.name.clone()),
+                                    .child(display),
                             )
                             .when(choice.selected, |d| {
                                 d.child(icon("Tick02Icon", 14., t.c("control-on")))
@@ -2438,7 +2467,14 @@ impl Workbench {
         let t = self.theme;
         let queued = group.choices.iter().any(|c| c.pending);
         let context = group.kind == Kind::Context;
-        let (key, row_key, hint) = if context {
+        let preset = group.kind == Kind::Preset;
+        let (key, row_key, hint) = if preset {
+            (
+                "live-preset",
+                "live-preset-row",
+                PickerHint::Preset(group.locked),
+            )
+        } else if context {
             ("live-context", "live-context-row", PickerHint::Context)
         } else {
             ("live-speed", "live-speed-row", PickerHint::Speed)
@@ -2462,8 +2498,8 @@ impl Workbench {
                     index,
                 };
                 let unchanged = choice.pending || (choice.selected && !queued);
-                let intense =
-                    !context && speed_badge_tone(&choice.name) == Some(SpeedTone::Intense);
+                let intense = group.kind == Kind::Speed
+                    && speed_badge_tone(&choice.name) == Some(SpeedTone::Intense);
                 let fg = if choice.pending {
                     t.c("control-on")
                 } else if choice.selected && intense {
@@ -2558,7 +2594,13 @@ impl Workbench {
                     .flex_shrink_0()
                     .justify_center()
                     .child(icon(
-                        if context { "Layers01Icon" } else { "FlashIcon" },
+                        if preset {
+                            "UserMultiple02Icon"
+                        } else if context {
+                            "Layers01Icon"
+                        } else {
+                            "FlashIcon"
+                        },
                         16.,
                         t.c("icon-default"),
                     )),
@@ -2589,6 +2631,13 @@ impl Workbench {
                 .into(),
             Some(PickerHint::Thinking) => t.tr("Thinking", "思考").into(),
             Some(PickerHint::Context) => t.tr("Context window", "上下文窗口").into(),
+            Some(PickerHint::Preset(true)) => t
+                .tr(
+                    "Start a new session to change the agent preset.",
+                    "会话开始后预设已锁定，如需切换请新建会话。",
+                )
+                .into(),
+            Some(PickerHint::Preset(false)) => t.tr("Agent preset", "Agent 预设").into(),
             Some(PickerHint::Speed) => t
                 .tr(
                     "Faster responses, uses more of your plan",

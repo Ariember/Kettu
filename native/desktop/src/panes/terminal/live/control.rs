@@ -608,7 +608,7 @@ pub(super) fn control_overlay(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(panel) = this.live_terminal.panels.get_mut(&this.active)
+                        if let Some(panel) = this.current_terminal_panel_mut()
                             && panel.held_input_notice == Some(tab_id)
                         {
                             panel.held_input_notice = None;

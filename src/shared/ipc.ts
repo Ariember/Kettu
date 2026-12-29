@@ -1,3 +1,4 @@
+import type { SessionAttentionCommand } from './attention'
 import type { BusySession, BusyTerminal } from './host-control'
 import type { PairingState } from './remote/pairing'
 
@@ -29,14 +30,7 @@ export interface RunningWork {
 /** Navigation targets for notifications, push messages and problem recordings. */
 export type AppCommand =
   | { kind: 'open-settings'; section?: string; row?: string }
-  | {
-      kind: 'open-session'
-      sessionId: string
-      entryId?: string
-      hostId?: string
-      fromDeepLink?: boolean
-      reminderId?: string
-    }
+  | SessionAttentionCommand
   /** Read-only navigation to an already-registered project from a `kettu://project` deep link. */
   | { kind: 'open-project-target'; path?: string; id?: string; hostId?: string }
   | { kind: 'open-task'; taskId: string }

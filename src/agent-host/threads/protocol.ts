@@ -19,6 +19,17 @@ import type {
   ThreadWrite,
 } from './model'
 import type { StoredOrigin } from './origins'
+import type { EntryStorageFormat } from './entry-codec'
+
+/** Serializable storage options forwarded from host to thread workers. */
+export interface ThreadWorkerStorageOptions {
+  /** Entry encoding format for new writes. Defaults to `'legacy'` (plaintext / KTGZ). */
+  entryFormat?: EntryStorageFormat
+  /** Write newly persisted blobs to `<stateDir>/blobs` + `blob_refs`. Defaults to `false`. */
+  externalBlobs?: boolean
+  /** Override external blob directory (defaults to `<dirname(file)>/blobs`). */
+  blobsDir?: string | null
+}
 
 /**
  * What the worker is started with: the database, and the folder of the artifacts' HTML. A
@@ -28,10 +39,16 @@ export interface ThreadWorkerData {
   file: string
   contentDir: string | null
   reader?: boolean
+  /** Optional storage format settings (default keeps legacy writes for upgrade compatibility). */
+  storage?: ThreadWorkerStorageOptions
   /** Defer initial search index reconcile until `setSearchExcluded` delivers the exclusion set. */
   deferSearchIndex?: boolean
   /** Initial session IDs excluded from the search index (e.g. archived `bot_work` sessions). */
   excludedSearchSessions?: string[]
+  /** When true on the writer, coordinate search reader release with the host before rebuilds. */
+  coordinateSearchReader?: boolean
+  /** When true on a reader, start with the search index handle suspended until resumed. */
+  suspendSearchReader?: boolean
 }
 
 /**
@@ -131,11 +148,14 @@ export type ThreadRequest =
   | { id: number; op: 'autofix'; call: AutoFixCall }
   // The Bots' own database, answered whether or not the threads' opened.
   | { id: number; op: 'bots'; call: BotRecordCall }
-  | { id: number; op: 'closeSearchReader' }
+  | { id: number; op: 'closeSearchReader'; suspend?: boolean }
+  | { id: number; op: 'resumeSearchReader' }
+  | { id: number; op: 'searchReaderAck'; token: number }
   | { id: number; op: 'setSearchExcluded'; sessionIds: string[] }
   | { id: number; op: 'excludeSearchSessions'; sessionIds: string[] }
   | { id: number; op: 'includeSearchSessions'; sessionIds: string[] }
   | { id: number; op: 'rebuildSearchIndex'; excludedSessionIds?: string[] }
+  | { id: number; op: 'shrinkMemory' }
   | { id: number; op: 'close' }
 
 /** 大线程 `load` 响应的分片原始 UTF-8 JSON 数组载荷，经 Transferable 零拷贝回传后在宿主侧逐片解析。 */
@@ -155,6 +175,8 @@ export type ThreadReply =
   | { type: 'ready'; status: ThreadDbStatus }
   // The database was damaged and replaced by an empty one, which a reader must open again.
   | { type: 'recovered' }
+  // The writer is about to recreate or finished recreating the search index; suspend or resume readers.
+  | { type: 'searchReader'; action: 'suspend' | 'resume'; token: number }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
   | { type: 'result'; id: number; value: unknown; encoding?: 'thread-load' }
   | {

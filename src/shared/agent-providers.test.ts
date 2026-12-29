@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   antigravityCatalogEffortLevels,
+  antigravityListedEffortGroup,
   buildProviderEffortOption,
-  carrySideChatEffortOverride,
+  groupAntigravityProviderModels,
+  offeredProviderModelsForHarness,
   classifyProviderSwitch,
   encodeProviderModelChoice,
   hasUsableBoundProvider,
@@ -22,11 +24,11 @@ import {
   resolvePickerEffortOption,
   resolveProviderEffortOption,
   resolveProviderRoute,
-  resolveSideChatEffort,
   routeUpstreamProtocol,
   sameSessionProvider,
   type SelectConfigOption,
 } from './agent-providers'
+import type { ModelEdits, ModelReasoningLevel } from './providers'
 import type { ConfigOption } from './thread'
 
 describe('isProviderConversionEnabled', () => {
@@ -732,7 +734,7 @@ describe('providerModelEffortLevels and buildProviderEffortOption', () => {
         id: 'deepseek-reasoner',
         reasoning: true,
       }),
-    ).toEqual(['low', 'medium', 'high', 'max'])
+    ).toEqual(['off', 'low', 'high', 'max'])
 
     expect(
       providerModelEffortLevels('deepseek', {
@@ -848,6 +850,37 @@ describe('providerModelEffortLevels and buildProviderEffortOption', () => {
         pickedValue: 'high',
       }),
     ).toBeUndefined()
+    const optionWithMedium = buildProviderEffortOption(
+      'deepseek',
+      {
+        id: 'deepseek-reasoner',
+        reasoning: true,
+      },
+      'medium',
+    )
+    expect(optionWithMedium?.value).toBe('low')
+    expect(optionWithMedium?.choices?.map((c) => c.value)).toEqual(['off', 'low', 'high', 'max'])
+
+    const optionWithXhigh = buildProviderEffortOption(
+      'deepseek',
+      {
+        id: 'deepseek-reasoner',
+        reasoning: true,
+      },
+      'xhigh',
+    )
+    expect(optionWithXhigh?.value).toBe('high')
+
+    const optionWithNone = buildProviderEffortOption(
+      'deepseek',
+      {
+        id: 'deepseek-reasoner',
+        reasoning: true,
+      },
+      'none',
+    )
+    expect(optionWithNone?.value).toBe('off')
+
     const customReasoning = resolveProviderEffortOption({
       harnessId: 'deepseek',
       providerView: { providerId: 'p-custom', protocol: 'chat', model: 'deepseek-v4-pro' },
@@ -858,7 +891,7 @@ describe('providerModelEffortLevels and buildProviderEffortOption', () => {
     })
     expect(customReasoning?.id).toBe('effort')
     expect(customReasoning?.value).toBe('high')
-    expect(customReasoning?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'max'])
+    expect(customReasoning?.choices.map((c) => c.value)).toEqual(['off', 'low', 'high', 'max'])
   })
 })
 
@@ -1066,6 +1099,29 @@ describe('resolveProviderEffortOption and resolvePickerEffortOption', () => {
       expect(resolved?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'xhigh'])
     }
 
+    // Codex's own modes join the levels the provider lists, never the ones the user set (#11973).
+    const own = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+    const codexLevels = (reasoningLevels: ModelReasoningLevel[], edits?: ModelEdits) =>
+      resolveProviderEffortOption({
+        harnessId: 'codex',
+        providerView: { providerId: 'p-custom', protocol: 'responses', model: 'gpt-6.3-astra' },
+        providerRecord: {
+          models: [{ ...customProvider.models[0]!, reasoning: true, reasoningLevels, edits }],
+        },
+        knownLevels: { 'gpt-6.3-astra': makeEffortOption('reasoning_effort', 'medium', own) },
+        fallbackOption: undefined,
+        pickedValue: undefined,
+      })?.choices.map((c) => c.value)
+    expect(codexLevels(['low', 'high', 'max'])).toEqual([
+      'low',
+      'high',
+      'max',
+      'ultra',
+      'persistent',
+    ])
+    expect(codexLevels(['low', 'high'])).toEqual(['low', 'high'])
+    expect(codexLevels(['low', 'high', 'max'], { reasoning: true })).toEqual(['low', 'high', 'max'])
+
     // Claude Code also falls back to its default levels when cached levels only contain none.
     const claudeResolved = resolveProviderEffortOption({
       harnessId: 'claude-code',
@@ -1076,7 +1132,13 @@ describe('resolveProviderEffortOption and resolvePickerEffortOption', () => {
       pickedValue: 'high',
     })
     expect(claudeResolved?.value).toBe('high')
-    expect(claudeResolved?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'max'])
+    expect(claudeResolved?.choices.map((c) => c.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
 
     // Pi reasoning model falls back without letting a degenerate off placeholder override default.
     const piResolved = resolveProviderEffortOption({
@@ -1161,7 +1223,7 @@ describe('resolveProviderEffortOption and resolvePickerEffortOption', () => {
       })?.choices.map((c) => c.value)
     expect(levelsOf('claude-opus-5-6')).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
     expect(levelsOf('claude-sonnet-4-6')).toEqual(['low', 'medium', 'high', 'max'])
-    expect(levelsOf('some-other-model')).toEqual(['low', 'medium', 'high', 'max'])
+    expect(levelsOf('some-other-model')).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
     for (const id of ['claude-opus-5-6', 'claude-sonnet-4-6', 'some-other-model']) {
       expect(providerModelEffortLevels('claude-code', { id })).toEqual(levelsOf(id))
     }
@@ -1214,6 +1276,83 @@ describe('resolveProviderEffortOption and resolvePickerEffortOption', () => {
     })
     expect(sessionResolved?.value).toBe('high')
     expect(sessionResolved?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'xhigh'])
+  })
+
+  it('includes xhigh in default Claude Code levels for unversioned custom models', () => {
+    expect(providerModelEffortLevels('claude-code', { id: 'custom-gateway/my-model' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+  })
+
+  it('restores remembered per-model effort in resolvePickerEffortOption for custom models without affecting Bot mode', () => {
+    const officialFallback = makeEffortOption('reasoning_effort', 'medium', [
+      'low',
+      'medium',
+      'high',
+    ])
+    const rememberedEfforts = {
+      [encodeProviderModelChoice('p-custom', 'gpt-6.3-astra')]: 'low',
+    }
+
+    const restored = resolvePickerEffortOption({
+      isBotMode: false,
+      harnessId: 'codex',
+      providerView: { providerId: 'p-custom', protocol: 'responses', model: 'gpt-6.3-astra' },
+      providerRecord: customProvider,
+      knownLevels: undefined,
+      fallbackOption: officialFallback,
+      pickedValue: undefined,
+      rememberedEfforts,
+    })
+    expect(restored?.value).toBe('low')
+
+    // Unremembered custom provider model uses its own default instead of leaking official fallback.
+    const unremembered = resolvePickerEffortOption({
+      isBotMode: false,
+      harnessId: 'codex',
+      providerView: { providerId: 'p-custom', protocol: 'responses', model: 'reasoner-opencode' },
+      providerRecord: customProvider,
+      knownLevels: undefined,
+      fallbackOption: makeEffortOption('reasoning_effort', 'high', [
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+      ]),
+      pickedValue: undefined,
+      rememberedEfforts,
+    })
+    expect(unremembered?.value).toBe('medium')
+
+    // Explicit draft pick (e.g. after one Alt+E) takes precedence over remembered value.
+    const picked = resolvePickerEffortOption({
+      isBotMode: false,
+      harnessId: 'codex',
+      providerView: { providerId: 'p-custom', protocol: 'responses', model: 'gpt-6.3-astra' },
+      providerRecord: customProvider,
+      knownLevels: undefined,
+      fallbackOption: officialFallback,
+      pickedValue: 'medium',
+      rememberedEfforts,
+    })
+    expect(picked?.value).toBe('medium')
+
+    // Bot mode ignores user rememberedEfforts.
+    const botMode = resolvePickerEffortOption({
+      isBotMode: true,
+      harnessId: 'codex',
+      providerView: { providerId: 'p-custom', protocol: 'responses', model: 'gpt-6.3-astra' },
+      providerRecord: customProvider,
+      knownLevels: undefined,
+      fallbackOption: officialFallback,
+      pickedValue: undefined,
+      rememberedEfforts,
+    })
+    expect(botMode?.value).toBe('medium')
   })
 
   it('preserves explicit reasoningLevels, usable cached levels, non-reasoning models, and built-in models', () => {
@@ -1694,16 +1833,10 @@ describe('resolveProviderRoute on plain ACP harnesses', () => {
 })
 
 describe('provider effort on plain ACP harnesses', () => {
-  it('maps only Dirac to a tunable effort option', () => {
+  it('maps Dirac and Goose to tunable effort options', () => {
     expect(providerEffortOptionId('dirac')).toBe('reasoning_effort')
-    for (const harness of [
-      'goose',
-      'fast-agent',
-      'codewhale',
-      'poolside',
-      'sigit',
-      'glm',
-    ] as const) {
+    expect(providerEffortOptionId('goose')).toBe('thought_level')
+    for (const harness of ['fast-agent', 'codewhale', 'poolside', 'sigit', 'glm'] as const) {
       expect(providerEffortOptionId(harness)).toBeNull()
       expect(providerModelEffortLevels(harness, { id: 'm', reasoning: true })).toEqual([])
     }
@@ -2077,6 +2210,107 @@ describe('resolveProviderRoute on Copilot, Qwen Code, Grok, Factory Droid, MiniM
       'high',
     ])
     expect(
+      providerModelEffortLevels('kimi', {
+        id: 'deepseek-flash',
+        reasoning: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+      }),
+    ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    expect(
+      providerModelEffortLevels('kimi', {
+        id: 'deepseek-flash',
+        reasoning: true,
+        reasoningLevels: ['none', 'low', 'medium', 'high', 'max'],
+      }),
+    ).toEqual(['off', 'low', 'medium', 'high', 'max'])
+    expect(providerModelEffortLevels('kimi', { id: 'm', reasoning: false })).toEqual([])
+    expect(
+      buildProviderEffortOption(
+        'kimi',
+        {
+          id: 'deepseek-flash',
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+        },
+        'max',
+      ),
+    ).toEqual({
+      id: 'thinking',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'max',
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Xhigh' },
+        { value: 'max', name: 'Max' },
+      ],
+    })
+    const kimiAcpOption: SelectConfigOption = {
+      id: 'thinking',
+      name: 'Thinking',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [
+        { value: 'off', name: 'Thinking Off' },
+        { value: 'low', name: 'Thinking Low' },
+        { value: 'medium', name: 'Thinking Medium' },
+        { value: 'high', name: 'Thinking High' },
+        { value: 'xhigh', name: 'Thinking Xhigh' },
+        { value: 'max', name: 'Thinking Max' },
+      ],
+    }
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'kimi',
+        providerView: { providerId: 'p-custom', protocol: 'chat', model: 'deepseek-flash' },
+        providerRecord: {
+          models: [
+            {
+              id: 'deepseek-flash',
+              contextWindow: null,
+              price: null,
+              enabled: true,
+              source: 'custom',
+              reasoning: true,
+              reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+            },
+          ],
+        },
+        knownLevels: undefined,
+        fallbackOption: undefined,
+        pickedValue: undefined,
+        sessionConfig: [kimiAcpOption],
+      })?.choices,
+    ).toEqual([
+      { value: 'off', name: 'Off' },
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Xhigh' },
+      { value: 'max', name: 'Max' },
+    ])
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'kimi',
+        providerView: null,
+        providerRecord: undefined,
+        knownLevels: undefined,
+        fallbackOption: kimiAcpOption,
+        pickedValue: undefined,
+      })?.choices,
+    ).toEqual([
+      { value: 'off', name: 'Off' },
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Xhigh' },
+      { value: 'max', name: 'Max' },
+    ])
+    expect(
       providerModelEffortLevels('grok', { id: 'm', reasoningLevels: ['high', 'max'] }),
     ).toEqual(['high'])
     expect(providerModelEffortLevels('copilot', { id: 'm', reasoning: true })).toEqual([])
@@ -2149,7 +2383,7 @@ describe('a harness that routes a model by its name (Stakpak)', () => {
   })
 })
 
-describe('Claude Code provider default effort and resolveSideChatEffort (#7481)', () => {
+describe('Claude Code provider default effort (#7481)', () => {
   const opencodeProvider = {
     id: 'opencode',
     endpoints: { anthropic: 'https://opencode.example/v1' },
@@ -2204,29 +2438,6 @@ describe('Claude Code provider default effort and resolveSideChatEffort (#7481)'
     ],
   }
 
-  const claudeModelsOption: SelectConfigOption = {
-    id: 'model',
-    name: 'Model',
-    category: 'model',
-    type: 'select',
-    value: 'opus',
-    choices: [
-      { value: 'default', name: 'Default', shownAs: 'opus', modelId: 'claude-opus-4-7' },
-      { value: 'opus', name: 'Opus 4.7', modelId: 'claude-opus-4-7' },
-      { value: 'sonnet', name: 'Sonnet 4.6', modelId: 'claude-sonnet-4-6' },
-      { value: 'haiku', name: 'Haiku 4.5', modelId: 'claude-haiku-4-5' },
-    ],
-  }
-
-  const opus47Effort = makeEffortOption('effort', 'xhigh', [
-    'low',
-    'medium',
-    'high',
-    'xhigh',
-    'max',
-  ])
-  const sonnet46Effort = makeEffortOption('effort', 'high', ['low', 'medium', 'high', 'max'])
-
   it('aligns Claude Code buildProviderEffortOption defaults with documented Claude effort defaults', () => {
     // Non-versioned custom provider models default to Claude's documented high effort, not medium.
     expect(buildProviderEffortOption('claude-code', opencodeProvider.models[0], null)?.value).toBe(
@@ -2248,247 +2459,6 @@ describe('Claude Code provider default effort and resolveSideChatEffort (#7481)'
       'low',
     )
     expect(buildProviderEffortOption('claude-code', opencodeProvider.models[4], 'high')).toBeNull()
-  })
-
-  it('inherits parent session live effort on Claude Code custom Model API sessions without corrupting follow-session label', () => {
-    const sessionProvider = {
-      providerId: 'opencode',
-      protocol: 'anthropic' as const,
-      model: 'deepseek-v4.1-flash-1214',
-    }
-    const sessionConfig: ConfigOption[] = [
-      { ...claudeModelsOption, value: 'deepseek-v4.1-flash-1214' },
-      makeEffortOption('effort', 'high', ['low', 'medium', 'high', 'max']),
-    ]
-
-    // Following parent session: must report High (not hardcoded Medium).
-    const following = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: null,
-      effortOverride: null,
-      sessionConfig,
-      sessionProvider,
-      targetCached: undefined,
-      targetProviderConfig: { bindings: [{ providerId: 'opencode' }] },
-      providers: [opencodeProvider],
-    })
-    expect(following.followsSession).toBe(true)
-    expect(following.option?.value).toBe('high')
-    expect(following.option?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'max'])
-    expect(following.effectiveOverride).toBeNull()
-
-    // Overriding side-chat effort to Low must keep option.value at High for "Follow session (High)".
-    const overridden = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: null,
-      effortOverride: 'low',
-      sessionConfig,
-      sessionProvider,
-      targetCached: undefined,
-      targetProviderConfig: { bindings: [{ providerId: 'opencode' }] },
-      providers: [opencodeProvider],
-    })
-    expect(overridden.followsSession).toBe(true)
-    expect(overridden.option?.value).toBe('high')
-    expect(overridden.effectiveOverride).toBe('low')
-
-    // Changing the parent session effort to Max or Low propagates immediately.
-    for (const parentLevel of ['low', 'medium', 'max']) {
-      const updated = resolveSideChatEffort({
-        targetAgentId: 'claude-code',
-        isOwnAgent: true,
-        modelOverride: null,
-        effortOverride: null,
-        sessionConfig: [
-          { ...claudeModelsOption, value: 'deepseek-v4.1-flash-1214' },
-          makeEffortOption('effort', parentLevel, ['low', 'medium', 'high', 'max']),
-        ],
-        sessionProvider,
-        targetCached: undefined,
-        targetProviderConfig: { bindings: [{ providerId: 'opencode' }] },
-        providers: [opencodeProvider],
-      })
-      expect(updated.followsSession).toBe(true)
-      expect(updated.option?.value).toBe(parentLevel)
-    }
-  })
-
-  it('carries parent session effort and clamps overrides when switching Claude Code side-chat models', () => {
-    const cachedClaude = {
-      config: [claudeModelsOption, opus47Effort],
-      levels: {
-        default: opus47Effort,
-        opus: opus47Effort,
-        sonnet: sonnet46Effort,
-      },
-      noLevels: ['haiku'],
-    }
-
-    // Opus 4.7 at Low -> side-chat picks Sonnet 4.6: inherits Low (matches host fork).
-    const opusLowToSonnet = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: 'sonnet',
-      effortOverride: null,
-      sessionConfig: [
-        claudeModelsOption,
-        makeEffortOption('effort', 'low', ['low', 'medium', 'high', 'xhigh', 'max']),
-      ],
-      sessionProvider: null,
-      targetCached: cachedClaude,
-      targetProviderConfig: null,
-      providers: [opencodeProvider],
-    })
-    expect(opusLowToSonnet.followsSession).toBe(true)
-    expect(opusLowToSonnet.option?.value).toBe('low')
-    expect(opusLowToSonnet.option?.choices.map((c) => c.value)).toEqual([
-      'low',
-      'medium',
-      'high',
-      'max',
-    ])
-
-    // Opus 4.7 at Xhigh -> side-chat picks Sonnet 4.6 (no xhigh): clamps inherited effort to High.
-    const opusXhighToSonnet = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: 'sonnet',
-      effortOverride: null,
-      sessionConfig: [claudeModelsOption, opus47Effort],
-      sessionProvider: null,
-      targetCached: cachedClaude,
-      targetProviderConfig: null,
-      providers: [opencodeProvider],
-    })
-    expect(opusXhighToSonnet.followsSession).toBe(true)
-    expect(opusXhighToSonnet.option?.value).toBe('high')
-
-    // Explicit xhigh override clamps to High on Sonnet 4.6 and clears on Haiku 4.5.
-    expect(carrySideChatEffortOverride(sonnet46Effort, 'xhigh')).toBe('high')
-    expect(carrySideChatEffortOverride(sonnet46Effort, 'max')).toBe('max')
-    expect(carrySideChatEffortOverride(null, 'xhigh')).toBeNull()
-
-    const toHaiku = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: 'haiku',
-      effortOverride: 'xhigh',
-      sessionConfig: [claudeModelsOption, opus47Effort],
-      sessionProvider: null,
-      targetCached: cachedClaude,
-      targetProviderConfig: null,
-      providers: [opencodeProvider],
-    })
-    expect(toHaiku.option).toBeNull()
-    expect(toHaiku.effectiveOverride).toBeNull()
-
-    // Parent on Haiku 4.5 (no effort) -> side-chat picks Opus 4.7: uses agent default Xhigh.
-    const haikuToOpus = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: 'opus',
-      effortOverride: null,
-      sessionConfig: [{ ...claudeModelsOption, value: 'haiku' }],
-      sessionProvider: null,
-      targetCached: cachedClaude,
-      targetProviderConfig: null,
-      providers: [opencodeProvider],
-    })
-    expect(haikuToOpus.followsSession).toBe(false)
-    expect(haikuToOpus.option?.value).toBe('xhigh')
-
-    // Parent on custom provider with restricted levels -> side-chat picks official Opus 4.7:
-    // does not reuse custom provider choices; uses official Opus 4.7 levels and carries parent Low.
-    const customToOfficial = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: 'opus',
-      effortOverride: null,
-      sessionConfig: [claudeModelsOption, makeEffortOption('effort', 'low', ['low', 'medium'])],
-      sessionProvider: {
-        providerId: 'opencode',
-        protocol: 'anthropic',
-        model: 'restricted-two-tier',
-      },
-      targetCached: cachedClaude,
-      targetProviderConfig: { bindings: [{ providerId: 'opencode' }] },
-      providers: [opencodeProvider],
-    })
-    expect(customToOfficial.followsSession).toBe(true)
-    expect(customToOfficial.option?.value).toBe('low')
-    expect(customToOfficial.option?.choices.map((c) => c.value)).toEqual([
-      'low',
-      'medium',
-      'high',
-      'xhigh',
-      'max',
-    ])
-
-    // Parent session switches live from Opus 4.7 to Sonnet 4.6 while side-chat has override 'xhigh':
-    // clamps effectiveOverride to 'high'.
-    const liveParentSwitched = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: null,
-      effortOverride: 'xhigh',
-      sessionConfig: [{ ...claudeModelsOption, value: 'sonnet' }, sonnet46Effort],
-      sessionProvider: null,
-      targetCached: cachedClaude,
-      targetProviderConfig: null,
-      providers: [opencodeProvider],
-    })
-    expect(liveParentSwitched.followsSession).toBe(true)
-    expect(liveParentSwitched.option?.value).toBe('high')
-    expect(liveParentSwitched.effectiveOverride).toBe('high')
-
-    // Switching side-chat to a non-reasoning provider model hides effort and clears override.
-    const toNonReasoningProvider = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: encodeProviderModelChoice('opencode', 'plain-chat'),
-      effortOverride: 'high',
-      sessionConfig: [claudeModelsOption, opus47Effort],
-      sessionProvider: null,
-      targetCached: cachedClaude,
-      targetProviderConfig: { bindings: [{ providerId: 'opencode' }] },
-      providers: [opencodeProvider],
-    })
-    expect(toNonReasoningProvider.option).toBeNull()
-    expect(toNonReasoningProvider.effectiveOverride).toBeNull()
-  })
-
-  it('keeps cross-agent side-chat on target agent defaults and preserves overrides before cold options load', () => {
-    const crossAgent = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: false,
-      modelOverride: encodeProviderModelChoice('opencode', 'deepseek-v4.1-flash-1214'),
-      effortOverride: null,
-      sessionConfig: [makeEffortOption('reasoning_effort', 'low', ['low', 'medium', 'high'])],
-      sessionProvider: null,
-      targetCached: undefined,
-      targetProviderConfig: { bindings: [{ providerId: 'opencode' }], officialDisabled: true },
-      providers: [opencodeProvider],
-    })
-    expect(crossAgent.followsSession).toBe(false)
-    expect(crossAgent.option?.value).toBe('high')
-    expect(crossAgent.effectiveOverride).toBeNull()
-
-    // Cold unloaded state (no sessionConfig, no targetCached, no provider): do not discard override.
-    const unloaded = resolveSideChatEffort({
-      targetAgentId: 'claude-code',
-      isOwnAgent: true,
-      modelOverride: null,
-      effortOverride: 'low',
-      sessionConfig: [],
-      sessionProvider: null,
-      targetCached: undefined,
-      targetProviderConfig: null,
-      providers: [],
-    })
-    expect(unloaded.option).toBeNull()
-    expect(unloaded.effectiveOverride).toBe('low')
   })
 
   it('resolves Hermes effort option id, model effort levels, custom:kettu: knownLevels lookup, and synthetic filters (#8383)', () => {
@@ -2923,5 +2893,249 @@ describe('Claude Code provider default effort and resolveSideChatEffort (#7481)'
         pickedValue: undefined,
       }),
     ).toBe(officialFallback)
+  })
+
+  it('groups provider-listed Antigravity effort-suffixed models and resolves their thought_level catalog (#12234)', () => {
+    const model = (id: string, name: string) => ({
+      id,
+      name,
+      enabled: true,
+      contextWindow: null,
+      price: null,
+      source: 'synced' as const,
+    })
+    const models = [
+      model('omnigravity/gemini-4-neon-high', 'Gemini Neon (High)'),
+      model('omnigravity/gemini-4-neon-xhigh', 'Gemini Neon (XHigh)'),
+      model('omnigravity/gemini-4-neon-medium', 'Gemini Neon (Medium)'),
+      model('omnigravity/gemini-4-neon-low', 'Gemini Neon (Low)'),
+      model('omnigravity/gemini-4-helium-high', 'Gemini Helium (High)'),
+      model('omnigravity/gemini-4-helium-low', 'Gemini Helium (Low)'),
+      model('omnigravity/gemini-4-carbon-high', 'Gemini Carbon (High)'),
+      model('omnigravity/claude-opus-5-5', 'Claude Opus'),
+    ]
+
+    const grouped = groupAntigravityProviderModels(models)
+    expect(
+      grouped.map((m) => ({
+        id: m.id,
+        name: m.name,
+        levels: (m as { reasoningLevels?: readonly string[] }).reasoningLevels,
+      })),
+    ).toEqual([
+      {
+        id: 'omnigravity/gemini-4-neon-medium',
+        name: 'Gemini Neon',
+        levels: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'omnigravity/gemini-4-helium-high',
+        name: 'Gemini Helium',
+        levels: ['low', 'high'],
+      },
+      {
+        id: 'omnigravity/gemini-4-carbon-high',
+        name: 'Gemini Carbon (High)',
+        levels: undefined,
+      },
+      {
+        id: 'omnigravity/claude-opus-5-5',
+        name: 'Claude Opus',
+        levels: undefined,
+      },
+    ])
+
+    // Keeps the active variant as the representative when a legacy session/favorite names -high.
+    const withActive = groupAntigravityProviderModels(models, 'omnigravity/gemini-4-neon-high')
+    expect(withActive[0]?.id).toBe('omnigravity/gemini-4-neon-high')
+    expect(withActive[0]?.name).toBe('Gemini Neon')
+
+    // Mixing the bare base ID with suffixed variants cancels agy grouping.
+    const mixed = [...models, model('omnigravity/gemini-4-neon', 'Gemini Neon')]
+    expect(antigravityListedEffortGroup(mixed, 'omnigravity/gemini-4-neon-high')).toBeNull()
+    expect(groupAntigravityProviderModels(mixed).map((m) => m.id)).toContain(
+      'omnigravity/gemini-4-neon-high',
+    )
+    expect(groupAntigravityProviderModels(mixed).map((m) => m.id)).toContain(
+      'omnigravity/gemini-4-neon-low',
+    )
+
+    // resolveProviderEffortOption exposes the grouped thought_level choices and preserves suffixed default.
+    const resolved = resolveProviderEffortOption({
+      harnessId: 'antigravity',
+      providerView: {
+        providerId: 'magpie',
+        protocol: 'chat',
+        model: 'omnigravity/gemini-4-neon-high',
+      },
+      providerRecord: { models },
+      knownLevels: undefined,
+      fallbackOption: undefined,
+      pickedValue: undefined,
+    })
+    expect(resolved).toEqual({
+      id: 'thought_level',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Xhigh' },
+      ],
+    })
+
+    // Non-Antigravity harnesses do not collapse provider-listed suffixed models.
+    const providerSelection = { models }
+    expect(offeredProviderModelsForHarness('claude-code', providerSelection)).toHaveLength(
+      models.length,
+    )
+    expect(offeredProviderModelsForHarness('antigravity', providerSelection)).toHaveLength(4)
+  })
+
+  it('exposes thought_level effort selection for custom-provider Goose models before starting (#12113)', () => {
+    expect(providerEffortOptionId('goose')).toBe('thought_level')
+
+    expect(
+      providerModelEffortLevels('goose', {
+        id: 'o3',
+        reasoning: true,
+      }),
+    ).toEqual(['off', 'low', 'medium', 'high', 'max'])
+
+    expect(
+      providerModelEffortLevels('goose', {
+        id: 'claude-opus-4-6',
+        reasoning: true,
+        reasoningLevels: ['none', 'low', 'high', 'xhigh'],
+      }),
+    ).toEqual(['off', 'low', 'high', 'max'])
+
+    expect(
+      providerModelEffortLevels('goose', {
+        id: 'gpt-4o-mini',
+        reasoning: false,
+        reasoningLevels: ['low', 'high'],
+      }),
+    ).toEqual([])
+
+    expect(providerModelEffortLevels('goose', { id: 'unspecified-model' })).toEqual([])
+
+    const built = buildProviderEffortOption('goose', {
+      id: 'o3',
+      reasoning: true,
+    })
+    expect(built).toEqual({
+      id: 'thought_level',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'medium',
+      choices: [
+        { value: 'off', name: 'Off' },
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'max', name: 'Max' },
+      ],
+    })
+
+    const magpieProvider = {
+      models: [
+        {
+          id: 'o3',
+          name: 'o3',
+          contextWindow: null,
+          price: null,
+          enabled: true,
+          source: 'custom' as const,
+          reasoning: true,
+        },
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: null,
+          price: null,
+          enabled: true,
+          source: 'custom' as const,
+          reasoning: false,
+        },
+      ],
+    }
+
+    // Before session start (no sessionConfig, no knownLevels), effort is available and honors picks/memory.
+    const preStart = resolveProviderEffortOption({
+      harnessId: 'goose',
+      providerView: { providerId: 'magpie', protocol: 'chat', model: 'o3' },
+      providerRecord: magpieProvider,
+      knownLevels: undefined,
+      fallbackOption: undefined,
+      pickedValue: 'high',
+    })
+    expect(preStart).toEqual({
+      id: 'thought_level',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [
+        { value: 'off', name: 'Off' },
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'max', name: 'Max' },
+      ],
+    })
+
+    const remembered = resolveProviderEffortOption({
+      harnessId: 'goose',
+      providerView: { providerId: 'magpie', protocol: 'chat', model: 'o3' },
+      providerRecord: magpieProvider,
+      knownLevels: undefined,
+      fallbackOption: undefined,
+      pickedValue: undefined,
+      rememberedEfforts: { [encodeProviderModelChoice('magpie', 'o3')]: 'max' },
+    })
+    expect(remembered?.id).toBe('thought_level')
+    expect(remembered?.value).toBe('max')
+
+    // Non-reasoning model hides effort selection.
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'goose',
+        providerView: { providerId: 'magpie', protocol: 'chat', model: 'gpt-4o-mini' },
+        providerRecord: magpieProvider,
+        knownLevels: undefined,
+        fallbackOption: undefined,
+        pickedValue: 'high',
+      }),
+    ).toBeUndefined()
+
+    // Live sessionConfig still takes precedence once the Goose session starts.
+    const liveOption: SelectConfigOption = {
+      id: 'thinking_effort',
+      name: 'Thinking effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'low',
+      choices: [
+        { value: 'off', name: 'Off' },
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+      ],
+    }
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'goose',
+        providerView: { providerId: 'magpie', protocol: 'chat', model: 'o3' },
+        providerRecord: magpieProvider,
+        knownLevels: undefined,
+        fallbackOption: undefined,
+        pickedValue: 'max',
+        sessionConfig: [liveOption],
+      }),
+    ).toEqual(liveOption)
   })
 })

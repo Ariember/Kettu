@@ -1404,11 +1404,28 @@ async function verifyProjectMcpControls(
       { path: extraFolder, name: 'extra-root', source: 'added', git: false, missing: true },
     ],
   }
+  const skill = (name) => ({
+    id: `kettu:${name.padEnd(10, 'x')}`,
+    name,
+    description: 'A skill.',
+    source: 'kettu',
+    origin: `@amigoer/${name}`,
+    version: '1.0.0',
+    agents: 'all',
+    on: true,
+  })
+  const disabledSkill = { ...skill('paused'), on: false }
+  const pluginSkill = {
+    ...skill('review'),
+    id: 'plugin:p0123456789ab:review',
+    source: 'plugin',
+    origin: 'review-kit',
+  }
   const settingsState = {
     ...(defaultSettings ? structuredClone(defaultSettings) : { appearance: {}, general: {} }),
     marketplace: {
       ...(defaultSettings?.marketplace ? structuredClone(defaultSettings.marketplace) : {}),
-      skills: [],
+      skills: [skill('build'), skill('deploy'), disabledSkill, pluginSkill],
       mcp: [
         {
           id: 'manual:11111111-1111-4111-8111-111111111111',
@@ -1460,6 +1477,18 @@ async function verifyProjectMcpControls(
           return []
         case 'projects.noProject':
           return { pinnedAt: null }
+        case 'projects.skills':
+          assert.deepEqual(params, { path: realDir })
+          return {
+            skills: [
+              {
+                name: 'format',
+                description: 'Format source.',
+                folder: '.agents/skills/format',
+                path: path.join(realDir, '.agents', 'skills', 'format'),
+              },
+            ],
+          }
         case 'projects.mcp':
           return {
             folder: realDir,
@@ -1479,7 +1508,7 @@ async function verifyProjectMcpControls(
           consentAllowed = true
           return undefined
         case 'plugins.list':
-          return [{ id: 'p0123456789ab', enabled: false }]
+          return { plugins: [{ id: 'p0123456789ab', enabled: false }] }
         case 'projects.update':
           if (params.folders !== undefined) {
             projectRow.folders = params.folders
@@ -1589,6 +1618,53 @@ async function verifyProjectMcpControls(
   })
   assert.deepEqual(removedExtra.projects[0].folders, [realDir])
   assert.equal(removedExtra.projects[0].missingFolders, undefined)
+
+  const skills = await service.handle(0, 8, { action: 'skills', handle: listed.handle })
+  assert.deepEqual(skills.own, [
+    { name: 'format', description: 'Format source.', folder: '.agents/skills/format' },
+  ])
+  assert.equal(skills.managed.find((s) => s.id === pluginSkill.id).pluginDisabled, true)
+  assert.equal(skills.managed.find((s) => s.id === disabledSkill.id).canToggle, false)
+  assert.equal(
+    skills.managed.some((s) => 'origin' in s),
+    false,
+  )
+  const changeSkills = (ids, enabled) =>
+    service.handle(0, 9, { action: 'toggleSkills', handle: listed.handle, ids, enabled })
+  const ids = [skill('build').id, skill('deploy').id]
+  await assert.rejects(
+    () => changeSkills([ids[0], disabledSkill.id], false),
+    (err) => err?.code === 'operation_restricted',
+  )
+  await assert.rejects(
+    () => changeSkills([pluginSkill.id], true),
+    (err) => err?.code === 'operation_restricted',
+  )
+  await assert.rejects(
+    () => changeSkills(['format'], false),
+    (err) => err?.code === 'not_found',
+  )
+  await assert.rejects(
+    () => changeSkills([ids[0], ids[0]], false),
+    (err) => err?.code === 'invalid_request',
+  )
+  assert.equal(
+    settingsState.marketplace.skills.every((s) => !s.projects),
+    true,
+  )
+  const off = await changeSkills(ids, false)
+  assert.equal(off.managed.filter((s) => s.active).length, 0)
+  for (const id of ids) {
+    const stored = settingsState.marketplace.skills.find((s) => s.id === id)
+    assert.equal(stored.on, true)
+    assert.deepEqual(stored.projects, { mode: 'except', paths: [realDir] })
+  }
+  const restored = await changeSkills([ids[0]], true)
+  assert.deepEqual(
+    restored.managed.filter((s) => s.active).map((s) => s.id),
+    [ids[0]],
+  )
+  assert.equal(portCalls.filter(([method]) => method === 'projects.skills').length, 1)
 
   await service.close()
 }

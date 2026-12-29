@@ -17,10 +17,6 @@ import {
   resolveLocalSshKeyPath,
   SSH_KEY_FILE_MAX_BYTES,
 } from '../../../src/host-services/ssh-key-file'
-import {
-  deriveSshKeyFingerprint,
-  parseSshPublicKeyFilter,
-} from '../../../src/host-services/ssh-secrets'
 import { isSshAgentSocketPath } from '../../../src/host-services/ssh-vault'
 import { PreviewError } from './protocol'
 
@@ -41,6 +37,27 @@ function password(value: unknown): string | undefined {
   )
     throw invalid()
   return value
+}
+
+async function validatePrivateKey(key: string, passphrase: string | undefined): Promise<void> {
+  const { deriveSshKeyFingerprint } = await import('../../../src/host-services/ssh-key-parse')
+  try {
+    deriveSshKeyFingerprint(key, passphrase)
+  } catch {
+    throw invalid()
+  }
+}
+
+async function agentFilter(filter: unknown): Promise<string | undefined> {
+  if (filter === undefined) return undefined
+  if (!safe(filter, 16384)) throw invalid()
+  if (!filter.trim()) return undefined
+  const { parseSshPublicKeyFilter } = await import('../../../src/host-services/ssh-key-parse')
+  try {
+    return parseSshPublicKeyFilter(filter).normalized
+  } catch {
+    throw invalid()
+  }
 }
 
 function selectedPath(value: unknown): string {
@@ -157,11 +174,7 @@ export async function validateDraftLogin(
         throw invalid()
       }
       const privateKey = key.trim()
-      try {
-        deriveSshKeyFingerprint(privateKey, passphrase)
-      } catch {
-        throw invalid()
-      }
+      await validatePrivateKey(privateKey, passphrase)
       return {
         kind: 'typed',
         authType: 'managed_key',
@@ -195,15 +208,7 @@ export async function validateDraftLogin(
         throw invalid()
       }
       const filter = data.agentPublicKey
-      if (filter !== undefined && !safe(filter, 16384)) throw invalid()
-      let agentPublicKey: string | undefined
-      if (filter?.trim()) {
-        try {
-          agentPublicKey = parseSshPublicKeyFilter(filter).normalized
-        } catch {
-          throw invalid()
-        }
-      }
+      const agentPublicKey = await agentFilter(filter)
       return {
         kind: 'typed',
         authType: 'ssh_agent',
@@ -290,19 +295,11 @@ export async function credentialInput(
         data.keyFilePath !== undefined ? await importManagedKey(data.keyFilePath) : data.privateKey
       if (key === undefined && same && saved?.privateKey) {
         if (data.clearPassphrase === true) {
-          try {
-            deriveSshKeyFingerprint(saved.privateKey, undefined)
-          } catch {
-            throw invalid()
-          }
+          await validatePrivateKey(saved.privateKey, undefined)
           return { ...base, authType, privateKey: saved.privateKey }
         }
         if (passphrase !== undefined) {
-          try {
-            deriveSshKeyFingerprint(saved.privateKey, passphrase)
-          } catch {
-            throw invalid()
-          }
+          await validatePrivateKey(saved.privateKey, passphrase)
           return { ...base, authType, privateKey: saved.privateKey, passphrase }
         }
         return { ...base, authType }
@@ -315,11 +312,7 @@ export async function credentialInput(
       )
         throw invalid()
       const privateKey = key.trim()
-      try {
-        deriveSshKeyFingerprint(privateKey, passphrase)
-      } catch {
-        throw invalid()
-      }
+      await validatePrivateKey(privateKey, passphrase)
       return { ...base, authType, privateKey, ...(passphrase ? { passphrase } : {}) }
     }
     case 'key_file': {
@@ -362,15 +355,7 @@ export async function credentialInput(
         throw invalid()
       const filter =
         data.agentPublicKey === undefined && same ? existing?.agentPublicKey : data.agentPublicKey
-      if (filter !== undefined && !safe(filter, 16384)) throw invalid()
-      let agentPublicKey: string | undefined
-      if (filter?.trim()) {
-        try {
-          agentPublicKey = parseSshPublicKeyFilter(filter).normalized
-        } catch {
-          throw invalid()
-        }
-      }
+      const agentPublicKey = await agentFilter(filter)
       return {
         ...base,
         authType,

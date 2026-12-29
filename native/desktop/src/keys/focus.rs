@@ -243,6 +243,10 @@ pub(crate) struct EscapeCancelGate {
 }
 
 pub(crate) fn can_escape_cancel_turn(gate: EscapeCancelGate) -> bool {
+    session_shortcut_surface(gate) && gate.session_running && !gate.session_waiting
+}
+
+pub(super) fn session_shortcut_surface(gate: EscapeCancelGate) -> bool {
     gate.page_is_chat
         && !gate.panel_covers_chat
         && !gate.is_held
@@ -253,8 +257,6 @@ pub(crate) fn can_escape_cancel_turn(gate: EscapeCancelGate) -> bool {
         && !gate.focus.in_text_input
         && !gate.side_panel_focused
         && !gate.has_blocking_popup
-        && gate.session_running
-        && !gate.session_waiting
 }
 
 /// Outcome of matching customizable finder shortcuts while `Overlay::Find` is open.

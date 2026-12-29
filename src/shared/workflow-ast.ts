@@ -23,8 +23,10 @@ import {
   MAX_SEND_BACK_LIMIT,
   MAX_STEP_ALLOWED_PATHS,
   MAX_STEP_INPUT_CHOICES,
+  MAX_TASK_STEPS,
   MAX_TOOLS,
   MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_PARALLEL,
   MAX_WORKFLOW_ROUNDS,
   MAX_WORKFLOW_STEPS,
   STEP_ALLOWED_PATH_CHARS,
@@ -133,6 +135,7 @@ export interface WorkflowAstMetaPatch {
   description?: string
   when?: string
   sendBackLimit?: number
+  parallel?: number | null
   maxRounds?: number | null
   maxDurationMinutes?: number | null
 }
@@ -144,6 +147,7 @@ export interface WorkflowAstView {
   description: string
   when: string
   sendBackLimit: number
+  parallel: number | null
   maxRounds: number | null
   maxDurationMinutes: number | null
   localesCount: number
@@ -340,9 +344,14 @@ function stepMapById(
   return null
 }
 
-function replaceStepIdInScalarOrSeq(pair: Pair | undefined, oldId: string, newId: string): void {
+function replaceStepIdInScalarOrSeq(
+  pair: Pair | undefined,
+  oldId: string,
+  newId: string,
+  skipScalar = false,
+): void {
   if (!pair) return
-  if (isScalar(pair.value) && String(pair.value.value) === oldId) {
+  if (!skipScalar && isScalar(pair.value) && String(pair.value.value) === oldId) {
     pair.value.value = newId
   } else if (isSeq(pair.value)) {
     for (const item of pair.value.items) {
@@ -375,6 +384,7 @@ function pruneEmptyChildMap(parent: YAMLMap, key: string): void {
 }
 
 function renameStepReferences(root: YAMLMap, oldId: string, newId: string): void {
+  const isTerminalId = oldId === 'done' || oldId === 'dropped'
   const seq = getStepsSeq(root)
   if (seq) {
     for (const item of seq.items) {
@@ -384,7 +394,8 @@ function renameStepReferences(root: YAMLMap, oldId: string, newId: string): void
       if (optionsPair && isMap(optionsPair.value)) {
         replaceStepIdInScalarOrSeq(pairOf(optionsPair.value, 'review_of'), oldId, newId)
       }
-      replaceStepIdInScalarOrSeq(pairOf(item, 'next'), oldId, newId)
+      // Scalar `next: done` / `next: dropped` are terminal sentinels; sequence `next` still targets step IDs.
+      replaceStepIdInScalarOrSeq(pairOf(item, 'next'), oldId, newId, isTerminalId)
       for (const routingKey of ['outcomes', 'branches'] as const) {
         const listPair = pairOf(item, routingKey)
         if (listPair && isSeq(listPair.value)) {
@@ -757,6 +768,18 @@ function validateView(
     isV2 && raw.limits && typeof raw.limits === 'object' && !Array.isArray(raw.limits)
       ? (raw.limits as Record<string, unknown>)
       : null
+  const rawParallel =
+    isV2 && rawLimits && Object.hasOwn(rawLimits, 'parallel') ? rawLimits.parallel : undefined
+  if (rawParallel !== undefined && rawParallel !== null) {
+    if (
+      typeof rawParallel !== 'number' ||
+      !Number.isInteger(rawParallel) ||
+      rawParallel < 1 ||
+      rawParallel > MAX_WORKFLOW_PARALLEL
+    ) {
+      add('limits.parallel', `must be between 1 and ${MAX_WORKFLOW_PARALLEL}`)
+    }
+  }
   const rawMaxRounds = isV2
     ? rawLimits && Object.hasOwn(rawLimits, 'max_rounds')
       ? rawLimits.max_rounds
@@ -1059,6 +1082,7 @@ function validateView(
           ...(view.when ? { when: view.when } : {}),
           locales: readPlainLocales(raw.locales),
           sendBackLimit: view.sendBackLimit,
+          ...(view.parallel !== null ? { parallel: view.parallel } : {}),
           ...(view.maxRounds !== null ? { maxRounds: view.maxRounds } : {}),
           ...(view.maxDurationMinutes !== null
             ? { maxDurationMinutes: view.maxDurationMinutes }
@@ -1142,6 +1166,14 @@ export function inspectWorkflowYaml(
     typeof rawSendBack === 'number' && Number.isInteger(rawSendBack)
       ? rawSendBack
       : DEFAULT_SEND_BACK_LIMIT
+  const rawParallelVal = isV2 ? rawLimits?.parallel : undefined
+  const parallel =
+    typeof rawParallelVal === 'number' &&
+    Number.isInteger(rawParallelVal) &&
+    rawParallelVal >= 1 &&
+    rawParallelVal <= MAX_WORKFLOW_PARALLEL
+      ? rawParallelVal
+      : null
   const rawMaxRoundsVal = isV2 ? rawLimits?.max_rounds : plain.max_rounds
   const maxRounds =
     typeof rawMaxRoundsVal === 'number' &&
@@ -1292,6 +1324,7 @@ export function inspectWorkflowYaml(
     description: typeof plain.description === 'string' ? plain.description : '',
     when: typeof plain.when === 'string' ? plain.when : '',
     sendBackLimit,
+    parallel,
     maxRounds,
     maxDurationMinutes,
     localesCount: localesObj ? Object.keys(localesObj).length : 0,
@@ -1334,6 +1367,7 @@ export function patchWorkflowMeta(raw: string, patch: WorkflowAstMetaPatch): str
   if (v2) {
     if (
       patch.sendBackLimit !== undefined ||
+      patch.parallel !== undefined ||
       patch.maxRounds !== undefined ||
       patch.maxDurationMinutes !== undefined
     ) {
@@ -1342,6 +1376,17 @@ export function patchWorkflowMeta(raw: string, patch: WorkflowAstMetaPatch): str
         const clamped = Math.max(1, Math.min(MAX_SEND_BACK_LIMIT, Math.trunc(patch.sendBackLimit)))
         if (clamped === DEFAULT_SEND_BACK_LIMIT) deleteKey(limitsMap, 'send_back')
         else setScalar(limitsMap, 'send_back', clamped)
+      }
+      if (patch.parallel !== undefined) {
+        if (patch.parallel === null || !Number.isFinite(patch.parallel) || patch.parallel < 1) {
+          deleteKey(limitsMap, 'parallel')
+        } else {
+          const clamped = Math.max(1, Math.min(MAX_WORKFLOW_PARALLEL, Math.trunc(patch.parallel)))
+          // Write `limits.parallel` only when it differs from the default (3) so most workflows
+          // stay readable on older versions of Kettu.
+          if (clamped === MAX_TASK_STEPS) deleteKey(limitsMap, 'parallel')
+          else setScalar(limitsMap, 'parallel', clamped)
+        }
       }
       if (patch.maxRounds !== undefined) {
         if (patch.maxRounds === null || !Number.isFinite(patch.maxRounds) || patch.maxRounds < 1) {
@@ -2544,6 +2589,9 @@ export function upgradeWorkflowYamlToV2(raw: string): string {
   if (view.sendBackLimit !== DEFAULT_SEND_BACK_LIMIT) {
     setScalar(limitsMap, 'send_back', view.sendBackLimit)
   }
+  if (view.parallel !== null && view.parallel !== MAX_TASK_STEPS) {
+    setScalar(limitsMap, 'parallel', view.parallel)
+  }
   if (view.maxRounds !== null) setScalar(limitsMap, 'max_rounds', view.maxRounds)
   if (view.maxDurationMinutes !== null) setScalar(limitsMap, 'max_minutes', view.maxDurationMinutes)
   if (limitsMap.items.length > 0) {
@@ -2579,6 +2627,9 @@ export function serializeWorkflowToYamlV2(workflow: Workflow): string {
   const limitsMap = new YAMLMap()
   if (workflow.sendBackLimit !== DEFAULT_SEND_BACK_LIMIT) {
     setScalar(limitsMap, 'send_back', workflow.sendBackLimit)
+  }
+  if (workflow.parallel !== undefined && workflow.parallel !== MAX_TASK_STEPS) {
+    setScalar(limitsMap, 'parallel', workflow.parallel)
   }
   if (workflow.maxRounds !== undefined && workflow.maxRounds !== null) {
     setScalar(limitsMap, 'max_rounds', workflow.maxRounds)

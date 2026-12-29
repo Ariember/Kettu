@@ -2741,7 +2741,8 @@ export class MarketService {
       if (data.action === 'editBuiltin') return this.mcpLifecycle.editBuiltin(data)
       const separator = data.action.indexOf('.')
       if (separator > 0) {
-        const service = this.modules.get(data.action.slice(0, separator))
+        const namespace = data.action.slice(0, separator)
+        const service = this.modules.get(namespace === 'avatars' ? 'add' : namespace)
         if (service) return service.handle(id, token, data)
       }
     }

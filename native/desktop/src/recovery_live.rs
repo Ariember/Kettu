@@ -388,6 +388,12 @@ fn error_message(feedback: &RecoveryFeedback, t: Theme) -> &'static str {
 }
 
 impl Workbench {
+    pub(crate) fn confirm_overview_recovery(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((expected, _)) = self.sessions.get(index).and_then(interruption_key) {
+            self.begin_recovery_confirm(index, expected, cx);
+        }
+    }
+
     fn begin_recovery_confirm(
         &mut self,
         index: usize,

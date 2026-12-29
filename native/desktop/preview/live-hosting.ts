@@ -1002,6 +1002,7 @@ export class HostingService {
   private minting?: AbortController
   private readonly revocations = new Set<Promise<void>>()
   private pendingConfirmName: string | null = null
+  private pendingConfirmAttempt: string | null = null
   private suppressEmit = false
   private lastBody: SnapshotBody | null = null
   private shownDeviceIds = new Set<string>()
@@ -1073,6 +1074,7 @@ export class HostingService {
     this.clearShortCode()
     this.pendingLink = null
     this.pendingConfirmName = null
+    this.pendingConfirmAttempt = null
   }
 
   private clearShortCode(): void {
@@ -1327,6 +1329,7 @@ export class HostingService {
           browsers: this.pairingBrowsers(state.link),
         }
         this.pendingConfirmName = null
+        this.pendingConfirmAttempt = null
         this.lastAddedDeviceId = null
         this.activePairing = {
           codeId,
@@ -1338,6 +1341,7 @@ export class HostingService {
       case 'confirm':
         this.pendingLink = null
         this.pendingConfirmName = normalizeDeviceName(state.device.name) ?? 'Device'
+        this.pendingConfirmAttempt = state.attempt ?? null
         this.lastAddedDeviceId = null
         this.activePairing = {
           codeId,
@@ -1913,8 +1917,10 @@ export class HostingService {
           current.remotePairCodes.delete(codeId)
           current.pairing.close(codeId)
         },
-        answerPairing: (codeId, add, name) => {
-          current.pairing.answer(codeId, { add, name })
+        answerPairing: (codeId, add, name, attempt) => {
+          if (!attempt || !current.pairing.answer(codeId, { add, name, attempt })) {
+            throw new PreviewError('conflict')
+          }
         },
         pendingDiscovery: () => current.discovery.pending(),
         answerDiscovery: async (requestId, add, name) => {
@@ -2550,8 +2556,12 @@ export class HostingService {
     const name = this.pendingConfirmName ?? this.activePairing.name ?? 'Device'
     this.suppressEmit = true
     try {
-      active.pairing.answer(codeId, { add: accept, name })
-      if (accept) this.activePairing.approved = true
+      const attempt = this.pendingConfirmAttempt
+      const pending = this.activePairing
+      if (!attempt || !active.pairing.answer(codeId, { add: accept, name, attempt })) {
+        throw new PreviewError('conflict')
+      }
+      if (accept) pending.approved = true
     } finally {
       this.suppressEmit = false
     }

@@ -2,6 +2,7 @@
 mod artifact_gallery;
 mod artifacts;
 mod catalog_market;
+mod client_runtime;
 mod composer;
 mod composer_parity;
 mod files_parity;

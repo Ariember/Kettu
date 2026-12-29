@@ -2,20 +2,6 @@
 //! the manual confirmation. Turning a grant off never authorizes another run.
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Choice {
-    Master,
-    Relay,
-    AutoTrust,
-    ExecutableGate,
-    Settings,
-    Client,
-    Layout,
-    Usage,
-    Terminal,
-    Collection(Collection),
-}
-
 impl Choice {
     fn value(self, p: &SyncPreferences) -> bool {
         match self {
@@ -168,7 +154,7 @@ impl Workbench {
             || matches!(choice,Choice::Collection(key) if !on&&!snapshot.workspace.as_ref().is_some_and(|s|s.supports(key)));
         let next = choice.toggled(prefs);
         let revision = snapshot.revision;
-        switch_btn(
+        let control = switch_btn(
             t,
             (choice.id(), 0usize),
             on,
@@ -186,8 +172,18 @@ impl Workbench {
                 this.dispatch_sync_direct(SyncAction::Configure(next), window, cx);
             },
         )
-        .aria_label(choice.label(t))
-        .into_any_element()
+        .aria_label(choice.label(t));
+        if let Some(error) = action_error(t, state, Target::Preference(choice)) {
+            col()
+                .min_w_0()
+                .items_end()
+                .gap(px(4.))
+                .child(control)
+                .child(error)
+                .into_any_element()
+        } else {
+            control.into_any_element()
+        }
     }
 
     pub(super) fn extra_preference_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -254,17 +250,8 @@ impl Workbench {
                 cx,
             ),
         ));
-        if let Some(err) = state.request_error() {
-            panel = panel.child(info_banner(
-                t,
-                "AlertCircleIcon",
-                "settings-warn-bg",
-                "settings-warn-ink",
-                request_error_message(t, err).to_owned(),
-                None,
-            ));
-        } else if let Some(problem @ (SyncProblem::Storage | SyncProblem::Permissions)) =
-            snap.problem
+        if let Some(problem @ (SyncProblem::Storage | SyncProblem::Permissions)) =
+            state.problem_for(Target::Master)
         {
             panel = panel.child(info_banner(
                 t,

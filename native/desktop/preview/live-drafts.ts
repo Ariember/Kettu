@@ -11,11 +11,13 @@ import { platform } from 'node:process'
 import type { HostEvent } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
 import { redactLogText } from '@shared/log/process-log'
+import { HOST_MENTION_LIMIT } from '@shared/host-mentions'
 import type { SettingsFile } from '@shared/settings'
 import type { SessionView } from '@shared/thread'
 import { isAbsolutePath, isInside } from '../../../src/agent-host/paths'
 import { writeFileAtomic } from '../../../src/host-services/json-file'
 import { isValidAttachmentId, isValidThumbDataUrl } from './live-attachments'
+import { validHostBinding } from './live-host-mentions'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
@@ -34,7 +36,15 @@ const MAX_WIRE_TEXT_BYTES = 1024 * 1024
 const MAX_U32 = 0xffff_ffff
 
 const LOAD_KEYS = new Set(['action'])
-const SAVE_KEYS = new Set(['action', 'draft', 'stash', 'quotes', 'attachments', 'quotedStash'])
+const SAVE_KEYS = new Set([
+  'action',
+  'draft',
+  'stash',
+  'quotes',
+  'attachments',
+  'quotedStash',
+  'computerBindings',
+])
 const CLEAR_KEYS = new Set(['action'])
 const QUOTE_KEYS = new Set(['id', 'text', 'entryId', 'start', 'end', 'turnNumber'])
 const ATTACHMENT_KEYS = new Set(['id', 'type', 'name', 'mimeType', 'size', 'thumb', 'animated'])
@@ -81,6 +91,8 @@ export interface WireQuotedStashItem {
   quotes: WireDraftQuote[]
 }
 
+type ComputerBindings = Record<string, string | null>
+
 export interface WireDraftsLoadResult {
   action: 'load'
   enabled: boolean
@@ -89,6 +101,7 @@ export interface WireDraftsLoadResult {
   quotes?: WireDraftQuote[]
   attachments?: WireDraftAttachment[]
   quotedStash?: WireQuotedStashItem[]
+  computerBindings?: ComputerBindings
 }
 
 export interface WireDraftsSaveResult {
@@ -120,6 +133,7 @@ interface StoredSessionDraft {
   quotes?: WireDraftQuote[]
   attachments?: WireDraftAttachment[]
   quotedStash?: WireQuotedStashItem[]
+  computerBindings?: ComputerBindings
   updatedAt: number
 }
 
@@ -137,6 +151,7 @@ type ParsedRequest =
       quotes: WireDraftQuote[]
       attachments: WireDraftAttachment[]
       quotedStash: WireQuotedStashItem[]
+      computerBindings?: ComputerBindings
     }
   | { action: 'clearDraft' }
 
@@ -251,6 +266,33 @@ function parseWireQuotedStashItem(raw: unknown): WireQuotedStashItem {
   }
 }
 
+// The stored map is scoped to one session. Never persist the coordinates of
+// deleted or rejected drafts, even if their text was present in the request.
+function computerBindingsFor(
+  value: unknown,
+  draft: string | null,
+  stash: string[],
+  quoted: WireQuotedStashItem[],
+  error: 'invalid_request' | 'request_failed' = 'invalid_request',
+): { computerBindings?: ComputerBindings } {
+  if (value === undefined) return {}
+  if (!isRecord(value)) throw new PreviewError(error)
+  const entries = Object.entries(value)
+  if (entries.length > (MAX_STASH_ITEMS + 1) * HOST_MENTION_LIMIT) throw new PreviewError(error)
+  const texts = [draft ?? '', ...stash, ...quoted.map((entry) => entry.text)]
+  const computerBindings: ComputerBindings = {}
+  for (const [marker, hostId] of entries) {
+    if (
+      !validHostBinding(marker, hostId) ||
+      (hostId !== null && (typeof hostId !== 'string' || isSensitiveText(hostId)))
+    ) {
+      throw new PreviewError(error)
+    }
+    if (texts.some((text) => text.includes(marker))) computerBindings[marker] = hostId
+  }
+  return Object.keys(computerBindings).length ? { computerBindings } : {}
+}
+
 function parseRequest(data: unknown): ParsedRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
   const { action } = data
@@ -306,7 +348,15 @@ function parseRequest(data: unknown): ParsedRequest {
     if (data.quotedStash.length > MAX_WIRE_STASH_INPUT) throw new PreviewError('text_too_long')
     for (const item of data.quotedStash) quotedStash.push(parseWireQuotedStashItem(item))
   }
-  return { action: 'save', draft: data.draft, stash, quotes, attachments, quotedStash }
+  return {
+    action: 'save',
+    draft: data.draft,
+    stash,
+    quotes,
+    attachments,
+    quotedStash,
+    ...computerBindingsFor(data.computerBindings, data.draft, stash, quotedStash),
+  }
 }
 
 function parseWireAttachment(raw: unknown): WireDraftAttachment {
@@ -573,6 +623,13 @@ function validateStoredEntry(raw: unknown): StoredSessionDraft {
     ...(cleanQuotes.length > 0 ? { quotes: cleanQuotes } : {}),
     ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
     ...(cleanQuotedStash.length > 0 ? { quotedStash: cleanQuotedStash } : {}),
+    ...computerBindingsFor(
+      raw.computerBindings,
+      cleanDraft,
+      cleanStash,
+      cleanQuotedStash,
+      'request_failed',
+    ),
     updatedAt,
   }
 }
@@ -813,6 +870,7 @@ export class DraftsService {
           ...(quotes.length > 0 ? { quotes } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
           ...(quotedStash.length > 0 ? { quotedStash } : {}),
+          ...(entry?.computerBindings && { computerBindings: { ...entry.computerBindings } }),
         }
       }
 
@@ -839,6 +897,12 @@ export class DraftsService {
             draft: null,
             stash: existing.stash,
             ...(keptQuotedStash.length > 0 ? { quotedStash: keptQuotedStash } : {}),
+            ...computerBindingsFor(
+              existing.computerBindings,
+              null,
+              existing.stash,
+              keptQuotedStash,
+            ),
             updatedAt: Date.now(),
           }
         }
@@ -999,6 +1063,7 @@ export class DraftsService {
           ...(nextQuotes.length > 0 ? { quotes: nextQuotes } : {}),
           ...(nextAttachments.length > 0 ? { attachments: nextAttachments } : {}),
           ...(nextQuotedStash.length > 0 ? { quotedStash: nextQuotedStash } : {}),
+          ...computerBindingsFor(request.computerBindings, nextDraft, nextStash, nextQuotedStash),
           updatedAt: Date.now(),
         }
         pruneStore(store, sessionId)

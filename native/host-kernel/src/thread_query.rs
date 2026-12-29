@@ -24,9 +24,9 @@ const OUTPUT_REFERENCES_LIMIT: usize = 50;
 const OUTPUT_REPLY_MAX_UNITS: usize = 600;
 const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
 
-const SQL_OF_KIND: &str = "SELECT pos, json FROM entries INDEXED BY entries_by_kind \
+const SQL_OF_KIND: &str = "SELECT pos, json FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = ? ORDER BY pos DESC";
-const SQL_LATEST_PLAN: &str = "SELECT pos, json FROM entries INDEXED BY entries_by_kind \
+const SQL_LATEST_PLAN: &str = "SELECT pos, json FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = 'plan' ORDER BY pos DESC LIMIT 1";
 const SQL_USER_MESSAGES: &str = "SELECT e.pos, e.entry_id, t.title, json_extract(e.json, '$.at') AS at, \
       CASE WHEN instr(e.json, '<kettu-bot-context>') > 0 \
@@ -42,7 +42,7 @@ const SQL_USER_MESSAGES: &str = "SELECT e.pos, e.entry_id, t.title, json_extract
           json_extract(part.value, '$.ref.name')), ', ') \
         FROM json_each(e.json, '$.content') AS part \
         WHERE json_extract(part.value, '$.type') = 'ref') AS names \
-    FROM entries e INDEXED BY entries_by_kind \
+    FROM kettu_thread_entries_by_kind e \
     LEFT JOIN outline_titles t ON t.session_id = e.session_id AND t.pos = e.pos \
     WHERE e.session_id = ? AND e.kind = 'user' \
       AND json_extract(e.json, '$.from') IS NULL \
@@ -52,37 +52,37 @@ const SQL_USER_MESSAGES: &str = "SELECT e.pos, e.entry_id, t.title, json_extract
 const SQL_ARTIFACT_WRITES: &str = "SELECT json_extract(json, '$.artifactId') AS id, \
         json_extract(json, '$.title') AS title, \
         json_extract(json, '$.action') AS action \
-     FROM entries INDEXED BY entries_by_kind \
+     FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = 'artifact' ORDER BY pos DESC";
 const SQL_LAST_TURN_MS: &str = "SELECT json_extract(json, '$.durationMs') AS ms \
-     FROM entries INDEXED BY entries_by_kind \
+     FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = 'turn_end' ORDER BY pos DESC LIMIT 1";
-const SQL_TURN_STARTS: &str = "SELECT pos, json FROM entries INDEXED BY entries_by_kind WHERE session_id = ? AND kind = 'user' \
+const SQL_TURN_STARTS: &str = "SELECT pos, json FROM kettu_thread_entries_by_kind WHERE session_id = ? AND kind = 'user' \
      UNION ALL \
-     SELECT pos, json FROM entries INDEXED BY entries_by_kind WHERE session_id = ? AND kind = 'takeover' \
+     SELECT pos, json FROM kettu_thread_entries_by_kind WHERE session_id = ? AND kind = 'takeover' \
      ORDER BY pos";
 const SQL_LINKING_REPLIES: &str = "SELECT \
        CASE WHEN substr(json, 1, 5) = 'KTGZ:' THEN NULL ELSE json_extract(json, '$.markdown') END AS markdown, \
        CASE WHEN substr(json, 1, 5) = 'KTGZ:' THEN json ELSE NULL END AS compressed \
-     FROM entries INDEXED BY entries_by_kind \
+     FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = 'agent' \
        AND (substr(json, 1, 5) = 'KTGZ:' OR instr(json, 'github.com/') > 0) \
      ORDER BY pos DESC";
 const SQL_LAST_REPLY: &str = "SELECT \
        CASE WHEN substr(json, 1, 5) = 'KTGZ:' THEN NULL ELSE substr(json_extract(json, '$.markdown'), 1, ?) END AS markdown, \
        CASE WHEN substr(json, 1, 5) = 'KTGZ:' THEN json ELSE NULL END AS compressed \
-     FROM entries INDEXED BY entries_by_kind \
+     FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = 'agent' \
        AND (substr(json, 1, 5) = 'KTGZ:' OR trim(json_extract(json, '$.markdown'), char(9, 10, 13, 32)) <> '') \
      ORDER BY pos DESC";
 const SQL_TURN_USAGE_COSTS: &str = "SELECT json_extract(json, '$.usage.costUsd') AS cost_usd, \
         json_extract(json, '$.usage.partialCost') AS partial_cost \
-     FROM entries INDEXED BY entries_by_kind \
+     FROM kettu_thread_entries_by_kind \
      WHERE session_id = ? AND kind = 'turn_end' \
        AND json_type(json, '$.usage') = 'object'";
 const SQL_UNCOMPRESSED_ENTRIES: &str = "SELECT pos, json FROM entries INDEXED BY entries_by_kind \
      WHERE session_id = ? AND kind = ? AND pos > ? \
-       AND substr(json, 1, 5) <> 'KTGZ:' \
+       AND json_zstd IS NULL AND substr(json, 1, 5) <> 'KTGZ:' \
        AND octet_length(json) >= ? \
      ORDER BY pos ASC LIMIT ?";
 
@@ -520,20 +520,21 @@ fn value_to_js_string(value: Option<&Value>) -> String {
 }
 
 fn has_blob(conn: &Connection, session_id: &str, hash: &str) -> Result<bool> {
-    let mut stmt =
-        conn.prepare_cached("SELECT 1 AS found FROM blobs WHERE session_id = ? AND hash = ?")?;
-    let mut rows = stmt.query(rusqlite::params![session_id, hash])?;
-    Ok(rows.next()?.is_some())
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE session_id = ?1 AND hash = ?2
+            AND kettu_has_blob(hash, size))
+         OR EXISTS(SELECT 1 FROM blobs WHERE session_id = ?1 AND hash = ?2)",
+    )?;
+    stmt.query_row([session_id, hash], |row| row.get(0))
 }
 
 fn read_blob_bytes(conn: &Connection, session_id: &str, hash: &str) -> Result<Option<Vec<u8>>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT data FROM blobs WHERE session_id = ? AND hash = ?")?;
-    let mut rows = stmt.query(rusqlite::params![session_id, hash])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    Ok(Some(row.get(0)?))
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(
+            (SELECT kettu_read_blob(hash, size) FROM blob_refs WHERE session_id = ?1 AND hash = ?2),
+            (SELECT data FROM blobs WHERE session_id = ?1 AND hash = ?2))",
+    )?;
+    stmt.query_row([session_id, hash], |row| row.get(0))
 }
 
 fn resolve_single_ref(
@@ -814,7 +815,7 @@ pub fn thread_mentions(conn: &Connection, session_id: &str, text: &str) -> Resul
     let safe = is_json_literal_safe(text);
     let finder = memmem::Finder::new(text.as_bytes());
     let mut stmt = conn.prepare_cached(
-        "SELECT kind, json FROM entries \
+        "SELECT kind, json FROM kettu_thread_entries \
          WHERE session_id = ? AND kind IN ('agent', 'user', 'tool') \
          ORDER BY pos DESC",
     )?;
@@ -1465,7 +1466,7 @@ pub fn thread_latest_turn_reply(
         return Ok(None);
     };
     let mut stmt = conn.prepare_cached(
-        "SELECT pos, kind, json FROM entries WHERE session_id = ? ORDER BY pos DESC",
+        "SELECT pos, kind, json FROM kettu_thread_entries WHERE session_id = ? ORDER BY pos DESC",
     )?;
     let mut rows = stmt.query([session_id])?;
     let mut parts: Vec<String> = Vec::new();
@@ -1580,7 +1581,7 @@ pub fn thread_title_entries(
     let mut warnings = Vec::new();
     if !turns.is_empty() {
         let mut turn_stmt = conn.prepare_cached(
-            "SELECT pos, json FROM entries \
+            "SELECT pos, json FROM kettu_thread_entries \
              WHERE session_id = ? AND turn = ? AND kind IN ('user', 'agent') \
              ORDER BY pos ASC",
         )?;
@@ -1739,7 +1740,7 @@ pub fn thread_history(
     let mut warnings = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT pos, json FROM entries WHERE session_id = ? AND pos >= ? AND pos < ? ORDER BY pos",
+            "SELECT pos, json FROM kettu_thread_entries WHERE session_id = ? AND pos >= ? AND pos < ? ORDER BY pos",
         )?;
         let mut rows = stmt.query(rusqlite::params![session_id, from, to])?;
         while let Some(row) = rows.next()? {
@@ -1775,7 +1776,7 @@ fn read_range_decoded(
 ) -> Result<(Vec<NativeRawEntryRow>, Option<i64>)> {
     let mut entries = Vec::new();
     let mut stmt = conn.prepare_cached(
-        "SELECT pos, json FROM entries WHERE session_id = ? AND pos >= ? AND pos < ? ORDER BY pos",
+        "SELECT pos, json FROM kettu_thread_entries WHERE session_id = ? AND pos >= ? AND pos < ? ORDER BY pos",
     )?;
     let mut rows = stmt.query(rusqlite::params![session_id, from, before])?;
     while let Some(row) = rows.next()? {
@@ -2201,8 +2202,9 @@ pub fn thread_read_entry(
     let Some(header) = read_thread_header(conn, session_id)? else {
         return Ok(None);
     };
-    let mut stmt =
-        conn.prepare_cached("SELECT pos, json FROM entries WHERE session_id = ? AND entry_id = ?")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT pos, json FROM kettu_thread_entries WHERE session_id = ? AND entry_id = ?",
+    )?;
     let mut rows = stmt.query(rusqlite::params![session_id, entry_id])?;
     let Some(row) = rows.next()? else {
         return Ok(Some(NativeThreadEntryRead {
@@ -2369,7 +2371,7 @@ fn encode_thread_chunks(
 
     if window_from.is_some() && from > 0 {
         let mut stmt = conn.prepare_cached(
-            "SELECT pos, json FROM entries \
+            "SELECT pos, json FROM kettu_thread_entries \
              WHERE session_id = ? AND pos < ? AND kind NOT IN ('agent', 'thought', 'tool') \
              ORDER BY pos",
         )?;
@@ -2401,7 +2403,7 @@ fn encode_thread_chunks(
 
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT pos, json FROM entries WHERE session_id = ? AND pos >= ? AND pos < ? ORDER BY pos",
+            "SELECT pos, json FROM kettu_thread_entries WHERE session_id = ? AND pos >= ? AND pos < ? ORDER BY pos",
         )?;
         let mut rows = stmt.query(rusqlite::params![session_id, from, i64::MAX])?;
         while let Some(row) = rows.next()? {
@@ -2580,7 +2582,7 @@ pub fn thread_messages_in(
     to: i64,
 ) -> Result<Vec<NativeIndexedMessage>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT pos, json FROM entries \
+        "SELECT pos, json FROM kettu_thread_entries \
          WHERE session_id = ? AND pos >= ? AND pos < ? \
            AND kind IN ('user', 'agent', 'tool', 'thought', 'genui', 'decision') \
          ORDER BY pos",
@@ -2623,7 +2625,7 @@ pub fn thread_messages_in_matching(
     let prefilter = build_prefilter_words(words, ascii_simple_lower);
     let hit_words = build_hit_words(words);
     let mut stmt = conn.prepare_cached(
-        "SELECT pos, json FROM entries \
+        "SELECT pos, json FROM kettu_thread_entries \
          WHERE session_id = ? AND pos >= ? AND pos < ? \
            AND kind IN ('user', 'agent', 'tool', 'thought', 'genui', 'decision') \
          ORDER BY pos",
@@ -2669,9 +2671,9 @@ pub fn thread_find_in(
     let prefilter = build_prefilter_words(words, ascii_simple_lower);
     let hit_words = build_hit_words(words);
     let mut stmt = conn.prepare_cached(if messages_only {
-        "SELECT pos, json FROM entries WHERE session_id = ? AND kind IN ('user', 'agent') ORDER BY pos DESC"
+        "SELECT pos, json FROM kettu_thread_entries WHERE session_id = ? AND kind IN ('user', 'agent') ORDER BY pos DESC"
     } else {
-        "SELECT pos, json FROM entries \
+        "SELECT pos, json FROM kettu_thread_entries \
          WHERE session_id = ? \
            AND kind IN ('user', 'agent', 'tool', 'thought', 'genui', 'decision') \
          ORDER BY pos DESC"
@@ -2970,6 +2972,12 @@ mod tests {
              ) STRICT;",
         )
         .unwrap();
+        db.execute_batch(
+            "ALTER TABLE entries ADD COLUMN json_zstd BLOB;
+            CREATE TABLE blob_refs(session_id TEXT, hash TEXT, mime TEXT, size INTEGER);",
+        )
+        .unwrap();
+        crate::thread_storage::configure(&db, None).unwrap();
         db
     }
 
@@ -3052,27 +3060,27 @@ mod tests {
         assert!(compressed_tool.starts_with(ENTRY_GZIP_PREFIX));
 
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 0, 0, 'a0', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 0, 0, 'a0', 'agent', ?)",
             [compressed_agent.as_str()],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 1, 0, 't1', 'tool', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 1, 0, 't1', 'tool', ?)",
             [r#"{"kind":"tool","id":"t1","toolKind":"read","locations":[{"path":"/tmp/ok.png"}],"content":[]}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 2, 0, 't2', 'tool', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 2, 0, 't2', 'tool', ?)",
             [r#"{"kind":"tool","id":"t2","toolKind":"delete","locations":[{"path":"/tmp/del.png"}],"content":[]}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 3, 0, 't3', 'tool', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 3, 0, 't3', 'tool', ?)",
             [r#"{"kind":"tool","id":"t3","toolKind":"read","locations":[{"path":"/tmp/carried.png"}],"content":[{"type":"ref","ref":{"kind":"image","mimeType":"image/png","data":"AA"}}]}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 4, 0, 't4', 'tool', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 4, 0, 't4', 'tool', ?)",
             [compressed_tool.as_str()],
         )
         .unwrap();
@@ -3099,12 +3107,12 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 0, 0, 'w0', 'artifact', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 0, 0, 'w0', 'artifact', ?)",
             [r#"{"kind":"artifact","id":"w0","artifactId":"art_ok","title":"Plan","action":"create"}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 1, 0, 'w1', 'artifact', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 1, 0, 'w1', 'artifact', ?)",
             [r#"{"kind":"artifact","id":"w1","artifactId":"art_hidden","title":"Secret","action":"create"}"#],
         )
         .unwrap();
@@ -3114,17 +3122,17 @@ mod tests {
         );
         let compressed = encode_entry_json(big_reply).unwrap().unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 2, 0, 'a0', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 2, 0, 'a0', 'agent', ?)",
             [compressed.as_str()],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 3, 0, 'a1', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 3, 0, 'a1', 'agent', ?)",
             [r#"{"kind":"agent","id":"a1","markdown":"   \n\t ","attachments":[],"streaming":false}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 4, 0, 'e0', 'turn_end', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 4, 0, 'e0', 'turn_end', ?)",
             [r#"{"kind":"turn_end","id":"e0","durationMs":3210}"#],
         )
         .unwrap();
@@ -3167,12 +3175,12 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 0, 0, 'e0', 'turn_end', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 0, 0, 'e0', 'turn_end', ?)",
             [r#"{"kind":"turn_end","id":"e0","usage":{"costUsd":0.25}}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 1, 1, 'e1', 'turn_end', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 1, 1, 'e1', 'turn_end', ?)",
             [r#"{"kind":"turn_end","id":"e1","usage":{"costUsd":0.5,"partialCost":true}}"#],
         )
         .unwrap();
@@ -3214,12 +3222,12 @@ mod tests {
         })
         .to_string();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 0, 0, 't0', 'tool', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 0, 0, 't0', 'tool', ?)",
             [big_tool.as_str()],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 1, 0, 'u0', 'user', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 1, 0, 'u0', 'user', ?)",
             [r#"{"kind":"user","id":"u0","content":[{"type":"ref","ref":{"kind":"audio","mimeType":"audio/mp3","blob":"h1"}}]}"#],
         )
         .unwrap();
@@ -3277,27 +3285,27 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 0, 0, 'a0', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 0, 0, 'a0', 'agent', ?)",
             [r#"{"kind":"agent","id":"a0","markdown":"中文，标点—emoji🦊无关文本","attachments":[],"streaming":false}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 1, 0, 'a1', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 1, 0, 'a1', 'agent', ?)",
             [r#"{"kind":"agent","id":"a1","markdown":"CAFÉ menu and cafe","attachments":[],"streaming":false}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 2, 0, 'a2', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 2, 0, 'a2', 'agent', ?)",
             [r#"{"kind":"agent","id":"a2","markdown":"escaped \u0063afe","attachments":[],"streaming":false}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 3, 0, 'a3', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 3, 0, 'a3', 'agent', ?)",
             [r#"{"kind":"agent","id":"a3","markdown":"a ≠ b","attachments":[],"streaming":false}"#],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO entries VALUES ('s1', 4, 0, 'a4', 'agent', ?)",
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 4, 0, 'a4', 'agent', ?)",
             [r#"{"kind":"agent","id":"a4","markdown":"中文，标点—emoji🦊含 CAFE 目标","attachments":[],"streaming":false}"#],
         )
         .unwrap();

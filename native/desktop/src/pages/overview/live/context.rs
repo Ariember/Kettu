@@ -216,10 +216,9 @@ impl Workbench {
             );
 
         let mut body = col().p(px(14.0)).gap(px(10.0));
-        let linked_session = self
-            .sessions
-            .iter()
-            .find(|s| !s.archived && s.live.session_key() == Some(item.session_id.as_str()));
+        let linked_session = self.sessions.iter().find(|s| {
+            s.can_open_thread() && s.live.session_key() == Some(item.session_id.as_str())
+        });
 
         if dtab == DrawerTab::Thread {
             let item_open = item.clone();

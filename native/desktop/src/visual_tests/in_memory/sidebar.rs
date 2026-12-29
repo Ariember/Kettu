@@ -1,4 +1,5 @@
 mod deletion;
+mod upstream;
 
 use super::{CASES, Harness, bounds};
 use crate::{Message, Session, actions::Overlay};

@@ -1,3 +1,4 @@
+mod archived;
 mod artifact_picker;
 pub(crate) use artifact_picker::artifact_uri;
 pub(crate) mod attachments;
@@ -12,6 +13,7 @@ mod custom_models;
 pub(crate) mod draft_quotes;
 mod file_drop;
 mod github_refs;
+pub(crate) mod host_mentions;
 mod input_history;
 use input_history::HistoryAction;
 pub(crate) use input_history::contains_secret_like;
@@ -19,6 +21,7 @@ pub(crate) mod inter_session_queue;
 mod lightbox;
 mod live;
 pub(crate) mod mentions;
+mod model_line;
 mod models;
 mod motion;
 mod panes;
@@ -284,18 +287,32 @@ fn host_controls_notice(t: Theme) -> &'static str {
     )
 }
 
-fn reply_placeholder(t: Theme, waiting: bool, running: bool, queue: bool) -> &'static str {
+fn reply_placeholder(
+    t: Theme,
+    waiting: bool,
+    running: bool,
+    delivery: send::Delivery,
+    stop_hint: Option<&str>,
+    armed: bool,
+) -> SharedString {
     if waiting {
-        t.tr("Waiting for your approval", "等待你的授权")
-    } else if !running {
-        t.tr("Reply…", "回复…")
-    } else if queue {
-        t.tr("Queue a message · Esc stops", "排队一条消息 · Esc 停止")
-    } else {
-        t.tr(
-            "Send into this turn · Esc stops",
-            "立即发送一条消息 · Esc 停止",
-        )
+        return t.tr("Waiting for your approval", "等待你的授权").into();
+    }
+    if !running {
+        return t.tr("Reply…", "回复…").into();
+    }
+    if armed && stop_hint.is_some() {
+        return t.tr("Press Esc again to stop", "再按一次 Esc 停止").into();
+    }
+    let prompt = match delivery {
+        send::Delivery::Queue => t.tr("Queue a message", "排队一条消息"),
+        send::Delivery::Steer => t.tr("Send into this turn", "立即发送一条消息"),
+        send::Delivery::QuickReply => t.tr("Send for a quick reply", "插话并先快速回复"),
+    };
+    match stop_hint {
+        Some(keys) if t.zh => format!("{prompt} · {keys} 停止").into(),
+        Some(keys) => format!("{prompt} · {keys} stops").into(),
+        None => prompt.into(),
     }
 }
 
@@ -402,6 +419,7 @@ struct ProjectChoice {
     key: String,
     label: String,
     git: bool,
+    missing: bool,
     pinned_at: Option<u64>,
 }
 
@@ -447,6 +465,7 @@ fn filter_project_choices(choices: Vec<ProjectChoice>, query: &str) -> Vec<Proje
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComposerMenu {
     Add,
+    Stash,
     Artifact,
     Permission,
     Collaboration,
@@ -549,11 +568,10 @@ fn start_tray(width: f32, remote: bool, has_worktree: bool) -> StartTray {
     }
 }
 
-fn permission_label_width(width: f32, stash: bool, scale: f32) -> Option<f32> {
-    // Leave the model trigger 118px even when a draft adds the stash button.
+fn permission_label_width(width: f32, stash_space: f32, scale: f32) -> Option<f32> {
+    // Leave the model trigger 118px even when the stash grows to two buttons.
     // The remaining fixed widths are card padding, Add, group gaps and Send.
-    let room =
-        width - (20. + 28. + 4. + 8. + 4. + 2. + 28. * scale + 118.) - if stash { 30. } else { 0. };
+    let room = width - (20. + 28. + 4. + 8. + 4. + 2. + 28. * scale + 118.) - stash_space;
     (width > 330. && room >= 96.).then_some((width * 0.36).min(room))
 }
 
@@ -922,6 +940,7 @@ pub(crate) struct Composer {
     artifact_search_reset: bool,
     last_project: Option<String>,
     model_picker: models::Picker,
+    stash_menu: stash::Menu,
     drafts: panes::Drafts,
     quote_clipboard: draft_quotes::QuoteClipboard,
     local_projects: Vec<OpenedLocalProject>,
@@ -943,6 +962,7 @@ pub(crate) struct Composer {
     highlight: completions::Highlight,
     mention_target: Option<completions::MentionTarget>,
     mention_browse: Option<completions::MentionBrowse>,
+    computer_browse: Option<(usize, usize)>,
     mention_restore: Option<String>,
     mention_applying: Option<String>,
     hash_picker: github_refs::HashPickerState,
@@ -1064,6 +1084,7 @@ impl Composer {
             artifact_search_reset: false,
             last_project: None,
             model_picker,
+            stash_menu: stash::Menu::new(cx),
             drafts: panes::Drafts::default(),
             quote_clipboard: draft_quotes::QuoteClipboard::default(),
             local_projects: Vec::new(),
@@ -1085,6 +1106,7 @@ impl Composer {
             highlight: completions::Highlight::default(),
             mention_target: None,
             mention_browse: None,
+            computer_browse: None,
             mention_restore: None,
             mention_applying: None,
             hash_picker: github_refs::HashPickerState::default(),
@@ -1234,6 +1256,7 @@ impl Composer {
 
     pub(super) fn clear_mention_browse(&mut self) {
         self.mention_browse = None;
+        self.computer_browse = None;
         self.mention_restore = None;
         self.mention_applying = None;
     }
@@ -1428,11 +1451,12 @@ impl Workbench {
             let mut projects: Vec<_> = live
                 .projects
                 .iter()
-                .filter(|p| !p.missing && !p.path.trim().is_empty())
+                .filter(|p| !p.path.trim().is_empty())
                 .map(|p| ProjectChoice {
                     key: p.path.clone(),
                     label: p.name.clone(),
                     git: p.git,
+                    missing: p.missing,
                     pinned_at: p.pinned_at(),
                 })
                 .collect();
@@ -1456,6 +1480,7 @@ impl Workbench {
                     key: session.project.clone(),
                     label: session.project.clone(),
                     git,
+                    missing: false,
                     pinned_at: pins
                         .iter()
                         .position(|key| key == &session.project)
@@ -1469,6 +1494,7 @@ impl Workbench {
                     key: local.name.clone(),
                     label: local.name.clone(),
                     git: local.git,
+                    missing: false,
                     pinned_at: pins
                         .iter()
                         .position(|key| key == &local.name)
@@ -1563,20 +1589,13 @@ impl Workbench {
         cx.stop_propagation();
         let query = self.composer.project_search.read(cx).text().to_string();
         let projects = filter_project_choices(self.project_choices(), &query);
-        if projects.is_empty() {
+        let Some(next) = projects::step(
+            &projects,
+            self.composer.project_highlight.as_deref(),
+            !query.trim().is_empty(),
+            down,
+        ) else {
             return true;
-        }
-        let current = self
-            .composer
-            .project_highlight
-            .as_deref()
-            .and_then(|key| projects.iter().position(|project| project.key == key))
-            .or_else(|| (!query.trim().is_empty()).then_some(0));
-        let next = match (current, down) {
-            (Some(i), true) => (i + 1) % projects.len(),
-            (Some(i), false) if i > 0 => i - 1,
-            (None, true) => 0,
-            _ => projects.len() - 1,
         };
         self.composer.project_highlight = Some(projects[next].key.clone());
         let pinned = projects.partition_point(|project| project.pinned_at.is_some());
@@ -1595,15 +1614,22 @@ impl Workbench {
 
     fn accept_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.composer.project_search.read(cx).text().to_string();
-        let projects = filter_project_choices(self.project_choices(), &query);
+        let mut projects = filter_project_choices(self.project_choices(), &query)
+            .into_iter()
+            .filter(|project| !project.missing);
         let chosen = match self.composer.project_highlight.as_deref() {
             // Do not silently pick a different folder when the host list refreshed.
-            Some(key) => projects.into_iter().find(|project| project.key == key),
-            None if !query.trim().is_empty() => projects.into_iter().next(),
+            Some(key) => projects.find(|project| project.key == key),
+            None if !query.trim().is_empty() => projects.next(),
             None => None,
         };
         if let Some(project) = chosen {
             self.apply_project_choice(Some(project.key), window, cx);
+        } else if self.composer.project_highlight.is_none()
+            && !query.trim().is_empty()
+            && projects::matches_no_project(&query, self.theme.tr("No project", "无项目"))
+        {
+            self.apply_project_choice(None, window, cx);
         }
     }
 
@@ -1666,6 +1692,9 @@ impl Workbench {
         }
         self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
         self.composer.mode_highlight = None;
+        if self.composer.open_menu == Some(ComposerMenu::Stash) {
+            self.composer.stash_menu.reset();
+        }
         if self.composer.open_menu == Some(ComposerMenu::Project) {
             self.composer.project_search_reset = true;
         }
@@ -2213,7 +2242,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn is_workflow_text_only(&self, index: usize) -> bool {
+    pub(crate) fn is_workflow_text_only(&self, index: usize) -> bool {
         let Some(session) = self.sessions.get(index) else {
             return false;
         };
@@ -2845,6 +2874,15 @@ impl Workbench {
     }
 
     fn composer_submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_submit_with(self.draft_delivery(self.active, alternate), window, cx);
+    }
+
+    fn composer_submit_with(
+        &mut self,
+        delivery: send::Delivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Never submit recovered text before the user has seen the combined draft.
         if self.composer.is_composing(cx) || self.flush_returned_draft(self.active, window, cx) {
             return;
@@ -2892,6 +2930,13 @@ impl Workbench {
         } else {
             Vec::new()
         };
+        let computers = match self.draft_computer_mentions(&raw) {
+            Ok(computers) => computers,
+            Err(reason) => {
+                self.notice(reason, cx);
+                return;
+            }
+        };
         let terminal_refs = if self.live.is_some() {
             self.live_terminal
                 .panels
@@ -2916,6 +2961,7 @@ impl Workbench {
         ) {
             Ok(message) => message
                 .with_plugin_mentions(&raw, self.live.is_some(), plugin_mentions)
+                .with_host_mentions(computers.clone())
                 .with_terminal_refs(terminal_refs),
             Err(reason) => {
                 self.notice(reason, cx);
@@ -2933,13 +2979,24 @@ impl Workbench {
         let active_project = self.sessions[self.active].project.clone();
         let was_new = self.is_new_session();
         if self.submit(
-            message,
-            self.draft_send_now(self.active, alternate),
+            message.with_delivery(
+                delivery == send::Delivery::QuickReply,
+                self.live.is_some() && self.sessions[self.active].archived,
+            ),
+            delivery != send::Delivery::Queue,
             window,
             cx,
         ) {
             if was_new && self.live.is_none() {
                 self.composer.worktree.clear_after_create(&active_project);
+            }
+            if was_new && !computers.is_empty() {
+                // Cancelled turns belong to the created session, not its project draft.
+                self.sessions[self.active].stash.computers.extend(
+                    computers
+                        .into_iter()
+                        .map(|item| (item.marker, item.computer.host_id)),
+                );
             }
             let sent_quotes = self.composer.drafts.current.quotes.take_all();
             self.track_composed_text_with_quotes(displayed, raw, sent_quotes);
@@ -2968,7 +3025,7 @@ impl Workbench {
         let Some(session) = self.sessions.get(self.active) else {
             return false;
         };
-        if session.archived {
+        if session.archived && self.live.is_none() {
             return false;
         }
         let prev_draft = self.composer.value(cx);
@@ -2976,7 +3033,13 @@ impl Workbench {
         let payload = trimmed.to_owned();
         let message = Submission::plain(payload.clone());
         let displayed = message.displayed();
-        let sent = self.submit(message, self.draft_send_now(self.active, false), window, cx);
+        let delivery = self.draft_delivery(self.active, false);
+        let sent = self.submit(
+            message.with_delivery(delivery == send::Delivery::QuickReply, session.archived),
+            delivery != send::Delivery::Queue,
+            window,
+            cx,
+        );
         if sent {
             self.track_composed_text(displayed, payload);
             if !prev_draft.is_empty() {
@@ -3062,6 +3125,7 @@ impl Workbench {
             }));
 
         let y_offset: f32 = match anchor {
+            _ if matches!(kind, ComposerMenu::Project | ComposerMenu::Worktree) => -8.,
             Anchor::TopLeft | Anchor::TopRight => 6.,
             _ if matches!(
                 kind,
@@ -3582,7 +3646,12 @@ impl Workbench {
         )
     }
 
-    fn render_project_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_project_popover(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         let current = self
             .sessions
@@ -3593,8 +3662,13 @@ impl Workbench {
         let all = self.project_choices();
         let hints = std::rc::Rc::new(projects::name_hints(&all));
         let mut projects = filter_project_choices(all, &query);
-        let pop_w = (width - 16.).clamp(240., 296.);
+        let pop_w = (width - 24.).max(1.).min((280. * t.ui_scale()).min(320.));
         let no_project_selected = current.is_empty();
+        let show_none = projects::matches_no_project(&query, t.tr("No project", "无项目"));
+        let highlight_none = show_none
+            && !query.trim().is_empty()
+            && self.composer.project_highlight.is_none()
+            && projects.iter().all(|project| project.missing);
         let open_shortcut = self.settings.shortcuts.label("openProject");
 
         let search_bar = row()
@@ -3627,7 +3701,9 @@ impl Workbench {
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                .when(no_project_selected, |d| d.bg(t.c("bg-selected")))
+                .when(no_project_selected || highlight_none, |d| {
+                    d.bg(t.c("bg-selected"))
+                })
                 .hover(|s| s.bg(t.c("bg-hover")))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.apply_project_choice(None, window, cx);
@@ -3665,7 +3741,7 @@ impl Workbench {
         );
 
         let mut items = col().px(px(6.)).pb(px(6.)).min_h_0();
-        if projects.is_empty() {
+        if projects.is_empty() && !highlight_none {
             items = items.child(
                 div()
                     .p(px(8.))
@@ -3683,18 +3759,28 @@ impl Workbench {
                 .composer
                 .project_highlight
                 .as_ref()
-                .or_else(|| (!query.trim().is_empty()).then(|| &projects[0].key))
+                .or_else(|| {
+                    projects
+                        .iter()
+                        .find(|p| !p.missing && !query.trim().is_empty())
+                        .map(|p| &p.key)
+                })
                 .cloned();
             let split = projects.partition_point(|project| project.pinned_at.is_some());
             let recent = projects.split_off(split);
             let mixed = !projects.is_empty() && !recent.is_empty();
-            let available = if mixed { 252. } else { 280. };
+            let reserved = 126. + if show_none { 45. } else { 0. } + if mixed { 28. } else { 0. };
+            let available = (height - reserved)
+                .max(row_height * if mixed { 2. } else { 1. })
+                .min(if mixed { 420. } else { 288. });
             let pinned_height = (projects.len() as f32 * row_height).min(if mixed {
-                available * 0.4
+                (available * 0.45).max(row_height)
             } else {
-                available
+                available.min(224.)
             });
-            let recent_height = (recent.len() as f32 * row_height).min(available - pinned_height);
+            let recent_height = (recent.len() as f32 * row_height)
+                .min(available - pinned_height)
+                .min(288.);
             for (id, title, projects, height, scroll) in [
                 (
                     "composer-pinned-projects",
@@ -3728,7 +3814,8 @@ impl Workbench {
                                 let chosen = project.key.clone();
                                 let tip = project.key.clone();
                                 let hint = hints.get(&project.key);
-                                let active = highlighted.as_ref() == Some(&project.key);
+                                let active =
+                                    !project.missing && highlighted.as_ref() == Some(&project.key);
                                 let item = row()
                                     .when(active, |d| test_target(d, "composer-project-highlight"))
                                     .id(("composer-proj-item", idx))
@@ -3737,28 +3824,34 @@ impl Workbench {
                                     .px(px(8.))
                                     .gap(px(10.))
                                     .rounded(px(8.))
-                                    .cursor_pointer()
                                     .role(Role::Button)
                                     .aria_label(match hint {
                                         Some(hint) => format!("{}, {hint}", project.label),
                                         None => project.label.clone(),
                                     })
                                     .aria_selected(selected)
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(|s| {
-                                        s.shadow(inset_ring(t.c("focus-ring-color")))
-                                    })
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                     .when(selected, |d| d.bg(t.c("bg-selected")))
                                     .when(active, |d| d.bg(t.c("bg-hover")))
-                                    .hover(|s| s.bg(t.c("bg-hover")))
-                                    .active(|s| s.bg(t.c("bg-selected")))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_project_choice(Some(chosen.clone()), window, cx);
-                                    }))
+                                    .when(!project.missing, |d| {
+                                        d.cursor_pointer()
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| {
+                                                s.shadow(inset_ring(t.c("focus-ring-color")))
+                                            })
+                                            .hover(|s| s.bg(t.c("bg-hover")))
+                                            .active(|s| s.bg(t.c("bg-selected")))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.apply_project_choice(
+                                                    Some(chosen.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
                                     .child(project_folder_mark(project.git, t))
                                     .child(
                                         div()
@@ -3789,6 +3882,7 @@ impl Workbench {
                                                 .child(hint.clone()),
                                         )
                                     })
+                                    .when(project.missing, |d| d.child(projects::missing_label(t)))
                                     .when(selected, |d| {
                                         d.child(icon("Tick02Icon", 14., t.c("text-primary")))
                                     });
@@ -3860,8 +3954,10 @@ impl Workbench {
         let panel = col()
             .child(search_bar)
             .child(div().h(px(1.)).w_full().bg(t.c("border-subtle")))
-            .child(no_project_row)
-            .child(div().mx(px(10.)).h(px(1.)).bg(t.c("border-subtle")))
+            .when(show_none, |d| {
+                d.child(no_project_row)
+                    .child(div().mx(px(10.)).h(px(1.)).bg(t.c("border-subtle")))
+            })
             .child(items)
             .child(div().h(px(1.)).w_full().bg(t.c("border-subtle")))
             .child(open_row);
@@ -3869,9 +3965,14 @@ impl Workbench {
         self.render_popup_surface(
             ComposerMenu::Project,
             "composer-menu-project",
-            Anchor::TopLeft,
+            Anchor::BottomLeft,
             pop_w,
-            panel,
+            col().child(
+                panel
+                    .id("composer-menu-project-scroll")
+                    .max_h(px((height - 24.).max(1.)))
+                    .overflow_y_scroll(),
+            ),
             cx,
         )
     }
@@ -3919,7 +4020,7 @@ impl Workbench {
                 .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
         }
         let open = self.composer.open_menu == Some(kind);
-        let radius = if kind == ComposerMenu::Model {
+        let radius = if matches!(kind, ComposerMenu::Model | ComposerMenu::Stash) {
             6.
         } else {
             999.
@@ -3962,9 +4063,12 @@ impl Workbench {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.toggle_composer_menu(kind, ev.position, cx);
+                    if kind == ComposerMenu::Stash && this.composer.open_menu.is_none() {
+                        this.composer.focus(window, cx);
+                    }
                 }),
             )
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
@@ -4552,8 +4656,14 @@ impl Workbench {
         self.flush_returned_draft(index, window, cx);
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Mention)
         {
-            self.prepare_live_mentions(window, cx);
-            let query = if self.active_mention_browse_folder(cx).is_none() {
+            let computers = self.browsing_computers(cx);
+            if !self.is_remote_workspace() {
+                self.load_live_hosts(cx);
+            }
+            if !computers {
+                self.prepare_live_mentions(window, cx);
+            }
+            let query = if !computers && self.active_mention_browse_folder(cx).is_none() {
                 self.ensure_live_bots_for_mentions(cx);
                 self.active_mention_query_at_caret(cx)
             } else {
@@ -4603,6 +4713,9 @@ impl Workbench {
         }
         if focused && self.composer.open_menu == Some(ComposerMenu::Project) {
             self.prepare_project_picker(window, cx);
+        }
+        if focused && self.composer.open_menu == Some(ComposerMenu::Stash) {
+            self.prepare_stash_menu(window, cx);
         }
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Artifact)
         {
@@ -4687,19 +4800,45 @@ impl Workbench {
         }
         // Keep the preview visible behind a popover. Acceptance still uses
         // active_suggestion, so Tab inside a menu cannot replace a draft.
+        let stash_preview = (focused
+            && !has_content
+            && input_empty
+            && !composing
+            && self.composer.open_menu == Some(ComposerMenu::Stash))
+        .then(|| self.stash_preview())
+        .flatten();
         let suggestion = state
             .suggested_reply(
                 session,
                 t,
                 self.host.is_some(),
                 self.settings.prompt_suggestions,
-                input_empty && !composing,
+                input_empty && !composing && stash_preview.is_none(),
             )
             .map(SharedString::new);
 
-        let queue_reply = running && !self.draft_send_now(index, false);
-        let target_placeholder: SharedString = if suggestion.is_some() {
+        let delivery = self.draft_delivery(index, false);
+        let queue_reply = running && delivery == send::Delivery::Queue;
+        let stop_hint = (focused
+            && running
+            && !waiting
+            && !composing
+            && !session.archived
+            && self.overlay.is_none()
+            && !self.has_escape_popup()
+            && !self.has_blocking_non_overlay_popup())
+        .then(|| self.stop_session_hint())
+        .flatten();
+        let target_placeholder: SharedString = if let Some(preview) = stash_preview {
+            preview
+        } else if suggestion.is_some() {
             SharedString::default()
+        } else if session.archived && self.live.is_some() {
+            t.tr(
+                "Say something to restore and keep going…",
+                "说一句就恢复，接着干…",
+            )
+            .into()
         } else if is_new {
             if in_workflow {
                 self.workflow_placeholder(index)
@@ -4718,7 +4857,14 @@ impl Workbench {
         } else if starting && !waiting {
             t.tr("Starting session…", "正在拉起会话…").into()
         } else {
-            reply_placeholder(t, waiting, running, queue_reply).into()
+            reply_placeholder(
+                t,
+                waiting,
+                running,
+                delivery,
+                stop_hint.as_deref(),
+                self.stop_session_armed(index),
+            )
         };
 
         if focused
@@ -4751,6 +4897,7 @@ impl Workbench {
 
         self.schedule_live_draft_load(index, cx);
         let trays = [
+            self.archived_session_tray(index, width, cx),
             self.recovery_tray(index, width, cx),
             rewind_tray,
             self.cache_notice_tray(index, width, has_content, cx),
@@ -4758,7 +4905,6 @@ impl Workbench {
                 .then(|| self.render_workflow_cap(index, width, cx))
                 .flatten(),
             self.attachment_status(index, state, cx),
-            self.stash_tray(index, !has_content, cx),
             self.inter_session_queue_tray(index, width, cx)
                 .map(|tray| div().w_full().child(tray)),
             self.queue_feedback(index, width, cx),
@@ -4892,15 +5038,27 @@ impl Workbench {
         if focused && collaboration.is_none() && open_menu == Some(ComposerMenu::Collaboration) {
             self.composer.open_menu = None;
         }
-        let stash = has_content && !composing;
+        let stash = stash::Toolbar::new(
+            width,
+            has_content && !composing,
+            self.prompt_stash(index).count(),
+        );
         // Reserve space for the longer English label and chevron, then fold to a 28px icon.
         let scale = t.ui_scale();
-        let (permission_width, compact_collaboration) = if collaboration.is_none() {
-            (permission_label_width(width, stash, scale), false)
-        } else if let Some(room) = permission_label_width(width - 88. * scale, stash, scale) {
+        let stash_space = if starting { 0. } else { stash.width(scale) };
+        let (permission_width, compact_collaboration) = if !starting
+            && stash.hide_permission_label(width)
+        {
+            (None, true)
+        } else if collaboration.is_none() {
+            (permission_label_width(width, stash_space, scale), false)
+        } else if let Some(room) = permission_label_width(width - 88. * scale, stash_space, scale) {
             (Some(room), false)
         } else {
-            (permission_label_width(width - 32., stash, scale), true)
+            (
+                permission_label_width(width - 32., stash_space, scale),
+                true,
+            )
         };
         let permission_face = motion::PermissionFace::new(index, active_look, t, window, cx);
         let (model_mark, _, model_name) = self.session_agent_model(index);
@@ -4923,10 +5081,9 @@ impl Workbench {
             (state.permission.label(t), Some(effort.button_label()))
         };
         let show_effort_on_btn = width >= 320.;
-        let model_title = match effort_name {
-            Some(level) => format!("{model_name} · {level}"),
-            None => model_name.clone(),
-        };
+        let effort_label = effort_name
+            .map(|level| model_line::effort_label(level, t.zh && self.settings.effort_translated));
+        let model_title = model_line::whole(&model_name, effort_label, None);
         let wash = t.c("composer-hover-fill").opacity(0.65);
 
         let blocked = self
@@ -4982,6 +5139,11 @@ impl Workbench {
                 ))
                 .into_any_element()
         } else if running && !has_content {
+            let stop_label = t.tr("Stop", "停止");
+            let tooltip: SharedString = match stop_hint {
+                Some(keys) => format!("{stop_label}  {keys}").into(),
+                None => stop_label.into(),
+            };
             row()
                 .id("composer-stop-btn")
                 .size(px(28. * t.ui_scale()))
@@ -4995,13 +5157,11 @@ impl Workbench {
                 .active(|s| s.opacity(0.75))
                 .when(focused, |d| {
                     d.role(gpui::Role::Button)
-                        .aria_label(t.tr("Stop", "停止"))
+                        .aria_label(stop_label)
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(t.tr("Stop  Esc", "停止  Esc")).build(window, cx)
-                        })
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.active == index {
                                 this.stop(window, cx);
@@ -5013,6 +5173,8 @@ impl Workbench {
         } else {
             let send_label: SharedString = if let Some(label) = bot_handoff_label.clone() {
                 label
+            } else if delivery == send::Delivery::QuickReply {
+                t.tr("Quick reply", "先快速回复").into()
             } else if queue_reply {
                 t.tr("Queue a message", "排队一条消息").into()
             } else {
@@ -5050,6 +5212,12 @@ impl Workbench {
                             self.settings.send_with_enter,
                         )[0];
                         let text = match (now, t.zh) {
+                            (_, true) if delivery == send::Delivery::QuickReply => {
+                                format!("先快速回复 {shortcut} · 按住可切换发送方式")
+                            }
+                            (_, false) if delivery == send::Delivery::QuickReply => {
+                                format!("Quick reply {shortcut} · hold for other options")
+                            }
                             (true, true) => format!("立即发送 {shortcut} · 按住可加入队列"),
                             (false, true) => format!("排队 {shortcut} · 按住可立即发送"),
                             (true, false) => format!("Send now {shortcut} · hold to queue"),
@@ -5136,7 +5304,13 @@ impl Workbench {
             };
             let proj_open = open_menu == Some(ComposerMenu::Project);
             let proj_git = self.project_is_git(project);
-            let worktree_chip = self.render_worktree_tray_chip(index, focused, width, cx);
+            let missing = self
+                .live
+                .as_ref()
+                .and_then(|live| live.project(project))
+                .is_some_and(|p| p.missing);
+            let viewport = window.viewport_size();
+            let worktree_chip = self.render_worktree_tray_chip(index, focused, width, viewport, cx);
             let fold = start_tray(width, self.is_remote_workspace(), worktree_chip.is_some());
             let show_mode_labels = fold.show_mode_labels;
             let mode_fill = GlideFill::default();
@@ -5192,37 +5366,35 @@ impl Workbench {
                                         icon("NoProjectMark", 14.5, t.c("composer-muted"))
                                             .into_any_element()
                                     })
-                                    .when(
-                                        fold.show_project_label,
-                                        |d| {
-                                            d.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .text_size(px(if fold.compact {
-                                                        11.5
-                                                    } else {
-                                                        12.
-                                                    } * t.ui_scale()))
-                                                    .line_height(px(16. * t.ui_scale()))
-                                                    .text_color(t.c(if has_project || proj_open {
-                                                        "text-primary"
-                                                    } else {
-                                                        "composer-muted"
-                                                    }))
-                                                    .truncate()
-                                                    .child(project_text.to_owned()),
-                                            )
-                                        },
-                                    ),
+                                    .when(fold.show_project_label, |d| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(if fold.compact {
+                                                    11.5
+                                                } else {
+                                                    12.
+                                                } * t.ui_scale()))
+                                                .line_height(px(16. * t.ui_scale()))
+                                                .text_color(t.c(if has_project || proj_open {
+                                                    "text-primary"
+                                                } else {
+                                                    "composer-muted"
+                                                }))
+                                                .truncate()
+                                                .child(project_text.to_owned()),
+                                        )
+                                    })
+                                    .when(missing, |d| d.child(projects::missing_label(t))),
                                 )
                                 .when(proj_open, |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .top_full()
-                                            .left_0()
-                                            .child(self.render_project_popover(width, cx)),
-                                    )
+                                    d.child(div().absolute().top_0().left_0().child(
+                                        self.render_project_popover(
+                                            viewport.width.as_f32(),
+                                            viewport.height.as_f32(),
+                                            cx,
+                                        ),
+                                    ))
                                 }),
                         )
                         .children(worktree_chip),
@@ -5402,64 +5574,74 @@ impl Workbench {
                                     .into();
                                 let open = open_menu == Some(ComposerMenu::Branch);
                                 d.child(
-                                    row()
-                                        .id("composer-tray-branch")
-                                        .h(px(26. * t.ui_scale()))
-                                        .pl(px(7.))
-                                        .pr(px(9.))
-                                        .gap(px(6.))
-                                        .min_w_0()
-                                        .rounded_full()
-                                        .when(focused, |d| {
-                                            d.role(Role::Button)
-                                                .aria_label(name.clone())
-                                                .aria_expanded(open)
-                                                .cursor_pointer()
-                                                .when(open, |d| d.bg(t.c("bg-selected")))
-                                                .when(!open, |d| {
-                                                    d.hover(move |s| s.bg(wash)).tooltip(
-                                                        move |window, cx| {
-                                                            Tooltip::new(name.clone())
-                                                                .build(window, cx)
-                                                        },
+                                    self.branch_tray_trigger(
+                                        row()
+                                            .id("composer-tray-branch")
+                                            .h(px(26. * t.ui_scale()))
+                                            .pl(px(7.))
+                                            .pr(px(9.))
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .rounded_full()
+                                            .when(focused, |d| {
+                                                d.role(Role::Button)
+                                                    .aria_label(name.clone())
+                                                    .aria_expanded(open)
+                                                    .cursor_pointer()
+                                                    .when(open, |d| d.bg(t.c("bg-selected")))
+                                                    .when(!open, |d| {
+                                                        d.hover(move |s| s.bg(wash)).tooltip(
+                                                            move |window, cx| {
+                                                                Tooltip::new(name.clone())
+                                                                    .build(window, cx)
+                                                            },
+                                                        )
+                                                    })
+                                                    .focusable()
+                                                    .focus_visible(|s| {
+                                                        s.shadow(inset_ring(
+                                                            t.c("focus-ring-color"),
+                                                        ))
+                                                    })
+                                                    .tab_stop(true)
+                                            })
+                                            .child(icon(
+                                                "GitBranchIcon",
+                                                13.5,
+                                                t.c("composer-muted"),
+                                            ))
+                                            .when_some(
+                                                live_branch.filter(|_| fold.branch),
+                                                |b, branch_name| {
+                                                    b.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .max_w(px(180. * t.ui_scale()))
+                                                            .truncate()
+                                                            .font(mono)
+                                                            .text_size(px(size))
+                                                            .line_height(px(16. * t.ui_scale()))
+                                                            .text_color(t.c("composer-muted"))
+                                                            .child(branch_name),
                                                     )
-                                                })
-                                                .focusable()
-                                                .focus_visible(|s| {
-                                                    s.shadow(inset_ring(t.c("focus-ring-color")))
-                                                })
-                                                .tab_stop(true)
-                                                .on_click(cx.listener(|this, event, window, cx| {
-                                                    this.open_branch_tray(event, window, cx);
-                                                }))
-                                        })
-                                        .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
-                                        .when_some(
-                                            live_branch.filter(|_| fold.branch),
-                                            |b, branch_name| {
-                                                b.child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .max_w(px(180. * t.ui_scale()))
-                                                        .truncate()
-                                                        .font(mono)
-                                                        .text_size(px(size))
-                                                        .line_height(px(16. * t.ui_scale()))
-                                                        .text_color(t.c("composer-muted"))
-                                                        .child(branch_name),
-                                                )
-                                            },
-                                        )
-                                        .when_some(counts.filter(|_| fold.counts), |b, counts| {
-                                            b.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(size))
-                                                    .line_height(px(16. * t.ui_scale()))
-                                                    .text_color(t.c("text-tertiary"))
-                                                    .child(counts),
+                                                },
                                             )
-                                        }),
+                                            .when_some(
+                                                counts.filter(|_| fold.counts),
+                                                |b, counts| {
+                                                    b.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(size))
+                                                            .line_height(px(16. * t.ui_scale()))
+                                                            .text_color(t.c("text-tertiary"))
+                                                            .child(counts),
+                                                    )
+                                                },
+                                            ),
+                                        focused,
+                                        cx,
+                                    ),
                                 )
                             }
                         }),
@@ -5591,7 +5773,10 @@ impl Workbench {
             .when(focused, |d| {
                 d.capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
-                        if this.active == index && this.model_row_key(event, window, cx) {
+                        if this.active == index
+                            && (this.stash_key(event, window, cx)
+                                || this.model_row_key(event, window, cx))
+                        {
                             cx.stop_propagation();
                             window.prevent_default();
                             return;
@@ -5894,6 +6079,12 @@ impl Workbench {
                     .shadow(write_card_shadow(t))
                     .cursor(CursorStyle::IBeam)
                     .when(focused, |d| {
+                        d.child(self.composer.stash_menu.measure_card())
+                    })
+                    .when(open_menu == Some(ComposerMenu::Stash), |d| {
+                        d.child(self.render_stash_menu(width, has_content, cx))
+                    })
+                    .when(focused, |d| {
                         d.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -6151,22 +6342,8 @@ impl Workbench {
                                             index, focused, width, cx,
                                         ),
                                     )
-                                    .when(has_content && !composing, |el| {
-                                        if focused {
-                                            el.child(self.stash_trigger(cx))
-                                        } else {
-                                            el.child(
-                                                row()
-                                                    .size(px(26.))
-                                                    .justify_center()
-                                                    .flex_shrink_0()
-                                                    .child(icon(
-                                                        "ArchiveArrowDownIcon",
-                                                        16.,
-                                                        t.c("composer-muted"),
-                                                    )),
-                                            )
-                                        }
+                                    .when(!starting, |d| {
+                                        d.child(self.stash_toolbar(stash, focused, cx))
                                     })
                                     .child(if let Some(live) = &self.live {
                                         self.render_live_model_trigger(
@@ -6209,42 +6386,17 @@ impl Workbench {
                                                         )),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .text_color(if model_open {
-                                                            t.c("composer-ink")
-                                                        } else {
-                                                            t.c("text-secondary")
-                                                        })
-                                                        .group_hover("composer-model-btn", |s| {
-                                                            s.text_color(t.c("composer-ink"))
-                                                        })
-                                                        .truncate()
-                                                        .child(model_name),
-                                                )
-                                                .when_some(
-                                                    effort_name.filter(|_| show_effort_on_btn),
-                                                    |d, level| {
-                                                        d.child(
-                                                            div()
-                                                                .ml(px(-2.))
-                                                                .max_w(px(width * 0.18))
-                                                                .font_weight(FontWeight::NORMAL)
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_color(
-                                                                    if self.host.is_none()
-                                                                        && effort
-                                                                            == EffortLevel::Max
-                                                                    {
-                                                                        t.c("composer-ultra-text")
-                                                                    } else {
-                                                                        t.c("composer-muted")
-                                                                    },
-                                                                )
-                                                                .child(SharedString::new(level)),
-                                                        )
-                                                    },
+                                                    model_line::Trigger {
+                                                        name: &model_name,
+                                                        effort: effort_label
+                                                            .filter(|_| show_effort_on_btn),
+                                                        origin: None,
+                                                        intense: self.host.is_none()
+                                                            && effort == EffortLevel::Max,
+                                                        open: model_open,
+                                                        muted: false,
+                                                    }
+                                                    .render(&self.settings.model_line, width, t),
                                                 )
                                                 .child(
                                                     row().ml(px(-2.)).child(
@@ -6482,13 +6634,15 @@ mod tests {
 
     #[test]
     fn approval_takes_precedence_over_a_running_turn_and_blocks_immediate_sends() {
+        use send::Delivery::*;
         for queue in [true, false] {
+            let delivery = if queue { Queue } else { Steer };
             assert_eq!(
-                reply_placeholder(theme(true), true, true, queue),
+                &*reply_placeholder(theme(true), true, true, delivery, Some("Esc"), true),
                 "等待你的授权"
             );
             assert_eq!(
-                reply_placeholder(theme(false), true, true, queue),
+                &*reply_placeholder(theme(false), true, true, delivery, Some("Esc"), false),
                 "Waiting for your approval"
             );
             for alternate in [true, false] {
@@ -6500,17 +6654,51 @@ mod tests {
             }
         }
         assert_eq!(
-            reply_placeholder(theme(true), false, true, true),
+            &*reply_placeholder(theme(true), false, true, Queue, Some("Esc"), false),
             "排队一条消息 · Esc 停止"
         );
         assert_eq!(
-            reply_placeholder(theme(false), false, true, false),
+            &*reply_placeholder(theme(false), false, true, Steer, Some("Esc"), false),
             "Send into this turn · Esc stops"
         );
         assert_eq!(
-            reply_placeholder(theme(false), false, false, true),
+            &*reply_placeholder(theme(false), false, false, Queue, Some("Esc"), true),
             "Reply…"
         );
+    }
+
+    #[test]
+    fn running_placeholder_tracks_the_stop_shortcut_and_quick_reply() {
+        use send::Delivery::*;
+        for (zh, delivery, keys, armed, expected) in [
+            (true, Queue, Some("双击 Esc"), true, "再按一次 Esc 停止"),
+            (
+                false,
+                Steer,
+                Some("Esc ×2"),
+                true,
+                "Press Esc again to stop",
+            ),
+            (
+                true,
+                QuickReply,
+                Some("双击 Esc"),
+                false,
+                "插话并先快速回复 · 双击 Esc 停止",
+            ),
+            (
+                false,
+                QuickReply,
+                Some("Ctrl+F8"),
+                false,
+                "Send for a quick reply · Ctrl+F8 stops",
+            ),
+            (false, Queue, None, false, "Queue a message"),
+            (true, Steer, None, true, "立即发送一条消息"),
+        ] {
+            let prompt = reply_placeholder(theme(zh), false, true, delivery, keys, armed);
+            assert_eq!(&*prompt, expected);
+        }
     }
 
     #[test]
@@ -6585,11 +6773,13 @@ mod tests {
 
     #[test]
     fn permission_name_yields_to_the_model_and_stash_on_narrow_splits() {
-        assert_eq!(permission_label_width(330., false, 1.), None);
-        assert_eq!(permission_label_width(340., true, 1.), Some(98.));
-        assert!(permission_label_width(340., false, 1.) > permission_label_width(340., true, 1.));
-        assert_eq!(permission_label_width(500., true, 1.), Some(180.));
-        assert_eq!(permission_label_width(340., true, 1.5), None);
+        let blank = stash::Toolbar::new(340., true, 0).width(1.);
+        let full = stash::Toolbar::new(500., true, 1).width(1.);
+        assert_eq!(permission_label_width(330., 0., 1.), None);
+        assert_eq!(permission_label_width(340., blank, 1.), Some(96.));
+        assert!(permission_label_width(340., 0., 1.) > permission_label_width(340., blank, 1.));
+        assert_eq!(permission_label_width(500., full, 1.), Some(180.));
+        assert_eq!(permission_label_width(340., blank, 1.5), None);
     }
 
     #[test]
@@ -6677,12 +6867,14 @@ mod tests {
                 key: "/code/Kettu".into(),
                 label: "Kettu".into(),
                 git: true,
+                missing: false,
                 pinned_at: None,
             },
             ProjectChoice {
                 key: "/code/random_signal".into(),
                 label: "random_signal".into(),
                 git: false,
+                missing: false,
                 pinned_at: None,
             },
         ];

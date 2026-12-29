@@ -28,7 +28,7 @@ import {
 import { mapAgentHostError, type WireHarnessProgram } from './live-settings-agents'
 import { workflowSettings } from './live-workflow-settings'
 import { hostSettingFields as fields } from './host-setting-fields'
-import { readHostOptions, revokeHostApp } from './live-host-options'
+import { editHostBlockedApp, readHostOptions, revokeHostApp } from './live-host-options'
 import {
   DEFAULT_AGENT_UNSET,
   DEFAULT_SETTINGS,
@@ -90,6 +90,7 @@ function remoteFieldPatch(
   key: SettingId,
   value: SettingScalar,
   file: SettingsFile,
+  item: AgentId | null,
 ): SettingsPatch | null {
   switch (key) {
     case 'remote.user-forwards':
@@ -101,7 +102,7 @@ function remoteFieldPatch(
     case 'remote.inbox-min-free':
       return { remote: { inbox: { minFreeBytes: Number(value) } } }
     default:
-      return CATALOG[key].patch?.(value, file, null) ?? null
+      return CATALOG[key].patch?.(value, file, item) ?? null
   }
 }
 
@@ -110,6 +111,7 @@ function isRemoteWritableField(
   key: SettingId,
   value: SettingScalar,
   choices: readonly Choice[],
+  item: AgentId | null,
 ): boolean {
   const entry = CATALOG[key]
   if (entry.part !== 'host' && entry.part !== 'desktop') return false
@@ -117,7 +119,7 @@ function isRemoteWritableField(
     entry.kind === 'switch'
       ? !value
       : (choices.find((option) => option.value !== value)?.value ?? value)
-  const rawPatch = remoteFieldPatch(key, sample, file)
+  const rawPatch = remoteFieldPatch(key, sample, file, item)
   if (!rawPatch) return false
   const { host, client } = splitSettingsPatch(rawPatch)
   if (!host || client || readOnlyHostKeys({ ...rawPatch }).length > 0) return false
@@ -129,10 +131,15 @@ function isRemoteWritableField(
   return true
 }
 
-function projectField(file: SettingsFile, key: SettingId): Field | null {
+function projectField(
+  file: SettingsFile,
+  key: SettingId,
+  item: AgentId | null = null,
+): Field | null {
   const entry = CATALOG[key]
-  if (!entry.get || entry.item || !['switch', 'choice', 'number'].includes(entry.kind)) return null
-  const value = entry.get(file, null)
+  if (!entry.get || !['switch', 'choice', 'number'].includes(entry.kind)) return null
+  if (entry.item && (key !== 'agents.at-limit' || !item)) return null
+  const value = entry.get(file, item)
   if (value === undefined) return null
   if (entry.kind === 'switch' && typeof value !== 'boolean')
     throw new PreviewError('request_failed')
@@ -170,7 +177,7 @@ function projectField(file: SettingsFile, key: SettingId): Field | null {
   // A switch can only send a boolean, and all other edits must be from the displayed choices.
   // Editability strictly follows HOST_SETTING_KEYS and READ_ONLY_HOST_SETTING_KEYS.
   const editable =
-    isRemoteWritableField(file, key, value, choices) &&
+    isRemoteWritableField(file, key, value, choices, item) &&
     (entry.kind === 'switch' || choices.length > 0)
   return { key, value, editable, ...(choices.length ? { choices } : {}) }
 }
@@ -216,8 +223,18 @@ function supported(part: HostSettingsPart, file: SettingsFile, key: SettingId) {
         part.computerUse !== undefined &&
         Object.hasOwn(part.computerUse, 'allowRemoteAgentAutomation')
       )
-    case 'conversation.auto-switch-account-on-limit':
-      return Object.hasOwn(part.general, 'autoSwitchAccountOnLimit')
+    case 'agents.at-limit':
+      return part.atLimit !== undefined
+    case 'general.tool-loop-abort-cap':
+      return Object.hasOwn(part.general, 'toolLoopAbortCap')
+    case 'agents.idle-compact':
+      return part.idleSessions?.compact !== undefined
+    case 'agents.idle-compact-min-percent':
+      return part.idleSessions?.compactMinPercent !== undefined
+    case 'agents.idle-compact-lead-minutes':
+      return part.idleSessions?.compactLeadMinutes !== undefined
+    case 'agents.idle-compact-short-cache':
+      return part.idleSessions?.compactShortCache !== undefined
     case 'conversation.auto-archive-finished-sessions':
       return Object.hasOwn(part.general, 'autoArchiveFinishedSessions')
     case 'agents.workflow-enabled':
@@ -249,6 +266,11 @@ function flag(value: unknown): boolean {
 
 function unpack(part: HostSettingsPart) {
   if (!part || typeof part !== 'object' || !part.general || !part.workflow || !part.remote)
+    throw new PreviewError('request_failed')
+  if (
+    part.atLimit !== undefined &&
+    (!part.atLimit || typeof part.atLimit !== 'object' || Array.isArray(part.atLimit))
+  )
     throw new PreviewError('request_failed')
   return withHostSettings(DEFAULT_SETTINGS, part)
 }
@@ -312,8 +334,15 @@ function validateEdit(section: string, raw: unknown, generation: number) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw))
     throw new PreviewError('invalid_request')
   const edit = raw as Record<string, unknown>
-  const repeated = edit.key === 'agents.workflow-auto' || edit.key === 'agents.agents'
+  const repeated =
+    edit.key === 'agents.workflow-auto' ||
+    edit.key === 'agents.agents' ||
+    edit.key === 'agents.at-limit'
   const keys = ['generation', 'key', 'before', 'value', ...(repeated ? ['item'] : [])]
+  if (edit.key === 'general.agent-passwords' && edit.value === true) {
+    if (edit.confirmed !== true) throw new PreviewError('operation_restricted')
+    keys.push('confirmed')
+  }
   const confirmed = Object.hasOwn(edit, 'confirmedRunning')
   if (confirmed && edit.key === 'agents.agents' && edit.value === false)
     keys.push('confirmedRunning')
@@ -414,8 +443,8 @@ function mapPairedBinaryError(error: unknown, isPathOp: boolean): PreviewError {
 }
 
 function makePatch(file: SettingsFile, change: ReturnType<typeof validateEdit>) {
-  const { key, before, value } = change
-  const field = projectField(file, key)
+  const { key, before, value, item } = change
+  const field = projectField(file, key, item)
   const entry = CATALOG[key]
   if (!field?.editable || field.value !== before || before === value)
     throw new PreviewError('operation_restricted')
@@ -425,7 +454,7 @@ function makePatch(file: SettingsFile, change: ReturnType<typeof validateEdit>) 
       : !field.choices?.some((c) => c.value === value)
   )
     throw new PreviewError('invalid_request')
-  const rawPatch = remoteFieldPatch(key, value as SettingScalar, file)
+  const rawPatch = remoteFieldPatch(key, value as SettingScalar, file, item)
   if (!rawPatch) throw new PreviewError('operation_restricted')
   return updatePatch(file, rawPatch)
 }
@@ -443,17 +472,19 @@ export async function readHostSettings(
     throw new PreviewError('invalid_request')
   const admin = hub.settingsPort(hostId)
   const { generation } = admin
-  const revoke =
-    section === 'permissions' &&
-    typeof edit === 'object' &&
-    edit !== null &&
-    'key' in edit &&
-    edit.key === 'computer-use.allowed-apps'
+  const appEdit =
+    section === 'permissions' && typeof edit === 'object' && edit !== null && 'key' in edit
+      ? edit.key === 'computer-use.allowed-apps'
+        ? revokeHostApp
+        : edit.key === 'computer-use.blocked-apps'
+          ? editHostBlockedApp
+          : null
+      : null
   const programOp = isHarnessProgramEdit(section, edit)
     ? validateHarnessProgramEdit(edit, generation)
     : null
   const change =
-    edit === undefined || revoke || programOp ? null : validateEdit(section, edit, generation)
+    edit === undefined || appEdit || programOp ? null : validateEdit(section, edit, generation)
   const assertConnected = () => {
     if (hub.settingsPort(hostId).generation !== generation) throw new PreviewError('session_closed')
   }
@@ -482,7 +513,7 @@ export async function readHostSettings(
     }
     assertConnected()
   }
-  let part = revoke ? await revokeHostApp(hub, hostId, generation, edit) : await admin.get()
+  let part = appEdit ? await appEdit(hub, hostId, generation, edit) : await admin.get()
   let file = unpack(part)
   let confirmDisable: HostSettingsView['confirmDisable']
   assertConnected()
@@ -571,6 +602,13 @@ export async function readHostSettings(
         if (nextName === current) throw new PreviewError('operation_restricted')
         patch = updatePatch(file, { remote: { name: nextName } })
       } else {
+        if (
+          key === 'agents.at-limit' &&
+          (!item ||
+            file.disabledAgents.includes(item) ||
+            !enabledAgents(agents, text).some((a) => a.id === item && !a.disabled))
+        )
+          throw new PreviewError('operation_restricted')
         patch = makePatch(file, change)
       }
       if (!confirmDisable) {
@@ -587,7 +625,7 @@ export async function readHostSettings(
             ? !file.disabledAgents.includes(item)
             : key === 'remote.host-name'
               ? text(file.remote.name, 64)
-              : CATALOG[key].get?.(file, null)
+              : CATALOG[key].get?.(file, item)
         if (!supported(part, file, key) || saved !== expected)
           throw new PreviewError('request_failed')
       }
@@ -652,6 +690,15 @@ export async function readHostSettings(
           item: agent.id,
           ...(editable ? { value: !file.disabledAgents.includes(agent.id), editable: true } : {}),
         })
+        if (
+          !agent.disabled &&
+          !file.disabledAgents.includes(agent.id) &&
+          supported(part, file, 'agents.at-limit')
+        ) {
+          const rule = projectField(file, 'agents.at-limit', agent.id)
+          if (!rule) throw new PreviewError('request_failed')
+          items.push({ ...rule, item: agent.id, label: agent.name })
+        }
       }
       if (supported(part, file, 'general.default-agent'))
         items.push(defaultAgent(file, agents, text))
@@ -672,6 +719,9 @@ export async function readHostSettings(
           editable: true,
         })
       }
+      break
+    }
+    case 'bots': {
       const { bots } = await port.request('bots.list', undefined)
       for (const bot of bots) add('agents.bots-manage', bot.name, text(bot.agentId, 80))
       break

@@ -36,7 +36,7 @@ import {
   type OwnRelayInput,
   type UpdateOwnRelayInput,
 } from '@shared/remote/own-relay'
-import type { PairingState } from '@shared/remote/pairing'
+import { isPairingAttempt, type PairingState } from '@shared/remote/pairing'
 import { isOwnRelayId, type RelayRoutingMode } from '@shared/remote/relay'
 import type { RemoteStatus } from '@shared/remote/status'
 import type { SettingsFile, SettingsPatch } from '@shared/settings'
@@ -98,7 +98,7 @@ export interface HostingAdminRemote {
   device(id: string): PairedDevice | undefined
   pair(onChange: (pairing: PairingState) => void): number | null
   closePairing(codeId: number): void
-  answerPairing(codeId: number, add: boolean, name: string): void
+  answerPairing(codeId: number, add: boolean, name: string, attempt: string): void
   pendingDiscovery(): DiscoveryRequestEvent | null
   answerDiscovery(requestId: number, add: boolean, name: string, by: string): Promise<boolean>
   renameDevice(id: string, name: string): Promise<boolean>
@@ -369,10 +369,12 @@ export class HostingAdminBridge {
         if (!this.canPairDevice(deviceId)) {
           throw new HostingAdminError('forbidden', t('hostAdmin.pairHostOnly'))
         }
-        const { codeId, add, name } = fields(params)
+        const { codeId, add, name, attempt } = fields(params)
+        if (!isPairingAttempt(attempt))
+          throw invalid('"attempt" must be a valid pairing attempt id')
         if (typeof add !== 'boolean') throw invalid('"add" must be a boolean')
         const owned = this.ownCode(deviceId, codeId)
-        if (owned !== null) remote.answerPairing(owned, add, add ? deviceName(name) : '')
+        if (owned !== null) remote.answerPairing(owned, add, add ? deviceName(name) : '', attempt)
         return null
       }
       case 'remote.pendingDiscovery':

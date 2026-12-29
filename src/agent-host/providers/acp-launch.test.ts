@@ -1,6 +1,7 @@
 import { parse as parseToml } from '@decimalturn/toml-patch'
 import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
+import { isKettuManagedModelValue } from '@shared/agent-providers'
 import type { ProviderProtocol } from '@shared/providers'
 import type { HarnessId } from '@shared/thread'
 import {
@@ -1764,6 +1765,53 @@ describe('minimax', () => {
       'X-Tenant': 'acme',
     })
   })
+
+  it('uses a stable kettu provider id, pins thinking_config, declares modelIds, and strips stale variant keys (#13484)', () => {
+    const first = launch('minimax', 'chat', {
+      model: 'MiniMax-M3',
+      modelIds: ['MiniMax-M3', 'MiniMax-M2.5'],
+      modelEfforts: { 'MiniMax-M3': ['low', 'high'], 'MiniMax-M2.5': [] },
+    })
+    const second = launch('minimax', 'chat', {
+      model: 'MiniMax-M3',
+      modelIds: ['MiniMax-M3', 'MiniMax-M2.5'],
+    })
+    expect(first.acpModel).toBe('custom_provider:kettu/MiniMax-M3')
+    expect(second.acpModel).toBe(first.acpModel)
+    expect(first.env).toMatchObject({ MAVIS_DATA_DIR: '', MINIMAX_PROFILE: '' })
+
+    const settings = config(
+      first,
+      [
+        'theme: dark',
+        'provider: minimax',
+        'minimaxModelSource: official',
+        'defaultModelVariant: thinking',
+        'defaultModelThinking: true',
+        'defaultModelContextWindow: 128000',
+        'minimaxModelContextLimits:',
+        '  MiniMax-M3: 128000',
+      ].join('\n'),
+    )
+    expect(settings.theme).toBe('dark')
+    expect(settings.provider).toBeUndefined()
+    expect(settings.minimaxModelSource).toBeUndefined()
+    expect(settings.defaultModelVariant).toBeUndefined()
+    expect(settings.defaultModelThinking).toBeUndefined()
+    expect(settings.defaultModelContextWindow).toBeUndefined()
+    expect(settings.minimaxModelContextLimits).toBeUndefined()
+    expect(settings.custom_provider.kettu.models['MiniMax-M3']).toMatchObject({
+      enabled: true,
+      thinking_config: { mode: 'forced_on' },
+      thinking: { effortOptions: ['low', 'high'] },
+    })
+    expect(settings.custom_provider.kettu.models['MiniMax-M2.5']).toMatchObject({
+      enabled: true,
+      thinking_config: { mode: 'forced_off' },
+    })
+    expect(isKettuManagedModelValue('custom_provider:kettu/MiniMax-M3')).toBe(true)
+    expect(isKettuManagedModelValue('custom_provider:kettu-abcd1234/MiniMax-M3')).toBe(true)
+  })
 })
 
 describe('kimi', () => {
@@ -1836,15 +1884,15 @@ describe('kimi', () => {
     ).toMatchObject({ type: 'google-genai', base_url: 'https://api.example.com' })
   })
 
-  it('asks for the effort levels of a model that has them', () => {
-    const model = config(launch('kimi', 'anthropic', { efforts: ['low', 'high'] })).models[
-      'kettu-model'
-    ]
+  it('asks for the effort levels of a model that has them, including xhigh and max (#11044)', () => {
+    const model = config(
+      launch('kimi', 'anthropic', { efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] }),
+    ).models['kettu-model']
 
     expect(model).toMatchObject({
       capabilities: ['thinking'],
-      support_efforts: ['low', 'high'],
-      default_effort: 'low',
+      support_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      default_effort: 'medium',
     })
   })
 })

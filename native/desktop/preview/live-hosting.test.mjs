@@ -2392,6 +2392,7 @@ function makeWebPushSubscription(endpoint, vapid = makeVapidPair()) {
 
 function createPortBridge() {
   let listener = null
+  let closed = null
   const pending = new Map()
   const events = []
   let nextId = 1
@@ -2415,7 +2416,14 @@ function createPortBridge() {
     onMessage(cb) {
       listener = cb
     },
+    onClose(cb) {
+      closed = cb
+    },
     close() {
+      listener = null
+      const notify = closed
+      closed = null
+      notify?.()
       for (const entry of pending.values()) {
         entry.reject(new Error('port closed'))
       }

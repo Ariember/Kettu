@@ -1,6 +1,6 @@
 // The plugin host receives control messages from its parent and a port to the agent host.
 
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { addLogSecret, writeLog } from '@shared/log/process-log'
 import { isPluginAsked } from '@shared/plugin-asked'
 import {
@@ -20,7 +20,7 @@ import type { LogLevel } from '@shared/log/process-log'
 import { loadEngine, type Engine } from './engine'
 import type { EnvironmentLimits } from './environment'
 import { HOST_FUNCTIONS } from './host-functions'
-import { PluginManager } from './plugins'
+import { PluginManager, type ScriptStamp } from './plugins'
 
 export interface StartedPluginHost {
   /** The agent host's port, which replaces the one before it. */
@@ -133,8 +133,13 @@ function servePort(
                 : 'before-send',
           )
         case 'deactivate':
-          if (!isPluginId(message.pluginId)) return invalid('The plugin is not valid')
-          return manager.deactivate(message.pluginId)
+          if (
+            !isPluginId(message.pluginId) ||
+            (message.forget !== undefined && typeof message.forget !== 'boolean')
+          ) {
+            return invalid('The plugin is not valid')
+          }
+          return manager.deactivate(message.pluginId, message.forget === true)
         case 'enable':
           if (!isPluginId(message.pluginId)) return invalid('The plugin is not valid')
           return manager.enable(message.pluginId)
@@ -148,7 +153,9 @@ function servePort(
 export interface PluginServiceOptions {
   engine: Engine
   readScript(scriptPath: string): Promise<string>
+  statScript?(scriptPath: string): Promise<ScriptStamp | null>
   log(pluginId: string, level: LogLevel, text: string): void
+  now?(): number
   limits?: Partial<EnvironmentLimits>
 }
 
@@ -217,8 +224,10 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
       })
     },
     readScript: options.readScript,
+    ...(options.statScript ? { statScript: options.statScript } : {}),
     log: emitLog,
     onStatus: (plugins) => port?.send({ type: 'status', plugins }),
+    ...(options.now ? { now: options.now } : {}),
     ...(options.limits ? { limits: options.limits } : {}),
   })
 
@@ -268,6 +277,14 @@ export function startPluginHost(
     service = createPluginService({
       engine,
       readScript: (scriptPath) => readFile(scriptPath, 'utf8'),
+      statScript: async (scriptPath) => {
+        try {
+          const info = await stat(scriptPath)
+          return { mtimeMs: info.mtimeMs, size: info.size }
+        } catch {
+          return null
+        }
+      },
       log: (pluginId, level, text) => writeLog(level, `plugin:${pluginId}`, text),
     })
     if (waiting) service.connect(waiting)

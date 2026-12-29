@@ -350,9 +350,12 @@ impl Workbench {
                 }) = &snap.workspace
                 && *count > 0
             {
-                let title = t
-                    .setting("sync.optional.remoteBotBackups.name")
-                    .replace("{{count}}", &count.to_string());
+                let title = if *count == 1 {
+                    t.setting("sync.optional.remoteBotBackups.name_one")
+                } else {
+                    t.setting("sync.optional.remoteBotBackups.name_other")
+                }
+                .replace("{{count}}", &count.to_string());
                 let mut backups = col().child(setting_row(
                     t,
                     "remote-bot-backups",
@@ -408,6 +411,8 @@ impl Workbench {
                             }),
                     );
                 }
+                backups =
+                    backups.children(action_error(t, &self.live_account.sync, Target::BotBackups));
                 items.push(backups.into_any_element());
             }
         }

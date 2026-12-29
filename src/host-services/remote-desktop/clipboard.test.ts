@@ -135,6 +135,31 @@ describe('ClipboardShare', () => {
     expect(sent).toEqual(clipboardParts(0, 'newest'))
   })
 
+  it('revokes queued copies and pastes when the controller is replaced', async () => {
+    const { clipboard, share } = await setUp()
+    const paste = share.receive(clipboardParts(0, 'paste', true)[0]!)!
+    const copy = share.receive(clipboardParts(1, 'copy')[0]!)!
+    share.follow({ viewerId: 'b', send: () => {} })
+    expect(await share.keep(paste)).toBe(false)
+    expect(await share.keep(copy)).toBe(false)
+    expect(clipboard.written).toEqual([])
+  })
+
+  it('does not send preexisting text when the first read failed', async () => {
+    const { clipboard, share, peer, sent } = await setUp()
+    share.follow(null)
+    vi.spyOn(clipboard, 'read').mockRejectedValueOnce(new Error('busy'))
+    share.follow(peer)
+    await vi.advanceTimersByTimeAsync(0)
+    share.noteInput(COPY)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(sent).toEqual([])
+    clipboard.held = { kind: 'text', text: 'new' }
+    share.noteInput(COPY)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(sent).toEqual(clipboardParts(0, 'new'))
+  })
+
   it('stops with the device, and starts anew with the next', async () => {
     const { clipboard, share, sent } = await setUp()
     share.noteInput(COPY)

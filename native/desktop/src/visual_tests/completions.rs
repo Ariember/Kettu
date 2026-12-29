@@ -87,10 +87,13 @@ pub(super) async fn exercise(
         "narrowing the file list resets its highlight",
         |app, cx| app.highlighted_completion(cx).as_deref() == Some("src/report.ts"),
     )?;
-    frame(path, "completion-mentions", cx).await?;
+    // Use the popup's hit targets from the captured frame before PNG encoding yields.
+    super::wait_for_frame("completion-mentions", cx).await?;
+    let save = super::save_current_frame(path, "completion-mentions", cx)?;
     let second = bounds("composer-mention-item-1")?.center();
     cx.update(|window, cx| window.simulate_mouse_move(second, cx))?;
     key("enter", cx).await?;
+    save.await?;
     check(
         view,
         cx,

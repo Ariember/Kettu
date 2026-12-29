@@ -2,7 +2,12 @@
 // path, host-admin method or replacement list can come from the renderer.
 import { randomBytes } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { ComputerApp } from '@shared/computer-use'
+import {
+  COMPUTER_BLOCKED_APPS_SINCE,
+  sameComputerAppId,
+  type ComputerApp,
+} from '@shared/computer-use'
+import { hostIsSince } from '@shared/project-menu'
 import { redactLogText } from '@shared/log/process-log'
 import { platformOfSystem } from '@shared/remote/discovery'
 import {
@@ -15,11 +20,13 @@ import {
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import type { SettingId } from '@shared/settings-catalog'
 import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
+import { addAppBlock, removeAppBlock } from './live-blocked-apps'
 import { projectGitTools } from './live-developer-tools'
 import type { RemoteHub } from './live-remote-hub'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 const ALLOWED_APPS = 'computer-use.allowed-apps'
+const BLOCKED_APPS = 'computer-use.blocked-apps'
 const REVIEW_MS = 5 * 60 * 1000
 type TextProjection = (value: unknown, limit: number) => string | null
 export type HostOption = {
@@ -35,7 +42,8 @@ type AppReview = {
   generation: number
   started: number
   apps: ComputerApp[]
-  items: Map<string, number>
+  blocked: ComputerApp[]
+  items: Map<string, { key: string; index: number }>
 }
 const reviews = new WeakMap<RemoteHub, Map<string, AppReview>>()
 
@@ -54,7 +62,7 @@ async function info(hub: RemoteHub, hostId: string, generation: number) {
   return result
 }
 
-function display(value: string | null, text: TextProjection): string | undefined {
+function displayable(value: string | null): value is string {
   if (
     !value ||
     /[\p{Cc}\p{Cf}\p{Cs}:@/\\=?#]|\b(?:bearer|basic)\s+|(?:github_pat_|gh[opsur]_|sk-[a-z0-9_-]{12,})/iu.test(
@@ -62,8 +70,12 @@ function display(value: string | null, text: TextProjection): string | undefined
     ) ||
     redactLogText(value) !== value
   )
-    return undefined
-  return text(value, 512) ?? undefined
+    return false
+  return true
+}
+
+function display(value: string | null, text: TextProjection): string | undefined {
+  return displayable(value) ? (text(value, 512) ?? undefined) : undefined
 }
 
 function program(shell: string, text: TextProjection) {
@@ -127,17 +139,18 @@ async function developerOptions(
   return rows
 }
 
-function checkedApps(part: HostSettingsPart): ComputerApp[] {
-  const allowedApps = part?.computerUse?.allowedApps
-  if (!Array.isArray(allowedApps)) throw new PreviewError('request_failed')
+function checkedApps(part: HostSettingsPart, blocked = false): ComputerApp[] {
+  const key = blocked ? 'blockedApps' : 'allowedApps'
+  const apps = part?.computerUse?.[key]
+  if (!Array.isArray(apps)) throw new PreviewError('request_failed')
   try {
     // Reject duplicate identities and malformed entries instead of dropping
     // entries during a later replacement of the host's list.
-    validateSettingsPatch({ computerUse: { allowedApps } })
+    validateSettingsPatch({ computerUse: { [key]: apps } })
   } catch {
     throw new PreviewError('request_failed')
   }
-  return allowedApps.map(({ id, name }) => ({ id, name }))
+  return structuredClone(apps)
 }
 
 export async function readHostOptions(
@@ -154,65 +167,115 @@ export async function readHostOptions(
     if (section === 'devtools') return await developerOptions(hub, hostId, generation, part, text)
     const hosts = reviews.get(hub) ?? new Map<string, AppReview>()
     reviews.set(hub, hosts)
-    const review: AppReview = { generation, started: Date.now(), apps: [], items: new Map() }
+    const review: AppReview = {
+      generation,
+      started: Date.now(),
+      apps: [],
+      blocked: [],
+      items: new Map(),
+    }
     hosts.set(hostId, review)
     const host = await info(hub, hostId, generation)
     if (hosts.get(hostId) !== review) throw new PreviewError('operation_restricted')
     if (host.computerUse !== true || !part.computerUse) return []
-    const apps = checkedApps(part)
-    const rows: HostOption[] = apps.map((app, index) => {
-      const id = display(app.id, text)
-      if (!id) throw new PreviewError('request_failed')
+    const rows: HostOption[] = []
+    const token = (key: string, index: number, editable: boolean) => {
       const item = randomBytes(16).toString('hex')
-      review.items.set(item, index)
-      return {
-        key: ALLOWED_APPS,
-        value: true,
-        editable: true,
-        item,
-        label: display(app.name, text) ?? id,
-        display: id,
-      }
-    })
-    review.apps = apps
+      if (editable) review.items.set(item, { key, index })
+      return item
+    }
+    const project = (apps: ComputerApp[], key: SettingId, editable: boolean) => {
+      apps.forEach((app, index) => {
+        const id = display(app.id, text)
+        if (!id) throw new PreviewError('request_failed')
+        rows.push({
+          key,
+          value: true,
+          editable,
+          item: token(key, index, editable),
+          label: display(app.name, text) ?? id,
+          display: id,
+        })
+      })
+    }
+    review.apps = checkedApps(part)
+    project(review.apps, ALLOWED_APPS, true)
     if (!rows.length) rows.push({ key: ALLOWED_APPS, value: false, editable: false })
+    if (host.version) {
+      const present = part.computerUse.blockedApps !== undefined
+      const editable = present && hostIsSince(host.version, COMPUTER_BLOCKED_APPS_SINCE)
+      if (present) review.blocked = checkedApps(part, true)
+      rows.push({
+        key: BLOCKED_APPS,
+        item: token(BLOCKED_APPS, -1, editable),
+        value: false,
+        editable,
+      })
+      project(review.blocked, BLOCKED_APPS, editable)
+    }
     return rows
   } catch (error) {
     throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
   }
 }
 
-function appItem(raw: unknown, generation: number): string {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-    throw new PreviewError('invalid_request')
-  const edit = raw as Record<string, unknown>
-  const keys = ['generation', 'key', 'item', 'before', 'value']
-  if (Object.keys(edit).length !== keys.length || !keys.every((k) => Object.hasOwn(edit, k)))
-    throw new PreviewError('unexpected_field')
-  if (
-    edit.generation !== generation ||
-    edit.key !== ALLOWED_APPS ||
-    edit.before !== true ||
-    edit.value !== false ||
-    typeof edit.item !== 'string' ||
-    !/^[a-f0-9]{32}$/.test(edit.item)
-  )
-    throw new PreviewError('operation_restricted')
-  return edit.item
-}
-
-export async function revokeHostApp(
+export function revokeHostApp(
   hub: RemoteHub,
   hostId: string,
   generation: number,
   rawEdit: unknown,
 ): Promise<HostSettingsPart> {
-  const item = appItem(rawEdit, generation)
+  return editApp(hub, hostId, generation, rawEdit, ALLOWED_APPS)
+}
+
+export function editHostBlockedApp(
+  hub: RemoteHub,
+  hostId: string,
+  generation: number,
+  rawEdit: unknown,
+): Promise<HostSettingsPart> {
+  return editApp(hub, hostId, generation, rawEdit, BLOCKED_APPS)
+}
+
+async function editApp(
+  hub: RemoteHub,
+  hostId: string,
+  generation: number,
+  raw: unknown,
+  key: typeof BLOCKED_APPS | typeof ALLOWED_APPS,
+): Promise<HostSettingsPart> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new PreviewError('invalid_request')
+  const edit = raw as Record<string, unknown>
+  const blocked = key === BLOCKED_APPS
+  const add = blocked && edit.value === true
+  const keys = ['generation', 'key', 'item', 'before', 'value']
+  if (add) keys.push('id', 'name')
+  if (Object.keys(edit).length !== keys.length || !keys.every((k) => Object.hasOwn(edit, k)))
+    throw new PreviewError('unexpected_field')
+  if (
+    edit.generation !== generation ||
+    edit.key !== key ||
+    edit.before !== !add ||
+    edit.value !== add ||
+    typeof edit.item !== 'string' ||
+    !/^[a-f0-9]{32}$/.test(edit.item)
+  )
+    throw new PreviewError('operation_restricted')
   const hosts = reviews.get(hub)
   const review = hosts?.get(hostId)
-  const index = review?.items.get(item)
-  if (!hosts || !review || review.generation !== generation || index === undefined)
+  const target = review?.items.get(edit.item)
+  if (
+    !hosts ||
+    !review ||
+    review.generation !== generation ||
+    target?.key !== key ||
+    (add ? target.index !== -1 : target.index < 0)
+  )
     throw new PreviewError('operation_restricted')
+  if (add && (typeof edit.id !== 'string' || !displayable(edit.id.trim())))
+    throw new PreviewError('invalid_request')
+  const { index } = target
   // Consume the whole displayed snapshot before the first await. A second
   // removal needs the list returned by the first, including after an error.
   review.items.clear()
@@ -224,22 +287,38 @@ export async function revokeHostApp(
   }
   try {
     check()
-    if ((await info(hub, hostId, generation)).computerUse !== true)
+    const remote = await info(hub, hostId, generation)
+    if (
+      remote.computerUse !== true ||
+      (blocked && !hostIsSince(remote.version, COMPUTER_BLOCKED_APPS_SINCE))
+    )
       throw new PreviewError('operation_restricted')
     const part = await check().get()
     check()
     const apps = checkedApps(part)
     if (!isDeepStrictEqual(apps, review.apps)) throw new PreviewError('operation_restricted')
-    const allowedApps = apps.filter((_, i) => i !== index)
-    const patch = validateSettingsPatch({ computerUse: { allowedApps } })
+    if (blocked && !isDeepStrictEqual(checkedApps(part, true), review.blocked))
+      throw new PreviewError('operation_restricted')
+    const next = blocked
+      ? add
+        ? addAppBlock(review.blocked, edit.id, edit.name)
+        : removeAppBlock(review.blocked, review.blocked[index]?.id)
+      : apps.filter((_, i) => i !== index)
+    const patch = validateSettingsPatch({
+      computerUse: { [blocked ? 'blockedApps' : 'allowedApps']: next },
+    })
     const { host, client } = splitSettingsPatch(patch)
     if (!host || client || readOnlyHostKeys({ ...patch }).length)
       throw new PreviewError('operation_restricted')
     assertRemoteSettingsPatchAllowed(withHostSettings(DEFAULT_SETTINGS, part), { ...host })
     // Older hosts ignore the comparison field. Never retry unconditionally.
-    const result = await check().update(host, apps)
+    const result = await check().update(host, blocked ? undefined : apps)
     connected(hub, hostId, generation)
-    if (!isDeepStrictEqual(checkedApps(result), allowedApps))
+    if (
+      !isDeepStrictEqual(checkedApps(result, blocked), next) ||
+      (add &&
+        checkedApps(result).some((app) => sameComputerAppId(app.id, next[next.length - 1]!.id)))
+    )
       throw new PreviewError('request_failed')
     return result
   } catch (error) {

@@ -16,6 +16,7 @@ import {
   parseBypassSubnet,
   subnetHolds,
 } from '@shared/proxy-bypass'
+import { hasProxyUrlPathQueryOrFragment } from '@shared/settings'
 import { getEnv, type Env } from './find-command'
 import { runSystemCommand } from './native-exec'
 
@@ -73,8 +74,9 @@ export function normalizeProxyUrl(raw: string): string | null {
   if (!trimmed || /\s/.test(trimmed)) return null
   const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
   const parsed = URL.parse(candidate)
-  if (!parsed || !parsed.hostname) return null
+  if (!parsed || !parsed.hostname || parsed.port === '0') return null
   if (!SUPPORTED_PROXY_PROTOCOLS.has(parsed.protocol)) return null
+  if (hasProxyUrlPathQueryOrFragment(candidate, parsed)) return null
   if (parsed.protocol === 'socks:' || parsed.protocol === 'socks5h:') {
     parsed.protocol = 'socks5:'
   }
@@ -303,6 +305,8 @@ export interface WindowsInternetSettings {
   proxyOverride: string
   /** Whether a PAC file is named, which goes before the rest. */
   autoConfig?: boolean
+  /** Whether WPAD automatic proxy detection (`AutoDetect = 1`) is enabled. */
+  autoDetect?: boolean
 }
 
 /** Parses Windows `HKCU\...\Internet Settings` registry values for a target URL. */
@@ -350,8 +354,16 @@ export function parseWindowsRegQueryOutput(output: string): WindowsInternetSetti
   let proxyServer = ''
   let proxyOverride = ''
   let autoConfig = false
+  let autoDetect = false
   for (const line of output.split(/\r?\n/)) {
     if (/^\s*AutoConfigURL\s+REG_(?:EXPAND_)?SZ\s+\S/i.test(line)) autoConfig = true
+    const autoDetectMatch = /^\s*AutoDetect\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i.exec(line)
+    if (autoDetectMatch) {
+      const raw = autoDetectMatch[1]!
+      const parsed = raw.toLowerCase().startsWith('0x') ? Number.parseInt(raw, 16) : Number(raw)
+      if (parsed !== 0) autoDetect = true
+      continue
+    }
     const enableMatch = /^\s*ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i.exec(line)
     if (enableMatch) {
       const raw = enableMatch[1]!
@@ -368,7 +380,13 @@ export function parseWindowsRegQueryOutput(output: string): WindowsInternetSetti
       proxyOverride = overrideMatch[1]!.trim()
     }
   }
-  return { proxyEnable, proxyServer, proxyOverride, ...(autoConfig ? { autoConfig } : {}) }
+  return {
+    proxyEnable,
+    proxyServer,
+    proxyOverride,
+    ...(autoConfig ? { autoConfig } : {}),
+    ...(autoDetect ? { autoDetect } : {}),
+  }
 }
 
 /** Parses macOS `scutil --proxy` stdout for a target URL. */
@@ -435,6 +453,11 @@ let cachedOsProxy: {
   expiresAt: number
   data: WindowsInternetSettings | string | null
 } | null = null
+
+/** Clears the cached OS proxy snapshot so the next lookup re-reads live OS proxy settings. */
+export function clearOsProxyCache(): void {
+  cachedOsProxy = null
+}
 
 /** The system's proxy settings as its own tool prints them, kept briefly. */
 async function osProxySettings(
@@ -505,6 +528,44 @@ export function proxyBypassOf(data: WindowsInternetSettings | string | null): st
   if (/^\s*ProxyAutoConfigEnable\s*:\s*1\s*$/m.test(data)) return []
   const list = /ExceptionsList\s*:\s*<array>\s*\{([^}]*)\}/.exec(data)?.[1] ?? ''
   return [...list.matchAll(/^\s*\d+\s*:\s*(.+?)\s*$/gm)].map((match) => match[1]!)
+}
+
+/**
+ * Whether macOS `scutil --proxy` output indicates an automatic PAC/WPAD system proxy rather than
+ * static manual HTTP/HTTPS/SOCKS settings. `ProxyAutoDiscoveryEnable : 1` (WPAD) only counts as
+ * PAC when no static manual proxy is enabled, so an idle Auto Proxy Discovery toggle beside a
+ * manual proxy (such as Clash) does not suppress it.
+ */
+export function isMacScutilPacProxy(data: string | null | undefined): boolean {
+  if (!data) return false
+  if (/^\s*ProxyAutoConfigEnable\s*:\s*1\s*$/m.test(data)) return true
+  if (/^\s*ProxyAutoDiscoveryEnable\s*:\s*1\s*$/m.test(data)) {
+    const hasManual =
+      /^\s*HTTPEnable\s*:\s*1\s*$/m.test(data) ||
+      /^\s*HTTPSEnable\s*:\s*1\s*$/m.test(data) ||
+      /^\s*SOCKSEnable\s*:\s*1\s*$/m.test(data)
+    return !hasManual
+  }
+  return false
+}
+
+/**
+ * Whether Windows `Internet Settings` registry values indicate a PAC/WPAD system proxy rather than
+ * static manual proxy settings. `AutoDetect` (WPAD) only counts as PAC when no static manual proxy
+ * (`ProxyEnable = 1`) is enabled, so an idle WPAD toggle beside a manual proxy does not suppress it.
+ */
+export function isWindowsPacProxy(data: WindowsInternetSettings | null | undefined): boolean {
+  if (!data) return false
+  if (data.autoConfig) return true
+  return data.autoDetect === true && data.proxyEnable !== 1
+}
+
+/** Whether the OS system proxy configuration is PAC-based on this platform. */
+export async function readOsProxyIsPac(platform: Platform): Promise<boolean> {
+  if (platform !== 'darwin' && platform !== 'win32') return false
+  const data = await osProxySettings(platform)
+  if (platform === 'darwin') return typeof data === 'string' && isMacScutilPacProxy(data)
+  return typeof data === 'object' && data !== null && isWindowsPacProxy(data)
 }
 
 // ---------------------------------------------------------------------------

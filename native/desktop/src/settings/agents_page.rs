@@ -2,8 +2,14 @@
 //! agent detail subpage, and add-agent flow for both `--live` and isolated preview.
 mod add;
 pub(crate) use add::AddDialog;
+mod at_limit;
 mod bridge_panels;
 mod capabilities;
+mod compact;
+mod danger;
+mod favorites;
+mod policies;
+pub(super) use compact::CompactPicker;
 mod google;
 mod harness_settings;
 mod keys;
@@ -37,10 +43,10 @@ use crate::{
 use super::{
     IdleReleaseMode, LightModelPref, PreviewAgentProfile, SectionId, SubPage, ThinkingModelPref,
     controls::{
-        PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-        inline_select_menu, page_header, primary_btn, row_label, secondary_btn, segmented,
-        select_trigger, select_trigger_lead, setting_block_row, setting_row, status_pill,
-        switch_btn,
+        NumberField, PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn,
+        group_head, inline_select_menu, page_header, primary_btn, row_label, secondary_btn,
+        segmented, select_trigger, select_trigger_lead, setting_block_row, setting_row,
+        status_pill, switch_btn,
     },
 };
 
@@ -1382,51 +1388,11 @@ fn render_agents_common(
         ))
         .when(open_menu == Some("menu-light-model"), |el| {
             el.child(models::menu(this, models::Target::Light, window, cx))
-        });
+        })
+        .child(policies::sessions(this, cx));
 
     let idle_card = render_idle_card(this, idle_release, cx);
-    let started_card = render_started_card(this, cx);
-
-    let limits_card = card(t, false)
-        .child(setting_row(
-            t,
-            "agents-backup-limit",
-            flashed,
-            true,
-            t.setting("general.continueAfterLimit.name"),
-            Some(t.setting("general.continueAfterLimit.description")),
-            switch_btn(
-                t,
-                "sw-backup-limit",
-                this.settings.plan_limit_fallback,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.plan_limit_fallback = !this.settings.plan_limit_fallback;
-                    cx.notify();
-                },
-            ),
-        ))
-        .child(setting_row(
-            t,
-            "agents-auto-switch-limit",
-            flashed,
-            false,
-            t.setting("conversation.autoSwitchAccountOnLimit.name"),
-            Some(t.setting("conversation.autoSwitchAccountOnLimit.description")),
-            switch_btn(
-                t,
-                "sw-auto-switch-limit",
-                this.settings.auto_switch_account_on_limit,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.auto_switch_account_on_limit =
-                        !this.settings.auto_switch_account_on_limit;
-                    cx.notify();
-                },
-            ),
-        ));
+    let started_card = render_started_card(this, window, cx);
 
     let list_header = if agents.is_empty() {
         div()
@@ -1482,7 +1448,7 @@ fn render_agents_common(
         .child(footer)
         .child(group_head(
             t,
-            t.setting("agents.groups.default"),
+            t.setting("agents.groups.sessions"),
             None,
             None,
             None,
@@ -1505,14 +1471,6 @@ fn render_agents_common(
                 .text_color(t.c("shell-muted"))
                 .child(t.setting("agents.started.note")),
         )
-        .child(group_head(
-            t,
-            t.setting("agents.groups.limits"),
-            None,
-            None,
-            None,
-        ))
-        .child(limits_card)
         .child(group_head(
             t,
             t.setting("agents.idle.group"),
@@ -1932,76 +1890,54 @@ fn render_idle_card(
             )
             .into_any_element(),
         ),
-        div()
-            .text_size(px(t.ui - 1.))
-            .line_height(px(17.))
-            .text_color(t.c("shell-muted"))
-            .child(t.setting("agents.idle.compact.support")),
+        policies::idle(this, cx),
     ))
 }
 
-fn short_number_input(t: Theme, input: &Entity<InputState>, invalid: bool) -> Div {
-    row()
-        .w(px(90.))
-        .h(px(30.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(if invalid {
-            t.c("danger")
-        } else {
-            t.c("border-default")
-        })
-        .child(
-            Input::new(input)
-                .appearance(false)
-                .bordered(false)
-                .focus_bordered(false)
-                .px_0()
-                .py_0()
-                .w_full()
-                .text_size(px(t.ui))
-                .text_color(t.c("shell-ink")),
-        )
-}
-
-fn render_started_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+fn render_started_card(this: &Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let flashed = this.settings.row_state();
     let mut c = card(t, false);
 
-    if let Some(inp) = &this.settings.started_working_input {
-        c = c.child(setting_row(
-            t,
+    for (field, row_id, name, description, value) in [
+        (
+            NumberField::StartedWorking,
             "agents-started",
-            flashed,
-            true,
             t.setting("agents.started.working.name"),
-            Some(t.setting("agents.started.working.description")),
-            short_number_input(t, inp, this.settings.started_invalid[0]),
-        ));
-    }
-    if let Some(inp) = &this.settings.started_reports_input {
-        c = c.child(setting_row(
-            t,
+            t.setting("agents.started.working.description"),
+            this.settings.started_working,
+        ),
+        (
+            NumberField::StartedReports,
             "agents-started-reports",
-            flashed,
-            false,
             t.setting("agents.started.reports.name"),
-            Some(t.setting("agents.started.reports.description")),
-            short_number_input(t, inp, this.settings.started_invalid[1]),
-        ));
-    }
-    if let Some(inp) = &this.settings.started_unarchived_input {
+            t.setting("agents.started.reports.description"),
+            this.settings.started_reports,
+        ),
+        (
+            NumberField::StartedUnarchived,
+            "agents-started-unarchived",
+            t.setting("agents.started.unarchived.name"),
+            t.setting("agents.started.unarchived.description"),
+            this.settings.started_unarchived,
+        ),
+    ] {
         c = c.child(setting_row(
             t,
-            "agents-started-unarchived",
+            row_id,
             flashed,
-            false,
-            t.setting("agents.started.unarchived.name"),
-            Some(t.setting("agents.started.unarchived.description")),
-            short_number_input(t, inp, this.settings.started_invalid[2]),
+            field == NumberField::StartedWorking,
+            name,
+            Some(description),
+            field.render(this, name, value, window, cx, move |this, next, _, cx| {
+                match field {
+                    NumberField::StartedWorking => this.settings.started_working = next,
+                    NumberField::StartedReports => this.settings.started_reports = next,
+                    NumberField::StartedUnarchived => this.settings.started_unarchived = next,
+                    _ => unreachable!("only started-session limits are listed here"),
+                }
+                this.sync_live_settings(cx);
+            }),
         ));
     }
     c = c.child(setting_row(
@@ -2042,12 +1978,13 @@ impl Workbench {
             .clear_agent_detail_ephemeral();
         self.settings.subpage = Some(SubPage::AgentDetail(id.to_string()));
         self.settings.open_menu = None;
-        self.live_settings.agents_extra.open_compact_menu = None;
+        self.settings.compact_picker = None;
         self.settings.rename_agent_open = false;
         self.settings.confirm_remove_agent = false;
         self.settings.scroll_epoch += 1;
         if live {
             self.load_live_agent_details(id, cx);
+            self.load_live_agent_panel(id, cx);
             if auto_compact {
                 self.load_live_agent_auto_compact(id, cx);
             }
@@ -2104,7 +2041,8 @@ fn render_agent_detail_page(
     if live {
         let controls = &this.live_settings.agents_extra.controls;
         let need_proxy_health = controls.proxy_health.is_none();
-        let need_panel = !controls.panels.contains_key(&agent.id);
+        let need_panel = !controls.panels.contains_key(&agent.id)
+            && controls.page.panel_failed.as_ref() != Some(&agent.id);
         let need_claude =
             agent.harness_id == "claude-code" && !controls.claude_settings.contains_key(&agent.id);
         let need_codebuddy =
@@ -2166,6 +2104,10 @@ fn render_agent_detail_page(
     };
     let provider_section =
         super::providers::agent_section(this, &agent.id, &agent.name, &agent.harness_id, cx);
+    if live {
+        this.read_agent_models(&agent.id, "models", cx);
+        this.ensure_agent_gateway(&agent.id, cx);
+    }
     let official_disabled = this
         .live_providers
         .snapshot
@@ -2265,7 +2207,7 @@ fn render_agent_detail_page(
                 this.settings.rename_agent_open = false;
                 this.settings.confirm_remove_agent = false;
                 this.settings.open_menu = None;
-                this.live_settings.agents_extra.open_compact_menu = None;
+                this.settings.compact_picker = None;
                 this.live_settings
                     .agents_extra
                     .controls
@@ -2931,7 +2873,10 @@ fn render_agent_detail_page(
             .child(body)
             .when_some(reset_credits_el, |el, credits| el.child(credits))
             .when_some(agent.limits_error.as_ref(), |el, err| {
-                el.child(
+                el.when_some(google::verification(this, agent, cx), |el, notice| {
+                    el.child(notice)
+                })
+                .child(
                     div()
                         .mt(px(6.))
                         .px(px(2.))
@@ -2953,26 +2898,40 @@ fn render_agent_detail_page(
     } else {
         DEFAULT_MAX_PINNED_MODELS
     };
-    let favorite_options = collect_favorite_model_options(
-        agent,
-        this.live_providers.snapshot.as_ref(),
-        official_disabled,
-    );
+    let favorite_options = if live {
+        this.live_settings
+            .agents_extra
+            .controls
+            .page
+            .models_for(&agent.id)
+            .map(|models| models.rows.iter().map(FavoriteModelOption::from).collect())
+            .unwrap_or_default()
+    } else {
+        collect_favorite_model_options(
+            agent,
+            this.live_providers.snapshot.as_ref(),
+            official_disabled,
+        )
+    };
     let saved_custom_models: Vec<String> = this.settings.workflow.models(&agent.id).to_vec();
     let show_custom_models = !agent.disabled;
-    let favorites_section =
-        (!favorite_options.is_empty() || !saved_custom_models.is_empty() || show_custom_models)
-            .then(|| {
-                render_favorite_models_section(
-                    this,
-                    live,
-                    agent,
-                    &favorite_options,
-                    max_pinned,
-                    busy,
-                    cx,
-                )
-            });
+    let favorites_section = (!favorite_options.is_empty()
+        || !saved_custom_models.is_empty()
+        || show_custom_models
+        || agent.harness_id == "antigravity"
+        || agent.takes_auto_compact)
+        .then(|| {
+            render_favorite_models_section(
+                this,
+                live,
+                agent,
+                &favorite_options,
+                max_pinned,
+                busy,
+                window,
+                cx,
+            )
+        });
 
     // Configuration card
     let mut cfg_card = card(t, false).child(setting_row(
@@ -3054,13 +3013,31 @@ fn render_agent_detail_page(
 
     if agent.takes_start_mode && (!agent.takes_optional_permission_modes || pi_modes_enabled) {
         let follow_label = follow_start_mode_label(&agent.harness_id, t);
-        let cur_mode_label = agent
-            .start_mode
-            .as_deref()
-            .and_then(|val| agent.modes.iter().find(|m| m.id == val))
-            .map(|m| m.name.clone())
-            .or_else(|| agent.start_mode.clone())
-            .unwrap_or_else(|| follow_label.to_owned());
+        let page = &this.live_settings.agents_extra.controls.page;
+        let unavailable = agent.modes.is_empty();
+        let stored = agent.start_mode.as_deref();
+        let offered = agent.modes.iter().find(|m| Some(m.id.as_str()) == stored);
+        let cur_mode_label = match (stored, offered) {
+            (_, Some(mode)) => mode.name.clone(),
+            (Some(value), None) if !unavailable => t
+                .setting("agents.startMode.unoffered")
+                .replace("{{mode}}", value),
+            (Some(value), None) => value.to_owned(),
+            _ => follow_label.to_owned(),
+        };
+        let trigger = if unavailable {
+            status_pill(t, PillTone::Neutral, &cur_mode_label).into_any_element()
+        } else {
+            select_trigger(
+                t,
+                "menu-agent-start-mode",
+                open_menu,
+                None,
+                &cur_mode_label,
+                cx,
+            )
+            .into_any_element()
+        };
         cfg_card = cfg_card
             .child(setting_row(
                 t,
@@ -3068,30 +3045,50 @@ fn render_agent_detail_page(
                 flashed,
                 false,
                 t.setting("agents.startMode.name"),
-                Some(t.tr(
-                    "The permission mode new sessions start in, regardless of the project’s own setting.",
-                    "新会话一开始使用的权限模式，不论项目自己的设置怎么写。",
-                )),
-                select_trigger(
-                    t,
-                    "menu-agent-start-mode",
-                    open_menu,
-                    None,
-                    &cur_mode_label,
-                    cx,
-                ),
+                Some(t.setting("agents.startMode.description")),
+                trigger,
             ))
-            .when(open_menu == Some("menu-agent-start-mode"), |el| {
-                el.child(render_start_mode_menu(
-                    t,
-                    live,
-                    &agent.id,
-                    follow_label,
-                    agent.start_mode.as_deref(),
-                    &agent.modes,
-                    cx,
-                ))
-            });
+            .when(unavailable, |el| {
+                let failed = page.model_error.is_some() && page.models_for(&agent.id).is_none();
+                el.child(
+                    div()
+                        .px(px(16.))
+                        .pb(px(10.))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c(if failed { "danger" } else { "shell-muted" }))
+                        .child(t.setting(if failed {
+                            "agents.startMode.readFailed"
+                        } else {
+                            "agents.startMode.unused"
+                        })),
+                )
+            })
+            .when(
+                !unavailable && open_menu == Some("menu-agent-start-mode"),
+                |el| {
+                    let mut modes = agent.modes.clone();
+                    if let Some(value) = stored
+                        && offered.is_none()
+                    {
+                        modes.push(LiveSettingsChoice {
+                            id: value.to_owned(),
+                            name: cur_mode_label,
+                            full_access: page
+                                .models_for(&agent.id)
+                                .is_some_and(|rows| rows.stored_mode_danger),
+                        });
+                    }
+                    el.child(render_start_mode_menu(
+                        t,
+                        live,
+                        &agent.id,
+                        follow_label,
+                        agent.start_mode.as_deref(),
+                        &modes,
+                        cx,
+                    ))
+                },
+            );
     }
 
     if !this.is_remote_workspace()
@@ -3114,12 +3111,7 @@ fn render_agent_detail_page(
         cfg_card = cfg_card.child(row);
     }
 
-    // Live auto-compact configuration (driven by real host capabilities + readback)
-    if live && agent.takes_auto_compact {
-        cfg_card = cfg_card.child(render_live_auto_compact_rows(this, agent, flashed, cx));
-    }
-
-    // Preview-only default model & auto-compact rows
+    // The preview stores its initial model locally.
     if !live
         && let (Some(model_idx), Some(compact_pct), Some(preview_pos)) = (
             agent.preview_model_idx,
@@ -3172,30 +3164,32 @@ fn render_agent_detail_page(
                     },
                 ))
             })
-            .child(setting_row(
-                t,
-                "agent-detail-compact",
-                flashed,
-                false,
-                t.tr("Auto-compact context at", "触发自动上下文压缩阈值"),
-                Some(t.tr(
-                    "Summarize older tool output before hitting context window limits.",
-                    "在接近模型上下文上限前自动摘要早期工具输出。",
-                )),
-                segmented(
+            .when(agent.harness_id != "antigravity", |el| {
+                el.child(setting_row(
                     t,
-                    "seg-agent-compact",
-                    compact_pct,
-                    &[(75u8, "75%"), (85, "85%"), (95, "95%")],
-                    cx,
-                    move |this, pct, _, cx| {
-                        if let Some(p) = this.settings.preview_agents.get_mut(preview_pos) {
-                            p.autocompact_pct = pct;
-                        }
-                        cx.notify();
-                    },
-                ),
-            ));
+                    "agent-detail-compact",
+                    flashed,
+                    false,
+                    t.tr("Auto-compact context at", "触发自动上下文压缩阈值"),
+                    Some(t.tr(
+                        "Summarize older tool output before hitting context window limits.",
+                        "在接近模型上下文上限前自动摘要早期工具输出。",
+                    )),
+                    segmented(
+                        t,
+                        "seg-agent-compact",
+                        compact_pct,
+                        &[(75u8, "75%"), (85, "85%"), (95, "95%")],
+                        cx,
+                        move |this, pct, _, cx| {
+                            if let Some(p) = this.settings.preview_agents.get_mut(preview_pos) {
+                                p.autocompact_pct = pct;
+                            }
+                            cx.notify();
+                        },
+                    ),
+                ))
+            });
     }
 
     if agent.harness_id == "antigravity"
@@ -3365,94 +3359,7 @@ fn render_agent_detail_page(
         danger_first = false;
     }
 
-    let remove_id = agent.id.clone();
-    let remove_ctrl: AnyElement = if this.settings.confirm_remove_agent {
-        row()
-            .gap(px(6.))
-            .child(secondary_btn(
-                t,
-                "btn-remove-agent-cancel",
-                t.tr("Cancel", "取消"),
-                None,
-                cx,
-                |this, _, cx| {
-                    this.settings.confirm_remove_agent = false;
-                    cx.notify();
-                },
-            ))
-            .child(danger_btn(
-                t,
-                "btn-remove-agent-confirm",
-                t.tr("Remove", "确认移除"),
-                true,
-                cx,
-                move |this, _, cx| {
-                    if live {
-                        this.run_live_agent_action(
-                            "remove",
-                            json!({"action": "agentRemove", "agentId": remove_id}),
-                            cx,
-                        );
-                    } else {
-                        if let Some(profile) = this
-                            .settings
-                            .preview_agents
-                            .iter()
-                            .find(|a| a.id == remove_id)
-                        {
-                            this.settings.harness.registered(profile.harness_id);
-                        }
-                        this.settings.preview_agents.retain(|a| a.id != remove_id);
-                        if this.settings.default_agent_id.as_ref() == Some(&remove_id) {
-                            this.settings.default_agent_id = None;
-                        }
-                        this.live_settings
-                            .agents_extra
-                            .preview_proxy
-                            .remove(&remove_id);
-                        this.live_settings
-                            .agents_extra
-                            .preview_pinned
-                            .remove(&remove_id);
-                        this.live_settings
-                            .agents_extra
-                            .shared_preview
-                            .remove(&remove_id);
-                        if let Some(snapshot) = &mut this.live_providers.snapshot {
-                            snapshot.agents.retain(|a| a.agent_id != remove_id);
-                        }
-                        this.settings.confirm_remove_agent = false;
-                        this.settings.subpage = None;
-                        this.settings.scroll_epoch += 1;
-                        cx.notify();
-                    }
-                },
-            ))
-            .into_any_element()
-    } else {
-        danger_btn(
-            t,
-            "btn-remove-agent",
-            t.tr("Remove…", "移除…"),
-            false,
-            cx,
-            |this, _, cx| {
-                this.settings.confirm_remove_agent = true;
-                cx.notify();
-            },
-        )
-        .into_any_element()
-    };
-
-    danger_card = danger_card.child(setting_row(
-        t,
-        "agent-detail-remove",
-        flashed,
-        danger_first,
-        t.setting("agents.remove.name"),
-        Some(t.setting("agents.remove.description")),
-        remove_ctrl,
-    ));
+    danger_card = danger_card.child(danger::removal(this, live, agent, danger_first, cx));
 
     let detail_confirm_panel = if live
         && this
@@ -3642,6 +3549,9 @@ fn render_agent_detail_page(
         .when_some(native_providers_section, |el, sec| el.child(sec))
         .when_some(provider_section, |el, sec| el.child(sec))
         .when_some(usage_section, |el, sec| el.child(sec))
+        .when(!agent.disabled && this.settings.at_limit.is_some(), |el| {
+            el.child(at_limit::render(this, agent, agents, cx))
+        })
         .when_some(favorites_section, |el, sec| el.child(sec))
         .child(group_head(
             t,
@@ -4866,11 +4776,15 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
     panel
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct FavoriteModelOption {
     id: String,
     name: String,
     sub: Option<String>,
+    heading_sub: Option<String>,
+    source_id: String,
+    source: String,
+    compact_key: Option<String>,
 }
 
 fn collect_favorite_model_options(
@@ -4887,6 +4801,8 @@ fn collect_favorite_model_options(
                     id: model.id.clone(),
                     name: model.name.clone(),
                     sub: (model.name != model.id).then(|| model.id.clone()),
+                    heading_sub: (model.name != model.id).then(|| model.id.clone()),
+                    ..Default::default()
                 });
             }
         }
@@ -4933,10 +4849,14 @@ fn collect_favorite_model_options(
                     id: choice_id,
                     name: display,
                     sub: Some(sub),
+                    source_id: provider.id.clone(),
+                    source: provider.name.clone(),
+                    ..Default::default()
                 });
                 added_for_provider = true;
             }
             if !added_for_provider
+                && provider.models.is_empty()
                 && let Some(main_model) = binding
                     .main_model
                     .as_deref()
@@ -4949,6 +4869,9 @@ fn collect_favorite_model_options(
                         id: choice_id,
                         name: main_model.to_owned(),
                         sub: Some(provider.name.clone()),
+                        source_id: provider.id.clone(),
+                        source: provider.name.clone(),
+                        ..Default::default()
                     });
                 }
             }
@@ -4964,27 +4887,27 @@ fn render_favorite_models_section(
     options: &[FavoriteModelOption],
     max_pinned: usize,
     busy: bool,
+    window: &Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
-    let offered_ids: Vec<&str> = options.iter().map(|m| m.id.as_str()).collect();
-    let active_pins: Vec<String> = agent
-        .pinned_models
-        .iter()
-        .filter(|id| offered_ids.contains(&id.as_str()))
-        .take(max_pinned)
-        .cloned()
-        .collect();
-    let pinned_items: Vec<&FavoriteModelOption> = active_pins
-        .iter()
-        .filter_map(|id| options.iter().find(|m| m.id == *id))
-        .collect();
-    let unpinned_items: Vec<&FavoriteModelOption> = options
-        .iter()
-        .filter(|m| !active_pins.iter().any(|id| id == &m.id))
-        .collect();
-    let full = active_pins.len() >= max_pinned;
+    let page = &this.live_settings.agents_extra.controls.page;
+    let favorites::Rows {
+        pins: active_pins,
+        pinned: pinned_items,
+        others: unpinned_items,
+        grouped,
+    } = favorites::rows(
+        options,
+        &agent.pinned_models,
+        page.models_for(&agent.id),
+        max_pinned,
+    );
+    let full = agent.pinned_models.len() >= max_pinned;
     let unsupported = live && this.live_settings.agents_extra.pinned_unsupported;
+    let pin_column = !unsupported && !options.is_empty();
+    let compact_column = (live && agent.takes_auto_compact) || agent.harness_id == "antigravity";
+    let busy = busy || unsupported;
     let pin_error = live
         .then(|| {
             this.live_settings
@@ -4996,11 +4919,11 @@ fn render_favorite_models_section(
         .flatten();
 
     let reset_id = agent.id.clone();
-    let header_right = (!unsupported && !active_pins.is_empty()).then(|| {
+    let header_right = (!unsupported && !agent.pinned_models.is_empty()).then(|| {
         ghost_btn(
             t,
             "btn-reset-pinned-models",
-            t.tr("Reset", "重置"),
+            t.setting("agents.favorites.reset"),
             cx,
             move |this, _, cx| {
                 if busy {
@@ -5020,20 +4943,18 @@ fn render_favorite_models_section(
         .into_any_element()
     });
 
-    let desc = if options.is_empty() {
-        t.setting("agents.models.customOnlyDescription").to_owned()
-    } else if t.zh {
-        format!(
-            "最多固定 {max_pinned} 个模型，置顶显示在该智能体的模型菜单顶部；也可添加自定义或中转模型 ID。"
-        )
+    let desc = if pin_column {
+        t.setting("agents.models.description")
+    } else if agent.harness_id == "antigravity" {
+        t.setting("agents.autoCompact.description.kettuThreshold")
+    } else if compact_column {
+        t.setting("agents.autoCompact.catalog")
     } else {
-        format!(
-            "Pin up to {max_pinned} models to lead this agent’s model menu, or add custom model IDs."
-        )
+        t.setting("agents.models.customOnlyDescription")
     };
 
     let saved_custom: Vec<String> = this.settings.workflow.models(&agent.id).to_vec();
-    let show_custom_ids = !agent.disabled;
+    let show_custom_ids = agent.harness_id != "fake-agent";
     let controls = &this.live_settings.agents_extra.controls;
     let adding_custom = controls.custom_model_adding_for.as_deref() == Some(agent.id.as_str());
     let custom_input = adding_custom
@@ -5044,21 +4965,43 @@ fn render_favorite_models_section(
         .flatten();
 
     let mut c = card(t, false);
+    if live {
+        c = c.child(favorites::status(this, agent, cx));
+    }
+    if pin_column || compact_column {
+        c = c.child(favorites::column_titles(t, pin_column, compact_column));
+    }
     let mut row_index = 0usize;
-    if unsupported && !options.is_empty() {
+    if compact_column {
+        c = c.child(render_live_auto_compact_rows(
+            this,
+            agent,
+            this.settings.row_state(),
+            window,
+            cx,
+        ));
+        row_index += 1;
+    }
+    if full && pin_column {
+        let key = if max_pinned < DEFAULT_MAX_PINNED_MODELS {
+            "agents.favorites.fullOldHost"
+        } else {
+            "agents.favorites.full"
+        };
         c = c.child(
             div()
                 .px(px(16.))
-                .py(px(14.))
+                .py(px(8.))
                 .text_size(px(t.ui - 1.))
                 .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "This host does not support managing pinned models.",
-                    "当前主机不支持管理固定模型。",
-                )),
+                .child(
+                    t.setting(key)
+                        .replace("{{count}}", &max_pinned.to_string())
+                        .replace("{{max}}", &DEFAULT_MAX_PINNED_MODELS.to_string()),
+                ),
         );
-        row_index += 1;
-    } else {
+    }
+    {
         for (idx, model) in pinned_items.iter().enumerate() {
             let can_up = idx > 0;
             let can_down = idx + 1 < pinned_items.len();
@@ -5185,16 +5128,50 @@ fn render_favorite_models_section(
                         el.border_t(px(0.5)).border_color(t.c("border-subtle"))
                     })
                     .child(row_label(t, &model.name, sub))
-                    .child(order_controls),
+                    .when(pin_column, |el| el.child(order_controls))
+                    .when_some(
+                        compact::model_picker(
+                            this,
+                            agent,
+                            model.compact_key.as_deref(),
+                            row_index + 1,
+                            window,
+                            cx,
+                        ),
+                        |el, picker| el.child(picker),
+                    ),
             );
             row_index += 1;
         }
 
-        for (idx, model) in unpinned_items.iter().enumerate() {
+        let visible = page.visible_models.max(favorites::PAGE_SIZE);
+        let mut heading = None;
+        for (idx, model) in unpinned_items.iter().take(visible).enumerate() {
+            if grouped && heading != Some(model.source_id.as_str()) {
+                heading = Some(model.source_id.as_str());
+                let title = if model.source.is_empty() {
+                    t.setting("agents.modelProviders.officialDefault")
+                } else {
+                    model.source.as_str()
+                };
+                c = c.child(
+                    div()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.to_owned()),
+                );
+            }
             let id_toggle = agent.id.clone();
             let pins_toggle = active_pins.clone();
             let model_toggle = model.id.clone();
-            let sub = model.sub.as_deref();
+            let sub = if grouped {
+                model.heading_sub.as_deref()
+            } else {
+                model.sub.as_deref()
+            };
             c = c.child(
                 row()
                     .min_h(px(48.))
@@ -5207,50 +5184,68 @@ fn render_favorite_models_section(
                         el.border_t(px(0.5)).border_color(t.c("border-subtle"))
                     })
                     .child(row_label(t, &model.name, sub))
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .gap(px(8.))
-                            .when(full, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(t.ui - 2.))
-                                        .text_color(t.c("shell-faint"))
-                                        .child(if t.zh {
-                                            format!("已满 ({max_pinned})")
-                                        } else {
-                                            format!("Max {max_pinned}")
-                                        }),
-                                )
-                            })
-                            .child(switch_btn(
-                                t,
-                                ("sw-unpin-model", idx),
-                                false,
-                                busy || full,
-                                cx,
-                                move |this, _, cx| {
-                                    if live {
-                                        this.pin_live_agent_model(
-                                            &id_toggle,
-                                            &model_toggle,
-                                            true,
-                                            cx,
-                                        );
-                                    } else if let Ok(next) =
-                                        toggle_pinned_model(&pins_toggle, &model_toggle, max_pinned)
-                                    {
-                                        this.live_settings
-                                            .agents_extra
-                                            .preview_pinned
-                                            .insert(id_toggle.clone(), next);
-                                        cx.notify();
-                                    }
-                                },
-                            )),
+                    .when(pin_column, |el| {
+                        el.child(switch_btn(
+                            t,
+                            ("sw-unpin-model", idx),
+                            false,
+                            busy || full,
+                            cx,
+                            move |this, _, cx| {
+                                if live {
+                                    this.pin_live_agent_model(&id_toggle, &model_toggle, true, cx);
+                                } else if let Ok(next) =
+                                    toggle_pinned_model(&pins_toggle, &model_toggle, max_pinned)
+                                {
+                                    this.live_settings
+                                        .agents_extra
+                                        .preview_pinned
+                                        .insert(id_toggle.clone(), next);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
+                    .when_some(
+                        compact::model_picker(
+                            this,
+                            agent,
+                            model.compact_key.as_deref(),
+                            row_index + 1,
+                            window,
+                            cx,
+                        ),
+                        |el, picker| el.child(picker),
                     ),
             );
             row_index += 1;
+        }
+        if visible < unpinned_items.len() {
+            let left = unpinned_items.len() - visible;
+            let title = t
+                .setting(if left == 1 {
+                    "providers.models.moreModels_one"
+                } else {
+                    "providers.models.moreModels_other"
+                })
+                .replace("{{count}}", &left.to_string());
+            c = c.child(
+                row()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .justify_center()
+                    .child(ghost_btn(
+                        t,
+                        "agent-models-next",
+                        &title,
+                        cx,
+                        move |this, _, cx| {
+                            this.live_settings.agents_extra.controls.page.visible_models =
+                                visible + favorites::PAGE_SIZE;
+                            cx.notify();
+                        },
+                    )),
+            );
         }
     }
 
@@ -5352,6 +5347,17 @@ fn render_favorite_models_section(
                         .flex_wrap()
                         .gap(px(6.))
                         .child(tier_pills)
+                        .when_some(
+                            compact::model_picker(
+                                this,
+                                agent,
+                                compact::custom_key(&agent.harness_id, model_id).as_deref(),
+                                row_index + 1,
+                                window,
+                                cx,
+                            ),
+                            |el, picker| el.child(picker),
+                        )
                         .child(
                             row()
                                 .id(("agent-custom-model-remove", c_idx))
@@ -5477,10 +5483,16 @@ fn render_favorite_models_section(
     col()
         .child(group_head(
             t,
-            t.setting("agents.models.group"),
-            (!active_pins.is_empty()).then_some(active_pins.len()),
+            t.setting(if pin_column {
+                "agents.favorites.name"
+            } else {
+                "agents.models.group"
+            }),
+            pin_column
+                .then_some(agent.pinned_models.len())
+                .filter(|count| *count > 0),
             header_right,
-            Some(&desc),
+            Some(desc),
         ))
         .child(body)
         .when_some(pin_error, |el, err| {
@@ -5497,259 +5509,55 @@ fn render_favorite_models_section(
 
 fn auto_compact_description(
     cfg: &LiveAutoCompactSettings,
-    harness_name: &str,
-    per_model: bool,
+    agent: &AgentViewItem,
     t: Theme,
 ) -> String {
-    let base = match cfg.unit.as_str() {
-        "window" => t
-            .tr(
-                "Context window size in tokens before auto-compacting.",
-                "自动压缩前使用的上下文窗口大小（按 token 计）。",
-            )
-            .to_owned(),
-        "percent" => {
-            if t.zh {
-                format!("上下文占比达到该阈值时，{harness_name} 自动压缩历史对话。")
-            } else {
-                format!(
-                    "Share of the context window at which {harness_name} compacts automatically."
-                )
-            }
-        }
-        "reserve" => {
-            if t.zh {
-                format!("{harness_name} 为自动压缩预留的空闲 token 数量。")
-            } else {
-                format!("Tokens kept free of the context window before {harness_name} compacts.")
-            }
-        }
-        _ => {
-            if t.zh {
-                format!("上下文达到该 token 数时，{harness_name} 自动压缩。")
-            } else {
-                format!("Token threshold at which {harness_name} compacts automatically.")
-            }
-        }
+    if agent.harness_id == "antigravity" {
+        return t
+            .setting("agents.autoCompact.description.kettuThreshold")
+            .to_owned();
+    }
+    let key = match cfg.unit.as_str() {
+        "window" => "agents.autoCompact.description.window",
+        "percent" => "agents.autoCompact.description.percent",
+        "reserve" => "agents.autoCompact.description.reserve",
+        _ => "agents.autoCompact.description.trigger",
     };
-    let range = format!(
-        "{}–{}",
-        format_compact_value(&cfg.unit, cfg.min),
-        format_compact_value(&cfg.unit, cfg.max),
-    );
-    let range_note = if t.zh {
-        format!("范围 {range}。")
-    } else {
-        format!("Range {range}.")
-    };
-    if per_model {
-        let extra = t.tr(
-            "You can override the threshold per model.",
-            "支持按模型单独覆盖阈值。",
-        );
-        format!("{base} {range_note} {extra}")
-    } else {
-        format!("{base} {range_note}")
+    let mut desc = t.setting(key).replace("{{harness}}", &agent.harness_name);
+    if cfg.models.is_some() {
+        desc.push(' ');
+        desc.push_str(t.setting("agents.autoCompact.perModel"));
     }
-}
-
-fn compact_select_trigger(
-    t: Theme,
-    id: impl Into<gpui::ElementId>,
-    label: &str,
-    open: bool,
-    disabled: bool,
-    menu_key: String,
-    cx: &mut Context<Workbench>,
-) -> gpui::Stateful<Div> {
-    row()
-        .id(id)
-        .role(gpui::Role::Button)
-        .aria_label(SharedString::from(label.to_owned()))
-        .focusable()
-        .tab_stop(!disabled)
-        .focus_visible(|s| {
-            s.shadow(vec![
-                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
-                    .spread_radius(px(1.5))
-                    .inset(),
-            ])
-        })
-        .h(px(30.))
-        .min_w(px(110.))
-        .max_w(px(220.))
-        .px(px(10.))
-        .gap(px(8.))
-        .rounded(px(7.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(if open {
-            t.c("border-strong")
-        } else {
-            t.c("border-default")
-        })
-        .justify_between()
-        .when(disabled, |el| el.opacity(0.5))
-        .when(!disabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(t.c("shell-hover")).border_color(t.c("border-strong")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.open_menu = None;
-                    let cur = &mut this.live_settings.agents_extra.open_compact_menu;
-                    if cur.as_deref() == Some(menu_key.as_str()) {
-                        *cur = None;
-                    } else {
-                        *cur = Some(menu_key.clone());
-                    }
-                    cx.notify();
-                }))
-        })
-        .child(
-            div()
-                .truncate()
-                .text_size(px(t.ui - 0.5))
-                .text_color(t.c("shell-ink"))
-                .child(SharedString::from(label.to_owned())),
-        )
-        .child(icon("ArrowDown01Icon", 13., t.c("shell-muted")))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_compact_value_menu(
-    t: Theme,
-    agent_id: &str,
-    model: Option<String>,
-    cfg: &LiveAutoCompactSettings,
-    current: Option<u64>,
-    auto_label: &str,
-    menu_salt: usize,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let mut list = col()
-        .mx(px(12.))
-        .mb(px(10.))
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    let mut steps = cfg.steps.clone();
-    if let Some(val) = current
-        && !steps.contains(&val)
-    {
-        steps.push(val);
-        steps.sort_unstable();
-    }
-
-    let auto_active = current.is_none();
-    let auto_agent_id = agent_id.to_owned();
-    let auto_model = model.clone();
-    list = list.child(
-        row()
-            .id(("compact-opt-auto", menu_salt))
-            .role(gpui::Role::Button)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| {
-                s.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
-                        .spread_radius(px(1.5))
-                        .inset(),
-                ])
-            })
-            .cursor_pointer()
-            .min_h(px(30.))
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .justify_between()
-            .when(auto_active, |s| s.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.live_settings.agents_extra.open_compact_menu = None;
-                this.save_live_agent_auto_compact(&auto_agent_id, auto_model.clone(), None, cx);
-            }))
-            .child(
-                div()
-                    .text_size(px(t.ui - 0.5))
-                    .text_color(t.c("shell-ink"))
-                    .child(SharedString::from(auto_label.to_owned())),
-            )
-            .child(if auto_active {
-                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-            } else {
-                div().w(px(14.)).h(px(14.)).into_any_element()
-            }),
-    );
-
-    for (idx, step) in steps.into_iter().enumerate() {
-        let active = current == Some(step);
-        let pick_agent_id = agent_id.to_owned();
-        let pick_model = model.clone();
-        let step_label = format_compact_value(&cfg.unit, step);
-        list = list.child(
-            row()
-                .id(("compact-opt-step", menu_salt * 100 + idx))
-                .role(gpui::Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|s| {
-                    s.shadow(vec![
-                        BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
-                            .spread_radius(px(1.5))
-                            .inset(),
-                    ])
-                })
-                .cursor_pointer()
-                .min_h(px(30.))
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .justify_between()
-                .when(active, |s| s.bg(t.c("shell-select")))
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.live_settings.agents_extra.open_compact_menu = None;
-                    this.save_live_agent_auto_compact(
-                        &pick_agent_id,
-                        pick_model.clone(),
-                        Some(step),
-                        cx,
-                    );
-                }))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .text_color(t.c("shell-ink"))
-                        .child(SharedString::from(step_label)),
-                )
-                .child(if active {
-                    icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-                } else {
-                    div().w(px(14.)).h(px(14.)).into_any_element()
-                }),
-        );
-    }
-
-    list
+    desc
 }
 
 fn render_live_auto_compact_rows(
     this: &Workbench,
     agent: &AgentViewItem,
     flashed: super::controls::RowState<'_>,
+    window: &Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
-    let load_state = this
-        .live_settings
-        .agents_extra
-        .auto_compact
-        .get(&agent.id)
-        .cloned()
-        .unwrap_or(LiveAutoCompactLoad::Loading);
+    let kettu = agent.harness_id == "antigravity";
+    let load_state = if kettu {
+        LiveAutoCompactLoad::Ready(LiveAutoCompactSettings {
+            unit: "percent".into(),
+            min: 10,
+            max: 100,
+            steps: vec![50, 60, 70, 75, 80, 85, 90, 95],
+            all: this.settings.antigravity_auto_compact.map(u64::from),
+            all_other: None,
+            models: None,
+        })
+    } else {
+        this.live_settings
+            .agents_extra
+            .auto_compact
+            .get(&agent.id)
+            .cloned()
+            .unwrap_or(LiveAutoCompactLoad::Loading)
+    };
     let saving = this
         .live_settings
         .agents_extra
@@ -5762,16 +5570,19 @@ fn render_live_auto_compact_rows(
         .auto_compact_error
         .get(&agent.id)
         .cloned();
-    let open_key = this.live_settings.agents_extra.open_compact_menu.clone();
     let title = t.setting("agents.autoCompact.name");
-    let auto_word = t.tr("Auto", "自动");
+    let auto_word = if kettu {
+        t.setting("agents.autoCompact.off")
+    } else {
+        t.tr("Auto", "自动")
+    };
 
     let mut wrapper = col();
     match load_state {
         LiveAutoCompactLoad::Loading => {
             wrapper = wrapper.child(setting_row(
                 t,
-                "agent-detail-autocompact",
+                "agent-detail-compact",
                 flashed,
                 false,
                 title,
@@ -5785,7 +5596,7 @@ fn render_live_auto_compact_rows(
         LiveAutoCompactLoad::Unsupported => {
             wrapper = wrapper.child(setting_row(
                 t,
-                "agent-detail-autocompact",
+                "agent-detail-compact",
                 flashed,
                 false,
                 title,
@@ -5804,7 +5615,7 @@ fn render_live_auto_compact_rows(
             let retry_id = agent.id.clone();
             wrapper = wrapper.child(setting_row(
                 t,
-                "agent-detail-autocompact",
+                "agent-detail-compact",
                 flashed,
                 false,
                 title,
@@ -5820,121 +5631,42 @@ fn render_live_auto_compact_rows(
             ));
         }
         LiveAutoCompactLoad::Ready(cfg) => {
-            let per_model = cfg.models.is_some();
-            let desc = auto_compact_description(&cfg, &agent.harness_name, per_model, t);
-            let all_label = cfg
-                .all_other
-                .clone()
-                .or_else(|| cfg.all.map(|v| format_compact_value(&cfg.unit, v)))
-                .unwrap_or_else(|| auto_word.to_owned());
-
-            let all_open = open_key.as_deref() == Some("all");
-            let all_title = if per_model {
-                t.tr("Auto-compact (all models)", "自动压缩（所有模型）")
+            let desc = auto_compact_description(&cfg, agent, t);
+            let all_title = if cfg.models.is_some() || kettu {
+                t.setting("agents.claudeSettings.compact.all")
             } else {
                 title
             };
-            wrapper = wrapper
-                .child(setting_row(
-                    t,
-                    "agent-detail-autocompact",
-                    flashed,
-                    false,
-                    all_title,
-                    Some(&desc),
-                    row()
-                        .gap(px(8.))
-                        .when(saving, |el| {
-                            el.child(status_pill(
-                                t,
-                                PillTone::Neutral,
-                                t.tr("Saving…", "保存中…"),
-                            ))
-                        })
-                        .child(compact_select_trigger(
+            wrapper = wrapper.child(setting_row(
+                t,
+                "agent-detail-compact",
+                flashed,
+                true,
+                all_title,
+                Some(&desc),
+                row()
+                    .gap(px(8.))
+                    .when(saving, |el| {
+                        el.child(status_pill(
                             t,
-                            "compact-all-trigger",
-                            &all_label,
-                            all_open,
-                            saving,
-                            "all".to_owned(),
-                            cx,
-                        )),
-                ))
-                .when(all_open, |el| {
-                    el.child(render_compact_value_menu(
-                        t, &agent.id, None, &cfg, cfg.all, auto_word, 1, cx,
-                    ))
-                });
-
-            if let Some(models) = cfg.models.as_ref() {
-                let same_as_all = if cfg.all.is_none() && cfg.all_other.is_none() {
-                    auto_word
-                } else {
-                    t.tr("Same as all", "跟随全局")
-                };
-
-                for (idx, m_row) in models.iter().enumerate() {
-                    let key = format!("model:{}", m_row.model);
-                    let is_open = open_key.as_deref() == Some(key.as_str());
-                    let row_name = m_row
-                        .name
-                        .as_deref()
-                        .unwrap_or(m_row.model.as_str())
-                        .to_owned();
-                    let val_label = m_row
-                        .other
-                        .clone()
-                        .or_else(|| m_row.value.map(|v| format_compact_value(&cfg.unit, v)))
-                        .unwrap_or_else(|| same_as_all.to_owned());
-                    let sub = (row_name != m_row.model).then_some(m_row.model.as_str());
-                    let trigger = compact_select_trigger(
-                        t,
-                        ("compact-model-trigger", idx),
-                        &val_label,
-                        is_open,
-                        saving,
-                        key,
-                        cx,
-                    );
-                    let model_row = if flashed.narrow {
-                        col()
-                            .py(px(10.))
-                            .pl(px(22.))
-                            .pr(px(12.))
-                            .gap(px(8.))
-                            .border_t(px(0.5))
-                            .border_color(t.c("border-subtle"))
-                            .child(row_label(t, &row_name, sub).w_full())
-                            .child(row().child(trigger))
-                    } else {
-                        row()
-                            .min_h(px(48.))
-                            .py(px(8.))
-                            .pl(px(28.))
-                            .pr(px(12.))
-                            .gap(px(12.))
-                            .justify_between()
-                            .border_t(px(0.5))
-                            .border_color(t.c("border-subtle"))
-                            .child(row_label(t, &row_name, sub))
-                            .child(trigger)
-                    };
-
-                    wrapper = wrapper.child(model_row).when(is_open, |el| {
-                        el.child(render_compact_value_menu(
-                            t,
-                            &agent.id,
-                            Some(m_row.model.clone()),
-                            &cfg,
-                            m_row.value,
-                            same_as_all,
-                            idx + 2,
-                            cx,
+                            PillTone::Neutral,
+                            t.tr("Saving…", "保存中…"),
                         ))
-                    });
-                }
-            }
+                    })
+                    .child(compact::picker(
+                        this,
+                        agent,
+                        None,
+                        &cfg,
+                        cfg.all,
+                        cfg.all_other.as_deref(),
+                        auto_word,
+                        saving,
+                        0,
+                        window,
+                        cx,
+                    )),
+            ));
 
             if let Some(err) = write_error {
                 wrapper = wrapper.child(
@@ -5960,126 +5692,84 @@ fn render_start_mode_menu(
     modes: &[LiveSettingsChoice],
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let mut list = col()
-        .mx(px(12.))
-        .mb(px(10.))
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    let follow_active = current.is_none();
-    let follow_agent_id = agent_id.to_owned();
-    list = list.child(
-        row()
-            .id("menu-start-mode-follow")
-            .role(gpui::Role::Button)
-            .cursor_pointer()
-            .min_h(px(30.))
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .justify_between()
-            .when(follow_active, |s| s.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.settings.open_menu = None;
-                if live {
-                    this.run_live_agent_action(
-                        "startMode",
-                        json!({
-                            "action": "agentStartMode",
-                            "agentId": follow_agent_id,
-                            "mode": null
-                        }),
-                        cx,
-                    );
-                } else {
-                    if let Some(p) = this
-                        .settings
-                        .preview_agents
-                        .iter_mut()
-                        .find(|a| a.id == follow_agent_id)
-                    {
-                        p.start_mode = None;
-                    }
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .text_size(px(t.ui - 0.5))
-                    .text_color(t.c("shell-ink"))
-                    .child(SharedString::from(follow_label.to_owned())),
+    let mut items = Vec::with_capacity(modes.len() + 1);
+    let mut selected = 0;
+    for (idx, choice) in std::iter::once(None)
+        .chain(modes.iter().map(Some))
+        .enumerate()
+    {
+        let mode = choice.map(|c| c.id.clone());
+        let label = choice.map_or(follow_label, |c| c.name.as_str());
+        let active = current == mode.as_deref();
+        if active {
+            selected = idx;
+        }
+        let danger = choice.is_some_and(|c| c.full_access);
+        let divider = idx == 1 || (danger && idx > 1 && !modes[idx - 2].full_access);
+        let color = t.c(if danger { "danger" } else { "shell-ink" });
+        let mark = match choice {
+            Some(c) => icon(
+                crate::host::live::ModeLook::from_mode_id(&c.id, c.full_access).icon_name(),
+                14.,
+                color,
             )
-            .child(if follow_active {
-                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-            } else {
-                div().w(px(14.)).h(px(14.)).into_any_element()
-            }),
-    );
-
-    for (idx, choice) in modes.iter().enumerate() {
-        let active = current == Some(choice.id.as_str());
-        let pick_agent_id = agent_id.to_owned();
-        let pick_mode = choice.id.clone();
-        list = list.child(
+            .into_any_element(),
+            None => agent_mark(agent_id, 14., t),
+        };
+        let id = agent_id.to_owned();
+        items.push(
             row()
                 .id(("menu-start-mode-opt", idx))
                 .role(gpui::Role::Button)
+                .aria_label(label.to_owned())
+                .aria_selected(active)
                 .cursor_pointer()
-                .min_h(px(30.))
+                .min_h(px(32. * t.ui_scale()))
                 .px(px(10.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .justify_between()
+                .py(px(5.))
+                .gap(px(8.))
+                .rounded(px(7.))
+                .when(divider, |el| {
+                    el.mt(px(4.))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                })
                 .when(active, |s| s.bg(t.c("shell-select")))
                 .hover(|s| s.bg(t.c("bg-hover")))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .child(mark)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(t.ui))
+                        .text_color(color)
+                        .child(label.to_owned()),
+                )
+                .when(active, |el| {
+                    el.child(icon("Tick02Icon", 14., t.c("control-on")))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.settings.open_menu = None;
+                    this.settings.select_anchor.restore_focus(window, cx);
                     if live {
                         this.run_live_agent_action(
                             "startMode",
                             json!({
-                                "action": "agentStartMode",
-                                "agentId": pick_agent_id,
-                                "mode": pick_mode
+                                "action":"agentStartMode", "agentId":id, "mode":mode
                             }),
                             cx,
                         );
-                    } else {
-                        if let Some(p) = this
-                            .settings
-                            .preview_agents
-                            .iter_mut()
-                            .find(|a| a.id == pick_agent_id)
-                        {
-                            p.start_mode = Some(pick_mode.clone());
-                        }
-                        cx.notify();
+                    } else if let Some(p) =
+                        this.settings.preview_agents.iter_mut().find(|a| a.id == id)
+                    {
+                        p.start_mode.clone_from(&mode);
                     }
-                }))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .text_color(if choice.full_access {
-                            t.c("danger")
-                        } else {
-                            t.c("shell-ink")
-                        })
-                        .child(SharedString::from(choice.name.clone())),
-                )
-                .child(if active {
-                    icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-                } else {
-                    div().w(px(14.)).h(px(14.)).into_any_element()
-                }),
+                    cx.notify();
+                })),
         );
     }
-
-    list
+    super::select::menu(t, "agent-start-mode-options", items, selected, cx)
 }
 
 fn reveal_place_label(t: Theme) -> String {
@@ -6176,7 +5866,7 @@ fn render_config_place_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{normalize_title_constraints, parse_started_limit};
+    use crate::settings::normalize_title_constraints;
 
     #[test]
     fn title_constraints_normalize_whitespace_and_control_chars() {
@@ -6185,17 +5875,6 @@ mod tests {
             "Always use zh-CN"
         );
         assert_eq!(normalize_title_constraints("   "), "");
-    }
-
-    #[test]
-    fn started_limit_parser_enforces_range_and_allows_empty() {
-        assert_eq!(parse_started_limit(""), Ok(None));
-        assert_eq!(parse_started_limit("  "), Ok(None));
-        assert_eq!(parse_started_limit("1"), Ok(Some(1)));
-        assert_eq!(parse_started_limit("100"), Ok(Some(100)));
-        assert!(parse_started_limit("0").is_err());
-        assert!(parse_started_limit("101").is_err());
-        assert!(parse_started_limit("12a").is_err());
     }
 
     #[test]

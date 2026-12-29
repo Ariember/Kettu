@@ -9,6 +9,7 @@ pub(crate) mod common;
 mod grok;
 mod pi;
 mod stream;
+pub(crate) mod unknown;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

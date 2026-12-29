@@ -44,7 +44,14 @@ pub(crate) enum IdleDetach {
 pub(crate) struct BrowserPrefs {
     pub(crate) default_engine: Engine,
     pub(crate) isolate_tabs: bool,
+    #[serde(default = "default_auto_close_tabs")]
+    pub(crate) auto_close_tabs: bool,
     pub(crate) idle_detach: IdleDetach,
+}
+
+// Older host snapshots predate the option and always close temporary tabs.
+fn default_auto_close_tabs() -> bool {
+    true
 }
 
 impl Default for BrowserPrefs {
@@ -52,6 +59,7 @@ impl Default for BrowserPrefs {
         Self {
             default_engine: Engine::Builtin,
             isolate_tabs: true,
+            auto_close_tabs: default_auto_close_tabs(),
             idle_detach: IdleDetach::Minute,
         }
     }
@@ -672,6 +680,19 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_auto_close_defaults_on_for_older_hosts_and_keeps_an_explicit_opt_out() {
+        let mut snapshot = serde_json::json!({
+            "defaultEngine": "extension", "isolateTabs": true, "idleDetach": "60s"
+        });
+        let legacy: BrowserPrefs = serde_json::from_value(snapshot.clone()).unwrap();
+        assert!(legacy.auto_close_tabs);
+        snapshot["autoCloseTabs"] = serde_json::json!(false);
+        let opted_out: BrowserPrefs = serde_json::from_value(snapshot.clone()).unwrap();
+        assert!(!opted_out.auto_close_tabs);
+        assert_eq!(serde_json::to_value(opted_out).unwrap(), snapshot);
+    }
 
     #[test]
     fn confirms_the_registrable_domain_and_keeps_private_hosts_separate() {

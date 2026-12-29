@@ -1,6 +1,6 @@
 //! Claude Code JSONL/zstd usage log decoder.
 //! Filters lines by `"usage"` and `{"type":"cost-state"`, decodes only assistant usage
-//! metadata and running totals (skipping message content), deduplicates per message ID by
+//! metadata and output presence, deduplicates per message ID by
 //! `stop_reason` / `output` / `cacheWrite1h`, tracks fork-copied lines, and computes
 //! incremental cursor offsets and tail hashes in one pass.
 
@@ -19,6 +19,7 @@ use crate::usage_records::common::{
 use crate::usage_records::stream::{
     LogEnd, StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
 };
+use crate::usage_records::unknown::{Observation, detect};
 
 const TOTAL_PREFIX: &[u8] = b"{\"type\":\"cost-state\"";
 const START_SLACK_MS: i64 = 10 * 60_000;
@@ -72,6 +73,7 @@ pub struct NativeClaudeScanRequest {
 #[derive(Debug, Clone)]
 pub struct NativeClaudeScanResult {
     pub rows: Vec<NativeUsageRow>,
+    pub unknown_keys: Vec<String>,
     pub size: f64,
     pub mtime_ns: String,
     pub offset: f64,
@@ -89,6 +91,8 @@ struct ForkedFrom {
 
 #[derive(Deserialize)]
 struct ClaudeLine {
+    #[serde(rename = "isApiErrorMessage")]
+    is_api_error: Option<Value>,
     #[serde(rename = "type")]
     kind: Option<Value>,
     timestamp: Option<Value>,
@@ -105,11 +109,16 @@ struct ClaudeMessage {
     id: Option<Value>,
     model: Option<Value>,
     stop_reason: Option<Value>,
+    content: Option<Value>,
+    usage_unknown: Option<Value>,
     usage: Option<ClaudeUsage>,
 }
 
 #[derive(Deserialize)]
 struct ClaudeUsage {
+    usage_unknown: Option<Value>,
+    unknown: Option<Value>,
+    estimated: Option<Value>,
     input_tokens: Option<Value>,
     output_tokens: Option<Value>,
     cache_read_input_tokens: Option<Value>,
@@ -288,9 +297,34 @@ impl TotalsReader {
 
 struct MessageEntry {
     stopped: bool,
+    generated: bool,
+    explicit_unknown: bool,
+    terminal_output: bool,
     output: u64,
     cache_write1h: u64,
     row: NativeUsageRow,
+}
+
+fn has_generated_output(content: Option<&Value>) -> bool {
+    let non_empty = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    if non_empty(content) {
+        return true;
+    }
+    content.and_then(Value::as_array).is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| match block.get("type").and_then(Value::as_str) {
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use") => true,
+                Some("text") => non_empty(block.get("text")),
+                Some("thinking") => non_empty(block.get("thinking")),
+                Some("redacted_thinking") => non_empty(block.get("data")),
+                _ => false,
+            })
+    })
 }
 
 fn replaces(known: Option<&MessageEntry>, stopped: bool, output: u64, cache_write1h: u64) -> bool {
@@ -359,6 +393,11 @@ pub(crate) fn scan_claude_log_sync(
                 let Some(message) = parsed.message else {
                     return Ok(());
                 };
+                if parsed.is_api_error.as_ref().and_then(Value::as_bool) == Some(true)
+                    || message.model.as_ref().and_then(Value::as_str) == Some("<synthetic>")
+                {
+                    return Ok(());
+                }
                 let Some(Value::String(id)) = message.id else {
                     return Ok(());
                 };
@@ -381,7 +420,12 @@ pub(crate) fn scan_claude_log_sync(
                     reader.message(at, project, origin.is_some());
                 }
 
-                let stopped = matches!(message.stop_reason, Some(Value::String(_)));
+                let stop_reason = message.stop_reason.as_ref().and_then(Value::as_str);
+                let stopped = stop_reason.is_some();
+                let terminal_output = matches!(
+                    stop_reason,
+                    Some("tool_use" | "max_tokens" | "stop_sequence")
+                );
                 let output = json_pos_safe_int(usage.output_tokens.as_ref());
                 let cache_write1h = usage
                     .cache_creation
@@ -392,7 +436,22 @@ pub(crate) fn scan_claude_log_sync(
 
                 let existing_idx = index_by_id.get(&id).copied();
                 let existing = existing_idx.map(|i| &entries[i]);
+                let generated = existing.is_some_and(|entry| entry.generated)
+                    || has_generated_output(message.content.as_ref());
+                let explicit_unknown = existing.is_some_and(|entry| entry.explicit_unknown)
+                    || [
+                        message.usage_unknown,
+                        usage.usage_unknown,
+                        usage.unknown,
+                        usage.estimated,
+                    ]
+                    .iter()
+                    .any(|flag| flag.as_ref().and_then(Value::as_bool) == Some(true));
                 if !replaces(existing, stopped, output, cache_write1h) {
+                    if let Some(idx) = existing_idx {
+                        entries[idx].generated = generated;
+                        entries[idx].explicit_unknown = explicit_unknown;
+                    }
                     return Ok(());
                 }
 
@@ -424,6 +483,9 @@ pub(crate) fn scan_claude_log_sync(
 
                 let entry = MessageEntry {
                     stopped,
+                    generated,
+                    explicit_unknown,
+                    terminal_output,
                     output,
                     cache_write1h,
                     row,
@@ -441,16 +503,37 @@ pub(crate) fn scan_claude_log_sync(
         },
     )?;
 
-    let rows: Vec<NativeUsageRow> = entries
-        .into_iter()
-        .map(|entry| entry.row)
-        .filter(|row| {
-            row.input > 0.0 || row.output > 0.0 || row.cache_read > 0.0 || row.cache_write > 0.0
-        })
-        .collect();
+    let unknown = |entry: &MessageEntry| {
+        entry.explicit_unknown || (entry.output == 0 && (entry.generated || entry.terminal_output))
+    };
+    entries.retain(|entry| {
+        let row = &entry.row;
+        unknown(entry)
+            || row.input != 0.0
+            || row.output != 0.0
+            || row.cache_read != 0.0
+            || row.cache_write != 0.0
+    });
+    let flags = detect(&entries, |entry| Observation {
+        model: &entry.row.model,
+        at: entry.row.at as i64,
+        input: entry.row.input as i64,
+        cache_read: entry.row.cache_read as i64,
+        cache_write: entry.row.cache_write as i64,
+        unknown: unknown(entry),
+    });
+    let mut unknown_keys = Vec::new();
+    let mut rows = Vec::with_capacity(entries.len());
+    for (entry, flag) in entries.into_iter().zip(flags) {
+        if flag {
+            unknown_keys.push(entry.row.key.clone());
+        }
+        rows.push(entry.row);
+    }
 
     Ok(NativeClaudeScanResult {
         rows,
+        unknown_keys,
         size: summary.meta.size as f64,
         mtime_ns: summary.meta.mtime_ns.to_string(),
         offset: summary.offset as f64,

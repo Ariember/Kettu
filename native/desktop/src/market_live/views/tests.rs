@@ -879,6 +879,12 @@ fn slot_subject_normalization_draft_writeback_and_view_contexts() {
     assert_eq!(draft_norm.subject["text"], "Line 1\nLine 2\r\n\tLine 3");
     assert_eq!(draft_norm.session_id.as_deref(), Some("sess-1"));
 
+    let unstarted = json!({"kind":"draft","text":"hello","projectPath":"/work/new"});
+    let draft = normalize_slot_run_subject(unstarted.clone(), None, None);
+    assert_eq!(draft.subject, unstarted);
+    let existing = normalize_slot_run_subject(unstarted, Some("session-1"), None);
+    assert!(existing.subject.get("projectPath").is_none());
+
     let sess_norm = normalize_slot_run_subject(
         json!({ "kind": "session", "id": "sess-remote-9" }),
         Some("sess-1"),

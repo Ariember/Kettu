@@ -635,6 +635,18 @@ impl Workbench {
         session_bindable(session) && !session.live.is_child()
     }
 
+    pub(crate) fn open_agent_handoff(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_handoff(id, window, cx);
+        if self.overlay == Some(Overlay::Handoff) && self.active == id {
+            self.set_handoff_tab(HandoffTab::SwitchAgent, cx);
+        }
+    }
+
     pub(crate) fn open_handoff(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let t = self.theme;
         if self.live.is_none() {

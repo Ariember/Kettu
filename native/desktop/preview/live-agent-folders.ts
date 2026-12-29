@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto'
 import { lstat, realpath, rename, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   addedAgentId,
   harnessOf,
@@ -22,17 +22,56 @@ import {
 import { isAgentColor, type SettingsFile } from '@shared/settings'
 import { redactLogText } from '@shared/log/process-log'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
-import { AgentFolderDraft } from '../../../src/host-services/agent-folders'
+import {
+  AgentFolderDraft,
+  removeManagedAgentFolder,
+} from '../../../src/host-services/agent-folders'
 import {
   agentName,
   withAddedAgent,
   withAgentColor,
   withAgentSharedConfig,
+  withoutAgent,
 } from '../../../src/host-services/settings-schema'
 import { withAgentProxy } from './live-network-preferences'
 import type { LiveSettings } from './live-settings'
 import type { HostRequester } from './replica'
 import { PreviewError } from './protocol'
+import { TRASH_FAILED, TRASH_TOO_LARGE, trashLocalPaths } from './live-file-actions'
+
+interface AgentFolderActions {
+  prepareAgentRemove?: (id: AgentId, release: boolean) => Promise<void>
+  trash?: (folder: string) => Promise<string | null>
+  platform?: NodeJS.Platform
+  trashRetryDelaysMs?: readonly number[]
+}
+
+interface RemovalTarget {
+  agentId: AgentId
+  path: string
+  device: bigint
+  inode: bigint
+  created: bigint
+}
+
+function sameTarget(a: RemovalTarget | undefined, b: RemovalTarget | null): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.agentId === b.agentId &&
+    a.path === b.path &&
+    a.device === b.device &&
+    a.inode === b.inode &&
+    a.created === b.created
+  )
+}
+
+class RecycleFailure extends Error {}
+
+function containsFolder(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
+}
 
 interface Selected {
   key: string
@@ -136,13 +175,152 @@ export async function registerExistingAgentFolder(
 export class LiveAgentFolders {
   private selected?: Selected
   private readonly root: string
+  private failedTrash?: RemovalTarget
 
   constructor(
     private readonly port: HostRequester,
     private readonly settings: Pick<LiveSettings, 'snapshot' | 'changeAgentFolders'>,
     private readonly homeDir = homedir(),
+    private readonly actions: AgentFolderActions = {},
   ) {
     this.root = join(homeDir, '.kettu', 'agents')
+  }
+
+  private async removalTarget(
+    current: SettingsFile,
+    agentId: AgentId,
+  ): Promise<RemovalTarget | null> {
+    const agent = current.addedAgents.find((a) => a.id === agentId)
+    const path = join(this.root, agentId)
+    if (
+      !agent?.created ||
+      !validHarness(harnessOf(agentId)) ||
+      isHarnessId(agentId) ||
+      !isAbsolutePath(agent.configDir, process.platform) ||
+      agent.configDir.split(/[\\/]/).includes('..') ||
+      relative(path, agent.configDir) !== ''
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+    for (const parent of [dirname(this.root), this.root]) {
+      const info = await optionalStat(parent)
+      if (!info) return null
+      if (info.isSymbolicLink() || !info.isDirectory())
+        throw new PreviewError('operation_restricted')
+    }
+    const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (!info) return null
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new PreviewError('operation_restricted')
+    const canonical = await realpath(path)
+    const expected = join(await realpath(this.homeDir), '.kettu', 'agents', agentId)
+    if (relative(expected, canonical) !== '') throw new PreviewError('operation_restricted')
+    // A user may have picked a nested directory for a different account.
+    const otherFolders = [
+      ...current.addedAgents.filter((a) => a.id !== agentId).map((a) => a.configDir),
+      ...Object.values(current.agents).map((a) => a?.configDir),
+    ]
+    for (const other of otherFolders) {
+      if (!other) continue
+      const resolved = await realpath(other).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return resolve(other)
+        throw error
+      })
+      if (containsFolder(path, other) || containsFolder(canonical, resolved))
+        throw new PreviewError('operation_restricted')
+    }
+    await checkIsolation(path, harnessOf(agentId), this.homeDir)
+    return { agentId, path, device: info.dev, inode: info.ino, created: info.birthtimeNs }
+  }
+
+  async remove(agentId: AgentId, data: Record<string, unknown>): Promise<void> {
+    if (
+      Object.keys(data).some(
+        (key) => !['action', 'agentId', 'trashFolder', 'permanent'].includes(key),
+      )
+    )
+      throw new PreviewError('unexpected_field')
+    if (
+      data.action !== 'agentRemove' ||
+      data.agentId !== agentId ||
+      !isAgentId(agentId) ||
+      harnessOf(agentId) === 'fake-agent' ||
+      (Object.hasOwn(data, 'trashFolder') && data.trashFolder !== true) ||
+      (Object.hasOwn(data, 'permanent') && (data.permanent !== true || data.trashFolder !== true))
+    )
+      throw new PreviewError('invalid_request')
+    const trashFolder = Object.hasOwn(data, 'trashFolder') && data.trashFolder === true
+    const permanent = Object.hasOwn(data, 'permanent') && data.permanent === true
+    if (permanent && !trashFolder) throw new PreviewError('invalid_request')
+    await this.settings.changeAgentFolders(async (current, save) => {
+      const failed = this.failedTrash
+      this.failedTrash = undefined
+      const next = withoutAgent(current, agentId)
+      if (!trashFolder) return save(next)
+      const target = await this.removalTarget(current, agentId)
+      if (permanent && !sameTarget(failed, target)) throw new PreviewError('operation_restricted')
+      if (!target) return save(next)
+      const prepare = this.actions.prepareAgentRemove
+      if (!prepare) throw new PreviewError('operation_restricted')
+      const checkTarget = async () => {
+        if (!sameTarget(target, await this.removalTarget(current, agentId)))
+          throw new PreviewError('conflict')
+      }
+      let detached = false
+      let removed = false
+      try {
+        await prepare(agentId, false)
+        await checkTarget()
+        if (harnessOf(agentId) === 'antigravity')
+          detached = await detachSharedAgyConfig(target.path)
+        await removeManagedAgentFolder(
+          target.path,
+          permanent,
+          async (folder) => {
+            const reason = this.actions.trash
+              ? await this.actions.trash(folder)
+              : await trashLocalPaths([folder])
+            if (reason === TRASH_FAILED || reason === TRASH_TOO_LARGE)
+              throw new RecycleFailure(reason)
+            if (reason !== null) throw new PreviewError('request_failed')
+          },
+          {
+            platform: this.actions.platform,
+            trashRetryDelaysMs: this.actions.trashRetryDelaysMs,
+            beforeAttempt: async () => {
+              await checkTarget()
+              if (
+                harnessOf(agentId) === 'antigravity' &&
+                (await optionalStat(agentAgyConfigDir(target.path)))?.isSymbolicLink()
+              )
+                throw new PreviewError('conflict')
+            },
+            retryable: (error) =>
+              permanent || (error instanceof RecycleFailure && error.message === TRASH_FAILED),
+          },
+        )
+        if (await optionalStat(target.path)) throw new PreviewError('conflict')
+        removed = true
+        await save(next)
+      } catch (error) {
+        try {
+          if (!removed && (detached || error instanceof RecycleFailure)) {
+            await checkTarget()
+            if (detached) await ensureSharedAgyConfig(target.path, { homeDir: this.homeDir })
+          }
+        } finally {
+          await prepare(agentId, true)
+        }
+        // Only an actual recycle failure can authorize a subsequent permanent-delete confirmation.
+        if (!permanent && !removed && error instanceof RecycleFailure) {
+          this.failedTrash = target
+          throw new PreviewError('agent_trash_failed')
+        }
+        throw error
+      }
+    })
   }
 
   private async assertAllowed(harness: HarnessId) {

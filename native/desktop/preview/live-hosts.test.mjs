@@ -292,6 +292,9 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
   assert.equal(initial.hosts[1].id, HOST_B)
   assert.equal(initial.hosts[1].isSsh, true)
   assert.equal(initial.hosts[1].sshTarget, 'dev@build-box')
+  assert.equal(initial.hosts[1].sshHasIdentityFile, true)
+  assert.equal(initial.hosts[1].sshStartup, 'on_launch')
+  assert.equal(initial.hosts[1].sshIdleTimeoutMinutes, 0)
   assert.equal(initial.hosts[2].stopReason, 'removed')
 
   // Expose this device-only preference just for profiles with SSH hosts.
@@ -664,12 +667,16 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     await assert.rejects(() => send({ ...read, method: 'settings.get' }), {
       code: 'unexpected_field',
     })
-    for (const section of ['general', 'bots', 'usage']) {
+    for (const section of ['general', 'appearance', 'usage']) {
       await assert.rejects(() => send({ ...read, section }), { code: 'invalid_request' })
     }
     const shown = assertNoSecrets(await send(read))
     assert.equal(shown.generation, 5)
     assert.equal(shown.fields.find((field) => field.key === 'agents.workflow-enabled').value, true)
+    assert.equal(
+      shown.fields.some((field) => field.key.startsWith('agents.bots-')),
+      false,
+    )
     const edit = { generation, key: 'agents.workflow-enabled', before: true, value: false }
     const change = (overrides) => send({ ...read, edit: { ...edit, ...overrides } })
     await assert.rejects(() => change({ generation: 4 }), refused)
@@ -706,6 +713,7 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       'roles',
       'memory',
       'workflows',
+      'bots',
       'devtools',
       'permissions',
       'artifacts',
@@ -722,7 +730,11 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
           false,
         )
       }
-      if (section === 'workflows') {
+      if (section === 'bots') {
+        assert.equal(
+          snapshot.fields.some((f) => f.key.startsWith('agents.workflow-')),
+          false,
+        )
         assert.deepEqual(
           snapshot.fields.find((f) => f.key === 'agents.bots-manage'),
           {
@@ -846,14 +858,17 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       invalidReply.clear()
     }
     const cap = { generation, key: 'agents.bots-max-concurrent', before: null, value: 5 }
-    await assert.rejects(() => send({ ...read, edit: { ...cap, value: 51 } }), {
+    const readBots = { ...read, section: 'bots' }
+    await assert.rejects(() => send({ ...read, edit: cap }), refused)
+    await assert.rejects(() => send({ ...readBots, edit }), refused)
+    await assert.rejects(() => send({ ...readBots, edit: { ...cap, value: 51 } }), {
       code: 'invalid_request',
     })
-    const updated = assertNoSecrets(await send({ ...read, edit: cap }))
+    const updated = assertNoSecrets(await send({ ...readBots, edit: cap }))
     assert.equal(updated.fields.find((field) => field.key === cap.key).value, 5)
-    await send({ ...read, edit: { ...cap, before: 5, value: null } })
+    await send({ ...readBots, edit: { ...cap, before: 5, value: null } })
     await send({
-      ...read,
+      ...readBots,
       edit: { generation, key: 'agents.bots-allow-handoff', before: true, value: false },
     })
     assert.deepEqual(writes.slice(1), [
@@ -862,12 +877,12 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       { bots: { allowAgentHandoff: false } },
     ])
     delete part.bots
-    const older = await send(read)
+    const older = await send(readBots)
     assert.equal(
       older.fields.some((field) => field.key === cap.key && field.editable),
       false,
     )
-    await assert.rejects(() => send({ ...read, edit: cap }), refused)
+    await assert.rejects(() => send({ ...readBots, edit: cap }), refused)
     const update = (section, key, before, value, extra = {}) =>
       send({ ...read, section, edit: { generation, key, before, value, ...extra } })
     const agents = assertNoSecrets(await send({ ...read, section: 'agents' }))
@@ -967,9 +982,60 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     ])
     delete memories.botEnabled
     await assert.rejects(update('memory', 'memory.botEnabled', false, true), refused)
+    assert.equal(writes.length, 11)
+
+    // The mode is local to one installed agent. Its private fallback order stays on the host.
+    const to = [{ agent: 'claude-code', model: 'private-model-id' }]
+    part.atLimit = { codex: { mode: 'wait', to } }
+    const readAgents = () => send({ ...read, section: 'agents' })
+    const rule = (await readAgents()).fields.find((f) => f.key === 'agents.at-limit')
+    assert.equal(rule.item, 'codex')
+    assert.equal(rule.value, 'wait')
+    assert.deepEqual(
+      rule.choices.map((o) => o.value),
+      ['wait', 'swap', 'stop'],
+    )
+    assert.equal(JSON.stringify(rule).includes('private-model-id'), false)
+    const setRule = (mode, item = 'codex') =>
+      update('agents', 'agents.at-limit', 'wait', mode, { item })
+    part.disabledAgents = ['codex']
+    assert.equal(
+      (await readAgents()).fields.some((f) => f.key === rule.key && f.item === 'codex'),
+      false,
+    )
+    await assert.rejects(setRule('stop'), refused)
+    part.disabledAgents = []
+    await assert.rejects(setRule('invented'), { code: 'invalid_request' })
+    await assert.rejects(setRule('stop', 'claude-code'), refused)
+    await assert.rejects(update('agents', 'agents.at-limit', 'wait', 'stop'), {
+      code: 'unexpected_field',
+    })
+    const savedRule = assertNoSecrets(await setRule('stop'))
+    assert.equal(savedRule.fields.find((f) => f.key === rule.key).value, 'stop')
+    assert.deepEqual(writes.at(-1), { atLimit: { codex: { mode: 'stop', to } } })
+    await assert.rejects(setRule('swap'), refused)
+    delete part.atLimit
+    assert.equal(
+      (await readAgents()).fields.some((f) => f.key === rule.key),
+      false,
+    )
+    await assert.rejects(setRule('stop'), refused)
+    part.general.toolLoopAbortCap = null
+    part.idleSessions = { ...part.idleSessions, compact: true, compactLeadMinutes: 5 }
+    await assert.rejects(update('agents', 'general.tool-loop-abort-cap', null, 7), {
+      code: 'invalid_request',
+    })
+    await update('agents', 'general.tool-loop-abort-cap', null, 8)
+    await update('agents', 'agents.idle-compact-lead-minutes', 5, 10)
+    assert.deepEqual(writes.slice(12), [
+      { general: { toolLoopAbortCap: 8 } },
+      { idleSessions: { compactLeadMinutes: 10 } },
+    ])
+    delete part.idleSessions.compactLeadMinutes
+    await assert.rejects(update('agents', 'agents.idle-compact-lead-minutes', 10, 15), refused)
     obsolete = true
     await assert.rejects(() => change({ before: false, value: true }), { code: 'session_closed' })
-    assert.equal(writes.length, 11)
+    assert.equal(writes.length, 14)
     assert.equal(otherWrites.length, 4)
     await scoped.close()
   }
@@ -1341,6 +1407,28 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     state: { state: 'failed', reason: 'ssh_unreachable', detail: SECRET_STDERR },
   })
   assert.equal(emitted.length, 0)
+
+  const editPolicy = (hostId, policy) =>
+    service.handle(0, ++token, { action: 'setSshPolicy', hostId, policy })
+  const startup = { kind: 'startup', startup: 'on_demand' }
+  await assert.rejects(editPolicy(HOST_A, startup), { code: 'operation_restricted' })
+  await assert.rejects(editPolicy(HOST_B, { kind: 'idle_timeout', minutes: 10 }), {
+    code: 'operation_restricted',
+  })
+  await assert.rejects(editPolicy(HOST_B, { kind: 'uninstall', data: true }), {
+    code: 'invalid_request',
+  })
+  assert.deepEqual(await editPolicy(HOST_B, startup), {
+    action: 'setSshPolicy',
+    hostId: HOST_B,
+    ok: true,
+  })
+  assert.deepEqual(calls.at(-1), { op: 'manageSsh', id: HOST_B, action: startup })
+  assert.deepEqual(await service.handle(0, ++token, { action: 'sshRunningWork', hostId: HOST_B }), {
+    action: 'sshRunningWork',
+    hostId: HOST_B,
+    work: null,
+  })
 
   // 8. Reconnect: non-SSH calls client.reconnect, SSH calls client.manageSsh, failures surface safely.
   failNextReconnect = true
@@ -3542,6 +3630,7 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
           codeId: 77,
           pairing: {
             state: 'confirm',
+            attempt: 'handshake-2',
             code: '654321',
             device: {
               name: 'iPad Pro',
@@ -3558,8 +3647,24 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     assert.equal(adminEmitted.at(-1).data.session.phase, 'confirm')
     assert.equal(adminEmitted.at(-1).data.session.code, '654321')
 
+    assert.equal(adminEmitted.at(-1).data.session.attempt, 'handshake-2')
+    const callsBeforeStale = adminCalls.length
+    await assert.rejects(
+      () =>
+        adminSvc.handle(0, ++token, {
+          action: 'remotePairAnswer',
+          hostId: DAEMON_HOST,
+          codeId: 77,
+          attempt: 'handshake-1',
+          add: true,
+          name: 'Work iPad',
+        }),
+      { code: 'conflict' },
+    )
+    assert.equal(adminCalls.length, callsBeforeStale)
     await adminSvc.handle(0, ++token, {
       action: 'remotePairAnswer',
+      attempt: 'handshake-2',
       hostId: DAEMON_HOST,
       codeId: 77,
       add: true,
@@ -3568,7 +3673,7 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     assert.deepEqual(adminCalls.at(-1), {
       host: DAEMON_HOST,
       method: 'remote.answerPairing',
-      params: { codeId: 77, add: true, name: 'Work iPad' },
+      params: { codeId: 77, attempt: 'handshake-2', add: true, name: 'Work iPad' },
     })
 
     // Activity & rename device

@@ -10,6 +10,7 @@ pub(crate) mod remote_devices;
 pub(crate) mod remote_pair;
 mod routes;
 mod scope;
+mod ssh;
 pub(super) mod topology;
 mod view;
 pub(crate) mod workspaces;
@@ -66,6 +67,8 @@ pub(crate) struct HostItem {
     pub(crate) system_name: Option<String>,
     pub(crate) platform: String,
     pub(crate) online: bool,
+    #[serde(default)]
+    pub(crate) standby: bool,
     pub(crate) state: HostConnState,
     #[serde(default)]
     pub(crate) disconnected: bool,
@@ -87,6 +90,8 @@ pub(crate) struct HostItem {
     pub(crate) ssh_target: Option<String>,
     #[serde(default)]
     pub(crate) ssh_port: Option<u16>,
+    #[serde(flatten)]
+    ssh_status: ssh::HostFields,
     #[serde(default)]
     pub(crate) wsl: Option<wsl::WslRoute>,
     #[serde(default)]
@@ -290,8 +295,14 @@ pub(crate) struct ValidatedSsh {
 
 impl ValidatedSsh {
     pub(crate) fn payload(&self) -> Value {
-        let mut obj = serde_json::Map::new();
+        let mut obj = self.address();
         obj.insert("action".to_owned(), json!("addSsh"));
+        obj.insert("confirmedDeploy".to_owned(), json!(true));
+        Value::Object(obj)
+    }
+
+    fn address(&self) -> serde_json::Map<String, Value> {
+        let mut obj = serde_json::Map::new();
         obj.insert("target".to_owned(), json!(self.target));
         if let Some(port) = self.ssh_port {
             obj.insert("sshPort".to_owned(), json!(port));
@@ -299,8 +310,7 @@ impl ValidatedSsh {
         if let Some(file) = &self.identity_file {
             obj.insert("identityFile".to_owned(), json!(file));
         }
-        obj.insert("confirmedDeploy".to_owned(), json!(true));
-        Value::Object(obj)
+        obj
     }
 }
 
@@ -391,8 +401,8 @@ impl FormError {
                 "请输入 SSH 地址或配置别名（例如 lin@dev-box）。",
             ),
             Self::InvalidSshTarget => t.tr(
-                "SSH address cannot start with '-' or contain spaces or control characters.",
-                "SSH 地址不能以「-」开头，也不能包含空格或控制字符。",
+                "Enter a valid SSH host, config alias or ssh:// address without a password.",
+                "请输入有效的 SSH 主机、配置别名或不含密码的 ssh:// 地址。",
             ),
             Self::InvalidSshPort => t.tr(
                 "Port must be a whole number from 1 to 65535.",
@@ -449,6 +459,7 @@ pub(crate) struct State {
     pub(crate) incoming: incoming::State,
     pub(crate) topology: topology::State,
     pub(crate) wsl: wsl::State,
+    ssh: ssh::State,
     pub(crate) connect_all: connect_all::State,
     pub(crate) remote_pair: remote_pair::State,
     pub(crate) remote_devices: remote_devices::State,
@@ -456,13 +467,15 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn is_busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.ssh.is_managing()
     }
 
     pub(crate) fn is_mutating(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| !matches!(p.kind, PendingKind::Load))
+        self.ssh.is_managing()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| !matches!(p.kind, PendingKind::Load))
     }
 
     fn link_request(&self, link: String) -> Option<Value> {
@@ -560,8 +573,10 @@ impl State {
             && !confirm.still_valid_for(&snapshot)
         {
             self.confirm_remove = None;
+            self.ssh.reset_remove();
         }
         self.wsl.sync_snapshot(&snapshot);
+        self.ssh.sync_snapshot(&snapshot);
         self.remote_devices.invalidate_offline(&snapshot.hosts);
         self.snapshot = Some(snapshot);
         self.failed = false;
@@ -644,38 +659,11 @@ pub(crate) fn validate_ssh_draft(
     raw_port: &str,
     raw_key: &str,
 ) -> Result<ValidatedSsh, FormError> {
-    let target = raw_target.trim();
-    if target.is_empty() {
-        return Err(FormError::MissingSshTarget);
-    }
-    if target.len() > MAX_SSH_TARGET_CHARS
-        || target.starts_with('-')
-        || target
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(FormError::InvalidSshTarget);
-    }
-
-    let port_trimmed = raw_port.trim();
-    let ssh_port = if port_trimmed.is_empty() {
-        None
-    } else if !port_trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(FormError::InvalidSshPort);
-    } else {
-        let parsed = port_trimmed
-            .parse::<u16>()
-            .map_err(|_| FormError::InvalidSshPort)?;
-        if parsed == 0 {
-            return Err(FormError::InvalidSshPort);
-        }
-        Some(parsed)
-    };
-
+    let (target, ssh_port) = ssh::address::normalize(raw_target, raw_port)?;
     let key_trimmed = raw_key.trim();
     let identity_file = if key_trimmed.is_empty() {
         None
-    } else if key_trimmed.len() > MAX_IDENTITY_FILE_CHARS
+    } else if key_trimmed.encode_utf16().count() > MAX_IDENTITY_FILE_CHARS
         || key_trimmed.chars().any(char::is_control)
         || !is_absolute_key_path(key_trimmed)
     {
@@ -685,7 +673,7 @@ pub(crate) fn validate_ssh_draft(
     };
 
     Ok(ValidatedSsh {
-        target: target.to_owned(),
+        target,
         ssh_port,
         identity_file,
     })
@@ -922,9 +910,20 @@ pub(crate) fn format_confirm_code(code: &str) -> String {
 }
 
 impl Workbench {
-    /// Opens Settings › Remote for other workbench modules to jump straight to host management.
-    pub(crate) fn open_host_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_remote_access_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_settings_host(window, cx);
         self.settings.open_section(SectionId::Remote);
+        self.navigate(crate::Page::Settings, window, cx);
+    }
+
+    /// Opens the Computers page independently of the selected settings host.
+    pub(crate) fn open_host_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings_host(window, cx);
+        self.settings.open_section(SectionId::Hosts);
         self.navigate(crate::Page::Settings, window, cx);
     }
 
@@ -1072,6 +1071,7 @@ impl Workbench {
         if self.live_hosts.add_open {
             self.live_hosts.update_target = None;
             self.live_hosts.wsl.clear_for_dialog_close();
+            self.close_host_ssh_form(window, cx);
             self.close_dialog_pairing(cx);
             self.clear_link_input(window, cx);
             if let Some(previous) = self.live_hosts.add_previous.take() {
@@ -1107,6 +1107,9 @@ impl Workbench {
         self.ensure_live_hosts_inputs(window, cx);
         self.toggle_live_hosts_add(window, cx);
         self.dismiss_host_pairing(cx);
+        if self.live_hosts.add_mode == AddMode::Ssh && !self.live_hosts.wsl.tab_active {
+            self.read_host_ssh_config(window, cx);
+        }
         if self.live_hosts.add_mode == AddMode::Link
             && let Some(input) = &self.live_hosts.link_input
         {
@@ -1177,6 +1180,9 @@ impl Workbench {
         {
             return true;
         }
+        if self.live_hosts.ssh.filter_composing(cx) || self.live_hosts.ssh.saving_address() {
+            return true;
+        }
         if self.live_hosts.confirm_ssh.is_some() {
             self.cancel_ssh_host_confirm(cx);
         } else {
@@ -1199,6 +1205,9 @@ impl Workbench {
             }
             self.live_hosts.wsl.tab_active = false;
             self.live_hosts.add_mode = mode;
+            if mode == AddMode::Ssh && !self.live_hosts.ssh.config_loaded() {
+                self.read_host_ssh_config(window, cx);
+            }
             self.live_hosts.form_error = None;
             self.live_hosts.confirm_ssh = None;
             cx.notify();
@@ -1271,10 +1280,21 @@ impl Workbench {
             .live_hosts
             .ssh_key_input
             .as_ref()
+            .filter(|_| self.live_hosts.ssh.key_file)
             .map_or_else(String::new, |e| e.read(cx).value().to_string());
+        if self.live_hosts.ssh.key_file && key.trim().is_empty() {
+            self.live_hosts.form_error = Some(FormError::InvalidKeyFile);
+            cx.notify();
+            return;
+        }
         match validate_ssh_draft(&target, &port, &key) {
             Ok(validated) => {
                 self.live_hosts.form_error = None;
+                if self.live_hosts.ssh.editing.is_some() {
+                    self.change_host_ssh_address(validated, cx);
+                    return;
+                }
+                self.live_hosts.ssh.clear_batch();
                 self.live_hosts.confirm_ssh = Some(validated);
                 self.live_hosts.confirm_remove = None;
                 self.live_hosts.last_error = None;
@@ -1290,6 +1310,7 @@ impl Workbench {
 
     pub(crate) fn cancel_ssh_host_confirm(&mut self, cx: &mut Context<Self>) {
         if self.live_hosts.confirm_ssh.take().is_some() {
+            self.live_hosts.ssh.clear_batch();
             cx.notify();
         }
     }
@@ -1312,6 +1333,7 @@ impl Workbench {
         }
         self.live_hosts.form_error = None;
         self.live_hosts.last_notice = None;
+        self.live_hosts.ssh.begin_batch(&validated.target);
         self.request_hosts(
             validated.payload(),
             PendingKind::Pairing {
@@ -1396,6 +1418,7 @@ impl Workbench {
         let Some(host) = snapshot.host(&host_id) else {
             return;
         };
+        self.live_hosts.ssh.reset_remove();
         self.live_hosts.confirm_remove = Some(PendingRemove {
             host_id: host.id.clone(),
             host_name: host.name.clone(),
@@ -1408,13 +1431,14 @@ impl Workbench {
     }
 
     pub(crate) fn cancel_remove_live_host(&mut self, cx: &mut Context<Self>) {
+        self.live_hosts.ssh.reset_remove();
         if self.live_hosts.confirm_remove.take().is_some() {
             cx.notify();
         }
     }
 
     pub(crate) fn confirm_remove_live_host(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.is_busy() {
+        if self.live_hosts.is_busy() || self.live_hosts.ssh.checking_work() {
             return;
         }
         let Some(confirm) = self.live_hosts.confirm_remove.take() else {
@@ -1428,6 +1452,10 @@ impl Workbench {
         if !confirm.still_valid_for(snapshot) {
             self.live_hosts.last_error = Some("conflict".to_owned());
             cx.notify();
+            return;
+        }
+        if self.live_hosts.ssh.uninstall {
+            self.uninstall_ssh_host(confirm, cx);
             return;
         }
         let notice = ActionNotice::HostRemoved(confirm.host_name.clone());
@@ -1594,6 +1622,9 @@ impl Workbench {
         if id == 0 && self.receive_fleet_topology(token) {
             return;
         }
+        if id == 0 && self.receive_host_ssh(token, &result, window, cx) {
+            return;
+        }
         if id == 0 && self.receive_wsl(token, &result, cx) {
             return;
         }
@@ -1626,6 +1657,7 @@ impl Workbench {
             if close_on_reply && self.live_hosts.last_error.is_none() {
                 self.close_dialog_pairing(cx);
             }
+            self.advance_host_ssh_batch(cx);
             self.sync_route_dialog(token, window, cx);
             if let Some(scope) = self.settings.host_scope.as_mut()
                 && let Some(snapshot) = &self.live_hosts.snapshot

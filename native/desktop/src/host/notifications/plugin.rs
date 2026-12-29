@@ -25,12 +25,47 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.system_notifications_available() || self.is_remote_workspace() || cfg!(windows) {
+        if !self.system_notifications_available() || self.is_remote_workspace() {
             return;
         }
         let Some(key) = data["key"].as_u64().filter(|k| *k > 0 && *k < (1 << 53)) else {
             return;
         };
+        // The OS backend still owns notification delivery and global shortcuts on
+        // Windows. The desktop only supplies focus and plays approved sound presets.
+        match data["op"].as_str() {
+            Some("noticeSupport") => {
+                self.live_settings.plugin_notice_support = data["enabled"].as_bool() == Some(true);
+                cx.notify();
+                return;
+            }
+            Some("noticeBackground") => {
+                let allow = self.live_settings.plugin_notice_support
+                    && self.settings.notify_plugins
+                    && !window.is_window_active()
+                    && cx.active_window().is_none();
+                self.plugin_desktop_event(key, if allow { "ready" } else { "failed" }, cx);
+                return;
+            }
+            Some("noticeTone") => {
+                if self.live_settings.plugin_notice_support
+                    && self.settings.notify_plugins
+                    && let Ok(tone) = serde_json::from_value::<Preset>(data["preset"].clone())
+                {
+                    let mut prefs = Preferences::from_settings(&self.settings);
+                    prefs.sounds[Scenario::TurnEnded] = tone;
+                    if let Some(preset) = prefs.tone(
+                        Scenario::TurnEnded,
+                        window.is_window_active() || cx.active_window().is_some(),
+                    ) {
+                        self.play_notification_tone(Scenario::TurnEnded, preset, cx);
+                    }
+                }
+                return;
+            }
+            _ if cfg!(windows) => return,
+            _ => {}
+        }
         let ok = match data["op"].as_str() {
             Some("register") => data["accelerator"].as_str().is_some_and(|combo| {
                 combo.len() <= 96
@@ -72,6 +107,16 @@ impl Workbench {
             _ => false,
         };
         self.plugin_desktop_event(key, if ok { "ready" } else { "failed" }, cx);
+    }
+
+    pub(crate) fn preview_plugin_notice_sound(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        self.stop_sound_preview(cx);
+        if preset != Preset::None
+            && self.live_settings.plugin_notice_support
+            && !self.is_remote_workspace()
+        {
+            self.play_test_tone(Scenario::TurnEnded, preset, cx);
+        }
     }
 
     pub(crate) fn handle_plugin_notice(

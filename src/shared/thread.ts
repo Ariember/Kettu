@@ -1,9 +1,27 @@
 // Kettu's own session and thread model, shared by the agent host and the renderer.
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
+import {
+  booleanConfigValue,
+  isConfigValue,
+  type ConfigOption,
+  type PendingConfig,
+  type PendingConfigWait,
+} from './config-option'
+export {
+  booleanConfigValue,
+  isConfigValue,
+  type ConfigOption,
+  type PendingConfig,
+  type PendingConfigWait,
+}
+import { isValidUserRefAndQuickReply, type UserQuickReply } from './quick-reply'
+import { isAtLimitTakeoverDetails, type AtLimitTakeoverDetails } from './at-limit'
 import { isBotToolReceipt, type BotToolReceipt } from './bot-tools'
 import { isAgentId, type AgentId } from './agents'
+import type { CommentBatchMessage } from './artifact-comments'
 import type { PublishThemeCheckSummary } from './market-inspect'
+import type { BackgroundTaskSchedule } from './scheduled-tasks'
 import { AGENT_INBOX_LIMITS, isAgentInboxKind, type AgentInboxKind } from './agent-inbox'
 import {
   normalizeBotAvatar,
@@ -35,6 +53,7 @@ import {
   type BotTurnAccess,
 } from './bot-channel-roles'
 import { isBotReplyFile, type BotReplyFile } from './bot-reply-files'
+import { isToolDrawing, type ToolDrawing } from './drawing'
 import {
   isExternalSubtask,
   parseFromExternalJob,
@@ -43,6 +62,7 @@ import {
   type FromExternalJob,
 } from './external-bots'
 import { parseFromChannel, type FromChannel } from './from-channel'
+import type { QueuedComments } from './queued-comments'
 import type { Platform } from './platform'
 import type { PluginItemRef } from './plugin-item-ref'
 import {
@@ -75,6 +95,7 @@ import {
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
 
 export { FROM_CHANNEL_QUOTE_CHARS, parseFromChannel, type FromChannel } from './from-channel'
+export { isQueuedComments, QUEUED_COMMENTS_TEXT, type QueuedComments } from './queued-comments'
 export {
   isSessionFailureReason,
   SESSION_FAILURE_REASONS,
@@ -100,7 +121,7 @@ import type {
   ComputerSetupOutcome,
   ComputerSetupStep,
 } from './computer-use'
-import { isComputerSetupStep } from './computer-use'
+import { isComputerAppEntryFields, isComputerSetupStep } from './computer-use'
 import {
   isFileAccessCopiedFile,
   isFileAccessMode,
@@ -403,6 +424,8 @@ export interface SessionInterrupted {
   scheduled?: boolean
   /** Previous app version when interrupted by an update restart. */
   fromVersion?: string
+  /** With `restart`: the user restarted the agent host alone, which did not answer any more. */
+  hostOnly?: boolean
 }
 
 /** Placement of an agent extension text widget relative to the session composer. */
@@ -504,8 +527,8 @@ export interface SideChatEntry {
   images?: SideChatImage[]
   /** The agent that answers it, which is another one for a session whose route is `none`. */
   agentId: AgentId
-  /** Optional model override requested for this side question. */
-  model?: string | null
+  model?: string | null // Optional model override requested for this side question.
+  answeredModel?: string | null // Model that answered this side question, recorded on completion.
   /** Optional reasoning effort override requested for this side question. */
   effort?: string | null
   /** Optional fast-mode override requested for this side question. */
@@ -544,23 +567,7 @@ export interface SideChatSaw {
   fellBackFrom: 'claude' | 'codex' | 'fork' | null
 }
 
-/** Optional schedule or monitor metadata for timers, recurring crons, and timeout-watched commands. */
-export interface BackgroundTaskSchedule {
-  /** One-shot countdown timer, recurring cron job, or timeout-monitored command. */
-  mode: 'timer' | 'cron' | 'timeout'
-  /** When a one-shot timer or next timeout check is due, in ms since epoch. */
-  fireAt?: number
-  /** Configured duration or notification timeout in seconds. */
-  durationSeconds?: number
-  /** Standard 5-field cron expression for recurring jobs. */
-  cron?: string
-  /** Early-cancel condition for one-shot timers (`never`, `any`, or sender id). */
-  condition?: string
-  /** Whether the task is a daemon that outlives its turn. */
-  daemon?: boolean
-  /** Maximum number of triggers for a bounded recurring job. */
-  maxIterations?: number
-}
+export type { BackgroundTaskSchedule }
 
 /** 后台任务在看板上的停止能力分级。 */
 export type BackgroundTaskStopCapability = 'native' | 'process_tree' | 'ask_agent' | 'none'
@@ -677,6 +684,8 @@ export interface QueuedPrompt {
   kettu?: true
   /** Set for a message built from comments on passages, for its row in the queue. */
   comments?: QueuedComments
+  /** Set for a message built from an artifact comment batch, binding it to the batch & card UI. */
+  commentBatch?: CommentBatchMessage
   /** Set for a message the owner sent from a Bot's chat channel. */
   channel?: FromChannel
   /**
@@ -694,28 +703,6 @@ export interface QueuedPrompt {
    * Continuing the session sends it instead of asking the agent to go on.
    */
   unsentEntry?: string
-}
-
-/** How a message of comments reads in the queue: how many, and the text or else the first one. */
-export interface QueuedComments {
-  count: number
-  text: string
-}
-
-/** The most characters of a queued message's comment summary. */
-export const QUEUED_COMMENTS_TEXT = 500
-
-export function isQueuedComments(value: unknown): value is QueuedComments {
-  if (typeof value !== 'object' || value === null) return false
-  const { count, text } = value as Record<string, unknown>
-  return (
-    typeof count === 'number' &&
-    Number.isSafeInteger(count) &&
-    count > 0 &&
-    typeof text === 'string' &&
-    text.length > 0 &&
-    text.length <= QUEUED_COMMENTS_TEXT
-  )
 }
 
 /** Kettu's report of a turn a started child session ended for its starter. */
@@ -1231,64 +1218,6 @@ export interface SubagentInfo {
   swarmMember?: SwarmMemberInfo | null
 }
 
-/** 挂起的配置切换正在等待什么结束，或已在重启切换中。 */
-export type PendingConfigWait = 'turn' | 'background' | 'restarting'
-
-/** 配置选项计划切换到的目标值（仅内存态，不持久化）。 */
-export interface PendingConfig {
-  value: string
-  wait: PendingConfigWait
-}
-
-export interface ConfigOption {
-  id: string
-  name: string
-  description?: string
-  category: 'mode' | 'model' | 'model_config' | 'thought_level' | 'other'
-  type: 'select' | 'boolean'
-  value: string | boolean
-  choices?: {
-    value: string
-    name: string
-    description?: string
-    group?: string
-    /** An earlier version the agent still offers, which menus fold under More models. */
-    older?: true
-    /** Part of the agent's primary model scope (such as Pi's enabledModels), kept ahead of other models. */
-    featured?: true
-    /** The value of the choice this one is shown as, the same model under another name. */
-    shownAs?: string
-    /** The model id the choice stands for, as Claude Code's settings key models. */
-    modelId?: string
-    /** Upstream canonical vendor/model id (e.g. `xiaomi/mimo-v2.6-flash`) when reported. */
-    canonicalId?: string
-    /** Upstream model family id (e.g. `mimo-flash-free`) when reported. */
-    family?: string
-  }[]
-  idleOnly?: boolean // can change only while no turn runs
-  /** A boolean's inherited value; null until the agent has resolved its settings. */
-  defaultValue?: boolean | null
-  /** Show the option's name beside the model while it is enabled. */
-  indicator?: boolean
-  /** 目标切换已预约但尚未生效（例如需等当前回合或后台任务结束后重启进程）。 */
-  pending?: PendingConfig
-}
-
-export function booleanConfigValue(option: ConfigOption): boolean | undefined {
-  return typeof option.value === 'boolean'
-    ? option.value
-    : option.value === 'default'
-      ? (option.defaultValue ?? undefined)
-      : undefined
-}
-
-export function isConfigValue(option: ConfigOption, value: string | boolean): boolean {
-  if (option.type === 'boolean') {
-    return typeof value === 'boolean' || (value === 'default' && 'defaultValue' in option)
-  }
-  return typeof value === 'string' && !!option.choices?.some((choice) => choice.value === value)
-}
-
 /** The most of a command or a file name that counts as one line, in the cells `textWidth` counts. */
 export const ONE_LINE_CELLS = 60
 
@@ -1397,7 +1326,7 @@ export interface CommandRun {
 }
 
 /** What set a compaction off; clients take one they do not know as none. */
-export type CompactionTrigger = 'idle' | 'user'
+export type CompactionTrigger = 'idle' | 'threshold' | 'user'
 
 export type ThreadEntry =
   // `at`: when the message was sent or began, for live messages only; a replay carries no times.
@@ -1433,13 +1362,18 @@ export type ThreadEntry =
       agentRef?: string
       /** What plugins attached to the message before it went to the agent; the text stays as written. */
       attached?: PluginAttached[]
+      /** For a side chat's message: up to when it read the main chat, and the turns new since. */
+      read?: { at: number; turns?: number }
       /** Plugins changed the text before it went to the agent; `content` is what they made of it. */
       rewritten?: PluginRewritten
+      /** Structured metadata for a message that handed over an artifact comment batch. */
+      commentBatch?: CommentBatchMessage
       /**
        * Set for a message only shown to the user, which never went to the agent, such as a Bot's
        * report while reports are paused: the agent's replay never sends it, so the host keeps it.
        */
       shown?: true
+      quickReply?: UserQuickReply | null
     }
   | {
       kind: 'agent'
@@ -1507,8 +1441,9 @@ export type ThreadEntry =
       status: 'in_progress' | 'completed' | 'failed' | 'cancelled'
       summary: string
       /**
-       * What set it off: Kettu while the session was idle, or the user's own command. Absent when
-       * neither is known, as in older threads and for one the agent ran on its own.
+       * What set it off: Kettu while the session was idle (`idle`), Kettu after a turn reached the
+       * configured context threshold (`threshold`), or the user's own command (`user`). Absent when
+       * none is known, as in older threads and for one the agent ran on its own.
        */
       trigger?: CompactionTrigger
     }
@@ -1630,6 +1565,8 @@ export interface TakeoverEntry {
   clearedRoleTitle?: string
   /** The model provider it runs on, null once it left one for its own sign-in; absent without one. */
   provider?: string | null
+  /** Structured details for an automatic quota-limit takeover. */
+  atLimit?: AtLimitTakeoverDetails
   after: string | null
 }
 
@@ -1875,6 +1812,8 @@ export interface ComputerAppEntry {
   /** The app's identity, which an Always allow is kept under, and its name. */
   appId: string
   appName: string
+  /** Full executable path reported by the driver (shown on Windows/Linux to distinguish apps). */
+  appPath?: string
   decision: ComputerAppAnswer | null
   /** Set when a paired device gave the answer; the host's own windows give none. */
   device?: FromDevice
@@ -2099,6 +2038,8 @@ export interface MarketPublishEntry {
   visibility: ListingVisibility
   /** The agent's notes for the version; once answered, the ones the user sent. */
   notes: string | null
+  /** Ids of the listing's feedback the agent says this version settles. */
+  fixes?: string[]
   adds: PublishAdds[]
   /** What the install runs: commands and servers' command lines or URLs. */
   runs: string[]
@@ -2119,6 +2060,8 @@ export interface MarketPublishEntry {
   publisher: { suggested: string; set?: true } | null
   /** A workflow's flowchart, as its `workflow.yaml` reads; absent for the other kinds. */
   workflow?: Workflow
+  /** Minimum Kettu version required to read/run this version (e.g. `0.1.109`), when higher than baseline. */
+  minKettuVersion?: string
   /**
    * A Kettu plugin's script, if it has one, with the permissions it declares, and what an install
    * would leave out of the package; absent for the other kinds.
@@ -3022,7 +2965,8 @@ export interface ToolEntry {
     | {
         optionId: string
         kind: PermissionKind
-        by?: 'routine' | 'task' | 'bot'
+        // side: refused since the side chat it is in may change nothing
+        by?: 'routine' | 'task' | 'bot' | 'side'
         device?: FromDevice
         // A plugin relayed the answer, which the user gave where `from` says
         relayed?: { plugin: string; from: string | null }
@@ -3059,6 +3003,10 @@ export interface ToolEntry {
   autoReview?: ToolAutoReview
   /** The assistant of an external Bot set this going beside the conversation. */
   subtask?: ExternalSubtask
+  /** The picture this call makes, as the host follows it; absent for any other call. */
+  drawing?: ToolDrawing
+  /** The entry of the call whose picture this one only waited for, which shows it in its place. */
+  drawingOf?: string
 }
 
 /** Structured trigger reported by an agent's automatic permission review (e.g. agy 1.5.25+). */
@@ -3122,6 +3070,10 @@ export type ToolContent =
       oldLineCount?: number
       /** 归一化前修改后文件的总行数（可选）。 */
       newLineCount?: number
+      /** True when `oldText` is null because prior existence/content was unknown (never delete on undo). */
+      beforeUnknown?: true
+      /** Pre-change line-ending map (`'crlf'` or RLE `(?:[1-9]\d*[cl])+`) when normalized from CRLF/mixed. */
+      oldEol?: string
     }
   | { type: 'ref'; ref: ContentRef }
 
@@ -3738,15 +3690,6 @@ export function failedTurnRetryContent(
  * 判断指定错误提示卡是否为当前应挂载「限额自动继续 / 不会自动继续」状态行的最新失败卡：
  * 仅在会话空闲（`ready` / `closed`）且该条目为线程中最后一条错误提示卡时返回 `true`。
  */
-export function isLatestLimitContinueNotice(
-  state: ThreadState | null | undefined,
-  entryId: string,
-): boolean {
-  if (!state) return false
-  if (state.session.status !== 'ready' && state.session.status !== 'closed') return false
-  return latestErrorNotice(state)?.id === entryId
-}
-
 /** Whether `entry` represents real agent output or work (excluding empty streaming placeholders). */
 export function isAgentOutputEntry(entry: ThreadEntry): boolean {
   switch (entry.kind) {
@@ -4378,6 +4321,18 @@ export function isToolContent(value: unknown): value is ToolContent {
       }
       if (value.atStart !== undefined && typeof value.atStart !== 'boolean') return false
       if (value.atEnd !== undefined && typeof value.atEnd !== 'boolean') return false
+      if (
+        value.beforeUnknown !== undefined &&
+        (value.beforeUnknown !== true || value.oldText !== null)
+      )
+        return false
+      if (
+        value.oldEol !== undefined &&
+        (value.oldText === null ||
+          typeof value.oldEol !== 'string' ||
+          !/^(?:crlf|(?:[1-9]\d*[cl])+)$/.test(value.oldEol))
+      )
+        return false
 
       const hasInlineRange = value.oldStart !== undefined || value.newStart !== undefined
       const hasInlineBoundary = value.atStart !== undefined || value.atEnd !== undefined
@@ -4519,7 +4474,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
     case 'user':
       return (
         isListOf(value.content, isUserContent) &&
-        (value.agentRef === undefined || typeof value.agentRef === 'string') &&
+        isValidUserRefAndQuickReply(value) &&
         (value.attached === undefined || isListOf(value.attached, isPluginAttached)) &&
         (value.rewritten === undefined || isPluginRewritten(value.rewritten)) &&
         (value.channel === undefined || parseFromChannel(value.channel) !== undefined)
@@ -4545,6 +4500,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.undone === undefined || typeof value.undone === 'boolean') &&
         (value.subtask === undefined || isExternalSubtask(value.subtask)) &&
         (value.autoReview === undefined || isToolAutoReview(value.autoReview)) &&
+        (value.drawing === undefined || isToolDrawing(value.drawing)) &&
+        (value.drawingOf === undefined || typeof value.drawingOf === 'string') &&
         (value.permission == null ||
           (isRecord(value.permission) &&
             isListOf(value.permission.options, isRecord) &&
@@ -4618,6 +4575,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.summarize === undefined || typeof value.summarize === 'boolean') &&
         (value.roleTitle === undefined || typeof value.roleTitle === 'string') &&
         (value.clearedRoleTitle === undefined || typeof value.clearedRoleTitle === 'string') &&
+        (value.atLimit === undefined || isAtLimitTakeoverDetails(value.atLimit)) &&
         (value.after === null || typeof value.after === 'string')
       )
     case 'git':
@@ -4690,19 +4648,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.after === null || typeof value.after === 'string')
       )
     case 'computer_app':
-      return (
-        Number.isSafeInteger(value.requestId) &&
-        typeof value.appId === 'string' &&
-        typeof value.appName === 'string' &&
-        (value.decision === null ||
-          value.decision === 'session' ||
-          value.decision === 'always' ||
-          value.decision === 'deny' ||
-          value.decision === 'timeout') &&
-        (value.workSessionId === undefined || typeof value.workSessionId === 'string') &&
-        (value.workSessionTitle === undefined || typeof value.workSessionTitle === 'string') &&
-        (value.after === null || typeof value.after === 'string')
-      )
+      return isComputerAppEntryFields(value)
     case 'memory':
       return (
         (value.layer === 'global' || value.layer === 'project' || value.layer === 'bot') &&

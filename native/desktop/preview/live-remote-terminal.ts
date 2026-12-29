@@ -653,8 +653,39 @@ export class RemoteTerminalService {
         const rawInfo = event.info
         if (!isRecord(rawInfo) || typeof rawInfo.id !== 'string') return
         const tab = this.tabs.get(rawInfo.id)
-        if (!tab) return
         const info = normalizeRemoteInfo(rawInfo)
+        if (!tab) {
+          // A newly created terminal must pass the same scoped list and attach checks as
+          // existing tabs. The broadcast supplies no path or permission to the desktop.
+          if (
+            !info?.sessionId ||
+            !isUserOwnedTab(info) ||
+            this.ctx.sessionDirectory?.get(info.sessionId)?.origin !== 'bot_main'
+          ) {
+            return
+          }
+          for (const binding of this.bindings.values()) {
+            if (
+              binding.session !== info.sessionId ||
+              !matchesScope(
+                info,
+                binding.workspace,
+                binding.session,
+                pathPlatformOf(binding.workspace),
+                binding.allowedRoots,
+              ) ||
+              !this.matchesWorkspace(binding.id, binding.workspace)
+            ) {
+              continue
+            }
+            this.ctx.emit(binding.id, {
+              action: 'botTerminalRefresh',
+              project: binding.workspace,
+              session: binding.session,
+            })
+          }
+          return
+        }
         if (
           !info ||
           !matchesScope(

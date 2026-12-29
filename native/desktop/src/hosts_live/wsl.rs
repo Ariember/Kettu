@@ -682,7 +682,7 @@ impl Workbench {
                                         cx,
                                         move |this, window, cx| {
                                             this.close_add_computer(window, cx);
-                                            this.settings.open_section(SectionId::Remote);
+                                            this.settings.open_section(SectionId::Hosts);
                                             this.settings.subpage =
                                                 Some(SubPage::HostDetail(added_id.clone()));
                                             this.ensure_remote_devices_loaded(&added_id, cx);

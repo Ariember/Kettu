@@ -104,7 +104,8 @@ struct Entry {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     appear: Instant,
     born: Instant,
-    end: Instant,
+    // A manually dismissed event has no deadline or progress line.
+    end: Option<Instant>,
 }
 
 struct Leaving {
@@ -217,7 +218,7 @@ impl Stack {
         if self.paused.is_some() {
             return;
         }
-        let Some(end) = self.entries.iter().map(|e| e.end).min() else {
+        let Some(end) = self.entries.iter().filter_map(|e| e.end).min() else {
             return;
         };
         let wait = cx
@@ -254,7 +255,7 @@ impl Workbench {
     pub(crate) fn show_toast(
         &mut self,
         source: Source,
-        duration: Duration,
+        duration: impl Into<Option<Duration>>,
         cx: &mut Context<Self>,
     ) {
         let stack = &mut self.toasts;
@@ -272,7 +273,7 @@ impl Workbench {
             bounds: Rc::default(),
             appear: cx.background_executor().now(),
             born,
-            end: born + duration,
+            end: duration.into().map(|duration| born + duration),
         });
         stack.leaving = None;
         stack.schedule(cx);
@@ -315,7 +316,7 @@ impl Workbench {
     fn expire_toasts(&mut self, cx: &mut Context<Self>) {
         let now = self.toasts.now(cx);
         for index in (0..self.toasts.entries.len()).rev() {
-            if self.toasts.entries[index].end <= now {
+            if self.toasts.entries[index].end.is_some_and(|end| end <= now) {
                 self.remove_toast(index, cx);
             }
         }
@@ -383,7 +384,9 @@ impl Workbench {
             .as_ref()
             .and_then(WeakFocusHandle::upgrade);
         if let Some(action) = action
-            && self.toasts.entries[index].end > self.toasts.now(cx)
+            && self.toasts.entries[index]
+                .end
+                .is_none_or(|end| end > self.toasts.now(cx))
         {
             if let Activation::UndoTask(serial) = action
                 && !self.undo_archived_task(*serial, cx)
@@ -498,6 +501,23 @@ impl Workbench {
         if self.toasts.entries.is_empty() && self.toasts.leaving.is_none() {
             return None;
         }
+        if let Some((index, serial)) =
+            self.toasts
+                .entries
+                .iter()
+                .enumerate()
+                .find_map(|(index, e)| {
+                    if let Source::Event(serial) = e.source {
+                        Some((index, serial))
+                    } else {
+                        None
+                    }
+                })
+            && !self.prune_foreground_notice(serial)
+        {
+            self.toasts.entries.remove(index);
+            self.toasts.schedule(cx);
+        }
         // Confirmation surfaces never expose actions on the workspace behind them.
         let mut visible = self
             .toasts
@@ -600,7 +620,10 @@ impl Workbench {
                     }
                     (point(px(0.), px(offset)), alpha)
                 };
-            if !t.reduce_motion && self.toasts.paused.is_none() && entry.end > self.toasts.now(cx) {
+            if !t.reduce_motion
+                && self.toasts.paused.is_none()
+                && entry.end.is_some_and(|end| end > self.toasts.now(cx))
+            {
                 self.toasts.request_frame(window, cx);
             }
             let card = self.toast_body(entry, card, max_width, blocked, cx);
@@ -769,28 +792,35 @@ impl Workbench {
                 cx.stop_propagation();
                 app.close_toast(serial, None, window, cx);
             }));
-        let remaining = entry
-            .end
-            .saturating_duration_since(self.toasts.now(cx))
-            .as_secs_f32();
-        let duration = (entry.end - entry.born).as_secs_f32();
         body.child(button)
-            .when(!t.reduce_motion, |d| {
-                d.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |mut bounds, _, window, _| {
-                            bounds.size.width *= remaining / duration;
-                            window.paint_quad(fill(bounds, t.c("toast-foreground").opacity(0.18)));
-                        },
+            .when_some(
+                entry
+                    .end
+                    .filter(|end| !t.reduce_motion && *end > entry.born),
+                |d, end| {
+                    let remaining = end
+                        .saturating_duration_since(self.toasts.now(cx))
+                        .as_secs_f32();
+                    let duration = (end - entry.born).as_secs_f32();
+                    d.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |mut bounds, _, window, _| {
+                                bounds.size.width *= remaining / duration;
+                                window.paint_quad(fill(
+                                    bounds,
+                                    t.c("toast-foreground").opacity(0.18),
+                                ));
+                            },
+                        )
+                        .absolute()
+                        .bottom_0()
+                        .left(px(14.))
+                        .right(px(14.))
+                        .h(px(1.)),
                     )
-                    .absolute()
-                    .bottom_0()
-                    .left(px(14.))
-                    .right(px(14.))
-                    .h(px(1.)),
-                )
-            })
+                },
+            )
             .into_any_element()
     }
 }

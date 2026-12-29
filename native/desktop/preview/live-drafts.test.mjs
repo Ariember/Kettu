@@ -163,6 +163,21 @@ export async function verifyLiveDrafts({
       stash: ['Stashed note 1', 'Stashed note 2'],
     })
 
+    await restarted.handle(0, 801, {
+      action: 'save',
+      draft: 'Use [@Local]',
+      stash: ['Keep [@Server]'],
+      computerBindings: { '[@Local]': null, '[@Server]': 'host-1', '[@Gone]': 'host-2' },
+    })
+    assert.deepEqual((await restarted.handle(0, 802, { action: 'load' })).computerBindings, {
+      '[@Local]': null,
+      '[@Server]': 'host-1',
+    })
+    await restarted.handle(0, 803, { action: 'clearDraft' })
+    assert.deepEqual((await restarted.handle(0, 804, { action: 'load' })).computerBindings, {
+      '[@Server]': 'host-1',
+    })
+
     // 3. Partial save + anti-resurrection: sensitive draft clears old draft, saves safe stash, never writes secret.
     await restarted.handle(0, 9, {
       action: 'save',

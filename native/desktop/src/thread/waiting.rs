@@ -100,11 +100,26 @@ impl Workbench {
         if !(reject || confirm || matches_binding(stroke, "Enter"))
             || !self.sessions[id].waiting
             || !self.composer.editor_focused(window, cx)
-            || self.composer.has_pending_input(cx)
+            || self.composer.is_composing(cx)
             || crate::keys::is_ime_preedit(stroke)
         {
             return false;
         }
+        if self.composer.has_pending_input(cx) {
+            return reject;
+        }
+        self.press_waiting_card(event, window, cx)
+    }
+
+    pub(crate) fn press_waiting_card(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = self.active;
+        let reject = matches_binding(&event.keystroke, "Esc");
+        let confirm = matches_binding(&event.keystroke, "Mod+Enter");
         if event.is_held {
             return true;
         }

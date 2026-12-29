@@ -41,6 +41,25 @@
     "done": "已完成 {{done}} 项",
     "failed": "{{failed}} 项失败"
   },
+  "drawing": {
+    "make": "生成图片",
+    "making": "正在生成图片",
+    "made_other": "生成了 {{count}} 张图片",
+    "makingMany_other": "正在生成 {{count}} 张图片",
+    "ready_other": "已画好 {{count}} 张",
+    "failedCount_other": "{{count}} 张没画出来",
+    "failed": "没画出来",
+    "allFailed": "都没画出来",
+    "reason": {
+      "connection": "连接断开了",
+      "timeout": "等太久没有回应",
+      "refused": "提示词没通过内容检查"
+    },
+    "showMore_other": "再看 {{count}} 张",
+    "viewError": "查看报错",
+    "own": "{{agent}} 自带",
+    "size": "{{width}} × {{height}}"
+  },
   "turnCollapse": {
     "messages_other": "{{count}} 条消息"
   },
@@ -58,8 +77,12 @@
     "lineUnnamed": "后台还有任务在运行",
     "lineUnnamedReports": "后台还有任务在运行 · 跑完会接着汇报",
     "dockRunning": "{{work}}运行中",
+    "dockScheduled_other": "已安排 {{count}} 个定时任务",
     "dockUnnamed": "后台任务运行中",
     "reportsBack": "完成后会自动汇报",
+    "nextAt": "下次 {{time}}",
+    "nextIn": "{{left}} 后触发",
+    "waitingForTime": "等待到点触发",
     "summaryUnnamed": "后台任务",
     "subagents_other": "{{count}} 个子智能体",
     "commands_other": "{{count}} 条命令",
@@ -71,6 +94,7 @@
     "listSeparator": "、",
     "both": "{{subagents}}和 {{commands}}",
     "openBoard": "查看看板",
+    "openTasks": "查看任务",
     "openInBoard": "在看板中查看 {{title}}",
     "longest": "最久",
     "longRunning": "已运行较久",
@@ -125,7 +149,7 @@
     "create_artifact_from_type": "按类型创建产物",
     "read_comments": "读取评论",
     "reply_comment": "回复评论",
-    "resolve_comment": "解决评论",
+    "resolve_comment": "标为已修改",
     "read_artifact_data": "读取产物数据",
     "write_artifact_data": "写入产物数据",
     "list_targets": "列出可用电脑和项目",
@@ -142,7 +166,8 @@
     "switch_session_agent": "切换会话智能体",
     "stop_session": "停止会话",
     "request_decision": "请你选方案",
-    "post_inbox": "发送总览评审",
+    "post_inbox": "发送到收件箱",
+    "save_card": "做卡片",
     "request_file_access": "请求文件访问权限",
     "set_plan": "更新计划",
     "report_problem": "起草问题报告",
@@ -958,10 +983,10 @@
     },
     "decisionUndo": "撤回了上一次选择",
     "inboxAnswer": {
-      "withLabel": "来自总览的回复：{{label}}",
-      "withLabelAndNote": "来自总览的回复：{{label}} — {{note}}",
-      "withNote": "来自总览的回复：{{note}}",
-      "bare": "来自总览的回复"
+      "withLabel": "来自收件箱的回复：{{label}}",
+      "withLabelAndNote": "来自收件箱的回复：{{label}} — {{note}}",
+      "withNote": "来自收件箱的回复：{{note}}",
+      "bare": "来自收件箱的回复"
     },
     "fileAccessReopened": "Kettu 已获得完全磁盘访问权限并重新打开 · 接着刚才的任务",
     "fileAccessAllowed": "已允许读取 {{label}}，接着刚才的任务"
@@ -1012,6 +1037,10 @@
     "inProgressIdle": "正在空闲时自动压缩上下文…",
     "failedIdle": "空闲时自动压缩上下文失败",
     "cancelledIdle": "已取消空闲时的自动压缩",
+    "completedThreshold": "上下文已达阈值，已自动压缩",
+    "inProgressThreshold": "上下文已达阈值，正在自动压缩…",
+    "failedThreshold": "上下文已达阈值，自动压缩失败",
+    "cancelledThreshold": "已取消达阈值自动压缩",
     "completedByUser": "已按你的要求压缩上下文",
     "failed": "无法压缩上下文",
     "cancelled": "已取消压缩",
@@ -1044,31 +1073,97 @@
   },
   "planChip": {
     "label": "计划：第 {{step}} 步，共 {{total}} 步，{{content}}",
+    "labelWaiting": "计划：第 {{step}} 步，共 {{total}} 步，{{content}}，等你回答",
     "labelDone": "计划：{{total}} 步都已完成",
     "title": "任务进度",
-    "updated": "{{ago}}更新",
     "count": "{{step}}/{{total}}",
+    "meterLabel": "已完成 {{done}}/{{total}} 步",
+    "waiting": "等你回答",
+    "stopped": "已停下",
+    "stoppedAgo": "{{ago}}停下",
+    "soFar": "已用 {{time}}",
+    "took": "用了 {{time}}",
+    "subsessionsWaiting_other": "{{count}} 个等你确认",
+    "subsessionsFailed_other": "{{count}} 个出错",
+    "earlySteps": "前 {{count}} 步",
+    "moreSubsessions": "还有 {{count}} 个",
+    "lessSubsessions": "收起",
     "openSubagent": "跳转到子会话 {{title}}",
+    "stepStatusOnly": "，{{status}}",
+    "stepStatusBeforeTime": "，{{status}}，",
+    "stepStatus": {
+      "done": "已完成",
+      "running": "进行中",
+      "waiting": "等你回答",
+      "ended": "已停下",
+      "pending": "待开始"
+    },
     "subagentStatus": {
       "running": "运行中",
-      "waiting": "待审批",
+      "waiting": "等你确认",
       "background": "后台运行",
-      "failed": "失败",
+      "failed": "出错",
       "done": "已完成"
-    },
-    "trail": {
-      "running": "进行中",
-      "waiting": "待审批",
-      "failed": "失败",
-      "done": "已完成",
-      "pending": "待开始",
-      "empty": "还没有步骤",
-      "untitled": "未命名步骤",
-      "earlier": "条更早",
-      "more": "条更多",
-      "fewer": "收起",
-      "count": "已完成 {done}/{total} 步"
     }
+  },
+  "goalChip": {
+    "title": "目标",
+    "chipLabel": "目标（{{status}}）：{{objective}}",
+    "activeTurns": "进行中 · {{count}} 轮",
+    "objective": "目标内容",
+    "criteria": "完成条件",
+    "criteriaProgress": "条件进度",
+    "criteriaCount": "{{done}}/{{total}}",
+    "criteriaMeterLabel": "已完成 {{done}}/{{total}} 条目标条件",
+    "turnsSummary_other": "已续跑 {{count}} 轮",
+    "status": {
+      "active": "进行中",
+      "paused": "已暂停",
+      "blocked": "已阻塞",
+      "complete": "已完成"
+    },
+    "fact": {
+      "autoContinuing": "自动续跑中",
+      "inherited": "继承自旧会话",
+      "completed": "目标达成",
+      "overBudget": "已达预算上限"
+    },
+    "actor": {
+      "user": "由用户操作",
+      "model": "由智能体更新",
+      "runtime": "由运行时触发",
+      "system": "由系统触发"
+    },
+    "budget": {
+      "tokensTitle": "Token 预算",
+      "tokensLabel": "Token 预算：已用 {{used}} / {{limit}}（{{percent}}%）",
+      "turnsTitle": "轮次预算",
+      "turnsLabel": "轮次预算：已用 {{used}} / {{limit}}（{{percent}}%）",
+      "timeTitle": "时长预算",
+      "timeLabel": "时长预算：已用 {{used}} / {{limit}}（{{percent}}%）",
+      "none": "未设预算上限"
+    },
+    "metrics": {
+      "turns": "续跑轮次",
+      "tokens": "已用 Token",
+      "elapsed": "已用时长"
+    },
+    "actions": {
+      "pause": "暂停目标",
+      "resume": "恢复目标",
+      "cancel": "取消目标",
+      "clear": "清除目标"
+    }
+  },
+  "goalBar": {
+    "gapTitle": "目标进行中 · 即将自动续跑下一轮",
+    "gapMetrics": "{{turns}} 轮 · {{tokens}} token · {{elapsed}}",
+    "pause": "暂停目标",
+    "cancel": "取消",
+    "inheritedTitle": "继承的目标已暂停",
+    "inheritedHint": "来自旧会话 · 确认恢复前不会自动续跑",
+    "resume": "恢复目标",
+    "clear": "清除目标"
   },
   "userActions": {
     "steered": "已插入当前对话",
@@ -1077,6 +1172,12 @@
     "edit": "从这里重新编辑",
     "editSteered": "插进去的话不能单独改，请改这一轮开头那条",
     "editShort": "重新编辑"
+  },
+  "quickReply": {
+    "label": "快速回复",
+    "waitingMain": "下一步由主任务处理",
+    "replying": "正在快速回复…",
+    "interruptNow": "现在就打断"
   },
   "editFrom": {
     "title": "从这里重新编辑？",
@@ -1136,6 +1237,7 @@
     "undone": "已撤销",
     "alreadyUndone": "这一轮的文件改动已撤销",
     "undoBusy": "会话运行中，结束后可撤销",
+    "undoPartiallyCommitted": "本轮部分文件已提交或已回滚，无法整轮撤销",
     "review": "查看对比",
     "reviewRepo": "查看 {{repo}} 的对比",
     "commit": "提交并创建 PR",
@@ -1243,7 +1345,8 @@
       "symlink_not_allowed": "不允许通过符号链接撤销或删除文件。",
       "directory_in_way": "目标路径当前是一个目录。",
       "too_large": "文件过大，无法安全核对。",
-      "unsupported_operation": "暂不支持自动撤销此类文件操作。"
+      "unsupported_operation": "暂不支持自动撤销此类文件操作。",
+      "already_committed": "该文件已在 Git 中提交或回滚，当前没有未提交的改动。"
     }
   },
   "queue": {
@@ -1264,7 +1367,11 @@
     "removedWithAttachments_other": "含 {{count}} 个附件 · {{seconds}} 秒内撤销可原位恢复",
     "undo": "撤销",
     "comments_other": "{{count}} 条评论 · {{text}}",
+    "artifactComments_other": "{{count}} 条评论 · {{title}}",
     "count_other": "{{count}} 条排队"
+  },
+  "commentBatch": {
+    "count_other": "{{count}} 条评论"
   },
   "interSessionQueue": {
     "label": "等待执行的任务：{{count}} 项",
@@ -1310,6 +1417,7 @@
     "couldntStart": "无法启动 {{agent}}"
   },
   "newSession": {
+    "glow": { "label": "背景动效", "off": "关闭背景动效", "on": "打开背景动效" },
     "title": "新建会话",
     "subSessionTitle": "新建子会话",
     "subSessionProject": "子会话在父会话的项目中工作",
@@ -1367,6 +1475,8 @@
     "branchHint": "会话从这个分支开始",
     "commitHint": "会话从这个提交开始",
     "missingLine": "这个项目的文件夹不见了，请换一个项目。",
+    "recheck": "重新检测",
+    "rechecking": "检测中…",
     "chooseProjectFirst": "先选择项目",
     "chooseAgentFirst": "先选择智能体",
     "noAgent": "没有可用的智能体，先添加或启用一个再开始。",
@@ -1786,11 +1896,55 @@
     "roleClearedCarried_other": "{{agent}} 退出角色「{{role}}」· 带上前面 {{count}} 轮",
     "omitted_other": "带过去的内容。还有 {{count}} 轮没带，它能用读历史的工具取回。",
     "whole": "带过去的内容。",
-    "summarize": "已要求它先总结前面的对话再接着做"
+    "summarize": "已要求它先总结前面的对话再接着做",
+    "atLimit": {
+      "headline": "{{agent}}接着跑",
+      "why": {
+        "limit": "{{agent}}额度用完",
+        "disabled": "{{agent}}已停用",
+        "revoked": "{{agent}}登录已失效"
+      },
+      "changeSame": "模型和强度不变",
+      "changeEffort": "强度改为{{effort}}",
+      "changeModel": "模型换成 {{model}}",
+      "changeModelEffort": "模型换成 {{model}} · {{effort}}",
+      "turns_other": "带上前面 {{count}} 轮",
+      "unchanged": "{{value}}，不变",
+      "changed": "{{from}} 换成 {{to}}",
+      "skipItem": "{{agent}}（{{reason}}）",
+      "skip": {
+        "exhausted": "额度用完",
+        "exhaustedResets": "额度用完，{{time}} 刷新",
+        "signed_out": "没登录",
+        "disabled": "已停用",
+        "missing": "已移除",
+        "unavailable": "暂时不可用",
+        "model_unavailable": "没有该模型",
+        "tried": "本轮已试过"
+      },
+      "fields": {
+        "time": "时间",
+        "model": "模型",
+        "effort": "推理强度",
+        "permissions": "权限",
+        "skipped": "跳过了",
+        "carried": "带过去",
+        "notCarried": "没带过去"
+      },
+      "carriedTrimmed": "最初的要求和最近几轮，更早的它会自己查",
+      "carriedAll": "前面的全部对话",
+      "droppedSubagents_other": "正在跑的 {{count}} 个子智能体，它会根据已有改动接着做",
+      "pickOther": "改选别人"
+    }
   },
   "view": {
     "couldntOpen": "无法打开此会话",
     "hostSilent": "智能体后台进程没有响应。",
+    "sessionNotFound": "找不到此会话",
+    "sessionNotFoundOnHost": "在 {{host}} 上找不到此会话。它可能已被删除，或该电脑仍在同步中。",
+    "sessionNotFoundBody": "找不到此会话。它可能已被删除，或所属电脑仍在同步中。",
+    "hostUnknownTitle": "无法确定此会话属于哪台电脑",
+    "hostUnknownBody": "为避免打开错误的会话，Kettu 不会悄悄回退到本机。请确认配对电脑已连接后重试。",
     "stopped": "{{agent}} 已停止",
     "couldNotContinue": "{{agent}} 无法继续此会话。",
     "signInToContinue": "登录 {{agent}} 以继续",
@@ -1805,7 +1959,9 @@
     "agentTurnedOff": "{{agent}} 已停用",
     "openAgent": "打开智能体",
     "botMovedComposer": "这个 Bot 已移到另一台电脑。这段对话留在这里，只能查看。",
-    "archivedComposer": "这个会话已归档，不能再发消息。",
+    "archivedComposer": "这个会话已归档。",
+    "autoArchivedLine": "总结已发到收件箱，会话已归档",
+    "archivedReplyPlaceholder": "说一句就恢复，接着干…",
     "archivedProjectComposer": "此会话所属的项目（{{project}}）已归档，不能再发消息。",
     "restore": "恢复",
     "restoreProject": "恢复项目",
@@ -1816,6 +1972,7 @@
     "interrupted": {
       "titleUpdate": "应用更新重启时已中断",
       "titleRestart": "应用重启时已中断",
+      "titleHost": "后台重启时已中断",
       "titleCrash": "Kettu 异常退出时已中断",
       "note": "确认进度后再继续执行",
       "noteWaiting": "退出前在等你确认或输入",
@@ -1841,16 +1998,12 @@
     "plannedWithLimit": "将在 {{time}} 限额重置后自动继续 · {{limit}}限额",
     "off": "不会自动继续",
     "cancel": "取消自动继续",
-    "cancelFailed": "没能取消自动继续",
-    "coldCacheTitle": "预计 {{time}} 限额重置，但不会自动继续",
-    "coldCacheTitleWithLimit": "预计 {{time}} 限额重置 · {{limit}}限额，但不会自动继续",
-    "coldCacheTitleReset": "限额已过重置时间，未自动继续",
-    "coldCacheTitleResetWithLimit": "{{limit}}限额已过重置时间，未自动继续",
-    "coldCacheTitleNoTime": "已暂停自动继续（提示词缓存将过期）",
-    "coldCacheDetail": "当前上下文约 {{tokens}} tokens，届时提示词缓存已过期，将跳过自动继续以避免高额冷缓存重写。可在重置后手动继续，或现在切换智能体、压缩上下文、开启新会话。",
-    "coldCacheDetailNoTokens": "当前上下文较大，届时提示词缓存已过期，将跳过自动继续以避免高额冷缓存重写。可在重置后手动继续，或现在切换智能体、压缩上下文、开启新会话。",
-    "coldCacheDetailReset": "当前上下文约 {{tokens}} tokens，等待期间提示词缓存已过期，已跳过自动继续以避免高额冷缓存重写。现在可手动继续，或切换智能体、压缩上下文、开启新会话。",
-    "coldCacheDetailResetNoTokens": "当前上下文较大，等待期间提示词缓存已过期，已跳过自动继续以避免高额冷缓存重写。现在可手动继续，或切换智能体、压缩上下文、开启新会话。"
+    "cancelFailed": "没能取消自动继续"
+  },
+  "remoteCompat": {
+    "hostTooOld": "那台电脑上的 Kettu 需要升级到 {{version}} 或更高版本才能使用此功能，请更新后重试。",
+    "hostTooOldNamed": "请将「{{host}}」上的 Kettu 更新到 {{version}} 或更高版本后再使用此功能。",
+    "hostTooOldNamedVersion": "「{{host}}」当前运行的是 Kettu {{currentVersion}}，暂不支持此功能。请将「{{host}}」上的 Kettu 更新到 {{version}} 或更高版本。"
   },
   "continueTurn": {
     "continue": "继续",
@@ -1873,7 +2026,21 @@
     "switchAgent": "换智能体",
     "viewUsage": "查看用量",
     "noOtherAgent": "暂无其他可切换的智能体",
-    "heldOutside": "请先在终端结束接管后再切换智能体"
+    "heldOutside": "请先在终端结束接管后再切换智能体",
+    "hold": {
+      "waitingTitle": "{{time}} 自动继续",
+      "stoppedTitle": "额度用完，已停下",
+      "waitingOwn": "{{agent}}的额度到时刷新。",
+      "waitingRetry": "到时会自动重试 {{agent}}。",
+      "waitingAllExhausted": "能换的都用完了，{{agent}}最先刷新，到时由它接着跑。",
+      "stoppedWithReset": "{{agent}}的额度 {{time}} 刷新，不会自动继续。",
+      "stoppedAfterReset": "{{agent}}的额度已刷新，不会自动继续。",
+      "stoppedUnknown": "{{agent}}的额度已用完，不会自动继续。",
+      "dontContinue": "不继续",
+      "continueAtReset": "到点继续",
+      "continueNow": "现在继续",
+      "switchAgent": "换一个智能体"
+    }
   },
   "thread": {
     "label": "对话",
@@ -1971,7 +2138,8 @@
       "copyPrompt": "复制提示词",
       "copiedPrompt": "已复制提示词",
       "filter": "筛选消息",
-      "filterCount": "{{matched}}/{{total}}",
+      "totalTurns_other": "共 {{count}} 轮",
+      "filterCount": "{{matched}} / {{total}}",
       "noMatch": "没有消息包含“{{query}}”",
       "running": "运行中",
       "loading": "加载中",
@@ -2309,7 +2477,8 @@
     },
     "exitCode": "退出码 {{code}}",
     "earlierLines_other": "前面 {{count}} 行",
-    "noOutput": "没有输出"
+    "noOutput": "没有输出",
+    "waitingForOutput": "等待输出…"
   },
   "access": {
     "action": {
@@ -2726,7 +2895,8 @@
       "agent-plugin": "插件",
       "workflow": "工作流",
       "theme": "主题",
-      "avatar-pack": "Bot 头像包"
+      "avatar-pack": "Bot 头像包",
+      "card": "卡片"
     },
     "visibility": {
       "link": "有链接的人",
@@ -2767,6 +2937,8 @@
     },
     "stepsBy": "步骤由谁做",
     "worksWith": "适用于",
+    "minKettu": "最低版本",
+    "minKettuWorkflowParallel": "Kettu {{version}} 或更新版本（设置了 limits.parallel，更旧的版本无法读取）",
     "runs": "会运行",
     "changes": "改动",
     "change": {
@@ -2872,135 +3044,82 @@
     "reviewNoticePublic": "公开发布的条目会先经过自动安全扫描与后台审核，通过后将在 Discover 市场中展示。",
     "reviewNoticePrivate": "仅自己可见的条目通过基础格式、密钥与硬性恶意检查后即直接放行给本人多机安装；后续转为公开时才会触发审核。"
   },
-  "sideChat": {
+  "side": {
     "title": "侧聊",
-    "note": {
-      "claude": "不进对话 · 不用工具",
-      "codex": "不进对话 · 只读，不问授权",
-      "fork": "不进对话 · 临时副本，用完即删",
-      "hidden": "不进对话 · 临时会话，用完即删",
-      "other": "由 {{agent}} 回答 · 临时会话"
+    "new": "新侧聊",
+    "name": "侧聊的名字",
+    "asked": "问：",
+    "deleted": "已删除「{{name}}」",
+    "sumUp": "汇总",
+    "summingUp": "正在汇总",
+    "sumUpNote": "汇总到主对话的输入框，不会自动发出",
+    "more": "更多",
+    "rename": "重命名",
+    "keep": "转为独立会话",
+    "delete": "删除",
+    "hide": "收起",
+    "waiting": "等你允许",
+    "replying": "正在回复",
+    "answered": "答好了：{{name}}",
+    "exportOld": "导出以前的侧聊…",
+    "blank": "主对话聊过的它都知道。在这里问，不打断那边。",
+    "suggest": {
+      "progress": "现在做到哪了？",
+      "files": "刚才改了哪些文件？",
+      "missed": "还有什么没考虑到？"
     },
-    "empty": {
-      "title": "问 {{agent}} 一句",
-      "claudeSees": "看得到这个会话到现在的全部对话，连正在跑的这一轮，只缺还在写的那条回复",
-      "codexSees": "看得到这个会话到现在的全部对话，连正在跑的这一轮已做完的部分",
-      "noInterrupt": "不打断它，问答也不进对话",
-      "claudeTools": "不用工具；要查文件、跑命令，请在主对话里说",
-      "codexTools": "能读文件、跑只读命令，不改东西、不问授权",
-      "claudeCost": "用这个会话的额度、和主会话共用缓存；Claude Code 不单独报侧聊的用量，用量页里没有这部分",
-      "codexCost": "用这个会话的额度、和主会话共用缓存",
-      "forkHow": "{{agent}} 把这个会话复制一份来答，Kettu 答完就删掉这份副本",
-      "forkSees": "看得到到现在的全部对话；还在跑的那个工具调用不一定带上",
-      "forkCost": "和主会话共用一部分缓存；复制要几秒",
-      "hiddenHow": "{{agent}} 没有自带的侧问，也不能复制会话，Kettu 开一个用完即删的临时会话来答",
-      "hiddenCarried": "放得下模型的窗口就带上全部对话，放不下带第一条请求和最近的几轮，并写明带了多少",
-      "hiddenCost": "和主会话不共用缓存，第一问要全价付这段对话、慢几秒，追问会便宜下来"
+    "cost": "{{agent}} 读不到主对话的缓存，第一问要重读约 {{tokens}} token，追问就不用了。",
+    "costUnknown": "{{agent}} 读不到主对话的缓存，第一问要重读整段对话，追问就不用了。",
+    "old": {
+      "title": "那台电脑上的 Kettu 要更新",
+      "body": "它现在的版本还没有这样的侧聊。"
     },
-    "pick": {
-      "title": "{{agent}} 还不能侧聊",
-      "why": "它开的临时会话现在删不干净，会留在它自己的会话历史里。可以换一个智能体来答，Kettu 带上这个会话的对话。",
-      "before": "由",
-      "after": "来答",
-      "cost": "花的是 {{agent}} 的额度；放得下就带上全部对话，放不下带第一条请求和最近的几轮。",
-      "ask": "用 {{agent}} 问",
-      "none": "这台电脑上没有能侧聊的智能体。",
-      "change": "换一个智能体来答"
+    "none": {
+      "title": "{{agent}} 不支持侧聊",
+      "body": "它的对话在它自己的服务里，Kettu 分不出来。"
     },
-    "answering": "正在回答…",
-    "stop": "停止",
-    "stopped": "已停止",
-    "retry": "重试",
-    "quote": "引用到输入框",
-    "copy": "复制",
-    "copied": "已复制",
-    "saw": {
-      "agent": "看到整段对话 · {{agent}} 自带的侧问",
-      "fork": "看到整段对话 · 临时副本",
-      "agentCompacted": "看到的是智能体现在记得的对话 · {{agent}} 自带的侧问",
-      "forkCompacted": "看到的是智能体现在记得的对话 · 临时副本",
-      "compacted_other": "智能体压缩过上下文：前 {{count}} 轮只在它的摘要里",
-      "compactedNone": "智能体压缩过上下文，之后还没有新的对话",
-      "copyAfter_other": "看到压缩之后的全部 {{count}} 轮对话 · 约 {{tokens}}k token · 临时会话",
-      "none": "会话还没有对话",
-      "copyAll_other": "看到全部 {{count}} 轮对话 · 约 {{tokens}}k token · 临时会话",
-      "copyPart_other": "看到第一条请求和最近 {{count}} 轮，共 {{total}} 轮 · 约 {{tokens}}k token · 临时会话",
-      "fellBackAgent": "{{agent}} 自带的侧问用不了，改由临时会话来答",
-      "fellBackFork": "{{agent}} 复制不了这个会话，改由临时会话来答"
+    "apart": {
+      "title": "{{agent}} 分不出侧聊",
+      "body": "可以单开一个会话来问，带上这段对话的文字。主对话不受影响。",
+      "bodyTokens": "可以单开一个会话来问，带上这段对话的文字，约 {{tokens}} token。主对话不受影响。",
+      "open": "单开会话"
     },
+    "access": {
+      "title": "侧聊",
+      "read": "只看不改",
+      "readNote": "能读文件、搜索、跑只读命令",
+      "cannotHold": "{{agent}} 不能限制成只看不改",
+      "follow": "跟随主对话",
+      "followNote": "现在：{{mode}}"
+    },
+    "placeholder": {
+      "first": "问点什么",
+      "more": "接着问",
+      "running": "排队一条 · Esc 收起"
+    },
+    "model": {
+      "label": "模型：{{model}}",
+      "same": "模型跟主对话一样，才用得上它的缓存。",
+      "keepToChange": "转为独立会话再换模型"
+    },
+    "read": "已读到主对话 {{time}}",
+    "readOn_other": "主对话多了 {{count}} 轮，已读到 {{time}}",
+    "bringBack": "放进主对话",
+    "openMark": "打开侧聊「{{name}}」",
+    "heldBack": "只看不改",
+    "held": "这段侧聊只看不改",
+    "allow": "允许修改",
+    "allowed": "现在可以改了，再说一次就行。"
+  },
+  "sideChat": {
     "step": {
       "read": "读了 {{title}}",
       "search": "搜索了 {{title}}",
       "run": "跑了 {{title}}",
       "other": "{{title}}"
     },
-    "placeholder": {
-      "first": "问一句…",
-      "more": "追问…",
-      "runningQueue": "排队一条追问…",
-      "runningSteer": "立即引导当前这一轮…"
-    },
-    "hint": {
-      "keys": "{{send}} 问 · Esc 回到对话",
-      "runningQueue": "{{queue}} 排队 · Esc 回到对话",
-      "runningSteer": "{{queue}} 排队 · {{steer}} 引导",
-      "close": "{{keys}} 聚焦侧聊，已聚焦时收起"
-    },
-    "queue": {
-      "label": "排队中的侧聊问题：{{count}} 条",
-      "header_other": "排队 {{count}} 条",
-      "headerNote": "本轮答完后依次发出",
-      "edit": "放回输入框编辑",
-      "removedToast": "已移出排队的侧聊问题"
-    },
-    "steerFallbackQueued": "当前轮次无法即时引导，已加入队列待本轮结束后发送",
-    "clear": "清空",
-    "cleared": "已清空侧聊",
-    "undo": "撤销",
-    "send": "问",
-    "quoted": "引用的段落",
-    "removeQuote": "去掉引用",
-    "quoteTooLong": "两段引用合起来超过 {{max}} 个字符，请先去掉草稿里的引用。",
-    "images": {
-      "add": "添加图片",
-      "list": "已添加的图片",
-      "remove": "移除 {{name}}",
-      "dropTitle": "松开以添加图片",
-      "dropHint": "单次最多 {{count}} 张图片",
-      "limit": "单条侧聊问题最多附带 {{max}} 张图片",
-      "onlyImages": "侧聊仅支持添加图片附件",
-      "unsupported": "{{agent}} 暂不支持在侧聊中接收图片",
-      "unsupportedHint": "{{agent}} 不支持图片输入，请移除图片后再发送。",
-      "count_other": "{{count}} 张图片"
-    },
-    "seconds": "{{n}} 秒",
-    "by": "由 {{agent}} 回答",
-    "controls": {
-      "followSession": "跟随当前会话",
-      "followSessionShort": "跟随会话",
-      "followSessionValue": "跟随会话（{{value}}）",
-      "agentDefault": "智能体默认",
-      "model": "模型",
-      "modelAria": "侧聊模型：{{value}}",
-      "modelFollowTip": "模型：{{model}}（跟随当前会话）",
-      "modelOverrideTip": "模型：{{agent}} · {{model}}",
-      "modelCrossAgentTip": "{{agent}} · {{model}}（临时会话）",
-      "moreModels": "更多模型",
-      "otherAgents": "其他智能体",
-      "otherAgentsNote": "临时会话",
-      "effort": "思考深度",
-      "effortAria": "思考深度：{{value}}",
-      "effortAuto": "默认",
-      "effortFollowTip": "思考深度：{{value}}（跟随当前会话）",
-      "effortOverrideTip": "思考深度：{{value}}",
-      "fast": "快速",
-      "fastOffBadge": "标准",
-      "fastAria": "快速模式",
-      "fastOnTip": "快速模式：已开启",
-      "fastOffTip": "快速模式：已关闭",
-      "fastFollowOnTip": "快速模式：已开启（跟随当前会话）",
-      "fastFollowOffTip": "快速模式：已关闭（跟随当前会话）"
-    }
+    "answering": "正在回答…",
+    "stopped": "已停止"
   },
   "genui": {
     "waiting": "等待确认",
@@ -3613,6 +3732,148 @@
       "running": "子任务在做",
       "success": "子任务做完了",
       "error": "子任务没做成"
+    }
+  },
+  "cards": {
+    "less": "收起",
+    "expand": "展开",
+    "same": "持平",
+    "moreRows_other": "另外 {{count}} 行",
+    "moreItems_other": "另外 {{count}} 个",
+    "copyValue": "复制{{name}}",
+    "copy": "复制",
+    "copied": "已复制",
+    "enlarge": "放大",
+    "enlarged": "放大查看",
+    "showTable": "看数据",
+    "showChart": "看图",
+    "suggested": "建议",
+    "before": "之前",
+    "after": "之后",
+    "swipe": "左右拖动对比",
+    "listSeparator": "、",
+    "passed": "没有回答",
+    "checks": {
+      "bad": "失败",
+      "warn": "要留意",
+      "ok": "通过",
+      "wait": "没跑",
+      "count_other": "{{count}} 项",
+      "more_other": "另外 {{count}} 项通过"
+    },
+    "choice": {
+      "hint": "也可以直接在下面回复你的想法",
+      "pickOne": "选一个",
+      "pickSome": "选好了",
+      "useOne": "就用「{{option}}」",
+      "useMany_other": "做这 {{count}} 件"
+    },
+    "ask": {
+      "many": "可多选",
+      "write": "写你的答案",
+      "other": "其他…",
+      "open_other": "还有 {{count}} 个没选，会由我来定",
+      "suggested": "先按我的建议选好了，可以改",
+      "submit": "就按这些",
+      "youDecide": "你来定"
+    },
+    "files": {
+      "title_other": "改了 {{count}} 个文件",
+      "more_other": "另外 {{count}} 个文件"
+    },
+    "gallery": {
+      "count_other": "{{count}} 张"
+    },
+    "time": {
+      "minutes_other": "{{count}} 分钟",
+      "hours_other": "{{count}} 小时",
+      "both": "{{hours}} 小时 {{minutes}} 分",
+      "agenda_other": "{{count}} 件，共 {{span}}",
+      "down": "断了 {{span}}",
+      "total": "共 {{span}}",
+      "free": "空 {{span}}",
+      "left": "还有 {{span}}",
+      "clash": "和上一个撞了"
+    },
+    "todo": {
+      "title_other": "要你做的 {{count}} 件事",
+      "hint": "做完打勾，我接着往下做",
+      "submit": "都做完了",
+      "goOn_other": "做完这 {{count}} 件了",
+      "said": "{{items}}：做完了",
+      "all_other": "{{count}} 件都做了",
+      "some_other": "做了 {{count}} 件"
+    },
+    "draft": {
+      "to": "收件人",
+      "cc": "抄送",
+      "subject": "主题",
+      "body": "正文",
+      "edit": "编辑正文",
+      "tones": "短一点, 正式一点, 换个说法",
+      "send": "发送",
+      "use": "就用这份",
+      "saySend": "发出去吧",
+      "saySendNamed": "发出去吧（{{name}}）",
+      "sayUse": "就用这份",
+      "sayUseNamed": "就用这份（{{name}}）",
+      "sayEdited": "用我改过的这份：",
+      "sayEditedNamed": "用我改过的这份（{{name}}）：",
+      "sayChange": "草稿{{how}}",
+      "sayChangeNamed": "草稿{{how}}（{{name}}）",
+      "nth": "第 {{n}} 份",
+      "sent": "已发送",
+      "used": "用这份"
+    },
+    "form": {
+      "on": "开",
+      "off": "关",
+      "submit": "按这些数重新算",
+      "reset": "还原",
+      "said": "按这些数重新算：",
+      "more": "比原来多 {{by}}",
+      "less": "比原来少 {{by}}",
+      "same": "和原来一样",
+      "decrease": "减少{{name}}",
+      "increase": "增加{{name}}"
+    },
+    "app": {
+      "name": "小程序",
+      "drawing": "正在画…",
+      "failed": "这个小程序没法显示"
+    },
+    "own": {
+      "save": "存成卡片",
+      "saveText": "以后遇到类似的问题，智能体会自己用它，里面的内容每次由它重新填。",
+      "waits": "存下以后，遇到类似的内容，智能体会自己用它。",
+      "failed": "这张卡片没有画出来。",
+      "keep": "存下",
+      "drop": "不用了",
+      "fix": "让它改好",
+      "name": "名字",
+      "when": "什么时候用",
+      "told": "智能体看到的说明：{{use}}",
+      "columns": "表格的列",
+      "here": "只存在这台电脑上，之后可以发布到市场。",
+      "where": "只存在 {{host}} 上，之后可以发布到市场。",
+      "kept": "已存下{{name}}",
+      "yours": "你做的卡片",
+      "change": "改一改",
+      "publish": "发布到市场",
+      "turnOff": "停用",
+      "turnOn": "启用",
+      "turnedOff": "已停用{{name}}",
+      "saySave": "把“{{title}}”存成卡片，以后类似的内容填一张表就能画出来。",
+      "sayChange": "改一下我的卡片{{name}}（{{card}}）：",
+      "sayFix": "卡片{{name}}没有画出来：{{reason}} 请改好。"
+    },
+    "market": {
+      "said": "来自卡片 {{card}}：{{text}}",
+      "missing": "这段要用「{{card}}」来画，这台电脑没装。",
+      "install": "安装",
+      "installing": "正在安装…",
+      "gone": "市场里没有「{{card}}」这张卡片",
+      "show": "看卡片"
     }
   }
 }

@@ -264,6 +264,30 @@ pub(super) struct Pending {
 }
 
 impl Slot {
+    pub(crate) fn restoring(&self) -> bool {
+        self.change
+            .as_ref()
+            .is_some_and(|p| matches!(p.change, Change::Restore { .. }))
+    }
+
+    pub(crate) fn restore_error(&self, t: Theme) -> Option<&'static str> {
+        self.restore_error.as_deref().map(|code| match code {
+            "auth_required" | "session_busy" | "not_found" => super::label(code, t),
+            "operation_restricted" => t.tr(
+                "The host did not allow this session to be restored.",
+                "主机不允许恢复此会话。",
+            ),
+            "conflict" | "invalid_session_id" => t.tr(
+                "Could not confirm the restore. Reconnect and check the session.",
+                "未能确认恢复结果，请重新连接并核对会话。",
+            ),
+            _ => t.tr(
+                "Could not restore the session. Try again.",
+                "未能恢复会话，请重试。",
+            ),
+        })
+    }
+
     pub(super) fn archiving(&self) -> bool {
         self.change
             .as_ref()
@@ -371,6 +395,17 @@ impl Session {
 
     pub(crate) fn session_available(&self) -> bool {
         !self.archived && !self.live.unlisted && self.live.delete_token.is_none()
+    }
+
+    // Reading a saved conversation must not re-enable other actions on archived sessions.
+    pub(crate) fn can_open_thread(&self) -> bool {
+        self.session_available()
+            || (self.archived
+                && self.live.source.listed()
+                && self.live.key.is_some()
+                && self.live.handle.is_some()
+                && !self.live.unlisted
+                && self.live.delete_token.is_none())
     }
 
     fn archive_busy(&self) -> bool {
@@ -576,9 +611,15 @@ impl Workbench {
         };
         let Some(token) = self.send_service("sessions", target_id, change.request(handle), cx)
         else {
+            if matches!(change, Change::Restore { .. }) {
+                self.sessions[id].live.restore_error = Some("request_failed".into());
+            }
             self.notice(change.failed(self.theme), cx);
             return false;
         };
+        if matches!(change, Change::Restore { .. }) {
+            self.sessions[id].live.restore_error = None;
+        }
         self.sessions[id].live.change = Some(Pending { token, change });
         cx.notify();
         true
@@ -1535,6 +1576,14 @@ impl Workbench {
     }
 
     pub(crate) fn restore_live_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self
+            .sessions
+            .get(id)
+            .is_none_or(|s| !s.archived || s.live.restoring())
+            || self.host.as_ref().is_some_and(|host| host.sending(id))
+        {
+            return;
+        }
         let Some(live) = &self.live else { return };
         let change = Change::Restore {
             active: self.active,
@@ -1923,7 +1972,12 @@ impl Workbench {
             return self.apply_saved_session_update(id, summary, true, window, cx);
         }
         // Another device can start a session without a local draft or create reply.
-        if !self.valid_catalog(std::slice::from_ref(&summary), false) {
+        if (summary.archived_at.is_some() && !summary.source.listed())
+            || !self.valid_catalog(
+                std::slice::from_ref(&summary),
+                summary.archived_at.is_some(),
+            )
+        {
             return Err("invalid_session_id");
         }
         let id = self.catalog_row(summary);
@@ -1969,8 +2023,8 @@ impl Workbench {
             self.composer.open_menu = None;
         }
         if self.sessions[id].archived {
-            self.live_drafts.drop_row(id);
             if !was_archived {
+                self.live_drafts.drop_row(id);
                 self.leave_removed_session(id, window, cx);
                 if self.live.as_ref().unwrap().archives.visible {
                     self.load_archives(0, cx);
@@ -2208,6 +2262,9 @@ impl Workbench {
                 Ok(())
             });
         if let Err(error) = reply {
+            if matches!(change, Change::Restore { .. }) && self.sessions[id].archived {
+                self.sessions[id].live.restore_error = Some(error.clone());
+            }
             let message = match error.as_str() {
                 "session_busy" if matches!(change, Change::Archive { .. }) => {
                     super::label("archive_busy", t)
@@ -2602,9 +2659,10 @@ mod tests {
         assert_eq!(row.live.accept(Some(1), 0), Ok(true));
         row.apply_summary(summary(json!({"archivedAt":3})), "Untitled");
         assert!(!row.pinned && !row.session_available());
-        assert!(!row.needs_live_thread(Page::Chat, true));
+        assert!(row.needs_live_thread(Page::Chat, true));
+        assert!(!row.needs_live_thread(Page::Chat, false));
         assert!(!row.needs_live_thread(Page::Overview, true));
-        assert_eq!(row.live_blocker(), Some("not_found"));
+        assert_eq!(row.live_blocker(), Some("opening"));
         row.live.disconnect();
         row.apply_summary(summary(json!({"title":null,"handle":"new"})), "Untitled");
         assert_eq!(row.title, "Untitled");
@@ -2615,6 +2673,47 @@ mod tests {
         assert_eq!(row.live.accept(Some(1), 0), Ok(false));
         assert_eq!(row.live.accept(Some(2), 0), Ok(true));
         assert_eq!(row.live_blocker(), None);
+    }
+
+    #[test]
+    fn archived_previews_only_follow_saved_user_sessions_and_survive_restore() {
+        let mut row = saved();
+        row.apply_summary(summary(json!({"archivedAt": 3})), "Untitled");
+        assert!(row.can_open_thread());
+        assert!(!row.session_available());
+        row.live.unlisted = true;
+        assert!(!row.can_open_thread());
+        row.live.unlisted = false;
+        row.live.source.origin = Some("task".into());
+        assert!(!row.can_open_thread());
+        row.live.source.origin = Some("user".into());
+        row.live.handle = None;
+        assert!(!row.can_open_thread());
+        row.live.handle = Some("current".into());
+        row.live.epoch = Some(5);
+        assert_eq!(row.live.accept(Some(5), 0), Ok(true));
+        row.apply_summary(
+            summary(json!({"archivedAt": 4, "autoArchived":true})),
+            "Untitled",
+        );
+        assert!(row.live.synced && row.live.auto_archived);
+        row.live.change = Some(Pending {
+            token: 7,
+            change: Change::Restore {
+                active: 0,
+                page: Page::Chat,
+                archive_page: 0,
+                from_undo: false,
+            },
+        });
+        assert_eq!(row.live_blocker(), Some("restoring"));
+        row.live.take_change(7);
+        row.live.restore_error = Some("request_failed".into());
+        assert_eq!(row.live_blocker(), None);
+        row.apply_summary(summary(json!({"archivedAt": null})), "Untitled");
+        assert!(row.session_available() && row.live.synced);
+        assert!(!row.live.auto_archived && row.live.restore_error.is_none());
+        assert_eq!(row.live.epoch, Some(5));
     }
 
     #[test]

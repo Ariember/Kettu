@@ -5,7 +5,7 @@
 pub(crate) mod folders;
 pub(crate) mod icons;
 mod project;
-mod settings;
+pub(crate) mod settings;
 mod view;
 
 use crate::{Pane, Workbench, terminal_live::CloseAllOutcome, ui::Theme};

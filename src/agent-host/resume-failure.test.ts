@@ -53,6 +53,21 @@ describe('resumeFailure', () => {
     expect(resumeFailure('codex', ID, said(t('codex.heldElsewhere'), -32600))).toBe('temporary')
   })
 
+  it('takes a Codex closing-thread race error as temporary and never marks the session gone', () => {
+    const closing32600 = said(
+      `thread ${ID} is closing; retry thread/resume after the thread is closed`,
+      -32600,
+    )
+    const closing32002 = said(
+      `thread ${ID} is closing; retry thread/resume after the thread is closed`,
+      -32002,
+    )
+    expect(resumeFailure('codex', ID, closing32600)).toBe('temporary')
+    expect(resumeFailure('codex', ID, closing32002)).toBe('temporary')
+    expect(sessionGone('codex', ID, closing32600)).toBe(false)
+    expect(sessionGone('codex', ID, closing32002)).toBe(false)
+  })
+
   it.each<[AgentId, unknown]>([
     ['claude-code', said('Query closed before response received', -32002)],
     ['claude-code', said('Claude Code process exited with code 1')],
@@ -98,5 +113,11 @@ describe('sessionGone', () => {
     new Error(`Session not found: ${ID}`),
   ])('keeps it after %s', (error) => {
     expect(sessionGone('omp', ID, error)).toBe(false)
+  })
+
+  it('does not treat Antigravity session/load fallback hints as gone', () => {
+    const err = said(`Failed to read session ${ID}; retry, or load it with session/load`, -32002)
+    expect(resumeFailure('antigravity', ID, err)).toBe('unclear')
+    expect(sessionGone('antigravity', ID, err)).toBe(false)
   })
 })

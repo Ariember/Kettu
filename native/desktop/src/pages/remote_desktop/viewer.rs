@@ -465,6 +465,24 @@ impl Workbench {
 
         if is_live && let Some(code) = notice_code.as_deref() {
             let (tone_bg, tone_fg, msg) = match code {
+                "clipboard_long" => (
+                    t.c("warning-tint"),
+                    t.c("warning"),
+                    Some(t.tr("This text is too long to share.", "文本过长，无法共享。")),
+                ),
+                "clipboard_blocked" => (
+                    t.c("warning-tint"),
+                    t.c("warning"),
+                    Some(t.tr("Could not share clipboard text.", "无法共享剪贴板文本。")),
+                ),
+                "clipboard_private" => (
+                    t.c("warning-tint"),
+                    t.c("warning"),
+                    Some(t.tr(
+                        "The clipboard is private or unavailable.",
+                        "剪贴板内容已标记为私密，或暂时无法读取。",
+                    )),
+                ),
                 "uipi_blocked" => (
                     t.c("warning-tint"),
                     t.c("warning"),

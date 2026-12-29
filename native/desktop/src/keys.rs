@@ -1,5 +1,6 @@
 mod capture_area;
 mod focus;
+mod stop_session;
 pub(crate) mod wheel_zoom;
 
 use gpui::{
@@ -10,11 +11,11 @@ use gpui::{
 use crate::{Page, Pane, Workbench, actions::Overlay, search::Mode, settings::SHORTCUT_DEFS};
 
 pub(crate) use self::focus::FocusContext;
+pub(crate) use self::stop_session::StopShortcut;
 use self::{
     focus::{
-        EscapeCancelGate, FinderShortcutDecision, FinderShortcutInput, can_escape_cancel_turn,
-        history_step_allowed, resolve_finder_shortcut, shortcuts_equivalent,
-        should_allow_shortcut_in_focus,
+        FinderShortcutDecision, FinderShortcutInput, history_step_allowed, resolve_finder_shortcut,
+        shortcuts_equivalent, should_allow_shortcut_in_focus,
     },
     wheel_zoom::ZoomStep,
 };
@@ -522,6 +523,7 @@ impl Workbench {
             }
             if self.page == Page::Chat
                 && !self.panel_covers_chat(window)
+                && !self.has_blocking_non_overlay_popup()
                 && self.waiting_composer_key(event, window, cx)
             {
                 window.prevent_default();
@@ -543,16 +545,15 @@ impl Workbench {
             {
                 return;
             }
-            if composer_escape
-                && !self.has_blocking_non_overlay_popup()
-                && self
-                    .sessions
-                    .get(self.active)
-                    .is_some_and(|s| s.running && !s.waiting)
+            if self.page == Page::Chat
+                && (composer_escape || self.custom_stop_matches(&event.keystroke))
+                && self.handle_stop_session_key(
+                    event,
+                    self.collect_focus_context(window, cx),
+                    window,
+                    cx,
+                )
             {
-                if !event.is_held {
-                    self.stop(window, cx);
-                }
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -716,31 +717,8 @@ impl Workbench {
             } else if self.layout.maximized {
                 self.layout.maximized = false;
                 cx.notify();
-            } else {
-                let side_panel_focused = self
-                    .tab_strip
-                    .focus
-                    .as_ref()
-                    .is_some_and(|handle| handle.contains_focused(window, cx))
-                    || self.bottom_terminal_has_focus(window, cx);
-                let (session_running, session_waiting) = self
-                    .sessions
-                    .get(self.active)
-                    .map_or((false, false), |session| (session.running, session.waiting));
-                if can_escape_cancel_turn(EscapeCancelGate {
-                    page_is_chat: self.page == Page::Chat,
-                    panel_covers_chat: self.panel_covers_chat(window),
-                    focus,
-                    side_panel_focused,
-                    has_blocking_popup: self.has_blocking_non_overlay_popup(),
-                    is_held: event.is_held,
-                    session_running,
-                    session_waiting,
-                }) {
-                    self.stop(window, cx);
-                } else {
-                    return;
-                }
+            } else if focus.in_composer || !self.handle_stop_session_key(event, focus, window, cx) {
+                return;
             }
         } else if self.overlay == Some(Overlay::Settings) && matches("Mod+W") {
             self.close_settings(window, cx);

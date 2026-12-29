@@ -1919,12 +1919,21 @@ export interface KettuCalls {
    * from a click on one of the plugin's entries, on an action of its views or of Search, or in a page
    * of its own just before the page's message, until 5 seconds after the listener answered and never
    * longer than 30 seconds after the click. One click allows one jump, of this call,
-   * `ui.openArtifact` or `ui.openView`. At any other time it fails, so a script never moves the user
-   * on its own. Fails for a session `sessions.get` does not know.
+   * `ui.openArtifact`, `ui.compose` or `ui.openView`. At any other time it fails, so a script never
+   * moves the user on its own. Fails for a session `sessions.get` does not know.
    */
   'ui.focusSession': { args: [sessionId: string]; result: null }
   /** Opens an artifact, by the same rule as `ui.focusSession`. */
   'ui.openArtifact': { args: [artifactId: string]; result: null }
+  /**
+   * Opens New session and prefills its composer draft without sending it, by the same click rule as
+   * `ui.focusSession`. Needs no permission (passing a local project folder path instead of
+   * `projectKey` needs `projects.paths`). Fails when `project` is unknown, archived or missing, or
+   * when `workflowId` is missing, turned off, broken, unapproved, or combined with `project: null`.
+   * If the target draft already holds unsent text or attachments, Kettu leaves it untouched and lets
+   * the user choose to append, replace or dismiss.
+   */
+  'ui.compose': { args: [options?: UiComposeOptions]; result: null }
   /**
    * Says something to the open pages of this plugin's `custom` views, which hear it from
    * `kettu.onMessage`: any JSON, of at most 1 MB. All of them hear it unless `to` names a view, or one
@@ -2037,7 +2046,11 @@ export interface ViewRequest {
   subject?: ViewSubject
 }
 
-/** What a view in a slot is shown for. A card of Overview or Usage is told its entry alone. */
+/**
+ * What a view in a slot is shown for. A card of Usage is told its entry alone.
+ * `overview.card` is kept in the type for compatibility and is no longer shown (Overview was
+ * replaced by Inbox; use `usage.card` or `sidebar.page`).
+ */
 export interface ViewSubject {
   slot: 'overview.card' | 'usage.card' | 'file.preview' | 'code.fence' | 'thread.tool-card'
   /** The entry's `id` in the manifest. */
@@ -2105,6 +2118,28 @@ export interface UiPostMessageTo {
   view?: string
   /** One open page, as its `ui.message` named it. */
   frame?: string
+}
+
+/** What `ui.compose` opens and puts in the New session composer draft. */
+export interface UiComposeOptions {
+  /**
+   * Plain text to prefill into the composer draft, of at most 100,000 characters. Never sent
+   * automatically, even with line breaks or slash commands; leave out to open without changing text.
+   */
+  text?: string
+  /**
+   * Project to open New session in, by `projectKey` (as `workspace.projects` and `sessions.list`
+   * return it), or by registered folder path with `projects.paths`. Pass `null` for No project, or
+   * leave out to use the window's currently selected project.
+   */
+  project?: string | null
+  /**
+   * Approved, enabled workflow id (as `workspace.workflows` returns it) to preselect in New
+   * session. Requires a project and cannot be combined with `project: null`.
+   */
+  workflowId?: string
+  /** Whether to focus the composer after opening; `true` when left out. */
+  focus?: boolean
 }
 
 /** What a page of a `custom` view said with `kettu.postMessage`. */
@@ -4668,7 +4703,10 @@ export interface PluginManifestPageSlot extends PluginManifestSlotCommon {
   view: string
 }
 
-/** A card of Overview or of the Usage page. */
+/**
+ * A card of the Usage page. `overview.card` is kept in the type for compatibility and is no longer
+ * shown (Overview was replaced by Inbox; use `usage.card` or `sidebar.page`).
+ */
 export interface PluginManifestCardSlot extends PluginManifestSlotMore {
   slot: 'overview.card' | 'usage.card'
   view: string
@@ -4814,11 +4852,16 @@ export interface SlotRunRequest {
   artifact?: { id: string; title: string; type: ArtifactKind }
   /** For `browser.action`: always an http or https address, without a name or password in it. */
   page?: { url: string; title: string }
-  /** For a project's menu. */
+  /**
+   * For a project's menu; and from Kettu 0.1.109 for `composer.action` and the composer's menu in
+   * New session when a project is chosen and the plugin has `workspace.read` or
+   * `sessions.summary`. May be missing (when no project is chosen, in an open session, or without
+   * those permissions), so check before using it.
+   */
   project?: {
     projectKey: string
     projectName: string | null
-    /** With `projects.paths`. */
+    /** Only with `projects.paths`. */
     projectPath?: string
   }
   /** For an item or a result: the `id` the script gave it; left out for an item without one. */

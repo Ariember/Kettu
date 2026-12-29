@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use gpui::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Theme, Workbench};
@@ -15,6 +15,42 @@ mod controls;
 pub(crate) use controls::*;
 
 pub(crate) const DEFAULT_MAX_PINNED_MODELS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IdleCompactPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compact_min_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compact_lead_minutes: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compact_short_cache: Option<bool>,
+}
+
+pub(crate) type AtLimitSettings = std::collections::BTreeMap<String, AtLimitRule>;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AtLimitMode {
+    Wait,
+    Swap,
+    Stop,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct AtLimitRule {
+    pub(crate) mode: AtLimitMode,
+    pub(crate) to: Vec<AtLimitStep>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct AtLimitStep {
+    pub(crate) agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effort: Option<String>,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct AgentSignInMethod {
@@ -237,6 +273,15 @@ pub(crate) struct LightModelChoice {
     pub(crate) name: String,
     pub(crate) group: Option<String>,
     pub(crate) provider: bool,
+    pub(crate) upstream: Option<String>,
+    #[serde(default)]
+    pub(crate) aliases: Vec<String>,
+}
+
+impl LightModelChoice {
+    pub(crate) fn matches(&self, id: &str) -> bool {
+        self.id == id || self.aliases.iter().any(|value| value == id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -279,7 +324,6 @@ pub(crate) struct LiveAgentsExtra {
     pub(crate) pinned_error: HashMap<String, String>,
     pub(crate) last_env_error: Option<String>,
     pub(crate) last_updates_note: Option<String>,
-    pub(crate) open_compact_menu: Option<String>,
     pub(crate) preview_pinned: HashMap<String, Vec<String>>,
     pub(crate) shared_preview: HashMap<String, bool>,
     pub(crate) preview_proxy: HashMap<String, super::system::network::Proxy>,
@@ -310,7 +354,6 @@ impl LiveAgentsExtra {
         self.pinned_error.clear();
         self.last_env_error = None;
         self.last_updates_note = None;
-        self.open_compact_menu = None;
         self.task_confirm = None;
         self.task_confirm_token = None;
         self.task_run = None;
@@ -583,15 +626,15 @@ pub(crate) fn format_compact_value(unit: &str, value: u64) -> String {
     if unit == "percent" {
         return format!("{value}%");
     }
-    if value >= 1_000_000 {
-        let tenths = (value + 50_000) / 100_000;
+    if value >= 1_000_000 && value.is_multiple_of(100_000) {
+        let tenths = value / 100_000;
         if tenths.is_multiple_of(10) {
             return format!("{}M", tenths / 10);
         }
         return format!("{}.{}M", tenths / 10, tenths % 10);
     }
-    if value >= 1_000 {
-        let tenths = (value + 50) / 100;
+    if (1_000..1_000_000).contains(&value) && value.is_multiple_of(100) {
+        let tenths = value / 100;
         if tenths.is_multiple_of(10) {
             return format!("{}K", tenths / 10);
         }
@@ -1530,6 +1573,8 @@ mod tests {
         assert_eq!(format_compact_value("window", 1_000_000), "1M");
         assert_eq!(format_compact_value("window", 1_500_000), "1.5M");
         assert_eq!(format_compact_value("reserve", 512), "512");
+        assert_eq!(format_compact_value("window", 128_001), "128001");
+        assert_eq!(format_compact_value("window", 1_400_001), "1400001");
     }
 
     #[test]

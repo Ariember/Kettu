@@ -1500,30 +1500,32 @@ impl Workbench {
                 (None, None, None, None)
             };
 
-        let owned_cards: Vec<PlanCard>;
-        let cards_slice: &[PlanCard] = if self.live.is_some() {
-            let live_cards = self.live_usage.plan_cards();
-            if live_cards.is_empty() {
-                if let Some(fallback) = session_fallback_card {
-                    owned_cards = vec![fallback];
-                    &owned_cards
-                } else {
-                    live_cards
-                }
-            } else if let Some(fallback) = session_fallback_card
-                && !live_cards.iter().any(|c| c.agent_id == fallback.agent_id)
-            {
-                let mut combined = live_cards.to_vec();
-                combined.push(fallback);
-                owned_cards = combined;
-                &owned_cards
-            } else {
-                live_cards
-            }
+        let mut cards = if self.live.is_some() {
+            std::borrow::Cow::Borrowed(self.live_usage.plan_cards())
         } else {
-            owned_cards = demo_plan_cards(t);
-            &owned_cards
+            std::borrow::Cow::Owned(demo_plan_cards(t))
         };
+        if let Some(fallback) = session_fallback_card
+            && !cards.iter().any(|card| card.agent_id == fallback.agent_id)
+        {
+            cards.to_mut().push(fallback);
+        }
+        if self.live.is_some() {
+            let native_empty = cards.is_empty();
+            for group in &self.live_usage.external_quotas().groups {
+                if native_empty
+                    || self
+                        .live_usage
+                        .ring_external_sources
+                        .contains(&group.source.source_key)
+                {
+                    for card in group.plan_cards(true) {
+                        cards.to_mut().push(card);
+                    }
+                }
+            }
+        }
+        let cards_slice = cards.as_ref();
 
         let kept_prev = self.sidebar.kept_plan_card.borrow().clone();
         let (card_opt, next_kept) = resolve_plan_ring_card(
@@ -1646,14 +1648,20 @@ impl Workbench {
                 .on_hover(cx.listener(|this, &over, _, cx| {
                     this.hover_plan_ring(HoverPart::Trigger, over, cx)
                 }))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.sidebar.plan_hover = Default::default();
                     this.sidebar.plan_ring_hovered = false;
                     if matches!(this.sidebar.popup, Some(SidebarPopup::PlanLimits)) {
                         this.sidebar.popup = None;
                     } else {
                         this.sidebar.popup = Some(SidebarPopup::PlanLimits);
+                        let focus = cx.focus_handle().tab_stop(true);
+                        this.live_usage.plan_first_focus = Some(focus.clone());
+                        focus.focus(window, cx);
                         this.refresh_live_plan_limits(None, cx);
+                        if this.live_usage.external_in_flight.is_none() {
+                            this.refresh_live_external_quotas(None, false, cx);
+                        }
                     }
                     cx.notify();
                 }));

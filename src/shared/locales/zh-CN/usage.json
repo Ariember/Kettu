@@ -99,6 +99,8 @@
       "turns": "每轮 <b>{{value}}</b>"
     },
     "unpricedShort": "{{tokens}} 没有价格",
+    "unknownShort_other": "{{count}} 个用量未知",
+    "unknown_other": "{{count}} 个请求用量未知，未计入合计",
     "noPrice": "用到的模型都没有价格",
     "saved": "节省 {{cost}}",
     "savedNone": "按 API 价格没有节省",
@@ -307,6 +309,7 @@
       "proxyHint": "可在<link>设置 › 智能体</link>为该账号单独配置代理",
       "verifyAccount": "需要验证账号",
       "verifyAction": "前往验证",
+      "verifyFallbackHint": "若未自动提示验证，可在终端运行 <code>agy</code>",
       "learnMore": "了解详情",
       "auth": "登录已失效，请重新登录",
       "openAgentSettings": "打开设置 › 智能体",
@@ -571,6 +574,14 @@
       "locale": "跟随语言",
       "kmb": "K / M / B"
     },
+    "turnDisplay": {
+      "name": "回复用量按钮",
+      "description": "每条回复下方用量按钮显示的内容。没有已知价格的模型始终显示 Token。",
+      "keywords": "回复 本轮 用量 按钮 费用 金额 Token 两者 美元 价格 turn usage cost tokens both",
+      "cost": "费用",
+      "tokens": "Token",
+      "both": "两者"
+    },
     "clear": {
       "name": "清除 Kettu 的记录",
       "description": "只删 Kettu 自己统计的数据，智能体自己的日志不受影响。",
@@ -628,6 +639,7 @@
   "foot": {
     "prices": "费用按 {{date}} 的 API 价格估算",
     "unpriced": "{{tokens}} token 没有价格，未计入",
+    "unknown_other": "{{count}} 个请求用量未知，未计入合计",
     "logs": "{{agents}} 按自己的日志统计",
     "kettu": "{{agents}} 按 Kettu 的记录统计",
     "zone": "时间按 {{zone}}"

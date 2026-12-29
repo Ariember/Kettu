@@ -191,6 +191,7 @@ const CONNECTION_STATES: ReadonlySet<string> = new Set<ProviderConnectionState>(
 const ERROR_KINDS: ReadonlySet<string> = new Set<ProviderErrorKind>([
   'auth_invalid',
   'auth_forbidden',
+  'region_blocked',
   'insufficient_balance',
   'rate_limited',
   'invalid_address',

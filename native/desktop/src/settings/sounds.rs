@@ -5,6 +5,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::ui::Theme;
 
+/// Applies only to in-window attention notices, never ordinary action feedback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ToastDuration {
+    #[default]
+    #[serde(rename = "6s")]
+    Six,
+    #[serde(rename = "15s")]
+    Fifteen,
+    #[serde(rename = "30s")]
+    Thirty,
+    #[serde(rename = "manual")]
+    Manual,
+}
+
+impl ToastDuration {
+    pub(crate) const ALL: [Self; 4] = [Self::Six, Self::Fifteen, Self::Thirty, Self::Manual];
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Six => t.setting("notifications.toastDuration.6s"),
+            Self::Fifteen => t.setting("notifications.toastDuration.15s"),
+            Self::Thirty => t.setting("notifications.toastDuration.30s"),
+            Self::Manual => t.setting("notifications.toastDuration.manual"),
+        }
+    }
+
+    pub(crate) fn timeout(self) -> Option<std::time::Duration> {
+        let seconds = match self {
+            Self::Six => 6,
+            Self::Fifteen => 15,
+            Self::Thirty => 30,
+            Self::Manual => return None,
+        };
+        Some(std::time::Duration::from_secs(seconds))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Preset {
@@ -235,6 +272,25 @@ impl super::Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn notice_presets_include_a_manual_option_without_a_timeout() {
+        assert_eq!(ToastDuration::default(), ToastDuration::Six);
+        for (duration, key, seconds) in [
+            (ToastDuration::Six, "6s", Some(6)),
+            (ToastDuration::Fifteen, "15s", Some(15)),
+            (ToastDuration::Thirty, "30s", Some(30)),
+            (ToastDuration::Manual, "manual", None),
+        ] {
+            assert_eq!(serde_json::to_value(duration).unwrap(), json!(key));
+            assert_eq!(
+                serde_json::from_value::<ToastDuration>(json!(key)).unwrap(),
+                duration
+            );
+            assert_eq!(duration.timeout().map(|d| d.as_secs()), seconds);
+        }
+        assert!(serde_json::from_value::<ToastDuration>(json!("0s")).is_err());
+    }
 
     #[test]
     fn partial_legacy_map_uses_scenario_defaults_and_rejects_invalid_tones() {

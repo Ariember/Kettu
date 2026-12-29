@@ -3,6 +3,7 @@
 // settings, so a change from the CLI comes through the control socket and applies at once.
 
 import { resolveCliAgentsSettings } from '@shared/cli-agents'
+import { resolveExternalMcpSettings } from '@shared/external-mcp'
 import {
   isOwnRelaySyncBackendId,
   parseOwnRelaySyncBackendId,
@@ -15,6 +16,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { DEBUG_OFF, DEBUG_PORTS_FILE, type DebugStatus } from '@shared/debug'
 import {
+  blockInspectorSignal,
+  createBlockedInspectorLogger,
   DebugPortsFile,
   INSPECT_ENV,
   openInspector,
@@ -33,9 +36,8 @@ import { matchLocale, resolveLocale } from '@shared/locale'
 import type { MarketAccount, MarketCall } from '@shared/market-publish'
 import { parsePluginSyncBackendId } from '@shared/plugin-sync'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
-import { addressKey, MAX_OWN_ADDRESSES, parsePort } from '@shared/remote/address'
+import { addressKey, MAX_OWN_ADDRESSES } from '@shared/remote/address'
 import { deviceId } from '@shared/remote/device'
-import { parseListenWords, type DirectListen } from '@shared/remote/listen'
 import { normalizeHostDisplayName } from '@shared/remote/hosts'
 import { PUSH_URL, PUSH_URL_ENV, pushUrlFrom } from '@shared/remote/push'
 import {
@@ -48,9 +50,6 @@ import {
   type RelayRoutingMode,
 } from '@shared/remote/relay'
 import {
-  RELAY_LINK_ENV,
-  RELAY_LINKS_ENV,
-  RELAY_MODE_ENV,
   parseRelayLink,
   type AddOwnRelayInput,
   type OwnRelayCheck,
@@ -122,7 +121,6 @@ import { answerThemeCall } from '../host-services/theme-call'
 import {
   assertSafeScratchSettingsOnDisk,
   mergeSettings,
-  SettingsError,
   validateSettingsPatch,
 } from '../host-services/settings-schema'
 import { createDaemonAccountAttacher } from './account'
@@ -145,6 +143,11 @@ import { AlreadyRunning, claimControlSocket, type ClaimedControlSocket } from '.
 import { detectServiceCgroupProcesses, mergeBusyTerminals } from './cgroup-processes'
 import { isUnavailable, type HostTimings } from './forked-host'
 import { Hosts } from './hosts'
+import {
+  pendingExternalMcpStatus,
+  rollbackExternalMcpSettings,
+  shouldRetryExternalMcpBind,
+} from './mcp-cli'
 import { takeDebugRun } from './debug'
 import {
   keyIsPrivate,
@@ -156,15 +159,42 @@ import {
   NO_SYSTEM_ENCRYPTION,
   prepareDataFolder,
 } from './key'
-import { applyDaemonProcessProxy, ownRelayBypassUrls, proxiedFetch } from './proxy'
+import {
+  applyDaemonProcessProxy,
+  ownRelayBypassUrls,
+  proxiedFetch,
+  validateDaemonCustomProxy,
+} from './proxy'
 import { detectUnsupportedSocksProxyAuth } from '../host-services/proxy'
-import { buildProxyReport } from './proxy-cli'
+import { buildLiveProxyReport, daemonProxyStatusField } from './proxy-cli'
+import {
+  daemonSettingsStatusField,
+  flushDaemonSettings,
+  requireWritableDaemonSettings,
+  saveDaemonSettings,
+  syncWritableDaemonSettings,
+} from './settings-guard'
+import { withRuntimeDirectListen } from './env-settings'
+import {
+  createDaemonSettingsRecovery,
+  withUnreadSettingsRecovery,
+  type DaemonSettingsRecovery,
+} from './settings-recovery'
 import { createDaemonNativePlugins, type DaemonNativePlugins } from './native-plugins'
-import { keyPath, logFolderPath } from './paths'
+import { HomeDirectoryError, keyPath, logFolderPath, safeHome } from './paths'
+import { buildDaemonStartupSummary, type DaemonStartupSummary } from './run-output'
+import {
+  DAEMON_SHUTDOWN_TIMEOUTS,
+  runBoundedDaemonStop,
+  runBoundedStartupRollback,
+  throwIfStartupAborted,
+  type DaemonShutdownTimeouts,
+} from './run-signals'
 import { clearRuntimeDaemonRecord, writeRuntimeDaemonRecord } from './runtime'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { RESUME_CACHE_DIR_NAME } from './package-download'
 import { DaemonUpdater, runsFromDockerImage } from './remote-updater'
+import { startDaemonRelayEnv } from './relay-env'
 import { readSkippedUpdate, writeSkippedUpdate } from './skipped-update'
 import { readSshPort, writeSshPort } from './ssh-port'
 import { installedVersions } from './update'
@@ -174,46 +204,18 @@ import {
 } from '../host-services/storage-cleanup'
 
 const log = createLogger('daemon')
+const THEME_WATCH_SETTLE_MS = 200
 
 /** Set in the service's environment, so the daemon can say it runs as one. */
 export const SERVICE_ENV = 'KETTU_DAEMON_SERVICE'
 
-/** Names the direct connections' port at every start, in place of the one picked on the first. */
-export const DIRECT_PORT_ENV = 'KETTU_DIRECT_PORT'
-
-/** Names where direct connections listen at every start: `all`, or interfaces and addresses. */
-export const DIRECT_LISTEN_ENV = 'KETTU_DIRECT_LISTEN'
-
-/**
- * Reads `KETTU_DIRECT_LISTEN`; null when it is not as it should be. Someone meant to restrict it
- * then, so the daemon listens nowhere rather than everywhere.
- */
-export function parseListenEnv(text: string): { listen: DirectListen } | null {
-  return parseListenWords(text.split(',').filter((word) => word.trim() !== ''))
-}
-
-const THEME_WATCH_SETTLE_MS = 200
-
-/** Opts in to letting paired web clients manage relays, discovery, and device pairing at start. */
-export const WEB_REMOTE_ADMIN_ENV = 'KETTU_WEB_REMOTE_ADMIN'
-
-/** Parses a boolean daemon environment variable (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`). */
-export function parseWebAdminEnv(raw: string): boolean | null {
-  switch (raw.trim().toLowerCase()) {
-    case '1':
-    case 'true':
-    case 'yes':
-    case 'on':
-      return true
-    case '0':
-    case 'false':
-    case 'no':
-    case 'off':
-      return false
-    default:
-      return null
-  }
-}
+export {
+  DIRECT_LISTEN_ENV,
+  DIRECT_PORT_ENV,
+  parseListenEnv,
+  parseWebAdminEnv,
+  WEB_REMOTE_ADMIN_ENV,
+} from './env-settings'
 
 /** Watches the themes folder until `../host-services/theme-watch` is wired in. */
 function watchThemeFolder(dir: string, read: () => Promise<unknown>): () => void {
@@ -258,6 +260,10 @@ export interface DaemonOptions {
   /** `kettu run --debug`; a marker `kettu restart --debug` left asks for the same. */
   debug: boolean
   timings?: HostTimings
+  signal?: AbortSignal
+  shutdownTimeouts?: Partial<DaemonShutdownTimeouts>
+  /** Interval for periodic retries when settings.json was unreadable at startup (default 30 s). */
+  unreadRetryIntervalMs?: number
 }
 
 export { AlreadyRunning }
@@ -267,6 +273,8 @@ export interface RunningDaemon {
   stop(): Promise<void>
   /** 无头守护进程托管的 Tier 3 原生插件运行时（自动屏蔽桌面专属插件）。 */
   readonly nativePlugins: DaemonNativePlugins
+  /** Startup summary for `kettu run` stdout reporting. */
+  readonly summary: DaemonStartupSummary
 }
 
 export interface DaemonStorageCleanupOptions {
@@ -321,6 +329,9 @@ async function startDebugMode(
   debug: boolean,
   onChanged?: (status: DebugStatus) => void,
 ): Promise<DebugPortsFile | null> {
+  blockInspectorSignal({
+    onSignal: debug ? undefined : createBlockedInspectorLogger((message) => log.warn(message)),
+  })
   const file = debugFile()
   if (!debug) {
     if (file) await removePortsFile(file)
@@ -421,21 +432,24 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     }
   }
   // Set once the settings and the keys are read: checks the owner's relay(s) and applies them.
-  let ownRelay: ((input: OwnRelayInput) => Promise<OwnRelayCheck>) | null = null
-  let ownRelayAdd: ((input: AddOwnRelayInput) => Promise<OwnRelayCheck>) | null = null
-  let ownRelayUpdate: ((input: UpdateOwnRelayInput) => Promise<OwnRelayCheck>) | null = null
+  let ownRelay: ((input: OwnRelayInput, signal?: AbortSignal) => Promise<OwnRelayCheck>) | null =
+    null
+  let ownRelayAdd:
+    ((input: AddOwnRelayInput, signal?: AbortSignal) => Promise<OwnRelayCheck>) | null = null
+  let ownRelayUpdate:
+    ((input: UpdateOwnRelayInput, signal?: AbortSignal) => Promise<OwnRelayCheck>) | null = null
   let ownRelayRemove: ((id: string) => Promise<boolean>) | null = null
-  const useOwn = (input: OwnRelayInput): Promise<OwnRelayCheck> => {
+  const useOwn = (input: OwnRelayInput, signal?: AbortSignal): Promise<OwnRelayCheck> => {
     if (!ownRelay) throw new ControlError('unavailable', 'The daemon is starting')
-    return ownRelay(input)
+    return ownRelay(input, signal)
   }
-  const addOwn = (input: AddOwnRelayInput): Promise<OwnRelayCheck> => {
+  const addOwn = (input: AddOwnRelayInput, signal?: AbortSignal): Promise<OwnRelayCheck> => {
     if (!ownRelayAdd) throw new ControlError('unavailable', 'The daemon is starting')
-    return ownRelayAdd(input)
+    return ownRelayAdd(input, signal)
   }
-  const updateOwn = (input: UpdateOwnRelayInput): Promise<OwnRelayCheck> => {
+  const updateOwn = (input: UpdateOwnRelayInput, signal?: AbortSignal): Promise<OwnRelayCheck> => {
     if (!ownRelayUpdate) throw new ControlError('unavailable', 'The daemon is starting')
-    return ownRelayUpdate(input)
+    return ownRelayUpdate(input, signal)
   }
   const removeOwn = (id: string): Promise<boolean> => {
     if (!ownRelayRemove) throw new ControlError('unavailable', 'The daemon is starting')
@@ -548,22 +562,24 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       })
       return { codeId }
     },
-    'pair.answer': async ({ codeId, add, name }, connection) => {
+    'pair.answer': async ({ codeId, add, name, attempt }, connection) => {
       if (codeOwners.get(codeId) !== connection) {
         throw new ControlError('not_found', 'This connection opened no such code')
       }
-      starting().answerPairing(codeId, add, name)
+      starting().answerPairing(codeId, add, name, attempt)
       return null
     },
     'direct.get': async () => {
       starting()
+      await settings.syncFromDisk().catch(() => false)
       return directReport()
     },
     'direct.port': async ({ port }) => {
       const running = starting()
       const before = running.directStatus()
+      await syncWritableDaemonSettings(settings)
       if (port !== settings.get().remote.direct.port) {
-        changeSettings({ remote: { direct: { port } } })
+        await saveSettingsChange({ remote: { direct: { port } } })
       } else if (before?.state === 'listening') {
         return directReport()
       } else {
@@ -574,83 +590,109 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     },
     'direct.add': async (address) => {
       starting()
-      const own = settings.get().remote.direct.addresses
-      if (own.some((kept) => addressKey(kept) === addressKey(address))) {
-        throw new ControlError('invalid_params', 'This address is already in the list')
-      }
-      if (own.length >= MAX_OWN_ADDRESSES) {
-        throw new ControlError('invalid_params', `You can add up to ${MAX_OWN_ADDRESSES} addresses`)
-      }
-      changeSettings({ remote: { direct: { addresses: [...own, address] } } })
+      await saveDaemonSettings(settings, () => {
+        const own = settings.get().remote.direct.addresses
+        if (own.some((kept) => addressKey(kept) === addressKey(address))) {
+          throw new ControlError('invalid_params', 'This address is already in the list')
+        }
+        if (own.length >= MAX_OWN_ADDRESSES) {
+          throw new ControlError(
+            'invalid_params',
+            `You can add up to ${MAX_OWN_ADDRESSES} addresses`,
+          )
+        }
+        settings.update({ remote: { direct: { addresses: [...own, address] } } })
+      })
       return directReport()
     },
     'direct.remove': async (address) => {
       starting()
-      const own = settings.get().remote.direct.addresses
-      const kept = own.filter((entry) => addressKey(entry) !== addressKey(address))
-      if (kept.length === own.length) {
-        throw new ControlError('not_found', 'This address is not in the list')
-      }
-      changeSettings({ remote: { direct: { addresses: kept } } })
+      await saveDaemonSettings(settings, () => {
+        const own = settings.get().remote.direct.addresses
+        const kept = own.filter((entry) => addressKey(entry) !== addressKey(address))
+        if (kept.length === own.length) {
+          throw new ControlError('not_found', 'This address is not in the list')
+        }
+        settings.update({ remote: { direct: { addresses: kept } } })
+      })
       return directReport()
     },
     'direct.listen': async ({ listen }) => {
       const running = starting()
       const before = running.directStatus()
+      await syncWritableDaemonSettings(settings)
       const now = settings.get().remote.direct.listen ?? null
+      const wasBlocked = directListenBlocked()
       if (JSON.stringify(listen) !== JSON.stringify(now)) {
-        changeSettings({ remote: { direct: { listen } } })
+        validateSettingsPatch({ remote: { direct: { listen } } })
+        settingsRecovery?.clearDirectListenBlocked()
+        await saveSettingsChange({ remote: { direct: { listen } } })
+        running.directChanged()
+        await running.directSettled(before)
+      } else if (wasBlocked) {
+        settingsRecovery?.clearDirectListenBlocked()
+        running.directChanged()
         await running.directSettled(before)
       }
       return directReport()
     },
     'direct.web': async ({ enabled }) => {
       starting()
-      changeSettings({ remote: { direct: { web: enabled } } })
+      await saveSettingsChange({ remote: { direct: { web: enabled } } })
       return directReport()
     },
     'web-admin.get': async () => {
       starting()
+      await settings.syncFromDisk().catch(() => false)
       return webAdminReport()
     },
     'web-admin.set': async ({ enabled }) => {
       starting()
-      changeSettings({ remote: { webRemoteAdmin: enabled } })
+      await saveSettingsChange({ remote: { webRemoteAdmin: enabled } })
       return webAdminReport()
     },
     'terminal.get': async () => {
       starting()
+      await settings.syncFromDisk().catch(() => false)
       return terminalReport()
     },
     'terminal.set': async () => {
       starting()
       // 已配对设备默认始终允许使用终端，保留旧控制命令兼容但不再写入禁用态
-      changeSettings({ remote: { terminal: true } })
+      await saveSettingsChange({ remote: { terminal: true } })
       return terminalReport()
     },
     'relay.get': async () => starting().relayReport(),
     'relay.use': async ({ link }) => {
       starting()
+      requireWritableDaemonSettings(settings)
       const parsed = parseRelayLink(link)
       if (!parsed) return { ok: false, problem: 'address' }
-      return useOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
+      const result = await useOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
+      if (result.ok) await flushDaemonSettings(settings)
+      return result
     },
     'relay.add': async ({ link, name }) => {
       starting()
+      requireWritableDaemonSettings(settings)
       const parsed = parseRelayLink(link)
       if (!parsed) return { ok: false, problem: 'address' }
-      return addOwn({
+      const result = await addOwn({
         url: parsed.url,
         key: parsed.key,
         pin: parsed.pin,
         ...(name !== undefined ? { name } : {}),
       })
+      if (result.ok) await flushDaemonSettings(settings)
+      return result
     },
     'relay.remove': async ({ target }) => {
       const running = starting()
+      requireWritableDaemonSettings(settings)
       const entry = findOwnRelayTarget(target)
       if (!entry) throw new ControlError('not_found', `No self-hosted relay matches "${target}"`)
       await removeOwn(entry.id)
+      await flushDaemonSettings(settings)
       syncProcessProxy()
       return running.relayReport()
     },
@@ -658,18 +700,19 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       const running = starting()
       const normalized = target.trim().toLowerCase()
       if (normalized === 'official') {
-        changeSettings({ remote: { officialRelay: enabled } })
+        await saveSettingsChange({ remote: { officialRelay: enabled } })
         return running.relayReport()
       }
       if (normalized === 'community' || normalized === 'kettu') {
-        changeSettings({ remote: { communityRelay: enabled } })
+        await saveSettingsChange({ remote: { communityRelay: enabled } })
         return running.relayReport()
       }
       if (normalized === 'own') {
-        changeSettings({ remote: { ownRelayEnabled: enabled } })
+        await saveSettingsChange({ remote: { ownRelayEnabled: enabled } })
         syncProcessProxy()
         return running.relayReport()
       }
+      requireWritableDaemonSettings(settings)
       const entry = findOwnRelayTarget(target)
       if (!entry) throw new ControlError('not_found', `No relay matches "${target}"`)
       const result = await updateOwn({ id: entry.id, enabled })
@@ -679,6 +722,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           `Could not update relay "${entry.id}": ${result.problem}`,
         )
       }
+      await flushDaemonSettings(settings)
       syncProcessProxy()
       return running.relayReport()
     },
@@ -701,12 +745,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       if (slots.length === 0) {
         throw new ControlError('invalid_params', 'At least one relay target is required')
       }
-      try {
-        settings.reorderRelays(slots)
-      } catch (error) {
-        if (error instanceof SettingsError) throw new ControlError('invalid_params', error.message)
-        throw error
-      }
+      await saveDaemonSettings(settings, () => settings.reorderRelays(slots))
       running.relayChanged()
       return running.relayReport()
     },
@@ -715,12 +754,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       if (!isRelayRoutingMode(mode)) {
         throw new ControlError('invalid_params', 'Relay mode must be "priority" or "auto"')
       }
-      try {
-        settings.setRelayMode(mode)
-      } catch (error) {
-        if (error instanceof SettingsError) throw new ControlError('invalid_params', error.message)
-        throw error
-      }
+      await saveDaemonSettings(settings, () => settings.setRelayMode(mode))
       running.relayChanged()
       return running.relayReport()
     },
@@ -747,19 +781,21 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         }
       }
       if (own !== undefined) remotePatch.ownRelayEnabled = own
-      changeSettings({ remote: remotePatch })
+      await saveSettingsChange({ remote: remotePatch })
       syncProcessProxy()
       return running.relayReport()
     },
     'proxy.get': async () => {
       starting()
+      await settings.syncFromDisk().catch(() => false)
       return proxyReport()
     },
     'proxy.set': async ({ proxy }) => {
       starting()
-      changeSettings({ proxy })
+      const problem = validateDaemonCustomProxy(proxy)
+      if (problem) throw new ControlError('invalid_params', problem)
+      await saveSettingsChange({ proxy })
       syncProcessProxy()
-      await settings.flush()
       return proxyReport()
     },
     'report.build': async ({ request }) =>
@@ -770,7 +806,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ),
     'verbose.set': async ({ on }) => {
       starting()
-      changeSettings({ diagnostics: { verboseUntil: on ? Date.now() + VERBOSE_MS : null } })
+      await saveSettingsChange({
+        diagnostics: { verboseUntil: on ? Date.now() + VERBOSE_MS : null },
+      })
       return { until: settings.get().diagnostics.verboseUntil }
     },
     'account.reload': async () => {
@@ -806,15 +844,23 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     },
     'mcp.external.set': async (patch) => {
       const running = starting()
+      requireWritableDaemonSettings(settings)
+      const prev = resolveExternalMcpSettings(settings.get().mcp.kettu.external)
       if (Object.keys(patch).length > 0) {
-        changeSettings({ mcp: { kettu: { external: patch } } })
+        try {
+          await saveSettingsChange({ mcp: { kettu: { external: patch } } })
+        } catch (error) {
+          rollbackExternalMcpSettings(settings, prev)
+          throw error
+        }
       }
-      const status = await running.externalMcpStatus(false)
-      if (!status) throw new ControlError('unavailable', 'Agent host is not ready yet')
-      return status
+      const next = settings.get().mcp.kettu.external
+      const retry = shouldRetryExternalMcpBind(prev, next, patch)
+      const status = await running.externalMcpStatus(false, 10_000, retry, 10_000)
+      return status ?? pendingExternalMcpStatus(next)
     },
     'mcp.external.rotateToken': async () => {
-      const status = await starting().externalMcpStatus(true)
+      const status = await starting().externalMcpStatus(true, 10_000, false, 10_000)
       if (!status) throw new ControlError('unavailable', 'Agent host is not ready yet')
       return status
     },
@@ -824,8 +870,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     },
     'agents.cli.set': async ({ enabled }) => {
       starting()
-      changeSettings({ cli: { agents: { enabled } } })
-      await settings.flush()
+      await saveSettingsChange({ cli: { agents: { enabled } } })
       return resolveCliAgentsSettings(settings.get().cli?.agents)
     },
     'sync.status': () => runSyncAction((service) => service.getState()),
@@ -863,12 +908,24 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       }
     },
   }
+  const timeouts: DaemonShutdownTimeouts = {
+    ...DAEMON_SHUTDOWN_TIMEOUTS,
+    ...options.shutdownTimeouts,
+  }
+  throwIfStartupAborted(options.signal)
+  let settingsRecovery: DaemonSettingsRecovery | null = null
   const claimed = await claimControlSocket(options.controlSocket, (bindPath) =>
-    serveControl(bindPath, handlers, (message) => log.warn(message)),
+    serveControl(
+      bindPath,
+      withUnreadSettingsRecovery(handlers, () => settingsRecovery),
+      (message) => log.warn(message),
+    ),
   )
 
   let settings: SettingsStore
   let settingsToFlush: SettingsStore | null = null
+  const directListenBlocked = (): boolean =>
+    settingsRecovery?.directListenBlockedByInvalidEnv ?? false
   let identity: RemoteIdentity
   let relayKey: RemoteIdentity | null = null
   let deviceKey: RemoteIdentity | null = null
@@ -885,6 +942,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   let updaterRef: DaemonUpdater | null = null
   let verboseTimer: NodeJS.Timeout | null = null
   let clockJumpRef: ClockJumpWatcher | null = null
+  const relayEnvAbort = new AbortController()
+  let relayEnvTask: Promise<void> | null = null
   const syncProcessProxy = (): void => {
     const current = settings.get()
     applyDaemonProcessProxy(current.proxy, options.env, ownRelayBypassUrls(current))
@@ -902,12 +961,19 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         controlSocket: options.controlSocket,
         logDir:
           options.logDir ??
-          logFolderPath({
-            platform: process.platform,
-            home: os.homedir(),
-            env: options.env,
-            cwd: process.cwd(),
-          }),
+          (() => {
+            try {
+              return logFolderPath({
+                platform: process.platform,
+                home: safeHome(options.env),
+                env: options.env,
+                cwd: process.cwd(),
+              })
+            } catch (error) {
+              if (error instanceof HomeDirectoryError) return path.join(options.dataPath, 'logs')
+              throw error
+            }
+          })(),
         service: options.env[SERVICE_ENV] === '1',
       },
       isAlive: async (socketPath) => {
@@ -925,46 +991,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     identity = await loadHostKey(options.dataPath, (message) => log.warn(message))
     settings = await SettingsStore.load(options.dataPath)
     settingsToFlush = settings
-    // A container publishes a port chosen before it starts, which a random one cannot be.
-    const wantedPort = options.env[DIRECT_PORT_ENV]?.trim()
-    if (wantedPort) {
-      const port = parsePort(wantedPort)
-      if (port === null) {
-        log.error(`${DIRECT_PORT_ENV} must be a port from 1024 to 65535; it is ignored`)
-      } else if (port !== settings.get().remote.direct.port) {
-        settings.update({ remote: { direct: { port } } })
-      }
-    }
-    const wantedListen = options.env[DIRECT_LISTEN_ENV]?.trim()
-    if (wantedListen) {
-      const parsed = parseListenEnv(wantedListen)
-      if (!parsed) {
-        log.error(
-          `${DIRECT_LISTEN_ENV} must be all, or names of interfaces and IP addresses separated ` +
-            'by commas; direct connections do not listen until it is',
-        )
-      }
-      settings.update({ remote: { direct: { listen: parsed ? parsed.listen : [] } } })
-    }
-    const wantedWebAdmin = options.env[WEB_REMOTE_ADMIN_ENV]?.trim()
-    if (wantedWebAdmin) {
-      const enabled = parseWebAdminEnv(wantedWebAdmin)
-      if (enabled === null) {
-        log.error(`${WEB_REMOTE_ADMIN_ENV} must be on/off or 1/0; it is ignored`)
-      } else if (enabled !== settings.get().remote.webRemoteAdmin) {
-        settings.update({ remote: { webRemoteAdmin: enabled } })
-      }
-    }
-    const wantedRelayMode = options.env[RELAY_MODE_ENV]?.trim().toLowerCase()
-    if (wantedRelayMode) {
-      if (isRelayRoutingMode(wantedRelayMode)) {
-        if (wantedRelayMode !== settings.get().remote.relayMode) {
-          settings.setRelayMode(wantedRelayMode)
-        }
-      } else {
-        log.error(`${RELAY_MODE_ENV} must be priority or auto; it is ignored`)
-      }
-    }
+    throwIfStartupAborted(options.signal)
+    const recovery = createDaemonSettingsRecovery({
+      settings,
+      dataPath: options.dataPath,
+      env: options.env,
+      log,
+      ...(options.unreadRetryIntervalMs !== undefined
+        ? { intervalMs: options.unreadRetryIntervalMs }
+        : {}),
+      isStopping: () => stopping,
+    })
+    settingsRecovery = recovery
     sshPort = await readSshPort(options.dataPath)
     const skippedUpdate = await readSkippedUpdate(options.dataPath)
     // The daemon always serves devices; the first run picks the direct connections' port, which
@@ -975,7 +1013,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     const systemLocale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale])
     setLocale(resolveLocale(settings.get().general.language, systemLocale))
     syncProcessProxy()
-    settings.onChange((next, changed) => {
+    recovery.onChange((next, changed) => {
       if (changed.has('general')) setLocale(resolveLocale(next.general.language, systemLocale))
       if (changed.has('proxy') || changed.has('remote')) syncProcessProxy()
       if (changed.has('proxy')) account?.onProxyChanged()
@@ -1092,6 +1130,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       })
     }
     const signedIn = (): boolean => account?.status().state === 'signed-in'
+    throwIfStartupAborted(options.signal)
     const marketAccount = (): MarketAccount | null => {
       const status = account?.status()
       return settings.get().cloud.enabled && status?.state === 'signed-in'
@@ -1114,17 +1153,19 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       log.warn(`Could not read the debug marker: ${(error as Error).message}`)
       return false
     })
-    debugPorts = await startDebugMode(options.debug || marked, (debug) =>
-      admin?.diagnosticsChanged(daemonDiagnosticsStatus(debug)),
+    const debug = options.debug || marked
+    debugPorts = await startDebugMode(debug, (status) =>
+      admin?.diagnosticsChanged(daemonDiagnosticsStatus(status)),
     )
     // The marker stays with the daemon, so a `kettu run` in a shell an agent or terminal starts is
-    // not taken for the service.
+    // not taken for the service. Strip any inherited INSPECT_ENV outside an explicit debug run.
     const hostEnv: NodeJS.ProcessEnv = {
       ...options.env,
       ...logEnvironment(),
-      ...(options.debug || marked ? { [INSPECT_ENV]: '1' } : {}),
     }
     delete hostEnv[SERVICE_ENV]
+    if (debug) hostEnv[INSPECT_ENV] = '1'
+    else delete hostEnv[INSPECT_ENV]
     const reportShelf = new ReportShelf(reportsFolder(options.dataPath))
     // The data folder is the user's alone, which is all that guards the keys without encryption.
     const marketKeys = await MarketKeys.load({
@@ -1185,7 +1226,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         `Could not initialize headless native plugins: ${error instanceof Error ? error.message : String(error)}`,
       )
     })
-    settings.onChange((_, changed) => {
+    recovery.onChange((_, changed) => {
       configSync?.localChanged()
       if (changed.has('marketplace')) marketKeys.prune()
     })
@@ -1249,7 +1290,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         arch: process.arch,
         ...(daemonUser ? { user: daemonUser } : {}),
       },
-      settings: () => settings.get(),
+      settings: () => withRuntimeDirectListen(settings.get(), directListenBlocked()),
       marketKeys: () => marketKeys.contentsForHost(),
       sshVault: () => sshVault.snapshot(),
       sshSecrets: () => sshSecrets.pushPayload(),
@@ -1313,8 +1354,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       marketAccount,
       projectMoves: (moves) =>
         settings.followMoves(moves, process.platform as 'darwin' | 'win32' | 'linux'),
-      settingsCall: (call) =>
-        answerSettingsCall(call, {
+      settingsCall: async (call) => {
+        if (settingsRecovery?.isUnread()) await settingsRecovery.retryNow()
+        return answerSettingsCall(call, {
           settings,
           desktop: false,
           facts: () => ({
@@ -1333,7 +1375,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             daemonAgentFolders.remember(configDir)
             return daemonAgentFolders.add(harnessId, name, configDir, { readOnlyExisting: true })
           },
-        }),
+        })
+      },
       themeCall: (call) =>
         themesRef
           ? answerThemeCall(call, {
@@ -1358,10 +1401,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           log.warn(`Could not keep the port for SSH: ${(error as Error).message}`)
         })
       },
-      admin: async (deviceId, method, params) =>
-        admin
-          ? admin.answer(deviceId, method, params)
-          : { error: { code: 'unavailable', message: t('hostAdmin.starting') } },
+      admin: async (deviceId, method, params) => {
+        if (!admin) return { error: { code: 'unavailable', message: t('hostAdmin.starting') } }
+        if (settingsRecovery?.isUnread()) await settingsRecovery.retryNow()
+        return admin.answer(deviceId, method, params)
+      },
       discoveryChanged: (event) => {
         admin?.discoveryChanged(event)
         for (const watcher of requestWatchers) watcher.notify({ type: 'discovery', event })
@@ -1392,7 +1436,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         send: (token, relay) => running.setToken(token, relay),
       })
     }
-    const multiOwnDeps = () => ({
+    const multiOwnDeps = (signal?: AbortSignal) => ({
       list: () => settings.get().remote.ownRelays,
       keyOf: (id: string) => accessKeyStore.current()[id] ?? null,
       saveKeyFor: async (id: string, key: string) => {
@@ -1407,13 +1451,16 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       remove: (id: string) => settings.removeOwnRelay(id),
       flush: () => settings.flush(),
       changed: () => running.relayChanged(),
-      check: async (opts: Parameters<typeof checkRelayHere>[0]) => {
+      check: async (opts: Parameters<typeof checkRelayHere>[0]): Promise<OwnRelayCheck> => {
+        if (opts.signal?.aborted || stopping) return { ok: false, problem: 'unreachable' }
         const checked = await checkRelayHere(opts)
+        if (opts.signal?.aborted || stopping) return { ok: false, problem: 'unreachable' }
         if (checked.ok) running.seedOwnRelayFeatures(checked.url, checked.pin, checked.features)
         return checked
       },
+      ...(signal ? { signal } : {}),
     })
-    ownRelay = (input) => {
+    ownRelay = (input, signal) => {
       const resolveTargetId = (): string => {
         const list = settings.get().remote.ownRelays
         const normalizedUrl = input.url.trim().replace(/\/+$/, '')
@@ -1432,15 +1479,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         current: () => settings.get().remote.ownRelay,
         apply: (own) => settings.useOwnRelay(own),
         changed: () => running.relayChanged(),
-        check: async (opts) => {
+        check: async (opts): Promise<OwnRelayCheck> => {
+          if (opts.signal?.aborted || stopping) return { ok: false, problem: 'unreachable' }
           const checked = await checkRelayHere(opts)
+          if (opts.signal?.aborted || stopping) return { ok: false, problem: 'unreachable' }
           if (checked.ok) running.seedOwnRelayFeatures(checked.url, checked.pin, checked.features)
           return checked
         },
+        ...(signal ? { signal } : {}),
       })
     }
-    ownRelayAdd = (input) => addOwnRelay(input, multiOwnDeps())
-    ownRelayUpdate = (input) => updateOwnRelay(input, multiOwnDeps())
+    ownRelayAdd = (input, signal) => addOwnRelay(input, multiOwnDeps(signal))
+    ownRelayUpdate = (input, signal) => updateOwnRelay(input, multiOwnDeps(signal))
     ownRelayRemove = (id) => removeOwnRelay(id, multiOwnDeps())
     const updaterFetch = proxiedFetch(
       () => settings.get().proxy,
@@ -1798,6 +1848,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       onAgentFolders: (folders) => {
         daemonAgentFolders = folders
       },
+      subscribeSettings: (listener) => recovery.onChange(listener),
       useOwnRelay: useOwn,
       addOwnRelay: addOwn,
       updateOwnRelay: updateOwn,
@@ -1874,12 +1925,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       }
     }
     applyVerbose()
-    settings.onChange((_, changed) => {
+    recovery.onChange((_, changed) => {
       if (changed.has('diagnostics')) applyVerbose()
       if (changed.has('remote')) void account?.syncClientName()
       if (changed.has('updates')) updater.settingsChanged(changed)
     })
+    throwIfStartupAborted(options.signal)
     running.start()
+    recovery.start()
     if (signedIn()) void account?.syncClientName()
     relayToken?.update()
     const clockJump = watchClockJump((jumpMs) => {
@@ -1891,85 +1944,41 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     })
     clockJumpRef = clockJump
     // A container names its relay(s) in the environment, checked and applied at every start.
-    const relayLinksRaw = options.env[RELAY_LINKS_ENV]?.trim()
-    const relayLink = options.env[RELAY_LINK_ENV]?.trim()
-    if (relayLinksRaw) {
-      void applyRelayLinks(relayLinksRaw)
-    } else if (relayLink) {
-      void applyRelayLink(relayLink)
-    }
-
-    async function applyRelayLink(link: string): Promise<void> {
-      const parsed = parseRelayLink(link)
-      if (!parsed?.key) {
-        log.error(`${RELAY_LINK_ENV} must be the link the relay printed, with its key`)
-        return
-      }
-      const current = settings.get().remote
-      const existing = current.ownRelays.find((entry) => entry.url === parsed.url)
-      if (
-        existing &&
-        existing.enabled &&
-        existing.pin === parsed.pin &&
-        accessKeyStore.current()[existing.id] === parsed.key
-      ) {
-        return
-      }
-      const result = await useOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
-      if (result.ok) log.info(`Using the relay in ${RELAY_LINK_ENV}`)
-      else log.error(`The relay in ${RELAY_LINK_ENV} did not pass its check: ${result.problem}`)
-    }
-
-    async function applyRelayLinks(raw: string): Promise<void> {
-      const items = raw
-        .split(/[\r\n,]+/)
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0)
-      // The log names a relay by its place in the variable, since its address is the owner's own.
-      for (const [index, item] of items.entries()) {
-        const which = `relay ${index + 1} in ${RELAY_LINKS_ENV}`
-        const parsed = parseRelayLink(item)
-        if (!parsed?.key) {
-          log.error(`${RELAY_LINKS_ENV} contains an invalid relay link (missing key or URL)`)
-          continue
-        }
-        const existing = settings.get().remote.ownRelays.find((entry) => entry.url === parsed.url)
-        if (existing) {
-          if (
-            existing.enabled &&
-            existing.pin === parsed.pin &&
-            accessKeyStore.current()[existing.id] === parsed.key
-          ) {
-            continue
-          }
-          const updated = await updateOwn({
-            id: existing.id,
-            url: parsed.url,
-            key: parsed.key,
-            pin: parsed.pin,
-            enabled: true,
-          })
-          if (updated.ok) log.info(`Updated ${which}`)
-          else log.error(`The ${which} failed its check: ${updated.problem}`)
-          continue
-        }
-        const added = await addOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
-        if (added.ok) log.info(`Added ${which}`)
-        else log.error(`The ${which} failed its check: ${added.problem}`)
-      }
-    }
+    relayEnvTask = startDaemonRelayEnv({
+      env: options.env,
+      signal: relayEnvAbort.signal,
+      isStopping: () => stopping,
+      getOwnRelays: () => settings.get().remote.ownRelays,
+      getAccessKey: (id) => accessKeyStore.current()[id] ?? null,
+      useOwn,
+      addOwn,
+      updateOwn,
+      log,
+    })
     log.info(
       `Kettu daemon ${options.version} running (pid ${process.pid}), data in ${options.dataPath}`,
     )
 
+    throwIfStartupAborted(options.signal)
     const stopWatchingThemes = watchThemeFolder(themesDir, () => themes.refresh({ rescan: true }))
     started = true
     let stopped: Promise<void> | null = null
     return {
       nativePlugins,
+      summary: buildDaemonStartupSummary({
+        version: options.version,
+        pid: process.pid,
+        dataPath: options.dataPath,
+        controlSocket: options.controlSocket,
+        remote: withRuntimeDirectListen(settings.get(), directListenBlocked()).remote,
+        signedIn: signedIn(),
+        accessKeys: accessKeyStore.current(),
+      }),
       stop: () => {
         stopped ??= (async () => {
           stopping = true
+          settingsRecovery?.stop()
+          relayEnvAbort.abort()
           log.info('Stopping')
           if (verboseTimer) {
             clearTimeout(verboseTimer)
@@ -1978,25 +1987,34 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           clockJump.stop()
           updater.stop()
           stopWatchingThemes()
-          await configSync?.flushAutomatic()
-          configSync?.stop()
-          relayToken?.stop()
-          account?.stop()
-          await Promise.all([account?.flush(), nativePlugins.dispose(), running.stop()])
-          try {
-            await flushBeforeExit(
-              [
-                { name: 'settings', flush: () => settings.flush(EXIT_FLUSH_OPTIONS) },
-                { name: 'market-keys', flush: () => marketKeys.flush() },
-                { name: 'ssh-audit', flush: () => sshAudit.flush() },
-                { name: 'sharing', flush: () => sharingStore.flush(EXIT_FLUSH_OPTIONS) },
-              ],
-              log,
-            )
-          } finally {
-            // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
-            await release(claimed, runtimeRecordPath)
-          }
+          await runBoundedDaemonStop(
+            {
+              flushConfigSync: configSync ? () => configSync!.flushAutomatic() : undefined,
+              stopSyncAndAccount: () => {
+                configSync?.stop()
+                relayToken?.stop()
+                account?.stop()
+              },
+              stopRelayEnv: relayEnvTask ? () => relayEnvTask! : undefined,
+              flushAccount: account ? () => account!.flush() : undefined,
+              disposeNativePlugins: () => nativePlugins.dispose(),
+              stopHosts: () => running.stop(),
+              flushStores: () =>
+                flushBeforeExit(
+                  [
+                    { name: 'settings', flush: () => settings.flush(EXIT_FLUSH_OPTIONS) },
+                    { name: 'market-keys', flush: () => marketKeys.flush() },
+                    { name: 'ssh-audit', flush: () => sshAudit.flush() },
+                    { name: 'sharing', flush: () => sharingStore.flush(EXIT_FLUSH_OPTIONS) },
+                  ],
+                  log,
+                ),
+              // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
+              releaseControl: () => release(claimed, runtimeRecordPath),
+            },
+            timeouts,
+            log,
+          )
           log.info('Stopped')
         })()
         return stopped
@@ -2005,56 +2023,38 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   } finally {
     if (!started) {
       stopping = true
+      settingsRecovery?.stop()
+      relayEnvAbort.abort()
       if (verboseTimer) {
         clearTimeout(verboseTimer)
         verboseTimer = null
       }
-      const errorText = (error: unknown): string =>
-        error instanceof Error ? error.message : String(error)
-      const stopQuietly = (name: string, fn: () => void): void => {
-        try {
-          fn()
-        } catch (error) {
-          log.warn(`Could not stop ${name} during startup rollback: ${errorText(error)}`)
-        }
-      }
-      const settleQuietly = async (
-        name: string,
-        fn: (() => Promise<void>) | undefined,
-      ): Promise<void> => {
-        if (!fn) return
-        try {
-          await fn()
-        } catch (error) {
-          log.warn(`Could not clean up ${name} during startup rollback: ${errorText(error)}`)
-        }
-      }
-      stopQuietly('clock-jump watcher', () => clockJumpRef?.stop())
-      stopQuietly('updater', () => updaterRef?.stop())
-      stopQuietly('config sync', () => configSync?.stop())
-      stopQuietly('relay token', () => relayToken?.stop())
-      stopQuietly('account', () => account?.stop())
-      await Promise.all([
-        settleQuietly('account', account ? () => account!.flush() : undefined),
-        settleQuietly(
-          'native plugins',
-          nativePluginsRef ? () => nativePluginsRef!.dispose() : undefined,
-        ),
-        settleQuietly('hosts', hosts ? () => hosts!.stop() : undefined),
-      ])
-      await Promise.all([
-        settleQuietly('settings', settingsToFlush ? () => settingsToFlush!.flush() : undefined),
-        settleQuietly(
-          'market keys',
-          marketKeysToFlush ? () => marketKeysToFlush!.flush() : undefined,
-        ),
-        settleQuietly('ssh audit', sshAuditToFlush ? () => sshAuditToFlush!.flush() : undefined),
-        settleQuietly(
-          'sharing store',
-          sharingStoreToFlush ? () => sharingStoreToFlush!.flush() : undefined,
-        ),
-      ])
-      await settleQuietly('control socket', () => release(claimed, runtimeRecordPath))
+      await runBoundedStartupRollback(
+        {
+          syncStops: [
+            ['clock-jump watcher', () => clockJumpRef?.stop()],
+            ['updater', () => updaterRef?.stop()],
+            ['config sync', () => configSync?.stop()],
+            ['relay token', () => relayToken?.stop()],
+            ['account', () => account?.stop()],
+          ],
+          serviceStops: [
+            ['relay env', relayEnvTask ? () => relayEnvTask! : undefined],
+            ['account', account ? () => account!.flush() : undefined],
+            ['native plugins', nativePluginsRef ? () => nativePluginsRef!.dispose() : undefined],
+            ['hosts', hosts ? () => hosts!.stop() : undefined],
+          ],
+          storeFlushes: [
+            ['settings', settingsToFlush ? () => settingsToFlush!.flush() : undefined],
+            ['market keys', marketKeysToFlush ? () => marketKeysToFlush!.flush() : undefined],
+            ['ssh audit', sshAuditToFlush ? () => sshAuditToFlush!.flush() : undefined],
+            ['sharing store', sharingStoreToFlush ? () => sharingStoreToFlush!.flush() : undefined],
+          ],
+          releaseControl: () => release(claimed, runtimeRecordPath),
+        },
+        timeouts.rollbackStepMs,
+        log,
+      )
     }
   }
 
@@ -2074,6 +2074,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       connectedDevices: hosts?.connectedDevices() ?? null,
       direct: hosts?.directStatus() ?? null,
       debug: debugPorts ? { inspectors: debugPorts.status().inspectors, file: debugFile() } : null,
+      ...daemonProxyStatusField(settingsToFlush?.get().proxy, options.env),
+      ...daemonSettingsStatusField(settingsToFlush),
       ...(hosts
         ? {
             relay: hosts.relayReport(),
@@ -2093,23 +2095,31 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
 
   function directReport(): DirectReport {
-    const { port, web, addresses, listen = null } = settings.get().remote.direct
-    return { port, web, own: addresses, listen, status: starting().directStatus() }
+    const {
+      port,
+      web,
+      addresses,
+      listen = null,
+    } = withRuntimeDirectListen(settings.get(), directListenBlocked()).remote.direct
+    return {
+      port,
+      web,
+      own: addresses,
+      listen,
+      ...(directListenBlocked() ? { listenEnvInvalid: true } : {}),
+      status: starting().directStatus(),
+    }
   }
 
   function proxyReport(): ProxyReport {
-    const current = settings.get()
-    return buildProxyReport(current.proxy, options.env, ownRelayBypassUrls(current), true)
+    return buildLiveProxyReport(settings, options.env)
   }
 
-  /** Applies a change to the settings, refused with the store's reason when it is not valid. */
-  function changeSettings(patch: unknown): void {
-    try {
+  /** Applies a change to settings.json and flushes it, rejecting when settings cannot be saved. */
+  function saveSettingsChange(patch: unknown): Promise<void> {
+    return saveDaemonSettings(settings, () => {
       settings.update(patch)
-    } catch (error) {
-      if (error instanceof SettingsError) throw new ControlError('invalid_params', error.message)
-      throw error
-    }
+    })
   }
 }
 

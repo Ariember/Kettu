@@ -164,6 +164,7 @@ pub(crate) struct WizardState {
     has_unpacked_local: bool,
     local_mcp_pending: Vec<PendingToken>,
     workflow_pending: Vec<PendingInstallAction>,
+    avatar_pending: Vec<PendingInstallAction>,
     pub(super) pending_plugins: VecDeque<PendingPluginStep>,
     pub(super) plugin_batch_total: usize,
     pub(super) plugin_batch_index: usize,
@@ -179,6 +180,7 @@ impl WizardState {
         self.inspect_pending.is_some()
             || !self.local_mcp_pending.is_empty()
             || !self.workflow_pending.is_empty()
+            || !self.avatar_pending.is_empty()
     }
 
     pub(crate) fn clear_results(&mut self) {
@@ -190,11 +192,47 @@ impl WizardState {
     }
 }
 
+fn avatar_folder(item: &WireAddInspectItem, local: bool) -> Option<&str> {
+    if !local || item.kind != "avatar-pack" || item.is_file || item.unpacked_from_short.is_some() {
+        return None;
+    }
+    item.local_path.as_deref().filter(|path| {
+        std::path::Path::new(path).is_absolute() && !path.chars().any(char::is_control)
+    })
+}
+
+fn avatar_install_result(value: &Value) -> Result<&str, Option<&str>> {
+    if value["action"] != "avatars.installFolder" {
+        return Err(None);
+    }
+    match value["ok"].as_bool() {
+        Some(true) => {
+            let pack = &value["pack"];
+            for field in ["id", "name", "version"] {
+                let Some(text) = pack[field].as_str() else {
+                    return Err(None);
+                };
+                if text.trim().is_empty() || text.chars().any(char::is_control) {
+                    return Err(None);
+                }
+            }
+            pack["name"].as_str().ok_or(None)
+        }
+        Some(false) => Err(value["problem"].as_str().filter(|problem| {
+            !problem.trim().is_empty()
+                && problem.len() <= 1024
+                && !problem.chars().any(char::is_control)
+        })),
+        None => Err(None),
+    }
+}
+
 fn kind_icon(kind: &str) -> &'static str {
     match kind {
         "agent-plugin" => "PuzzleIcon",
         "skill" => "SparklesIcon",
         "workflow" => "WorkflowSquare03Icon",
+        "avatar-pack" => "BotIcon",
         _ => "PlugSocketIcon",
     }
 }
@@ -212,6 +250,7 @@ fn kind_badge(item: &WireAddInspectItem, is_local: bool, t: Theme) -> &'static s
         }
         "skill" => t.tr("Skill", "技能"),
         "workflow" => t.tr("Workflow", "工作流"),
+        "avatar-pack" => t.tr("Avatar pack", "头像包"),
         "mcp-server" => {
             if item.is_mcpb {
                 t.tr("MCP Bundle (.mcpb)", "MCP 工具包 (.mcpb)")
@@ -231,6 +270,7 @@ fn selection_kind_summary(
     let mut plugins = 0usize;
     let mut skills = 0usize;
     let mut workflows = 0usize;
+    let mut avatars = 0usize;
     let mut mcps = 0usize;
     for item in items {
         if !item.valid || !selected.contains(&item.key) {
@@ -240,6 +280,7 @@ fn selection_kind_summary(
             "agent-plugin" => plugins += 1,
             "skill" => skills += 1,
             "workflow" => workflows += 1,
+            "avatar-pack" => avatars += 1,
             "mcp-server" => mcps += 1,
             _ => {}
         }
@@ -260,6 +301,7 @@ fn selection_kind_summary(
     push(skills, "skill", "skills", "技能");
     push(mcps, "MCP", "MCPs", "MCP");
     push(workflows, "workflow", "workflows", "工作流");
+    push(avatars, "avatar pack", "avatar packs", "头像包");
     parts.join(" · ")
 }
 
@@ -830,7 +872,14 @@ impl Workbench {
     }
 
     fn route_wizard_selected_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(resp) = self.live_market.install.wizard.result.clone() else {
+        let wizard = &self.live_market.install.wizard;
+        if wizard.is_busy()
+            || wizard.source_changed
+            || self.live_market.bound_row != Some(self.active)
+        {
+            return;
+        }
+        let Some(resp) = wizard.result.clone() else {
             return;
         };
         let chosen: Vec<WireAddInspectItem> = resp
@@ -948,6 +997,31 @@ impl Workbench {
                             .or_else(|| (!canonical_url.is_empty()).then(|| canonical_url.clone()));
                     }
                 }
+                "avatar-pack" => {
+                    let Some(path) = avatar_folder(item, is_local && !self.is_remote_workspace())
+                    else {
+                        self.notice(market_error_label("operation_restricted", self.theme), cx);
+                        continue;
+                    };
+                    let id = self.active;
+                    if let Some(token) = self.send_service(
+                        "market",
+                        id,
+                        json!({ "action": "avatars.installFolder", "path": path }),
+                        cx,
+                    ) {
+                        self.live_market
+                            .install
+                            .wizard
+                            .avatar_pending
+                            .push(PendingInstallAction {
+                                token: PendingToken { id, token },
+                                open_after: single,
+                            });
+                    } else {
+                        self.notice(market_error_label("request_failed", self.theme), cx);
+                    }
+                }
                 "workflow" => {
                     if let Some(ref handle) = item.handle {
                         let id = self.active;
@@ -1033,7 +1107,7 @@ impl Workbench {
             }
             match result {
                 Ok(val) => match serde_json::from_value::<WireAddInspectResponse>(val.clone()) {
-                    Ok(resp)
+                    Ok(mut resp)
                         if matches!(
                             (tab, resp.action.as_str(), resp.source_kind.as_str()),
                             (Some(SmartAddTab::Github), "add.inspectGithub", "github")
@@ -1046,6 +1120,10 @@ impl Workbench {
                                 .iter()
                                 .any(|item| item.unpacked_from_short.is_some());
                         self.live_market.install.wizard.has_unpacked_local = has_unpacked;
+                        let local = resp.source_kind == "local" && !self.is_remote_workspace();
+                        resp.items.retain(|item| {
+                            item.kind != "avatar-pack" || avatar_folder(item, local).is_some()
+                        });
 
                         let valid_keys: Vec<String> = resp
                             .items
@@ -1127,6 +1205,43 @@ impl Workbench {
                         }
                     }
                     Err(_) => self.notice(market_error_label("request_failed", self.theme), cx),
+                },
+                Err(code) => self.notice(market_error_label(code, self.theme), cx),
+            }
+            cx.notify();
+            return true;
+        }
+
+        if let Some(pos) = self
+            .live_market
+            .install
+            .wizard
+            .avatar_pending
+            .iter()
+            .position(|p| p.token.id == id && p.token.token == token)
+        {
+            let pending = self.live_market.install.wizard.avatar_pending.remove(pos);
+            if !row_matches || self.is_remote_workspace() {
+                return true;
+            }
+            match result {
+                Ok(value) => match avatar_install_result(value) {
+                    Ok(name) => {
+                        self.refresh_live_bot_avatar_packs(cx);
+                        self.live_settings.system.extensions.invalidate();
+                        if pending.open_after {
+                            self.live_market.space = Some(MarketSpace::Installed);
+                            self.live_market.installed_filter = Some(InstalledFilter::Themes);
+                        }
+                        let msg = if self.theme.zh {
+                            format!("已安装头像包：{name}")
+                        } else {
+                            format!("Installed avatar pack: {name}")
+                        };
+                        self.notice(msg, cx);
+                    }
+                    Err(Some(problem)) => self.notice(problem, cx),
+                    Err(None) => self.notice(market_error_label("request_failed", self.theme), cx),
                 },
                 Err(code) => self.notice(market_error_label(code, self.theme), cx),
             }
@@ -1224,8 +1339,8 @@ impl Workbench {
                                     .text_size(px(12.5))
                                     .text_color(t.c("shell-muted"))
                                     .child(t.tr(
-                                        "Auto-detects plugins, skills, MCP bundles (.mcpb), and workflows.",
-                                        "自动识别插件、技能、MCP 工具包 (.mcpb) 和工作流。",
+                                        "Auto-detects plugins, skills, MCP bundles (.mcpb), workflows, and local avatar packs.",
+                                        "自动识别插件、技能、MCP 工具包 (.mcpb)、工作流和本机头像包。",
                                     )),
                             ),
                     )
@@ -1465,8 +1580,8 @@ impl Workbench {
                     "该仓库中未检测到可安装的插件、技能、工作流或 MCP 配置。",
                 ),
                 "local_empty" => t.tr(
-                    "No installable plugin, skill, .mcpb bundle, or workflow found at this path.",
-                    "该路径下未检测到可安装的插件、技能、.mcpb 工具包或工作流。",
+                    "No installable plugin, skill, .mcpb bundle, workflow, or avatar pack found at this path.",
+                    "该路径下未检测到可安装的插件、技能、.mcpb 工具包、工作流或头像包。",
                 ),
                 other => market_error_label(other, t),
             };
@@ -1491,6 +1606,7 @@ impl Workbench {
         }
 
         let mut chosen_count = 0usize;
+        let mut avatar_selected = false;
         if let Some(resp) = self.live_market.install.wizard.result.clone()
             && !resp.items.is_empty()
         {
@@ -1505,6 +1621,16 @@ impl Workbench {
                 .iter()
                 .filter(|k| self.live_market.install.wizard.selected_keys.contains(*k))
                 .count();
+            avatar_selected = resp.items.iter().any(|item| {
+                item.valid
+                    && item.kind == "avatar-pack"
+                    && self
+                        .live_market
+                        .install
+                        .wizard
+                        .selected_keys
+                        .contains(&item.key)
+            });
             let all_selected = !valid_keys.is_empty() && chosen_count == valid_keys.len();
             let selectable = resp.items.len() > 1;
 
@@ -1775,6 +1901,15 @@ impl Workbench {
         };
         let submit_label = match tab {
             SmartAddTab::Mcp => t.tr("Parse & preview", "解析并预检").to_owned(),
+            SmartAddTab::Local if avatar_selected => {
+                if chosen_count == 1 {
+                    t.tr("Install avatar pack", "安装头像包").to_owned()
+                } else if t.zh {
+                    format!("安装所选（{chosen_count} 项）")
+                } else {
+                    format!("Install selected ({chosen_count})")
+                }
+            }
             SmartAddTab::Github | SmartAddTab::Local => {
                 if chosen_count > 0 {
                     if t.zh {
@@ -1902,6 +2037,57 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_folder_uses_only_the_inspected_local_directory() {
+        let path = if cfg!(windows) {
+            r"C:\Demo Bots\kit"
+        } else {
+            "/tmp/Demo Bots/kit"
+        };
+        let mut item: WireAddInspectItem = serde_json::from_value(json!({
+            "kind": "avatar-pack",
+            "key": "avatar-pack:kit",
+            "name": "Kit",
+            "localPath": path,
+            "localPathShort": "~/kit",
+            "valid": true
+        }))
+        .unwrap();
+        assert_eq!(avatar_folder(&item, true), Some(path));
+        assert_eq!(avatar_folder(&item, false), None);
+        item.unpacked_from_short = Some("bundle.zip".into());
+        assert_eq!(avatar_folder(&item, true), None);
+        item.unpacked_from_short = None;
+        item.is_file = true;
+        assert_eq!(avatar_folder(&item, true), None);
+        item.is_file = false;
+        item.local_path = Some("kit".into());
+        assert_eq!(avatar_folder(&item, true), None);
+        item.local_path = None;
+        assert_eq!(avatar_folder(&item, true), None);
+    }
+
+    #[test]
+    fn avatar_install_requires_a_confirmed_pack_and_surfaces_host_problems() {
+        let mut response = json!({
+            "action": "avatars.installFolder",
+            "ok": true,
+            "pack": { "id": "kit", "name": "Kit", "version": "1.2.3" }
+        });
+        assert_eq!(avatar_install_result(&response), Ok("Kit"));
+        response["action"] = json!("avatars.state");
+        assert_eq!(avatar_install_result(&response), Err(None));
+        response["action"] = json!("avatars.installFolder");
+        response["pack"]["id"] = Value::Null;
+        assert_eq!(avatar_install_result(&response), Err(None));
+        response["ok"] = json!(false);
+        response["problem"] = json!("Avatar image missing");
+        assert_eq!(
+            avatar_install_result(&response),
+            Err(Some("Avatar image missing"))
+        );
+    }
 
     #[test]
     fn deserializes_multi_kind_inspect_response_and_disables_invalid() {

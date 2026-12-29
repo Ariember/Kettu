@@ -786,6 +786,7 @@ export class SshForward {
   private stderr = ''
   private exitCode: number | null = null
   private liveStderr: (() => string) | null = null
+  private closed: Promise<void> | null = null
 
   constructor(
     private readonly program: SshProgram,
@@ -795,12 +796,33 @@ export class SshForward {
   /** Why the last ssh failed, or null while it runs or when it said nothing known. */
   problem(): SshProblem | null {
     if (this.exitCode === -1) return 'missing'
-    return this.exitCode === 255 ? sshProblem(this.stderr) : null
+    if (this.exitCode === 255) return sshProblem(this.stderr)
+    return this.exitCode === null && this.stderr ? sshProblem(this.stderr) : null
   }
 
   /** The end of what the last ssh said. */
   detail(): string {
     return lastLines(this.liveStderr ? this.liveStderr() : this.stderr)
+  }
+
+  /** Waits briefly for ssh's exit and stderr stream to finish closing after a failed dial. */
+  async settle(timeoutMs = 500, signal?: AbortSignal): Promise<void> {
+    if (!this.closed || signal?.aborted) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    await Promise.race([
+      this.closed,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+        timer.unref()
+        if (signal) {
+          onAbort = () => resolve()
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+      }),
+    ])
+    clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
   }
 
   /** Starts ssh; the transport is its standard input and output, closed once ssh exits. */

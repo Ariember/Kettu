@@ -294,14 +294,14 @@ pub(super) fn configure(
                 ),
         );
     if active {
-        top = top.child(note(t, t.setting("marketplace:themes.inUse")))
+        top = top.child(note(t, t.setting("marketplace:themes.inUseHere")))
     } else {
         top = top.child(secondary(
             t,
             action(
                 t,
                 "themes-use-entry",
-                t.setting("marketplace:themes.home.useTheme"),
+                t.setting("marketplace:themes.useHere"),
                 locked,
                 cx,
                 move |this, cx| this.send_theme_action(json!({"action":"themeChoose","id":id}), cx),

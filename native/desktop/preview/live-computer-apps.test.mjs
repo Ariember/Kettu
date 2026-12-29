@@ -103,6 +103,42 @@ export async function verifyComputerApps(LiveSettings, LiveClient) {
     assert.notEqual(computer.generation('fixture'), before)
     assert.equal((await forget({ id: app.id })).error, 'not_found')
     assert.deepEqual(await list(), [])
+    const grant = {
+      ...app,
+      installRoot: '/opt/reader',
+      publisher: 'studio',
+      path: '/opt/reader/app',
+    }
+    assert.equal(await push(grant), 'computerAppsChanged')
+    assert.deepEqual(settings.snapshot().computerUse.allowedApps, [grant])
+    const other = { ...grant, installRoot: '/opt/other', path: '/opt/other/app' }
+    assert.equal(await push(other), 'computerAppsChanged')
+    const grants = await list()
+    assert.deepEqual(
+      grants.map(({ id, name }) => ({ id, name })),
+      [app, app],
+    )
+    assert(!JSON.stringify(grants).includes('/opt/'))
+    assert.notEqual(grants[0].item, grants[1].item)
+    assert.equal((await forget({ id: app.id })).error, 'not_found')
+    assert.equal((await forget({ id: app.id, item: grants[1].item })).data.allowedApps.length, 1)
+    assert.deepEqual(settings.snapshot().computerUse.allowedApps, [grant])
+    assert.equal((await forget({ id: app.id, item: grants[0].item })).error, 'operation_restricted')
+    const block = { action: 'blockComputerApp', id: app.id.toUpperCase(), name: app.name }
+    const unblock = { action: 'unblockComputerApp', id: app.id }
+    assert.equal((await send({ ...block, id: '/opt/reader/app' })).error, 'invalid_request')
+    assert.equal((await send({ ...block, allowedApps: [] })).error, 'unexpected_field')
+    const blocked = (await send(block)).data
+    assert.deepEqual(blocked.allowedApps, [])
+    assert.deepEqual(blocked.blockedApps, [app])
+    assert.equal((await send(block)).error, 'conflict')
+    assert.equal(await push(grant), 'computerAppError')
+    const reopened = new LiveSettings(profile, 'en')
+    await reopened.load()
+    assert.deepEqual(reopened.host().computerUse.blockedApps, [app])
+    assert.deepEqual((await send(unblock)).data.blockedApps, [])
+    assert.equal((await send(unblock)).error, 'not_found')
+    assert.deepEqual(await list(), [])
     const restored = new LiveSettings(profile, 'en')
     await restored.load()
     assert.deepEqual(restored.host().computerUse.allowedApps, [])

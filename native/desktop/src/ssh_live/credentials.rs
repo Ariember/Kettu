@@ -184,7 +184,7 @@ impl State {
 impl Workbench {
     fn active_credential_form(&self) -> bool {
         self.overlay == Some(Overlay::Settings)
-            && self.settings.section == SectionId::Devtools
+            && self.settings.section == SectionId::SshServers
             && self.settings.subpage == Some(SubPage::SshCredentials)
             && self.settings.host_scope.is_none()
             && self.live.is_some()

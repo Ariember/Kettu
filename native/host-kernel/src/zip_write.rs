@@ -46,6 +46,7 @@ const ZIP_EOCD_BYTES: u64 = 22;
 const ZIP_TYPE_MASK: u32 = 0o170_000;
 const ZIP_MODE_FILE: u32 = 0o100_000;
 const ZIP_MODE_DIR: u32 = 0o040_000;
+const ZIP_MODE_SYMLINK: u32 = 0o120_000;
 const DEFAULT_FILE_MODE: u32 = 0o100_644;
 const DEFAULT_DIR_MODE: u32 = 0o040_755;
 const ZIP_DOS_DIR_ATTR: u32 = 0x10;
@@ -62,7 +63,7 @@ pub struct NativeZipWriteEntry {
     pub path: String,
     /// Uncompressed entry bytes (must be empty for directories).
     pub data: Buffer,
-    /// Optional entry kind: `"file"` (default) or `"directory"`.
+    /// A symlink stores its target verbatim as entry data and is never followed.
     pub kind: Option<String>,
     /// Optional compression override: `"deflate"` or `"store"`.
     pub compression: Option<String>,
@@ -91,6 +92,7 @@ pub struct NativeZipWriteOptions {
 enum WriteKind {
     File,
     Directory,
+    Symlink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,8 +230,16 @@ fn parse_kind(
             }
             Ok(WriteKind::Directory)
         }
+        Some("symlink") => {
+            if path.ends_with('/') || data_len == 0 {
+                return Err(ZipWriteError::InvalidArg(
+                    "ZIP symlink requires a file path and non-empty target.",
+                ));
+            }
+            Ok(WriteKind::Symlink)
+        }
         Some(_) => Err(ZipWriteError::InvalidArg(
-            "Invalid ZIP entry kind; expected \"file\" or \"directory\".",
+            "Invalid ZIP entry kind; expected \"file\", \"directory\" or \"symlink\".",
         )),
         None => {
             if path.ends_with('/') {
@@ -254,6 +264,7 @@ fn resolve_external_attrs(
         None | Some(0) => match kind {
             WriteKind::File => DEFAULT_FILE_MODE,
             WriteKind::Directory => DEFAULT_DIR_MODE,
+            WriteKind::Symlink => ZIP_MODE_SYMLINK | 0o777,
         },
         Some(raw) => {
             if raw > 0xffff {
@@ -265,6 +276,7 @@ fn resolve_external_attrs(
             let expected_type = match kind {
                 WriteKind::File => ZIP_MODE_FILE,
                 WriteKind::Directory => ZIP_MODE_DIR,
+                WriteKind::Symlink => ZIP_MODE_SYMLINK,
             };
             if type_bits == 0 {
                 expected_type | (raw & 0o7777)
@@ -278,7 +290,7 @@ fn resolve_external_attrs(
         }
     };
     let dos_attrs = match kind {
-        WriteKind::File => 0,
+        WriteKind::File | WriteKind::Symlink => 0,
         WriteKind::Directory => ZIP_DOS_DIR_ATTR,
     };
     Ok((unix_mode << 16) | dos_attrs)
@@ -849,6 +861,12 @@ mod tests {
 
         // Refuse symlink mode bits on regular files.
         assert!(resolve_external_attrs(WriteKind::File, Some(0o120_777)).is_err());
+        assert_eq!(
+            resolve_external_attrs(WriteKind::Symlink, None).unwrap(),
+            0o120_777 << 16
+        );
+        assert!(parse_kind(Some("symlink"), "link", 0).is_err());
+        assert!(parse_kind(Some("symlink"), "link/", 4).is_err());
         assert_eq!(
             resolve_external_attrs(WriteKind::File, Some(0o755)).unwrap(),
             0o100_755 << 16

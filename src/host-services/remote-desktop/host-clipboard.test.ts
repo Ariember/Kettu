@@ -193,6 +193,15 @@ describe('the clipboard of a computer under control', () => {
     expect(came()).toContainEqual(clipboardParts(0, 'copied')[0])
   })
 
+  it('does not accept clipboard input while the viewer is paused', async () => {
+    const { clipboard, send, inputs } = await connect()
+    send({ type: 'video.pause', paused: true })
+    send(pasteOf('not for a paused viewer'))
+    await delay(60)
+    expect(clipboard.held).toEqual({ kind: 'none' })
+    expect(inputs()).toEqual([])
+  })
+
   it('has a paste typed when it does not share', async () => {
     const { clipboard, send, inputs, ready } = await connect({ shareClipboard: false })
     expect(ready).toMatchObject([{ clipboard: false }, { clipboard: false }])

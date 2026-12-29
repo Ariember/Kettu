@@ -9,7 +9,7 @@ import { USER_FONT_KEYS } from '@shared/user-fonts'
 import { CUSTOM_MODEL_TIERS } from '@shared/workflow'
 import { settingFields, validateSettingsPatch } from '../settings-schema'
 import { CLIENT_PREFS_KEYS, PORTABLE_SETTINGS_KEYS } from './provider'
-import { SPLIT_SETTINGS } from './split-settings'
+import { SPLIT_SETTINGS, withoutSplitParts } from './split-settings'
 
 const HOW_TO_FIX = `
 
@@ -29,6 +29,7 @@ const TAKES: Record<string, string> = {
   'appearance.conversationWidth': 'standard wide',
   'appearance.effortStyle': 'morph vernier spectrum harmonic classic',
   'appearance.fonts': 'ui prose code uiCjk proseCjk codeCjk',
+  'appearance.modelLine': 'model effort source nearest full',
   'appearance.projectSort': 'manual activity',
   'appearance.reduceMotion': 'system always',
   'appearance.sidebarArrangement': 'byHost flat',
@@ -67,6 +68,7 @@ const TAKES: Record<string, string> = {
   'idleSessions.release': 'auto custom never',
   'notifications.soundTiming': 'background always',
   'notifications.sounds': 'approval turnEnded bot subtask error none glass pop tink chime basso',
+  'notifications.toastDuration': '6s 15s 30s manual',
   'startedSessions.reports': 'null 1 100',
   'startedSessions.unarchived': 'null 1 100',
   'startedSessions.working': 'null 1 100',
@@ -81,6 +83,7 @@ const TAKES: Record<string, string> = {
   'usage.limits': 'used left',
   'usage.sidebar': 'today cost limit off',
   'usage.tokenUnit': 'locale kmb',
+  'usage.turnDisplay': 'cost tokens both',
   'workflow.customModelTiers': 'fast balanced strong',
   'workflow.defaultStepAgent': 'mode auto mode session',
   'workflow.maxWorkingSteps': '1 2 3 4 5 6 7 8 9 10 11 12',
@@ -112,6 +115,7 @@ function namedValues(key: string): string {
     return (message.match(/"[^"]+"|\bnull\b|\b\d+\b/g) ?? [])
       .map((value) => value.replaceAll('"', ''))
       .filter((value) => value !== '?' && !Object.hasOwn(SPLIT_SETTINGS, `${key}.${value}`))
+      .filter((value) => withoutSplitParts(key, value) !== undefined)
       .join(' ')
   }
   throw new Error(`"${key}" takes anything`)

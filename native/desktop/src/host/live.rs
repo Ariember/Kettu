@@ -4,6 +4,9 @@ mod linked;
 pub(crate) mod options;
 pub(crate) mod projects;
 pub(crate) mod sessions;
+mod stream_paint;
+
+pub(crate) use stream_paint::StreamPaint;
 
 use super::{Request, Update, review};
 use crate::{Page, Session, Theme, Workbench};
@@ -53,8 +56,17 @@ impl ModeLook {
 }
 
 #[derive(Deserialize, Debug, PartialEq, Eq)]
+pub(crate) struct ModelOrigin {
+    pub source: String,
+    #[serde(default)]
+    pub upstream: String,
+}
+
+#[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Choice {
+    #[serde(default)]
+    pub origin: Option<ModelOrigin>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -173,6 +185,8 @@ pub(super) struct Summary {
     pinned_at: Option<i64>,
     pin_scope: Option<String>,
     archived_at: Option<i64>,
+    #[serde(default)]
+    auto_archived: bool,
     handle: Option<String>,
     #[serde(default)]
     child: bool,
@@ -303,6 +317,8 @@ pub(crate) struct Slot {
     summary_cache: crate::session::SummaryCache,
     prs: Vec<crate::sidebar::rows::SessionPullRequest>,
     change: Option<sessions::Pending>,
+    pub(crate) auto_archived: bool,
+    restore_error: Option<String>,
 }
 
 impl Slot {
@@ -420,6 +436,7 @@ impl Slot {
         self.handle = None;
         self.change = None;
         self.delete_token = None;
+        self.restore_error = None;
     }
 
     pub(super) fn accept(&mut self, epoch: Option<u32>, from: usize) -> Result<bool, &'static str> {
@@ -442,7 +459,7 @@ impl Slot {
 
 impl Session {
     fn needs_live_thread(&self, page: Page, visible_chat: bool) -> bool {
-        if !self.session_available() {
+        if !self.can_open_thread() {
             return false;
         }
         match page {
@@ -489,13 +506,18 @@ impl Session {
         self.live.project_pinned_at = summary
             .pinned_at
             .filter(|_| summary.pin_scope.as_deref() == Some("project"));
-        if self.archived || summary.archived_at.is_some() {
+        if !self.archived && summary.archived_at.is_some() {
             self.live.synced = false;
             self.live.launching = false;
             self.live.launching_worktree = false;
             self.live.error = None;
         }
-        self.archived = summary.archived_at.is_some();
+        let archived = summary.archived_at.is_some();
+        if !archived || !self.archived {
+            self.live.restore_error = None;
+        }
+        self.live.auto_archived = archived && summary.auto_archived;
+        self.archived = archived;
         if self.archived {
             self.unread = false;
         } else if let Some(unread) = summary.unread {
@@ -550,8 +572,11 @@ impl Session {
         if self.live.delete_token.is_some() && !self.live.unlisted {
             return Some("deleting");
         }
-        if !self.session_available() {
+        if !self.can_open_thread() {
             return Some("not_found");
+        }
+        if self.live.restoring() {
+            return Some("restoring");
         }
         if self.live.archiving() {
             return Some(if self.live.deleting() {
@@ -853,6 +878,14 @@ impl Workbench {
         {
             return Err("operation_restricted".into());
         }
+        if session.archived
+            && !matches!(
+                request,
+                Request::Prompt { .. } | Request::Queue { .. } | Request::Page
+            )
+        {
+            return Err("operation_restricted".into());
+        }
         if let Some(reason) = session.live_blocker() {
             return Err(reason.into());
         }
@@ -883,7 +916,7 @@ impl Workbench {
         Ok(request)
     }
 
-    /// Keep open chats and pending reviews visible in Overview subscribed.
+    /// Keep open chats, the selected Overview session and pending reviews subscribed.
     /// Reopening a row gets a fresh snapshot with a new epoch.
     pub(crate) fn sync_live_sessions(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.host.as_ref().is_some_and(|host| host.ready) {
@@ -894,11 +927,16 @@ impl Workbench {
         {
             self.on_new_session_left(cx);
         }
-        let task_row = self
+        let linked_row = self
             .live_tasks_conversation_session_id()
+            .and_then(|key| self.live.as_ref()?.rows.get(key).copied())
+            .or_else(|| self.bot_terminal_row());
+        let overview_row = self
+            .overview_viewer_id()
             .and_then(|key| self.live.as_ref()?.rows.get(key).copied());
         for id in 0..self.sessions.len() {
-            let visible = (task_row == Some(id) && self.sessions[id].session_available())
+            let visible = ((linked_row == Some(id) || overview_row == Some(id))
+                && self.sessions[id].session_available())
                 || self.sessions[id]
                     .needs_live_thread(self.page, self.active == id || self.split.contains(id));
             let slot = &self.sessions[id].live;
@@ -1295,6 +1333,7 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
         "checking" => t.tr("Checking agent and models…", "正在检查智能体和模型…"),
         "opening" => t.tr("Loading conversation…", "正在载入会话…"),
         "archiving" => t.tr("Archiving session…", "正在归档会话…"),
+        "restoring" => t.tr("Restoring session…", "正在恢复会话…"),
         "deleting" => t.tr("Deleting session…", "正在删除会话…"),
         "archive_busy" => t.tr(
             "Finish active work, answer requests and clear the queue before archiving.",

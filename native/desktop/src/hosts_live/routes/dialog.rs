@@ -86,6 +86,22 @@ impl Workbench {
                 body,
                 actions,
             )
+        } else if d.overrides {
+            (
+                t.setting("remote.relay.overrides.dialogTitle").to_owned(),
+                t.setting("remote.relay.overrides.dialogDescription"),
+                self.relay_override_groups(s, cx),
+                row().justify_end().child(primary_btn(
+                    t,
+                    "close-relay-overrides",
+                    t.setting("hosts.add.done"),
+                    None,
+                    cx,
+                    |app, window, cx| {
+                        app.close_route_dialog(window, cx);
+                    },
+                )),
+            )
         } else {
             let measure = self.measure_relay_nodes(s.revision, true, cx);
             (
@@ -131,7 +147,7 @@ impl Workbench {
             .track_focus(&d.focus)
             .aria_label(title.clone())
             .w_full()
-            .max_w(px(472.))
+            .max_w(px(if d.overrides { 560. } else { 472. }))
             .max_h_full()
             .bg(t.c("popover"))
             .rounded(px(16.))

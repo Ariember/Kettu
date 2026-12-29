@@ -39,6 +39,7 @@ describe('resolveMentionMenuLayout', () => {
       showBotsGroup: true,
       showAgentsGroup: true,
       showModelAssignGroup: false,
+      showHostsGroup: false,
       showSessionsGroup: false,
     })
   })
@@ -87,6 +88,7 @@ describe('resolveMentionMenuLayout', () => {
       showBotsGroup: false,
       showAgentsGroup: false,
       showModelAssignGroup: false,
+      showHostsGroup: false,
       showSessionsGroup: false,
     })
   })
@@ -113,6 +115,7 @@ describe('resolveMentionMenuLayout', () => {
       showBotsGroup: true,
       showAgentsGroup: false,
       showModelAssignGroup: false,
+      showHostsGroup: false,
       showSessionsGroup: true,
     })
 
@@ -158,6 +161,7 @@ describe('resolveMentionMenuLayout', () => {
       showBotsGroup: true,
       showAgentsGroup: false,
       showModelAssignGroup: true,
+      showHostsGroup: false,
       showSessionsGroup: true,
     })
 
@@ -184,7 +188,36 @@ describe('resolveMentionMenuLayout', () => {
       showBotsGroup: false,
       showAgentsGroup: false,
       showModelAssignGroup: false,
+      showHostsGroup: false,
       showSessionsGroup: true,
+    })
+
+    const hostBrowse = resolveMentionMenuLayout({
+      inBotChat: false,
+      fileBrowseMode: false,
+      hostBrowseMode: true,
+      botCount: 2,
+      agentCount: 0,
+      hasModelAssignEntry: true,
+      hostCount: 6,
+      sessionCount: 3,
+      showEmptySessionsNote: false,
+      hasBrowseFilesEntry: true,
+      fileCount: 5,
+      browserTabCount: 0,
+      pluginVisible: false,
+    })
+
+    expect(hostBrowse).toEqual({
+      showTopZone: true,
+      showBottomZone: false,
+      showDivider: false,
+      showReferenceFilesHeading: false,
+      showBotsGroup: false,
+      showAgentsGroup: false,
+      showModelAssignGroup: false,
+      showHostsGroup: true,
+      showSessionsGroup: false,
     })
   })
 

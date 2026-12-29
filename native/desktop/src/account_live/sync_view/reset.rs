@@ -24,29 +24,31 @@ impl Workbench {
             None,
         ))
         .child(
-            card(t, false).child(setting_row(
-                t,
-                "reset-vault",
-                self.settings.row_state(),
-                true,
-                t.setting("sync.danger.resetName"),
-                Some(t.setting("sync.danger.resetDesc")),
-                danger_btn(
+            card(t, false)
+                .child(setting_row(
                     t,
-                    "sync-reset-open",
-                    t.setting("sync.danger.resetButton"),
-                    false,
-                    cx,
-                    move |this, window, cx| {
-                        if enabled {
-                            this.request_vault_reset(revision, false, window, cx);
-                        }
-                    },
-                )
-                .when(!enabled, |button| {
-                    button.tab_stop(false).opacity(0.45).cursor_default()
-                }),
-            )),
+                    "reset-vault",
+                    self.settings.row_state(),
+                    true,
+                    t.setting("sync.danger.resetName"),
+                    Some(t.setting("sync.danger.resetDesc")),
+                    danger_btn(
+                        t,
+                        "sync-reset-open",
+                        t.setting("sync.danger.resetButton"),
+                        false,
+                        cx,
+                        move |this, window, cx| {
+                            if enabled {
+                                this.request_vault_reset(revision, false, window, cx);
+                            }
+                        },
+                    )
+                    .when(!enabled, |button| {
+                        button.tab_stop(false).opacity(0.45).cursor_default()
+                    }),
+                ))
+                .children(action_error(t, sync, Target::Reset).map(|e| e.mx(px(16.)).mb(px(8.)))),
         )
     }
 }

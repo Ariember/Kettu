@@ -59,6 +59,7 @@ import {
 } from './live-plugin-system'
 import { LivePluginRemote } from './live-plugin-remote'
 import { LiveNative } from './live-native'
+import { remoteClipboard } from './live-rd-clipboard'
 import { HostingNotificationFeed } from './live-hosting-notifications'
 import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
 import { RemoteHub } from './live-remote-hub'
@@ -459,7 +460,8 @@ export async function startLiveService(
     marketCalls = new LiveMarketCalls()
     terminalBinding = new LiveTerminalBinding()
     deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
-    native = new LiveNative(profile.dir, settings)
+    const clipboard = remoteClipboard()
+    native = new LiveNative(profile.dir, settings, { clipboard })
     hostingNotifications = new HostingNotificationFeed()
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
@@ -804,6 +806,7 @@ export async function startLiveService(
     }
     settings.onAppearanceChange(pushAppearance)
     const runtime: DesktopRuntime = {
+      remoteClipboard: clipboard,
       onHostAccount(id, market) {
         if (closing) return
         activeAccount = id
@@ -867,6 +870,11 @@ export async function startLiveService(
       },
       syncMarketSecrets: credentials.syncSecrets.bind(credentials),
       setAgentEnv: credentials.setAgentEnv.bind(credentials),
+      prepareAgentRemove: async (agentId, release) => {
+        const activeHost = requireHost()
+        await activeHost.prepareAgentRemove(agentId, release)
+        if (activeHost !== requireHost()) throw new ServiceError('host_start_failed')
+      },
       computer,
       publishingHost: {
         artifacts: () => requireHost().artifacts.briefs(),

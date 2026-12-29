@@ -27,7 +27,7 @@ export type ClipboardText = { kind: 'text'; text: string } | { kind: 'none' | 'p
 
 /** This device's own clipboard, as a page that shows another computer's screen may use it. */
 export interface RemoteDesktopOwnClipboard {
-  read(): Promise<ClipboardText>
+  read(signal?: AbortSignal): Promise<ClipboardText>
   /**
    * Rejects when the clipboard does not get the text. A write that waits for its turn, or for
    * another program, gives up once `signal` is aborted.

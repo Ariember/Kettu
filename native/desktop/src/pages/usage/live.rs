@@ -3997,7 +3997,43 @@ fn render_resets_ahead_card(
         .child(body)
 }
 
+#[derive(Clone)]
+struct PlanCardDrag {
+    keys: std::rc::Rc<[String]>,
+    index: usize,
+}
+
+fn order_popover_cards(cards: &mut [&PlanCard], order: &[String]) {
+    let positions: std::collections::HashMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key.as_str(), i))
+        .collect();
+    cards.sort_by_key(|card| {
+        positions
+            .get(card.card_key())
+            .copied()
+            .unwrap_or(order.len())
+    });
+}
+
 impl Workbench {
+    fn move_plan_card(&mut self, source: &PlanCardDrag, to: usize, cx: &mut gpui::Context<Self>) {
+        if source.index == to || to >= source.keys.len() {
+            return;
+        }
+        self.live_usage.card_order =
+            reorder_card_keys(&source.keys, &self.live_usage.card_order, source.index, to);
+        self.save_live_quota_prefs(cx);
+        cx.notify();
+    }
+
+    fn open_quota_from_popover(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        self.sidebar.close_popups();
+        self.live_usage.view = LiveUsageView::Quota;
+        self.navigate(crate::Page::Usage, window, cx);
+    }
+
     /// Width of the sidebar's plan limits popover.
     pub(crate) const PLAN_POPOVER_W: f32 = 320.0;
 
@@ -4028,28 +4064,28 @@ impl Workbench {
             &[]
         };
         let mut cards = crate::sidebar::plan_ring::popover_cards(raw_cards, current_key, now);
-        if self.live.is_some() && cards.len() > 1 {
-            let pin_first = current_key.is_some_and(|k| cards[0].card_key() == k);
-            if pin_first {
-                let first = cards[0];
-                let mut rest = sort_plan_cards(
-                    &cards[1..],
-                    self.live_usage.quota_sort,
-                    now,
-                    &self.live_usage.card_order,
-                );
-                cards.clear();
-                cards.push(first);
-                cards.append(&mut rest);
-            } else {
-                cards = sort_plan_cards(
-                    &cards,
-                    self.live_usage.quota_sort,
-                    now,
-                    &self.live_usage.card_order,
-                );
-            }
+        if self.live.is_some() && !self.live_usage.card_order.is_empty() {
+            order_popover_cards(&mut cards, &self.live_usage.card_order);
         }
+        let has_native = !cards.is_empty();
+        let card_keys: std::rc::Rc<[String]> = cards
+            .iter()
+            .map(|card| card.card_key().to_owned())
+            .collect();
+        let sortable = self.live.is_some() && cards.len() > 1;
+        let groups: Vec<_> = self
+            .live_usage
+            .external_quotas()
+            .groups
+            .iter()
+            .filter_map(|group| {
+                let cards: Vec<_> = group
+                    .plan_cards(false)
+                    .filter(|card| crate::sidebar::plan_ring::has_ring_display(card, now))
+                    .collect();
+                (!cards.is_empty()).then_some((group, cards))
+            })
+            .collect();
         // Shell padding and border, then the well's padding.
         let inner = Self::PLAN_POPOVER_W - 12.0 - 8.0;
         let half = (inner - 4.0) / 2.0;
@@ -4112,7 +4148,7 @@ impl Workbench {
                     ),
             );
 
-        let body = if cards.is_empty() {
+        let body = if !has_native && groups.is_empty() {
             div()
                 .p(px(8.0))
                 .text_size(px(12.0))
@@ -4132,18 +4168,162 @@ impl Workbench {
         } else {
             row().flex_wrap().items_start().gap(px(4.0)).children(
                 cards.into_iter().enumerate().map(|(i, card)| {
-                    let full = wide[i];
+                    let drag = PlanCardDrag {
+                        keys: card_keys.clone(),
+                        index: i,
+                    };
+                    let target = drag.clone();
+                    let source = drag.clone();
                     render_popover_plan_card(card, show_left, now, t)
                         .id(("plan-pop-card", i))
-                        .w(px(if full { inner } else { half }))
+                        .role(gpui::Role::Button)
+                        .focusable()
+                        .tab_stop(true)
+                        .when_some(
+                            self.live_usage.plan_first_focus.as_ref().filter(|_| i == 0),
+                            |el, handle| el.track_focus(handle),
+                        )
+                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        .w(px(if wide[i] { inner } else { half }))
+                        .when(sortable, |el| {
+                            el.on_drag(drag, |_, _, _, cx| cx.new(|_| gpui::Empty))
+                                .drag_over::<PlanCardDrag>(move |style, from, _, _| {
+                                    if from.index == i {
+                                        style
+                                    } else {
+                                        style
+                                            .bg(t.c("control-on-tint"))
+                                            .border_color(t.c("control-on"))
+                                    }
+                                })
+                                .on_drop(cx.listener(move |this, from: &PlanCardDrag, _, cx| {
+                                    if from.keys == target.keys {
+                                        this.move_plan_card(from, i, cx);
+                                    }
+                                }))
+                        })
+                        .on_key_down(cx.listener(
+                            move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                let key = &event.keystroke;
+                                let step = match key.key.as_str() {
+                                    "left" | "up" => -1,
+                                    "right" | "down" => 1,
+                                    "enter" | "space" if !key.modifiers.modified() => {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        this.open_quota_from_popover(window, cx);
+                                        return;
+                                    }
+                                    _ => return,
+                                };
+                                if key.modifiers.modified() && !key.modifiers.alt {
+                                    return;
+                                }
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                if key.modifiers.alt {
+                                    let Some(to) = i
+                                        .checked_add_signed(step)
+                                        .filter(|to| *to < source.keys.len())
+                                    else {
+                                        return;
+                                    };
+                                    if !sortable {
+                                        return;
+                                    }
+                                    this.move_plan_card(&source, to, cx);
+                                }
+                                if step < 0 {
+                                    window.focus_prev(cx);
+                                } else {
+                                    window.focus_next(cx);
+                                }
+                            },
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.live_usage.view = LiveUsageView::Quota;
-                            this.navigate(crate::Page::Usage, window, cx);
+                            this.open_quota_from_popover(window, cx)
                         }))
                 }),
             )
         };
+        let mut sections = col().gap(px(6.0)).child(body);
+        for (group_index, (group, group_cards)) in groups.iter().enumerate() {
+            let key = group.source.source_key.clone();
+            let selected = self.live_usage.ring_external_sources.contains(&key);
+            let header = row()
+                .gap(px(6.))
+                .px(px(4.))
+                .py(px(2.))
+                .text_size(px(11.5))
+                .text_color(t.c("text-tertiary"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(group.source.title.clone()),
+                )
+                .when(has_native, |el| {
+                    el.child(
+                        row()
+                            .id(("plan-pop-ring-source", group_index))
+                            .focusable()
+                            .tab_stop(true)
+                            .gap(px(4.))
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .focus_visible(|s| s.bg(t.c("bg-selected")))
+                            .when(selected, |el| {
+                                el.bg(t.c("control-on-tint")).child(icon(
+                                    "Tick02Icon",
+                                    12.,
+                                    t.c("control-on"),
+                                ))
+                            })
+                            .child(t.tr("In summary", "计入概览"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.live_usage.ring_external_sources.remove(&key) {
+                                    this.live_usage.ring_external_sources.insert(key.clone());
+                                }
+                                this.save_live_quota_prefs(cx);
+                                cx.notify();
+                            })),
+                    )
+                });
+            let refs: Vec<_> = group_cards.iter().collect();
+            let wide = full_width_cards(&refs);
+            let grid = row().flex_wrap().items_start().gap(px(4.)).children(
+                group_cards.iter().enumerate().map(|(i, card)| {
+                    render_popover_plan_card(card, show_left, now, t)
+                        .id(("plan-pop-external", i))
+                        .role(gpui::Role::Button)
+                        .focusable()
+                        .tab_stop(true)
+                        .when_some(
+                            self.live_usage
+                                .plan_first_focus
+                                .as_ref()
+                                .filter(|_| !has_native && group_index == 0 && i == 0),
+                            |el, handle| el.track_focus(handle),
+                        )
+                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        .w(px(if wide[i] { inner } else { half }))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_quota_from_popover(window, cx)
+                        }))
+                }),
+            );
+            sections = sections.child(
+                col()
+                    .id(("plan-pop-group", group_index))
+                    .gap(px(4.))
+                    .child(header)
+                    .child(grid),
+            );
+        }
 
         col()
             .child(head)
@@ -4155,7 +4335,7 @@ impl Workbench {
                     .p(px(4.0))
                     .rounded(px(10.0))
                     .bg(t.c("menu-well"))
-                    .child(body),
+                    .child(sections),
             )
             .child(
                 row()
@@ -4621,6 +4801,22 @@ fn render_live_figures(
         }
     } else {
         t.tr("No usage", "无用量").into()
+    };
+    let req_line2 = if !is_turns && p.unknown_requests > 0 {
+        let unknown = t
+            .setting(if p.unknown_requests == 1 && !t.zh {
+                "usage:figures.unknownShort_one"
+            } else {
+                "usage:figures.unknownShort_other"
+            })
+            .replace("{{count}}", &format_count_compact(p.unknown_requests));
+        if req_count > 0 {
+            format!("{req_line2} · {unknown}")
+        } else {
+            unknown
+        }
+    } else {
+        req_line2
     };
     let req_bars = render_mini_bars(
         "live-usg-mini-req",
@@ -5093,6 +5289,15 @@ fn render_live_footnote(
         } else {
             left_parts.push(format!("{tok} tokens without a price aren’t counted"));
         }
+    }
+    if figures.parts.unknown_requests > 0 {
+        let count = figures.parts.unknown_requests;
+        let label = t.setting(if count == 1 && !t.zh {
+            "usage:foot.unknown_one"
+        } else {
+            "usage:foot.unknown_other"
+        });
+        left_parts.push(label.replace("{{count}}", &format_count_compact(count)));
     }
     let mut right_parts: Vec<String> = Vec::new();
     let log_agents: Vec<String> = snapshot
@@ -6102,7 +6307,7 @@ fn trend_footer(
 
 #[cfg(test)]
 mod usage_view_tests {
-    use super::{full_width_cards, nice_step, plan_pools};
+    use super::{full_width_cards, nice_step, order_popover_cards, plan_pools};
     use crate::usage_live::{PlanCard, PlanLimit};
 
     fn card(pools: &[Option<&str>]) -> PlanCard {
@@ -6129,6 +6334,23 @@ mod usage_view_tests {
                 .collect(),
             balances: Vec::new(),
         }
+    }
+
+    #[test]
+    fn popover_remembers_a_manual_move_and_keeps_new_accounts_ranked() {
+        let cards = ["current", "tight", "other", "moved"].map(|id| PlanCard {
+            id: id.into(),
+            ..Default::default()
+        });
+        let mut refs = cards.iter().collect::<Vec<_>>();
+        order_popover_cards(
+            &mut refs,
+            &["gone".into(), "moved".into(), "current".into()],
+        );
+        assert_eq!(
+            refs.iter().map(|card| card.card_key()).collect::<Vec<_>>(),
+            ["moved", "current", "tight", "other"]
+        );
     }
 
     #[test]

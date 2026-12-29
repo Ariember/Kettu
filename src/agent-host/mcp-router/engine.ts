@@ -8,6 +8,7 @@
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
 import type { Answers } from './answers'
+import { PROJECT_SERVER } from './tool-changes'
 import {
   DEFAULT_CACHE_SCOPE,
   DEFAULT_TTL_MS,
@@ -77,6 +78,8 @@ export interface LinkPolicy {
   heldCall?(name: string): ToolHold | null
   /** A tool call through the link ended. */
   called?(outcome: CallOutcome): void
+  /** Called with every upstream tool name on a `tools/list` page before local filtering. */
+  listedRawTools?(cursor: string | undefined, names: string[]): void
 }
 
 const OPEN_POLICY: LinkPolicy = { toolOff: () => false, serverOff: () => false }
@@ -870,7 +873,10 @@ export class Instance {
         result,
       )
     }
-    const shown = result && forwarded.method === 'tools/list' ? link.filterTools(result) : result
+    const shown =
+      result && forwarded.method === 'tools/list'
+        ? link.filterTools(result, forwarded.params?.cursor)
+        : result
     const shaped = shown
       ? link.era === 'modern'
         ? modernResult(forwarded.method, shown, {
@@ -1071,6 +1077,7 @@ export class Link {
   >()
   /** The link's tool calls not yet answered, by its own id, for their records. */
   private readonly calls = new Map<Id, { tool: string; at: number; refused?: boolean }>()
+  private inputEnded = false
   private closed = false
 
   constructor(
@@ -1082,6 +1089,22 @@ export class Link {
     instance.attach(this)
     down.onmessage = (message) => this.received(message)
     down.onclose = () => this.close()
+    if ('oninputend' in down) {
+      ;(down as Transport & { oninputend?: () => void }).oninputend = () => this.endInput()
+    }
+  }
+
+  /**
+   * The client closed its input side while waiting for in-flight replies: stop accepting new
+   * client messages and immediately fail any server-to-client requests it can no longer answer.
+   */
+  endInput(): void {
+    if (this.closed || this.inputEnded) return
+    this.inputEnded = true
+    for (const [id, asked] of this.asked) {
+      asked.resolve(errorResponse(id, INTERNAL_ERROR, 'The client disconnected'))
+    }
+    this.asked.clear()
   }
 
   close(): void {
@@ -1140,7 +1163,14 @@ export class Link {
   }
 
   /** A list of tools as this link's agent may see it: without those off or held back. */
-  filterTools(result: Record<string, unknown>): Record<string, unknown> {
+  filterTools(result: Record<string, unknown>, cursor?: unknown): Record<string, unknown> {
+    if (this.policy.listedRawTools && Array.isArray(result.tools)) {
+      const names: string[] = []
+      for (const tool of result.tools) {
+        if (isRecord(tool) && typeof tool.name === 'string') names.push(tool.name)
+      }
+      this.policy.listedRawTools(typeof cursor === 'string' ? cursor : undefined, names)
+    }
     return withoutTools(
       result,
       (tool) =>
@@ -1207,7 +1237,7 @@ export class Link {
   ): Promise<Response | null> {
     const id = `kettu-ask-${this.nextAsk++}`
     return new Promise((resolve) => {
-      if (this.closed) {
+      if (this.closed || this.inputEnded) {
         resolve(errorResponse(id, INTERNAL_ERROR, 'The client disconnected'))
         return
       }
@@ -1253,6 +1283,7 @@ export class Link {
   }
 
   private received(raw: unknown): void {
+    if (this.closed || this.inputEnded) return
     const message = readMessage(raw)
     if (!message) return
     this.lastActive = Date.now()
@@ -1381,7 +1412,10 @@ export class Link {
       const kept = instance.options.lazy ? instance.kept() : null
       const cached = kept?.lists[request.method]
       if (isRecord(cached)) {
-        const shown = request.method === 'tools/list' ? this.filterTools(cached) : cached
+        const shown =
+          request.method === 'tools/list'
+            ? this.filterTools(cached, request.params?.cursor)
+            : cached
         return this.reply(
           resultResponse(request.id, this.shapeResult(request.method, shown, kept, true)),
         )
@@ -1421,11 +1455,13 @@ export class Link {
     if (typeof tool !== 'string') return null
     if (this.policy.toolOff(tool)) return `The tool ${tool} of ${name} is turned off in Kettu`
     const held = this.policy.heldCall?.(tool) ?? null
-    if (held === 'added') {
-      return `The tool ${tool} of ${name} is new; the user must accept it in Kettu's Marketplace before agents can use it`
-    }
-    if (held === 'changed') {
-      return `The tool ${tool} of ${name} changed since the user accepted it; the user must accept the change in Kettu's Marketplace before agents can use it`
+    if (held === 'added' || held === 'changed') {
+      const where = this.instance.options.serverId.startsWith(PROJECT_SERVER)
+        ? "this session's MCP panel in Kettu"
+        : "Kettu's Marketplace"
+      return held === 'added'
+        ? `The tool ${tool} of ${name} is new; the user must accept it in ${where} before agents can use it`
+        : `The tool ${tool} of ${name} changed since the user accepted it; the user must accept the change in ${where} before agents can use it`
     }
     return null
   }

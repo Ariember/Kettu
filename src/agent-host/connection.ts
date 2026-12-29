@@ -28,6 +28,7 @@ import type {
   ToolAutoReview,
   UserContent,
 } from '@shared/thread'
+import type { GatewayModelList } from './agent-gateway/listing'
 import type { Shell } from './command-safety'
 import type { AgySuggestMode, CodexSuggestMode } from './next-message'
 import type { MarkerSuggestStatus } from './next-message-marker'
@@ -67,6 +68,10 @@ export interface PermissionRequest {
    * has no single configured server: no lasting grant is offered or applied.
    */
   mcpTool?: { server: string; tool: string; rawInput?: unknown } | null
+  /** The agent's own name of the tool, from an agent whose names say more than its kind. */
+  toolName?: string
+  /** The call starts a subagent in a worktree of its own. */
+  isolated?: true
   /**
    * The agent does not wait for the answer, so its turn goes on or ends and the card stays until
    * the user answers it or the session closes.
@@ -188,6 +193,8 @@ export interface ConnectionHooks {
   codexCredits?(state: 'available' | 'unavailable', observedAt: number): void
   /** The providers an agent that signs in to each one itself lists models from (Pi). */
   modelProviders?(providers: ModelProvider[]): void
+  /** The models of the gateway the agent's own configuration names; null leaves the agent's own. */
+  gatewayModels?(): Promise<GatewayModelList | null>
   /**
    * The sign-in method an answer shows, for an agent that names it only that way, such as Google
    * Antigravity by its plan; null when the answer shows none.
@@ -215,6 +222,11 @@ export interface ConnectionHooks {
    * Returns whether that was done; a report nothing acted on is made again.
    */
   unresponsive?(reason: string): boolean
+  /**
+   * Called when an agent reports a likely network/proxy stall (for example, Codex `account/read`
+   * stalling while the process itself stays responsive), prompting a system proxy refresh.
+   */
+  networkTrouble?(): void
   /** Codex refused to resume a thread that another process has loaded; who does is only logged. */
   threadHeld?(threadId: string, codexHome: string): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
@@ -275,6 +287,8 @@ export interface AgentInit {
     quietSteering?: boolean
     /** Reads a `betweenSteps` steer at its next step, where the others would stop or move work. */
     stepSteering?: boolean
+    /** Can answer a mid-turn steer quickly without interrupting the active step. */
+    quickReply?: boolean
     /** Cuts a session's conversation before a turn, for an edit from a message. */
     rewind?: boolean
     /** The cut also takes back the files the agent changed since, staged as the edit goes back. */
@@ -292,6 +306,11 @@ export interface AgentInit {
     prompt: PromptCapabilities
   }
   authMethods: AuthMethodInfo[]
+  /**
+   * Initial session config options advertised directly in `initialize._meta` (such as Grok's
+   * `_meta.modelState`), usable when hidden-session probing is unavailable.
+   */
+  initialConfig?: ConfigOption[]
   /** The capabilities as the agent sent them, for diagnostics. */
   raw: unknown
 }
@@ -540,6 +559,12 @@ export type McpServer =
       command: string
       args: string[]
       env: { name: string; value: string }[]
+      /** Tools of the server that an agent runs without asking, where its own settings can say so. */
+      autoAllow?: string[]
+      /** Reversible built-in tools allowed automatically in Auto permission mode. */
+      autoModeAllow?: string[]
+      /** A paragraph for the agent's own instructions, where it takes one. */
+      prompt?: string
       secret?: boolean
       replaces?: string[]
     }
@@ -716,10 +741,22 @@ export interface PromptOptions {
    */
   betweenSteps?: true
   /**
-   * Called as the agent takes a `betweenSteps` message, by those that can tell when they read it:
-   * resolves false when a stop or the end of the agent's process came before that.
+   * Called as the agent takes a `betweenSteps` or `quickReply` message, by those that can tell
+   * when they read it: resolves false when a stop or the end of the agent's process came before
+   * that.
    */
   read?(read: Promise<boolean>): void
+  /**
+   * Ask the agent to send an immediate short reply without interrupting the running step, then
+   * handle this message at the next step. Falls back to an ordinary steer when the running session
+   * does not advertise support.
+   */
+  quickReply?: true
+  /**
+   * Called synchronously during `steer` with the agent's message ref (e.g. Claude Code's user
+   * message uuid) when the steer was actually dispatched in non-interrupting quick-reply mode.
+   */
+  onQuickReplySent?(ref: string): void
 }
 
 /** What Kettu opens a session no thread shows for. */
@@ -728,11 +765,17 @@ export type HiddenPurpose =
 
 /** How a session is opened, loaded, resumed or forked. */
 export interface SessionOptions {
+  resolveClaudeCwd?(canonical: string): Promise<string>
   mcpServers?: readonly McpServer[]
   /** Folders whose subfolders are skills Kettu adds, for an agent that takes extra skill roots. */
   skillRoots?: readonly string[]
   /** Plugin folders Kettu adds, for an agent that loads local plugins. */
   localPlugins?: readonly string[]
+  /**
+   * Skill folders Kettu linked into the user's own skill folders for the terminal, which this
+   * session's project is not to get: Claude Code and Codex turn them off for the session.
+   */
+  skillsOff?: readonly string[]
   /**
    * The session's Bot takes nothing the user installed on the computer: the agent leaves out the
    * skills and servers of the user's own configuration, as far as its harness can. The project's
@@ -814,12 +857,19 @@ export interface SessionOptions {
   titled?: boolean
   /** Native branch leaf id to restore when reopening or reconnecting the session (Pi). */
   branchLeafId?: string | null
+  /** Saved DeepSeek Harness agent preset id carried when resuming an existing session. */
+  agentPreset?: string
   /**
    * Enforce Kettu's permission gate on every tool call (used for Routines, workflow steps, Bot
    * work sessions, and delegated sub-sessions on harnesses such as Pi that enforce tool
    * permissions through Kettu's extension hook).
    */
   enforcePermissions?: boolean
+  /**
+   * Every tool goes past `SessionTarget.beforeTool` although no plugin looks at any, for an agent
+   * that is told so as it starts: a side chat's.
+   */
+  watchTools?: true
   /**
    * Authoritative permission tier Kettu enforces inside the adapter's permission gate when
    * `enforcePermissions` is true and opt-in interactive permission modes are off (such as Pi
@@ -1082,6 +1132,10 @@ export interface AgentConnection {
   unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void
   /** Updates for a session Kettu closed wait for its next register again, like early ones. */
   reopen(sessionId: string): void
+  /** True when the user explicitly disabled or denied Kettu's MCP server in the agent's own config. */
+  readonly kettuMcpDisabled?: boolean
+  /** Re-reads the agent's own config to verify whether Kettu's MCP server is disabled by the user. */
+  refreshKettuMcpDisabled?(): Promise<boolean>
   /** The session `id` runs under: its own if Kettu has it, else the one the agent named. */
   rootOf(id: string): string
 
@@ -1120,6 +1174,14 @@ export interface AgentConnection {
     prompt: readonly PromptBlock[],
     options?: PromptOptions,
   ): Promise<'injected' | 'promptRequired'>
+  /**
+   * Escalates an unread non-interrupting quick-reply steer (`messageRef`) to an immediate
+   * interrupting steer if the main turn has not yet started reading it.
+   */
+  promoteSteer?(
+    sessionId: string,
+    messageRef: string,
+  ): Promise<{ interrupted: boolean; ref?: string }>
   cancel(sessionId: string): Promise<void>
   /** Stops one of the session's background tasks. Absent where the agent reports none. */
   stopTask?(sessionId: string, taskId: string): Promise<void>
@@ -1205,6 +1267,14 @@ export interface AgentConnection {
     signal: AbortSignal,
     options?: SideQuestionOverrides,
   ): Promise<string>
+  /** Same as `answerQuestion`, also returning the concrete model that produced the answer. */
+  answerQuestionWithUsage?(
+    dir: string,
+    prompt: readonly PromptBlock[],
+    onText: (text: string) => void,
+    signal: AbortSignal,
+    options?: SideQuestionOverrides,
+  ): Promise<{ text: string; model: string | null }>
 
   /**
    * The current use of the agent's plan limits, answered by the agent itself. Without it the host

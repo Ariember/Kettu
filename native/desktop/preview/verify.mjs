@@ -2756,7 +2756,17 @@ try {
   await verifyLiveClient(live.LiveClient ?? live.default?.LiveClient)
   const services = { ...live.default, ...live }
   const host = await import(pathToFileURL(path.join(outBundleDir, 'test-host.cjs')).href)
-  await verifyPhoneMessages(services.LiveClient, { ...host.default, ...host })
+  // The preview bundles a no-op Vitest cleanup hook. Restore the shell after the
+  // phone fixture isolates HOME so later service checks can find the installed toolchain.
+  const shellEnv = { ...process.env }
+  try {
+    await verifyPhoneMessages(services.LiveClient, { ...host.default, ...host })
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!Object.hasOwn(shellEnv, key)) delete process.env[key]
+    }
+    Object.assign(process.env, shellEnv)
+  }
   await verifyLiveAttachments(services.LiveClient)
   await verifyLiveOptions(services.LiveClient)
   await verifyLivePanels(services.LiveClient, services.LiveMediaGrantStore)

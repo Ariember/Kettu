@@ -51,6 +51,7 @@ export type WireQueueundoResponse =
       kind: 'capabilities'
       agentId: string
       steering: boolean
+      quickReply?: true
       canInterruptOrSteer: boolean
       heldOutside: boolean
       activeRunning: boolean
@@ -300,7 +301,7 @@ export class QueueundoService {
   private readonly inFlightUndo = new Set<string>()
   private readonly inFlightSend = new Set<string>()
   private readonly watchedRows = new Map<number, WatchedRow>()
-  private agentSteering: Map<string, boolean> | null = null
+  private agentSteering: Map<string, { steering: boolean; quickReply: boolean }> | null = null
   private closed = false
 
   constructor(context: ServiceContext, options?: QueueundoServiceOptions) {
@@ -367,7 +368,10 @@ export class QueueundoService {
       const status = event.status as AgentStatus
       const steering = isRecord(status.capabilities) && status.capabilities.steering === true
       if (this.agentSteering) {
-        this.agentSteering.set(status.id, steering)
+        this.agentSteering.set(status.id, {
+          steering,
+          quickReply: status.capabilities?.quickReply === true,
+        })
       }
       this.invalidateWatchedAgent(status.id)
       return
@@ -444,7 +448,7 @@ export class QueueundoService {
   private async resolveAgentSteering(agentId: string): Promise<boolean> {
     if (!isRealLiveAgentId(agentId)) return false
     if (this.agentSteering && this.agentSteering.has(agentId)) {
-      return this.agentSteering.get(agentId) === true
+      return this.agentSteering.get(agentId)?.steering === true
     }
     let raw: unknown
     try {
@@ -456,14 +460,17 @@ export class QueueundoService {
     if (!Array.isArray(raw)) {
       throw new PreviewError('request_failed')
     }
-    const next = new Map<string, boolean>()
+    const next = new Map<string, { steering: boolean; quickReply: boolean }>()
     for (const item of raw) {
       if (!isRecord(item) || typeof item.id !== 'string') continue
       const steering = isRecord(item.capabilities) && item.capabilities.steering === true
-      next.set(item.id, steering)
+      next.set(item.id, {
+        steering,
+        quickReply: isRecord(item.capabilities) && item.capabilities.quickReply === true,
+      })
     }
     this.agentSteering = next
-    return next.get(agentId) === true
+    return next.get(agentId)?.steering === true
   }
 
   private emitPush(rowId: number, payload: WireQueueundoPushEvent): void {
@@ -579,6 +586,9 @@ export class QueueundoService {
       kind: 'capabilities',
       agentId: after.view.agentId,
       steering,
+      ...(this.agentSteering?.get(after.view.agentId)?.quickReply
+        ? { quickReply: true as const }
+        : {}),
       canInterruptOrSteer: state.canInterruptOrSteer,
       heldOutside: state.heldOutside,
       activeRunning: state.activeRunning,

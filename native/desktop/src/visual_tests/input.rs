@@ -548,7 +548,7 @@ async fn returned_during_composition(
         |a, cx| {
             a.composer.is_composing(cx)
                 && a.composer.value(cx) == "已确认"
-                && a.prompt_stash(id).state() == (1, false)
+                && a.stash_state(id) == (1, false)
         },
     )?;
     key("enter", cx).await?;
@@ -569,7 +569,7 @@ async fn returned_during_composition(
         })
     })?;
     check(view, cx, "returned message can be restored", |a, cx| {
-        a.composer.value(cx) == "返还的消息\n第二行🦊" && a.prompt_stash(id).state() == (0, false)
+        a.composer.value(cx) == "返还的消息\n第二行🦊" && a.stash_state(id) == (0, false)
     })?;
     Ok(id)
 }
@@ -660,12 +660,12 @@ async fn stash(path: &Path, view: &Entity<Workbench>, cx: &mut AsyncWindowContex
     key("alt-shift-s", cx).await?;
     check(view, cx, "stash does not send", |app, cx| {
         app.composer.value(cx).is_empty()
-            && app.sessions[app.active].stash.state() == (1, false)
+            && app.stash_state(app.active) == (1, false)
             && !app.sessions[app.active].running
     })?;
     key("alt-shift-s", cx).await?;
     check(view, cx, "empty editor toggles the stash", |a, _| {
-        a.sessions[a.active].stash.state() == (1, true)
+        a.stash_state(a.active) == (1, true)
     })?;
     frame(path, "stash", cx).await?;
     cx.update(|window, cx| {
@@ -678,10 +678,7 @@ async fn stash(path: &Path, view: &Entity<Workbench>, cx: &mut AsyncWindowContex
         view,
         cx,
         "swapping a stashed prompt preserves the current text",
-        |a, cx| {
-            a.composer.value(cx) == "下一条消息\n草稿"
-                && a.sessions[a.active].stash.state() == (1, false)
-        },
+        |a, cx| a.composer.value(cx) == "下一条消息\n草稿" && a.stash_state(a.active) == (1, false),
     )?;
     cx.update(|window, cx| {
         view.update(cx, |a, cx| {
@@ -722,7 +719,7 @@ async fn stash(path: &Path, view: &Entity<Workbench>, cx: &mut AsyncWindowContex
     key("escape", cx).await?;
     check(view, cx, "cancel cannot replace the new draft", |a, cx| {
         a.composer.value(cx) == "keep"
-            && a.sessions[a.active].stash.state() == (1, false)
+            && a.stash_state(a.active) == (1, false)
             && !a.sessions[a.active].running
     })?;
     frame(path, "cancel-stash", cx).await?;

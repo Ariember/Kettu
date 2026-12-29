@@ -245,6 +245,7 @@ pub(super) async fn settings(
         Providers,
         Memory,
         Workflows,
+        Bots,
         Devtools,
         Artifacts,
         Remote,

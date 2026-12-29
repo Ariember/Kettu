@@ -357,7 +357,12 @@ fn computer(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             ))
             .child(card(t, false).child(platform));
     }
-    section
+    let count = status.map_or(0, |value| value.blocked_apps.len());
+    section.child(
+        card(t, false)
+            .mt(px(12.))
+            .child(this.blocked_apps_link(count, true, cx)),
+    )
 }
 
 fn computer_allowed_apps(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
@@ -381,7 +386,10 @@ fn computer_allowed_apps(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     } else {
         let mut list = col().id("perm-cua-apps");
         for (idx, app) in apps.iter().enumerate() {
-            let id = app.id.clone();
+            let mut request = json!({"action":"forgetComputerApp","id":app.id});
+            if let Some(item) = &app.item {
+                request["item"] = json!(item);
+            }
             let remove = secondary_btn(
                 t,
                 ("perm-app-remove", idx),
@@ -391,10 +399,7 @@ fn computer_allowed_apps(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 move |this, window, cx| {
                     if !busy(this) {
                         this.settings.focus_active_nav(window, cx);
-                        this.request_permission_change(
-                            json!({"action":"forgetComputerApp","id":id}),
-                            cx,
-                        );
+                        this.request_permission_change(request.clone(), cx);
                     }
                 },
             )
@@ -453,7 +458,7 @@ fn computer_allowed_apps(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 t,
                 idx == 0,
                 &app.name,
-                &app.id,
+                app.item.as_deref().unwrap_or(&app.id),
             ));
         }
         app_list = app_list.child(state.apply(
@@ -889,6 +894,13 @@ impl Workbench {
     }
 
     pub(crate) fn allowed_app_search(&self) -> Vec<(String, String, String, String)> {
+        self.permission_app_search(false)
+    }
+
+    pub(crate) fn permission_app_search(
+        &self,
+        blocked: bool,
+    ) -> Vec<(String, String, String, String)> {
         let state = &self.live_settings.preferences;
         if !self.local_permission_search() || state.permission_failed {
             return Vec::new();
@@ -896,10 +908,16 @@ impl Workbench {
         state
             .permissions
             .iter()
-            .flat_map(|value| &value.allowed_apps)
+            .flat_map(|value| {
+                if blocked {
+                    &value.blocked_apps
+                } else {
+                    &value.allowed_apps
+                }
+            })
             .map(|app| {
                 (
-                    app.id.clone(),
+                    app.item.clone().unwrap_or_else(|| app.id.clone()),
                     app.name.clone(),
                     app.id.clone(),
                     String::new(),

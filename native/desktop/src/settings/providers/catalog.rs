@@ -10,9 +10,12 @@ use gpui::{Context, Div, FontWeight, RenderImage, div, img, prelude::*, px};
 use gpui_component::input::Input;
 
 macro_rules! brand {
-    ($id:literal, $dark:expr) => {{
+    ($id:literal, $dark:expr) => {
+        brand!("../../../assets/providers/", $id, $dark)
+    };
+    ($root:literal, $id:literal, $dark:expr) => {{
         static MARK: LazyLock<[Arc<RenderImage>; 2]> = LazyLock::new(|| {
-            let source = include_str!(concat!("../../../assets/providers/", $id, ".svg"));
+            let source = include_str!(concat!($root, $id, ".svg"));
             // Upstream uses CSS sizing. Resolve both the 1em pictograms and
             // the 512px partner marks to one small, immediately usable frame.
             ["#171717", "#f4f4f4"].map(|ink| {
@@ -29,6 +32,12 @@ macro_rules! brand {
 pub(in crate::settings) fn mark(t: Theme, key: &str, local: bool, size: f32) -> Div {
     let wrapper = row().flex_shrink_0().size(px(size)).justify_center();
     let asset = match key {
+        "apophiscode" => brand!("marks/", "apophiscode", t.dark),
+        "codecat" => brand!("marks/", "codecat", t.dark),
+        "hrouter" => brand!("marks/", "hrouter", t.dark),
+        "modelgo" => brand!("marks/", "modelgo", t.dark),
+        "nexa" | "nexa-api" => brand!("marks/", "nexa", t.dark),
+        "packycode" => brand!("marks/", "packycode", t.dark),
         "anthropic" => brand!("anthropic", t.dark),
         "ark" => brand!("ark", t.dark),
         "azure" => brand!("azure", t.dark),
@@ -227,11 +236,7 @@ pub(super) fn render(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 "providers.catalog.groupPartners",
                 Some("providers.catalog.groupPartnersHint"),
             ),
-            (
-                "common",
-                "providers.catalog.groupCommon",
-                (!browsing).then_some("providers.catalog.emptyCommonHint"),
-            ),
+            ("common", "providers.catalog.groupCommon", None),
             (
                 "coding_plan",
                 "providers.catalog.groupCodingPlans",
@@ -364,6 +369,12 @@ mod tests {
     fn brand_marks_are_ready_for_first_paint_in_both_themes() {
         for dark in [false, true] {
             for mark in [
+                brand!("marks/", "apophiscode", dark),
+                brand!("marks/", "codecat", dark),
+                brand!("marks/", "hrouter", dark),
+                brand!("marks/", "modelgo", dark),
+                brand!("marks/", "nexa", dark),
+                brand!("marks/", "packycode", dark),
                 brand!("infistar", dark),
                 brand!("yuyu", dark),
                 brand!("openai", dark),

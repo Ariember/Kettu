@@ -26,7 +26,7 @@ const DEFAULT_BRANCH_TEMPLATE: &str = "kettu/{slug}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum DefaultWorkspace {
+pub(crate) enum DefaultWorkspace {
     #[default]
     Inherit,
     Local,
@@ -35,7 +35,7 @@ pub(super) enum DefaultWorkspace {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ProjectWorktreeSettings {
+pub(crate) struct ProjectWorktreeSettings {
     pub branch_template: String,
     #[serde(default)]
     pub copy: Vec<String>,
@@ -71,7 +71,7 @@ struct SaveSettingsReply {
 }
 
 #[derive(Default)]
-pub(super) struct SettingsState {
+pub(crate) struct SettingsState {
     pub project_path: String,
     pub loading_token: Option<u32>,
     pub saving_token: Option<u32>,
@@ -93,7 +93,7 @@ impl SettingsState {
         self.loading_token == Some(token) || self.saving_token == Some(token)
     }
 
-    fn reset_for(&mut self, project_path: String) {
+    pub(crate) fn reset_for(&mut self, project_path: String) {
         self.project_path = project_path;
         self.loading_token = None;
         self.saving_token = None;
@@ -107,7 +107,7 @@ impl SettingsState {
         self.needs_input_sync = true;
     }
 
-    fn apply_loaded(&mut self, settings: ProjectWorktreeSettings) {
+    pub(crate) fn apply_loaded(&mut self, settings: ProjectWorktreeSettings) {
         self.default_workspace = settings.default_workspace;
         self.wait_for_setup = settings.wait_for_setup;
         self.bots_on_current_branch = settings.bots_on_current_branch.unwrap_or(false);
@@ -116,6 +116,83 @@ impl SettingsState {
         self.save_error = None;
         self.unsupported = false;
         self.needs_input_sync = true;
+    }
+}
+
+impl SettingsState {
+    pub(crate) fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
+        let state = self;
+        if state.branch_input.is_none() {
+            state.branch_input =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_BRANCH_TEMPLATE)));
+        }
+        if state.copy_input.is_none() {
+            state.copy_input = Some(cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 5)
+                    .placeholder(".env")
+            }));
+        }
+        if state.setup_input.is_none() {
+            state.setup_input = Some(cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 4)
+                    .placeholder("pnpm install")
+            }));
+        }
+        if !state.needs_input_sync {
+            return;
+        }
+        state.needs_input_sync = false;
+        let Some(loaded) = state.loaded.clone() else {
+            return;
+        };
+        if let Some(branch) = &state.branch_input {
+            branch.update(cx, |st, cx| {
+                st.set_value(loaded.branch_template.clone(), window, cx);
+            });
+        }
+        if let Some(copy) = &state.copy_input {
+            copy.update(cx, |st, cx| {
+                st.set_value(loaded.copy.join("\n"), window, cx);
+            });
+        }
+        if let Some(setup) = &state.setup_input {
+            setup.update(cx, |st, cx| {
+                st.set_value(loaded.setup.clone().unwrap_or_default(), window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn changes(&self, cx: &Context<Workbench>) -> Map<String, Value> {
+        let Some(opened) = self.loaded.as_ref().filter(|_| !self.needs_input_sync) else {
+            return Map::new();
+        };
+        let branch_val = self
+            .branch_input
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let copy_val = self
+            .copy_input
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let setup_val = self
+            .setup_input
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+
+        build_settings_changes(
+            opened,
+            self.default_workspace,
+            &branch_val,
+            &copy_val,
+            &setup_val,
+            self.wait_for_setup,
+            self.bots_on_current_branch,
+        )
     }
 }
 
@@ -247,87 +324,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let state = &mut self.live_worktrees.settings;
-        if state.branch_input.is_none() {
-            state.branch_input =
-                Some(cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_BRANCH_TEMPLATE)));
-        }
-        if state.copy_input.is_none() {
-            state.copy_input = Some(cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(2, 5)
-                    .placeholder(".env")
-            }));
-        }
-        if state.setup_input.is_none() {
-            state.setup_input = Some(cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(2, 4)
-                    .placeholder("pnpm install")
-            }));
-        }
-        if !state.needs_input_sync {
-            return;
-        }
-        state.needs_input_sync = false;
-        let Some(loaded) = state.loaded.clone() else {
-            return;
-        };
-        if let Some(branch) = &state.branch_input {
-            branch.update(cx, |st, cx| {
-                st.set_value(loaded.branch_template.clone(), window, cx);
-            });
-        }
-        if let Some(copy) = &state.copy_input {
-            copy.update(cx, |st, cx| {
-                st.set_value(loaded.copy.join("\n"), window, cx);
-            });
-        }
-        if let Some(setup) = &state.setup_input {
-            setup.update(cx, |st, cx| {
-                st.set_value(loaded.setup.clone().unwrap_or_default(), window, cx);
-            });
-        }
+        self.live_worktrees.settings.sync_inputs(window, cx);
     }
 
     pub(super) fn save_project_worktree_settings(&mut self, cx: &mut Context<Self>) {
         if !self.services_ready() || self.live_worktrees.settings.saving_token.is_some() {
             return;
         }
-        let Some(opened) = self.live_worktrees.settings.loaded.clone() else {
-            return;
-        };
-        let branch_val = self
-            .live_worktrees
-            .settings
-            .branch_input
-            .as_ref()
-            .map(|e| e.read(cx).value().to_string())
-            .unwrap_or_default();
-        let copy_val = self
-            .live_worktrees
-            .settings
-            .copy_input
-            .as_ref()
-            .map(|e| e.read(cx).value().to_string())
-            .unwrap_or_default();
-        let setup_val = self
-            .live_worktrees
-            .settings
-            .setup_input
-            .as_ref()
-            .map(|e| e.read(cx).value().to_string())
-            .unwrap_or_default();
-
-        let changes = build_settings_changes(
-            &opened,
-            self.live_worktrees.settings.default_workspace,
-            &branch_val,
-            &copy_val,
-            &setup_val,
-            self.live_worktrees.settings.wait_for_setup,
-            self.live_worktrees.settings.bots_on_current_branch,
-        );
+        let changes = self.live_worktrees.settings.changes(cx);
         if changes.is_empty() {
             self.notice(
                 self.theme.tr("No changes to save.", "没有需要保存的更改。"),
@@ -570,198 +574,9 @@ pub(super) fn render(
                 .child(t.tr("Loading worktree settings…", "正在载入工作树设置…")),
         );
     } else {
-        // Default workspace segmented control
-        body = body.child(field_card(
-            t.tr("Default workspace for new sessions", "新建会话的默认工作区"),
-            t.tr(
-                "Override whether new sessions in this project start in the local folder or a new worktree.",
-                "设置此项目的新会话默认在本地目录还是新建工作树中启动。",
-            ),
-            row()
-                .w_full()
-                .gap(px(4.))
-                .p(px(3.))
-                .rounded(px(8.))
-                .bg(t.c("bg-subtle"))
-                .children([
-                    (
-                        DefaultWorkspace::Inherit,
-                        t.tr("Follow global", "跟随全局"),
-                        "wt-ws-inherit",
-                    ),
-                    (
-                        DefaultWorkspace::Local,
-                        t.tr("Local folder", "本地目录"),
-                        "wt-ws-local",
-                    ),
-                    (
-                        DefaultWorkspace::Worktree,
-                        t.tr("Worktree", "独立工作树"),
-                        "wt-ws-worktree",
-                    ),
-                ].into_iter().map(|(ws, label, id)| {
-                    let active = state.default_workspace == ws;
-                    div()
-                        .id(id)
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(26.))
-                        .px(px(6.))
-                        .rounded(px(6.))
-                        .text_size(px(11.5))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .bg(if active {
-                            t.c("bg-surface")
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .text_color(if active {
-                            t.c("text-primary")
-                        } else {
-                            t.c("text-secondary")
-                        })
-                        .when(!disabled, |d| {
-                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                this.live_worktrees.settings.default_workspace = ws;
-                                cx.notify();
-                            }))
-                        })
-                        .child(label)
-                })),
-            t,
-        ));
-
-        if let Some(branch_ent) = &state.branch_input {
-            body = body.child(field_card(
-                t.tr("Branch template", "分支名称模板"),
-                t.tr(
-                    "Use {slug} for the session name slug (default: kettu/{slug}).",
-                    "使用 {slug} 表示会话名称标识（默认：kettu/{slug}）。",
-                ),
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(7.))
-                    .bg(t.c("bg-app"))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Input::new(branch_ent)
-                            .id("wt-settings-branch")
-                            .appearance(false)
-                            .font_family(MONO_FONT)
-                            .h(px(22.)),
-                    ),
-                t,
-            ));
-        }
-
-        if let Some(copy_ent) = &state.copy_input {
-            body = body.child(field_card(
-                t.tr("Copy local files", "复制本地文件"),
-                t.tr(
-                    "One relative path per line, copied into each new worktree alongside .worktreeinclude.",
-                    "每行填写一个相对路径，创建工作树时会与 .worktreeinclude 一并复制。",
-                ),
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(7.))
-                    .bg(t.c("bg-app"))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Textarea::new(copy_ent)
-                            .appearance(false)
-                            .bordered(false)
-                            .font_family(MONO_FONT)
-                            .h(px(66.)),
-                    ),
-                t,
-            ));
-        }
-
-        if let Some(setup_ent) = &state.setup_input {
-            body = body.child(field_card(
-                t.tr("Setup command", "初始化命令"),
-                t.tr(
-                    "Shell command run inside each new worktree before the session starts.",
-                    "新建工作树后在其中执行的准备命令（如安装依赖）。",
-                ),
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(7.))
-                    .bg(t.c("bg-app"))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Textarea::new(setup_ent)
-                            .appearance(false)
-                            .bordered(false)
-                            .font_family(MONO_FONT)
-                            .h(px(54.)),
-                    ),
-                t,
-            ));
-        }
-
-        body = body.child(
-            col()
-                .w_full()
-                .p(px(10.))
-                .gap(px(8.))
-                .rounded(px(9.))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    Checkbox::new("wt-settings-wait")
-                        .label(t.tr(
-                            "Wait for setup command before sending the first message",
-                            "等待初始化命令完成后再发送第一条消息",
-                        ))
-                        .checked(state.wait_for_setup)
-                        .disabled(disabled)
-                        .on_change(cx.listener(|this, &checked, _, cx| {
-                            this.live_worktrees.settings.wait_for_setup = checked;
-                            cx.notify();
-                        })),
-                )
-                .when(
-                    state
-                        .loaded
-                        .as_ref()
-                        .is_some_and(|s| s.bots_on_current_branch.is_some()),
-                    |c| {
-                        c.child(
-                            Checkbox::new("wt-settings-bots-branch")
-                                .label(t.tr(
-                                    "Allow Bots to work on the current branch when requested",
-                                    "允许 Bot 在请求时直接于当前分支上工作",
-                                ))
-                                .checked(state.bots_on_current_branch)
-                                .disabled(disabled)
-                                .on_change(cx.listener(|this, &checked, _, cx| {
-                                    this.live_worktrees.settings.bots_on_current_branch = checked;
-                                    cx.notify();
-                                })),
-                        )
-                    },
-                ),
-        );
+        body = body
+            .child(workspace_field(state, SettingsOwner::Pane, disabled, t, cx))
+            .child(worktree_fields(state, SettingsOwner::Pane, disabled, t, cx));
 
         if let Some(code) = state.save_error.as_deref() {
             body = body.child(
@@ -840,6 +655,241 @@ pub(super) fn render(
                 .child(body),
         )
         .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SettingsOwner {
+    Pane,
+    ProjectDialog,
+}
+
+impl SettingsOwner {
+    fn state(self, app: &mut Workbench) -> Option<&mut SettingsState> {
+        match self {
+            Self::Pane => Some(&mut app.live_worktrees.settings),
+            Self::ProjectDialog => app
+                .sidebar
+                .projects
+                .edit_dialog
+                .as_mut()?
+                .worktrees
+                .as_mut(),
+        }
+    }
+}
+
+pub(crate) fn workspace_field(
+    state: &SettingsState,
+    owner: SettingsOwner,
+    disabled: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Div {
+    field_card(
+            t.tr("Default workspace for new sessions", "新建会话的默认工作区"),
+            t.tr(
+                "Override whether new sessions in this project start in the local folder or a new worktree.",
+                "设置此项目的新会话默认在本地目录还是新建工作树中启动。",
+            ),
+            row()
+                .w_full()
+                .gap(px(4.))
+                .p(px(3.))
+                .rounded(px(8.))
+                .bg(t.c("bg-subtle"))
+                .children([
+                    (
+                        DefaultWorkspace::Inherit,
+                        t.tr("Follow global", "跟随全局"),
+                        "wt-ws-inherit",
+                    ),
+                    (
+                        DefaultWorkspace::Local,
+                        t.tr("Local folder", "本地目录"),
+                        "wt-ws-local",
+                    ),
+                    (
+                        DefaultWorkspace::Worktree,
+                        t.tr("Worktree", "独立工作树"),
+                        "wt-ws-worktree",
+                    ),
+                ].into_iter().map(|(ws, label, id)| {
+                    let active = state.default_workspace == ws;
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(26.))
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .bg(if active {
+                            t.c("bg-surface")
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_color(if active {
+                            t.c("text-primary")
+                        } else {
+                            t.c("text-secondary")
+                        })
+                        .when(!disabled, |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = owner.state(this) { s.default_workspace = ws; }
+                                cx.notify();
+                            }))
+                        })
+                        .child(label)
+                })),
+            t,
+        )
+}
+
+pub(crate) fn worktree_fields(
+    state: &SettingsState,
+    owner: SettingsOwner,
+    disabled: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Div {
+    let mut body = col().w_full().gap(px(10.));
+    if let Some(branch_ent) = &state.branch_input {
+        body = body.child(field_card(
+            t.tr("Branch template", "分支名称模板"),
+            t.tr(
+                "Use {slug} for the session name slug (default: kettu/{slug}).",
+                "使用 {slug} 表示会话名称标识（默认：kettu/{slug}）。",
+            ),
+            div()
+                .w_full()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .bg(t.c("bg-app"))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Input::new(branch_ent)
+                        .id("wt-settings-branch")
+                        .appearance(false)
+                        .font_family(MONO_FONT)
+                        .h(px(22.)),
+                ),
+            t,
+        ));
+    }
+
+    if let Some(copy_ent) = &state.copy_input {
+        body = body.child(field_card(
+                t.tr("Copy local files", "复制本地文件"),
+                t.tr(
+                    "One relative path per line, copied into each new worktree alongside .worktreeinclude.",
+                    "每行填写一个相对路径，创建工作树时会与 .worktreeinclude 一并复制。",
+                ),
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .bg(t.c("bg-app"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Textarea::new(copy_ent)
+                            .appearance(false)
+                            .bordered(false)
+                            .font_family(MONO_FONT)
+                            .h(px(66.)),
+                    ),
+                t,
+            ));
+    }
+
+    if let Some(setup_ent) = &state.setup_input {
+        body = body.child(field_card(
+            t.tr("Setup command", "初始化命令"),
+            t.tr(
+                "Shell command run inside each new worktree before the session starts.",
+                "新建工作树后在其中执行的准备命令（如安装依赖）。",
+            ),
+            div()
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(7.))
+                .bg(t.c("bg-app"))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Textarea::new(setup_ent)
+                        .appearance(false)
+                        .bordered(false)
+                        .font_family(MONO_FONT)
+                        .h(px(54.)),
+                ),
+            t,
+        ));
+    }
+
+    body = body.child(
+        col()
+            .w_full()
+            .p(px(10.))
+            .gap(px(8.))
+            .rounded(px(9.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                Checkbox::new("wt-settings-wait")
+                    .label(t.tr(
+                        "Wait for setup command before sending the first message",
+                        "等待初始化命令完成后再发送第一条消息",
+                    ))
+                    .checked(state.wait_for_setup)
+                    .disabled(disabled)
+                    .on_change(cx.listener(move |this, &checked, _, cx| {
+                        if let Some(s) = owner.state(this) {
+                            s.wait_for_setup = checked;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(
+                state
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|s| s.bots_on_current_branch.is_some()),
+                |c| {
+                    c.child(
+                        Checkbox::new("wt-settings-bots-branch")
+                            .label(t.tr(
+                                "Allow Bots to work on the current branch when requested",
+                                "允许 Bot 在请求时直接于当前分支上工作",
+                            ))
+                            .checked(state.bots_on_current_branch)
+                            .disabled(disabled)
+                            .on_change(cx.listener(move |this, &checked, _, cx| {
+                                if let Some(s) = owner.state(this) {
+                                    s.bots_on_current_branch = checked;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                },
+            ),
+    );
+    body
 }
 
 fn field_card(title: &'static str, hint: &'static str, control: impl IntoElement, t: Theme) -> Div {

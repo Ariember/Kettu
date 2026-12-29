@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::controls::NumberField;
 use gpui::{
     Anchor, Entity, Font, FontFallbacks, FontFeatures, KeyDownEvent, ScrollStrategy, Subscription,
     UniformListScrollHandle, anchored, deferred, font, point, uniform_list,
@@ -620,10 +621,6 @@ const ROLES: [RoleDef; 3] = [
     },
 ];
 
-const TERMINAL_SIZE_MIN: u8 = 9;
-const TERMINAL_SIZE_MAX: u8 = 24;
-const DEFAULT_TERMINAL_FONT_SIZE: u8 = 13;
-
 pub(super) fn card_content(
     this: &mut Workbench,
     width: f32,
@@ -640,63 +637,57 @@ pub(super) fn card_content(
         .bg(t.c("bg-subtle"));
     for (index, role) in ROLES.iter().enumerate() {
         let name = |suffix: &str| t.setting(&format!("appearance.fonts.{}.{}", role.key, suffix));
-        let (size_row, size_spec) = match role.key {
+        let (size_row, field, label, size) = match role.key {
             "ui" => (
                 "appearance-ui-size",
-                SizeStepper {
-                    id_prefix: "btn-ui-size",
-                    label: t.setting("appearance.uiSize.name"),
-                    value: this.settings.ui_size,
-                    min: UI_SIZE_MIN,
-                    max: UI_SIZE_MAX,
-                    default: DEFAULT_UI_SIZE,
-                },
+                NumberField::UiSize,
+                t.setting("appearance.uiSize.name"),
+                this.settings.ui_size,
             ),
             "prose" => (
                 "appearance-text-size",
-                SizeStepper {
-                    id_prefix: "btn-text-size",
-                    label: t.setting("appearance.textSize.name"),
-                    value: this.settings.text_size,
-                    min: TEXT_SIZE_MIN,
-                    max: TEXT_SIZE_MAX,
-                    default: DEFAULT_TEXT_SIZE,
-                },
+                NumberField::TextSize,
+                t.setting("appearance.textSize.name"),
+                this.settings.text_size,
             ),
             _ => (
                 "appearance-code-size",
-                SizeStepper {
-                    id_prefix: "btn-code-size",
-                    label: t.setting("appearance.codeSize.name"),
-                    value: this.settings.code_size,
-                    min: CODE_SIZE_MIN,
-                    max: CODE_SIZE_MAX,
-                    default: DEFAULT_CODE_SIZE,
-                },
+                NumberField::CodeSize,
+                t.setting("appearance.codeSize.name"),
+                this.settings.code_size,
             ),
         };
         let role_key = role.key;
+        let number = field.render(
+            this,
+            label,
+            Some(u16::from(size)),
+            window,
+            cx,
+            move |this, next, window, cx| {
+                let Some(value) = next else { return };
+                match role_key {
+                    "ui" => this.settings.ui_size = value as u8,
+                    "prose" => this.settings.text_size = value as u8,
+                    _ => this.settings.code_size = value as u8,
+                }
+                this.settings.sync_typography_to_theme(&mut this.theme);
+                this.apply_theme(window, cx);
+                this.sync_live_settings(cx);
+            },
+        );
         let size_control = this.settings.row_state().apply(
-            div().id(size_row).flex_none().child(px_stepper(
-                t,
-                size_spec,
-                cx,
-                move |this, value, window, cx| {
-                    match role_key {
-                        "ui" => this.settings.ui_size = value,
-                        "prose" => this.settings.text_size = value,
-                        _ => this.settings.code_size = value,
-                    }
-                    this.settings.sync_typography_to_theme(&mut this.theme);
-                    this.apply_theme(window, cx);
-                    this.sync_live_settings(cx);
-                },
-            )),
+            div()
+                .id(size_row)
+                .flex_none()
+                .when(narrow, |el| el.w_full())
+                .child(number.when(narrow, |el| el.w_full())),
             size_row,
             t,
             true,
-            size_spec.label,
+            label,
         );
+
         let header = if narrow {
             col()
                 .gap(px(8.))
@@ -844,29 +835,30 @@ pub(super) fn card_content(
     }
 
     let term_size_label = t.setting("terminal.fontSize.name");
+    let number = NumberField::TerminalSize.render(
+        this,
+        term_size_label,
+        Some(u16::from(this.settings.terminal_font_size)),
+        window,
+        cx,
+        |this, next, _, cx| {
+            let Some(value) = next else { return };
+            this.settings.terminal_font_size = value as u8;
+            this.sync_live_settings(cx);
+        },
+    );
     let term_size_control = this.settings.row_state().apply(
-        div().id("devtools-terminal").flex_none().child(px_stepper(
-            t,
-            SizeStepper {
-                id_prefix: "btn-terminal-size",
-                label: term_size_label,
-                value: this.settings.terminal_font_size,
-                min: TERMINAL_SIZE_MIN,
-                max: TERMINAL_SIZE_MAX,
-                default: DEFAULT_TERMINAL_FONT_SIZE,
-            },
-            cx,
-            |this, value, _, cx| {
-                this.settings.terminal_font_size = value;
-                this.sync_live_settings(cx);
-                cx.notify();
-            },
-        )),
+        div()
+            .id("devtools-terminal")
+            .flex_none()
+            .when(narrow, |el| el.w_full())
+            .child(number.when(narrow, |el| el.w_full())),
         "devtools-terminal",
         t,
         true,
         term_size_label,
     );
+
     let term_label = t.setting("appearance.text.terminalLabel");
     let term_desc = t.setting("terminal.fontFamily.description");
     let term_header = if narrow {
@@ -1006,7 +998,20 @@ pub(super) fn card_content(
             false,
             t.setting("appearance.zoom.name"),
             Some(&zoom_desc),
-            zoom_controls(this, cx),
+            NumberField::Zoom.render(
+                this,
+                t.setting("appearance.zoom.name"),
+                Some(this.settings.zoom_pct),
+                window,
+                cx,
+                |this, next, window, cx| {
+                    let Some(value) = next else { return };
+                    this.settings.zoom_pct = value;
+                    this.settings.sync_typography_to_theme(&mut this.theme);
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
         ))
         .child(setting_row(
             t,

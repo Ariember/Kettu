@@ -11,8 +11,7 @@ mod reset;
 mod status;
 mod workspace;
 use super::collections::{Collection, Decision};
-use super::sync::{DialogKind, MAX_BACKUPS};
-use preferences::Choice;
+use super::sync::{Choice, DialogKind, MAX_BACKUPS, SyncState, Target};
 
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, MouseButton, SharedString, div, prelude::*, px,
@@ -143,6 +142,25 @@ fn request_error_message(t: Theme, err: SyncRequestError) -> &'static str {
             "收到来自本机宿主的异常同步响应，请刷新状态重试。",
         ),
     }
+}
+
+fn action_error(t: Theme, state: &SyncState, target: Target) -> Option<Div> {
+    let message = state
+        .request_error_for(target)
+        .map(|err| request_error_message(t, err))
+        .or_else(|| {
+            state
+                .problem_for(target)
+                .map(|problem| problem_message(t, problem))
+        })?;
+    Some(
+        div()
+            .max_w(px(340.))
+            .text_color(t.c("danger"))
+            .text_size(px(t.ui - 1.))
+            .line_height(px(17.))
+            .child(message),
+    )
 }
 
 fn draft_error_message(t: Theme, err: SyncDraftError) -> &'static str {
@@ -736,7 +754,8 @@ impl Workbench {
         let confirm = self.live_account.sync.confirm();
         let restore_open = self.live_account.sync.restore_open();
 
-        let req_error = self.live_account.sync.request_error();
+        let state = &self.live_account.sync;
+        let req_error = state.request_error_for(Target::Master);
         let notice = self.live_account.sync.notice();
         let copied_notice = self.live_account.sync.copied_notice();
 
@@ -777,6 +796,18 @@ impl Workbench {
                 status_pill(t, pill_tone, pill_label),
             ),
         });
+        if state.dialog.is_none() {
+            for target in [
+                Target::Key,
+                Target::Gate,
+                Target::Conflicts,
+                Target::Onboarding,
+            ] {
+                if let Some(err) = action_error(t, state, target) {
+                    main_card = main_card.child(err.mx(px(16.)).mb(px(8.)));
+                }
+            }
+        }
         if let Some(quota) = snapshot.as_ref().and_then(|s| self.quota_row(s)) {
             main_card = main_card.child(quota);
         }
@@ -842,7 +873,7 @@ impl Workbench {
                         && !restore_open,
                     cx,
                 ));
-            } else if let Some(problem) = snapshot.as_ref().and_then(|s| s.problem) {
+            } else if let Some(problem) = self.live_account.sync.problem_for(Target::Master) {
                 let key_mismatch =
                     problem == SyncProblem::Key && snapshot.as_ref().is_some_and(|s| s.has_key);
                 let needs_key_recovery =

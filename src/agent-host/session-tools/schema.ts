@@ -297,6 +297,18 @@ function output(
   return { type: 'object', anyOf: [object(properties, required), ERROR] }
 }
 
+const MODEL_WAIT_INFO = object(
+  {
+    since: TIME,
+    idle_ms: { type: 'integer', minimum: 0 },
+    attempt: { type: 'integer', minimum: 0 },
+    max_attempts: { type: 'integer', minimum: 0 },
+    error: { type: 'string' },
+    next_retry_at: TIME,
+  },
+  ['since', 'idle_ms'],
+)
+
 const INFO: Record<string, Schema> = {
   id: ID,
   title: { type: 'string' },
@@ -312,6 +324,7 @@ const INFO: Record<string, Schema> = {
     items: { type: 'string' },
     description: 'Active background work or pending user requests keeping this session busy.',
   },
+  model_wait: MODEL_WAIT_INFO,
   error: { type: 'string' },
   worktree_gone: { type: 'boolean' },
   worktree_path: { type: 'string' },
@@ -471,7 +484,22 @@ export const SESSION_TOOLS: Tool[] = [
               models: {
                 type: ['array', 'null'],
                 items: object(
-                  { id: { type: 'string' }, name: { type: 'string' }, efforts: EFFORTS },
+                  {
+                    id: { type: 'string' },
+                    name: { type: 'string' },
+                    efforts: EFFORTS,
+                    service_tiers: {
+                      type: 'array',
+                      items: object(
+                        {
+                          id: { type: 'string' },
+                          name: { type: 'string' },
+                          description: { type: 'string' },
+                        },
+                        ['id', 'name'],
+                      ),
+                    },
+                  },
                   ['id', 'name', 'efforts'],
                 ),
               },
@@ -604,10 +632,31 @@ export const SESSION_TOOLS: Tool[] = [
   {
     name: 'archive_session',
     title: 'Archive session',
+    // Kept concise: archive_session is a core tool under the 16,800-byte declaration budget; args.ts validates id/host and parseArchiveSummary validates summary.
     description:
-      'Archives your session after its turn, or an idle local/remote session now. Refuses if local background work still runs.',
-    inputSchema: object({ id: OPTIONAL_ID, host: HOST }),
-    outputSchema: output({ id: ID, archived: { type: 'string', enum: ['now', 'after_turn'] } }),
+      'Archive after turn or idle; refuses if local background work runs. Top-level self-archive only if user asked, with summary.',
+    inputSchema: object({
+      id: { type: 'string' },
+      host: { type: 'string' },
+      summary: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          done: { type: 'string' },
+          outputs: { type: 'array', items: { type: 'string' } },
+          not_done: { type: 'string' },
+        },
+        required: ['title', 'done', 'outputs', 'not_done'],
+      },
+    }),
+    outputSchema: output(
+      {
+        id: ID,
+        archived: { type: 'string', enum: ['now', 'after_turn'] },
+        inboxItemId: { type: 'string' },
+      },
+      ['id', 'archived'],
+    ),
     annotations: { destructiveHint: false, openWorldHint: false },
   },
   {

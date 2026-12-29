@@ -9,6 +9,9 @@
       "failed": "failed",
       "closed": "closed"
     },
+    "drawing": {
+      "download": "The picture could not be downloaded"
+    },
     "busy": "The session is {{status}}",
     "closing": "The session is being closed",
     "startedModeFailed": "{{agent}} would not take a mode within the permissions of the session that started it",
@@ -19,6 +22,8 @@
     "noBackgroundTask": "This background task is not in the session",
     "backgroundTaskEnded": "This background task has ended",
     "backgroundTaskNotStoppable": "{{agent}} cannot stop this background task directly",
+    "backgroundTaskCancelQuotaReached": "Usage limit reached, so Kettu cannot send a cancel request to the agent. Restart the session to stop its scheduled tasks.",
+    "backgroundTaskCancelQuotaReachedPersisted": "Usage limit reached, so Kettu cannot send a cancel request right now. Ask the agent to cancel this scheduled task once your usage resets.",
     "noBackgroundTaskOutput": "{{agent}} does not expose live output for this background task",
     "backgroundTaskProcessMissing": "Could not find this background process in the agent process tree; it may have already exited",
     "backgroundTaskProcessAmbiguous": "Multiple matching background processes were found; skipped termination to avoid stopping the wrong process",
@@ -34,7 +39,12 @@
       "noAnswer": "{{agent}} gave no answer to this question",
       "noImages": "{{agent}} does not support image attachments in side chat",
       "imageGone": "An attached image is no longer available",
-      "invalidImage": "Unsupported or invalid image attachment"
+      "invalidImage": "Unsupported or invalid image attachment",
+      "cannotHold": "Kettu cannot keep {{agent}} from changing things, so its side chats follow the main chat's permissions",
+      "nothingYet": "Nothing has been said in this side chat yet",
+      "noDigest": "The side chat could not be summarized",
+      "notOne": "This is not a side chat",
+      "unsupported": "{{agent}} has no side chats here"
     },
     "delegate": {
       "notUserSession": "Only a user session can delegate tasks to another agent",
@@ -68,6 +78,7 @@
     "attachmentUnreadable": "Kettu can't read {{name}}.",
     "attachmentDenied": "Kettu isn't allowed to read {{name}}.",
     "otherConfigFolder": "This session was started with the configuration folder {{path}}, which its agent no longer uses, so it cannot continue here.",
+    "agyLoadFallbackFailed": "{{agent}} could not resume this session, and reloading it with session/load also failed: {{reason}}",
     "topLevelOnly": "Only a top-level session can be pinned",
     "cannotArchive": "This session cannot be archived on its own",
     "archived": "This session is archived",
@@ -263,6 +274,10 @@
   "notice": {
     "pluginRouted": "{{plugin}} sent this turn to {{to}}",
     "pluginHeld": "{{plugin}} held your message",
+    "toolLoopAborted": {
+      "title": "Stopped repeating tool loop",
+      "description": "Stopped this turn after {{count}} consecutive identical `{{tool}}` calls with identical results (limit: {{cap}})."
+    },
     "commitsSaved": {
       "title_one": "Kept 1 commit of the deleted worktree",
       "title_other": "Kept {{count}} commits of the deleted worktree",
@@ -353,6 +368,12 @@
       "description": "{{reason}} The session goes on with {{current}}.",
       "notOffered": "The agent does not offer it."
     },
+    "effortLowered": {
+      "title": "Effort lowered from {{from}} to {{to}}",
+      "titleChanged": "Effort changed from {{from}} to {{to}}",
+      "titleCleared": "Effort {{from}} is no longer available",
+      "description": "This model currently does not list {{from}}. Kettu will restore {{from}} automatically if the model offers it again."
+    },
     "pendingModelSwitchFailed": {
       "title": "Could not switch to the queued model",
       "description": "{{detail}}. Queued messages have been paused so they do not run on the previous model."
@@ -382,6 +403,10 @@
       "title": "Kettu can't save this session: the disk is full",
       "description": "Free up space on this computer. Until then the conversation stays in memory, and Kettu saves it once there is room."
     },
+    "threadNotSaved": {
+      "title": "Kettu can't save this session right now",
+      "description": "Kettu could not read the saved conversation on disk, so new messages stay in memory until it can be read again without overwriting earlier history."
+    },
     "stopped": {
       "title": "{{agent}} exited before finishing this turn",
       "diskFull": "The disk is full. Free up space on this computer, then resume.",
@@ -404,6 +429,10 @@
     "forkCarried": {
       "title": "Forked from an earlier reply (carried context)",
       "description": "This Antigravity CLI version natively forks only from the end of a session. This branch keeps the thread up to here and carries that conversation into a new session on your next message."
+    },
+    "sideApart": {
+      "title": "Side chat in a session of its own",
+      "description": "This agent cannot branch off a running conversation, so the side chat is a separate session. It gets the conversation so far as text with your next message, which the agent reads in full."
     },
     "lostValues": {
       "fork": {
@@ -436,6 +465,10 @@
       "key": "A value it needs is not filled in. Fill it in on the server’s page in the Marketplace, then restart the session.",
       "signIn": "It needs you to sign in. Sign in on the server’s page in the Marketplace, then restart the session.",
       "failed": "{{server}} did not connect",
+      "workflowFallback": {
+        "title": "{{agent}} did not connect to Kettu MCP",
+        "description": "Kettu MCP did not connect over HTTP in this session, so report_step was unavailable. Future sessions on {{agent}} will use the stdio bridge; retry this step to open a fresh session."
+      },
       "held": {
         "title_one": "{{server}}: 1 tool is held back",
         "title_other": "{{server}}: {{count}} tools are held back",
@@ -467,9 +500,18 @@
       "heldOutside": "This session is open in an external terminal. Close it there, then continue manually.",
       "failed": "Automatic resume failed: {{reason}}"
     },
-    "continueColdCachePaused": {
-      "title": "Automatic continue paused (prompt cache expired)",
-      "description": "This session's prompt cache expired while waiting for the limit reset and its context is large ({{tokens}} tokens). Automatic continue was paused to avoid a costly cold-cache rewrite. You can continue manually, compact the session, or start a fresh session."
+    "atLimit": {
+      "tookOverTitle": "{{to}} took over",
+      "tookOverBody": "{{session}} · {{from}} reached its limit",
+      "tookOverDisabledBody": "{{session}} · {{from}} is disabled",
+      "tookOverRevokedBody": "{{session}} · {{from}} needs sign-in",
+      "waitTitle": "Continues at {{time}}",
+      "waitOwnBody": "{{session}} · {{from}} reached its limit",
+      "waitOtherBody": "{{session}} · {{who}} resets first",
+      "stopTitle": "Stopped for you",
+      "stopBody": "{{session}} · {{from}} reached its limit",
+      "resumedTitle": "{{agent}} resumed",
+      "resumedBody": "{{session}} · Quota reset"
     },
     "workflowApproved": {
       "title": "Approved workflow “{{name}}” {{version}}",
@@ -561,7 +603,10 @@
     "botRoleEdit": "Wants to update the role of Bot {{name}}",
     "botTargetAccess": "{{bot}} wants access to {{host}}",
     "botHandoffAsk": "{{bot}} wants to hand work to {{to}}",
-    "botSshAccess": "{{bot}} wants access to the server {{server}}"
+    "botSshAccess": "{{bot}} wants access to the server {{server}}",
+    "notDone": "Not done: {{text}}",
+    "changedFiles_one": "Changed {{count}} file",
+    "changedFiles_other": "Changed {{count}} files"
   },
   "routines": {
     "busy": "This routine already has a run working",
@@ -826,7 +871,6 @@
       "uv": "Install uv from docs.astral.sh/uv, then reload the environment in Settings.",
       "opencode": "Install OpenCode, or choose its binary in Settings › Harnesses.",
       "pi": "Install pi with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` or the installer at pi.dev.",
-      "minimax": "Install MiniMax Code in Settings › Harnesses, or choose its program there.",
       "cursor": "Install Cursor, or choose its binary in Settings › Harnesses.",
       "kimi": "Install Kimi Code with Install.",
       "amp": "Install Amp, or choose its binary in Settings › Harnesses.",
@@ -1032,6 +1076,7 @@
     "moveIntoItself": "{{path}} cannot move into itself",
     "copyIntoItself": "{{path}} cannot be copied into itself",
     "alreadyExists": "{{path}} already exists",
+    "nameTooLong": "This name is too long.",
     "pathNul": "path contains a NUL character",
     "pathNotRelative": "path must be relative to the project",
     "pathDotDot": "path must not contain ..",
@@ -1141,6 +1186,36 @@
   "codebuddy": {
     "model": {
       "syncFailed": "Could not sync the selected model ({{model}}) with {{agent}} before sending ({{error}}). Try sending again."
+    },
+    "mode": {
+      "default": {
+        "name": "Always Ask",
+        "description": "Prompts for permission on first use of each tool"
+      },
+      "acceptEdits": {
+        "name": "Accept Edits",
+        "description": "Automatically accepts file edits; still asks before commands"
+      },
+      "plan": {
+        "name": "Plan",
+        "description": "Reads and plans without modifying files or running commands"
+      },
+      "auto": {
+        "name": "Auto",
+        "description": "Automatically reviews and approves safe actions"
+      },
+      "dontAsk": {
+        "name": "Don't Ask",
+        "description": "Never prompts; denies actions that are not pre-approved"
+      },
+      "bypassPermissions": {
+        "name": "Bypass Permissions",
+        "description": "Skips permission prompts. Use in a sandbox or worktree"
+      },
+      "fullAccess": {
+        "name": "Full Access",
+        "description": "Skips all permission checks. Use in a sandbox or worktree"
+      }
     }
   },
   "antigravity": {
@@ -1218,7 +1293,14 @@
       "leaveFailed": "Could not leave Full access",
       "waitingPrompt": "Answer the open prompt before switching Full access",
       "backgroundRunning": "Stop running background tasks, schedules, or subagents before switching Full access",
-      "cancelling": "Wait for the turn to finish stopping before switching Full access"
+      "cancelling": "Wait for the turn to finish stopping before switching Full access",
+      "switchCancelledTitle": "Pending switch to {{target}} was cancelled",
+      "switchCancelledDescription": "The turn was stopped while background commands or subagents were still running, so this session is still in {{current}}. Switch again after they finish."
+    },
+    "strippedOutput": {
+      "title": "Stripped leaked internal output from this turn",
+      "emptyDescription": "Nothing remained after removing the leaked output. Context may be near its limit — try running /compact or starting a new session.",
+      "largeDescription": "Removed a large amount of leaked internal output from this turn. Context may be near its limit — try running /compact or starting a new session."
     },
     "mcpBlocked": {
       "title": "{{agent}} did not load MCP tools",
@@ -1263,6 +1345,18 @@
   "devin": {
     "auth": {
       "loginDescription": "Signs in to Devin on this computer"
+    }
+  },
+  "doubao": {
+    "auth": {
+      "login": "Sign in with a Doubao account",
+      "loginDescription": "Runs `doubao login` in a terminal to scan the QR code"
+    }
+  },
+  "gitlabDuo": {
+    "auth": {
+      "config": "Sign in with GitLab",
+      "configDescription": "Runs `duo config edit` in a terminal to set your GitLab instance URL and personal access token (or use `glab auth login` / `GITLAB_TOKEN`)"
     }
   },
   "trae": {
@@ -1406,7 +1500,7 @@
     "account": {
       "none": "Not signed in",
       "apiKey": "OpenAI API key",
-      "gateway": "Custom model provider"
+      "gateway": "Custom model gateway"
     },
     "approval": {
       "allowOnce": "Allow once",
@@ -1632,7 +1726,7 @@
     "account": {
       "account": "DeepSeek account",
       "apiKey": "DeepSeek API key",
-      "gateway": "Custom model provider"
+      "gateway": "Custom model gateway"
     },
     "balanceExpired": "The DeepSeek sign-in has expired. Sign in again in a terminal to see the balance.",
     "mode": {
@@ -1645,6 +1739,27 @@
       "workspaceWriteDescription": "Changes files in the project; asks before going outside it",
       "fullAccess": "Full access",
       "fullAccessDescription": "Runs anything without asking"
+    },
+    "agentPreset": {
+      "name": "Agent preset",
+      "description": "Choose the agent's tools and how it works for new sessions",
+      "locked": "Fixed after the session starts; start a new session to use another preset.",
+      "group": {
+        "builtIn": "Built-in",
+        "custom": "Custom"
+      },
+      "builtIn": {
+        "standard": "Standard mode",
+        "standardDescription": "Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.",
+        "chat": "Chat mode",
+        "chatDescription": "A conversation close to DeepSeek Chat on the web. Searches the web and reads links as needed, without reading or changing files or running commands.",
+        "ptc": "PTC mode",
+        "ptcDescription": "Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.",
+        "minimal": "Minimal mode",
+        "minimalDescription": "Uses a terminal and image reading, with context compaction. Useful for testing and comparing basic performance.",
+        "cordis": "Creator mode",
+        "cordisDescription": "Customize DeepSeek Harness through conversation by writing plugins or combining tools and prompts into custom presets."
+      }
     },
     "model": "Model",
     "effort": {
@@ -1712,6 +1827,10 @@
     "modelNotSelected": "ZCode has no default model selected. Sign in to ZCode again or choose a default model in ZCode, then retry."
   },
   "opencode": {
+    "background": {
+      "timedOut": "Ran past its time limit",
+      "exited": "Exited with code {{code}}"
+    },
     "option": {
       "model": "Model",
       "effort": "Effort",
@@ -2057,6 +2176,7 @@
   "tasks": {
     "notFound": "No such task",
     "noStep": "No such step on this task",
+    "heldAtStart": "Paused, because Kettu failed to start twice in a row with this task running. Retry to carry on.",
     "cannotStep": "{{agent}} cannot do workflow steps",
     "missingRole": "{{role}} ({{steps}})",
     "missingRoleStepOn": "{{step}} on {{host}}",
@@ -2096,7 +2216,11 @@
     "liveMergeFailed": "Branch merge conflict",
     "notWritten": "Only a task that ended done on a workflow its agent wrote for it can keep or publish that workflow",
     "noOrigin": "The conversation this task started from is gone",
-    "noCommit": "The branch to work from has no commit"
+    "noCommit": "The branch to work from has no commit",
+    "crossReviewSwitched": "Cross-review switched to {{agent}} to avoid reviewing with the same model",
+    "crossReviewSwitchedModel": "Cross-review switched to {{agent}} ({{model}}) to avoid reviewing with the same model",
+    "crossReviewNoOtherInPool": "No other usable model is available in the Auto candidate pool; reviewing with the same model",
+    "crossReviewNoOtherInAuto": "No other usable model is available in the allowed Auto agents; reviewing with the same model"
   },
   "marketPublish": {
     "writeNoAgent": "No agent is available to write the listing text. Enable an agent or check Settings › General › Model for lightweight tasks.",
@@ -2242,6 +2366,7 @@
     "tooLarge": "This version is larger than a version may be, so nothing was installed.",
     "otherKind": "This listing is another kind of item.",
     "noWorkflow": "The listing has no workflow.yaml in UTF-8 text, so nothing was installed.",
+    "needsKettu": "This workflow needs Kettu {{needed}} or later, and this is Kettu {{current}}. Update Kettu to install it.",
     "notListing": "Not a listing of the Kettu Marketplace"
   },
   "plugins": {
@@ -2288,6 +2413,9 @@
     "zipNested": "Its plugin.json is in the folder {{folder}}. Zip that folder on its own, then choose the new .zip.",
     "zipSeveral": "It holds {{total}} plugins: {{folders}}. Choose a .zip with one plugin.",
     "zipEmpty": "This .zip holds nothing Kettu can add. A plugin’s .zip has its plugin.json at the top, or in the one folder there.",
+    "jsonInvalid": "Could not parse {{file}} as JSON (line {{line}}).",
+    "jsonUnrecognized": "{{file}} is not a recognized Kettu extension. Choose a theme.json, a server.json, or a folder or .zip containing plugin.json.",
+    "jsonPluginFile": "Choose the folder containing {{file}}, or a .zip archive, rather than the file itself.",
     "nativePathPublished": "its program is named by path, a file in its author’s folder. A published plugin names a file of a release.",
     "unsafePath": "it names a path outside the package, {{path}}.",
     "link": "{{path}} is a link, and a plugin may hold none.",
@@ -2933,7 +3061,6 @@
     "atLeastOneFolder": "A project must keep at least one source folder",
     "primaryFolderRequired": "The primary source folder cannot be removed",
     "duplicateFolder": "{{path}} is already listed in this project",
-    "folderInOtherProject": "{{path}} already belongs to {{name}}",
     "folderChanging": "A project's folder is being changed. Work can start again once that is done or cancelled.",
     "folderRefused": "The project cannot have that folder.",
     "folderInterrupted": "The change was interrupted, and everything was put back as it was. You can try again.",
@@ -2987,16 +3114,23 @@
     "setupMinutes": "setupMinutes must be one of {{choices}}"
   },
   "migration": {
-    "helperNotTrusted": "This version of Kettu carries no trusted checksum for the migration helper (kettu-migrate.mjs), so it does not download or run it. You can still import a migration folder or a Bot export (.zip).",
+    "helperNotTrusted": "The migration helper that was downloaded is not signed by Kettu, so it was not run. Try again later or on another network.",
+    "helperTooOld": "Only an old version of the migration helper is available ({{version}}, and Kettu needs {{min}} or later). Try again later.",
+    "helperUnreachable": "Kettu could not download the migration helper: {{reason}}. Check the connection or the proxy, then try again.",
+    "historyMissing": "None of its messages could be read.",
     "helperAddressNotHttps": "The migration helper can only be downloaded from an https address. Check KETTU_MIGRATE_BASE_URL.",
     "packageGone": "Kettu can no longer read the package you chose. Choose the file or folder again, then import it.",
     "severalBots": "This package holds more than one Bot, in these folders: {{folders}}. Import each folder on its own.",
+    "botTooManyMemories": "This Bot package has too many memory files (limit is {{max}}). Remove extra files, then try again.",
+    "botTooManyRoutines": "This Bot package has too many routines (limit is {{max}}). Remove extra routines, then try again.",
+    "botTooManySkills": "This Bot package has too many skills (limit is {{max}}). Remove extra skills, then try again.",
     "isolatedHistoryMissing": "Its history could not be read from {{path}}, a folder no agent in Kettu uses. Add that folder as an agent, then run the migration again.",
     "folderMissing": "Its folder no longer exists: {{path}}",
     "noAgent": "No agent is turned on in Kettu. Turn one on, then import it again.",
     "workspaceNotInPackage": "Its workspace files are not in this package. Import its own folder or .zip to bring them.",
     "workspaceNotRestored": "Its workspace files could not be restored: {{reason}}",
     "workspaceFull": "The workspace files are over the total size limit, so this file and those after it were not imported.",
+    "workspaceTooManyFiles": "Workspace import is limited to {{max}} files, so this file was not imported.",
     "fileTooLarge": "The file is larger than {{mb}} MB.",
     "scheduleUnsupported": "Kettu does not support its schedule: {{schedule}}",
     "scriptProjectMissing": "Its project is not in Kettu: {{path}}",
@@ -3041,6 +3175,14 @@
       "noReply": "(No reply)",
       "tooLarge": "This Bot’s chats, memory and workspace come to more than {{mb}} MB, more than one export can hold.",
       "tooLargeHere": "This Bot’s chats, memory and workspace come to more than {{mb}} MB, more than can be exported from another computer. Export it on its home computer."
+    },
+    "move": {
+      "targetNeedsUpdate": "Update Kettu on {{name}} to {{version}} or later before moving this Bot there. Nothing was changed.",
+      "unverifiedKept": "“{{name}}” is now on {{host}}, but file verification was not returned. Its original folder was kept at {{path}}.",
+      "verifyFailedKept": "“{{name}}” is now on {{host}}, but file verification failed ({{detail}}). Its original folder was kept at {{path}}.",
+      "unsupportedEntry": "Cannot move unsupported file “{{path}}”. The original folder on this computer was kept.",
+      "symlinkWindowsPermission": "Could not create symbolic link “{{path}}” on Windows: permission denied. Turn on Windows Developer Mode or run as administrator, then try again.",
+      "symlinkFailed": "Could not create symbolic link “{{path}}”: {{reason}}."
     },
     "work": {
       "resumeNeedsUpdate": "This work was not resumed. Update Kettu on {{name}} to {{version}} or later, then run it again.",
@@ -3123,6 +3265,9 @@
         "answered": "This reply was already answered.",
         "filesUnsent_one": "{{count}} file could not be sent.",
         "filesUnsent_other": "{{count}} files could not be sent.",
+        "inboundFilesDropped_one": "{{count}} file could not be received (at most {{maxFiles}} files, {{maxMb}} MB each).",
+        "inboundFilesDropped_other": "{{count}} files could not be received (at most {{maxFiles}} files, {{maxMb}} MB each).",
+        "inboundTextTruncated": "Your message was cut short at {{maxChars}} characters; the rest was not received.",
         "filesChanged": "Gone or changed since: {{names}}. Send again to send the reply without them.",
         "waitingTitle": "Reply waiting for you to send · {{chat}}",
         "statusTitle": "{{name}}’s status",
@@ -3151,7 +3296,9 @@
   "modelProviders": {
     "pluginGone": "The plugin that added this model provider is off or was removed. Turn it on again, or choose another model.",
     "addressChanged": "The addresses of this provider just changed. Check them and try again.",
-    "keyUnconfirmed": "The address of {{name}} has changed, so its saved key is not used. Confirm the key or enter it again in Settings › Model providers."
+    "keyUnconfirmed": "The address of {{name}} has changed, so its saved key is not used. Confirm the key or enter it again in Settings › Model providers.",
+    "unreadable": "Could not read providers.json, so model provider changes are not saved until it can be read.",
+    "newer": "providers.json was written by a newer version of Kettu, so model provider changes are not saved this run."
   },
   "reminders": {
     "title": "Time to look at “{{title}}”",

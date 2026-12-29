@@ -5,6 +5,7 @@ pub(super) use model::{model_rating, partition_models, show_model_filter};
 pub(super) use picker::render_rating_bars;
 
 use self::model::{DotTone, SessionSnapshot, SpeedTone, build_trigger};
+use super::model_line;
 use super::{
     ComposerMenu, PermissionRow, host_controls_notice, inset_ring, permission_alert_divider,
     permission_menu_header, permission_menu_row,
@@ -149,6 +150,20 @@ impl Workbench {
         let session = &self.sessions[index];
         let snap = SessionSnapshot::from_live(session, live, self.live_reason(index));
         let trig = build_trigger(&snap, width, t);
+        let origin = snap.active_origin();
+        let translated = t.zh && self.settings.effort_translated;
+        let full_effort = snap
+            .active_effort()
+            .map(|s| model_line::effort_label(s, translated));
+        let mut title = if trig.muted_label {
+            trig.aria_label
+        } else {
+            model_line::whole(&trig.label, full_effort, origin)
+        };
+        if let Some((speed, _)) = &trig.speed_badge {
+            title.push_str(" · ");
+            title.push_str(speed);
+        }
         let model_open = focused && self.composer.open_menu == Some(ComposerMenu::Model);
         let locked = self.locked_controls(ComposerMenu::Model).is_some();
 
@@ -162,7 +177,7 @@ impl Workbench {
             .toolbar_menu_button(
                 "composer-model-btn",
                 ComposerMenu::Model,
-                trig.aria_label,
+                title.clone(),
                 focused,
                 cx,
             )
@@ -232,19 +247,24 @@ impl Workbench {
         }
 
         button = button
+            .when(!locked, |d| {
+                d.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                })
+            })
             .child(
-                div()
-                    .min_w_0()
-                    .text_color(if model_open {
-                        t.c("composer-ink")
-                    } else if trig.muted_label {
-                        t.c("composer-muted")
-                    } else {
-                        t.c("text-secondary")
-                    })
-                    .group_hover("composer-model-btn", |s| s.text_color(t.c("composer-ink")))
-                    .truncate()
-                    .child(trig.label),
+                model_line::Trigger {
+                    name: &trig.label,
+                    effort: trig
+                        .effort
+                        .as_deref()
+                        .map(|s| model_line::effort_label(s, translated)),
+                    origin,
+                    intense: trig.effort_intense,
+                    open: model_open,
+                    muted: trig.muted_label,
+                }
+                .render(&self.settings.model_line, width, t),
             )
             .when_some(trig.status_detail, |d, detail| {
                 d.child(
@@ -297,22 +317,6 @@ impl Workbench {
                     )
                 },
             )
-            .when_some(trig.effort, |d, level| {
-                d.child(
-                    div()
-                        .ml(px(-2.))
-                        .max_w(px(width * 0.18))
-                        .font_weight(FontWeight::NORMAL)
-                        .min_w_0()
-                        .truncate()
-                        .text_color(if trig.effort_intense {
-                            t.c("composer-ultra-text")
-                        } else {
-                            t.c("composer-muted")
-                        })
-                        .child(SharedString::new(level)),
-                )
-            })
             .child(row().ml(px(-2.)).flex_shrink_0().child(if locked {
                 icon("SquareLock02Icon", 14., t.c("composer-faint")).into_any_element()
             } else {
@@ -751,11 +755,7 @@ impl Workbench {
             let candidates: Vec<ModeCandidate<'_>> = checked
                 .modes
                 .iter()
-                .map(|c| ModeCandidate {
-                    id: Some(c.id.as_str()),
-                    name: c.name.as_str(),
-                    full_access: c.full_access,
-                })
+                .map(|c| mode_candidate(&checked.id, Some(&c.id), &c.name, c.effective_look()))
                 .collect();
             let Some(next) = next_safe_mode_index(&candidates, current) else {
                 return false;
@@ -795,11 +795,7 @@ impl Workbench {
         let candidates: Vec<ModeCandidate<'_>> = group
             .choices
             .iter()
-            .map(|c| ModeCandidate {
-                id: None,
-                name: c.name.as_str(),
-                full_access: c.full_access,
-            })
+            .map(|c| mode_candidate(&session.live.agent_id, None, &c.name, c.effective_look()))
             .collect();
         let Some(next) = next_safe_mode_index(&candidates, current) else {
             return false;
@@ -875,6 +871,31 @@ struct ModeCandidate<'a> {
     id: Option<&'a str>,
     name: &'a str,
     full_access: bool,
+}
+
+fn mode_candidate<'a>(
+    agent: &str,
+    id: Option<&'a str>,
+    name: &'a str,
+    look: crate::host::live::ModeLook,
+) -> ModeCandidate<'a> {
+    // Kimi's "yolo" is supervised, while "auto" grants full access. Existing
+    // sessions only expose the host's classification and display name.
+    if agent.split('~').next() == Some("kimi")
+        && look == crate::host::live::ModeLook::Auto
+        && id.is_none_or(|id| id == "yolo")
+    {
+        return ModeCandidate {
+            id: None,
+            name: "Auto",
+            full_access: false,
+        };
+    }
+    ModeCandidate {
+        id,
+        name,
+        full_access: look.is_alert(),
+    }
 }
 
 const ELEVATED_MODE_ID_TOKENS: &[&str] = &[
@@ -998,6 +1019,20 @@ fn next_effort_index(len: usize, current: Option<usize>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kimi_cycle_follows_the_host_look_for_a_draft_and_an_open_session() {
+        use crate::host::live::ModeLook;
+        for draft in [false, true] {
+            let items = [
+                mode_candidate("kimi~work", draft.then_some("ask"), "Ask", ModeLook::Asks),
+                mode_candidate("kimi~work", draft.then_some("auto"), "Auto", ModeLook::Full),
+                mode_candidate("kimi~work", draft.then_some("yolo"), "YOLO", ModeLook::Auto),
+            ];
+            assert_eq!(next_safe_mode_index(&items, Some(0)), Some(2));
+            assert_eq!(next_safe_mode_index(&items, Some(2)), Some(0));
+        }
+    }
 
     #[test]
     fn mode_cycle_skips_full_access_bypass_and_relaxed_sandbox_modes() {

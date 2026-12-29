@@ -52,6 +52,7 @@ export interface NativeClaudeScanRequest {
 
 export interface NativeClaudeScanResult {
   rows: NativeUsageRow[]
+  unknownKeys?: string[]
   size: number
   mtimeNs: string
   offset: number
@@ -387,8 +388,14 @@ export async function scanClaudeLogNative(
   totals: SessionTotals | undefined
 }> {
   const res = await withReader(signal, (reader) => reader.scanClaudeLog(request), kernel)
+  const flagged = new Set(res.unknownKeys)
+  const rows = res.rows.map((row) => {
+    const parsed = toUsageRow(row)
+    if (flagged.has(row.key)) parsed.usageUnknown = true
+    return parsed
+  })
   return {
-    rows: res.rows.map((row) => toUsageRow(row)),
+    rows,
     size: res.size,
     mtimeNs: BigInt(res.mtimeNs),
     offset: res.offset,

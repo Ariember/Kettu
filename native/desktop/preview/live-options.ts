@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { clearTimeout, setTimeout } from 'node:timers'
 import type { HostEvent } from '@shared/agent-host'
+import type { ModelOrigin } from '@shared/provider-model-display'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import { booleanConfigValue, isConfigValue, type ConfigOption } from '@shared/thread'
 import { controlKind, selectChoices, type ControlKind, type ModeLook } from './live-agents'
@@ -17,7 +18,14 @@ interface Group {
   pending?: string
   toggle?: boolean
   disabled: boolean
-  choices: { id: string | boolean; name: string; fullAccess?: boolean; look?: ModeLook }[]
+  locked?: boolean
+  choices: {
+    id: string | boolean
+    name: string
+    origin?: ModelOrigin
+    fullAccess?: boolean
+    look?: ModeLook
+  }[]
 }
 
 interface PickRequest {
@@ -39,7 +47,8 @@ function isControl(kind: unknown): kind is ControlKind {
     kind === 'effort' ||
     kind === 'ultracode' ||
     kind === 'context' ||
-    kind === 'thinking'
+    kind === 'thinking' ||
+    kind === 'preset'
   )
 }
 
@@ -118,7 +127,8 @@ function groupOf(
     optionId: option.id,
     value,
     pending: option.pending?.value,
-    disabled,
+    disabled: disabled || option.locked === true,
+    ...(option.locked && { locked: true }),
     choices,
     ...(option.type === 'boolean' && {
       toggle: typeof value === 'boolean' ? value : booleanConfigValue(option) === true,
@@ -156,16 +166,18 @@ function groupsOf(session: ActiveOptions, zh: boolean): Group[] {
 function menu(revision: string, groups: Group[]) {
   return {
     revision,
-    groups: groups.map(({ kind, disabled, value, pending, choices, toggle }) => ({
+    groups: groups.map(({ kind, disabled, locked, value, pending, choices, toggle }) => ({
+      ...(locked && { locked: true }),
       ...(toggle !== undefined && { toggle }),
       kind,
       disabled,
-      choices: choices.map(({ id, name, fullAccess, look }) => ({
+      choices: choices.map(({ id, name, fullAccess, look, origin }) => ({
         name: kind === 'collaboration' ? String(id) : name,
         selected: id === value,
         pending: id === pending,
         ...(fullAccess && { fullAccess }),
         ...(kind === 'mode' && look && { look }),
+        ...(kind === 'model' && origin && { origin }),
       })),
     })),
   }
@@ -310,6 +322,7 @@ export class OptionsService {
       const group = groups.find((g) => g.kind === req.kind)
       const choice = group?.choices[req.index]
       if (!group || !choice) throw new PreviewError('invalid_request')
+      if (group.locked) throw new PreviewError('operation_restricted')
       if (group.disabled) throw new PreviewError('session_busy')
       const option = session.config.find((o) => o.id === group.optionId)
       const value = choice.id

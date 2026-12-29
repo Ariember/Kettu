@@ -15,10 +15,11 @@ import {
   readdir,
   readlink,
   realpath,
-  rename,
   rm,
+  rmdir,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
@@ -26,6 +27,12 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
+import {
+  archiveCollisionKey,
+  archiveSegmentIssue,
+  MAX_SEGMENT_LENGTH,
+  type ArchiveSegmentIssue,
+} from '@shared/file-name'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import {
@@ -70,6 +77,8 @@ export interface ArchiveExtractLimits {
   maxEntries?: number
   maxTotalBytes?: number
   maxEntryBytes?: number
+  /** Target platform for filename and collision checks; defaults to `process.platform`. */
+  platform?: Platform
 }
 
 export interface ArchiveInstallOptions {
@@ -188,13 +197,15 @@ interface ResolvedLimits {
   maxEntries: number
   maxTotalBytes: number
   maxEntryBytes: number
+  platform: Platform
 }
 
 function resolveLimits(limits?: ArchiveExtractLimits): ResolvedLimits {
   const maxEntries = limits?.maxEntries ?? DEFAULT_MAX_ARCHIVE_ENTRIES
   const maxTotalBytes = limits?.maxTotalBytes ?? DEFAULT_MAX_ARCHIVE_BYTES
   const maxEntryBytes = Math.min(limits?.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES, maxTotalBytes)
-  return { maxEntries, maxTotalBytes, maxEntryBytes }
+  const platform = limits?.platform ?? process.platform
+  return { maxEntries, maxTotalBytes, maxEntryBytes, platform }
 }
 
 function normalizeForContainment(filePath: string): string {
@@ -212,11 +223,32 @@ function isStrictlyInside(root: string, candidate: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
+function archiveSegmentErrorMessage(issue: ArchiveSegmentIssue, rawPath: string): string {
+  const label = rawPath.slice(0, 120)
+  switch (issue) {
+    case 'colon':
+      return `Archive entry path must not contain ":": "${label}"`
+    case 'tooLong':
+      return `Archive entry path segment exceeds ${MAX_SEGMENT_LENGTH} UTF-8 bytes: "${label}"`
+    case 'windowsTrailing':
+      return `Archive entry path segment cannot end with a period or space on Windows: "${label}"`
+    case 'windowsChars':
+      return `Archive entry path contains characters not allowed on Windows: "${label}"`
+    case 'windowsReserved':
+      return `Archive entry path uses a reserved device name on Windows: "${label}"`
+  }
+}
+
 /**
- * Validates one archive entry path against Zip/Tar Slip rules: rejects absolute paths,
- * `..` segments, backslashes, Windows drive prefixes, NUL/control characters, and empty segments.
+ * Validates one archive entry path against Zip/Tar Slip and cross-platform filename rules:
+ * rejects absolute paths, `..` segments, backslashes, Windows drive prefixes, colons, NUL/control
+ * characters, empty segments, segments over 255 UTF-8 bytes, and Windows-disallowed names.
  */
-function validateArchiveEntryPath(rawPath: string, isDirectory: boolean): ValidatedArchivePath {
+function validateArchiveEntryPath(
+  rawPath: string,
+  isDirectory: boolean,
+  platform: Platform,
+): ValidatedArchivePath {
   if (
     typeof rawPath !== 'string' ||
     rawPath.length === 0 ||
@@ -257,15 +289,23 @@ function validateArchiveEntryPath(rawPath: string, isDirectory: boolean): Valida
     if (part === '' || part === '.' || part === '..' || /^[A-Za-z]:/.test(part)) {
       throw new Error(`Archive entry path escapes extraction root: "${rawPath.slice(0, 120)}"`)
     }
+    const issue = archiveSegmentIssue(part, platform)
+    if (issue !== null) {
+      throw new Error(archiveSegmentErrorMessage(issue, rawPath))
+    }
   }
   return { kind: 'entry', relPath: parts.join('/'), parts }
 }
 
 /**
  * Validates that a relative symlink target stays strictly inside the archive root lexically
- * without climbing above root at any intermediate step.
+ * without climbing above root at any intermediate step, and obeys segment filename rules.
  */
-function validateRelativeSymlinkTarget(linkParts: readonly string[], rawTarget: string): string {
+function validateRelativeSymlinkTarget(
+  linkParts: readonly string[],
+  rawTarget: string,
+  platform: Platform,
+): string {
   if (
     typeof rawTarget !== 'string' ||
     rawTarget.length === 0 ||
@@ -297,6 +337,10 @@ function validateRelativeSymlinkTarget(linkParts: readonly string[], rawTarget: 
     if (/^[A-Za-z]:/.test(seg)) {
       throw new Error(`Archive symlink "${linkParts.join('/')}" target contains a drive prefix.`)
     }
+    const issue = archiveSegmentIssue(seg, platform)
+    if (issue !== null) {
+      throw new Error(archiveSegmentErrorMessage(issue, rawTarget))
+    }
     stack.push(seg)
   }
   if (stack.length === 0) {
@@ -306,19 +350,22 @@ function validateRelativeSymlinkTarget(linkParts: readonly string[], rawTarget: 
 }
 
 /**
- * Tracks extracted entry paths and ancestor directories to block case-insensitive collisions,
- * duplicate files/symlinks, and file/symlink conflicts with ancestor directory paths.
+ * Tracks extracted entry paths and ancestor directories to block normalization, trailing dot/space,
+ * platform case-folding collisions, duplicate files/symlinks, and file/symlink conflicts with
+ * ancestor directory paths.
  */
 class EntryRegistry {
   private readonly entries = new Map<string, { relPath: string; type: ArchiveEntryKind }>()
   private readonly ancestors = new Set<string>()
+
+  constructor(private readonly platform: Platform) {}
 
   register(
     relPath: string,
     parts: readonly string[],
     type: ArchiveEntryKind,
   ): 'ok' | 'duplicate_dir' {
-    const key = relPath.toLowerCase()
+    const key = archiveCollisionKey(relPath, this.platform)
     const existing = this.entries.get(key)
     if (existing) {
       if (existing.type === 'directory' && type === 'directory' && existing.relPath === relPath) {
@@ -332,7 +379,7 @@ class EntryRegistry {
 
     // Check every ancestor prefix is not already occupied by a file or symlink.
     for (let i = 1; i < parts.length; i++) {
-      const prefix = parts.slice(0, i).join('/').toLowerCase()
+      const prefix = archiveCollisionKey(parts.slice(0, i).join('/'), this.platform)
       const ancestorEntry = this.entries.get(prefix)
       if (ancestorEntry && ancestorEntry.type !== 'directory') {
         throw new Error(
@@ -357,11 +404,11 @@ interface PendingSymlink {
  * Verifies a set of relative symlinks cannot escape the archive root even via chained symlinks
  * (pure logical check used both before extraction and in single-entry tar scans).
  */
-function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[]): void {
+function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[], platform: Platform): void {
   if (symlinks.length === 0) return
-  const byLower = new Map<string, string>()
+  const byKey = new Map<string, string>()
   for (const link of symlinks) {
-    byLower.set(link.relPath.toLowerCase(), link.target)
+    byKey.set(archiveCollisionKey(link.relPath, platform), link.target)
   }
 
   for (const link of symlinks) {
@@ -380,8 +427,8 @@ function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[]): void {
         continue
       }
       current.push(seg)
-      const curKey = current.join('/').toLowerCase()
-      const nestedTarget = byLower.get(curKey)
+      const curKey = archiveCollisionKey(current.join('/'), platform)
+      const nestedTarget = byKey.get(curKey)
       if (nestedTarget !== undefined) {
         hops++
         if (hops > MAX_SYMLINK_HOPS) {
@@ -398,11 +445,63 @@ function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[]): void {
   }
 }
 
+// Stream readers may reject a later header or checksum after earlier files were written.
+// Record only successful exclusive creations so rollback preserves other entries, including
+// those inside pre-existing directories and the archive in an install's partial directory.
+class ExtractionWrites {
+  private readonly created: Array<{ file: string; directory: boolean }> = []
+
+  async root(output: string): Promise<string> {
+    if ((await mkdir(output, { recursive: true })) !== undefined) {
+      this.created.push({ file: output, directory: true })
+    }
+    return realpath(output)
+  }
+
+  async directory(file: string): Promise<void> {
+    await mkdir(file, { mode: 0o755 })
+    this.created.push({ file, directory: true })
+  }
+
+  async create(file: string, mode: number): Promise<Awaited<ReturnType<typeof open>>> {
+    const handle = await open(file, 'wx', mode)
+    this.created.push({ file, directory: false })
+    return handle
+  }
+
+  async link(target: string, file: string): Promise<void> {
+    await symlink(target, file)
+    this.created.push({ file, directory: false })
+  }
+
+  async rollback(cause: unknown): Promise<never> {
+    const failures: unknown[] = []
+    for (const { file, directory } of this.created.reverse()) {
+      try {
+        if (directory) await rmdir(file)
+        else await unlink(file)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failures.push(error)
+      }
+    }
+    if (failures.length) {
+      throw new AggregateError([cause, ...failures], 'Failed to clean up incomplete archive.', {
+        cause,
+      })
+    }
+    throw cause
+  }
+}
+
 /**
  * Ensures all ancestor directories of `parts` exist inside `realOutput` without traversing
  * any symlink or non-directory component, and verifies `realpath` containment.
  */
-async function ensureSafeParentDir(realOutput: string, parts: readonly string[]): Promise<string> {
+async function ensureSafeParentDir(
+  realOutput: string,
+  parts: readonly string[],
+  writes: ExtractionWrites,
+): Promise<string> {
   let cur = realOutput
   for (let i = 0; i < parts.length - 1; i++) {
     cur = path.resolve(cur, parts[i]!)
@@ -414,7 +513,7 @@ async function ensureSafeParentDir(realOutput: string, parts: readonly string[])
       throw err
     })
     if (info === null) {
-      await mkdir(cur, { mode: 0o755 })
+      await writes.directory(cur)
     } else if (info.isSymbolicLink()) {
       throw new Error(
         `Refusing to traverse symlink directory while extracting "${parts.join('/')}"`,
@@ -433,8 +532,12 @@ async function ensureSafeParentDir(realOutput: string, parts: readonly string[])
   return cur
 }
 
-async function ensureSafeDirectory(realOutput: string, parts: readonly string[]): Promise<void> {
-  await ensureSafeParentDir(realOutput, parts)
+async function ensureSafeDirectory(
+  realOutput: string,
+  parts: readonly string[],
+  writes: ExtractionWrites,
+): Promise<void> {
+  await ensureSafeParentDir(realOutput, parts, writes)
   const dest = path.resolve(realOutput, ...parts)
   if (!isStrictlyInside(realOutput, dest)) {
     throw new Error(`Archive directory escapes extraction root: "${parts.join('/')}"`)
@@ -444,7 +547,7 @@ async function ensureSafeDirectory(realOutput: string, parts: readonly string[])
     throw err
   })
   if (info === null) {
-    await mkdir(dest, { mode: 0o755 })
+    await writes.directory(dest)
   } else if (info.isSymbolicLink() || !info.isDirectory()) {
     throw new Error(`Archive directory conflicts with existing non-directory: "${parts.join('/')}"`)
   }
@@ -533,11 +636,13 @@ async function verifyExtractedSymlinksOnDisk(
 async function materializePendingSymlinks(
   realOutput: string,
   symlinks: readonly PendingSymlink[],
+  platform: Platform,
+  writes: ExtractionWrites,
 ): Promise<void> {
   if (symlinks.length === 0) return
-  verifyLogicalSymlinkChains(symlinks)
+  verifyLogicalSymlinkChains(symlinks, platform)
   for (const link of symlinks) {
-    await ensureSafeParentDir(realOutput, link.parts)
+    await ensureSafeParentDir(realOutput, link.parts, writes)
     const dest = path.resolve(realOutput, ...link.parts)
     if (!isStrictlyInside(realOutput, dest)) {
       throw new Error(`Archive symlink escapes extraction root: "${link.relPath}"`)
@@ -550,7 +655,7 @@ async function materializePendingSymlinks(
       throw new Error(`Archive symlink conflicts with existing path: "${link.relPath}"`)
     }
     const osTarget = process.platform === 'win32' ? link.target.replace(/\//g, '\\') : link.target
-    await symlink(osTarget, dest)
+    await writes.link(osTarget, dest)
   }
   await verifyExtractedSymlinksOnDisk(realOutput, symlinks)
 }
@@ -583,31 +688,35 @@ async function extractTarArchiveSafely(
   file: string,
   output: string,
   limits: ResolvedLimits,
+  writes: ExtractionWrites,
 ): Promise<void> {
   const reader = await openTarFile(file, tarOpenOptions('auto', limits))
   try {
-    await mkdir(output, { recursive: true })
-    const realOutput = await realpath(output)
-    const registry = new EntryRegistry()
+    const realOutput = await writes.root(output)
+    const registry = new EntryRegistry(limits.platform)
     const pendingSymlinks: PendingSymlink[] = []
 
     for (;;) {
       const entry = await reader.nextEntry()
       if (entry === null) break
       const type = classifyTarInstallEntry(entry)
-      const validated = validateArchiveEntryPath(entry.path, type === 'directory')
+      const validated = validateArchiveEntryPath(entry.path, type === 'directory', limits.platform)
       if (validated.kind === 'root') continue
 
       const status = registry.register(validated.relPath, validated.parts, type)
       if (status === 'duplicate_dir') continue
 
       if (type === 'directory') {
-        await ensureSafeDirectory(realOutput, validated.parts)
+        await ensureSafeDirectory(realOutput, validated.parts, writes)
         continue
       }
 
       if (type === 'symlink') {
-        const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
+        const safeTarget = validateRelativeSymlinkTarget(
+          validated.parts,
+          entry.linkname ?? '',
+          limits.platform,
+        )
         pendingSymlinks.push({
           relPath: validated.relPath,
           parts: validated.parts,
@@ -616,13 +725,13 @@ async function extractTarArchiveSafely(
         continue
       }
 
-      await ensureSafeParentDir(realOutput, validated.parts)
+      await ensureSafeParentDir(realOutput, validated.parts, writes)
       const dest = path.resolve(realOutput, ...validated.parts)
       if (!isStrictlyInside(realOutput, dest)) {
         throw new Error(`Archive file escapes extraction root: "${validated.relPath}"`)
       }
       const mode = safeFileMode(entry.mode)
-      const fh = await open(dest, 'wx', mode)
+      const fh = await writes.create(dest, mode)
       try {
         for (;;) {
           const chunk = await reader.readChunk()
@@ -637,7 +746,7 @@ async function extractTarArchiveSafely(
       }
     }
 
-    await materializePendingSymlinks(realOutput, pendingSymlinks)
+    await materializePendingSymlinks(realOutput, pendingSymlinks, limits.platform, writes)
   } finally {
     await reader.close()
   }
@@ -682,10 +791,11 @@ async function extractZipFileSafely(
   file: string,
   output: string,
   limits: ResolvedLimits,
+  writes: ExtractionWrites,
 ): Promise<void> {
   const reader = await openZipFile(file, zipOpenOptions(limits))
   try {
-    const registry = new EntryRegistry()
+    const registry = new EntryRegistry(limits.platform)
     let declaredTotal = 0
     const planned: {
       entry: NativeZipEntry
@@ -703,7 +813,11 @@ async function extractZipFileSafely(
       }
       for (const entry of entries) {
         const type = classifyZipInstallEntry(entry)
-        const validated = validateArchiveEntryPath(entry.path, type === 'directory')
+        const validated = validateArchiveEntryPath(
+          entry.path,
+          type === 'directory',
+          limits.platform,
+        )
         if (validated.kind === 'root') continue
 
         const reg = registry.register(validated.relPath, validated.parts, type)
@@ -728,33 +842,36 @@ async function extractZipFileSafely(
     for (const item of planned) {
       if (item.type !== 'symlink') continue
       const rawTarget = await readZipEntryUtf8(reader, item.entry.index, MAX_ARCHIVE_PATH_CHARS)
-      const safeTarget = validateRelativeSymlinkTarget(item.validated.parts, rawTarget)
+      const safeTarget = validateRelativeSymlinkTarget(
+        item.validated.parts,
+        rawTarget,
+        limits.platform,
+      )
       pendingSymlinks.push({
         relPath: item.validated.relPath,
         parts: item.validated.parts,
         target: safeTarget,
       })
     }
-    verifyLogicalSymlinkChains(pendingSymlinks)
+    verifyLogicalSymlinkChains(pendingSymlinks, limits.platform)
 
-    await mkdir(output, { recursive: true })
-    const realOutput = await realpath(output)
+    const realOutput = await writes.root(output)
 
     for (const item of planned) {
       if (item.type === 'symlink') continue
       if (item.type === 'directory') {
-        await ensureSafeDirectory(realOutput, item.validated.parts)
+        await ensureSafeDirectory(realOutput, item.validated.parts, writes)
         continue
       }
 
-      await ensureSafeParentDir(realOutput, item.validated.parts)
+      await ensureSafeParentDir(realOutput, item.validated.parts, writes)
       const dest = path.resolve(realOutput, ...item.validated.parts)
       if (!isStrictlyInside(realOutput, dest)) {
         throw new Error(`Archive file escapes extraction root: "${item.validated.relPath}"`)
       }
       await reader.openEntry(item.entry.index)
       const mode = safeFileMode(item.entry.mode)
-      const fh = await open(dest, 'wx', mode)
+      const fh = await writes.create(dest, mode)
       try {
         for (;;) {
           const chunk = await reader.readChunk()
@@ -769,7 +886,7 @@ async function extractZipFileSafely(
       }
     }
 
-    await materializePendingSymlinks(realOutput, pendingSymlinks)
+    await materializePendingSymlinks(realOutput, pendingSymlinks, limits.platform, writes)
   } finally {
     await reader.close()
   }
@@ -798,7 +915,7 @@ async function isZipFile(file: string): Promise<boolean> {
 /**
  * Safely extracts a `.zip`, `.tar.gz`, `.tar`, or `.tar.bz2` archive into `output`.
  * Enforces strict path containment, rejects traversal/absolute/backslash/drive paths,
- * hardlinks, escaping symlinks, case-insensitive collisions, and size/entry limits.
+ * hardlinks, escaping symlinks, platform-specific collisions, and size/entry limits.
  */
 export async function extractArchive(
   file: string,
@@ -806,11 +923,16 @@ export async function extractArchive(
   limits?: ArchiveExtractLimits,
 ): Promise<void> {
   const resolvedLimits = resolveLimits(limits)
-  if (await isZipFile(file)) {
-    await extractZipFileSafely(file, output, resolvedLimits)
-    return
+  const writes = new ExtractionWrites()
+  try {
+    if (await isZipFile(file)) {
+      await extractZipFileSafely(file, output, resolvedLimits, writes)
+    } else {
+      await extractTarArchiveSafely(file, output, resolvedLimits, writes)
+    }
+  } catch (error) {
+    await writes.rollback(error)
   }
-  await extractTarArchiveSafely(file, output, resolvedLimits)
 }
 
 /**
@@ -846,7 +968,7 @@ export async function extractSingleTarGzEntry(
     throw error
   }
 
-  const registry = new EntryRegistry()
+  const registry = new EntryRegistry(resolvedLimits.platform)
   const pendingSymlinks: PendingSymlink[] = []
   let staged = false
   let matchedTopLevel = false
@@ -856,14 +978,22 @@ export async function extractSingleTarGzEntry(
       const entry = await reader.nextEntry()
       if (entry === null) break
       const type = classifyTarInstallEntry(entry)
-      const validated = validateArchiveEntryPath(entry.path, type === 'directory')
+      const validated = validateArchiveEntryPath(
+        entry.path,
+        type === 'directory',
+        resolvedLimits.platform,
+      )
       if (validated.kind === 'root') continue
 
       const reg = registry.register(validated.relPath, validated.parts, type)
       if (reg === 'duplicate_dir') continue
 
       if (type === 'symlink') {
-        const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
+        const safeTarget = validateRelativeSymlinkTarget(
+          validated.parts,
+          entry.linkname ?? '',
+          resolvedLimits.platform,
+        )
         pendingSymlinks.push({
           relPath: validated.relPath,
           parts: validated.parts,
@@ -898,7 +1028,7 @@ export async function extractSingleTarGzEntry(
       matchedTopLevel = isTopLevel
     }
 
-    verifyLogicalSymlinkChains(pendingSymlinks)
+    verifyLogicalSymlinkChains(pendingSymlinks, resolvedLimits.platform)
     return staged
   } catch (error) {
     if (staged) await rm(stagedFile, { force: true })
@@ -1084,11 +1214,11 @@ export async function installArchive(options: ArchiveInstallOptions): Promise<In
     if (options.signal?.aborted) throw new Error(t('agent.installStopped'))
     if (options.bare) {
       await mkdir(p.dirname(program), { recursive: true })
-      await rename(file, program)
+      await renameWithRetry(file, program, options.platform)
       if (options.platform !== 'win32') await chmod(program, 0o755)
     } else {
       options.onOutput?.(`${t('agent.binaryInstall.extracting')}\n`)
-      await extractArchive(file, partial)
+      await extractArchive(file, partial, { platform: options.platform })
       await rm(file, { force: true })
       if (!(await isFile(program))) {
         throw new Error(t('agent.binaryInstall.programMissing', { command: options.cmd }))

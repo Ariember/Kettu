@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { basename, dirname, resolve } from 'node:path'
+import type { ClipboardText } from '@shared/remote-desktop-clipboard'
 import type { NativeStateFileKernel } from '../host-services/json-file'
 import type { NativeExportWriteKernel } from '../host-services/native-export-write'
 import type { NativeRemoteCodecKernel } from '../remote-host/native-codec'
@@ -90,6 +91,10 @@ export interface HostKernel
   windowsCodePages(): number[]
   monitorPower(listener: (state: 'suspend' | 'resume') => void): { close(): void }
   setIdleSleepBlocked(active: boolean): void
+  remoteDesktopClipboard(
+    text?: string,
+    signal?: AbortSignal,
+  ): Promise<ClipboardText | { kind: 'busy' } | { kind: 'written' }>
   dpapiProtect(data: Buffer): Promise<Buffer>
   dpapiUnprotect(data: Buffer): Promise<Buffer>
   encodeEntryJson(json: string): string | null
