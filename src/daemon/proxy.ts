@@ -6,7 +6,6 @@ import { lookup } from 'node:dns'
 import http from 'node:http'
 import type { LookupFunction } from 'node:net'
 import type { Platform } from '@shared/platform'
-import { hasBypassRange } from '@shared/proxy-bypass'
 import { redactProxyCredentials } from '@shared/proxy-text'
 import {
   checkCustomProxyUrl,
@@ -20,8 +19,7 @@ import {
 } from '@shared/settings'
 import type { Env } from '../agent-host/find-command'
 import { proxyFetch } from '../agent-host/proxy-fetch'
-import { normalizeProxyUrl, resolveProxyFromEnv } from '../agent-host/proxy-resolve'
-import { onRoute } from '../agent-host/request-route'
+import { normalizeProxyUrl } from '../agent-host/proxy-resolve'
 import { applyProxy, stripProxyEnv } from '../agent-host/shell-env'
 import { createLogger } from '../host-services/log'
 
@@ -417,9 +415,9 @@ export function resetDaemonProcessProxyForTests(): void {
 }
 
 /**
- * A fetch through the proxy `proxy()` sets. Node's fetch takes its proxy from the whole process,
- * so each request first sets it there when the setting changed since the last one. Node knows no
- * address ranges in NO_PROXY, so with one there each request is sent the way the agent host does.
+ * A fetch through the proxy `proxy()` sets. Updates the process proxy when settings change and
+ * routes requests through `proxyFetch` so HTTP, HTTPS, SOCKS5, and CIDR `NO_PROXY` rules behave
+ * consistently across Node 22 and Node 24 without relying on worker-global fetch dispatchers.
  */
 export function proxiedFetch(
   proxy: () => ProxySettings,
@@ -435,13 +433,6 @@ export function proxiedFetch(
       process.platform,
       warn,
     )
-    const noProxy = variables['NO_PROXY'] || variables['no_proxy'] || ''
-    if (globalProxyFromEnv && !hasBypassRange(noProxy)) {
-      const at = URL.parse(url)
-      if (!at) return fetch(url, init)
-      const { resolved } = resolveProxyFromEnv(at, variables, daemonPlatform())
-      return onRoute(fetch(url, init), at, resolved.url)
-    }
     // A lookup of its own keeps a direct request off the process's fetch, which has the proxy.
     const send = proxyFetch(() => variables, daemonPlatform(), {
       lookup: lookup as LookupFunction,
