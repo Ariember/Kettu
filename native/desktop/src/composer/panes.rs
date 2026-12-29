@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub(super) struct Drafts {
     pub(super) current: SessionComposerState,
     saved: HashMap<usize, SessionComposerState>,
+    pub(super) new_session_stashes: HashMap<String, super::stash::Stash>,
 }
 
 impl Drafts {

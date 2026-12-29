@@ -156,7 +156,7 @@ impl Workbench {
         // This also runs on delayed unqueue acknowledgements and failed sends.
         // Replacing the input now would discard the current IME transaction.
         if self.active == id && self.composer.is_composing(cx) {
-            let stashed = self.sessions[id].stash.stash_returned_text(text);
+            let stashed = self.stash_returned_prompt(id, text);
             let notice = if stashed {
                 self.theme.tr(
                     "Message stashed. Finish composing before restoring it.",

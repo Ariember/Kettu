@@ -548,7 +548,7 @@ async fn returned_during_composition(
         |a, cx| {
             a.composer.is_composing(cx)
                 && a.composer.value(cx) == "已确认"
-                && a.sessions[id].stash.state() == (1, false)
+                && a.prompt_stash(id).state() == (1, false)
         },
     )?;
     key("enter", cx).await?;
@@ -569,7 +569,7 @@ async fn returned_during_composition(
         })
     })?;
     check(view, cx, "returned message can be restored", |a, cx| {
-        a.composer.value(cx) == "返还的消息\n第二行🦊" && a.sessions[id].stash.state() == (0, false)
+        a.composer.value(cx) == "返还的消息\n第二行🦊" && a.prompt_stash(id).state() == (0, false)
     })?;
     Ok(id)
 }

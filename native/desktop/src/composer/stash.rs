@@ -1,8 +1,8 @@
-//! Prompt stashes and cancelled turns stay scoped to their session. Nothing
-//! in this module submits a prompt or reads a file from an attachment.
+//! New-session stashes belong to the project draft. Established conversations
+//! keep their own stashes and cancelled turns.
 use super::{Attachment, AttachmentKind, Composer, ComposerMenu};
 use crate::{
-    Message, Page, Workbench,
+    Message, Page, Session, Workbench,
     ui::{col, icon, row},
 };
 use gpui::Focusable as _;
@@ -67,12 +67,20 @@ pub(crate) struct Stash {
 
 impl Stash {
     pub(crate) fn stash_returned_text(&mut self, text: String) -> bool {
+        self.stash_or_defer(text, None)
+    }
+
+    fn stash_or_defer(&mut self, text: String, draft: Option<&mut Stash>) -> bool {
         let mut prompt = Prompt {
             text,
             ..Default::default()
         };
-        if self.accepts(&prompt, None) {
-            self.items.insert(0, prompt);
+        let tray = match draft {
+            Some(draft) => draft,
+            None => &mut *self,
+        };
+        if tray.accepts(&prompt, None) {
+            tray.items.insert(0, prompt);
             true
         } else {
             if let Some(earlier) = self.deferred_return.take() {
@@ -251,6 +259,23 @@ impl Stash {
 }
 
 impl Composer {
+    pub(crate) fn has_new_session_stash(&self) -> bool {
+        self.drafts
+            .new_session_stashes
+            .values()
+            .any(Stash::has_unsent_draft)
+    }
+
+    fn new_session_stash_mut(&mut self, session: &Session) -> Option<&mut Stash> {
+        let project = session.stash_project()?;
+        Some(
+            self.drafts
+                .new_session_stashes
+                .entry(project.to_owned())
+                .or_default(),
+        )
+    }
+
     fn snapshot(&self, cx: &gpui::App) -> Prompt {
         Prompt {
             text: self.value(cx),
@@ -272,7 +297,37 @@ impl Composer {
     }
 }
 
+impl Session {
+    fn stash_project(&self) -> Option<&str> {
+        // A create request reserves the row before the host confirms the session.
+        // Keep the draft accessible on failure, including the no-project draft.
+        (self.messages.is_empty() && self.live.session_key().is_none())
+            .then_some(self.project.as_str())
+    }
+}
+
 impl Workbench {
+    pub(crate) fn prompt_stash(&self, id: usize) -> &Stash {
+        let session = &self.sessions[id];
+        session
+            .stash_project()
+            .and_then(|project| self.composer.drafts.new_session_stashes.get(project))
+            .unwrap_or(&session.stash)
+    }
+
+    fn prompt_stash_mut(&mut self, id: usize) -> &mut Stash {
+        let session = &mut self.sessions[id];
+        self.composer
+            .new_session_stash_mut(session)
+            .unwrap_or(&mut session.stash)
+    }
+
+    pub(crate) fn stash_returned_prompt(&mut self, id: usize, text: String) -> bool {
+        let session = &mut self.sessions[id];
+        let draft = self.composer.new_session_stash_mut(session);
+        session.stash.stash_or_defer(text, draft)
+    }
+
     pub(crate) fn add_shortcut(&mut self, files: bool, cx: &mut Context<Self>) {
         if files {
             self.prompt_attach_paths(false, cx);
@@ -359,8 +414,8 @@ impl Workbench {
             state.quotes.clear();
             state.quotes.restore(payload.quotes);
             self.note_live_draft_recovered(id, cx);
-        } else if self.sessions[id].stash.accepts(&payload, None) {
-            self.sessions[id].stash.items.insert(0, payload);
+        } else if self.prompt_stash(id).accepts(&payload, None) {
+            self.prompt_stash_mut(id).items.insert(0, payload);
             self.notice(
                 self.theme.tr(
                     "Interrupted prompt stashed. Your draft is unchanged.",
@@ -390,7 +445,7 @@ impl Workbench {
         }
         let mut draft = self.composer.snapshot(cx);
         let mut stashed = false;
-        let stash = &mut self.sessions[self.active].stash;
+        let stash = self.prompt_stash_mut(self.active);
         if draft.empty() {
             if stash.items.is_empty() {
                 return;
@@ -426,8 +481,8 @@ impl Workbench {
         }
         let mut current = self.composer.snapshot(cx);
         current.manual = true;
-        if let Some(new) = self.sessions[self.active]
-            .stash
+        if let Some(new) = self
+            .prompt_stash_mut(self.active)
             .take_or_swap(index, current)
         {
             self.with_suppressed_draft_change(|this| {
@@ -443,7 +498,8 @@ impl Workbench {
 
     pub(crate) fn remove_stashed(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let id = self.active;
-        let stash = &mut self.sessions[id].stash;
+        let project = self.sessions[id].stash_project().map(str::to_owned);
+        let stash = self.prompt_stash_mut(id);
         stash.removed = match index {
             Some(i) if i < stash.items.len() => vec![(i, stash.items.remove(i))],
             Some(_) => return,
@@ -455,7 +511,15 @@ impl Workbench {
         stash.undo = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_secs(6)).await;
             let _ = weak.update(cx, |this, cx| {
-                this.sessions[id].stash.removed.clear();
+                // The row may have become a conversation during the undo window.
+                if let Some(project) = project {
+                    if let Some(stash) = this.composer.drafts.new_session_stashes.get_mut(&project)
+                    {
+                        stash.removed.clear();
+                    }
+                } else {
+                    this.sessions[id].stash.removed.clear();
+                }
                 cx.notify();
             });
         }));
@@ -464,7 +528,7 @@ impl Workbench {
     }
 
     pub(crate) fn undo_remove_stash(&mut self, cx: &mut Context<Self>) {
-        let stash = &mut self.sessions[self.active].stash;
+        let stash = self.prompt_stash_mut(self.active);
         if stash.items.len() + stash.removed.len() > MAX_ITEMS
             || stash
                 .items
@@ -513,7 +577,7 @@ impl Workbench {
         empty: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let stash = &self.sessions[index].stash;
+        let stash = self.prompt_stash(index);
         let focused = index == self.active;
         let count = stash.items.len();
         if count == 0 && stash.removed.is_empty() {
@@ -573,7 +637,7 @@ impl Workbench {
                     })
                     .child(control("stash-expand", toggle).when(focused, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| {
-                            let tray = &mut this.sessions[this.active].stash;
+                            let tray = this.prompt_stash_mut(this.active);
                             tray.expanded = !tray.expanded;
                             cx.notify();
                         }))
@@ -687,8 +751,8 @@ impl Workbench {
                             .when(focused, |d| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                     if copy {
-                                        let copied = this.sessions[this.active]
-                                            .stash
+                                        let copied = this
+                                            .prompt_stash(this.active)
                                             .items
                                             .get(i)
                                             .cloned()
@@ -766,6 +830,19 @@ mod tests {
             Some("second\nfirst")
         );
         assert_eq!(stash.take_deferred_return(), None);
+    }
+
+    #[test]
+    fn full_project_stash_defers_a_return_only_in_its_original_pane() {
+        let mut session = Stash::default();
+        let mut project = Stash::default();
+        assert!(session.stash_or_defer("visible".into(), Some(&mut project)));
+        assert_eq!(project.items[0].text, "visible");
+        assert!(session.items.is_empty());
+        project.items.resize(MAX_ITEMS, draft("keep"));
+        assert!(!session.stash_or_defer("pending".into(), Some(&mut project)));
+        assert_eq!(project.take_deferred_return(), None);
+        assert_eq!(session.take_deferred_return().as_deref(), Some("pending"));
     }
 
     #[test]

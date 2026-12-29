@@ -223,6 +223,121 @@ fn connect_session_fixture(h: &mut Harness) -> async_channel::Receiver<super::ho
 }
 
 #[test]
+fn first_send_keeps_other_stashed_prompts_in_the_project_draft() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        h.update(|app, window, cx| {
+            app.sessions[0].project = "example".into();
+            app.settings.send_with_enter = true;
+            for text in ["send this", "save for later"] {
+                app.composer.set_value(text.into(), window, cx);
+                app.stash_shortcut(window, cx);
+            }
+            app.restore_stash(1, window, cx);
+            assert_eq!(app.composer.value(cx), "send this");
+        });
+        h.draw();
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        h.update(|app, window, cx| {
+            assert!(
+                matches!(app.sessions[0].messages.first(), Some(Message::User(s)) if s == "send this")
+            );
+            assert_eq!(app.prompt_stash(0).state().0, 0);
+            app.composer.set_value("follow-up".into(), window, cx);
+            app.stash_shortcut(window, cx);
+            app.new_session(Some("another".into()), window, cx);
+            assert!(app.sessions[app.active].is_draft());
+            assert_eq!(app.prompt_stash(app.active).state().0, 0);
+            app.new_session(Some("example".into()), window, cx);
+        });
+        h.draw();
+        h.update(|app, window, cx| {
+            assert!(app.sessions[app.active].is_draft());
+            assert!(app.composer.value(cx).is_empty());
+            assert_eq!(
+                app.prompt_stash(app.active).manual_plain_texts(),
+                ["save for later"]
+            );
+            app.restore_stash(0, window, cx);
+            assert_eq!(app.composer.value(cx), "save for later");
+            assert!(!app.composer.has_new_session_stash());
+            app.open_session(0, window, cx);
+            assert_eq!(app.sessions[0].stash.manual_plain_texts(), ["follow-up"]);
+        });
+    }
+}
+
+#[test]
+fn scratch_stash_survives_a_failed_create_and_a_retry() {
+    use super::host::Request;
+    use serde_json::json;
+
+    let mut h = Harness::new(true, false, 960., 760., vec![]);
+    let (mut fixture, requests) = super::host::Host::fixture();
+    fixture.ready = true;
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.sessions[0].live.agent_id = "codex".into();
+        app.sessions[0].live.checked = Some(
+            serde_json::from_value(json!({
+                "id":"codex", "name":"Codex", "state":"available", "models":[], "modes":[]
+            }))
+            .unwrap(),
+        );
+        app.composer.set_value("later".into(), window, cx);
+        app.stash_shortcut(window, cx);
+        app.composer.set_value("first".into(), window, cx);
+    });
+    let create = || {
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::Create { epoch, text, .. } => {
+                    assert_eq!(text.text, "first");
+                    Some(epoch)
+                }
+                _ => None,
+            })
+            .expect("create session")
+    };
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    h.update(|app, window, cx| {
+        app.fixture_update(
+            json!({
+                "op":"failure", "id":0, "epoch":create(), "action":"create", "error":"request_failed"
+            }),
+            window,
+            cx,
+        );
+        assert_eq!(app.composer.value(cx), "first");
+        assert_eq!(app.prompt_stash(0).manual_plain_texts(), ["later"]);
+    });
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    create();
+    h.update(|app, window, cx| {
+        app.fixture_update(
+            json!({"op":"created", "id":0, "session":{
+                "id":"created", "agentId":"codex", "projectPath":"/scratch", "scratch":true,
+                "createdAt":1, "updatedAt":2, "permissionCount":0, "status":"running"
+            }}),
+            window,
+            cx,
+        );
+        assert_eq!(app.prompt_stash(0).state().0, 0);
+        assert!(app.composer.has_new_session_stash());
+        app.leave_active_session(window, cx);
+        app.restore_stash(0, window, cx);
+        assert_eq!(app.composer.value(cx), "later");
+    });
+}
+
+#[test]
 fn ctrl_enter_sends_the_draft_then_one_queued_message_per_press() {
     use super::host::Request;
     use serde_json::json;
