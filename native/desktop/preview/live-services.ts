@@ -12,72 +12,44 @@ import type { SessionView, ThreadEntry } from '@shared/thread'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { createStorageCleanupService } from '../../../src/host-services/storage-cleanup'
 import { hasNetwork, type AutoSyncEnvironment } from '../../../src/host-services/sync/auto-sync'
-import { AccessService } from './live-access'
 import { AccountService } from './live-account'
 import { LiveSyncRelay } from './live-sync-relay'
-import { AdminService } from './live-admin'
 import { LiveArtifactSharing, isArtifactSharingAction } from './live-artifact-sharing'
-import { ArtifactsService } from './live-artifacts'
 import { AttachmentsService } from './live-attachments'
-import { BoardService } from './live-board'
-import { BotsService } from './live-bots'
 import { CommandsService } from './live-commands'
 import type { LiveDeviceHost } from './live-device-host'
 import type { LiveDiagnostics } from './live-diagnostics'
 import type { LocalComputer } from './live-desktop-preferences'
-import { DevicesService } from './live-devices'
 import { DraftsService, purgeDraftsStore } from './live-drafts'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
-import { HandoffService } from './live-handoff'
 import { HostingService } from './live-hosting'
 import { parseHostingPresenceRequest } from './live-hosting-notifications'
-import { HostsService } from './live-hosts'
-import { InboxService } from './live-inbox'
-import { LinkpreviewService } from './live-linkpreview'
-import { MarketService } from './live-market'
 import { MigrationService } from './live-migration'
 import type { SlotAppearanceStore } from './live-market-slots'
 import type { LiveMarketCalls } from './live-market-calls'
 import type { LiveMcpInstall } from './live-mcp-install'
-import { MemoryService } from './live-memory'
 import type { LiveNative } from './live-native'
-import { LiveSharingService } from './live-sharing'
 import { LiveProviderBridgeService } from './live-provider-bridge'
 import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
-import { ProvidersService } from './live-providers'
-import { QueueundoService } from './live-queueundo'
-import { RdService } from './live-rd'
 import { RecoveryService } from './live-recovery'
 import { RemindersService } from './live-reminders'
 import { RemoteHub, type RemoteTerminalPort } from './live-remote-hub'
 import { RemoteTerminalService } from './live-remote-terminal'
-import { TunnelsService, type LiveRemoteTunnelsOptions } from './live-remote-tunnels'
-import { RemoteWorkspaceService } from './live-remote-workspace'
-import { ReviewService, type ReviewServiceOptions } from './live-review'
-import { RewindService } from './live-rewind'
-import { RolesService } from './live-roles'
-import { RoutinesService } from './live-routines'
-import { SearchService } from './live-search'
+import type { LiveRemoteTunnelsOptions } from './live-remote-tunnels'
+import type { ReviewServiceOptions } from './live-review'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
 import { LiveSessionBrowserService, getExternalBrowserHost } from './live-browser-external'
-import { SideagentsService } from './live-sideagents'
 import { SshService, type LiveSsh } from './live-ssh'
-import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
 import type { LiveTerminalBinding, TerminalAgentService } from './live-terminal-binding'
-import { TurnundoService } from './live-turnundo'
 import { ALLOWED_REMOTE_SERVICES } from './live-protocol'
 import { ComputerControlService } from './live-computer-control'
-import { ThreadInsightsService } from './live-thread-insights'
 import type { RemoteMarketAdmin } from './live-market-servers'
 import type { LivePluginRemote } from './live-plugin-remote'
-import { UsageService } from './live-usage'
-import { WorkflowsService } from './live-workflows'
-import { WorktreesService } from './live-worktrees'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -180,6 +152,16 @@ export interface Service {
   close?(): Promise<void>
 }
 
+// Account, sync, terminal and host event callbacks need their service synchronously.
+type SynchronousService =
+  'account' | 'settings' | 'hosting' | 'terminal' | 'sessions' | 'ssh' | 'reminders'
+type ServiceFactory = () => Service
+
+// Leave construction to the dispatcher so a late import cannot start work after close.
+function lazy<T>(module: Promise<T>, create: (exports: T) => Service): Promise<ServiceFactory> {
+  return module.then((exports) => () => create(exports))
+}
+
 function isTerminalAgentService(service: Service): service is Service & TerminalAgentService {
   const candidate = service as Partial<TerminalAgentService>
   return typeof candidate.agentCall === 'function' && typeof candidate.turnEnded === 'function'
@@ -212,6 +194,7 @@ export class LiveServices {
   private readonly syncRelay?: LiveSyncRelay
   private readonly remoteTerminal?: RemoteTerminalPort
   private remoteCloud?: { enabled: boolean; marketplaceCatalog: boolean }
+  private readonly loading = new Map<ServiceName, Promise<ServiceFactory>>()
   private readonly instances = new Map<ServiceName, Service>()
   private readonly pending = new Map<string, Promise<void>>()
   private readonly unsubRestore?: () => void
@@ -533,7 +516,9 @@ export class LiveServices {
     }
   }
 
-  private create(service: ServiceName): Service {
+  private create(service: SynchronousService): Service
+  private create(service: ServiceName): Service | Promise<ServiceFactory>
+  private create(service: ServiceName): Service | Promise<ServiceFactory> {
     if (this.remote && !ALLOWED_REMOTE_SERVICES.has(service)) {
       throw new PreviewError('operation_restricted')
     }
@@ -593,11 +578,15 @@ export class LiveServices {
           () => runtime?.settings.snapshot().terminal.shellPath ?? null,
         )
       case 'usage':
-        return new UsageService(context)
+        return lazy(import('./live-usage'), ({ UsageService }) => new UsageService(context))
       case 'search':
-        return new SearchService(
-          context,
-          this.remote || !runtime ? undefined : (query) => this.searchArchives(query),
+        return lazy(
+          import('./live-search'),
+          ({ SearchService }) =>
+            new SearchService(
+              context,
+              this.remote || !runtime ? undefined : (query) => this.searchArchives(query),
+            ),
         )
       case 'options':
         return new OptionsService(context)
@@ -608,7 +597,10 @@ export class LiveServices {
           ...(this.remote || !runtime?.editors ? {} : { editors: runtime.editors }),
         })
       case 'insights':
-        return new ThreadInsightsService(context)
+        return lazy(
+          import('./live-thread-insights'),
+          ({ ThreadInsightsService }) => new ThreadInsightsService(context),
+        )
       case 'computer':
         return new ComputerControlService(context, {
           platform: process.platform,
@@ -622,16 +614,24 @@ export class LiveServices {
       case 'sessions':
         return new SessionsService(context, !this.remote ? runtime?.profile : undefined)
       case 'inbox':
-        return new InboxService(context, (sessionId, current) =>
-          this.ensureSessions().restoreForSend(null, sessionId, current),
+        return lazy(
+          import('./live-inbox'),
+          ({ InboxService }) =>
+            new InboxService(context, (sessionId, current) =>
+              this.ensureSessions().restoreForSend(null, sessionId, current),
+            ),
         )
       case 'reminders':
         return new RemindersService(context)
       case 'artifacts':
-        return new ArtifactsService(context, {
-          runtimeRequest: runtime?.artifactRuntime,
-          importPath: runtime?.artifactImporter,
-        })
+        return lazy(
+          import('./live-artifacts'),
+          ({ ArtifactsService }) =>
+            new ArtifactsService(context, {
+              runtimeRequest: runtime?.artifactRuntime,
+              importPath: runtime?.artifactImporter,
+            }),
+        )
       case 'attachments':
         return new AttachmentsService({
           port: context.port,
@@ -640,82 +640,125 @@ export class LiveServices {
           grantUploadPath: runtime?.grantUploadPath,
         })
       case 'routines':
-        return new RoutinesService(context)
+        return lazy(
+          import('./live-routines'),
+          ({ RoutinesService }) => new RoutinesService(context),
+        )
       case 'market':
-        return new MarketService(
-          context,
-          this.remote ? undefined : runtime?.mcpInstaller,
-          this.remote ? undefined : runtime?.settings,
-          this.remote ? undefined : runtime?.native,
-          this.remote ? this.remoteAdmin : undefined,
-          this.remote || !runtime ? undefined : this.ensureRemoteHub(),
-          this.slotAppearance,
+        return lazy(
+          import('./live-market'),
+          ({ MarketService }) =>
+            new MarketService(
+              context,
+              this.remote ? undefined : runtime?.mcpInstaller,
+              this.remote ? undefined : runtime?.settings,
+              this.remote ? undefined : runtime?.native,
+              this.remote ? this.remoteAdmin : undefined,
+              this.remote || !runtime ? undefined : this.ensureRemoteHub(),
+              this.slotAppearance,
+            ),
         )
       case 'bots':
-        return new BotsService(context, this.remote || !!runtime, {
-          remote: this.remote,
-          grantUploadPath: runtime?.grantUploadPath,
-          mentionHub: runtime?.remoteHub,
-          ...(this.remote ? this.bindings.avatarSource : undefined),
-        })
+        return lazy(
+          import('./live-bots'),
+          ({ BotsService }) =>
+            new BotsService(context, this.remote || !!runtime, {
+              remote: this.remote,
+              grantUploadPath: runtime?.grantUploadPath,
+              mentionHub: runtime?.remoteHub,
+              ...(this.remote ? this.bindings.avatarSource : undefined),
+            }),
+        )
       case 'workflows':
-        return new WorkflowsService(context)
+        return lazy(
+          import('./live-workflows'),
+          ({ WorkflowsService }) => new WorkflowsService(context),
+        )
       case 'tasks':
-        return new TasksService(context)
+        return lazy(import('./live-tasks'), ({ TasksService }) => new TasksService(context))
       case 'roles':
-        return new RolesService(context)
+        return lazy(import('./live-roles'), ({ RolesService }) => new RolesService(context))
       case 'memory':
-        return new MemoryService(context)
+        return lazy(import('./live-memory'), ({ MemoryService }) => new MemoryService(context))
       case 'providers':
-        return new ProvidersService(context)
+        return lazy(
+          import('./live-providers'),
+          ({ ProvidersService }) => new ProvidersService(context),
+        )
       case 'access':
-        return new AccessService(context)
+        return lazy(import('./live-access'), ({ AccessService }) => new AccessService(context))
       case 'worktrees':
-        return new WorktreesService(context)
+        return lazy(
+          import('./live-worktrees'),
+          ({ WorktreesService }) => new WorktreesService(context),
+        )
       case 'recovery':
         return new RecoveryService(context)
       case 'review':
-        return new ReviewService(context, this.reviewOptions())
+        return lazy(
+          import('./live-review'),
+          ({ ReviewService }) => new ReviewService(context, this.reviewOptions()),
+        )
       case 'handoff':
-        return new HandoffService(
-          context,
-          this.remote || !runtime
-            ? undefined
-            : {
-                remoteHub: this.ensureRemoteHub(),
-                accountId: () => {
-                  const account = this.instances.get('account')
-                  return account instanceof AccountService ? account.relayAccountId() : null
-                },
-              },
+        return lazy(
+          import('./live-handoff'),
+          ({ HandoffService }) =>
+            new HandoffService(
+              context,
+              this.remote || !runtime
+                ? undefined
+                : {
+                    remoteHub: this.ensureRemoteHub(),
+                    accountId: () => {
+                      const account = this.instances.get('account')
+                      return account instanceof AccountService ? account.relayAccountId() : null
+                    },
+                  },
+            ),
         )
       case 'turnundo':
-        return new TurnundoService(context)
+        return lazy(
+          import('./live-turnundo'),
+          ({ TurnundoService }) => new TurnundoService(context),
+        )
       case 'sideagents':
-        return new SideagentsService(context)
+        return lazy(
+          import('./live-sideagents'),
+          ({ SideagentsService }) => new SideagentsService(context),
+        )
       case 'admin':
-        return new AdminService(context, {
-          localProjectApproval: !this.remote && !!runtime,
-          ...(runtime &&
-            !this.remote && {
-              storageOwner: {
-                profile: runtime.profile,
-                journal: runtime.diagnostics,
-                rebuildSearchIndex: runtime.rebuildSearchIndex,
-              },
+        return lazy(
+          import('./live-admin'),
+          ({ AdminService }) =>
+            new AdminService(context, {
+              localProjectApproval: !this.remote && !!runtime,
+              ...(runtime &&
+                !this.remote && {
+                  storageOwner: {
+                    profile: runtime.profile,
+                    journal: runtime.diagnostics,
+                    rebuildSearchIndex: runtime.rebuildSearchIndex,
+                  },
+                }),
             }),
-        })
+        )
       case 'commands':
         return new CommandsService(context)
       case 'rewind':
-        return new RewindService(context)
+        return lazy(import('./live-rewind'), ({ RewindService }) => new RewindService(context))
       case 'queueundo':
-        return new QueueundoService(context)
+        return lazy(
+          import('./live-queueundo'),
+          ({ QueueundoService }) => new QueueundoService(context),
+        )
       case 'board':
-        return new BoardService(context)
+        return lazy(import('./live-board'), ({ BoardService }) => new BoardService(context))
       case 'linkpreview':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new LinkpreviewService(context, runtime.settings)
+        return lazy(
+          import('./live-linkpreview'),
+          ({ LinkpreviewService }) => new LinkpreviewService(context, runtime.settings),
+        )
       case 'drafts':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new DraftsService(context, runtime.settings, { registerDisableHandler: false })
@@ -780,12 +823,16 @@ export class LiveServices {
       }
       case 'hosts':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new HostsService(
-          context,
-          this.ensureRemoteHub(),
-          (code, signal) => this.ensureAccount().redeemPairingCode(code, signal),
-          runtime.settings,
-          { shortCodes: () => this.ensureAccount() },
+        return lazy(
+          import('./live-hosts'),
+          ({ HostsService }) =>
+            new HostsService(
+              context,
+              this.ensureRemoteHub(),
+              (code, signal) => this.ensureAccount().redeemPairingCode(code, signal),
+              runtime.settings,
+              { shortCodes: () => this.ensureAccount() },
+            ),
         )
       case 'hosting':
         if (!runtime?.hostingHost) throw new PreviewError('operation_restricted')
@@ -827,50 +874,73 @@ export class LiveServices {
         })
       case 'tunnels':
         if (this.remote || !runtime) throw new PreviewError('operation_restricted')
-        return new TunnelsService(this.ensureRemoteHub(), runtime.tunnelsOptions)
+        return lazy(
+          import('./live-remote-tunnels'),
+          ({ TunnelsService }) =>
+            new TunnelsService(this.ensureRemoteHub(), runtime.tunnelsOptions),
+        )
       case 'remote':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new RemoteWorkspaceService(context, this.ensureRemoteHub(), {
-          slotAppearance: {
-            snapshot: () => {
-              const { appearance, general } = runtime.settings.snapshot()
-              return { appearance, general: { language: general.language } }
-            },
-            applyAgentPatch: async (raw) => {
-              if (!raw || typeof raw !== 'object' || !('appearance' in raw))
-                throw new PreviewError('invalid_request')
-              await runtime.settings.applyAgentPatch({ appearance: raw.appearance })
-            },
-            onAppearanceChange: (fn) => runtime.settings.onAppearanceChange(fn),
-          },
-        })
-      case 'rd':
-        if (!runtime) throw new PreviewError('operation_restricted')
-        return new RdService(context, this.ensureRemoteHub(), {
-          ...(!this.remote &&
-            runtime.remoteClipboard && {
-              clipboard: {
-                own: runtime.remoteClipboard,
-                enabled: () => runtime.settings.snapshot().remoteDesktop.shareClipboard === true,
-                onChange: (listener: () => void) =>
-                  runtime.settings.onRemoteDesktopChange(listener),
+        return lazy(
+          import('./live-remote-workspace'),
+          ({ RemoteWorkspaceService }) =>
+            new RemoteWorkspaceService(context, this.ensureRemoteHub(), {
+              slotAppearance: {
+                snapshot: () => {
+                  const { appearance, general } = runtime.settings.snapshot()
+                  return { appearance, general: { language: general.language } }
+                },
+                applyAgentPatch: async (raw) => {
+                  if (!raw || typeof raw !== 'object' || !('appearance' in raw))
+                    throw new PreviewError('invalid_request')
+                  await runtime.settings.applyAgentPatch({ appearance: raw.appearance })
+                },
+                onAppearanceChange: (fn) => runtime.settings.onAppearanceChange(fn),
               },
             }),
-        })
+        )
+      case 'rd':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return lazy(
+          import('./live-rd'),
+          ({ RdService }) =>
+            new RdService(context, this.ensureRemoteHub(), {
+              ...(!this.remote &&
+                runtime.remoteClipboard && {
+                  clipboard: {
+                    own: runtime.remoteClipboard,
+                    enabled: () =>
+                      runtime.settings.snapshot().remoteDesktop.shareClipboard === true,
+                    onChange: (listener: () => void) =>
+                      runtime.settings.onRemoteDesktopChange(listener),
+                  },
+                }),
+            }),
+        )
       case 'ssh':
         if (this.remote || !runtime) throw new PreviewError('operation_restricted')
         if (!runtime.ssh) throw new PreviewError('agent_unavailable')
         return new SshService(context, runtime.ssh)
-      case 'sharing':
-        if (this.remote || !runtime?.native) throw new PreviewError('operation_restricted')
-        return new LiveSharingService(context, runtime.native)
+      case 'sharing': {
+        const native = runtime?.native
+        if (this.remote || !native) throw new PreviewError('operation_restricted')
+        return lazy(
+          import('./live-sharing'),
+          ({ LiveSharingService }) => new LiveSharingService(context, native),
+        )
+      }
       case 'providerBridge':
         if (this.remote) return new LiveProviderBridgeService(context)
         if (!runtime?.native) throw new PreviewError('operation_restricted')
         return new LiveProviderBridgeService(context, runtime.native)
-      case 'devices':
-        if (this.remote || !runtime?.deviceHost) throw new PreviewError('operation_restricted')
-        return new DevicesService(context, runtime.deviceHost)
+      case 'devices': {
+        const deviceHost = runtime?.deviceHost
+        if (this.remote || !deviceHost) throw new PreviewError('operation_restricted')
+        return lazy(
+          import('./live-devices'),
+          ({ DevicesService }) => new DevicesService(context, deviceHost),
+        )
+      }
     }
   }
 
@@ -1029,7 +1099,21 @@ export class LiveServices {
         }
         let instance = this.instances.get(service)
         if (!instance) {
-          instance = this.create(service)
+          // Independent lanes (for example install and cancel) share one import in
+          // request order. Publish the instance before either handler can yield.
+          const created = this.loading.get(service) ?? this.create(service)
+          if (created instanceof Promise) {
+            this.loading.set(service, created)
+            try {
+              const create = await created
+              if (this.closing) return
+              instance = this.instances.get(service) ?? create()
+            } finally {
+              this.loading.delete(service)
+            }
+          } else {
+            instance = created
+          }
           this.instances.set(service, instance)
         }
         const start = performance.now()

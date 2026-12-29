@@ -83,6 +83,66 @@ describe('idle usage workers', () => {
     return { store, home, createWorker, terminate, retiring, stopped, log, onStatus }
   }
 
+  it('waits for the first scheduled scan before opening an unused database', async () => {
+    const scanned = Promise.withResolvers<void>()
+    const readers: LogReader[] = [
+      {
+        agentId: 'codex',
+        locations: () => [],
+        async scan() {
+          scanned.resolve()
+          return false
+        },
+      },
+    ]
+    const { store, home, createWorker } = open(readers)
+    const manager = new UsageManager({
+      store,
+      readers,
+      fromComputer: true,
+      platform: process.platform,
+      home,
+      env: async () => ({}),
+      isScratch: () => false,
+      log: () => {},
+      changed: () => {},
+      status: () => {},
+      timings: { firstScanMs: 8_000, enableWatcher: false },
+    })
+    try {
+      manager.start()
+      await manager.shrinkMemory()
+      await vi.advanceTimersByTimeAsync(7_999)
+      expect(createWorker).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await scanned.promise
+      await manager.sync()
+      expect(createWorker).toHaveBeenCalledTimes(1)
+      expect(manager.status().logs[0]?.found).toBe(false)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  it('closes without spawning a worker when no usage was requested', async () => {
+    const { store, createWorker } = open()
+    await store.cancel()
+    await store.shrinkMemory()
+    await store.close()
+    expect(await store.ready).toBe('unavailable')
+    expect(createWorker).not.toHaveBeenCalled()
+  })
+
+  it('preserves cold-start write and read order even on immediate shutdown', async () => {
+    const { store, createWorker } = open()
+    const write = store.write([makeRow({ key: 'turn', agentId: 'codex', source: 'kettu' })])
+    const read = store.projects()
+    const [count, projects] = await Promise.all([write, read, store.close()])
+    expect(count).toBe(1)
+    expect(projects).toContain('/repo/demo')
+    expect(createWorker).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps a long scan alive, then releases its worker and reads the saved rows on demand', async () => {
     const scanning = Promise.withResolvers<void>()
     const finish = Promise.withResolvers<void>()

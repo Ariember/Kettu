@@ -79,6 +79,29 @@ afterEach(() => {
 })
 
 describe('UsageStore idle shutdown and on-demand respawn', () => {
+  it('reports startup failures when a worker is first needed', async () => {
+    const onStatus = vi.fn()
+    const log = vi.fn()
+    const createWorker = vi.fn(() => {
+      throw new Error('worker not available')
+    })
+    const store = new UsageStore({
+      file: '/tmp/usage.db',
+      createWorker,
+      log,
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus,
+    })
+    expect(createWorker).not.toHaveBeenCalled()
+    await expect(store.projects()).rejects.toThrow('worker not available')
+    expect(await store.ready).toBe('unavailable')
+    expect(log).toHaveBeenCalledWith('error', expect.stringContaining('worker not available'))
+    expect(onStatus).toHaveBeenCalledWith('unavailable')
+    expect(createWorker).toHaveBeenCalledTimes(1)
+    await store.close()
+  })
+
   it('terminates the worker after idle timeout and respawns a single worker for concurrent requests', async () => {
     vi.useFakeTimers()
     const created: FakeWorkerController[] = []
@@ -119,6 +142,7 @@ describe('UsageStore idle shutdown and on-demand respawn', () => {
       // shrinkMemory and cancel while idle do NOT wake the worker.
       await store.shrinkMemory()
       await store.cancel()
+      expect(await store.ready).toBe('ok')
       expect(created).toHaveLength(1)
       expect(store.workerActive).toBe(false)
 

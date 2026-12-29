@@ -88,7 +88,13 @@ export function builtinColors(css: string): Record<ThemeMode, Colors> {
   return { light: colors('light'), dark: colors('dark') }
 }
 
-export const BUILTIN_COLORS = builtinColors(tokensCss)
+declare const __KETTU_BUILTIN_COLORS__: Record<ThemeMode, Colors>
+
+// Standalone checks load the stylesheet directly. Live bundles only need its resolved colors.
+export const BUILTIN_COLORS =
+  typeof __KETTU_BUILTIN_COLORS__ === 'undefined'
+    ? builtinColors(tokensCss)
+    : __KETTU_BUILTIN_COLORS__
 
 export function framePalettes(kind: FrameKind) {
   return {

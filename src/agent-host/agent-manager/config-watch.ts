@@ -14,7 +14,6 @@ import {
 } from '../claude/config-fingerprint'
 import { fingerprintCodexCatalog } from '../codex/originator'
 import { binaryProgramOf } from '../catalog'
-import type { AgentConnection } from '../connection'
 import { notFound } from '../errors'
 import { getEnv, type Env } from '../find-command'
 import {
@@ -22,7 +21,6 @@ import {
   fingerprintOpenCodeUserConfig,
   openCodeUserWatchTargets,
 } from '../opencode/config-fingerprint'
-import { OpenCodeFolders } from '../opencode/folders'
 import { pathKey, samePath } from '../paths'
 import { watchSettings } from '../prepared'
 import type {
@@ -634,12 +632,6 @@ export class ConfigWatch {
     return slot.h.detection?.state === 'available' && Boolean(slot.h.detection.spec)
   }
 
-  private invalidateOpenCodeOffers(connection: AgentConnection, folder?: string): void {
-    if (connection instanceof OpenCodeFolders) {
-      connection.invalidateOffers(folder)
-    }
-  }
-
   async inspectOpenCodeConfig(slot: Slot, folder?: string): Promise<OpenCodeConfigCheck> {
     const env = this.openCodeEnv(slot)
     const platform = this.host.deps.platform
@@ -747,7 +739,7 @@ export class ConfigWatch {
     // Active user sessions are running: never disrupt them; invalidate offer caches and defer
     // the runtime restart until all live sessions finish.
     slot.openCodeRestartPending = true
-    if (slot.runtime) this.invalidateOpenCodeOffers(slot.runtime.connection, folder)
+    slot.runtime?.connection.invalidateOffers?.(folder)
   }
 
   recordOpenCodeOptionsObserved(

@@ -2,7 +2,6 @@
 // Mock-only verification: never touches real user data, host files, or external agents.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import path from 'node:path'
 import { verifyLiveAdminStorage } from './live-admin-storage.test.mjs'
 import { verifyArchivedSettings } from './live-admin-archives.test.mjs'
 
@@ -430,28 +429,14 @@ export async function verifyLiveAdmin(AdminService) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-admin.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  })
-  await verifyLiveAdmin(module.AdminService)
-  const sessions = await runnerImport(path.join(import.meta.dirname, 'live-sessions.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  })
-  const search = await runnerImport(path.join(import.meta.dirname, 'live-search.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  })
-  const services = await runnerImport(path.join(import.meta.dirname, 'live-services.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  })
-  await verifyArchivedSettings({
-    ...sessions.module,
-    SearchService: search.module.SearchService,
-    LiveServices: services.module.LiveServices,
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const { AdminService } = await load('live-admin.ts')
+    await verifyLiveAdmin(AdminService)
+    const sessions = await load('live-sessions.ts')
+    const { SearchService } = await load('live-search.ts')
+    const { LiveServices } = await load('live-services.ts')
+    await verifyArchivedSettings({ ...sessions, SearchService, LiveServices })
   })
   console.log('Live admin checks passed.')
 }

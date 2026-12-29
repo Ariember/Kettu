@@ -1,30 +1,55 @@
 // The driver of each protocol an agent speaks, and the one an agent starts through.
 
 import type { AgentId } from '@shared/thread'
-import { ACP_DRIVER, ACP_FOLDERS_DRIVER, ACP_PROVIDERS_DRIVER } from './acp/driver'
-import { CLAUDE_SDK_DRIVER } from './claude/driver'
-import { CLINE_SDK_DRIVER } from './cline/driver'
+import { restoreConfig as restoreAcp } from './acp/stored-config'
 import { protocolOf, type AgentDefinition, type AgentProtocol } from './catalog'
-import { CODEX_DRIVER } from './codex/driver'
-import { DSH_DRIVER } from './dsh/driver'
-import type { AgentDriver } from './driver'
+import { restoreConfig as restoreClaude } from './claude/stored-config'
+import type { AgentDriver, HostedDriver, ProcessDriver } from './driver'
 import { heldBack, inNpmRange, letThrough, type HarnessRule } from './harness-manifest'
-import { OPENCODE_SERVER_DRIVER } from './opencode/driver'
-import { PI_DRIVER } from './pi/driver'
-import { ZCODE_DRIVER } from './zcode/driver'
 
-export const DRIVERS: Readonly<Record<AgentProtocol, AgentDriver>> = {
-  acp: ACP_DRIVER,
-  'acp-folders': ACP_FOLDERS_DRIVER,
-  'acp-providers': ACP_PROVIDERS_DRIVER,
-  'claude-sdk': CLAUDE_SDK_DRIVER,
-  'cline-sdk': CLINE_SDK_DRIVER,
-  'codex-app-server': CODEX_DRIVER,
-  'dsh-sdk': DSH_DRIVER,
+/** Status and stored options need these fields even for agents that never run. */
+type LazyDriver<D extends AgentDriver> = Omit<D, 'connect'> & { load(): Promise<D> }
+export type DriverEntry = AgentDriver | LazyDriver<HostedDriver> | LazyDriver<ProcessDriver>
+
+export const DRIVERS: Readonly<Record<AgentProtocol, DriverEntry>> = {
+  acp: {
+    kind: 'process',
+    restoreConfig: restoreAcp,
+    load: async () => (await import('./acp/driver')).ACP_DRIVER,
+  },
+  'acp-folders': {
+    kind: 'hosted',
+    restoreConfig: restoreAcp,
+    load: async () => (await import('./acp/driver')).ACP_FOLDERS_DRIVER,
+  },
+  'acp-providers': {
+    kind: 'hosted',
+    restoreConfig: restoreAcp,
+    load: async () => (await import('./acp/driver')).ACP_PROVIDERS_DRIVER,
+  },
+  'claude-sdk': {
+    kind: 'hosted',
+    reads: { limits: true, context: true },
+    restoreConfig: restoreClaude,
+    load: async () => (await import('./claude/driver')).CLAUDE_SDK_DRIVER,
+  },
+  'cline-sdk': {
+    kind: 'hosted',
+    load: async () => (await import('./cline/driver')).CLINE_SDK_DRIVER,
+  },
+  'codex-app-server': {
+    kind: 'process',
+    reads: { limits: true, contextEstimates: true },
+    load: async () => (await import('./codex/driver')).CODEX_DRIVER,
+  },
+  'dsh-sdk': { kind: 'hosted', load: async () => (await import('./dsh/driver')).DSH_DRIVER },
   external: { kind: 'hosted', connect: (context) => context.def.external!.connect(context) },
-  'opencode-server': OPENCODE_SERVER_DRIVER,
-  'pi-rpc': PI_DRIVER,
-  'zcode-cli': ZCODE_DRIVER,
+  'opencode-server': {
+    kind: 'hosted',
+    load: async () => (await import('./opencode/driver')).OPENCODE_SERVER_DRIVER,
+  },
+  'pi-rpc': { kind: 'hosted', load: async () => (await import('./pi/driver')).PI_DRIVER },
+  'zcode-cli': { kind: 'hosted', load: async () => (await import('./zcode/driver')).ZCODE_DRIVER },
 }
 
 /** What replaces the catalog's protocols or the built-in drivers, as a test does. */
@@ -66,7 +91,7 @@ export function driverOf(
   def: AgentDefinition,
   overrides: DriverOverrides = {},
   chosen: AgentProtocol | null = null,
-): AgentDriver {
+): DriverEntry {
   const protocol = protocolFor(def, overrides, chosen)
   return overrides.drivers?.[protocol] ?? DRIVERS[protocol]
 }

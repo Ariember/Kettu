@@ -79,12 +79,9 @@ const RESTARTS = 2
 type WithoutId<T> = T extends unknown ? Omit<T, 'id'> : never
 
 export class UsageStore {
-  /** How the database opened; `unavailable` when the worker never got that far. */
-  readonly ready: Promise<UsageDbStatus>
-  private settleReady: (status: UsageDbStatus) => void = () => {}
+  private readonly initial = Promise.withResolvers<UsageDbStatus>()
+  private status: UsageDbStatus | null = null
   private worker: UsageWorker | null = null
-  private readonly retiring = new WeakSet<UsageWorker>()
-  private closeReply: { worker: UsageWorker; id: number; resolve: () => void } | null = null
   private restarts = 0
   private readonly pending = new Map<number, Pending>()
   private nextId = 1
@@ -93,7 +90,6 @@ export class UsageStore {
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private idleDeadline: number | null = null
   private suspending: Promise<void> | null = null
-  private spawning: Promise<UsageWorker> | null = null
   private readonly idleTimeoutMs: number
 
   constructor(private readonly options: UsageStoreOptions) {
@@ -101,42 +97,51 @@ export class UsageStore {
       options.idleTimeoutMs === undefined
         ? DEFAULT_USAGE_WORKER_IDLE_MS
         : (options.idleTimeoutMs ?? 0)
-    this.ready = new Promise((resolve) => {
-      this.settleReady = resolve
-    })
-    this.worker = this.startWorker()
+  }
+
+  /** Opens the database on first use. Reading the initial status again does not wake it. */
+  get ready(): Promise<UsageDbStatus> {
+    if (this.status === null && !this.closing) this.ensureWorker()
+    return this.initial.promise
   }
 
   /** Whether the usage worker thread is currently live. */
   get workerActive(): boolean {
-    return this.worker !== null
+    return this.worker !== null && !this.suspending && !this.closing
   }
 
-  private startWorker(): UsageWorker {
+  private ensureWorker(): UsageWorker | null {
+    if (!this.worker && !this.stopped) {
+      this.restarts = 0
+      this.worker = this.startWorker()
+    }
+    return this.worker
+  }
+
+  private startWorker(): UsageWorker | null {
     const { options } = this
-    const worker = options.createWorker(options.file)
+    let worker: UsageWorker
+    try {
+      worker = options.createWorker(options.file)
+    } catch (error) {
+      this.unavailable(`Could not start the usage worker: ${(error as Error).message}`)
+      return null
+    }
     worker.onMessage((reply) => {
-      if (this.closeReply && this.closeReply.worker === worker) {
-        if (
-          (reply.type === 'result' || reply.type === 'error') &&
-          reply.id === this.closeReply.id
-        ) {
-          const resolve = this.closeReply.resolve
-          this.closeReply = null
-          resolve()
-          return
-        }
-      }
-      if (this.retiring.has(worker)) return
+      if (this.worker !== worker) return
       switch (reply.type) {
         case 'ready':
-          if (this.restarts > 0 || reply.status === 'unavailable' || reply.status === 'newer') {
+          if (
+            this.restarts > 0 ||
+            (this.status !== null && this.status !== reply.status) ||
+            reply.status === 'unavailable' ||
+            reply.status === 'newer'
+          ) {
             options.onStatus(reply.status)
           }
-          this.settleReady(reply.status)
-          if (this.worker === worker && this.pending.size === 0) {
-            this.scheduleIdle()
-          }
+          this.status = reply.status
+          this.initial.resolve(reply.status)
+          this.scheduleIdle()
           break
         case 'log':
           options.log(reply.level, `Usage: ${reply.message}`)
@@ -163,20 +168,8 @@ export class UsageStore {
       }
     })
     worker.onExit((error) => {
-      if (this.closeReply && this.closeReply.worker === worker) {
-        const resolve = this.closeReply.resolve
-        this.closeReply = null
-        resolve()
-      }
-      if (this.retiring.has(worker)) {
-        if (this.closing) this.settleReady('unavailable')
-        return
-      }
-      if (this.closing) {
-        this.settleReady('unavailable')
-        return
-      }
-      if (this.worker === worker) this.worker = null
+      if (this.worker !== worker) return
+      this.worker = null
       this.idleDeadline = null
       this.clearIdleTimer()
       const reason = error
@@ -184,6 +177,7 @@ export class UsageStore {
         : t('usage.workerStopped')
       // What it was doing is lost; the next scan reads from the cursors it committed.
       this.failPending(reason)
+      if (this.closing || this.suspending) return
       options.onProgress(null)
       if (this.restarts < RESTARTS) {
         this.restarts++
@@ -191,10 +185,7 @@ export class UsageStore {
         this.worker = this.startWorker()
         return
       }
-      options.log('error', reason)
-      this.stop(reason)
-      this.settleReady('unavailable')
-      options.onStatus('unavailable')
+      this.unavailable(reason)
     })
     return worker
   }
@@ -224,71 +215,48 @@ export class UsageStore {
     const delay = Math.max(0, this.idleDeadline - now)
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null
-      void this.suspendIdleWorker()
+      this.suspendIdleWorker()
     }, delay)
     this.idleTimer.unref?.()
   }
 
-  private suspendIdleWorker(): Promise<void> {
+  private suspendIdleWorker(): void {
     if (this.closing || this.stopped || !this.worker || this.suspending || this.pending.size > 0) {
-      return Promise.resolve()
+      return
     }
     this.idleDeadline = null
-    const worker = this.worker
-    this.worker = null
-    this.retiring.add(worker)
-    this.suspending = this.stopWorkerGracefully(worker).finally(() => {
-      this.suspending = null
-    })
-    return this.suspending
+    this.suspending = this.stopWorkerGracefully(this.worker)
+    void this.suspending.then(
+      () => {
+        this.suspending = null
+      },
+      (error: unknown) => {
+        // Never start another writer if termination of the old one failed.
+        this.unavailable(`Could not stop the idle usage worker: ${(error as Error).message}`)
+      },
+    )
   }
 
   private async stopWorkerGracefully(worker: UsageWorker): Promise<void> {
-    const closeId = this.nextId++
+    const closed = this.send(worker, { op: 'close' })
     let timer: ReturnType<typeof setTimeout> | null = null
     try {
-      const closed = new Promise<void>((resolve) => {
-        this.closeReply = { worker, id: closeId, resolve }
-        try {
-          worker.postMessage({ id: closeId, op: 'close' })
-        } catch {
-          if (this.closeReply?.id === closeId) this.closeReply = null
-          resolve()
-        }
-      })
       const timeout = new Promise<'timeout'>((resolve) => {
         timer = setTimeout(() => resolve('timeout'), this.options.closeTimeoutMs ?? 2_000)
         timer.unref?.()
       })
       const outcome = await Promise.race([closed, timeout])
       if (outcome === 'timeout') {
-        if (this.closeReply?.id === closeId) this.closeReply = null
         this.options.log('warn', 'The usage database did not close in time; stopping its worker')
       }
+    } catch (error) {
+      this.options.log('warn', `Closing the usage database failed: ${(error as Error).message}`)
     } finally {
       if (timer) clearTimeout(timer)
-      if (this.closeReply?.id === closeId) this.closeReply = null
     }
-    await worker.terminate().catch(() => undefined)
-  }
-
-  private ensureWorker(): Promise<UsageWorker> {
-    if (this.worker && !this.suspending) return Promise.resolve(this.worker)
-    if (this.spawning) return this.spawning
-    this.spawning = (async () => {
-      if (this.suspending) await this.suspending
-      if (this.stopped || this.closing) {
-        throw new Error(this.stopped ?? 'The usage store is closed')
-      }
-      if (!this.worker) {
-        this.restarts = 0
-        this.worker = this.startWorker()
-      }
-      return this.worker
-    })().finally(() => {
-      this.spawning = null
-    })
-    return this.spawning
+    this.worker = null
+    this.failPending('The usage worker is closing')
+    await worker.terminate()
   }
 
   private settle(id: number): Pending | undefined {
@@ -302,7 +270,14 @@ export class UsageStore {
     this.idleDeadline = null
     this.clearIdleTimer()
     this.stopped = reason
+    this.initial.resolve('unavailable')
     this.failPending(reason)
+  }
+
+  private unavailable(reason: string): void {
+    this.options.log('error', reason)
+    this.stop(reason)
+    this.options.onStatus('unavailable')
   }
 
   private failPending(reason: string): void {
@@ -310,33 +285,33 @@ export class UsageStore {
     this.pending.clear()
   }
 
-  private request<T>(
+  private async request<T>(
     request: WithoutId<UsageRequest>,
     options?: { resetIdle?: boolean },
   ): Promise<T> {
     if (this.stopped || this.closing) {
-      return Promise.reject(new Error(this.stopped ?? 'The usage store is closed'))
+      throw new Error(this.stopped ?? 'The usage store is closed')
     }
+    // Calls accepted during a checkpoint resume in order, before a subsequent close().
+    if (this.suspending) await this.suspending
+    const worker = this.ensureWorker()
+    if (!worker) throw new Error(this.stopped ?? 'The usage worker is unavailable')
     if (options?.resetIdle !== false) this.idleDeadline = null
     this.clearIdleTimer()
+    return this.send(worker, request)
+  }
+
+  private send<T>(worker: UsageWorker, request: WithoutId<UsageRequest>): Promise<T> {
     const id = this.nextId++
-    const promise = new Promise<T>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
+      try {
+        worker.postMessage({ ...request, id } as UsageRequest)
+      } catch (error) {
+        this.settle(id)
+        reject(error)
+      }
     })
-    if (this.worker && !this.suspending) {
-      this.worker.postMessage({ ...request, id } as UsageRequest)
-    } else {
-      void this.ensureWorker().then(
-        (worker) => {
-          if (!this.pending.has(id)) return
-          worker.postMessage({ ...request, id } as UsageRequest)
-        },
-        (error: unknown) => {
-          this.settle(id)?.reject(error instanceof Error ? error : new Error(String(error)))
-        },
-      )
-    }
-    return promise
   }
 
   write(rows: UsageRow[]): Promise<number> {
@@ -429,16 +404,7 @@ export class UsageStore {
     this.closing ??= (async () => {
       this.clearIdleTimer()
       if (this.suspending) await this.suspending
-      const worker = this.worker
-      this.worker = null
-      if (worker) {
-        this.retiring.add(worker)
-        if (!this.stopped) {
-          await this.stopWorkerGracefully(worker)
-        } else {
-          await worker.terminate().catch(() => undefined)
-        }
-      }
+      if (this.worker) await this.stopWorkerGracefully(this.worker)
       this.stop('The usage store is closed')
     })()
     return this.closing

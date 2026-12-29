@@ -3,7 +3,7 @@
 // still uses, so a busy database's log grows until a quit has more to fold than time to do it.
 
 import { statSync } from 'node:fs'
-import type { DatabaseSync } from 'node:sqlite'
+import type { SqliteDatabase } from './native-sqlite'
 
 /** A log larger than this is folded; SQLite's own checkpoints start at about 4 MB. */
 export const WAL_FOLD_BYTES = 8 * 1024 * 1024
@@ -11,12 +11,12 @@ export const WAL_CHECK_MS = 60_000
 /** How long the last fold, in a close, waits for a reader. */
 export const WAL_CLOSE_WAIT_MS = 250
 
-function checkpoint(db: DatabaseSync, mode: 'PASSIVE' | 'TRUNCATE'): boolean {
+function checkpoint(db: SqliteDatabase, mode: 'PASSIVE' | 'TRUNCATE'): boolean {
   const row = db.prepare(`PRAGMA wal_checkpoint(${mode})`).get()
   return Number(row?.busy) === 0 && Number(row?.checkpointed) >= Number(row?.log)
 }
 
-function withBusyTimeout<T>(db: DatabaseSync, ms: number, run: () => T): T {
+function withBusyTimeout<T>(db: SqliteDatabase, ms: number, run: () => T): T {
   const before = Number(db.prepare('PRAGMA busy_timeout').get()?.timeout ?? 0)
   db.exec(`PRAGMA busy_timeout = ${ms}`)
   try {
@@ -31,14 +31,14 @@ function withBusyTimeout<T>(db: DatabaseSync, ms: number, run: () => T): T {
  * for no other connection: with a reader in the way it returns false, and the next call tries
  * again.
  */
-export function foldWal(db: DatabaseSync, file: string, minBytes = WAL_FOLD_BYTES): boolean {
+export function foldWal(db: SqliteDatabase, file: string, minBytes = WAL_FOLD_BYTES): boolean {
   const size = statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0
   if (size <= minBytes) return true
   return withBusyTimeout(db, 0, () => checkpoint(db, 'PASSIVE') && checkpoint(db, 'TRUNCATE'))
 }
 
 /** The fold of a close, which gives a reader a moment to finish but never the whole quit. */
-export function foldWalToClose(db: DatabaseSync): void {
+export function foldWalToClose(db: SqliteDatabase): void {
   withBusyTimeout(db, WAL_CLOSE_WAIT_MS, () => checkpoint(db, 'TRUNCATE'))
 }
 

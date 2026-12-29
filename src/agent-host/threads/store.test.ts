@@ -177,6 +177,141 @@ it('starts its workers again after they exit, and answers the requests after tha
   expect((await store.load('s1'))?.entries).toHaveLength(2)
 })
 
+it('shares a reader on demand, closes it after idle and reopens it on the next read', async () => {
+  holdTimeouts()
+  const events: string[] = []
+  const stopped = Promise.withResolvers<void>()
+  const store = open((data) => {
+    const inner = inThreadWorker(data)
+    if (!data.reader) return inner
+    events.push('started')
+    return {
+      ...inner,
+      postMessage(request) {
+        events.push(request.op)
+        inner.postMessage(request)
+      },
+      async terminate() {
+        await inner.terminate()
+        events.push('stopped')
+        stopped.resolve()
+      },
+    }
+  })
+  await store.ready
+  await store.write('s1', change('u0'))
+  await store.task('all', undefined)
+  await store.artifact('purge', { before: 0 })
+  await store.artifact('activeCommentBatches', { sessionId: null })
+  await store.routine('active', undefined)
+  await store.autofix('all', undefined)
+  await store.setSearchExcludedSessions([])
+  await store.shrinkMemory()
+  expect(await store.head('s1')).toMatchObject({ agentId: 'fake-agent' })
+  expect(events).toEqual([])
+
+  const [page, tail] = await Promise.all([store.page('s1'), store.tail('s1', 0)])
+  expect(page?.entries).toEqual([user('u0')])
+  expect(tail?.entries).toEqual(page?.entries)
+  await vi.advanceTimersByTimeAsync(59_999)
+  expect(events).toEqual(['started', 'page', 'tail'])
+  await vi.advanceTimersByTimeAsync(1)
+  await stopped.promise
+  expect(events).toEqual(['started', 'page', 'tail', 'close', 'stopped'])
+
+  await store.shrinkMemory()
+  await store.write('s1', change('u0', 'u1'))
+  expect(events.at(-1)).toBe('stopped')
+  expect((await store.page('s1'))?.entries).toEqual([user('u0'), user('u1')])
+  expect(events.slice(-2)).toEqual(['started', 'page'])
+})
+
+it('keeps an active reader and its queued requests alive past the idle deadline', async () => {
+  holdTimeouts()
+  const blocked = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const events: string[] = []
+  const store = open((data) => {
+    const inner = inThreadWorker(data)
+    if (!data.reader) return inner
+    return {
+      ...inner,
+      postMessage(request) {
+        events.push(request.op)
+        if (request.op === 'outline') {
+          blocked.resolve()
+          void release.promise.then(() => inner.postMessage(request))
+        } else inner.postMessage(request)
+      },
+    }
+  })
+  await store.write('s1', change('u0'))
+  await store.page('s1')
+  await vi.advanceTimersByTimeAsync(59_999)
+  const outline = store.outline('s1')
+  await blocked.promise
+  const page = store.page('s1')
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(events).toEqual(['page', 'outline'])
+  release.resolve()
+  await outline
+  expect((await page)?.entries).toEqual([user('u0')])
+  await vi.advanceTimersByTimeAsync(59_999)
+  expect(events).toEqual(['page', 'outline', 'page'])
+  await vi.advanceTimersByTimeAsync(1)
+  expect(events.at(-1)).toBe('close')
+})
+
+it('waits for an idle reader to stop on shutdown without reopening it for a racing read', async () => {
+  holdTimeouts()
+  const retiring = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const writerStopped = Promise.withResolvers<void>()
+  let starts = 0
+  const store = open((data) => {
+    const inner = inThreadWorker(data)
+    if (data.reader) starts++
+    return {
+      ...inner,
+      async terminate() {
+        if (data.reader) {
+          retiring.resolve()
+          await release.promise
+        }
+        await inner.terminate()
+        if (!data.reader) writerStopped.resolve()
+      },
+    }
+  })
+  await store.ready
+  await store.page('s1')
+  await vi.advanceTimersByTimeAsync(60_000)
+  await retiring.promise
+  const read = expect(store.page('s1')).rejects.toThrow('The thread store is closed')
+  await Promise.resolve()
+  const closed = vi.fn()
+  const closing = store.close().then(closed)
+  await writerStopped.promise
+  await new Promise((resolve) => setImmediate(resolve))
+  release.resolve()
+  expect(closed).not.toHaveBeenCalled()
+  await Promise.all([read, closing])
+  expect(starts).toBe(1)
+})
+
+it('retries queued reads on the writer when the reader cannot open the database', async () => {
+  const openReader = vi.spyOn(ThreadDb, 'openReader').mockImplementation(() => {
+    throw new Error('Reader failed to open')
+  })
+  const store = open(inThreadWorker)
+  await store.write('s1', change('u0'))
+  const [page, tail] = await Promise.all([store.page('s1'), store.tail('s1', 0)])
+  expect(page?.entries).toEqual([user('u0')])
+  expect(tail?.entries).toEqual(page?.entries)
+  expect((await store.page('s1'))?.entries).toEqual(page?.entries)
+  expect(openReader).toHaveBeenCalledOnce()
+})
+
 it('answers a page read while a full load is still running', async () => {
   let release = (): void => {}
   const held = new Promise<void>((resolve) => {
@@ -187,8 +322,10 @@ it('answers a page read while a full load is still running', async () => {
   await store.write('s1', change('u0'))
   await store.write('s2', change('v0'))
   const load = store.load('s1')
-  // The load is held until `release`, so a page read that waited for it would never answer.
-  expect(await store.page('s2')).toMatchObject({ entries: [{ id: 'v0' }] })
+  // Both reads start cold. Waiting behind the load for either would deadlock.
+  const [head, page] = await Promise.all([store.head('s2'), store.page('s2')])
+  expect(head).toMatchObject({ agentId: 'fake-agent' })
+  expect(page).toMatchObject({ entries: [{ id: 'v0' }] })
   release()
   expect((await load)?.entries).toHaveLength(1)
 })
@@ -338,10 +475,6 @@ it('closes reader and writer workers in parallel and rejects new requests during
   const readerHeld = new Promise<void>((resolve) => {
     releaseReaderClose = resolve
   })
-  let readerReadyResolve = (): void => {}
-  const readerReady = new Promise<void>((resolve) => {
-    readerReadyResolve = resolve
-  })
   const logs: string[] = []
   const store = new ThreadStore({
     file: tempFile(),
@@ -352,11 +485,6 @@ it('closes reader and writer workers in parallel and rejects new requests during
       const kind = data.reader ? 'reader' : 'writer'
       return {
         ...inner,
-        onMessage: (listener) =>
-          inner.onMessage((reply) => {
-            if (kind === 'reader' && reply.type === 'ready') readerReadyResolve()
-            listener(reply)
-          }),
         postMessage: (request) => {
           if (request.op === 'close') {
             closeOrder.push(kind)
@@ -374,9 +502,7 @@ it('closes reader and writer workers in parallel and rejects new requests during
   })
   stores.push(store)
   await store.ready
-  await readerReady
-  // Wait one tick so ThreadStore assigns `this.reader` after `slot.ready` resolves.
-  await new Promise((resolve) => setImmediate(resolve))
+  await store.page('s1')
 
   const closing = store.close()
   await expect(store.write('s1', change('after-close'))).rejects.toThrow(
@@ -389,10 +515,6 @@ it('closes reader and writer workers in parallel and rejects new requests during
 
 it('terminates a fast reader while waiting on a hung writer and bounds double hangs to one timeout', async () => {
   holdTimeouts()
-  let readerReadyResolve = (): void => {}
-  const readerReady = new Promise<void>((resolve) => {
-    readerReadyResolve = resolve
-  })
   const terminated: ('reader' | 'writer')[] = []
   const logs: string[] = []
   let readerTerminatedResolve = (): void => {}
@@ -408,11 +530,6 @@ it('terminates a fast reader while waiting on a hung writer and bounds double ha
       const kind = data.reader ? 'reader' : 'writer'
       return {
         ...inner,
-        onMessage: (listener) =>
-          inner.onMessage((reply) => {
-            if (kind === 'reader' && reply.type === 'ready') readerReadyResolve()
-            listener(reply)
-          }),
         postMessage: (request) => {
           // Writer ignores close so it hits closeTimeoutMs; reader closes immediately.
           if (request.op === 'close' && kind === 'writer') return
@@ -428,8 +545,7 @@ it('terminates a fast reader while waiting on a hung writer and bounds double ha
   })
   stores.push(store)
   await store.ready
-  await readerReady
-  await new Promise((resolve) => setImmediate(resolve))
+  await store.page('s1')
 
   const closing = store.close()
   // The clock has not moved, so the reader stops without waiting for the writer's timeout.
@@ -442,10 +558,6 @@ it('terminates a fast reader while waiting on a hung writer and bounds double ha
   expect(logs).toContain('The thread writer did not close in time; stopping it')
 
   // When both workers hang on close, both time out under one closeTimeoutMs window.
-  let reader2ReadyResolve = (): void => {}
-  const reader2Ready = new Promise<void>((resolve) => {
-    reader2ReadyResolve = resolve
-  })
   const bothLogs: string[] = []
   const bothTerminated: ('reader' | 'writer')[] = []
   const closeReceived: ('reader' | 'writer')[] = []
@@ -458,11 +570,6 @@ it('terminates a fast reader while waiting on a hung writer and bounds double ha
       const kind = data.reader ? 'reader' : 'writer'
       return {
         ...inner,
-        onMessage: (listener) =>
-          inner.onMessage((reply) => {
-            if (kind === 'reader' && reply.type === 'ready') reader2ReadyResolve()
-            listener(reply)
-          }),
         postMessage: (request) => {
           if (request.op === 'close') {
             closeReceived.push(kind)
@@ -479,8 +586,7 @@ it('terminates a fast reader while waiting on a hung writer and bounds double ha
   })
   stores.push(store2)
   await store2.ready
-  await reader2Ready
-  await new Promise((resolve) => setImmediate(resolve))
+  await store2.page('s1')
 
   const closing2 = store2.close()
   await vi.advanceTimersByTimeAsync(179)
@@ -810,12 +916,9 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
     })
     await store.ready
     await store.write('s-prio', change('priority-token'))
-    // Wait until the background reader worker is opened and attached.
-    await vi.waitFor(async () => {
-      dispatched.length = 0
-      await store.head('s-prio')
-      expect(dispatched).toEqual(['head'])
-    })
+    await store.page('s-prio')
+    await store.head('s-prio')
+    expect(dispatched).toEqual(['page', 'head'])
     dispatched.length = 0
 
     // Occupy the reader with one in-flight outline read, then queue normal and high reads behind it.
@@ -868,12 +971,10 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
     })
     await store.ready
     await store.write('s-rebuild', change('rebuild-barrier-token'))
-    // Ensure reader is attached before starting the sequencing test.
-    await vi.waitFor(async () => {
-      events.length = 0
-      await store.head('s-rebuild')
-      expect(events).toEqual(['reader:head'])
-    })
+    events.length = 0
+    await store.page('s-rebuild')
+    await store.head('s-rebuild')
+    expect(events).toEqual(['reader:page', 'reader:head'])
     events.length = 0
 
     holdOutline = true

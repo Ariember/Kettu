@@ -88,7 +88,6 @@ import type { Platform } from '@shared/platform'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { runProgram, type ProgramRun } from '../adapter-install'
 import { fingerprintZCodeProviderConfig, resolveZCodeConfigEnv } from '../zcode/credentials'
-import { buildZCodeConfigOptions } from '../zcode/connection'
 import { parseCodebuddyUserInfo } from '../codebuddy/user-settings'
 import type { CommandWords, LaunchSpec } from '../catalog'
 import { AgentRequestError, type AgentConnection, type AgentInit } from '../connection'
@@ -155,7 +154,7 @@ export interface UsageLimitsHost {
   ensureReady(agentId: AgentId): Promise<AgentRuntime>
   programVersion(h: Harness, spec?: LaunchSpec | null): string | null
   startEnv(slot: Slot): Env
-  driver(slot: Slot): AgentDriver
+  driver(slot: Slot): Pick<AgentDriver, 'reads'>
   sessionsChanged(agentId: AgentId): void
   stopProcess(slot: Slot): Promise<void>
   setAccount(slot: Slot, account: AgentAccount, options?: { skipClaudeProfile?: boolean }): void
@@ -1256,6 +1255,7 @@ export class UsageLimits {
   async readZCodeConfigOptions(slot: Slot): Promise<ConfigOption[]> {
     const ctx = this.zcodeConfigContext(slot)
     const snapshot = await fingerprintZCodeProviderConfig(ctx)
+    const { buildZCodeConfigOptions } = await import('../zcode/options')
     const config = await buildZCodeConfigOptions(ctx)
     this.host.hooks().optionsSeen(slot.id, config, this.host.deps.reportsDir)
     slot.zcodeConfigFingerprint = snapshot.fingerprint

@@ -2698,12 +2698,8 @@ async function verifyRemoteTunnelsWiring(RemoteWorkspaceService) {
 if (import.meta.main) {
   const prebuiltKernel = process.env.KETTU_TEST_KERNEL_FILE
   if (prebuiltKernel) {
-    const { runnerImport } = await import('vite')
-    const sharedAlias = path.resolve(import.meta.dirname, '../../../src/shared')
+    const { withHostModules } = await import('./host-import.mjs')
     const commonOpts = {
-      configFile: false,
-      envDir: false,
-      resolve: { alias: { '@shared': sharedAlias } },
       define: { __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) },
       plugins: [
         {
@@ -2716,25 +2712,20 @@ if (import.meta.main) {
           },
         },
       ],
-      logLevel: 'silent',
     }
-    const { module: remoteMod } = await runnerImport(
-      path.join(import.meta.dirname, 'live-remote-workspace.ts'),
-      commonOpts,
-    )
-    const { module: clientMod } = await runnerImport(
-      path.join(import.meta.dirname, 'live-client.ts'),
-      commonOpts,
-    )
-    await verifyLiveRemoteWorkspace(remoteMod.RemoteWorkspaceService, clientMod.LiveClient, {
-      isRemoteHostMethodAllowed: remoteMod.isRemoteHostMethodAllowed,
-      ALLOWED_REMOTE_SERVICES: remoteMod.ALLOWED_REMOTE_SERVICES,
-      DESKTOP_LOCAL_SERVICES: remoteMod.DESKTOP_LOCAL_SERVICES,
-      createRemoteMarketAdmin: remoteMod.createRemoteMarketAdmin,
-    })
-    await verifyRemoteCloseLifecycle(remoteMod.RemoteWorkspaceService)
-    await verifyRemoteTerminalWiring(remoteMod.RemoteWorkspaceService)
-    await verifyRemoteTunnelsWiring(remoteMod.RemoteWorkspaceService)
+    await withHostModules(async (load) => {
+      const remoteMod = await load('live-remote-workspace.ts')
+      const { LiveClient } = await load('live-client.ts')
+      await verifyLiveRemoteWorkspace(remoteMod.RemoteWorkspaceService, LiveClient, {
+        isRemoteHostMethodAllowed: remoteMod.isRemoteHostMethodAllowed,
+        ALLOWED_REMOTE_SERVICES: remoteMod.ALLOWED_REMOTE_SERVICES,
+        DESKTOP_LOCAL_SERVICES: remoteMod.DESKTOP_LOCAL_SERVICES,
+        createRemoteMarketAdmin: remoteMod.createRemoteMarketAdmin,
+      })
+      await verifyRemoteCloseLifecycle(remoteMod.RemoteWorkspaceService)
+      await verifyRemoteTerminalWiring(remoteMod.RemoteWorkspaceService)
+      await verifyRemoteTunnelsWiring(remoteMod.RemoteWorkspaceService)
+    }, commonOpts)
     console.log('Live remote workspace checks passed.')
   } else {
     const { build } = await import('vite')

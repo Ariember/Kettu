@@ -146,6 +146,7 @@ import {
   sameScope,
   type PiMode,
 } from './options'
+import { PI_SIGN_IN_METHOD } from './protocol'
 import type {
   PiCommandInfo,
   PiDisposition,
@@ -207,7 +208,6 @@ const PAGE_SIZE = 50
 const CHANGELOG_CHARS = 20_000
 const RESOURCE_NOT_FOUND = -32002
 const MAX_TIMER_MS = 2 ** 31 - 1
-export const PI_SIGN_IN_METHOD = 'pi_terminal_login'
 /** The first pi with `clear_queue`, without which a queued message cannot be taken back. */
 const STEERING_SINCE = '0.84.4'
 /** The first pi with `--no-approve` and extension `project_trust` hooks to isolate project extensions. */

@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { defineConfig } from 'vite'
+import { defineConfig, runnerImport } from 'vite'
 import { csstreeInlineData } from '../../../tools/build/csstree-inline-data.ts'
 import { pageRuntime } from '../../../tools/build/page-runtime.ts'
 import { pluginEngine } from '../../../tools/build/plugin-engine.ts'
@@ -17,6 +17,13 @@ import { resolvePeerPackages } from './package-peers.mjs'
 const root = fileURLToPath(new URL('../../..', import.meta.url))
 const source = (file: string): string => resolve(root, 'src/agent-host', file)
 
+const alias = { '@shared': resolve(root, 'src/shared') }
+// Resolve the built-in palettes once without retaining the token sheet in V8.
+const { module: colors } = await runnerImport<typeof import('./live-theme-colors')>(
+  resolve(root, 'native/desktop/preview/live-theme-colors.ts'),
+  { resolve: { alias } },
+)
+
 export default defineConfig(({ mode }) => {
   const packaged = mode === 'desktop'
   const entry = mode === 'service-check' ? 'live-service' : 'live-host'
@@ -25,6 +32,7 @@ export default defineConfig(({ mode }) => {
     envDir: false,
     logLevel: 'silent',
     define: {
+      __KETTU_BUILTIN_COLORS__: JSON.stringify(colors.BUILTIN_COLORS),
       __KETTU_KERNEL_FILE__: JSON.stringify(
         !packaged && process.platform === 'win32' ? 'kettu-host.cjs' : 'kettu-host.node',
       ),
@@ -35,7 +43,7 @@ export default defineConfig(({ mode }) => {
           : resolve(root, existsSync(resolve(root, 'out/web')) ? 'out/web' : 'out/desktop-web'),
       ),
     },
-    resolve: { alias: { '@shared': resolve(root, 'src/shared') } },
+    resolve: { alias },
     ssr: { noExternal: true },
     plugins: [
       {

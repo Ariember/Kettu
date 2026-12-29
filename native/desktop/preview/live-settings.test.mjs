@@ -25,6 +25,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   const calls = []
   const applied = []
   const frames = []
+  const usageReply = Promise.withResolvers()
   const canary = 'private-host-field-041'
   let gate
   const registration = Promise.withResolvers()
@@ -487,6 +488,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     (frame) => {
       assert(!JSON.stringify(frame).includes(canary))
       frames.push(frame)
+      if (frame.service === 'usage' && frame.token > 0) usageReply.resolve(frame)
     },
     {
       profile,
@@ -1266,12 +1268,22 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     })
     const read = send(get)
     const other = send({ action: 'status' }, { service: 'usage' })
-    await setImmediate()
-    assert.deepEqual(
-      frames.map((f) => f.token),
-      [other],
-    )
-    release()
+    // The first usage request may need to load its handler before replying.
+    const timeout = setTimeout(() => {
+      usageReply.reject(new Error('Usage did not reply while the settings update was pending'))
+    }, 10_000)
+    try {
+      const reply = await usageReply.promise
+      assert.equal(reply.error, undefined)
+      assert.equal(reply.data.action, 'status')
+      assert.deepEqual(
+        frames.map((f) => f.token),
+        [other],
+      )
+    } finally {
+      clearTimeout(timeout)
+      release()
+    }
     await client.drain()
     gate = undefined
     assert.deepEqual(
@@ -4605,11 +4617,10 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const { LiveSettings, LiveClient } = await load('live-client.ts')
+    await verifyLiveSettings(LiveSettings, LiveClient)
   })
-  await verifyLiveSettings(module.LiveSettings, module.LiveClient)
   console.log('Live settings checks passed.')
 }

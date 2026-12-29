@@ -41,7 +41,7 @@ import { isMemoryIndexFile, MEMORY_INDEX_FILE } from '../memory/entry-file'
 import { canonicalPath, folderName, isAbsolutePath, isInside, pathKey } from '../paths'
 import { corruptName, writeFileAtomic } from '../storage'
 import { holdsAnswers, movedAnswers } from './answers'
-import { anyMade, countRows, databaseRoom, moveDatabases, type DatabaseOptions } from './databases'
+import type { DatabaseOptions } from './databases'
 import { folderGone } from './gone'
 import {
   FileError,
@@ -460,9 +460,10 @@ function databasesStep(userDataPath: string, options: MoveOptions): LastStep {
           'damaged',
         )
       }
+      const { moveDatabases } = await import('./databases')
       moveDatabases(state, id, { from, to, platform: options.platform }, options)
     },
-    begun: async ({ id }) => anyMade(state, id),
+    begun: async ({ id }) => (await import('./databases')).anyMade(state, id),
   }
 }
 
@@ -486,6 +487,7 @@ export async function missingSpace(
   for (const { dir } of await memoryFolders(userDataPath, move)) {
     for (const name of await namesIn(dir)) needed += 2 * (await size(path.join(dir, name)))
   }
+  const { databaseRoom } = await import('./databases')
   needed += databaseRoom(path.join(userDataPath, 'state'), move)
   return Math.max(0, needed - (await free(userDataPath)))
 }
@@ -639,7 +641,7 @@ export async function countMove(userDataPath: string, move: PathMove): Promise<P
   }
   const threads = state('threads.db')
   const [artifacts = 0, tasks = 0, autofix = 0] = (await exists(threads))
-    ? countRows(
+    ? (await import('./databases')).countRows(
         threads,
         [
           ['artifacts', 'project'],

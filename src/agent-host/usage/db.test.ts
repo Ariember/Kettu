@@ -2166,6 +2166,8 @@ describe('usage pricing, incremental import, and aggregation accuracy', () => {
     })
     try {
       manager.start()
+      expect(store.workerActive).toBe(false)
+      expect((await manager.loadStatus()).recordSince).toBe(at)
       await ready
       const summary = await manager.summary([dayStart, dayEnd], dayStart, dayEnd, 'kettu')
       expect(summary.projects).toHaveLength(1)

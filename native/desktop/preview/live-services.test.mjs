@@ -52,7 +52,67 @@ function makeBindings(overrides = {}) {
   }
 }
 
+async function verifyLazyServices(LiveServices) {
+  const frames = []
+  const services = new LiveServices(makeBindings(), (frame) => frames.push(frame))
+  const request = (token) =>
+    services.process({ op: 'service', service: 'insights', id: 0, token, data: {} })
+  const loading = Promise.withResolvers()
+  let loads = 0
+  let created = 0
+  let closed = 0
+  services.create = () => {
+    loads++
+    if (loads === 1) return Promise.reject(new Error('private import detail'))
+    return loading.promise
+  }
+  request(1)
+  await services.drain()
+  assert.equal(frames[0].error, 'request_failed')
+  request(2)
+  request(3)
+  await setImmediate()
+  assert.equal(loads, 2, 'concurrent requests share the next import after failure')
+  loading.resolve(() => {
+    created++
+    return {
+      async handle(_id, token) {
+        return { token }
+      },
+      async close() {
+        closed++
+      },
+    }
+  })
+  await services.drain()
+  assert.deepEqual(
+    frames.slice(1).map((frame) => frame.data.token),
+    [2, 3],
+  )
+  assert.equal(created, 1)
+  await services.close()
+  assert.equal(closed, 1)
+
+  const late = Promise.withResolvers()
+  const closing = new LiveServices(makeBindings(), () => assert.fail('reply after shutdown'))
+  let started = false
+  closing.create = () => {
+    started = true
+    return late.promise
+  }
+  closing.process({ op: 'service', service: 'market', id: 0, token: 1, data: {} })
+  await setImmediate()
+  assert.equal(started, true)
+  const done = closing.close()
+  late.resolve(() => {
+    created++
+  })
+  await done
+  assert.equal(created, 1, 'an import settling after shutdown must not construct a service')
+}
+
 export async function verifyLiveServicesIsolation(LiveServices) {
+  await verifyLazyServices(LiveServices)
   // 1. Remote mode ignores any local DesktopRuntime and rejects every non-whitelisted service.
   let bindAccountCalls = 0
   let bindTerminalCalls = 0
@@ -1578,20 +1638,13 @@ export async function verifyAccountSyncLifecycleWiring(LiveServices) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const opts = {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  }
-  const [{ module: servicesMod }, { module: bindingMod }] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-services.ts'), opts),
-    runnerImport(path.join(import.meta.dirname, 'live-terminal-binding.ts'), opts),
-  ])
-  await verifyLiveServicesIsolation(servicesMod.LiveServices)
-  await verifyLocalTerminalBindingIntegration(
-    servicesMod.LiveServices,
-    bindingMod.LiveTerminalBinding,
-  )
-  await verifyAccountSyncLifecycleWiring(servicesMod.LiveServices)
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const { LiveServices } = await load('live-services.ts')
+    const { LiveTerminalBinding } = await load('live-terminal-binding.ts')
+    await verifyLiveServicesIsolation(LiveServices)
+    await verifyLocalTerminalBindingIntegration(LiveServices, LiveTerminalBinding)
+    await verifyAccountSyncLifecycleWiring(LiveServices)
+  })
   console.log('Live services isolation checks passed.')
 }

@@ -1,11 +1,16 @@
 import { execFileSync } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
 import { MODEL_REASONING_LEVELS } from '@shared/providers'
-import { importedClaudeWindow } from './model-facts'
+import { importedClaudeWindow, isKnownModel } from './model-facts'
 import { EFFORTS } from './public-model-data'
 
 describe('importedClaudeWindow', () => {
   const env = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '4194304' }
+
+  it('does not mistake inherited object properties for model names', () => {
+    expect(isKnownModel('constructor')).toBe(false)
+    expect(isKnownModel('provider/__proto__')).toBe(false)
+  })
 
   it("leaves out a gateway's largest window for a model public data knows (#10939)", () => {
     expect(importedClaudeWindow(env, 'mistral-vibe/deepseek-v4-1-flash-1017')).toBeNull()
