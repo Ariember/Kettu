@@ -205,11 +205,10 @@ pub(crate) enum InstalledFilter {
 }
 
 impl InstalledFilter {
-    pub(crate) const CHIPS: [Self; 7] = [
+    pub(crate) const CHIPS: [Self; 6] = [
         Self::Mcp,
         Self::Skills,
         Self::Workflows,
-        Self::Plugins,
         Self::Themes,
         Self::Cards,
         Self::Builtin,

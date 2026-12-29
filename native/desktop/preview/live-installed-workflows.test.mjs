@@ -139,6 +139,10 @@ export async function verifyInstalledWorkflows(LiveSettings, LiveClient) {
       agentsReady: async () => {},
     })
     const [row, git, privateGit] = await snapshot()
+    assert.equal(row.id, entry.id)
+    assert.equal(row.listingKey, createHash('sha256').update(listingId).digest('hex'))
+    assert.equal(git.listingKey, null)
+    assert.equal(privateGit.listingKey, null)
     assert.equal(row.version, '1.0.0')
     assert.equal(row.update, '1.0.1')
     assert.equal(git.github, true)

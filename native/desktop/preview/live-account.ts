@@ -17,6 +17,7 @@ import {
   type ShortPairingCode,
 } from '@shared/remote/short-pairing'
 import { version } from '../../../package.json'
+import { hostFetch } from '../../../src/agent-host/network'
 import { privateFolder } from '../../../src/daemon/key'
 import { Account, NotSignedIn } from '../../../src/host-services/account'
 import { accountAvatarRequestUrl, Avatars } from '../../../src/host-services/avatars'
@@ -408,9 +409,9 @@ export class AccountService {
     }
   }
 
-  protected request(url: string, init: RequestInit): Promise<Response> {
+  protected request(url: string, init: RequestInit, fetcher = fetch): Promise<Response> {
     const signal = this.shutdown.signal
-    return fetch(url, {
+    return fetcher(url, {
       ...init,
       signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
     })
@@ -429,7 +430,8 @@ export class AccountService {
       file,
       api: new AccountApi(ACCOUNT_URL, async (url, init) => {
         if (!this.enabled()) throw new PreviewError('operation_restricted')
-        const res = await this.request(url, { ...init, redirect: 'error' })
+        // The Marketplace may have to refresh its access token before fetching listings.
+        const res = await this.request(url, { ...init, redirect: 'error' }, hostFetch)
         if (
           res.redirected ||
           res.type === 'opaqueredirect' ||
@@ -992,15 +994,16 @@ export class AccountService {
       if (!this.catalogEnabled() || !isPublicMarketplaceRequest(url, init, [ACCOUNT_URL])) {
         throw new PreviewError('operation_restricted')
       }
-      return this.request(url, {
+      init = {
         ...init,
         credentials: 'omit',
         referrerPolicy: 'no-referrer',
         cache: 'no-store',
-      })
+      }
+    } else if (!this.enabled()) {
+      throw new PreviewError('operation_restricted')
     }
-    if (!this.enabled()) throw new PreviewError('operation_restricted')
-    return this.request(url, init)
+    return this.request(url, init, hostFetch)
   }
 
   async withAccessToken<T>(

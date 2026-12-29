@@ -3414,6 +3414,12 @@ impl Workbench {
         };
 
         let install_id = skill.id.clone();
+        let managed_id = if from_community {
+            format!("kettu:{}", skill.id)
+        } else {
+            skill.id.clone()
+        };
+        let installed = self.market_skill_ids().contains(managed_id.as_str());
         let detail_id = skill.id.clone();
         let hero_actions = row()
             .flex_none()
@@ -3422,15 +3428,25 @@ impl Workbench {
             .child(
                 button_base(
                     "market-skill-install",
-                    t.tr("Install skill", "安装技能"),
-                    Some("Download04Icon"),
+                    if installed {
+                        t.tr("Manage skill", "管理技能")
+                    } else {
+                        t.tr("Install skill", "安装技能")
+                    },
+                    Some(if installed {
+                        "ArrowRight01Icon"
+                    } else {
+                        "Download04Icon"
+                    }),
                     BtnVariant::Primary,
                     BtnSize::Sm,
                     t,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_market_skills(window, cx);
-                    if from_community {
+                    if installed {
+                        this.open_market_skill_installed(managed_id.clone(), window, cx);
+                    } else if from_community {
                         this.start_market_skill_community_install(install_id.clone(), window, cx);
                     } else {
                         this.start_market_skill_catalog_install(install_id.clone(), window, cx);
@@ -3651,15 +3667,12 @@ impl Workbench {
         };
 
         let handle = item.handle.clone();
-        let expected_origin = format!("@{}/{}", item.handle, item.slug);
-        let installed_plugin_id: Option<String> =
-            self.live_market.overview.as_ref().and_then(|ov| {
-                ov.plugins
-                    .installed
-                    .iter()
-                    .find(|p| p.origin.as_deref() == Some(expected_origin.as_str()))
-                    .map(|p| p.id.clone())
-            });
+        let installed_id = self
+            .live_market
+            .overview
+            .as_ref()
+            .and_then(|ov| self.market_listing_installed_id(&item, ov))
+            .map(str::to_owned);
         let can_preview_install = detail_payload
             .as_ref()
             .is_some_and(|(_, _, _, _, _, _, can, ..)| *can);
@@ -3673,9 +3686,7 @@ impl Workbench {
             .cloned();
         let listing_for_inspect = listing_id.to_owned();
 
-        let hero_actions = if let Some(installed_id) =
-            item.installed_id.clone().or(installed_plugin_id)
-        {
+        let hero_actions = if let Some(installed_id) = installed_id {
             let installed_kind = item.kind.clone();
             row()
                 .flex_none()

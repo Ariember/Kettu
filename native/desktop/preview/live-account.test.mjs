@@ -1451,6 +1451,79 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
   }
 }
 
+export async function verifyMarketNetwork({ AccountService, installNetwork }) {
+  const url = 'https://www.kettu.sh/api/v1/marketplace/directory'
+  let cloud = false
+  const profile = await mkdtemp(path.join(tmpdir(), 'kettu-market-network-'))
+  const account = new AccountService({
+    profile,
+    locale: () => 'en',
+    emit() {},
+    port: { request: async () => [] },
+    cloud: () => cloud,
+    marketplaceCatalog: () => true,
+  })
+  const requests = []
+  const release = installNetwork({
+    async fetch(target, init) {
+      requests.push({ target, init })
+      if (new URL(target).pathname === '/api/oauth/token') {
+        assert.equal(init.redirect, 'error')
+        return Response.json({
+          access_token: 'test-access',
+          refresh_token: 'test-refresh',
+          expires_in: 3600,
+        })
+      }
+      return Response.json({ route: 'host' })
+    },
+  })
+  const direct = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ route: 'direct' })
+  try {
+    const controller = new AbortController()
+    const publicPage = await account.marketFetch(url, { signal: controller.signal }, true)
+    assert.equal((await publicPage.json()).route, 'host')
+    assert.equal(requests[0].target, url)
+    assert.equal(requests[0].init.credentials, 'omit')
+    controller.abort()
+    assert.equal(requests[0].init.signal.aborted, true)
+
+    cloud = true
+    await mkdir(path.join(profile, 'remote'))
+    await writeFile(
+      path.join(profile, 'remote', 'account.json'),
+      JSON.stringify({
+        version: 1,
+        profile: { id: 'market-test', name: 'Test', email: 'market@example.test', avatarUrl: null },
+        subscription: 'active',
+        token: 'test-refresh',
+        encrypted: false,
+        plainText: true,
+      }),
+    )
+    const signedInPage = await account.withAccessToken(
+      () => account.marketFetch(url, { method: 'GET' }),
+      () => false,
+    )
+    assert.equal(new URL(requests[1].target).pathname, '/api/oauth/token')
+    assert.equal(requests[2].target, url)
+    assert.equal((await signedInPage.json()).route, 'host')
+    assert.equal(requests[2].init.signal.aborted, false)
+    const unrelated = await account.request('https://www.kettu.sh/', {})
+    assert.equal((await unrelated.json()).route, 'direct')
+    await account.close()
+    assert.equal(requests[2].init.signal.aborted, true)
+    assert.throws(() => account.marketFetch(url, {}, true), restricted)
+    assert.equal(requests.length, 3)
+  } finally {
+    globalThis.fetch = direct
+    release()
+    await account.close()
+    await rm(profile, { recursive: true, force: true })
+  }
+}
+
 async function verifyRealPluginSync(deps) {
   const {
     AccountService,
@@ -3063,6 +3136,7 @@ if (import.meta.main) {
       barrelPath,
       [
         `export { AccountService } from ${toUrl('live-account.ts')}`,
+        `export { installNetwork } from ${toUrl('../../../src/agent-host/network.ts')}`,
         `export { LiveConfigSync } from ${toUrl('live-config-sync.ts')}`,
         `export { LivePluginRemote } from ${toUrl('live-plugin-remote.ts')}`,
         `export { PluginSyncBackendDispatcher } from ${toUrl('../../../src/agent-host/plugin-runtime/sync-backend.ts')}`,
@@ -3077,6 +3151,7 @@ if (import.meta.main) {
       resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
       logLevel: 'silent',
     })
+    await verifyMarketNetwork(deps)
     await verifyLiveAccount(deps.AccountService, deps.LiveConfigSync)
     await verifyRealPluginSync(deps)
     await verifyBotTakeover(deps)

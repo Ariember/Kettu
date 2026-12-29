@@ -673,6 +673,17 @@ impl Workbench {
         Some(stack)
     }
 
+    pub(crate) fn render_composer_workflow_load_error(
+        &self,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<Div> {
+        let state = &self.live_workflows;
+        if state.bound_row != Some(self.active) || state.loaded {
+            return None;
+        }
+        Some(self.render_load_error_card(state.load_error.as_deref()?, cx))
+    }
+
     fn render_load_error_card(&self, code: &str, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         card_surface(t)
@@ -701,19 +712,21 @@ impl Workbench {
                     .child(workflows_error_label(code, t)),
             )
             .child(
-                row().pt(px(4.0)).child(
-                    button_base(
-                        "wf-err-retry",
-                        t.tr("Retry", "重试"),
-                        Some("RefreshIcon"),
-                        BtnVariant::Primary,
-                        BtnSize::Sm,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.request_live_workflows_list(cx);
-                    })),
-                ),
+                crate::ui::test_target(row(), "wf-err-retry")
+                    .pt(px(4.0))
+                    .child(
+                        button_base(
+                            "wf-err-retry",
+                            t.tr("Retry", "重试"),
+                            Some("RefreshIcon"),
+                            BtnVariant::Primary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_live_workflows_list(cx);
+                        })),
+                    ),
             )
     }
 

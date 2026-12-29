@@ -137,10 +137,7 @@ pub(crate) fn community_kind_label(kind: &str, t: Theme) -> &'static str {
 
 pub(crate) fn community_matches_filter(kind: &str, filter: MarketKindFilter) -> bool {
     match filter {
-        MarketKindFilter::All => matches!(
-            kind,
-            "agent-plugin" | "plugin" | "mcp-server" | "workflow" | "skill"
-        ),
+        MarketKindFilter::All => matches!(kind, "mcp-server" | "workflow" | "skill"),
         MarketKindFilter::Plugins => kind == "agent-plugin" || kind == "plugin",
         MarketKindFilter::Skills => kind == "skill",
         MarketKindFilter::Mcp => kind == "mcp-server",
@@ -295,7 +292,7 @@ impl Workbench {
         let skills = self.installed_skill_count();
         let plugin_workflows: usize = ov.plugins.installed.iter().map(|p| p.workflows_count).sum();
         let workflows = self.installed_workflow_count().unwrap_or(plugin_workflows);
-        let total = plugins + mcp + skills + workflows;
+        let total = mcp + skills + workflows;
 
         let mut needs_count = 0;
         let mut plugin_updates = 0;
@@ -333,7 +330,7 @@ impl Workbench {
             summary_ready + native_ready
         };
         let updates_count = plugin_updates.max(ext_updates);
-        let agent_import_count = ov.plugins.own.len() + ov.skills.own.len();
+        let agent_import_count = ov.skills.own.len();
 
         LiveInstalledCounts {
             plugins,
@@ -810,8 +807,8 @@ impl Workbench {
             return self.render_live_market_notice(
                 t.tr("Host disconnected", "主机已断开"),
                 t.tr(
-                    "Reconnect to read installed plugins, skills and MCP servers.",
-                    "请重新连接以读取已安装的插件、技能与 MCP 服务器。",
+                    "Reconnect to read installed skills, workflows and MCP servers.",
+                    "请重新连接以读取已安装的技能、工作流与 MCP 服务器。",
                 ),
                 Some(("live-mkt-reconnect-dc", t.tr("Reconnect", "重新连接"), true)),
                 cx,
@@ -852,6 +849,7 @@ impl Workbench {
         let directory_visible =
             !trimmed.is_empty() || self.live_market.current_space() == MarketSpace::Discover;
         if directory_visible {
+            self.ensure_extension_status(cx);
             self.sync_market_directory(trimmed, cx);
         } else if matches!(
             self.live_market.current_space(),
@@ -983,21 +981,23 @@ impl Workbench {
                 RemoteSourceState::Error => rows_out.push(self.render_market_remote_retry_row(
                     "retry-remote-catalog",
                     t.tr(
-                        "Could not reach the MCP registry. Local plugins and MCP status stay available.",
-                        "无法连接 MCP 目录服务，本机插件与 MCP 管理不受影响。",
+                        "Could not reach the MCP registry. Installed MCP servers remain available.",
+                        "无法连接 MCP 目录服务，仍可管理已安装的 MCP 服务器。",
                     ),
                     RemoteSource::Catalog,
                     cx,
                 )),
-                _ if overview.catalog.has_error => rows_out.push(self.render_market_remote_retry_row(
-                    "retry-remote-catalog-stale",
-                    t.tr(
-                        "Showing cached MCP catalog; the last refresh failed.",
-                        "当前显示已缓存的 MCP 目录，上次远端刷新失败。",
-                    ),
-                    RemoteSource::Catalog,
-                    cx,
-                )),
+                _ if overview.catalog.has_error => {
+                    rows_out.push(self.render_market_remote_retry_row(
+                        "retry-remote-catalog-stale",
+                        t.tr(
+                            "Showing cached MCP catalog; the last refresh failed.",
+                            "当前显示已缓存的 MCP 目录，上次远端刷新失败。",
+                        ),
+                        RemoteSource::Catalog,
+                        cx,
+                    ))
+                }
                 _ => {}
             }
         }
@@ -1045,12 +1045,34 @@ impl Workbench {
                 RemoteSourceState::Error => rows_out.push(self.render_market_remote_retry_row(
                     "retry-remote-community",
                     t.tr(
-                        "Could not reach Kettu Marketplace cloud directory.",
-                        "无法连接 Kettu 云端市场目录。",
+                        "Could not load the public Marketplace listings.",
+                        "未能加载市场的公开条目。",
                     ),
                     RemoteSource::Community,
                     cx,
                 )),
+                RemoteSourceState::Ready => {
+                    if let Some(data) = self.directory_data(overview) {
+                        if data.has_error {
+                            rows_out.push(self.render_market_remote_retry_row(
+                                "retry-remote-community-stale",
+                                t.tr("Could not refresh the public listings. Showing cached results.", "公开条目刷新失败，正在显示上次加载的结果。"),
+                                RemoteSource::Community,
+                                cx,
+                            ));
+                        } else if data.personal_error {
+                            rows_out.push(self.render_market_remote_retry_row(
+                                "retry-remote-community-personal",
+                                t.tr(
+                                    "Could not load your private listings.",
+                                    "未能加载你的私有条目。",
+                                ),
+                                RemoteSource::Community,
+                                cx,
+                            ));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1270,17 +1292,12 @@ impl Workbench {
     fn build_community_entry(
         &self,
         item: &LiveCommunityItem,
-        installed_plugin_origins: &HashSet<&str>,
+        overview: &MarketOverview,
     ) -> LiveEntryItem {
         let t = self.theme;
-        let origin = format!("@{}/{}", item.handle, item.slug);
         community_item_entry(
             item,
-            item.installed_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty())
-                || (community_matches_filter(&item.kind, MarketKindFilter::Plugins)
-                    && installed_plugin_origins.contains(origin.as_str())),
+            self.market_listing_installed_id(item, overview).is_some(),
             t,
         )
     }
@@ -1314,11 +1331,14 @@ impl Workbench {
         }
 
         let skills = if matches!(kind, MarketKindFilter::All | MarketKindFilter::Skills) {
+            let installed = self.market_skill_ids();
             overview
                 .skills
                 .catalog
                 .iter()
-                .map(|skill| catalog_skill_entry(skill, self.theme))
+                .map(|skill| {
+                    catalog_skill_entry(skill, installed.contains(skill.id.as_str()), self.theme)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1331,16 +1351,10 @@ impl Workbench {
         overview: &MarketOverview,
         kind: MarketKindFilter,
     ) -> Vec<LiveEntryItem> {
-        let installed = overview
-            .plugins
-            .installed
-            .iter()
-            .filter_map(|p| p.origin.as_deref())
-            .collect();
         self.directory_items(overview)
             .iter()
             .filter(|c| community_matches_filter(&c.kind, kind))
-            .map(|item| self.build_community_entry(item, &installed))
+            .map(|item| self.build_community_entry(item, overview))
             .collect()
     }
 
@@ -1373,12 +1387,6 @@ impl Workbench {
         }
 
         if kind_filter == MarketKindFilter::All {
-            let installed = overview
-                .plugins
-                .installed
-                .iter()
-                .filter_map(|p| p.origin.as_deref())
-                .collect();
             let mut seen = HashSet::new();
             let entries: Vec<_> = all_mcp
                 .into_iter()
@@ -1390,7 +1398,7 @@ impl Workbench {
                         .featured
                         .iter()
                         .filter(|item| community_matches_filter(&item.kind, MarketKindFilter::All))
-                        .map(|item| self.build_community_entry(item, &installed)),
+                        .map(|item| self.build_community_entry(item, overview)),
                 )
                 .filter(|item| seen.insert(item.id.clone()))
                 .collect();
@@ -1399,7 +1407,7 @@ impl Workbench {
             }
 
             let expanded = self.live_market.expanded_section.as_deref();
-            let native = if expanded.is_none() {
+            if expanded.is_none() {
                 container = container.child(super::home::kind_cards(
                     col_w,
                     t,
@@ -1443,7 +1451,6 @@ impl Workbench {
                     window,
                     cx,
                 ));
-                self.native_market_matches("", false, !two_cols, cx)
             } else {
                 container = container.child(
                     row().mt(px(14.)).child(
@@ -1461,9 +1468,8 @@ impl Workbench {
                         })),
                     ),
                 );
-                None
-            };
-            let empty = native.is_none() && entries.is_empty();
+            }
+            let empty = entries.is_empty();
             let shelves = home_shelves(entries, t);
             let has_expanded = shelves.iter().any(|(key, _, _)| Some(*key) == expanded);
             for (key, title, mut items) in shelves {
@@ -1492,15 +1498,6 @@ impl Workbench {
                 );
             }
 
-            if let Some((count, rows)) = native {
-                container = container
-                    .child(section_header_row(
-                        t.tr("Native desktop plugins", "客户端原生插件"),
-                        count,
-                        t,
-                    ))
-                    .child(rows);
-            }
             if empty {
                 let loading = overview.remote.catalog == RemoteSourceState::Loading
                     || overview.remote.skills == RemoteSourceState::Loading
@@ -1521,12 +1518,7 @@ impl Workbench {
         if kind_filter == MarketKindFilter::Workflows {
             container = container.child(render_workflows_entry_slot(
                 "live-mkt-open-workflows-discover",
-                overview
-                    .plugins
-                    .installed
-                    .iter()
-                    .map(|p| p.workflows_count)
-                    .sum(),
+                self.installed_workflow_count().unwrap_or(0),
                 t,
                 cx,
             ));
@@ -1684,12 +1676,6 @@ impl Workbench {
                 }
             }
         }
-        let installed_plugin_origins: HashSet<&str> = overview
-            .plugins
-            .installed
-            .iter()
-            .filter_map(|p| p.origin.as_deref())
-            .collect();
         for c in &overview.community.items {
             if community_matches_filter(&c.kind, kind_filter)
                 && (contains_ci(&c.name, &needle)
@@ -1697,7 +1683,7 @@ impl Workbench {
                     || contains_ci(&c.handle, &needle)
                     || contains_ci(&c.description, &needle))
             {
-                let entry = self.build_community_entry(c, &installed_plugin_origins);
+                let entry = self.build_community_entry(c, overview);
                 if seen.insert(entry.id.clone()) {
                     matches.push(entry);
                 }
@@ -1720,7 +1706,7 @@ impl Workbench {
             }
             for c in self.directory_items(overview) {
                 if community_matches_filter(&c.kind, kind_filter) {
-                    let entry = self.build_community_entry(c, &installed_plugin_origins);
+                    let entry = self.build_community_entry(c, overview);
                     if seen.insert(entry.id.clone()) {
                         matches.push(entry);
                     }
@@ -1729,12 +1715,12 @@ impl Workbench {
         }
 
         let show = |filter| kind_filter == MarketKindFilter::All || kind_filter == filter;
-        let native = if show(MarketKindFilter::Plugins) {
+        let native = if kind_filter == MarketKindFilter::Plugins {
             self.native_market_matches(&needle, true, !two_cols, cx)
         } else {
             None
         };
-        let new_native = if show(MarketKindFilter::Plugins) {
+        let new_native = if kind_filter == MarketKindFilter::Plugins {
             self.native_market_matches(&needle, false, !two_cols, cx)
         } else {
             None
@@ -1754,7 +1740,7 @@ impl Workbench {
             .plugins
             .installed
             .iter()
-            .filter(|_| show(MarketKindFilter::Plugins))
+            .filter(|_| kind_filter == MarketKindFilter::Plugins)
             .filter(|p| {
                 contains_ci(&p.title, &needle)
                     || contains_ci(&p.name, &needle)
@@ -2077,8 +2063,8 @@ impl Workbench {
                 MarketKindFilter::Plugins | MarketKindFilter::Workflows
             ) {
             t.tr(
-                "Kettu cloud is turned off. Installed plugins, built-in skills and MCP servers remain available under Installed.",
-                "Kettu 云服务当前已关闭。你可以在「已安装」中管理本机插件、内置技能与 MCP 服务器。",
+                "Kettu cloud is turned off. You can still manage installed skills, workflows and MCP servers.",
+                "Kettu 云服务当前已关闭。仍可在「已安装」中管理技能、工作流与 MCP 服务器。",
             )
         } else {
             t.tr(
@@ -2596,7 +2582,7 @@ fn catalog_server_entry(
     }
 }
 
-fn catalog_skill_entry(skill: &LiveCatalogSkill, t: Theme) -> LiveEntryItem {
+fn catalog_skill_entry(skill: &LiveCatalogSkill, installed: bool, t: Theme) -> LiveEntryItem {
     let verified = skill.official || skill.trust == "verified" || skill.trust == "official";
     LiveEntryItem {
         id: format!("skill-{}", skill.id),
@@ -2610,7 +2596,7 @@ fn catalog_skill_entry(skill: &LiveCatalogSkill, t: Theme) -> LiveEntryItem {
         handle: None,
         updated: String::new(),
         verified,
-        installed: false,
+        installed,
         installs: None,
         use_group: classify_skill_use_group(
             skill.category.as_deref(),
@@ -2760,19 +2746,17 @@ fn render_live_loading_cards(cols: usize, t: Theme) -> Div {
 
 fn render_workflows_entry_slot(
     button_id: &'static str,
-    plugin_workflows: usize,
+    workflows: usize,
     t: Theme,
     cx: &mut gpui::Context<Workbench>,
 ) -> Div {
     let title = t.tr("Workflow library", "工作流库");
-    let desc = if plugin_workflows > 0 {
+    let desc = if workflows > 0 {
         if t.zh {
-            format!(
-                "已安装插件提供 {plugin_workflows} 个工作流，打开工作流库查看本机与插件工作流、编辑 YAML 或启动多步骤任务。"
-            )
+            format!("已安装 {workflows} 个工作流。打开工作流库编辑 YAML 或启动多步骤任务。")
         } else {
             format!(
-                "Installed plugins provide {plugin_workflows} workflow(s). Open the workflow library to inspect workflows, edit YAML, or start tasks."
+                "{workflows} workflows installed. Open the library to edit YAML or start a task."
             )
         }
     } else {

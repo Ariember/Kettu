@@ -370,7 +370,9 @@ export interface CommunityDirectory {
   yours: CommunityItem[]
   /** Publishers whose name or handle starts with the words searched for, at most three. */
   authors?: MarketAuthor[]
-  /** Why the directory, or the account's own listings, could not be read. */
+  /** A failed personal query must not mark the public directory as unavailable. */
+  personalError?: boolean
+  /** Why the public directory could not be read. */
   error: string | null
 }
 

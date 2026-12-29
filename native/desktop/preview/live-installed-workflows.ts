@@ -2,7 +2,7 @@
 // downloads the revised file but can never approve or start the workflow.
 import { createHash, randomBytes } from 'node:crypto'
 import { redactLogText } from '@shared/log/process-log'
-import { VERSION } from '@shared/market-publish'
+import { LISTING_ID, VERSION } from '@shared/market-publish'
 import {
   communityUpdateVersion,
   type MarketplaceUpdateSummaryInput,
@@ -100,6 +100,9 @@ export class InstalledWorkflows {
         }
         return {
           id: item.id,
+          // Match catalog cards without exposing the source listing in settings snapshots.
+          listingKey:
+            listing && LISTING_ID.test(listing.listingId) ? digest(listing.listingId) : null,
           key,
           title: title || item.id,
           on: item.enabled !== false,

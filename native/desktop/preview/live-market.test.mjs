@@ -42,6 +42,7 @@ export async function verifyLiveMarket(MarketService) {
   let catalogGate = null
   let skillsGate = null
   let communityGate = null
+  let personalError = false
 
   const pluginId = 'p0123456789ab'
   const installedFromCommunityId = 'paabbccddeeff'
@@ -904,6 +905,15 @@ export async function verifyLiveMarket(MarketService) {
             return { translation: '翻译结果' }
           case 'market.community':
             if (communityGate) await communityGate.promise
+            if (personalError)
+              return {
+                signedIn: true,
+                items: [],
+                yours: [],
+                next: null,
+                personalError,
+                error: null,
+              }
             if (params?.cursor)
               return {
                 signedIn: true,
@@ -1401,6 +1411,26 @@ export async function verifyLiveMarket(MarketService) {
   )
   failAll = false
 
+  // Account changes invalidate pending pages even if a previous request has not settled.
+  communityGate = deferred()
+  await service.handle(0, 741, { action: 'discover', source: 'community', mode: 'refresh' })
+  service.receive({ type: 'market.publishedChanged' })
+  communityGate.resolve()
+  communityGate = null
+  await flushMicrotasks()
+  const reset = await service.handle(0, 742, { action: 'overview' })
+  assert.equal(reset.remote.community, 'idle')
+  assert.equal(reset.community.items.length, 0)
+  assert.equal(reset.signedIn, false)
+  personalError = true
+  await service.handle(0, 743, { action: 'discover', source: 'community', mode: 'cached' })
+  await flushMicrotasks()
+  const partial = await service.handle(0, 744, { action: 'overview' })
+  assert.equal(partial.remote.community, 'ready')
+  assert.equal(partial.community.hasError, false)
+  assert.equal(partial.community.personalError, true)
+  personalError = false
+
   // 6. Cloud-off skips market.community and gates community detail.
   cloudEnabled = false
   calls.length = 0
@@ -1422,6 +1452,18 @@ export async function verifyLiveMarket(MarketService) {
     { name: 'PreviewError', code: 'operation_restricted' },
   )
   cloudEnabled = true
+
+  const reopened = await service.handle(0, 745, {
+    action: 'discover',
+    source: 'community',
+    mode: 'cached',
+  })
+  assert.equal(reopened.started, true)
+  await flushMicrotasks()
+  const recovered = await service.handle(0, 746, { action: 'overview' })
+  assert.equal(recovered.remote.community, 'ready')
+  assert.equal(recovered.community.personalError, false)
+  assert.equal(recovered.community.items.length, 1)
 
   // 7. Search skips market.search when scoped to workflows.
   calls.length = 0

@@ -921,7 +921,7 @@ export class ExtensionTools {
       communityKinds.map((ck) =>
         this.deps
           .searchCommunity({ ...(query ? { q: query } : {}), ...(ck ? { kind: ck } : {}) })
-          .catch((error: unknown) => ({
+          .catch((error: unknown): CommunityDirectory => ({
             signedIn: false,
             items: [] as CommunityItem[],
             next: null,
@@ -934,6 +934,9 @@ export class ExtensionTools {
     for (const dir of communityResults) {
       if (dir.error) {
         notes.push(`Kettu Marketplace directory unavailable: ${dir.error}`)
+      }
+      if (dir.personalError && (source === undefined || source === 'mine')) {
+        notes.push('Could not load your private Marketplace listings.')
       }
       const pool: CommunityItem[] = source === 'mine' ? dir.yours : [...dir.yours, ...dir.items]
       for (const entry of pool) {

@@ -57,6 +57,134 @@ fn workflow_request(requests: &WorkflowRequests, action: &str) -> (u32, Value) {
     request
 }
 
+fn receive_workflow_list(h: &mut Harness, requests: &WorkflowRequests) {
+    let (token, _) = workflow_request(requests, "list");
+    h.update(|app, window, cx| {
+        app.receive_workflows(0, token, Ok(json!({
+            "action":"list","workflows":[{
+                "id":"wf-a","name":"Alpha","source":"user","approval":"approved","usable":true,
+                "stepCount":1,"steps":[{"id":"s","name":"Build","mode":"auto","by":"agent","handIn":"code"}]
+            }]
+        })), window, cx);
+    });
+    h.draw();
+}
+
+#[test]
+fn live_workflow_gallery_retries_failed_loads_and_refreshes_after_install() {
+    let (mut h, requests) = workflow_draft();
+    let (token, _) = workflow_request(&requests, "list");
+    h.update(|app, window, cx| {
+        app.receive_workflows(0, token, Err("timeout".into()), window, cx);
+    });
+    h.draw();
+    let retry = bounds("wf-err-retry").unwrap().center();
+    h.window.simulate_mouse_move(retry);
+    h.window.simulate_click(retry, MouseButton::Left);
+    h.draw();
+    let (retry_token, _) = workflow_request(&requests, "list");
+    h.update(|app, window, cx| {
+        app.receive_workflows(
+            0,
+            retry_token,
+            Ok(json!({"action":"list","workflows":[]})),
+            window,
+            cx,
+        );
+    });
+    h.draw();
+    assert!(bounds("wf-err-retry").is_err());
+    assert!(bounds("composer-workflow-first").is_err());
+    h.update(|app, window, cx| {
+        app.receive_workflows(0, 0, Ok(json!({"event":"changed"})), window, cx);
+    });
+    receive_workflow_list(&mut h, &requests);
+    assert!(bounds("composer-workflow-first").is_ok());
+    h.read(|app, cx| assert_eq!(app.composer.value(cx), "Draft"));
+}
+
+#[test]
+fn workflow_mode_without_a_project_opens_the_picker_and_keeps_the_draft() {
+    let mut h = Harness::new(true, false, 720., 660., vec![]);
+    h.update(|app, window, cx| {
+        app.sessions.push(Session::new(
+            "fixture".into(),
+            "Review",
+            "CodexMark",
+            vec![Message::User("Review".into())],
+        ));
+        app.composer.set_value("Draft".into(), window, cx);
+        app.composer.focus(window, cx);
+        cx.notify();
+    });
+    h.draw();
+    let trigger = bounds("composer-mode-workflow").unwrap().center();
+    h.window.simulate_mouse_move(trigger);
+    h.window.simulate_click(trigger, MouseButton::Left);
+    h.draw();
+    h.read(|app, _| assert_eq!(app.composer.open_menu, Some(ComposerMenu::Project)));
+    h.window.simulate_input("fixture");
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    h.read(|app, cx| {
+        assert_eq!(app.sessions[0].project, "fixture");
+        assert!(app.is_workflow_text_only(0));
+        assert_eq!(app.composer.value(cx), "Draft");
+    });
+}
+
+#[test]
+fn live_workflow_mode_on_an_existing_chat_keeps_the_draft_and_starts_from_that_session() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let requests = super::composer::connect_session_fixture(&mut h);
+        h.update(|app, window, cx| {
+            app.settings.send_with_enter = true;
+            app.settings.usage_composer_pills[0] = true;
+            app.sessions[0].context_percent = Some(86);
+            app.sessions[0].project = "/one".into();
+            app.sessions[0].live.agent_id = "codex".into();
+            app.composer.set_value("Draft".into(), window, cx);
+            app.composer.focus(window, cx);
+            cx.notify();
+        });
+        h.draw();
+        let track = bounds("composer-mode-track").unwrap();
+        assert!(bounds("composer-context").unwrap().right() <= track.left());
+        assert!(track.right() <= px(width));
+        for button in [
+            "composer-mode-workflow",
+            "composer-mode-chat",
+            "composer-mode-workflow",
+        ] {
+            let trigger = bounds(button).unwrap().center();
+            h.window.simulate_mouse_move(trigger);
+            h.window.simulate_click(trigger, MouseButton::Left);
+            h.draw();
+            h.read(|app, cx| {
+                assert_eq!(
+                    app.is_workflow_text_only(0),
+                    button == "composer-mode-workflow"
+                );
+                assert_eq!(app.composer.value(cx), "Draft");
+            });
+        }
+        receive_workflow_list(&mut h, &requests);
+        let card = bounds("composer-workflow-first").unwrap().center();
+        h.window.simulate_mouse_move(card);
+        h.window.simulate_click(card, MouseButton::Left);
+        h.draw();
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        let (_, start) = workflow_request(&requests, "start");
+        assert_eq!(start["workflowId"], "wf-a");
+        assert_eq!(start["projectPath"], "/one");
+        assert_eq!(start["from"]["sessionId"], "files");
+        assert_eq!(start["text"], "Draft");
+    }
+}
+
 #[test]
 fn live_workflow_enter_plans_once_and_a_new_project_starts_without_previous_yaml() {
     let (mut h, requests) = workflow_draft();
@@ -90,16 +218,7 @@ fn live_workflow_enter_plans_once_and_a_new_project_starts_without_previous_yaml
 #[test]
 fn live_workflow_start_keeps_the_draft_on_failure_and_never_clears_new_input() {
     let (mut h, requests) = workflow_draft();
-    let (token, _) = workflow_request(&requests, "list");
-    h.update(|app, window, cx| {
-        app.receive_workflows(0, token, Ok(json!({
-            "action":"list","workflows":[{
-                "id":"wf-a","name":"Alpha","source":"user","approval":"approved","usable":true,
-                "stepCount":1,"steps":[{"id":"s","name":"Build","mode":"auto","by":"agent","handIn":"code"}]
-            }]
-        })), window, cx);
-    });
-    h.draw();
+    receive_workflow_list(&mut h, &requests);
     let card = bounds("composer-workflow-first").unwrap().center();
     h.window.simulate_mouse_move(card);
     h.window.simulate_click(card, MouseButton::Left);
@@ -110,6 +229,7 @@ fn live_workflow_start_keeps_the_draft_on_failure_and_never_clears_new_input() {
     h.draw();
     let (token, start) = workflow_request(&requests, "start");
     assert_eq!(start["workflowId"], "wf-a");
+    assert!(start.get("from").is_none());
     assert_eq!(start["text"], "Draft");
     h.update(|app, window, cx| {
         assert_eq!(app.composer.value(cx), "Draft");

@@ -206,7 +206,9 @@ fn file_drop_targets_only_the_hovered_split_even_before_the_next_frame() {
     h.read(|app, _| assert_eq!(app.draft_attachment_names(0), ["report.txt", "report.txt"]));
 }
 
-fn connect_session_fixture(h: &mut Harness) -> async_channel::Receiver<super::host::CommandLine> {
+pub(super) fn connect_session_fixture(
+    h: &mut Harness,
+) -> async_channel::Receiver<super::host::CommandLine> {
     let (mut fixture, requests) = super::host::Host::fixture();
     fixture.ready = true;
     h.update(|app, window, cx| {

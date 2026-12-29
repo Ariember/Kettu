@@ -190,6 +190,7 @@ impl State {
         );
         base.next = page.next;
         base.total = page.total.or(base.total);
+        base.personal_error |= page.personal_error;
         base.has_error = page.has_error;
         base.signed_in = page.signed_in;
         if !page.yours.is_empty() {
@@ -372,13 +373,25 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn directory_data<'a>(
+        &'a self,
+        overview: &'a MarketOverview,
+    ) -> Option<&'a LiveCommunityData> {
+        let state = &self.live_market.directory;
+        if state.scope.as_ref().is_none_or(Scope::uses_overview) {
+            Some(&overview.community)
+        } else {
+            state.page.as_ref()
+        }
+    }
+
     pub(crate) fn directory_status(&self, overview: &MarketOverview) -> RemoteSourceState {
         let state = &self.live_market.directory;
         if state.scope.as_ref().is_none_or(Scope::uses_overview) {
             return overview.remote.community;
         }
         match &state.page {
-            Some(page) if page.has_error => RemoteSourceState::Error,
+            Some(page) if page.has_error && page.items.is_empty() => RemoteSourceState::Error,
             Some(_) => RemoteSourceState::Ready,
             None if state.error.is_some() => RemoteSourceState::Error,
             None => RemoteSourceState::Loading,

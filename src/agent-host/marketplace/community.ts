@@ -510,21 +510,15 @@ export class MarketCommunityService {
     ])
     const pageFailure = page.status === 'rejected' ? (page.reason as unknown) : null
     const mineFailure = mine.status === 'rejected' ? (mine.reason as unknown) : null
-    // Fall back to signed-out state if the service reports `signed_out`.
-    if (
+    const signedOut =
       (pageFailure instanceof MarketCallError && pageFailure.failure.code === 'signed_out') ||
-      (signedIn &&
-        mineFailure instanceof MarketCallError &&
-        mineFailure.failure.code === 'signed_out')
-    ) {
-      return { signedIn: false, items: [], next: null, yours: [], error: null }
-    }
+      (mineFailure instanceof MarketCallError && mineFailure.failure.code === 'signed_out')
     // Services that have not added one of these kinds yet answer 400; show the empty state.
     const unsupportedOptionalKind =
       (query.kind === 'theme' || query.kind === 'avatar-pack' || query.kind === 'card') &&
       pageFailure instanceof MarketCallError &&
       (pageFailure.failure.status === 400 || pageFailure.failure.code === 'invalid')
-    const reason = unsupportedOptionalKind ? mineFailure : (pageFailure ?? mineFailure)
+    const reason = unsupportedOptionalKind ? null : pageFailure
     const items =
       page.status === 'fulfilled'
         ? await this.withIcons(
@@ -534,7 +528,7 @@ export class MarketCommunityService {
           )
         : []
     const yours =
-      mine.status === 'fulfilled' && mine.value
+      !signedOut && mine.status === 'fulfilled' && mine.value
         ? await this.withIcons(
             mine.value.listings
               .filter(
@@ -557,7 +551,8 @@ export class MarketCommunityService {
         ? page.value.total
         : null
     const result: CommunityDirectory = {
-      signedIn,
+      signedIn: signedIn && !signedOut,
+      ...(mineFailure && !signedOut ? { personalError: true } : {}),
       items,
       next: page.status === 'fulfilled' ? page.value.next : null,
       ...(total !== null ? { total } : {}),
@@ -565,7 +560,7 @@ export class MarketCommunityService {
       ...(page.status === 'fulfilled' && page.value.authors ? { authors: page.value.authors } : {}),
       error: reason ? (reason as Error).message : null,
     }
-    if (!reason) {
+    if (!reason && !mineFailure) {
       this.directories.delete(key)
       this.directories.set(key, { at: this.now(), result })
       if (this.directories.size > DIRECTORIES) {
@@ -1068,9 +1063,10 @@ export class MarketCommunityService {
           )
           if (failed) return
           const data = Buffer.from(answer.data, 'base64')
-          if (!matches(file, data, answer.sha256)) {
+          if (!(await matches(file, data, answer.sha256))) {
             throw refuse(t('marketCommunity.mismatch', { path: file.path }))
           }
+          if (failed) return
           files[at] = { path: file.path, data }
           done += 1
           report(done === total)

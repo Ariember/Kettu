@@ -376,6 +376,7 @@ impl SessionComposerState {
     ) -> Option<&'a str> {
         if !enabled
             || !input_empty
+            || self.launch_mode == LaunchMode::Workflow
             || !self.attachments.is_empty()
             || !self.quotes.is_empty()
             || self.selecting.is_some()
@@ -940,6 +941,7 @@ pub(crate) struct Composer {
     wf_search: Entity<InputState>,
     project_search: Entity<InputState>,
     project_search_reset: bool,
+    project_for_workflow: bool,
     project_highlight: Option<String>,
     pinned_project_scroll: gpui::UniformListScrollHandle,
     project_scroll: gpui::UniformListScrollHandle,
@@ -1084,6 +1086,7 @@ impl Composer {
             wf_search,
             project_search,
             project_search_reset: false,
+            project_for_workflow: false,
             project_highlight: None,
             pinned_project_scroll: gpui::UniformListScrollHandle::new(),
             project_scroll: gpui::UniformListScrollHandle::new(),
@@ -1556,9 +1559,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let workflow = std::mem::take(&mut self.composer.project_for_workflow)
+            && chosen.as_deref().is_some_and(|key| !key.trim().is_empty());
         self.composer.open_menu = None;
         if self.live.is_some() {
             self.select_live_project(chosen.unwrap_or_default(), window, cx);
+            if workflow {
+                self.select_workflow_mode(cx);
+            }
             return;
         }
         let chosen = chosen.filter(|p| !p.trim().is_empty());
@@ -1572,6 +1580,9 @@ impl Workbench {
                     session.project.clear();
                     self.composer.drafts.current.launch_mode = LaunchMode::Chat;
                 }
+            }
+            if workflow {
+                self.select_workflow_mode(cx);
             }
             self.composer.focus(window, cx);
             cx.notify();
@@ -1704,6 +1715,7 @@ impl Workbench {
         }
         if self.composer.open_menu == Some(ComposerMenu::Project) {
             self.composer.project_search_reset = true;
+            self.composer.project_for_workflow = false;
         }
         if self.composer.open_menu == Some(ComposerMenu::Worktree) {
             self.composer.worktree.reset_for_open();
@@ -2249,12 +2261,22 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn is_workflow_text_only(&self, index: usize) -> bool {
+    fn offers_workflow_mode(&self, index: usize) -> bool {
         let Some(session) = self.sessions.get(index) else {
             return false;
         };
-        session.is_draft()
-            && !session.project.is_empty()
+        self.settings.workflow.enabled
+            && (session.is_draft()
+                || (!session.project.is_empty()
+                    && session.session_available()
+                    && (self.live.is_none() || session.live.session_key().is_some())
+                    && session.live.source.listed()
+                    && !self.session_is_swarm_worker(index)))
+    }
+
+    pub(crate) fn is_workflow_text_only(&self, index: usize) -> bool {
+        self.offers_workflow_mode(index)
+            && !self.sessions[index].project.is_empty()
             && self
                 .composer
                 .drafts
@@ -2894,8 +2916,7 @@ impl Workbench {
         if self.composer.is_composing(cx) || self.flush_returned_draft(self.active, window, cx) {
             return;
         }
-        if self.is_new_session() && self.composer.drafts.current.launch_mode == LaunchMode::Workflow
-        {
+        if self.is_workflow_text_only(self.active) {
             self.submit_workflow(window, cx);
             return;
         }
@@ -4479,6 +4500,42 @@ impl Workbench {
         )
     }
 
+    fn render_mode_track(
+        &self,
+        index: usize,
+        launch_mode: Option<LaunchMode>,
+        show_labels: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let fill = GlideFill::default();
+        test_target(row(), "composer-mode-track")
+            .id(("composer-mode-track", index))
+            .relative()
+            .h(px(26. * t.ui_scale()))
+            .p(px(2.))
+            .gap(px(2.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(t.c("segment-track"))
+            .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
+                0.85
+            } else {
+                0.65
+            })))
+            .child(fill.layer(Fill::Segment(t.c("segment-thumb-border")), t))
+            .children([LaunchMode::Chat, LaunchMode::Workflow].map(|mode| {
+                self.render_mode_segment(
+                    index == self.active,
+                    launch_mode,
+                    mode,
+                    show_labels,
+                    &fill,
+                    cx,
+                )
+            }))
+    }
+
     fn render_mode_segment(
         &self,
         focused: bool,
@@ -4533,11 +4590,10 @@ impl Workbench {
             .aria_selected(active)
             .aria_label(label)
             .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
-            .when(!requires_project, |d| d.cursor_pointer())
-            .when(requires_project, |d| d.opacity(0.45))
             .when(active, |d| d.child(fill.target()))
-            .when(focused && !requires_project, |d| {
-                d.focusable()
+            .when(focused, |d| {
+                d.cursor_pointer()
+                    .focusable()
                     .tab_stop(true)
                     .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                     .when(!active, |d| d.hover(|s| s.bg(t.c("composer-hover-fill"))))
@@ -4752,7 +4808,10 @@ impl Workbench {
         } else {
             (draft.is_empty(), !draft.trim().is_empty())
         };
-        let mentioned = self.leading_mentioned_bot(index, draft);
+        let in_workflow = self.is_workflow_text_only(index);
+        let mentioned = (!in_workflow)
+            .then(|| self.leading_mentioned_bot(index, draft))
+            .flatten();
         let bot_handoff_banner = self.render_bot_handoff_banner(
             index,
             focused,
@@ -4795,7 +4854,6 @@ impl Workbench {
         let waiting = session.waiting;
         let project = session.project.as_str();
         let has_project = !project.is_empty();
-        let in_workflow = self.is_workflow_text_only(index);
         let has_content = has_text || !state.attachments.is_empty() || !state.quotes.is_empty();
         if self.settings.prompt_cache_notices
             && has_content
@@ -4848,12 +4906,10 @@ impl Workbench {
                 "说一句就恢复，接着干…",
             )
             .into()
+        } else if in_workflow {
+            self.workflow_placeholder(index)
         } else if is_new {
-            if in_workflow {
-                self.workflow_placeholder(index)
-            } else {
-                t.tr("Describe a task…", "描述一个任务…").into()
-            }
+            t.tr("Describe a task…", "描述一个任务…").into()
         } else if waiting
             && self
                 .host
@@ -5114,12 +5170,13 @@ impl Workbench {
             }
         }
 
-        let send_slot = if in_workflow {
+        let send_slot = if in_workflow && (!running || has_content) {
             self.render_workflow_send_slot(
                 width,
                 index,
                 (has_text || !state.quotes.is_empty())
                     && state.attachments.is_empty()
+                    && !running
                     && !waiting
                     && !composing,
                 cx,
@@ -5309,6 +5366,8 @@ impl Workbench {
             .px(px(SIDE_PADDING))
             .justify_between()
             .gap(px(tray::GROUP_GAP));
+        let show_modes = self.offers_workflow_mode(index) && bot_handoff_label.is_none();
+        let launch_mode = has_project.then_some(state.launch_mode);
         let bottom_tray = if is_new {
             let project_text = if has_project {
                 self.live
@@ -5327,9 +5386,6 @@ impl Workbench {
             let viewport = window.viewport_size();
             let worktree_chip = self.render_worktree_tray_chip(index, focused, width, viewport, cx);
             let fold = start_tray(width, self.is_remote_workspace(), worktree_chip.is_some());
-            let show_mode_labels = fold.show_mode_labels;
-            let mode_fill = GlideFill::default();
-            let launch_mode = has_project.then_some(state.launch_mode);
 
             tray_row
                 .child(
@@ -5408,48 +5464,14 @@ impl Workbench {
                         )
                         .children(worktree_chip),
                 )
-                .when(
-                    self.settings.workflow.enabled && bot_handoff_label.is_none(),
-                    |d| {
-                        d.child(
-                            test_target(row(), "composer-mode-track")
-                                .id(("composer-mode-track", index))
-                                .relative()
-                                .h(px(26. * t.ui_scale()))
-                                .p(px(2.))
-                                .gap(px(2.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(t.c("segment-track"))
-                                .shadow(inset_ring(
-                                    t.c("segment-track-border").opacity(if t.dark {
-                                        0.85
-                                    } else {
-                                        0.65
-                                    }),
-                                ))
-                                .child(
-                                    mode_fill.layer(Fill::Segment(t.c("segment-thumb-border")), t),
-                                )
-                                .child(self.render_mode_segment(
-                                    focused,
-                                    launch_mode,
-                                    LaunchMode::Chat,
-                                    show_mode_labels,
-                                    &mode_fill,
-                                    cx,
-                                ))
-                                .child(self.render_mode_segment(
-                                    focused,
-                                    launch_mode,
-                                    LaunchMode::Workflow,
-                                    show_mode_labels,
-                                    &mode_fill,
-                                    cx,
-                                )),
-                        )
-                    },
-                )
+                .when(show_modes, |tray| {
+                    tray.child(self.render_mode_track(
+                        index,
+                        launch_mode,
+                        fold.show_mode_labels,
+                        cx,
+                    ))
+                })
         } else {
             let shown_project = if has_project {
                 self.live
@@ -5479,7 +5501,20 @@ impl Workbench {
             let counts = (has_project && session.worktree.is_none())
                 .then(|| self.branch_counts(index))
                 .flatten();
-            let plugin_items = self.render_statusbar_plugin_items(focused, width, window, cx);
+            let show_mode_labels = width >= 514. * scale;
+            // Account for the track, both icons and the segment padding before folding meters.
+            let mode_width = if !show_modes {
+                0.
+            } else if show_mode_labels {
+                tray::GROUP_GAP
+                    + 83.
+                    + measure(t.tr("Chat", "对话"))
+                    + measure(t.tr("Workflow", "工作流"))
+            } else {
+                tray::GROUP_GAP + 65.
+            };
+            let tray_width = (width - mode_width).max(0.);
+            let plugin_items = self.render_statusbar_plugin_items(focused, tray_width, window, cx);
             let fold = tray::Profile {
                 host: if self.is_remote_workspace() {
                     tray::LABEL_GAP + measure(&self.current_computer_label()).min(120.)
@@ -5503,7 +5538,7 @@ impl Workbench {
                     .map(|meter| meter.widths(&self.composer.usage, t, measure))
                     .unwrap_or_default(),
             }
-            .fit(width);
+            .fit(tray_width);
 
             tray_row
                 .child(
@@ -5662,6 +5697,9 @@ impl Workbench {
                         window.viewport_size().height.as_f32(),
                         cx,
                     ))
+                })
+                .when(show_modes, |tray| {
+                    tray.child(self.render_mode_track(index, launch_mode, show_mode_labels, cx))
                 })
         };
 
@@ -6545,6 +6583,10 @@ mod tests {
             d.suggested_reply(s, theme(false), true, true, true)
                 .is_some()
         };
+        assert!(visible(&session, &state));
+        state.launch_mode = LaunchMode::Workflow;
+        assert!(!visible(&session, &state));
+        state.launch_mode = LaunchMode::Chat;
         assert!(visible(&session, &state));
         assert_eq!(
             state.suggested_reply(&session, theme(false), true, false, true),

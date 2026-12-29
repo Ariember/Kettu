@@ -1843,36 +1843,7 @@ impl Workbench {
             first_shelf = false;
         }
 
-        // 4. Plugins (native + Kettu plugins)
-        let native_rows = self.render_live_native_plugin_rows(cx);
-        let plugins_total = native_rows.len() + overview.plugins.installed.len();
-        if plugins_total > 0 {
-            has_user_things = true;
-            let has_native = !native_rows.is_empty();
-            let list = installed_row_list(t).children(native_rows).children(
-                overview
-                    .plugins
-                    .installed
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, plugin)| {
-                        self.render_live_market_plugin_row(plugin, has_native || idx > 0, cx)
-                    }),
-            );
-            stack = stack.child(
-                installed_shelf(
-                    t.tr("Plugins", "插件"),
-                    Some(SharedString::from(plugins_total.to_string())),
-                    None,
-                    first_shelf,
-                    t,
-                )
-                .child(list),
-            );
-            first_shelf = false;
-        }
-
-        // 5. Appearance (only shown in All when user installed themes or avatar packs exist)
+        // 4. Appearance (only shown in All when user installed themes or avatar packs exist)
         if looks_count > 0 {
             has_user_things = true;
             stack = stack.child(
@@ -1912,19 +1883,6 @@ impl Workbench {
                 cx,
             ));
             first_shelf = false;
-        }
-
-        // Read trouble banners
-        if overview.plugins.has_error {
-            stack = stack.child(self.render_live_market_notice(
-                t.tr("Some things couldn't be read", "有些内容没读到"),
-                t.tr(
-                    "Could not read installed plugins on this host.",
-                    "无法读取宿主机插件列表。",
-                ),
-                Some(("live-inst-retry-plugins", t.tr("Try again", "重试"), false)),
-                cx,
-            ));
         }
 
         // Found elsewhere shelf
@@ -2697,7 +2655,7 @@ impl Workbench {
         let t = self.theme;
         let scale = t.ui_scale();
         let show_skills = matches!(only, None | Some(InstalledFilter::Skills));
-        let show_plugins = matches!(only, None | Some(InstalledFilter::Plugins));
+        let show_plugins = only == Some(InstalledFilter::Plugins);
 
         let skills = if show_skills {
             overview.skills.own.as_slice()
@@ -2904,7 +2862,7 @@ impl Workbench {
             .catalog
             .market_items
             .iter()
-            .filter(|it| it.installed)
+            .filter(|it| it.installed && it.kind != MarketKind::Plugin)
             .collect();
 
         let mcp_cnt = installed
@@ -3011,7 +2969,6 @@ impl Workbench {
                     (MarketKind::Mcp, t.tr("MCP servers", "MCP 服务器")),
                     (MarketKind::Skill, t.tr("Skills", "技能")),
                     (MarketKind::Workflow, t.tr("Workflows", "工作流")),
-                    (MarketKind::Plugin, t.tr("Plugins", "插件")),
                 ] {
                     let list: Vec<&MarketItem> = installed
                         .iter()

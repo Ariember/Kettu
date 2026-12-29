@@ -2987,7 +2987,10 @@ impl Workbench {
         match (kind, result) {
             (PendingKind::Overview, Ok(val)) => {
                 match serde_json::from_value::<WirePublishOverview>(val.clone()) {
-                    Ok(overview) => {
+                    Ok(mut overview) => {
+                        overview.local_candidates.retain(|item| {
+                            !matches!(item.kind.as_str(), "agent-plugin" | "plugin")
+                        });
                         let signed_out = !overview.cloud_enabled || overview.account.is_none();
                         self.live_market.publish.overview = Some(overview);
                         self.live_market.publish.overview_error = None;

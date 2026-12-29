@@ -264,13 +264,15 @@ export async function verifyUnifiedWizardSmoke({
   })
 
   const workflowsDir = path.join(profileDir, 'workflows')
-  const workflowLibrary = new WorkflowLibrary({
-    dir: workflowsDir,
-    file: workflowsFile(profileDir, () => {}),
-    knownTools: () => ({ mcp: new Set(), skills: new Set() }),
-    log: () => {},
-    fetch: mockGithubFetch,
-  })
+  const openWorkflowLibrary = () =>
+    new WorkflowLibrary({
+      dir: workflowsDir,
+      file: workflowsFile(profileDir, () => {}),
+      knownTools: () => ({ mcp: new Set(), skills: new Set() }),
+      log: () => {},
+      fetch: mockGithubFetch,
+    })
+  const workflowLibrary = openWorkflowLibrary()
   await workflowLibrary.load()
 
   // Mirror real AgentHost.saveSkill (host:settings-call -> LiveSettings.applyHostMarketplaceEdit).
@@ -353,7 +355,7 @@ export async function verifyUnifiedWizardSmoke({
     const marketSkills = new MarketSkills(ctx, settings)
 
     // -------------------------------------------------------------------------
-    // Only the skill, workflow and invalid plugin should be visible.
+    // GPUI filters plugins before selection. The host still inspects the entire mixed folder.
     // -------------------------------------------------------------------------
     const localInspected = await marketAdd.handle(0, 1, {
       action: 'add.inspectLocal',
@@ -361,6 +363,7 @@ export async function verifyUnifiedWizardSmoke({
     })
     assert.deepEqual(localInspected.items.map((item) => item.kind).sort(), [
       'agent-plugin',
+      'avatar-pack',
       'skill',
       'workflow',
     ])
@@ -472,6 +475,11 @@ export async function verifyUnifiedWizardSmoke({
     const reopened = new LiveSettings(profileDir, 'en')
     await reopened.load()
     const persisted = reopened.snapshot()
+    const restartedWorkflows = openWorkflowLibrary()
+    await restartedWorkflows.load()
+    const restored = await restartedWorkflows.read(wfRes.id)
+    assert.equal(restored.text, wfDisk, 'the installed workflow can be reopened after restart')
+    assert.ok((await restartedWorkflows.list()).some((entry) => entry.id === wfRes.id))
     assert.ok(
       persisted.marketplace.mcp.some((m) => m.name === 'linear'),
       'imported agent MCP server survives restart from settings.json on disk',

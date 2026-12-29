@@ -8,7 +8,10 @@ use crate::{
             BtnSize, BtnVariant, PillTone, button_base, item_tile, status_pill, toggle_switch,
         },
     },
-    market_live::{LiveBuiltinMcpTool, LiveBuiltinSkill, LiveDetailTarget, market_error_label},
+    market_live::{
+        LiveBuiltinMcpTool, LiveBuiltinSkill, LiveCommunityItem, LiveDetailTarget, MarketOverview,
+        market_error_label,
+    },
     ui::{Theme, col, icon, row},
 };
 use gpui::{
@@ -33,6 +36,8 @@ struct Skill {
 #[derive(Debug, Deserialize)]
 struct Workflow {
     id: String,
+    #[serde(rename = "listingKey")]
+    listing_key: Option<String>,
     key: Option<String>,
     title: String,
     on: bool,
@@ -74,6 +79,9 @@ impl Inventory {
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                     && !w.title.contains(char::is_control)
+                    && w.listing_key.as_deref().is_none_or(|key| {
+                        key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
                     && w.key.as_deref().is_none_or(|id| {
                         id.strip_prefix("workflow_").is_some_and(|key| {
                             key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit())
@@ -136,6 +144,58 @@ impl Workbench {
                     .count(),
             )
         })
+    }
+
+    pub(crate) fn market_skill_ids(&self) -> std::collections::HashSet<&str> {
+        self.installed_inventory()
+            .into_iter()
+            .flat_map(|i| i.skills.iter().map(|s| s.id.as_str()))
+            .collect()
+    }
+
+    pub(crate) fn market_listing_installed_id<'a>(
+        &'a self,
+        item: &'a LiveCommunityItem,
+        overview: &'a MarketOverview,
+    ) -> Option<&'a str> {
+        if let Some(id) = item.installed_id.as_deref().filter(|id| !id.is_empty()) {
+            return Some(id);
+        }
+        let matches = |id: &str| id.strip_prefix("kettu:") == Some(item.id.as_str());
+        match item.kind.as_str() {
+            "mcp-server" => overview
+                .mcp
+                .servers
+                .iter()
+                .find(|s| matches(&s.server_id))
+                .map(|s| s.server_id.as_str()),
+            "skill" => self
+                .installed_inventory()?
+                .skills
+                .iter()
+                .find(|s| matches(&s.id))
+                .map(|s| s.id.as_str()),
+            "workflow" => {
+                use sha2::{Digest, Sha256};
+                let inventory = self.installed_inventory()?;
+                let listing_key = format!("{:x}", Sha256::digest(item.id.as_bytes()));
+                inventory
+                    .workflows
+                    .iter()
+                    .find(|w| w.listing_key.as_ref() == Some(&listing_key))
+                    .map(|w| w.id.as_str())
+            }
+            "plugin" | "agent-plugin" => {
+                let origin = format!("@{}/{}", item.handle, item.slug);
+                overview
+                    .plugins
+                    .installed
+                    .iter()
+                    .find(|p| p.origin.as_deref() == Some(&origin))
+                    .map(|p| p.id.as_str())
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn installed_skill_count(&self) -> usize {

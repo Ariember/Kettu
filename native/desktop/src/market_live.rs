@@ -251,6 +251,8 @@ pub(crate) struct LiveCommunityData {
     #[serde(default)]
     pub(crate) has_error: bool,
     #[serde(default)]
+    pub(crate) personal_error: bool,
+    #[serde(default)]
     pub(crate) featured: Vec<LiveCommunityItem>,
     #[serde(default)]
     pub(crate) featured_error: bool,
@@ -1393,6 +1395,34 @@ impl State {
         self.installed_filter.unwrap_or(InstalledFilter::All)
     }
 
+    fn invalidate_community(&mut self) {
+        self.directory.clear_page();
+        self.discover_pending = None;
+        self.discover_requested = false;
+        self.search_pending = None;
+        self.search_result = None;
+        self.last_searched_query.clear();
+        if let Some(ov) = &mut self.overview {
+            ov.community = LiveCommunityData::default();
+            ov.signed_in = false;
+            ov.remote.community = RemoteSourceState::Idle;
+        }
+    }
+
+    pub(crate) fn retry_failed_directory_on_open(&mut self) {
+        if self
+            .overview
+            .as_ref()
+            .is_some_and(|ov| ov.remote.community == RemoteSourceState::Error)
+        {
+            self.discover_requested = false;
+            self.directory.clear_page();
+        } else if self.directory.error.is_some() {
+            // A filtered page can fail while the discovery overview stays ready.
+            self.directory.refresh();
+        }
+    }
+
     pub(crate) fn invalidate_installed(&mut self) {
         // An overview started before an external sync cannot describe the new selection.
         self.overview_pending = None;
@@ -1750,6 +1780,11 @@ impl State {
                     return ReceiveOutcome::Updated;
                 }
                 PushEvent::Changed { scope } => {
+                    if scope == "community" {
+                        self.invalidate_community();
+                        self.invalidate_installed();
+                        return ReceiveOutcome::LocalDirty;
+                    }
                     if scope == "plugins" {
                         self.channels = channels::State::default();
                     }
@@ -1808,6 +1843,13 @@ impl State {
             return match result {
                 Ok(val) => match serde_json::from_value::<MarketOverview>(val) {
                     Ok(ov) => {
+                        if self
+                            .overview
+                            .as_ref()
+                            .is_some_and(|old| old.cloud_enabled != ov.cloud_enabled)
+                        {
+                            self.invalidate_community();
+                        }
                         self.overview = Some(ov);
                         self.overview_error = None;
                         self.local_dirty = false;
@@ -4031,6 +4073,54 @@ mod tests {
             }
         ));
         assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 1);
+    }
+
+    #[test]
+    fn market_changes_discard_old_directory_state_and_restart_discovery() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        let mut overview = sample_overview_json();
+        overview["remote"]["community"] = json!("error");
+        overview["signedIn"] = json!(true);
+        state.overview_pending = Some(PendingSlot { id: 0, token: 1 });
+        state.apply_response(0, 1, 0, Ok(overview.clone()));
+        state.discover_requested = true;
+        state.retry_failed_directory_on_open();
+        assert!(!state.discover_requested);
+
+        state.discover_requested = true;
+        state.overview.as_mut().unwrap().remote.community = RemoteSourceState::Ready;
+        state.directory.error = Some("request_failed".into());
+        state.retry_failed_directory_on_open();
+        assert!(state.directory.error.is_none());
+        assert!(state.discover_requested);
+
+        state.overview_pending = Some(PendingSlot { id: 0, token: 2 });
+        let changed = json!({"event": "changed", "scope": "community"});
+        assert!(matches!(
+            state.apply_response(0, 0, 0, Ok(changed)),
+            ReceiveOutcome::LocalDirty
+        ));
+        assert!(matches!(
+            state.apply_response(0, 2, 0, Ok(overview.clone())),
+            ReceiveOutcome::Ignored
+        ));
+        assert!(!state.discover_requested);
+        let ov = state.overview.as_ref().unwrap();
+        assert!(!ov.signed_in);
+        assert_eq!(ov.remote.community, RemoteSourceState::Idle);
+
+        for (token, enabled) in [(3, false), (4, true)] {
+            state.discover_requested = true;
+            state.overview_pending = Some(PendingSlot { id: 0, token });
+            overview["cloudEnabled"] = json!(enabled);
+            assert!(matches!(
+                state.apply_response(0, token, 0, Ok(overview.clone())),
+                ReceiveOutcome::OverviewLoaded {
+                    start_discover: true
+                }
+            ));
+        }
     }
 
     #[test]

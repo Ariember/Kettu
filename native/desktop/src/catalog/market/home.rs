@@ -121,7 +121,9 @@ pub(super) fn kind_cards(
     cx: &mut gpui::Context<Workbench>,
 ) -> Div {
     let scale = t.ui_scale();
-    let columns = if width >= 2. * 226. * scale + CARD_GAP {
+    let columns = if width >= 3. * 226. * scale + 2. * CARD_GAP {
+        3
+    } else if width >= 2. * 226. * scale + CARD_GAP {
         2
     } else {
         1

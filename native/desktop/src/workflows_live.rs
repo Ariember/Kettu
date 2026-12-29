@@ -864,6 +864,7 @@ struct CommunityPending {
 pub(crate) struct ComposerPendingStart {
     pub(crate) workflow_id: String,
     pub(crate) project_path: String,
+    pub(crate) from_session_id: Option<String>,
     pub(crate) agent_id: String,
     pub(crate) text: String,
 }
@@ -3175,8 +3176,12 @@ impl Workbench {
         if fx.validate_editor_yaml && self.active == id {
             self.validate_live_workflow_draft(cx);
         }
+        if fx.reload_list && !self.is_remote_workspace() {
+            self.live_settings.system.extensions.invalidate();
+        }
         if fx.reload_list
             && (self.live_workflows.pending_install_refresh
+                || (self.page == Page::Chat && self.is_workflow_text_only(active))
                 || (self.page == Page::Marketplace && self.live_workflows.visible))
         {
             self.ensure_live_workflows_loaded(cx);
@@ -5397,7 +5402,7 @@ impl Workbench {
         }
     }
 
-    /// Submits a live library workflow from the New Session composer, running `tasks.checkRoles`
+    /// Submits a live library workflow from the composer, running `tasks.checkRoles`
     /// first when any agent step names a role (matching upstream `workflow-role-check.ts`).
     /// Keep the draft until a matching task start is acknowledged by the host.
     pub(crate) fn submit_workflow_from_composer(
@@ -5432,6 +5437,7 @@ impl Workbench {
         let pending = ComposerPendingStart {
             workflow_id,
             project_path,
+            from_session_id: self.live_session_id_for(self.active),
             agent_id,
             text,
         };
@@ -5463,7 +5469,7 @@ impl Workbench {
         self.start_workflow_from_composer(pending, already_seen, cx);
     }
 
-    /// Launches a live library workflow directly from the New Session composer.
+    /// Launches a live library workflow directly from the composer.
     fn start_workflow_from_composer(
         &mut self,
         pending: ComposerPendingStart,
@@ -5480,6 +5486,9 @@ impl Workbench {
         payload.insert("projectPath".into(), json!(pending.project_path));
         payload.insert("agentId".into(), json!(pending.agent_id));
         payload.insert("text".into(), json!(pending.text.trim()));
+        if let Some(session_id) = &pending.from_session_id {
+            payload.insert("from".into(), json!({ "sessionId": session_id }));
+        }
         if roles_checked {
             payload.insert("rolesChecked".into(), json!(true));
         }
@@ -6132,6 +6141,7 @@ mod tests {
                     composer: Some(ComposerPendingStart {
                         workflow_id: "build".into(),
                         project_path: "/one".into(),
+                        from_session_id: None,
                         agent_id: "codex".into(),
                         text: "Draft".into(),
                     }),

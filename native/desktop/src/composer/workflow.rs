@@ -112,10 +112,7 @@ impl Workbench {
     }
 
     pub(crate) fn select_workflow_mode(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.workflow.enabled {
-            return;
-        }
-        if !self.is_new_session() {
+        if !self.offers_workflow_mode(self.active) {
             return;
         }
         let has_project = self
@@ -128,6 +125,8 @@ impl Workbench {
                 "工作流要在项目里运行，请先选一个项目",
             );
             self.composer.open_menu = Some(ComposerMenu::Project);
+            self.composer.project_search_reset = true;
+            self.composer.project_for_workflow = true;
             self.notice(msg, cx);
             return;
         }
@@ -349,6 +348,7 @@ impl Workbench {
             && self.is_workflow_text_only(self.active)
             && !self.composer.is_composing(cx)
             && self.sessions[self.active].project == request.project_path
+            && self.live_session_id_for(self.active) == request.from_session_id
             && self.workflow_agent_id() == request.agent_id
             && matches!(self.active_workflow_selection(), Some(WorkflowSelection::Library(id)) if id == request.workflow_id)
             && self.composer.drafts.current.attachments.is_empty()
@@ -2602,6 +2602,9 @@ impl Workbench {
         compact_v: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        if let Some(error) = self.render_composer_workflow_load_error(cx) {
+            return error;
+        }
         let t = self.theme;
         let usable = self.live_workflows.usable_workflows();
         let ordered = sort_live_workflow_indices(&usable, &self.composer.wf_recent_ids);

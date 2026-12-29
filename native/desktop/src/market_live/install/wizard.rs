@@ -192,6 +192,14 @@ impl WizardState {
     }
 }
 
+fn visible_in_market(item: &WireAddInspectItem, local: bool) -> bool {
+    match item.kind.as_str() {
+        "agent-plugin" | "plugin" => false,
+        "avatar-pack" => avatar_folder(item, local).is_some(),
+        _ => true,
+    }
+}
+
 fn avatar_folder(item: &WireAddInspectItem, local: bool) -> Option<&str> {
     if !local || item.kind != "avatar-pack" || item.is_file || item.unpacked_from_short.is_some() {
         return None;
@@ -1121,9 +1129,7 @@ impl Workbench {
                                 .any(|item| item.unpacked_from_short.is_some());
                         self.live_market.install.wizard.has_unpacked_local = has_unpacked;
                         let local = resp.source_kind == "local" && !self.is_remote_workspace();
-                        resp.items.retain(|item| {
-                            item.kind != "avatar-pack" || avatar_folder(item, local).is_some()
-                        });
+                        resp.items.retain(|item| visible_in_market(item, local));
 
                         let valid_keys: Vec<String> = resp
                             .items
@@ -1339,8 +1345,8 @@ impl Workbench {
                                     .text_size(px(12.5))
                                     .text_color(t.c("shell-muted"))
                                     .child(t.tr(
-                                        "Auto-detects plugins, skills, MCP bundles (.mcpb), workflows, and local avatar packs.",
-                                        "自动识别插件、技能、MCP 工具包 (.mcpb)、工作流和本机头像包。",
+                                        "Auto-detects skills, MCP bundles (.mcpb), workflows, and local avatar packs.",
+                                        "自动识别技能、MCP 工具包 (.mcpb)、工作流和本机头像包。",
                                     )),
                             ),
                     )
@@ -1576,12 +1582,12 @@ impl Workbench {
         if let Some(ref err) = self.live_market.install.wizard.error {
             let msg = match err.as_str() {
                 "github_empty" => t.tr(
-                    "No installable plugins, skills, workflows, or MCP configs were found in this repository.",
-                    "该仓库中未检测到可安装的插件、技能、工作流或 MCP 配置。",
+                    "No installable skills, workflows, or MCP configs were found in this repository.",
+                    "该仓库中未检测到可安装的技能、工作流或 MCP 配置。",
                 ),
                 "local_empty" => t.tr(
-                    "No installable plugin, skill, .mcpb bundle, workflow, or avatar pack found at this path.",
-                    "该路径下未检测到可安装的插件、技能、.mcpb 工具包、工作流或头像包。",
+                    "No installable skill, .mcpb bundle, workflow, or avatar pack found at this path.",
+                    "该路径下未检测到可安装的技能、.mcpb 工具包、工作流或头像包。",
                 ),
                 other => market_error_label(other, t),
             };
@@ -2144,6 +2150,22 @@ mod tests {
             resp.items[1].problem.as_deref(),
             Some("Missing manifest.json")
         );
+    }
+
+    #[test]
+    fn market_install_hides_plugins_for_local_and_github_sources() {
+        for local in [true, false] {
+            for kind in ["agent-plugin", "plugin", "skill", "mcp-server", "workflow"] {
+                let item: WireAddInspectItem = serde_json::from_value(json!({
+                    "kind": kind, "key": format!("{kind}:item"), "name": "Item", "valid": true
+                }))
+                .unwrap();
+                assert_eq!(
+                    visible_in_market(&item, local),
+                    matches!(kind, "skill" | "mcp-server" | "workflow")
+                );
+            }
+        }
     }
 
     #[test]

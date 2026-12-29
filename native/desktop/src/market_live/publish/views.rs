@@ -295,9 +295,9 @@ impl Workbench {
                     .text_size(px(13.))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
-                    "Publish skills, workflows, plugins, and MCP servers to the Kettu Marketplace.",
-                    "将技能、工作流、插件和 MCP 服务器发布到 Kettu 市场。",
-                )),
+                        "Publish skills, workflows, and MCP servers to the Kettu Marketplace.",
+                        "将技能、工作流和 MCP 服务器发布到 Kettu 市场。",
+                    )),
             )
     }
 
@@ -314,7 +314,7 @@ impl Workbench {
                 t.tr("1. Pick a folder, archive, or repo", "1. 选择本机目录、ZIP 或 GitHub 仓库"),
                 t.tr(
                     "Choose something built on this computer or point at a public GitHub repository.",
-                    "选择本机上的技能、插件、工作流或主题，或输入公开 GitHub 仓库地址。",
+                    "选择本机上的内容，或输入公开 GitHub 仓库地址。",
                 ),
             ),
             (

@@ -817,8 +817,8 @@ pub(crate) fn render_needs_inbox_drawer(
                     .line_height(px(18.))
                     .text_color(t.c("text-secondary"))
                     .child(t.tr(
-                        "Sign-in prompts, plugin setup steps, and permission reviews appear here.",
-                        "需要登录、配置插件或审核权限变更的扩展都会集中显示在这里。",
+                        "Sign-in prompts, setup steps, and permission reviews appear here.",
+                        "需要登录、配置或审核权限变更的扩展都会集中显示在这里。",
                     )),
             )
             .into_any_element()

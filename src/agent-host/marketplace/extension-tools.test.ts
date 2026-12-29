@@ -400,6 +400,29 @@ function createHarness(
 }
 
 describe('ExtensionTools: search_marketplace & list_extensions', () => {
+  it('reports a private query failure only when searching personal listings', async () => {
+    const h = createHarness({
+      directory: {
+        signedIn: true,
+        items: [],
+        next: null,
+        yours: [],
+        personalError: true,
+        error: null,
+      },
+    })
+    for (const source of ['mine', 'community', undefined]) {
+      const res = await h.tools.call(CALLER, SEARCH_MARKETPLACE, {
+        kind: 'skill',
+        ...(source ? { source } : {}),
+      })
+      const { notes } = res.structuredContent as { notes: string[] }
+      expect(notes).toEqual(
+        source === 'community' ? [] : ['Could not load your private Marketplace listings.'],
+      )
+    }
+  })
+
   it('merges community, built-in skill catalog, and MCP results with offline fallback', async () => {
     const pluginListingId = 'abcdefgh23'
     const h = createHarness({

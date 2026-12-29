@@ -88,7 +88,9 @@ impl DiscoverGroup {
 fn discover_items<'a>(items: &'a [MarketItem], demo: bool, query: &str) -> Vec<&'a MarketItem> {
     let mut visible: Vec<_> = items
         .iter()
-        .filter(|it| it.is_discoverable(demo) && it.matches_query(query))
+        .filter(|it| {
+            it.kind != MarketKind::Plugin && it.is_discoverable(demo) && it.matches_query(query)
+        })
         .collect();
     if !query.trim().is_empty() {
         visible.sort_by_key(|item| {
@@ -111,8 +113,7 @@ struct DiscoverSection<'a> {
     entries: Vec<&'a MarketItem>,
 }
 
-// discover-model.ts::buildFeatured: balanced 3-up Featured set across MCP, plugins,
-// skills and workflows without duplicating entries into the use shelves.
+// Balance featured picks without duplicating entries in the shelves.
 fn discover_sections<'a>(
     items: &[&'a MarketItem],
     filter: MarketKindFilter,
@@ -134,20 +135,11 @@ fn discover_sections<'a>(
         };
     }
     let mut featured = Vec::with_capacity(FEATURED_COUNT);
-    let mut sources = [
-        MarketKind::Mcp,
-        MarketKind::Plugin,
-        MarketKind::Skill,
-        MarketKind::Workflow,
-    ]
-    .map(|kind| {
-        let mut candidates: Vec<_> = items
+    let mut sources = [MarketKind::Mcp, MarketKind::Skill, MarketKind::Workflow].map(|kind| {
+        items
             .iter()
             .copied()
-            .filter(|item| item.featured && item.kind == kind)
-            .collect();
-        candidates.sort_by_key(|item| item.tile == TileBrand::RemoteDesktop);
-        candidates.into_iter()
+            .filter(move |item| item.featured && item.kind == kind)
     });
     let mut seen = std::collections::HashSet::new();
     while featured.len() < FEATURED_COUNT {
@@ -754,8 +746,8 @@ impl Workbench {
                 "输入启动命令或远程 URL。隔离模式下仅展示预览说明，不会启动本机进程。",
             ),
             SmartAddKind::GithubRepo => t.tr(
-                "Enter a github.com repository URL containing a skill, plugin, or workflow.",
-                "输入包含技能、插件或工作流的 github.com 仓库地址。",
+                "Enter a github.com repository URL containing a skill or workflow.",
+                "输入包含技能或工作流的 github.com 仓库地址。",
             ),
             SmartAddKind::WorkflowDraft => t.tr(
                 "Give the new workflow a title and open it directly in the local visual editor.",
@@ -1391,8 +1383,8 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                                "Plugins, skills, MCP servers, and workflows are up to date.",
-                                "插件、技能、MCP 服务器和工作流均已是最新版本。",
+                                "Skills, MCP servers, and workflows are up to date.",
+                                "技能、MCP 服务器和工作流均已是最新版本。",
                             )),
                     ),
             )
@@ -1455,8 +1447,8 @@ impl Workbench {
                             .line_height(px(19.5))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                                "Sign in with your Kettu account in Settings > Account to publish plugins, skills, or workflows.",
-                                "在「设置 › 账号」登录 Kettu 账号后，即可发布和管理插件、技能和工作流。",
+                                "Sign in with your Kettu account in Settings > Account to publish skills, MCP servers, or workflows.",
+                                "在「设置 › 账号」登录 Kettu 账号后，即可发布和管理技能、MCP 服务器和工作流。",
                             )),
                     ),
             )
@@ -1519,10 +1511,7 @@ mod tests {
         let items = initial_market_items();
         let empty = discover_items(&items, false, "");
         assert!(discover_items(&items, false, "Telegram").is_empty());
-        assert_eq!(
-            discover_items(&items, true, "TELEGRAM")[0].tile,
-            TileBrand::Telegram
-        );
+        assert!(discover_items(&items, true, "TELEGRAM").is_empty());
         assert_eq!(
             discover_items(&items, false, "com.figma.mcp/mcp")[0].tile,
             TileBrand::Figma
@@ -1533,12 +1522,7 @@ mod tests {
         assert_eq!(mcp.len(), 1);
         assert!(mcp[0].entries.iter().all(|it| it.kind == MarketKind::Mcp));
         assert_eq!(mcp[0].entries[0].tile, TileBrand::GitHub);
-        if cfg!(any(windows, target_os = "macos")) {
-            assert_eq!(
-                discover_items(&items, false, "远程桌面")[0].tile,
-                TileBrand::RemoteDesktop
-            );
-        }
+        assert!(discover_items(&items, false, "远程桌面").is_empty());
     }
 
     #[test]
@@ -1554,11 +1538,11 @@ mod tests {
             assert_eq!(picks.len(), FEATURED_COUNT);
             assert_eq!(picks[0].tile, TileBrand::GitHub);
             if demo {
-                assert_eq!(picks[1].tile, TileBrand::Telegram);
-                assert!(sections.iter().any(|s| s.group == DiscoverGroup::Design));
-            } else if cfg!(any(windows, target_os = "macos")) {
-                assert_eq!(picks[1].tile, TileBrand::RemoteDesktop);
+                assert_eq!(picks[1].id, "wf-tdd");
                 assert_eq!(picks[2].tile, TileBrand::Notion);
+                assert!(sections.iter().any(|s| s.group == DiscoverGroup::Design));
+            } else {
+                assert_eq!(picks[1].tile, TileBrand::Notion);
             }
             let mut seen = HashSet::new();
             for section in &sections {
@@ -1577,10 +1561,7 @@ mod tests {
     #[test]
     fn market_navigation_only_offers_supported_extensions() {
         use RailNavTarget::*;
-        assert_eq!(
-            rail::BROWSE_TARGETS,
-            [Discover, Mcp, Skills, Workflows, Plugins]
-        );
+        assert_eq!(rail::BROWSE_TARGETS, [Discover, Mcp, Skills, Workflows]);
         assert_eq!(
             rail::library_targets(true).collect::<Vec<_>>(),
             [Installed, Publish]
@@ -1598,13 +1579,18 @@ mod tests {
             assert!(!Installed.is_selected(space, MarketKindFilter::All, true));
         }
         assert!(Publish.is_selected(MarketSpace::You, MarketKindFilter::All, false));
-        for kind in ["theme", "avatar-pack", "bot-avatar-pack"] {
+        for kind in [
+            "theme",
+            "avatar-pack",
+            "bot-avatar-pack",
+            "agent-plugin",
+            "plugin",
+        ] {
             assert!(!live::community_matches_filter(kind, MarketKindFilter::All));
         }
-        assert!(live::community_matches_filter(
-            "agent-plugin",
-            MarketKindFilter::All
-        ));
+        for kind in ["mcp-server", "workflow", "skill"] {
+            assert!(live::community_matches_filter(kind, MarketKindFilter::All));
+        }
         let kinds = [
             MarketKind::Plugin,
             MarketKind::Mcp,

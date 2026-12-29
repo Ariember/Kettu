@@ -71,6 +71,7 @@ impl Workbench {
         self.hide_archives();
         if page == SidebarPage::Marketplace && self.page != Page::Marketplace && self.live.is_some()
         {
+            self.live_market.retry_failed_directory_on_open();
             let (attention, updates) = activity_bar::aggregate_marketplace_signals(
                 self.live_market.overview.as_ref(),
                 &self.live_market.mcp_oauth_states,

@@ -167,6 +167,61 @@ fn editing_an_install_source_discards_the_late_preview_handle() {
 }
 
 #[test]
+fn market_discovery_matches_installed_items_before_visiting_the_library() {
+    let (mut h, commands) = market(true, false, 1100., 760.);
+    h.update(|app, _, cx| {
+        app.live_market.discover_kind = Some(MarketKindFilter::All);
+        let overview = app.live_market.overview.as_mut().unwrap();
+        overview.mcp = serde_json::from_value(json!({
+            "servers": [{"serverId":"kettu:serveraa23", "name":"Example", "runState":"idle"}]
+        }))
+        .unwrap();
+        cx.notify();
+    });
+    h.draw();
+    let token = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|command| match command.request {
+            Request::Service {
+                service: "settings",
+                token,
+                data,
+            } if data["action"] == "extensionStatus" => Some(token),
+            _ => None,
+        })
+        .expect("discovery requests the local inventory");
+    h.update(|app, window, cx| {
+        let summary = json!({
+            "available":0, "review":0, "deferred":0, "failed":false, "names":"", "byKind":{},
+            "inventory": {
+                "skills": [{"id":"kettu:skillaaa23", "title":"Example", "source":"kettu", "on":true,
+                    "key":"skill_0123456789abcdef0123456789abcdef"}],
+                "workflows": [{"id":"build", "title":"Example", "on":true, "review":true,
+                    "listingKey":"3ffde5f02ce49898434f2bcf6cf1a0803d541c341efefa9c19ce87b6755247f4"}]
+            }
+        });
+        app.receive_settings(0, token, Ok(summary), window, cx);
+    });
+    h.draw();
+    assert!(bounds("market-plugins").is_err());
+    assert!(bounds("market-native-home-install").is_err());
+    h.read(|app, _| {
+        let overview = app.live_market.overview.as_ref().unwrap();
+        for (kind, id, installed) in [
+            ("skill", "skillaaa23", Some("kettu:skillaaa23")),
+            ("mcp-server", "serveraa23", Some("kettu:serveraa23")),
+            ("workflow", "abcdefgh23", Some("build")),
+            ("workflow", "skillaaa23", None),
+        ] {
+            let item = serde_json::from_value(json!({
+                "id":id,"kind":kind,"name":"Example","slug":"example","handle":"studio"
+            }))
+            .unwrap();
+            assert_eq!(app.market_listing_installed_id(&item, overview), installed);
+        }
+    });
+}
+
+#[test]
 fn installed_mcp_search_by_name_opens_the_original_server() {
     for (zh, dark, width, height) in CASES {
         let (mut h, commands) = market(zh, dark, width, height);

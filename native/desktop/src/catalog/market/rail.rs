@@ -130,19 +130,17 @@ impl RailNavTarget {
     }
 }
 
-pub(super) const KIND_FILTERS: [MarketKindFilter; 4] = [
+pub(super) const KIND_FILTERS: [MarketKindFilter; 3] = [
     MarketKindFilter::Mcp,
     MarketKindFilter::Skills,
     MarketKindFilter::Workflows,
-    MarketKindFilter::Plugins,
 ];
 
-pub(crate) const BROWSE_TARGETS: [RailNavTarget; 5] = [
+pub(crate) const BROWSE_TARGETS: [RailNavTarget; 4] = [
     RailNavTarget::Discover,
     RailNavTarget::Mcp,
     RailNavTarget::Skills,
     RailNavTarget::Workflows,
-    RailNavTarget::Plugins,
 ];
 
 pub(super) fn library_targets(show_publishing: bool) -> impl Iterator<Item = RailNavTarget> {
@@ -411,10 +409,7 @@ pub(crate) fn render_add_menu_popover(
             AddMenuAction::Github,
             "Github01Icon",
             t.tr("From GitHub", "从 GitHub 添加"),
-            Some(t.tr(
-                "A plugin, skill, or workflow repo",
-                "插件、技能或工作流仓库",
-            )),
+            Some(t.tr("A skill or workflow repository", "技能或工作流仓库")),
             None,
         ))
         .child(menu_item(
@@ -423,8 +418,8 @@ pub(crate) fn render_add_menu_popover(
             "Folder01Icon",
             t.tr("From a local folder or file", "从本机文件夹或文件添加"),
             Some(t.tr(
-                "Load a local plugin, skill, or workflow",
-                "加载本机插件、技能或工作流",
+                "Load skills, MCP servers, or workflows",
+                "加载本机技能、MCP 服务器或工作流",
             )),
             None,
         ))

@@ -94,7 +94,7 @@ interface Fake {
   listed?: VersionFile[]
   /** What the file answer's X-Content-SHA256 says, by path. */
   sent?: Record<string, string>
-  mine?: MineListing[]
+  mine?: MineListing[] | MarketCallError
   directory?: MarketListing[]
   featured?: MarketListing[] | MarketCallError
   directoryTotal?: number
@@ -147,6 +147,7 @@ function service(
                 ...(f.directoryTotal !== undefined ? { total: f.directoryTotal } : {}),
               }
         case 'mine':
+          if (f.mine instanceof MarketCallError) throw f.mine
           return { publisher: null, listings: f.mine ?? [], storage: { bytes: 0, limit: 1 } }
         case 'featured':
           if (f.featured instanceof MarketCallError) throw f.featured
@@ -476,6 +477,32 @@ describe('MarketCommunityService', () => {
     expect(pages()).toBe(5)
     await community.directory({ kind: 'agent-plugin', cursor: 'c2' })
     expect(pages()).toBe(5)
+  })
+
+  it('keeps public listings and retries a failed personal query without caching the failure', async () => {
+    const f = fake({
+      directory: [listing()],
+      mine: new MarketCallError({ code: 'network', status: null, message: 'private failure' }),
+    })
+    const community = service(f)
+    const result = await community.directory({})
+    expect(result.items).toHaveLength(1)
+    expect(result).toMatchObject({ signedIn: true, personalError: true, error: null, yours: [] })
+    f.mine = []
+    const retry = await community.directory({})
+    expect(retry.personalError).toBeUndefined()
+    expect(f.calls.filter((call) => call.kind === 'mine')).toHaveLength(2)
+  })
+
+  it('keeps a successful public page when the account signs out while loading', async () => {
+    const result = await service(
+      fake({
+        directory: [listing()],
+        mine: new MarketCallError({ code: 'signed_out', status: 401, message: 'session ended' }),
+      }),
+    ).directory({})
+    expect(result.items).toHaveLength(1)
+    expect(result).toMatchObject({ signedIn: false, error: null, yours: [] })
   })
 
   it('allows reading public directory while signed out without fetching personal listings', async () => {

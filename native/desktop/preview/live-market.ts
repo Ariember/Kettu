@@ -292,6 +292,7 @@ function projectCommunityPage(res: CommunityDirectory, locale: string, images: M
         : null,
     hasMore: Boolean(res.next),
     hasError: Boolean(res.error),
+    personalError: res.personalError === true,
   }
 }
 
@@ -596,6 +597,7 @@ export interface WireRemoteSkillsData {
 }
 
 export interface WireCommunityData {
+  personalError: boolean
   next: string | null
   total: number | null
   featured: WireCommunityItem[]
@@ -1393,6 +1395,7 @@ function emptyCommunity(): WireCommunityData {
     hasError: false,
     next: null,
     total: null,
+    personalError: false,
     featured: [],
     featuredError: false,
   }
@@ -2093,10 +2096,7 @@ export class MarketService {
       .filter((item): item is WireMcpServerStatus => item !== null)
     this.mcpLifecycle.setKnownServers(mcpServers.map((s) => s.serverId))
 
-    if (!cloudEnabled) {
-      this.communityData = emptyCommunity()
-      this.pluginLifecycle.clearVerifiedListings()
-    }
+    if (!cloudEnabled) this.resetCommunity('disabled')
 
     return {
       action: 'overview',
@@ -2187,11 +2187,18 @@ export class MarketService {
     }
   }
 
+  private resetCommunity(state: 'idle' | 'disabled'): void {
+    this.sourceGen.community++
+    this.sourceMode.delete('community')
+    this.sourceState.community = state
+    this.communityData = emptyCommunity()
+    this.pluginLifecycle.clearVerifiedListings()
+  }
+
   private launchRemoteSource(source: RemoteSource, mode: DiscoverMode): boolean {
     if (this.closing) return false
     if (source === 'community' && !(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())) {
-      this.sourceState.community = 'disabled'
-      this.communityData = emptyCommunity()
+      this.resetCommunity('disabled')
       return false
     }
     const current = this.sourceState[source]
@@ -2892,7 +2899,9 @@ export class MarketService {
         this.emitChanged('skills')
         break
       case 'market.publishedChanged':
-        this.emitChanged('community')
+        // A different account can own the next page. Discard pending results as well as cached rows.
+        this.resetCommunity('idle')
+        this.ctx.emit(0, { event: 'changed', scope: 'community' })
         break
     }
   }

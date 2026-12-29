@@ -32,6 +32,9 @@ fn market_home_preview_opens_detail_and_header_search_clears_in_place() {
         let mcp = bounds("market-mcp").unwrap();
         let skills = bounds("market-skills").unwrap();
         let add = bounds("market-add").unwrap();
+        assert!(bounds("market-plugins").is_err());
+        assert!(bounds("home-market-plugins").is_err());
+        assert!(bounds("market-workflows").is_ok());
         assert!(mcp.right() <= skills.left() && skills.right() < add.left());
         assert!(
             add.right()
@@ -105,11 +108,11 @@ fn market_installed_filters_and_builtin_preset_menu_work_in_both_themes_and_loca
             assert_eq!(app.catalog.installed_filter, InstalledFilter::All);
         });
 
+        assert!(bounds("demo-inst-chip-plugins").is_err());
         for chip in [
             "demo-inst-chip-mcp",
             "demo-inst-chip-skills",
             "demo-inst-chip-workflows",
-            "demo-inst-chip-plugins",
             "demo-inst-chip-themes",
             "demo-inst-chip-cards",
             "demo-inst-chip-builtin",
