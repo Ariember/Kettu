@@ -1478,6 +1478,7 @@ pub(crate) struct State {
     pub(crate) items: Vec<ArtifactSummary>,
     pub(crate) deleted: Vec<ArtifactSummary>,
     pub(crate) hidden_ids: Vec<String>,
+    pub(crate) thread_index: HashMap<String, usize>,
     pub(crate) hidden_count: usize,
     pub(crate) synced_files: HashMap<String, String>,
     pub(crate) office_files: HashMap<String, office::OfficeFileLink>,
@@ -1908,9 +1909,23 @@ impl State {
         }
     }
 
+    pub(crate) fn thread_item(&self, key: &str) -> Option<&ArtifactSummary> {
+        let &index = self.thread_index.get(key)?;
+        self.items.iter().chain(&self.deleted).nth(index)
+    }
+
     pub(crate) fn apply_list_payload(&mut self, payload: ListPayload) {
+        use sha2::{Digest, Sha256};
+
         self.items = payload.items;
         self.deleted = payload.deleted;
+        self.thread_index = self
+            .items
+            .iter()
+            .chain(&self.deleted)
+            .enumerate()
+            .map(|(index, item)| (format!("{:x}", Sha256::digest(item.id.as_bytes())), index))
+            .collect();
         self.hidden_ids = payload.hidden_ids;
         self.hidden_count = payload.hidden_count.max(self.hidden_ids.len());
         self.items_truncated = payload.items_truncated;
@@ -3805,6 +3820,12 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let restoring_from_thread = self.page == Page::Chat
+            && self
+                .live_artifacts
+                .action_in_flight
+                .as_ref()
+                .is_some_and(|p| p.token == token && matches!(p.kind, ActionKind::Restore));
         let was_open_office = self
             .live_artifacts
             .action_in_flight
@@ -3872,6 +3893,9 @@ impl Workbench {
             return;
         }
         self.advance_gallery_batch(token, cx);
+        if restoring_from_thread && let Some(code) = self.live_artifacts.action_error.as_deref() {
+            self.notice(artifact_error_label(code, self.theme), cx);
+        }
         if was_comment_change {
             self.sync_live_artifact_frame_threads();
         }

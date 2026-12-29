@@ -252,6 +252,7 @@ pub(crate) struct ThreadState {
     jump_focus: Option<FocusHandle>,
     pub(super) stage_hovered: bool,
     pub(super) deck_hovered: Option<usize>,
+    artifact_menu: Option<cards::artifact::Menu>,
     copied: Option<(CopiedTarget, u64)>,
     copy_seq: u64,
     quote_mark_seq: u64,
@@ -1356,6 +1357,7 @@ impl Workbench {
             self.thread.quote_mark_seq = self.thread.quote_mark_seq.wrapping_add(1);
             self.thread.jump_hovered = false;
             self.thread.deck_hovered = None;
+            self.thread.artifact_menu = None;
             self.thread.find.clear_if_not_session(session_ix);
         }
 
@@ -2248,6 +2250,8 @@ impl Workbench {
         let docs = &mut track.docs;
 
         let card = cards::CardContext {
+            artifacts: &self.live_artifacts,
+            artifact_menu: thread.artifact_menu.as_ref(),
             images: thread.images.get(&session_ix),
             live_review: &self.live_review,
             review_anchor,
@@ -2506,6 +2510,7 @@ impl Workbench {
                             review,
                             (agent_mark, resolved_agent, folder),
                             card,
+                            window,
                             cx,
                         )
                         .into_any_element()
@@ -3002,6 +3007,11 @@ impl Workbench {
 
         match ks.key.as_str() {
             "escape" => {
+                if self.thread.artifact_menu.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.thread.turn_usage_popover.take().is_some() {
                     cx.notify();
                     cx.stop_propagation();

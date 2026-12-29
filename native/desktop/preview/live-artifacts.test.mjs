@@ -38,6 +38,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let failList = false
   let malformedList = false
   let failComments = false
+  let failVersions = false
+  let readVersionOverride
   let failChanges = false
   let changesResponseOverride
   let canvasLiveVersionOverride
@@ -383,7 +385,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
           case 'artifacts.read': {
             const item = activeItems.get(params.id) ?? deletedItems.get(params.id)
             if (!item) throw new Error('missing ' + SECRET)
-            const ver = params.version ?? item.version
+            const ver = readVersionOverride ?? params.version ?? item.version
             if (params.id === DOC_ID) {
               return {
                 title: item.title,
@@ -702,6 +704,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             return { changes: null }
           }
           case 'artifacts.versions':
+            if (failVersions) throw new Error(SECRET)
             if (params.id === DOC_ID) return [...docVersions]
             return [
               {
@@ -1431,6 +1434,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     )
     assert.equal(preview.path, 'diagram.json')
     assert.equal(preview.version, 1)
+    assert.equal(preview.versionInfo, undefined)
+    assert.equal(preview.versionInfoError, undefined)
     assert.deepEqual([preview.width, preview.height], [1280, 800])
     assert.match(preview.document, /Content-Security-Policy/)
     const firstPage = globalThis.Buffer.from(start[theme]).toString('base64')
@@ -1440,6 +1445,52 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     calls.map(([method]) => method),
     ['artifacts.read', 'artifacts.file', 'artifacts.read', 'artifacts.file'],
   )
+  const threadCapture = {
+    action: 'prepareCapture',
+    id: DOC_ID,
+    version: 1,
+    thread: true,
+    theme: 'light',
+    locale: 'en',
+  }
+  calls.length = 0
+  for (const thread of [null, 'true', 1]) {
+    await assert.rejects(() => service.handle(0, 920, { ...threadCapture, thread }), {
+      code: 'invalid_request',
+    })
+  }
+  assert.equal(calls.length, 0)
+  const historical = assertClean(await service.handle(0, 921, threadCapture))
+  assert.deepEqual(historical.versionInfo, {
+    version: 1,
+    createdAt: 1_700_000_000_000,
+    byAgent: false,
+    note: 'Initial draft',
+    size: 512,
+  })
+  assert.equal(historical.versionInfoError, undefined)
+  assert.deepEqual(calls.map(([method]) => method).sort(), [
+    'artifacts.file',
+    'artifacts.read',
+    'artifacts.versions',
+  ])
+  failVersions = true
+  const withoutHistory = assertClean(await service.handle(0, 922, threadCapture))
+  failVersions = false
+  assert.equal(withoutHistory.versionInfo, undefined)
+  assert.equal(withoutHistory.versionInfoError, 'request_failed')
+  assert.equal(withoutHistory.document, historical.document)
+  const missingVersion = await service.handle(0, 923, { ...threadCapture, version: 999 })
+  assert.equal(missingVersion.versionInfo, undefined)
+  assert.equal(missingVersion.versionInfoError, 'not_found')
+  readVersionOverride = 2
+  const actual = await service.handle(0, 924, threadCapture)
+  assert.equal(actual.version, 2)
+  assert.equal(actual.versionInfo.version, 2)
+  assert.equal(actual.versionInfo.note, 'Second revision')
+  readVersionOverride = 0
+  await assert.rejects(() => service.handle(0, 925, threadCapture), { code: 'request_failed' })
+  readVersionOverride = undefined
   for (const format of ['svg', 'mmd']) {
     const request = { action: 'export', id: DIAGRAM_ID, version: 1, format, sheet: 1 }
     const exported = assertClean(await service.handle(0, 902, request))

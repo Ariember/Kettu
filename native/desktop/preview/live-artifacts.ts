@@ -365,6 +365,7 @@ const IMPORT_KEYS = new Set(['action', 'path', 'project'])
 const PREPARE_CAPTURE_KEYS = new Set([
   'action',
   'id',
+  'thread',
   'version',
   'path',
   'theme',
@@ -755,6 +756,7 @@ type ParsedRequest =
   | {
       action: 'prepareCapture'
       id: string
+      thread: boolean
       version?: number
       path?: string
       theme: ArtifactFrameThemeMode
@@ -2133,6 +2135,10 @@ export class ArtifactsService {
       case 'prepareCapture': {
         checkAllowedKeys(data, PREPARE_CAPTURE_KEYS)
         const id = parseArtifactId(ownField(data, 'id'))
+        const thread = ownField(data, 'thread')
+        if (thread !== undefined && typeof thread !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
         const rawVersion = ownField(data, 'version')
         const version = rawVersion === undefined ? undefined : parseVersionParam(rawVersion)
         const rawPath = ownField(data, 'path')
@@ -2179,6 +2185,7 @@ export class ArtifactsService {
         return {
           action: 'prepareCapture',
           id,
+          thread: thread === true,
           version,
           path,
           theme: rawTheme,
@@ -3823,16 +3830,7 @@ export class ArtifactsService {
       case 'import':
         return this.importArtifactFromPath(req.path, req.project)
       case 'prepareCapture':
-        return this.prepareArtifactCapture(
-          req.id,
-          req.version,
-          req.path,
-          req.theme,
-          req.locale,
-          req.width,
-          req.height,
-          req.legacyPage ?? null,
-        )
+        return this.prepareArtifactCapture(req)
     }
   }
 
@@ -3875,19 +3873,38 @@ export class ArtifactsService {
     return { action: 'import', status: 'failed', reason: 'unavailable' }
   }
 
-  private async prepareArtifactCapture(
+  private async captureVersionInfo(
     id: string,
-    requestedVersion: number | undefined,
-    requestedPath: string | undefined,
-    theme: ArtifactFrameThemeMode,
-    locale: ArtifactFrameLocale,
-    requestedWidth: number | undefined,
-    requestedHeight: number | undefined,
-    legacyPage: { group: number; index: number } | null,
-  ): Promise<{
+    version: number,
+  ): Promise<{ versionInfo: WireVersionSummary } | { versionInfoError: SafeErrorCode }> {
+    try {
+      const versions = await this.ctx.port.request('artifacts.versions', { id })
+      if (!Array.isArray(versions)) throw new PreviewError('request_failed')
+      const entry = versions.find((item) => item?.version === version)
+      if (!entry) throw new PreviewError('not_found')
+      if (optTimestamp(entry.createdAt) === null) throw new PreviewError('request_failed')
+      return { versionInfo: sanitizeVersionSummary(entry) }
+    } catch (error) {
+      return { versionInfoError: classifyHostError(error).code }
+    }
+  }
+
+  private async prepareArtifactCapture({
+    id,
+    version: requestedVersion,
+    path: requestedPath,
+    theme,
+    locale,
+    width: requestedWidth,
+    height: requestedHeight,
+    legacyPage = null,
+    thread,
+  }: Extract<ParsedRequest, { action: 'prepareCapture' }>): Promise<{
     action: 'prepareCapture'
     id: string
     version: number
+    versionInfo?: WireVersionSummary
+    versionInfoError?: SafeErrorCode
     path: string
     title: string
     width: number
@@ -3906,6 +3923,8 @@ export class ArtifactsService {
     }
     if (!isRecord(rawContent)) throw new PreviewError('request_failed')
     const content = rawContent as unknown as ArtifactContent
+    // A historical card must never attach v1's metadata to an unversioned read.
+    if (thread && nonNegInt(content.version) === 0) throw new PreviewError('request_failed')
     const actualVersion = posInt(content.version) || requestedVersion || summary.version
     const rawFiles = Array.isArray(content.files) ? content.files : []
     const fileMap = new Map<string, ArtifactFileInfo>()
@@ -3974,6 +3993,7 @@ export class ArtifactsService {
     let pageWidth = requestedWidth ?? DEFAULT_CAPTURE_WIDTH
     let pageHeight = requestedHeight ?? DEFAULT_CAPTURE_HEIGHT
     let diagramHtml: string | undefined
+    const metadata = thread ? this.captureVersionInfo(id, actualVersion) : undefined
 
     if (kind === 'document') {
       targetPath = CONTENT_ENTRIES.document
@@ -4064,6 +4084,7 @@ export class ArtifactsService {
       action: 'prepareCapture',
       id,
       version: actualVersion,
+      ...(metadata && (await metadata)),
       path: targetPath,
       title: summary.title,
       width: pageWidth,

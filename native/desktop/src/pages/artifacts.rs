@@ -1567,7 +1567,7 @@ fn sketch_page_size(panel_w: f32) -> (f32, f32) {
     (width, width * 10. / 16.)
 }
 
-fn sketch_shadow(t: Theme) -> Vec<BoxShadow> {
+pub(crate) fn sketch_shadow(t: Theme) -> Vec<BoxShadow> {
     let edge = if t.dark {
         gpui::white().opacity(0.10)
     } else {
@@ -2022,6 +2022,41 @@ fn canvas_sketch(diagram: bool, t: Theme) -> Div {
         .child(wire)
 }
 
+pub(crate) fn page_sketch(kind: LiveKind, title: SharedString, page_w: f32, t: Theme) -> Div {
+    match kind {
+        LiveKind::Document | LiveKind::Sheet => document_sketch(title, t),
+        LiveKind::Slides => slide_sketch(title, page_w, t),
+        LiveKind::Web => web_sketch(title, t),
+        LiveKind::Canvas | LiveKind::Diagram => canvas_sketch(kind == LiveKind::Diagram, t),
+    }
+}
+
+pub(crate) fn preview_panel(kind: Option<LiveKind>, t: Theme) -> Div {
+    let mut panel = div()
+        .relative()
+        .flex_shrink_0()
+        .rounded(px(14.))
+        .overflow_hidden()
+        .bg(t.c("shell-subtle"));
+
+    if let Some(kind) = kind
+        && !t.dark
+        && !t.reduce_transparency
+    {
+        panel = panel
+            .child(glow_layer(kind, t, false))
+            .child(glow_layer(kind, t, true));
+    }
+    panel.child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.c("border-subtle")),
+    )
+}
+
 fn render_kind_sketch(
     kind: LiveKind,
     title: SharedString,
@@ -2032,35 +2067,10 @@ fn render_kind_sketch(
 ) -> Div {
     let (page_w, page_h) = sketch_page_size(width);
     let height = page_h + 2. * PAGE_INSET;
-    let sketch = match kind {
-        LiveKind::Document | LiveKind::Sheet => document_sketch(title, t),
-        LiveKind::Slides => slide_sketch(title, page_w, t),
-        LiveKind::Web => web_sketch(title, t),
-        LiveKind::Canvas | LiveKind::Diagram => canvas_sketch(kind == LiveKind::Diagram, t),
-    };
-    let mut panel = div()
-        .relative()
-        .flex_shrink_0()
+    let sketch = page_sketch(kind, title, page_w, t);
+    preview_panel(Some(kind), t)
         .w(px(width))
         .h(px(height))
-        .rounded(px(14.))
-        .overflow_hidden()
-        .bg(t.c("shell-subtle"));
-
-    if !t.dark && !t.reduce_transparency {
-        panel = panel
-            .child(glow_layer(kind, t, false))
-            .child(glow_layer(kind, t, true));
-    }
-    panel
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(14.))
-                .border_1()
-                .border_color(t.c("border-subtle")),
-        )
         .child(crate::ui::motion::Translate {
             offset: point(px(0.), px(-3. * lift)),
             child: div()

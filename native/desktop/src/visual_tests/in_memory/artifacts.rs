@@ -59,6 +59,119 @@ fn receive(h: &mut Harness, id: usize, token: u32, result: Result<Value, String>
     h.draw();
 }
 
+fn entry(op: &str, version: Option<u64>) -> Value {
+    use sha2::{Digest, Sha256};
+    let key = format!("{:x}", Sha256::digest(FIRST.as_bytes()));
+    let actions = if op == "delete" {
+        json!([])
+    } else {
+        json!([{"id":"open","style":"secondary"}])
+    };
+    json!({
+        "kind":"tool","anchor":"a".repeat(64),"title":"Release notes · 审计修复与验证 ".repeat(8),"body":"",
+        "info":{"kind":"other","status":"completed","path":null,"changes":[],
+            "review":{"kind":"artifact","digest":"b".repeat(64),"status":"info","op":op,
+                "artifact":{"key":key,"version":version,"writes":1},"actions":actions}}
+    })
+}
+
+#[test]
+fn thread_artifact_previews_the_recorded_version_and_opens_only_on_request() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (rx, _) = super::thread_images::connect(&mut h, json!([entry("create", Some(1))]));
+        let (id, token, _) = command(&rx, "list");
+        receive(
+            &mut h,
+            id,
+            token,
+            Ok(json!({"items":[item(SECOND,1),item(FIRST,3)],"deleted":[]})),
+        );
+        let (_, _, capture) = command(&rx, "prepareCapture");
+        assert_eq!(capture["id"], FIRST);
+        assert_eq!(capture["thread"], true);
+        assert_eq!(capture["version"], 1);
+        assert_eq!(capture["locale"], if zh { "zh" } else { "en" });
+        assert_eq!(capture["theme"], if dark { "dark" } else { "light" });
+        let card = bounds("thread-artifact-0").unwrap();
+        let panel = bounds("thread-artifact-preview-0").unwrap();
+        assert_eq!(panel.size.height, px(266.));
+        assert!((panel.left() - card.left() - px(7.)).abs() <= px(1.));
+        assert!((card.right() - panel.right() - px(7.)).abs() <= px(1.));
+        assert!(card.right() <= px(width));
+        h.window.simulate_mouse_move(card.center());
+        h.draw();
+        click(&mut h, "thread-artifact-more-0");
+        click(&mut h, "artifact-entry-copy");
+        h.read(|app, cx| {
+            assert_eq!(app.page, Page::Chat);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                format!("kettu://artifact/{FIRST}")
+            );
+        });
+        click(&mut h, "thread-artifact-preview-0");
+        let decisions: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|cmd| match cmd.request {
+                Request::Service {
+                    service: "review",
+                    data,
+                    ..
+                } => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                json!({"action":"decide","anchor":"a".repeat(64),"digest":"b".repeat(64),"decision":"open"})
+            ]
+        );
+    }
+}
+
+#[test]
+fn thread_artifact_updates_stack_in_narrow_columns_and_deletions_stay_compact() {
+    for (op, version) in [("update", Some(2)), ("restore", Some(3)), ("delete", None)] {
+        for (zh, dark, width, height) in [(true, false, 1380., 860.), (false, true, 680., 640.)] {
+            let mut h = Harness::new(zh, dark, width, height, vec![]);
+            let (rx, _) = super::thread_images::connect(&mut h, json!([entry(op, version)]));
+            let (id, token, _) = command(&rx, "list");
+            receive(
+                &mut h,
+                id,
+                token,
+                Ok(json!({"items":[item(FIRST,3)],"deleted":[]})),
+            );
+            let card = bounds("thread-artifact-0").unwrap();
+            let panel = bounds("thread-artifact-preview-0").unwrap();
+            if op == "delete" {
+                assert_eq!(panel.size.height, px(60.));
+                assert!(card.size.height < px(90.));
+                click(&mut h, "thread-artifact-preview-0");
+                assert!(
+                    !std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| matches!(
+                        cmd.request,
+                        Request::Service {
+                            service: "review" | "artifacts",
+                            ..
+                        }
+                    ))
+                );
+            } else {
+                assert_eq!(panel.size.height, px(140.));
+                if card.size.width > px(480.) {
+                    assert_eq!(panel.size.width, px(232.));
+                    assert_eq!(card.size.height, px(154.));
+                } else {
+                    assert!(card.size.height > px(200.));
+                    assert!((card.size.width - panel.size.width - px(14.)).abs() <= px(1.));
+                }
+            }
+        }
+    }
+}
+
 fn open(zh: bool, dark: bool, width: f32, height: f32) -> (Harness, Requests) {
     let mut h = Harness::new(
         zh,

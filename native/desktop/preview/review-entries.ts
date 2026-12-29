@@ -390,6 +390,7 @@ export interface WireReview {
   fileAccess?: WireFileAccessConfig
   marketPublish?: WireMarketPublishConfig
   projectMcp?: WireProjectMcpConfig
+  artifact?: { key: string; version: number | null; writes: number }
   memory?: { layer: MemoryWriteEntry['layer']; title: string; step: boolean }
   preview?: string
   warning?: string
@@ -1657,6 +1658,14 @@ function projectArtifact(entry: ArtifactEntry): ProjectedReviewEntry {
     digest,
     risk: 'info',
     op: entry.action,
+    // Join only to summaries already visible in the library. Opening still requires a decision.
+    artifact: {
+      key: createHash('sha256')
+        .update(entry.artifactId ?? '')
+        .digest('hex'),
+      version: entry.version,
+      writes: entry.writes,
+    },
     summary:
       entry.action === 'delete'
         ? 'Deleted artifact'
@@ -1667,7 +1676,7 @@ function projectArtifact(entry: ArtifactEntry): ProjectedReviewEntry {
     actions: canOpen ? [{ id: 'open', style: 'secondary' }] : [],
   }
 
-  return { title: `Artifact · ${title}`, body: buildBody(review), review }
+  return { title, body: buildBody(review), review }
 }
 
 function projectProjectHooks(entry: ProjectHooksEntry): ProjectedReviewEntry {
