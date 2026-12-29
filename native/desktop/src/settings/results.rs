@@ -1,8 +1,8 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
-    App, Bounds, Context, Div, FocusHandle, HighlightStyle, Pixels, ScrollHandle, StyledText,
-    Window, div, prelude::*, px,
+    App, Bounds, Context, Div, FocusHandle, Focusable, HighlightStyle, Pixels, ScrollHandle,
+    StyledText, Window, div, prelude::*, px,
 };
 
 use super::{
@@ -14,6 +14,16 @@ use crate::{
     Workbench,
     ui::{Theme, col, icon, row},
 };
+
+struct AgentRow<'a> {
+    id: &'a str,
+    name: &'a str,
+    harness: &'a str,
+    label: Option<&'a str>,
+    email: Option<&'a str>,
+    disabled: bool,
+    compact: Option<&'static str>,
+}
 
 #[derive(Default)]
 struct ResultHover {
@@ -52,6 +62,32 @@ impl Navigation {
             })
         });
         state.read(cx).clone()
+    }
+
+    // The text editor dispatches bound actions before raw key events reach the dialog.
+    pub(super) fn navigate_from_search(
+        &self,
+        key: &str,
+        this: &Workbench,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let Some(field) = &this.settings.search_input else {
+            return;
+        };
+        let input = field.read(cx);
+        let focus = input.focus_handle(cx);
+        if focus.is_focused(window)
+            && !input.is_composing()
+            && !this.settings.recording_shortcut()
+            && !this.settings.host_picker_open
+            && this.settings.open_menu.is_none()
+            && self.navigate(key, &focus, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     pub(super) fn navigate(
@@ -178,14 +214,18 @@ impl Workbench {
             self.search_agent_rows(
                 &terms,
                 results,
-                self.settings.preview_agents.iter().map(|a| {
-                    (
-                        &*a.id,
-                        &*a.name,
-                        a.harness_name,
-                        a.account_label,
-                        a.account_email.filter(|_| a.account_kind != "none"),
-                    )
+                self.settings.preview_agents.iter().map(|a| AgentRow {
+                    id: &a.id,
+                    name: &a.name,
+                    harness: a.harness_name,
+                    label: a.account_label,
+                    email: a.account_email.filter(|_| a.account_kind != "none"),
+                    disabled: a.disabled,
+                    compact: Some(if a.harness_id == "antigravity" {
+                        "agents.antigravity-auto-compact"
+                    } else {
+                        "agents.auto-compact"
+                    }),
                 }),
             );
             preview = super::harnesses::previews(self);
@@ -194,16 +234,21 @@ impl Workbench {
             self.search_agent_rows(
                 &terms,
                 results,
-                overview.agents.iter().map(|a| {
-                    (
-                        &*a.id,
-                        &*a.name,
-                        &*a.harness_name,
-                        a.account_label.as_deref(),
-                        a.account_email
-                            .as_deref()
-                            .filter(|_| a.account_kind != "none"),
-                    )
+                overview.agents.iter().map(|a| AgentRow {
+                    id: &a.id,
+                    name: &a.name,
+                    harness: &a.harness_name,
+                    label: a.account_label.as_deref(),
+                    email: a
+                        .account_email
+                        .as_deref()
+                        .filter(|_| a.account_kind != "none"),
+                    disabled: a.disabled,
+                    compact: if a.harness_id == "antigravity" {
+                        Some("agents.antigravity-auto-compact")
+                    } else {
+                        a.takes_auto_compact.then_some("agents.auto-compact")
+                    },
                 }),
             );
             overview.harnesses.as_slice()
@@ -230,24 +275,36 @@ impl Workbench {
         &self,
         terms: &[&str],
         results: &mut SearchResults,
-        agents: impl ExactSizeIterator<
-            Item = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>),
-        >,
+        agents: impl ExactSizeIterator<Item = AgentRow<'a>>,
     ) {
         let empty = agents.len() == 0;
         results.retain(|hit| {
             if empty {
-                hit.key != "agents.add-agent"
+                !matches!(hit.key, "agents.add-agent" | "agents.order")
             } else {
                 hit.key != "agents.agents"
             }
         });
-        for (id, name, harness, label, email) in agents {
+        for AgentRow {
+            id,
+            name,
+            harness,
+            label,
+            email,
+            disabled,
+            compact,
+        } in agents
+        {
             let words = format!("{harness} {}", email.unwrap_or_default());
-            results.add_item(
+            let agent = Candidate::new(id, name, label.unwrap_or_default()).keywords(&words);
+            results.add_item(terms, "agents.agents", agent);
+            results.add_agent_details(
                 terms,
-                "agents.agents",
-                Candidate::new(id, name, label.unwrap_or_default()).keywords(&words),
+                &agent,
+                !disabled && self.settings.at_limit.is_some(),
+                compact,
+                self.live.is_some(),
+                self.theme.zh,
             );
         }
     }
@@ -261,6 +318,10 @@ impl Workbench {
         self.ensure_permission_search_items(cx);
         for (key, rows) in [
             ("computer-use.allowed-apps", self.allowed_app_search()),
+            (
+                "computer-use.blocked-apps",
+                self.permission_app_search(true),
+            ),
             ("project-config.permissions", self.project_consent_search()),
         ] {
             if !rows.is_empty() {
@@ -284,6 +345,9 @@ impl Workbench {
             || results.per_section[SectionId::Hosts.index()] > 0
         {
             self.load_live_hosting(cx);
+            if results.per_section[SectionId::Remote.index()] > 0 {
+                self.load_live_sharing(cx);
+            }
         }
         let t = self.theme;
         let status = self.live_hosts.incoming.snapshot.as_ref();
@@ -300,6 +364,10 @@ impl Workbench {
                         | "remote-workspaces"
                         | "remote-self-naming"
                         | "relay-push" => true,
+                        "remote-desktop-quality"
+                        | "remote-desktop-lock"
+                        | "remote-desktop-clipboard"
+                        | "remote-desktop-modifiers" => self.remote_desktop_preferences_available(),
                         "remote-account-hosts" => self.account_hosts_visible(),
                         "remote-auto-update-ssh" => {
                             hosts.is_some_and(|s| s.auto_update_ssh_daemons.is_some())
@@ -352,6 +420,9 @@ impl Workbench {
         self.leave_settings_archives(cx);
         self.settings.open_section(hit.section);
         if self.settings.host_scope.is_some() && super::HOST_SECTIONS.contains(&hit.section) {
+            if hit.key == "computer-use.blocked-apps" {
+                self.settings.subpage = hit.subpage();
+            }
             self.flash_setting(hit.row_id, cx);
             self.settings.flashed_item = hit
                 .item
@@ -382,6 +453,9 @@ impl Workbench {
                             o.agents.iter().any(|a| a.id == *id && a.takes_auto_compact)
                         });
                     self.open_settings_agent(id, self.live.is_some(), compact, cx);
+                    if hit.key != "agents.agents" {
+                        self.flash_setting(hit.row_id, cx);
+                    }
                 }
                 SectionId::Memory => {
                     let entry = self

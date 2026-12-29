@@ -1,0 +1,3 @@
+Original Kettu partner marks from KettuAI/Kettu v0.2.0 (AGPL-3.0).
+https://github.com/KettuAI/Kettu/tree/3dcbb083b/src/renderer/src/assets/providers
+See the repository LICENSE for the license text.

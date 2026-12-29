@@ -2,6 +2,7 @@
 // produces. dsh commits a step's whole message at once, so replies, thoughts and tool calls arrive
 // complete rather than as deltas.
 
+import { crlfToLf, encodeOldEol } from '@shared/diff-hunks'
 import type {
   BackgroundTaskView,
   PlanItem,
@@ -143,7 +144,13 @@ export function toolFacts(name: string, args: Record<string, unknown>, cwd: stri
       const content = str(args.content) ?? ''
       if (file)
         facts.content = [
-          { type: 'diff', path: absolute(cwd, file), oldText: null, newText: content },
+          {
+            type: 'diff',
+            path: absolute(cwd, file),
+            oldText: null,
+            newText: crlfToLf(content),
+            beforeUnknown: true,
+          },
         ]
       return facts
     }
@@ -587,14 +594,26 @@ export class SessionMapper {
       // An update without diffs left the file as it was.
     } else if (diffs.length > 0) {
       for (const diff of diffs) {
+        const oldEol = typeof diff.oldText === 'string' ? encodeOldEol(diff.oldText) : undefined
         content.push({
           type: 'diff',
           path: absolute(this.cwd, diff.path),
-          oldText: diff.oldText,
-          newText: diff.newText,
+          oldText: typeof diff.oldText === 'string' ? crlfToLf(diff.oldText) : diff.oldText,
+          newText: crlfToLf(diff.newText),
+          ...(oldEol ? { oldEol } : {}),
         })
       }
       if (change?.stopped === true) content.push(...resultContent(call.name, text))
+    } else if (call.name === 'write' && change?.operation === 'create') {
+      for (const item of existing.content) {
+        if (item.type === 'diff') {
+          const next = { ...item }
+          delete next.beforeUnknown
+          content.push(next)
+        } else {
+          content.push(item)
+        }
+      }
     } else if (call.name === 'write' || call.name === 'edit') {
       content.push(...existing.content)
     } else if (call.name === 'apply_patch') {

@@ -1063,6 +1063,42 @@ export async function verifyLiveAttachments(LiveClient) {
         options,
       )
       const termRef = { terminalId: 'term-9a8b7c6d-1234', name: 'pnpm dev' }
+      const computer = {
+        marker: '[@Server]',
+        hostId: 'host-1',
+        name: 'Server',
+        platform: 'linux',
+        status: 'standby',
+      }
+      const withComputer = (changes = {}) =>
+        protoMod.parseLiveRequest(
+          JSON.stringify({
+            v: 1,
+            id: 0,
+            op: 'prompt',
+            text: 'Check [@Server] and keep [[host:gpui1]]',
+            hostMentions: [computer],
+            ...changes,
+          }),
+        )
+      for (const request of [
+        withComputer(),
+        withComputer({ op: 'create', epoch: 1, project, agent: 'codex' }),
+        withComputer({ op: 'queue', now: true, quickReply: true, token: 9 }),
+      ]) {
+        assert.match(request.text, /Referenced computer /)
+        assert.ok(request.text.includes('host-1'))
+        assert.ok(request.text.includes('keep [[host:gpui1]]'))
+      }
+      for (const changes of [
+        { text: 'literal text only' },
+        { text: '[@Server] '.repeat(9) },
+        { hostMentions: [{ ...computer, status: 'offline' }] },
+        { hostMentions: [{ ...computer, hostId: 'host\nother' }] },
+        { hostMentions: [{ ...computer, extra: true }] },
+      ]) {
+        assert.throws(() => withComputer(changes), /invalid_request/)
+      }
       const promptReq = protoMod.parseLiveRequest(
         JSON.stringify({
           v: 1,

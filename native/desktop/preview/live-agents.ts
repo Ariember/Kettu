@@ -8,8 +8,14 @@ import {
   buildProviderEffortOption,
   supportsModelProviders,
 } from '@shared/agent-providers'
-import { writeLog } from '@shared/log/process-log'
+import { redactLogText, writeLog } from '@shared/log/process-log'
 import type { Platform } from '@shared/platform'
+import {
+  modelIdNamespace,
+  resolveModelOrigins,
+  type ModelOrigin,
+  type ModelOriginItem,
+} from '@shared/provider-model-display'
 import {
   harnessOf,
   isAgentId,
@@ -18,8 +24,11 @@ import {
   sortAgentIds,
   type AgentId,
 } from '@shared/agents'
-import { modelHasNoLevels } from '@shared/effort'
-import { redactLogText } from '@shared/log/process-log'
+import {
+  modelHasNoLevels,
+  rememberedEffortForModel,
+  supportedRememberedEffort,
+} from '@shared/effort'
 import { CODEX_COLLABORATION_OPTION_ID } from '@shared/permission-modes'
 import { isSpeedOption, modelHasNoSpeeds, speedValueForOption } from '@shared/speed-option'
 import { isConfigValue, type ConfigOption } from '@shared/thread'
@@ -45,17 +54,20 @@ const MODE_LOOKS: Record<string, ModeLook> = {
   plan: 'plan',
   auto: 'auto',
   agent: 'auto',
+  'danger-full-access-ask': 'full',
   'full-access': 'full',
 }
 
-export function modeLook(value: string | undefined): ModeLook {
-  if (isFullAccessMode(value)) return 'full'
+export function modeLook(value: string | undefined, agentId: AgentId): ModeLook {
+  if (isFullAccessMode(value, agentId)) return 'full'
+  if (value === 'yolo' && harnessOf(agentId) === 'kimi') return 'auto'
   return (value !== undefined && Object.hasOwn(MODE_LOOKS, value) && MODE_LOOKS[value]) || 'asks'
 }
 
 interface Choice {
   id: string
   name: string
+  origin?: ModelOrigin
   fullAccess?: boolean
   look?: ModeLook
 }
@@ -226,6 +238,30 @@ export class LiveAgentCatalog {
     return this.calibrated
   }
 
+  limitCandidates(options: ReadonlyMap<AgentId, AgentOptions>) {
+    return sortAgentIds(this.statuses.keys(), this.order).map((id) => {
+      const status = this.statuses.get(id)!
+      const saved = options.get(id)
+      return {
+        id,
+        name: status.name,
+        account: status.account?.label,
+        state: status.state,
+        registered: status.registered,
+        disabled: status.disabled,
+        officialDisabled: status.officialDisabled,
+        hidden: status.hidden,
+        uninstalled: status.uninstalled,
+        signIn: status.signIn,
+        credentialExpired: status.credentialExpired,
+        startable: visible(status) && isUsableState(stateOf(status)),
+        config: saved?.config,
+        levels: saved?.levels,
+        limits: status.limits,
+      }
+    })
+  }
+
   statusOf(id: AgentId): AgentStatus | undefined {
     return this.statuses.get(id)
   }
@@ -337,6 +373,65 @@ function validId(value: unknown): value is string {
   )
 }
 
+// Expose only human-readable origin labels. Provider ids, endpoints and raw
+// descriptions are unnecessary for filtering and must stay on the host.
+function attachModelOrigins(
+  choices: Choice[],
+  options?: ConfigOption['choices'],
+  providers?: ReadonlyMap<string, string>,
+): void {
+  const sourceOptions = new Map(options?.map((choice) => [choice.value, choice]))
+  const facts: ModelOriginItem[] = []
+  const labels = new Map<string, string>()
+  const gateway = (description?: string): string | undefined => {
+    const via = /(?:^|\s·\s)via (\S.*)$/.exec(description ?? '')?.[1]?.trim()
+    if (via && !via.includes('://') && validId(via))
+      return via.charAt(0).toUpperCase() + via.slice(1)
+  }
+  const gateways = new Set(options?.flatMap((choice) => gateway(choice.description) ?? []))
+  const [commonGateway] = gateways.size === 1 ? gateways : []
+  for (const { id, name } of choices) {
+    const provider = decodeProviderModelChoice(id)
+    const option = sourceOptions.get(id)
+    const via = gateway(option?.description) ?? commonGateway
+    const group = option?.group?.trim()
+    const explicit = option?.modelId
+    const qualified = explicit && id.endsWith('/' + explicit)
+    const native = qualified ? id.slice(0, -(explicit.length + 1)) : undefined
+    const source = provider
+      ? (providers?.get(provider.providerId) ?? name.split(' · ')[0])
+      : via || group || native
+    const modelId = provider?.modelId ?? (qualified ? id : (explicit ?? option?.canonicalId ?? id))
+    if (!source || source.includes('://') || !validId(source) || !validId(modelId)) continue
+    const sourceId = provider?.providerId ?? `native:${source}`
+    // Duplicate provider names need distinct menu labels without exposing provider ids.
+    if (!labels.has(sourceId)) labels.set(sourceId, `#${labels.size + 1}`)
+    const after = /\s·\s+(.+?)(?=\s+\(|$)/
+    const upstream =
+      via && !provider && modelIdNamespace(modelId) ? after.exec(option?.name ?? name)?.[1] : null
+    const displayName = name.startsWith(source + ' · ') ? name.slice(source.length + 3) : name
+    facts.push({
+      key: id,
+      displayName: upstream ? displayName.replace(after, '') : displayName,
+      modelId,
+      sourceId: labels.get(sourceId)!,
+      sourceName: source,
+      ...(upstream && validId(upstream) ? { upstreamName: upstream } : {}),
+    })
+  }
+  const origins = resolveModelOrigins(facts)
+  const display = new Map(facts.map((entry) => [entry.key, entry.displayName]))
+  for (const choice of choices) {
+    const origin = origins.get(choice.id)
+    if (origin && validId(origin.source) && (!origin.upstream || validId(origin.upstream))) {
+      choice.origin = origin
+      if (!decodeProviderModelChoice(choice.id) && origin.upstream) {
+        choice.name = display.get(choice.id) ?? choice.name
+      }
+    }
+  }
+}
+
 // The host dispatches synthetic mode ids specially, regardless of the category.
 // An ambiguous option must never turn a model or effort pick into a mode change.
 export function selectChoices(agentId: AgentId, option: ConfigOption): Choice[] {
@@ -358,11 +453,13 @@ export function selectChoices(agentId: AgentId, option: ConfigOption): Choice[] 
     choices.set(value, {
       id: value,
       name: validId(title) ? title : value,
-      ...(category === 'mode' && { look: modeLook(value) }),
-      ...(category === 'mode' && isFullAccessMode(value) && { fullAccess: true }),
+      ...(category === 'mode' && { look: modeLook(value, agentId) }),
+      ...(category === 'mode' && isFullAccessMode(value, agentId) && { fullAccess: true }),
     })
   }
-  return [...choices.values()]
+  const selected = [...choices.values()]
+  if (category === 'model') attachModelOrigins(selected, option.choices)
+  return selected
 }
 
 function selection(
@@ -396,7 +493,7 @@ function selection(
 }
 
 export type ControlKind =
-  'effort' | 'speed' | 'ultracode' | 'thinking' | 'context' | 'collaboration'
+  'effort' | 'speed' | 'ultracode' | 'thinking' | 'context' | 'collaboration' | 'preset'
 
 export function isCollaborationOption(
   agentId: AgentId,
@@ -416,6 +513,13 @@ export function isCollaborationOption(
 
 export function controlKind(agentId: AgentId, option: ConfigOption): ControlKind | undefined {
   if (isCollaborationOption(agentId, option)) return 'collaboration'
+  if (
+    option.id === 'agent_preset' &&
+    harnessOf(agentId) === 'deepseek' &&
+    option.category === 'other' &&
+    option.type === 'select'
+  )
+    return 'preset'
   if (option.category === 'thought_level' && option.type === 'select') return 'effort'
   if (
     isSpeedOption(option) &&
@@ -438,7 +542,7 @@ export function controlKind(agentId: AgentId, option: ConfigOption): ControlKind
     return 'context'
 }
 
-function draftControls(checked: CheckedAgent, key?: string) {
+function draftControls(checked: CheckedAgent, key = checked.model?.value) {
   const { entry, picks } = checked
   const config = entry?.config ?? []
   const kindOf = (option: ConfigOption) => controlKind(checked.agentId, option)
@@ -469,17 +573,27 @@ function draftControls(checked: CheckedAgent, key?: string) {
             ? pick.value
             : undefined
     const picked =
-      candidate !== undefined && isConfigValue(option, candidate) ? candidate : undefined
-    const remembered =
-      kind === 'speed'
-        ? speedValueForOption(option, entry?.remembered)
-        : kind === 'collaboration'
-          ? undefined
-          : entry?.remembered[option.id]
+      !option.locked && candidate !== undefined && isConfigValue(option, candidate)
+        ? candidate
+        : undefined
+    let remembered: string | boolean | null | undefined
+    if (kind === 'speed') {
+      remembered = speedValueForOption(option, entry?.remembered)
+    } else if (kind === 'effort' && entry?.rememberedEfforts !== undefined) {
+      // An empty map means the host tracks each model independently. Never carry
+      // an unrelated model's global level into a new or unsupported choice.
+      const saved = rememberedEffortForModel(entry.rememberedEfforts, key, ownModel)
+      remembered = supportedRememberedEffort(option, saved)
+    } else if (kind !== 'collaboration') {
+      remembered = entry?.remembered[option.id]
+    }
     // Provisional effort is the last session's selection, not a new-session default.
     const initial = kind === 'effort' && entry?.provisional && !provider ? undefined : option.value
     const value =
-      picked ?? (remembered != null && isConfigValue(option, remembered) ? remembered : initial)
+      picked ??
+      (!option.locked && remembered != null && isConfigValue(option, remembered)
+        ? remembered
+        : initial)
     if (option.type === 'select' && !selectChoices(checked.agentId, option).length) return
     controls.push({ kind, option, value, picked })
   }
@@ -568,6 +682,11 @@ export class LiveAgents {
           choices.push({ id, name })
         }
       }
+      attachModelOrigins(
+        choices,
+        model && entry?.config.find((item) => item.id === model.optionId)?.choices,
+        new Map(providers.map((provider) => [provider.id, provider.name])),
+      )
       if (disabled || config.defaultSelection?.kind === 'provider') {
         value = choices.find((c) => c.id === bound?.defaultModel)?.id ?? value
       }
@@ -819,7 +938,9 @@ export class LiveAgents {
         if (checked.revisions.get(model) !== revision) throw new PreviewError('conflict')
         const option = controls.find((c) => c.kind === kind)?.option
         if (!option || !isConfigValue(option, value)) throw new PreviewError('invalid_request')
-        if (kind === 'effort' && typeof value === 'string') checked.efforts.set(model, value)
+        if (option.locked) throw new PreviewError('operation_restricted')
+        if (kind === 'effort' && typeof value === 'string')
+          checked.efforts.set(model ?? checked.model?.value, value)
         else checked.picks.set(kind, { id: option.id, value })
         checked.revisions.clear()
       },

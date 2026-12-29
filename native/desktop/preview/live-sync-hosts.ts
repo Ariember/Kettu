@@ -396,6 +396,7 @@ export function createHostSyncAdapter(
     }
     assertAlive()
     return {
+      settings: [],
       upserts: batch.upserts.flatMap((item) => outcomes.get(item) ?? []),
       deletes: batch.deletes.flatMap((item) => outcomes.get(item) ?? []),
     }

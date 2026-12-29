@@ -148,7 +148,7 @@ export interface NativeFileIoKernel {
     kind: 'file' | 'folder',
     platform: Platform,
   ): Promise<void>
-  fileIoSaveBytes(options: NativeSaveBytesOptions, data: Buffer): Promise<void>
+  fileIoSaveBytes(options: NativeSaveBytesOptions, data: Buffer): Promise<NativeFileStamp>
   fileIoUploadBytes(
     root: string,
     relativePath: string,
@@ -364,7 +364,10 @@ export function createEntryNative(
   return runNative(hostKernel().fileIoCreate(root, relativePath, kind, platform))
 }
 
-export function saveBytesNative(options: NativeSaveBytesOptions, data: Uint8Array): Promise<void> {
+export function saveBytesNative(
+  options: NativeSaveBytesOptions,
+  data: Uint8Array,
+): Promise<NativeFileStamp> {
   return runNative(hostKernel().fileIoSaveBytes(options, asBuffer(data)))
 }
 

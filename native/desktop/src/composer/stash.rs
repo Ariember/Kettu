@@ -1,13 +1,13 @@
 //! New-session stashes belong to the project draft. Established conversations
 //! keep their own stashes and cancelled turns.
+mod menu;
+
+pub(super) use menu::{Menu, Toolbar};
+
 use super::{Attachment, AttachmentKind, Composer, ComposerMenu};
-use crate::{
-    Message, Page, Session, Workbench,
-    ui::{col, icon, row},
-};
+use crate::{Message, Page, Session, Workbench};
 use gpui::Focusable as _;
-use gpui::{ClipboardItem, Context, Div, Role, Task, Window, div, point, prelude::*, px};
-use gpui_component::tooltip::Tooltip;
+use gpui::{Context, Task, Window, point, px};
 use std::{collections::VecDeque, time::Duration};
 
 const MAX_ITEMS: usize = 50;
@@ -54,9 +54,10 @@ impl Prompt {
 
 #[derive(Default)]
 pub(crate) struct Stash {
+    pub(crate) computers: super::host_mentions::Bindings,
     items: Vec<Prompt>,
-    expanded: bool,
     removed: Vec<(usize, Prompt)>,
+    cleared: bool,
     undo: Option<Task<()>>,
     sent: VecDeque<(String, Prompt)>,
     interrupted: Option<Prompt>,
@@ -118,8 +119,40 @@ impl Stash {
         } else {
             std::mem::replace(&mut self.items[index], draft)
         };
-        self.expanded = false;
         Some(result)
+    }
+
+    fn remove(&mut self, index: Option<usize>) -> bool {
+        match index {
+            Some(i) if i < self.items.len() => self.removed.push((i, self.items.remove(i))),
+            None if !self.items.is_empty() => {
+                self.removed.extend(self.items.drain(..).enumerate().rev());
+            }
+            _ => return false,
+        }
+        self.cleared = index.is_none();
+        true
+    }
+
+    fn undo_removals(&mut self) -> bool {
+        if self.items.len() + self.removed.len() > MAX_ITEMS
+            || self
+                .items
+                .iter()
+                .chain(self.removed.iter().map(|(_, p)| p))
+                .map(Prompt::bytes)
+                .sum::<usize>()
+                > MAX_BYTES
+        {
+            return false;
+        }
+        self.undo = None;
+        // Replaying the steps backwards also restores the positions of multiple
+        // consecutive removals from the same slot.
+        while let Some((index, item)) = self.removed.pop() {
+            self.items.insert(index.min(self.items.len()), item);
+        }
+        true
     }
 
     fn remember(&mut self, wire: String, draft: Prompt) {
@@ -251,11 +284,6 @@ impl Stash {
                 .as_deref()
                 .is_some_and(|text| !text.trim().is_empty())
     }
-
-    #[cfg(feature = "visual-tests")]
-    pub(crate) fn state(&self) -> (usize, bool) {
-        (self.items.len(), self.expanded)
-    }
 }
 
 impl Composer {
@@ -307,6 +335,14 @@ impl Session {
 }
 
 impl Workbench {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn stash_state(&self, id: usize) -> (usize, bool) {
+        (
+            self.prompt_stash(id).items.len(),
+            self.active == id && self.composer.open_menu == Some(ComposerMenu::Stash),
+        )
+    }
+
     pub(crate) fn prompt_stash(&self, id: usize) -> &Stash {
         let session = &self.sessions[id];
         session
@@ -315,7 +351,7 @@ impl Workbench {
             .unwrap_or(&session.stash)
     }
 
-    fn prompt_stash_mut(&mut self, id: usize) -> &mut Stash {
+    pub(super) fn prompt_stash_mut(&mut self, id: usize) -> &mut Stash {
         let session = &mut self.sessions[id];
         self.composer
             .new_session_stash_mut(session)
@@ -444,30 +480,36 @@ impl Workbench {
             return;
         }
         let mut draft = self.composer.snapshot(cx);
-        let mut stashed = false;
-        let stash = self.prompt_stash_mut(self.active);
         if draft.empty() {
-            if stash.items.is_empty() {
-                return;
+            self.composer.dismissed_at = None;
+            self.toggle_composer_menu(ComposerMenu::Stash, Default::default(), cx);
+            if self.composer.open_menu.is_none() {
+                self.composer.focus(window, cx);
             }
-            stash.expanded = !stash.expanded;
-        } else {
-            draft.manual = true;
-            if !stash.accepts(&draft, None) {
-                return self.full_stash_notice(cx);
-            }
-            stash.items.insert(0, draft);
-            stash.expanded = false;
-            self.with_suppressed_draft_change(|this| {
-                this.composer.put(Prompt::default(), window, cx);
-            });
-            stashed = true;
+            return;
         }
-        if stashed {
-            self.flush_live_draft_after_stash(self.active, cx);
+        if let Some(reason) = self.stash_blocker() {
+            return self.notice(reason, cx);
         }
+        draft.manual = true;
+        let stash = self.prompt_stash_mut(self.active);
+        if !stash.accepts(&draft, None) {
+            return self.full_stash_notice(cx);
+        }
+        stash.items.insert(0, draft);
+        self.with_suppressed_draft_change(|this| {
+            this.composer.put(Prompt::default(), window, cx);
+        });
+        self.flush_live_draft_after_stash(self.active, cx);
         self.composer.focus(window, cx);
         cx.notify();
+    }
+
+    fn stash_blocker(&self) -> Option<&'static str> {
+        if self.live.is_some() {
+            return self.attachment_notice(&self.composer.drafts.current, self.active);
+        }
+        None
     }
 
     pub(crate) fn restore_stash(
@@ -478,6 +520,9 @@ impl Workbench {
     ) {
         if self.composer.is_composing(cx) {
             return;
+        }
+        if let Some(reason) = self.stash_blocker() {
+            return self.notice(reason, cx);
         }
         let mut current = self.composer.snapshot(cx);
         current.manual = true;
@@ -500,13 +545,8 @@ impl Workbench {
         let id = self.active;
         let project = self.sessions[id].stash_project().map(str::to_owned);
         let stash = self.prompt_stash_mut(id);
-        stash.removed = match index {
-            Some(i) if i < stash.items.len() => vec![(i, stash.items.remove(i))],
-            Some(_) => return,
-            None => stash.items.drain(..).enumerate().collect(),
-        };
-        if stash.items.is_empty() {
-            stash.expanded = false;
+        if !stash.remove(index) {
+            return;
         }
         stash.undo = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_secs(6)).await;
@@ -518,285 +558,29 @@ impl Workbench {
                         stash.removed.clear();
                     }
                 } else {
-                    this.sessions[id].stash.removed.clear();
+                    if let Some(session) = this.sessions.get_mut(id) {
+                        session.stash.removed.clear();
+                    }
                 }
                 cx.notify();
             });
         }));
+        let count = self.prompt_stash(id).count();
+        self.composer
+            .stash_menu
+            .select(index.unwrap_or_default(), count);
         self.flush_live_draft_after_stash(id, cx);
         cx.notify();
     }
 
     pub(crate) fn undo_remove_stash(&mut self, cx: &mut Context<Self>) {
-        let stash = self.prompt_stash_mut(self.active);
-        if stash.items.len() + stash.removed.len() > MAX_ITEMS
-            || stash
-                .items
-                .iter()
-                .chain(stash.removed.iter().map(|(_, p)| p))
-                .map(Prompt::bytes)
-                .sum::<usize>()
-                > MAX_BYTES
-        {
+        if !self.prompt_stash_mut(self.active).undo_removals() {
             return self.full_stash_notice(cx);
         }
-        stash.undo = None;
-        for (index, item) in std::mem::take(&mut stash.removed) {
-            stash.items.insert(index.min(stash.items.len()), item);
-        }
+        let count = self.prompt_stash(self.active).count();
+        self.composer.stash_menu.select(0, count);
         self.flush_live_draft_after_stash(self.active, cx);
         cx.notify();
-    }
-}
-
-impl Workbench {
-    pub(super) fn stash_trigger(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let title = t.tr("Stash draft  Alt+Shift+S", "暂存草稿  Alt+Shift+S");
-        row()
-            .id("stash-prompt")
-            .size(px(26.))
-            .flex_shrink_0()
-            .justify_center()
-            .rounded(px(8.))
-            .role(Role::Button)
-            .aria_label(title)
-            .focusable()
-            .tab_stop(true)
-            .cursor_pointer()
-            .hover(|s| s.bg(t.c("composer-chip-hover")))
-            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.stash_shortcut(window, cx)))
-            .child(icon("ArchiveArrowDownIcon", 16., t.c("composer-muted")))
-    }
-
-    pub(super) fn stash_tray(
-        &self,
-        index: usize,
-        empty: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let stash = self.prompt_stash(index);
-        let focused = index == self.active;
-        let count = stash.items.len();
-        if count == 0 && stash.removed.is_empty() {
-            return None;
-        }
-        let t = self.theme;
-        let mut tray = col()
-            .min_w_0()
-            .p(px(4.))
-            .text_size(px(12.))
-            .text_color(t.c("composer-muted"));
-        let control = |id: &'static str, label: &'static str| {
-            row()
-                .id(id)
-                .when(focused, |d| {
-                    d.role(Role::Button)
-                        .aria_label(label)
-                        .tab_stop(true)
-                        .focusable()
-                })
-                .h(px(22.))
-                .px(px(6.))
-                .rounded(px(6.))
-                .flex_shrink_0()
-                .hover(|s| s.bg(t.c("composer-chip-hover")))
-                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                .cursor_pointer()
-                .child(label)
-        };
-        if count > 0 {
-            let label = if t.zh {
-                format!("已暂存 {count} 条")
-            } else {
-                format!("{count} stashed")
-            };
-            let toggle = if stash.expanded {
-                t.tr("Hide", "收起")
-            } else {
-                t.tr("Expand", "展开")
-            };
-            tray = tray.child(
-                row()
-                    .h(px(29.))
-                    .px(px(6.))
-                    .gap(px(5.))
-                    .child(icon("ArchiveArrowDownIcon", 15., t.c("composer-muted")))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(stash.expanded, |row| {
-                        row.child(control("stash-clear", t.tr("Clear all", "清空")).when(
-                            focused,
-                            |d| {
-                                d.on_click(
-                                    cx.listener(|this, _, _, cx| this.remove_stashed(None, cx)),
-                                )
-                            },
-                        ))
-                    })
-                    .child(control("stash-expand", toggle).when(focused, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| {
-                            let tray = this.prompt_stash_mut(this.active);
-                            tray.expanded = !tray.expanded;
-                            cx.notify();
-                        }))
-                    })),
-            );
-            let mut rows = col().id("stash-list").max_h(px(124.)).overflow_y_scroll();
-            for (i, item) in stash
-                .items
-                .iter()
-                .take(if stash.expanded { count } else { 1 })
-                .enumerate()
-            {
-                let title = if !item.text.trim().is_empty() {
-                    item.text
-                        .trim_start()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(140)
-                        .collect()
-                } else if let Some(first_quote) = item.quotes.first() {
-                    super::draft_quotes::quote_summary(&first_quote.text)
-                        .chars()
-                        .take(140)
-                        .collect()
-                } else {
-                    item.attachments
-                        .first()
-                        .map(|a| a.name.clone())
-                        .unwrap_or_default()
-                };
-                let restore = if empty {
-                    t.tr("Restore", "恢复")
-                } else {
-                    t.tr("Swap", "互换恢复")
-                };
-                let mut line = row()
-                    .id(("stashed", i))
-                    .h(px(30.))
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .px(px(5.))
-                    .gap(px(4.))
-                    .rounded(px(8.))
-                    .hover(|s| s.bg(t.c("composer-chip-hover")))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_color(t.c("composer-ink"))
-                            .child(title),
-                    )
-                    .when(!item.quotes.is_empty(), |r| {
-                        r.child(icon("QuoteDownIcon", 12., t.c("composer-muted")))
-                            .child(item.quotes.len().to_string())
-                    })
-                    .when(!item.attachments.is_empty(), |r| {
-                        r.child(icon("Attachment01Icon", 13., t.c("composer-muted")))
-                            .child(item.attachments.len().to_string())
-                    })
-                    .child(
-                        row()
-                            .id(("stash-restore", i))
-                            .h(px(22.))
-                            .px(px(6.))
-                            .flex_shrink_0()
-                            .rounded(px(7.))
-                            .when(focused, |d| {
-                                d.role(Role::Button)
-                                    .aria_label(restore)
-                                    .focusable()
-                                    .tab_stop(true)
-                            })
-                            .cursor_pointer()
-                            .bg(t.c("composer-bg"))
-                            .hover(|s| s.bg(t.c("control-on-tint")))
-                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                            .child(restore)
-                            .when(focused, |d| {
-                                d.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.restore_stash(i, window, cx)
-                                }))
-                            }),
-                    );
-                for (copy, icon_name, label) in [
-                    (true, "Copy01Icon", t.tr("Copy", "复制")),
-                    (false, "Delete02Icon", t.tr("Delete", "删除")),
-                ] {
-                    if copy && item.text.is_empty() && item.quotes.is_empty() {
-                        continue;
-                    }
-                    line = line.child(
-                        row()
-                            .id((if copy { "copy-stash" } else { "remove-stash" }, i))
-                            .size(px(22.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .when(focused, |d| {
-                                d.role(Role::Button)
-                                    .aria_label(label)
-                                    .focusable()
-                                    .tab_stop(true)
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.c("composer-bg")))
-                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                            .when(focused, |d| {
-                                d.on_click(cx.listener(move |this, _, _, cx| {
-                                    if copy {
-                                        let copied = this
-                                            .prompt_stash(this.active)
-                                            .items
-                                            .get(i)
-                                            .cloned()
-                                            .and_then(|prompt| {
-                                                if prompt.quotes.is_empty() {
-                                                    Some(prompt.text)
-                                                } else {
-                                                    this.composer.quote_clipboard.copy_all_quotes(
-                                                        &prompt.quotes,
-                                                        &prompt.text,
-                                                    )
-                                                }
-                                            });
-                                        if let Some(plain) = copied {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(plain));
-                                            this.notice(t.tr("Copied", "已复制"), cx);
-                                        }
-                                    } else {
-                                        this.remove_stashed(Some(i), cx);
-                                    }
-                                }))
-                            })
-                            .child(icon(icon_name, 14., t.c("composer-muted"))),
-                    );
-                }
-                rows = rows.child(line);
-            }
-            tray = tray.child(rows);
-        }
-        if !stash.removed.is_empty() {
-            tray = tray.child(
-                row()
-                    .px(px(6.))
-                    .h(px(28.))
-                    .justify_between()
-                    .child(t.tr("Removed from stash", "已移除暂存"))
-                    .child(
-                        control("stash-undo", t.tr("Undo", "撤销")).when(focused, |d| {
-                            d.on_click(cx.listener(|this, _, _, cx| this.undo_remove_stash(cx)))
-                        }),
-                    ),
-            );
-        }
-        Some(tray)
     }
 }
 
@@ -843,6 +627,34 @@ mod tests {
         assert!(!session.stash_or_defer("pending".into(), Some(&mut project)));
         assert_eq!(project.take_deferred_return(), None);
         assert_eq!(session.take_deferred_return().as_deref(), Some("pending"));
+    }
+
+    #[test]
+    fn undo_restores_every_row_removed_in_the_same_window_in_order() {
+        let mut s = Stash::default();
+        s.items = ["a", "b", "c", "d"].map(draft).into();
+        assert!(s.remove(Some(1)));
+        assert!(s.remove(Some(1)));
+        assert!(!s.cleared);
+        assert!(s.remove(None));
+        assert!(s.cleared && s.items.is_empty());
+        assert!(s.undo_removals());
+        assert_eq!(
+            s.items.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        assert!(s.removed.is_empty());
+    }
+
+    #[test]
+    fn undo_rejects_overflow_without_discarding_a_newer_prompt() {
+        let mut s = Stash::default();
+        s.items.push(draft("old"));
+        assert!(s.remove(None));
+        s.items.resize(MAX_ITEMS, draft("new"));
+        assert!(!s.undo_removals());
+        assert_eq!(s.removed.len(), 1);
+        assert!(s.items.iter().all(|p| p.text == "new"));
     }
 
     #[test]

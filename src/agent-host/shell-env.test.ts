@@ -207,6 +207,38 @@ describe('applyAgentProxy (#3108)', () => {
   })
 })
 
+describe('proxy variables of the environment, for programs that read one letter case', () => {
+  // What proxy apps offer to copy into a shell's startup file.
+  const copied: Env = {
+    https_proxy: 'http://127.0.0.1:7890',
+    http_proxy: 'http://127.0.0.1:7890',
+    all_proxy: 'socks5://127.0.0.1:7890',
+  }
+
+  it('gives an agent lowercase variables in uppercase too', () => {
+    const env = applyAgentProxy(copied, { mode: 'environment' }, undefined, 'darwin')
+    expect(env).toMatchObject({
+      ...copied,
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+    })
+    // A SOCKS address stays under the names the user gave it: some programs stop at one.
+    expect(env.ALL_PROXY).toBeUndefined()
+  })
+
+  it('keeps names that are set, empty ones and SOCKS addresses as they are', () => {
+    const own = { HTTPS_PROXY: 'http://a:1', https_proxy: 'http://b:2', HTTP_PROXY: '' }
+    expect(applyProxy(own, { mode: 'environment' }, 'linux')).toMatchObject(own)
+    const socks = applyProxy({ https_proxy: 'socks5://c:3' }, { mode: 'environment' }, 'linux')
+    expect(socks.HTTPS_PROXY).toBeUndefined()
+  })
+
+  it('adds no second spelling on Windows, whose names have no case', () => {
+    const env = applyProxy({ https_proxy: 'http://b:2' }, { mode: 'environment' }, 'win32')
+    expect(Object.keys(env).filter((name) => /^https_proxy$/i.test(name))).toEqual(['https_proxy'])
+  })
+})
+
 describe('EnvironmentService per-agent proxy isolation (#3108)', () => {
   it('isolates per-agent proxy overrides from global agentEnv() and other agents', async () => {
     const service = createEnvService({
@@ -306,6 +338,42 @@ describe('proxy off mode and automatic ownRelay NO_PROXY bypass (#5159)', () => 
         ownRelayUrl: 'https://relay.internal:4443',
       }),
     ).toEqual({ PATH: '/usr/bin' })
+  })
+
+  it('ignores invalid saved custom proxy URLs with path, query, or fragment instead of exporting them', () => {
+    const base: Env = {
+      PATH: '/usr/bin',
+      HTTP_PROXY: 'http://env-proxy:8080',
+      HTTPS_PROXY: 'http://env-proxy:8080',
+    }
+    for (const badUrl of [
+      'http://alice:s3cr3t@127.0.0.1:3128/path',
+      'http://127.0.0.1:3128?q=1',
+      'http://127.0.0.1:3128#frag',
+      'not-a-url',
+    ]) {
+      expect(
+        applyProxy(base, { mode: 'custom', url: badUrl, noProxy: '.internal' }, 'linux'),
+        badUrl,
+      ).toEqual({ PATH: '/usr/bin' })
+      expect(
+        applyAgentProxy(
+          base,
+          { mode: 'environment' },
+          { mode: 'custom', url: badUrl, noProxy: '.internal' },
+          'linux',
+        ),
+        badUrl,
+      ).toEqual({ PATH: '/usr/bin' })
+    }
+    // Single trailing slash remains valid and normalized.
+    const trailingSlash = applyProxy(
+      base,
+      { mode: 'custom', url: 'http://127.0.0.1:3128/', noProxy: '' },
+      'linux',
+    )
+    expect(trailingSlash.HTTP_PROXY).toBe('http://127.0.0.1:3128')
+    expect(trailingSlash.HTTPS_PROXY).toBe('http://127.0.0.1:3128')
   })
 
   it('merges ownRelay host into NO_PROXY without duplicating or clobbering user entries', () => {
@@ -611,5 +679,84 @@ describe('Windows registry environment on reload (#9270)', () => {
     await service.ready()
     await service.reload()
     expect(service.agentEnv()).toMatchObject({ GitHub_Token: 'stale-value', NEW: 'yes' })
+  })
+
+  it('omits GIT_CONFIG longpaths triplet for KEY-scrubbing harnesses on Windows while keeping user GIT_CONFIG_* intact (#11238)', async () => {
+    const baseEnv = {
+      PATH: 'C:\\Windows\\System32',
+      ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    }
+    const service = new EnvironmentService({
+      platform: 'win32',
+      nodeRuntime: { command: 'node', env: {} },
+      baseEnv,
+      resolve: async () => ({
+        env: { ...baseEnv },
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: 'v22.0.0', npmPath: null, nodePath: null }),
+    })
+    await service.ready()
+
+    for (const agentId of [
+      'deepseek',
+      'deepseek~work',
+      'codex',
+      'codex~work',
+      'gemini',
+      'gemini~work',
+    ] as const) {
+      const env = service.agentEnv(agentId)
+      expect(env.GIT_CONFIG_COUNT).toBeUndefined()
+      expect(env.GIT_CONFIG_KEY_0).toBeUndefined()
+      expect(env.GIT_CONFIG_VALUE_0).toBeUndefined()
+    }
+
+    // Global env and non-scrubbing harnesses still receive Windows core.longpaths.
+    for (const env of [
+      service.agentEnv(),
+      service.agentEnv('claude-code'),
+      service.agentEnv('opencode'),
+    ]) {
+      expect(env.GIT_CONFIG_COUNT).toBe('1')
+      expect(env.GIT_CONFIG_KEY_0).toBe('core.longpaths')
+      expect(env.GIT_CONFIG_VALUE_0).toBe('true')
+    }
+
+    // Pre-existing user GIT_CONFIG_* variables are left untouched for scrubbing harnesses.
+    const withUserGit = {
+      ...baseEnv,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'alice',
+    }
+    const userService = new EnvironmentService({
+      platform: 'win32',
+      nodeRuntime: { command: 'node', env: {} },
+      baseEnv: withUserGit,
+      resolve: async () => ({
+        env: { ...withUserGit },
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: 'v22.0.0', npmPath: null, nodePath: null }),
+    })
+    await userService.ready()
+
+    const dshEnv = userService.agentEnv('deepseek')
+    expect(dshEnv.GIT_CONFIG_COUNT).toBe('1')
+    expect(dshEnv.GIT_CONFIG_KEY_0).toBe('user.name')
+    expect(dshEnv.GIT_CONFIG_VALUE_0).toBe('alice')
+    expect(dshEnv.GIT_CONFIG_KEY_1).toBeUndefined()
+
+    const claudeEnv = userService.agentEnv('claude-code')
+    expect(claudeEnv.GIT_CONFIG_COUNT).toBe('2')
+    expect(claudeEnv.GIT_CONFIG_KEY_1).toBe('core.longpaths')
+    expect(claudeEnv.GIT_CONFIG_VALUE_1).toBe('true')
   })
 })

@@ -1507,6 +1507,23 @@ pub(crate) fn render_card(
             .gap(px(6.0));
 
         for r in &review.rows {
+            let label = if review.kind == ReviewKind::Takeover && t.zh {
+                match r.label.as_str() {
+                    "Agent" => "智能体",
+                    "Model" => "模型",
+                    "Effort" => "推理强度",
+                    "Agent disabled" => "智能体已停用",
+                    "Sign-in expired" => "登录已失效",
+                    "Quota reached" => "额度已用完",
+                    "Turns carried" => "带入轮数",
+                    "Omitted turns" => "省略轮数",
+                    "Dropped subagents" => "未转移的子智能体",
+                    _ => &r.label,
+                }
+                .to_owned()
+            } else {
+                r.label.clone()
+            };
             let value_el = if let Some(before) = r.before.as_ref() {
                 row()
                     .min_w_0()
@@ -1555,7 +1572,7 @@ pub(crate) fn render_card(
                         div()
                             .text_size(px(t.ui - 1.5))
                             .text_color(t.c("thread-muted"))
-                            .child(r.label.clone()),
+                            .child(label),
                     )
                     .child(div().min_w_0().text_size(px(t.ui - 0.5)).child(value_el))
             } else {
@@ -1570,7 +1587,7 @@ pub(crate) fn render_card(
                             .flex_none()
                             .text_size(px(t.ui - 1.0))
                             .text_color(t.c("thread-muted"))
-                            .child(r.label.clone()),
+                            .child(label),
                     )
                     .child(
                         div()

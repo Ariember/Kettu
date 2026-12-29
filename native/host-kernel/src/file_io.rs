@@ -839,7 +839,7 @@ pub fn file_io_create(
 pub fn file_io_save_bytes(
     options: NativeSaveBytesOptions,
     data: Buffer,
-) -> AsyncTask<FileTask<()>> {
+) -> AsyncTask<FileTask<NativeFileStamp>> {
     FileTask::with_buffer(data, move |bytes| {
         let expected = match (options.expected_mtime, options.expected_size) {
             (Some(mtime), Some(size)) => Some((mtime, size)),
@@ -1236,7 +1236,7 @@ mod tests {
         let stamp = file_stamp_sync(ws.root_str(), "nested/doc.txt", plat)
             .unwrap()
             .unwrap();
-        save_bytes_sync(
+        let written = save_bytes_sync(
             ws.root_str(),
             "nested/doc.txt",
             plat,
@@ -1249,6 +1249,12 @@ mod tests {
             fs::read(ws.root.join("nested/doc.txt")).unwrap(),
             b"saved-bytes"
         );
+        let visible = file_stamp_sync(ws.root_str(), "nested/doc.txt", plat)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.mtime, visible.mtime);
+        assert_eq!(written.size, b"saved-bytes".len() as f64);
+        assert_eq!(written.size, visible.size);
         let stale = save_bytes_sync(
             ws.root_str(),
             "nested/doc.txt",

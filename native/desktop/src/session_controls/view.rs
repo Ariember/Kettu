@@ -17,7 +17,7 @@ use crate::{
 
 const NARROW_WIDTH: f32 = 460.;
 
-fn ghost_button(
+pub(super) fn ghost_button(
     id: (&'static str, usize),
     label: impl Into<String>,
     enabled: bool,
@@ -214,7 +214,15 @@ impl Workbench {
             for (idx, hooks) in ctrl.pending_hooks.iter().enumerate() {
                 items.push(self.render_project_hooks_card(id, idx, hooks, narrow, interactive, cx));
             }
-            if let Some(continue_at) = ctrl.continue_at {
+            if let Some(notice) = ctrl.limit_notice.as_ref() {
+                if let Some(banner) = self.render_limit_notice(id, notice, narrow, interactive, cx)
+                {
+                    items.push(banner);
+                }
+            } else if !ctrl.limit_managed
+                && let Some(continue_at) = ctrl.continue_at
+                && continue_at > crate::routines_live::now_ms()
+            {
                 items.push(self.render_continue_banner(id, continue_at, narrow, interactive, cx));
             }
             for (idx, notice) in ctrl.notices.iter().enumerate() {

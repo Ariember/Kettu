@@ -14,6 +14,14 @@ import {
   type NativeExecKernel,
   type NativeExecResult,
 } from '../native-exec'
+import {
+  appendGitConfig,
+  BASE_GIT_OVERRIDES,
+  hardenGitExec,
+  isGitExecutable,
+  NETWORK_GIT_SUBCOMMANDS,
+  parseGitInvocation,
+} from './safe-config'
 
 export type ExecFailure =
   'not-found' | 'cwd-missing' | 'timeout' | 'max-buffer' | 'killed' | 'spawn'
@@ -67,6 +75,13 @@ export interface NativeGitContext {
   signal: AbortSignal
 }
 
+const execEnvs = new WeakMap<Exec, () => NodeJS.ProcessEnv>()
+
+/** Returns the base environment supplier for an `Exec` built by `createExec`, if known. */
+export function execBaseEnv(exec: Exec): NodeJS.ProcessEnv | undefined {
+  return execEnvs.get(exec)?.()
+}
+
 export interface ExecRunner {
   exec: Exec
   withNativeGit<T>(run: (context: NativeGitContext) => Promise<T>): Promise<T>
@@ -79,6 +94,7 @@ export interface ExecRunner {
 export const CHILD_ENV: NodeJS.ProcessEnv = {
   GIT_OPTIONAL_LOCKS: '0',
   GIT_TERMINAL_PROMPT: '0',
+  GIT_PAGER: 'cat',
   GCM_INTERACTIVE: 'never',
   GH_PROMPT_DISABLED: '1',
   GH_NO_UPDATE_NOTIFIER: '1',
@@ -100,38 +116,14 @@ export const GH_QUEUE_TIMEOUT_MULTIPLIER = 6
 /** Multiplies `timeoutMs` for `git status` queue waiting so queued scans do not starve behind a slow repo. */
 export const STATUS_QUEUE_TIMEOUT_MULTIPLIER = 6
 
-const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--super-prefix',
-  '--config-env',
-])
-const NETWORK_GIT_SUBCOMMANDS = new Set(['fetch', 'pull', 'push', 'ls-remote', 'clone'])
-
 export type ExecPoolKind = 'local' | 'status' | 'network' | 'gh'
-
-function gitSubcommand(args: readonly string[]): string | null {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!
-    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
-      i++
-      continue
-    }
-    if (arg.startsWith('-')) continue
-    return arg
-  }
-  return null
-}
 
 /** Separates heavy `git status`, network git, and `gh`/`glab` from fast local git commands. */
 export function classifyExecPool(file: string, args: readonly string[]): ExecPoolKind {
   const base = file.replace(/^.*[\\/]/, '').toLowerCase()
   if (base === 'gh' || base === 'gh.exe' || base === 'glab' || base === 'glab.exe') return 'gh'
-  if (base === 'git' || base === 'git.exe') {
-    const subcommand = gitSubcommand(args)
+  if (isGitExecutable(file)) {
+    const { subcommand } = parseGitInvocation(args, undefined)
     if (subcommand === 'status') return 'status'
     if (subcommand !== null && NETWORK_GIT_SUBCOMMANDS.has(subcommand)) return 'network'
   }
@@ -406,10 +398,10 @@ export function createExec(
     const poolKind = classifyExecPool(file, args)
     if (ready && (poolKind === 'network' || poolKind === 'gh')) await ready()
     const startedAt = Date.now()
-    const env = mergeExecEnv([getEnv(), CHILD_ENV, options.env], platform)
+    const baseEnv = mergeExecEnv([getEnv(), CHILD_ENV, options.env], platform)
     let command: string | null
     try {
-      command = await commandPath(file, env)
+      command = await commandPath(file, baseEnv)
     } catch (error) {
       return cancelledResult(options.signal) ?? failed('spawn', controlledNativeErrorMessage(error))
     }
@@ -437,6 +429,23 @@ export function createExec(
     try {
       const afterSlotCancel = cancelledResult(options.signal)
       if (afterSlotCancel) return afterSlotCancel
+      let execArgs = args
+      let env = baseEnv
+      if (isGitExecutable(file)) {
+        // Inspect only granted commands, after queueing, so a burst cannot start unbounded
+        // config/index scans and a queued command sees the latest repository settings.
+        try {
+          const hardened = await hardenGitExec(args, baseEnv, options.cwd, options.env)
+          execArgs = hardened.args
+          env = mergeExecEnv([hardened.env], platform)
+        } catch (error) {
+          return (
+            cancelledResult(options.signal) ?? failed('spawn', controlledNativeErrorMessage(error))
+          )
+        }
+        const afterConfigCancel = cancelledResult(options.signal)
+        if (afterConfigCancel) return afterConfigCancel
+      }
       let execTimeoutMs: number
       if (separateQueueTimeout) {
         execTimeoutMs = options.timeoutMs
@@ -455,7 +464,7 @@ export function createExec(
       if (options.stdin !== undefined) {
         return await runWithStdin(
           command,
-          args,
+          execArgs,
           options.cwd,
           env,
           execTimeoutMs,
@@ -469,7 +478,7 @@ export function createExec(
 
       return await runNative(
         command,
-        args,
+        execArgs,
         options.cwd,
         env,
         execTimeoutMs,
@@ -663,7 +672,8 @@ export function createExec(
     const early = cancelledResult(undefined)
     if (early) throw new CommandError('git', early)
     const deadline = Date.now() + GIT_TIMEOUT_MS
-    const env = mergeExecEnv([getEnv(), CHILD_ENV], platform)
+    const baseEnv = mergeExecEnv([getEnv(), CHILD_ENV], platform)
+    const env = mergeExecEnv([appendGitConfig(baseEnv, BASE_GIT_OVERRIDES)], platform)
     let binary: string | null
     try {
       binary = await commandPath('git', env)
@@ -703,6 +713,8 @@ export function createExec(
       done.resolve()
     }
   }
+
+  execEnvs.set(exec, getEnv)
 
   return {
     exec,

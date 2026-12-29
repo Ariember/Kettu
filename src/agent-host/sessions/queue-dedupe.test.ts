@@ -2,7 +2,11 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { HostParams } from '@shared/agent-host'
+import { confirmSend, mayHaveArrived } from '@shared/pending-send'
 import type { AgentId, ConfigOption } from '@shared/thread'
+import { RemoteHostPort } from '../../../native/desktop/preview/live-remote-hub'
+import { LinkRequests, type RequestWire } from '../../remote-host/link-requests'
 import type { AgentManager } from '../agents'
 import type { AgentConnection, PromptBlock, PromptResult, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
@@ -281,5 +285,190 @@ describe('SessionManager.queue requestId deduplication', () => {
     expect(h2.prompts[1]!.text).toBe('Comment A on s2')
 
     for (const p of h2.prompts) p.done.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+  })
+})
+
+type Harness = Awaited<ReturnType<typeof createQueueDedupeHarness>>
+
+/** The app's window on one computer and a host on another, over a link the test drops and resumes. */
+function pairedLink(first: Harness) {
+  let host = first
+  /** The last request the host read, and the answers a dropped link lost. */
+  let read = 0
+  let nextLimitMs: number | null = null
+  let dropOnNextSend: (() => void) | null = null
+  const wires = new Set<RequestWire>()
+  const client = new RemoteHostPort('other', 1, 16, 16, () => nextLimitMs ?? 30_000, {
+    isActive: () => true,
+    isOnline: () => true,
+    isTerminalAllowed: () => false,
+    onReady: () => {},
+    onEvent: () => {},
+    onResync: () => {},
+    onClosed: () => {},
+    onSubscriberError: () => {},
+  })
+  const link = new LinkRequests({
+    toMain: (message) => client.send(message),
+    nextStream: () => 1,
+    log: () => {},
+  })
+  client.onMessage((message) => link.request(message as Record<string, unknown>))
+  const answer = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+    if (method === 'sessions.checkSend') {
+      return host.sessions.sends.check(params.scope as string, params.requestId as string)
+    }
+    return host.sessions.queue(
+      params.sessionId as string,
+      params.content as [{ type: 'text'; text: string }],
+      undefined,
+      undefined,
+      undefined,
+      { requestId: params.requestId as string },
+    )
+  }
+  const drop = () => {
+    wires.clear()
+    link.detach()
+  }
+  const newWire = (): RequestWire => {
+    const wire: RequestWire = {
+      send: (value) => {
+        const { id, method, params } = value as {
+          id: number
+          method: string
+          params: Record<string, unknown>
+        }
+        read = Math.max(read, id)
+        const pending = answer(method, params)
+        if (dropOnNextSend) {
+          const notify = dropOnNextSend
+          dropOnNextSend = null
+          drop()
+          notify()
+        }
+        void pending.then((result) => {
+          if (wires.has(wire)) link.received({ type: 'response', id, result })
+        })
+      },
+      sendBytes: async () => {},
+      buffered: () => 0,
+      drained: async () => {},
+      bytes: true,
+    }
+    return wire
+  }
+  return {
+    request: <M extends 'sessions.queue' | 'sessions.checkSend'>(
+      method: M,
+      params: HostParams<M>,
+      limitMs: number | null = null,
+    ) => {
+      nextLimitMs = limitMs
+      try {
+        return client.request(method, params)
+      } finally {
+        nextLimitMs = null
+      }
+    },
+    drop,
+    /** Drops the wire synchronously as soon as the next request is handed to the host, losing only its answer. */
+    dropNextAnswer: () =>
+      new Promise<void>((resolve) => {
+        dropOnNextSend = resolve
+      }),
+    /** Resumes the session; `anew` is a host that restarted and read nothing yet. */
+    resume: (anew?: Harness) => {
+      if (anew) {
+        host = anew
+        read = 0
+      }
+      const wire = newWire()
+      wires.add(wire)
+      link.attach(wire, read)
+    },
+  }
+}
+
+describe('a message to a session on another computer whose answer was lost', () => {
+  const texts = (h: Harness) => h.prompts.map((prompt) => prompt.text)
+
+  async function start() {
+    const h = await createQueueDedupeHarness()
+    const { id } = await h.sessions.create({ agentId: 'pi', projectPath: h.repoDir }, 'win-1')
+    const link = pairedLink(h)
+    const send = (requestId: string, text = 'Run it once', limitMs: number | null = null) =>
+      link.request(
+        'sessions.queue',
+        {
+          sessionId: id,
+          content: [{ type: 'text', text }],
+          requestId,
+        },
+        limitMs,
+      )
+    const confirm = (requestId: string) =>
+      confirmSend({
+        ask: () => link.request('sessions.checkSend', { scope: id, requestId }),
+        current: () => true,
+        wait: () => new Promise((resolve) => setTimeout(resolve, 5)),
+      })
+    return { h, id, link, send, confirm }
+  }
+
+  it('runs once when it times out on a dropped link and is sent again before the link resumes', async () => {
+    const { h, id, link, send, confirm } = await start()
+
+    const first = await send('send-1', 'Run it once', 10).catch((error: unknown) => error)
+    expect(first).toMatchObject({ code: 'timeout' })
+    expect(mayHaveArrived(first)).toBe(true)
+
+    // The first is still on its way, and goes with the retry once the link is back.
+    const retry = send('send-1')
+    link.resume()
+    await retry
+    await expect(confirm('send-1')).resolves.toBe(true)
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
+    expect(texts(h)).toEqual(['Run it once'])
+    expect((await h.sessions.open(id)).session.queue).toEqual([])
+
+    // The same words sent on purpose after that are a message of their own.
+    await send('send-2')
+    expect((await h.sessions.open(id)).session.queue).toHaveLength(1)
+    h.prompts[0]!.done.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(() => expect(texts(h)).toEqual(['Run it once', 'Run it once']))
+    h.prompts[1]!.done.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(async () =>
+      expect((await h.sessions.open(id)).session.status).not.toBe('running'),
+    )
+  })
+
+  it('runs once when only the answer was lost and the host restarted before the retry', async () => {
+    const { h, id, link, send, confirm } = await start()
+    link.resume()
+    const delivered = link.dropNextAnswer()
+    const first = send('send-1', 'Run it once', 10).catch((error: unknown) => error)
+    await delivered
+    await expect(first).resolves.toMatchObject({ code: 'timeout' })
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
+    h.prompts[0]!.done.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(async () =>
+      expect((await h.sessions.open(id)).session.status).not.toBe('running'),
+    )
+    h.sessions.shutdown()
+    await h.sessions.flush()
+
+    const restarted = await createQueueDedupeHarness({ dir: h.dir, repoDir: h.repoDir })
+    link.resume(restarted)
+    await expect(confirm('send-1')).resolves.toBe(true)
+    await send('send-1')
+    expect(restarted.prompts).toEqual([])
+
+    await send('send-2', 'Then this')
+    await vi.waitFor(() => expect(texts(restarted)).toEqual(['Then this']))
+    restarted.prompts[0]!.done.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(async () =>
+      expect((await restarted.sessions.open(id)).session.status).not.toBe('running'),
+    )
   })
 })

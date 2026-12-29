@@ -1,6 +1,8 @@
 //! Live Overview inbox state, host service responses, and pure view-model helpers
 //! for GPUI `--live` mode (`agentInbox.*`).
-use std::collections::BTreeMap;
+mod undo;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Window};
@@ -68,6 +70,7 @@ pub(crate) struct InboxFact {
     pub(crate) value: String,
     #[serde(default)]
     pub(crate) mono: bool,
+    pub(crate) url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -108,10 +111,92 @@ pub(crate) enum InboxAnswerAction {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InboxAnswerReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) items: Vec<InboxDecisionAnswer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) option: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxDecisionAnswer {
+    pub(crate) item_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) choice_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct InboxChoice {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) recommended: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct InboxAnswered {
+    pub(crate) label: String,
+    pub(crate) at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct InboxDecision {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) context: Option<String>,
+    pub(crate) tag: Option<String>,
+    pub(crate) choices: Vec<InboxChoice>,
+    pub(crate) answered: Option<InboxAnswered>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct InboxPullRequest {
+    pub(crate) repo: String,
+    pub(crate) url: String,
+    pub(crate) number: u64,
+    pub(crate) state: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxFinished {
+    pub(crate) steps: usize,
+    pub(crate) duration_ms: i64,
+    #[serde(default)]
+    pub(crate) pull_requests: Vec<InboxPullRequest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SenderKind {
+    Session,
+    Routine,
+    Bot,
+    Task,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+pub(crate) struct Sender {
+    pub(crate) kind: SenderKind,
+    pub(crate) id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct MessageDetails {
+    pub(crate) sender: Option<Sender>,
+    pub(crate) intro: Option<String>,
+    pub(crate) items: Vec<InboxDecision>,
+    pub(crate) finished: Option<InboxFinished>,
+    pub(crate) times: Option<u64>,
+    pub(crate) auto_archive_summary: bool,
+    pub(crate) not_done: Option<String>,
+    pub(crate) session_archived: Option<bool>,
+    pub(crate) was_archived: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -132,7 +217,9 @@ pub(crate) struct InboxDone {
 pub(crate) struct InboxItem {
     pub(crate) id: String,
     pub(crate) session_id: String,
-    /// Preserved for future Tasks page integration.
+    pub(crate) routine_id: Option<String>,
+    #[serde(flatten)]
+    pub(crate) details: MessageDetails,
     #[serde(default)]
     pub(crate) task_id: Option<String>,
     #[serde(default)]
@@ -204,8 +291,45 @@ impl InboxItem {
         self.status == InboxStatus::Open && self.later_at.is_some_and(|until| until > now_ms)
     }
 
+    pub(crate) fn sender(&self) -> Sender {
+        if let Some(sender) = &self.details.sender {
+            return sender.clone();
+        }
+        let (kind, id) = if let Some(id) = &self.routine_id {
+            (SenderKind::Routine, id)
+        } else if let Some(id) = &self.task_id {
+            (SenderKind::Task, id)
+        } else if let Some(id) = &self.bot_id {
+            (SenderKind::Bot, id)
+        } else {
+            (SenderKind::Session, &self.session_id)
+        };
+        Sender {
+            kind,
+            id: id.clone(),
+        }
+    }
+
+    pub(crate) fn action_required(&self, now: i64) -> bool {
+        self.status == InboxStatus::Open
+            && !self.is_deferred(now)
+            && (matches!(self.kind, InboxKind::HandOff | InboxKind::Failed)
+                || self.details.items.iter().any(|sub| sub.answered.is_none()))
+    }
+
+    pub(crate) fn is_archived(&self) -> bool {
+        self.status == InboxStatus::Done
+            && self.done.as_ref().is_some_and(|done| {
+                done.answer == InboxAnswer::Action(InboxAnswerAction::Archive)
+                    && (done.label.as_deref() == Some("Archived")
+                        || done.outcome.as_deref() == Some("Archived"))
+            })
+    }
+
     pub(crate) fn is_archivable_report(&self) -> bool {
-        self.status == InboxStatus::Open && self.kind == InboxKind::Report
+        self.status == InboxStatus::Open
+            && self.kind == InboxKind::Report
+            && self.details.items.iter().all(|sub| sub.answered.is_some())
     }
 
     pub(crate) fn view_mode(&self) -> MessageViewMode {
@@ -260,6 +384,7 @@ impl InboxItem {
                     PrimaryResolution {
                         kind: PrimaryActionKind::Send,
                         answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                            items: vec![],
                             option: None,
                             text: Some(text.to_owned()),
                         })),
@@ -276,6 +401,7 @@ impl InboxItem {
                     PrimaryResolution {
                         kind: PrimaryActionKind::Send,
                         answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                            items: vec![],
                             option: None,
                             text: Some(text.to_owned()),
                         })),
@@ -297,6 +423,7 @@ impl InboxItem {
                     PrimaryResolution {
                         kind: PrimaryActionKind::Send,
                         answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                            items: vec![],
                             option: None,
                             text: Some(text.to_owned()),
                         })),
@@ -325,6 +452,7 @@ impl InboxItem {
                         PrimaryActionKind::Send
                     },
                     answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                        items: vec![],
                         option: option.map(str::to_owned),
                         text: (!text.is_empty()).then(|| text.to_owned()),
                     })),
@@ -389,8 +517,39 @@ impl InboxItem {
 #[serde(rename_all = "camelCase")]
 struct ListResponse {
     revision: u64,
-    #[serde(default)]
     items: Vec<InboxItem>,
+    #[serde(default)]
+    muted: BTreeSet<Sender>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum SenderResponse {
+    Mute {
+        revision: u64,
+        muted: BTreeSet<Sender>,
+    },
+    RemoveSender {
+        revision: u64,
+        removed_ids: Vec<String>,
+        undo_until: i64,
+    },
+    RestoreSender {
+        revision: u64,
+        items: Vec<InboxItem>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SenderAction {
+    Mute(bool),
+    Remove,
+    Restore,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +567,12 @@ struct CountResponse {
 }
 
 #[derive(Deserialize)]
+struct NoteResponse {
+    id: String,
+    queued: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PushChangedEvent {
     event: String,
@@ -418,6 +583,9 @@ struct PushChangedEvent {
     removed_id: Option<String>,
     #[serde(default)]
     all_read: bool,
+    muted: Option<BTreeSet<Sender>>,
+    #[serde(default)]
+    invalid: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -429,10 +597,25 @@ struct PendingList {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ActionOp {
-    Answer { item_id: String },
-    Later { item_id: String },
-    Reopen { item_id: String },
-    Archive { item_id: String },
+    Sender {
+        sender: Sender,
+        action: SenderAction,
+    },
+    Note {
+        item_id: String,
+    },
+    Answer {
+        item_id: String,
+    },
+    Later {
+        item_id: String,
+    },
+    Reopen {
+        item_id: String,
+    },
+    Archive {
+        item_id: String,
+    },
     MarkAllRead,
     ArchiveReports,
 }
@@ -441,10 +624,11 @@ impl ActionOp {
     fn item_id(&self) -> Option<&str> {
         match self {
             Self::Answer { item_id }
+            | Self::Note { item_id }
             | Self::Later { item_id }
             | Self::Reopen { item_id }
             | Self::Archive { item_id } => Some(item_id.as_str()),
-            Self::MarkAllRead | Self::ArchiveReports => None,
+            Self::Sender { .. } | Self::MarkAllRead | Self::ArchiveReports => None,
         }
     }
 }
@@ -478,9 +662,13 @@ enum ReceiveOutcome {
 enum NoticeKind {
     Refreshed,
     Answered,
+    Note(bool),
     Archived,
     Snoozed,
     Reopened,
+    Muted(bool),
+    Removed,
+    Restored,
     MarkedAllRead(usize),
     ArchivedReports(usize),
     StaleItem,
@@ -497,6 +685,13 @@ enum TaskNavigation {
 #[derive(Default)]
 pub(crate) struct State {
     items: BTreeMap<String, InboxItem>,
+    muted: BTreeSet<Sender>,
+    pub(crate) removed_sender: Option<(Sender, i64)>,
+    next_cursor: Option<String>,
+    page_ids: BTreeSet<String>,
+    queued_reads: VecDeque<(String, bool)>,
+    queued_changes: VecDeque<undo::Pending>,
+    committing: Option<String>,
     revision: u64,
     loaded: bool,
     dirty: bool,
@@ -513,6 +708,32 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn visible_items(&self) -> impl Iterator<Item = &InboxItem> {
+        self.items.values().filter(|item| !item.is_archived())
+    }
+
+    // The reader and sidebar must agree on which message IDs can be opened,
+    // including the interval between an optimistic answer and its host acknowledgement.
+    pub(crate) fn visible_in_overview(
+        &self,
+        item: &InboxItem,
+        session_archived: bool,
+        session_task: Option<&str>,
+        archived_tasks: &HashSet<&str>,
+    ) -> bool {
+        !self.pending_resolution(item)
+            && (!session_archived || item.details.auto_archive_summary)
+            && !item
+                .task_id
+                .as_deref()
+                .or(session_task)
+                .is_some_and(|id| archived_tasks.contains(id))
+    }
+
+    pub(crate) fn is_muted(&self, sender: &Sender) -> bool {
+        self.muted.contains(sender)
+    }
+
     pub(crate) fn loaded(&self) -> bool {
         self.loaded
     }
@@ -530,6 +751,7 @@ impl State {
             .as_ref()
             .and_then(|pending| pending.op.item_id())
             == Some(item_id)
+            || self.has_pending_change(item_id)
     }
 
     pub(crate) fn bulk_busy(&self) -> bool {
@@ -540,6 +762,7 @@ impl State {
         self.mark_read_in_flight
             .as_ref()
             .is_some_and(|pending| pending.item_id == item_id)
+            || self.queued_reads.iter().any(|(id, _)| id == item_id)
     }
 
     pub(crate) fn item(&self, id: &str) -> Option<&InboxItem> {
@@ -640,6 +863,14 @@ impl State {
         self.list_in_flight.is_none() && ((!self.loaded && self.error.is_none()) || self.dirty)
     }
 
+    // A push or action can replace an item before its snapshot page arrives.
+    fn upsert_item(&mut self, item: InboxItem) {
+        if self.next_cursor.is_some() {
+            self.page_ids.insert(item.id.clone());
+        }
+        self.items.insert(item.id.clone(), item);
+    }
+
     fn prune_stale_drafts(&mut self) {
         self.draft_options.retain(|item_id, opt_id| {
             self.items.get(item_id).is_some_and(|item| {
@@ -656,7 +887,9 @@ impl State {
         result: Result<Value, String>,
     ) -> ReceiveOutcome {
         if token == 0 {
-            if id != 0 || (!self.loaded && self.list_in_flight.is_none()) {
+            if id != 0
+                || (!self.loaded && self.list_in_flight.is_none() && self.next_cursor.is_none())
+            {
                 return ReceiveOutcome::Ignored;
             }
             let Ok(value) = result else {
@@ -669,7 +902,11 @@ impl State {
                 return ReceiveOutcome::Ignored;
             }
             self.revision = push.revision;
-            if push.all_read {
+            if push.invalid {
+                self.error = Some("invalid_response".to_owned());
+            } else if let Some(muted) = push.muted {
+                self.muted = muted;
+            } else if push.all_read {
                 for item in self.items.values_mut() {
                     item.unread = false;
                 }
@@ -680,7 +917,7 @@ impl State {
                 if item.status == InboxStatus::Done {
                     self.draft_options.remove(&item.id);
                 }
-                self.items.insert(item.id.clone(), item);
+                self.upsert_item(item);
                 self.prune_stale_drafts();
             } else {
                 return ReceiveOutcome::Ignored;
@@ -709,19 +946,26 @@ impl State {
                     Ok(resp) => {
                         if resp.revision >= self.revision {
                             self.revision = resp.revision;
-                            self.items.clear();
+                            self.next_cursor = resp.next_cursor;
+                            self.muted = resp.muted;
                             for item in resp.items {
+                                self.page_ids.insert(item.id.clone());
                                 self.items.insert(item.id.clone(), item);
                             }
-                            self.prune_stale_drafts();
+                            if self.next_cursor.is_none() {
+                                self.items.retain(|id, _| self.page_ids.contains(id));
+                                self.page_ids.clear();
+                                self.prune_stale_drafts();
+                            }
                         }
-                        self.loaded = true;
+                        self.loaded = self.next_cursor.is_none();
                         self.dirty = false;
                         self.error = None;
                         ReceiveOutcome::Updated {
                             reload: false,
                             cleared_draft_id: None,
-                            notice: pending.manual.then_some(NoticeKind::Refreshed),
+                            notice: (pending.manual && self.loaded)
+                                .then_some(NoticeKind::Refreshed),
                         }
                     }
                     Err(_) => {
@@ -758,10 +1002,10 @@ impl State {
             }
             return match result {
                 Ok(value) => match serde_json::from_value::<ItemResponse>(value) {
-                    Ok(resp) => {
+                    Ok(resp) if resp.item.id == pending.item_id => {
                         if resp.revision >= self.revision {
                             self.revision = resp.revision;
-                            self.items.insert(resp.item.id.clone(), resp.item);
+                            self.upsert_item(resp.item);
                         }
                         self.error = None;
                         ReceiveOutcome::Updated {
@@ -770,7 +1014,7 @@ impl State {
                             notice: None,
                         }
                     }
-                    Err(_) => {
+                    _ => {
                         self.error = Some("invalid_response".to_owned());
                         ReceiveOutcome::Updated {
                             reload: false,
@@ -783,7 +1027,7 @@ impl State {
                     let stale = is_stale_error(&code);
                     if stale {
                         self.dirty = true;
-                    } else if pending.unread {
+                    } else {
                         self.error = Some(code);
                     }
                     ReceiveOutcome::Updated {
@@ -801,6 +1045,7 @@ impl State {
         else {
             return ReceiveOutcome::Ignored;
         };
+        self.committing = None;
 
         if id != active_row {
             // Never replay a write after switching rows; sync the real state instead.
@@ -813,6 +1058,86 @@ impl State {
         }
 
         match (pending.op, result) {
+            (ActionOp::Note { item_id }, Ok(value)) => {
+                if let Ok(resp) = serde_json::from_value::<NoteResponse>(value)
+                    && resp.id == item_id
+                {
+                    self.error = None;
+                    ReceiveOutcome::Updated {
+                        reload: false,
+                        cleared_draft_id: Some(item_id),
+                        notice: Some(NoticeKind::Note(resp.queued)),
+                    }
+                } else {
+                    self.error = Some("invalid_response".to_owned());
+                    ReceiveOutcome::Updated {
+                        reload: false,
+                        cleared_draft_id: None,
+                        notice: Some(NoticeKind::ActionFailed),
+                    }
+                }
+            }
+            (ActionOp::Sender { sender, action }, Ok(value)) => {
+                let notice = match (action, serde_json::from_value::<SenderResponse>(value)) {
+                    (SenderAction::Mute(on), Ok(SenderResponse::Mute { revision, muted }))
+                        if muted.contains(&sender) == on =>
+                    {
+                        if revision >= self.revision {
+                            self.revision = revision;
+                            self.muted = muted;
+                        }
+                        NoticeKind::Muted(on)
+                    }
+                    (
+                        SenderAction::Remove,
+                        Ok(SenderResponse::RemoveSender {
+                            revision,
+                            removed_ids,
+                            undo_until,
+                        }),
+                    ) if removed_ids
+                        .iter()
+                        .all(|id| self.item(id).is_none_or(|i| i.sender() == sender)) =>
+                    {
+                        if revision >= self.revision {
+                            self.revision = revision;
+                            for id in removed_ids {
+                                self.items.remove(&id);
+                                self.draft_options.remove(&id);
+                            }
+                        }
+                        self.removed_sender = Some((sender, undo_until));
+                        NoticeKind::Removed
+                    }
+                    (
+                        SenderAction::Restore,
+                        Ok(SenderResponse::RestoreSender { revision, items }),
+                    ) if items.iter().all(|i| i.sender() == sender) => {
+                        if revision >= self.revision {
+                            self.revision = revision;
+                            for item in items {
+                                self.upsert_item(item);
+                            }
+                        }
+                        self.removed_sender = None;
+                        NoticeKind::Restored
+                    }
+                    _ => {
+                        self.error = Some("invalid_response".to_owned());
+                        return ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    }
+                };
+                self.error = None;
+                ReceiveOutcome::Updated {
+                    reload: false,
+                    cleared_draft_id: None,
+                    notice: Some(notice),
+                }
+            }
             (ActionOp::MarkAllRead, Ok(value)) => {
                 match serde_json::from_value::<CountResponse>(value) {
                     Ok(resp) => {
@@ -867,11 +1192,11 @@ impl State {
                 }
             }
             (op, Ok(value)) => match serde_json::from_value::<ItemResponse>(value) {
-                Ok(resp) => {
+                Ok(resp) if op.item_id() == Some(resp.item.id.as_str()) => {
                     let item_id = resp.item.id.clone();
                     if resp.revision >= self.revision {
                         self.revision = resp.revision;
-                        self.items.insert(item_id.clone(), resp.item);
+                        self.upsert_item(resp.item);
                     }
                     self.error = None;
                     let (cleared_draft_id, notice) = match op {
@@ -889,7 +1214,10 @@ impl State {
                             self.focus_item_id = Some(item_id.clone());
                             (Some(item_id), Some(NoticeKind::Reopened))
                         }
-                        ActionOp::MarkAllRead | ActionOp::ArchiveReports => (None, None),
+                        ActionOp::Sender { .. }
+                        | ActionOp::Note { .. }
+                        | ActionOp::MarkAllRead
+                        | ActionOp::ArchiveReports => (None, None),
                     };
                     self.prune_stale_drafts();
                     ReceiveOutcome::Updated {
@@ -898,7 +1226,7 @@ impl State {
                         notice,
                     }
                 }
-                Err(_) => {
+                _ => {
                     self.error = Some("invalid_response".to_owned());
                     ReceiveOutcome::Updated {
                         reload: false,
@@ -1035,8 +1363,17 @@ impl Workbench {
     }
 
     fn request_live_inbox_list(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.live_inbox.next_cursor = None;
+        self.live_inbox.page_ids.clear();
+        self.request_live_inbox_page(manual, cx);
+    }
+
+    fn request_live_inbox_page(&mut self, manual: bool, cx: &mut Context<Self>) {
         let id = self.active;
-        let payload = json!({ "action": "list", "status": "all" });
+        let mut payload = json!({ "action": "list", "status": "all" });
+        if let Some(cursor) = &self.live_inbox.next_cursor {
+            payload["cursor"] = json!(cursor);
+        }
         if let Some(token) = self.send_service("inbox", id, payload, cx) {
             self.live_inbox.list_in_flight = Some(PendingList { id, token, manual });
             self.live_inbox.dirty = false;
@@ -1053,6 +1390,22 @@ impl Workbench {
         answer: InboxAnswer,
         cx: &mut Context<Self>,
     ) {
+        if self.live_inbox.has_pending_change(&item_id) || !self.services_ready() {
+            return;
+        }
+        if self.inbox_undo_enabled()
+            && let Some(item) = self
+                .live_inbox
+                .item(&item_id)
+                .filter(|item| item.action_required(now_millis()))
+        {
+            self.queue_inbox_change(item.clone(), undo::Change::Answer(answer), cx);
+        } else {
+            self.send_inbox_answer(item_id, answer, cx);
+        }
+    }
+
+    fn send_inbox_answer(&mut self, item_id: String, answer: InboxAnswer, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
             return;
         }
@@ -1065,13 +1418,20 @@ impl Workbench {
             return;
         }
         let expected_updated_at = item.updated_at;
+        let done = item.kind == InboxKind::HandOff
+            && item.view_mode() == MessageViewMode::Question
+            && item.details.items.is_empty()
+            && answer == InboxAnswer::Action(InboxAnswerAction::Approve);
         let id = self.active;
-        let payload = json!({
+        let mut payload = json!({
             "action": "answer",
             "id": item_id,
             "answer": answer,
             "expectedUpdatedAt": expected_updated_at,
         });
+        if done {
+            payload["label"] = json!(self.theme.tr("Done", "完成"));
+        }
         if let Some(token) = self.send_service("inbox", id, payload, cx) {
             self.live_inbox.error = None;
             self.live_inbox.action_in_flight = Some(PendingAction {
@@ -1080,6 +1440,48 @@ impl Workbench {
                 op: ActionOp::Answer { item_id },
             });
             cx.notify();
+        } else {
+            self.notice(error_label("request_failed", self.theme), cx);
+        }
+    }
+
+    pub(crate) fn send_completed_inbox_note(
+        &mut self,
+        item_id: String,
+        text: String,
+        unarchive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_inbox.bulk_busy()
+            || !self
+                .live_inbox
+                .item(&item_id)
+                .is_some_and(|i| i.status == InboxStatus::Done && !i.is_archived())
+        {
+            return;
+        }
+        if text.trim().is_empty() {
+            self.notice(
+                self.theme
+                    .tr("Write a reply before sending.", "发送前请先输入回复内容。"),
+                cx,
+            );
+            return;
+        }
+        let id = self.active;
+        let payload = json!({"action":"note","id":item_id,"text":text,"unarchive":unarchive});
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::Note { item_id },
+            });
+            self.live_inbox.error = None;
+            cx.notify();
+        } else {
+            self.notice(error_label("request_failed", self.theme), cx);
         }
     }
 
@@ -1089,10 +1491,16 @@ impl Workbench {
         unread: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none()
-            || !self.services_ready()
-            || self.live_inbox.mark_read_in_flight.is_some()
-        {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_inbox.mark_read_in_flight.is_some() {
+            let queue = &mut self.live_inbox.queued_reads;
+            if let Some((_, flag)) = queue.iter_mut().find(|(key, _)| key == &item_id) {
+                *flag = unread;
+            } else {
+                queue.push_back((item_id, unread));
+            }
             return;
         }
         let Some(item) = self.live_inbox.item(&item_id) else {
@@ -1115,14 +1523,58 @@ impl Workbench {
                 unread,
             });
             cx.notify();
+        } else {
+            self.live_inbox.error = Some("request_failed".to_owned());
+            self.live_inbox.queued_reads.clear();
         }
+    }
+
+    pub(crate) fn update_inbox_sender(
+        &mut self,
+        sender: Sender,
+        action: SenderAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
+            return;
+        }
+        let payload = match action {
+            SenderAction::Mute(muted) => {
+                json!({"action": "mute", "sender": sender, "muted": muted})
+            }
+            SenderAction::Remove => json!({"action": "removeSender", "sender": sender}),
+            SenderAction::Restore => {
+                if !self
+                    .live_inbox
+                    .removed_sender
+                    .as_ref()
+                    .is_some_and(|(s, deadline)| s == &sender && *deadline > now_millis())
+                {
+                    self.notice(error_label("not_found", self.theme), cx);
+                    return;
+                }
+                json!({"action": "restoreSender", "sender": sender})
+            }
+        };
+        let id = self.active;
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::Sender { sender, action },
+            });
+        } else {
+            self.live_inbox.error = Some("request_failed".to_owned());
+        }
+        cx.notify();
     }
 
     pub(crate) fn mark_all_live_inbox_read(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none()
             || !self.services_ready()
             || self.live_inbox.bulk_busy()
-            || self.live_inbox.unread_open_count() == 0
+            || !self.live_inbox.visible_items().any(|item| item.unread)
         {
             return;
         }
@@ -1140,6 +1592,33 @@ impl Workbench {
     }
 
     pub(crate) fn later_live_inbox(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let until = self.inbox_undo_enabled().then(|| now_millis() + 3_600_000);
+        self.snooze_live_inbox(item_id, until, cx);
+    }
+
+    pub(crate) fn snooze_live_inbox(
+        &mut self,
+        item_id: String,
+        until: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_inbox.has_pending_change(&item_id) || !self.services_ready() {
+            return;
+        }
+        if let Some(at) = until
+            && self.inbox_undo_enabled()
+            && let Some(item) = self
+                .live_inbox
+                .item(&item_id)
+                .filter(|item| item.status == InboxStatus::Open)
+        {
+            self.queue_inbox_change(item.clone(), undo::Change::Later(at), cx);
+        } else {
+            self.send_inbox_later(item_id, until, cx);
+        }
+    }
+
+    fn send_inbox_later(&mut self, item_id: String, until: Option<i64>, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
             return;
         }
@@ -1150,7 +1629,10 @@ impl Workbench {
             return;
         }
         let id = self.active;
-        let payload = json!({ "action": "later", "id": item_id });
+        let mut payload = json!({ "action": "later", "id": item_id });
+        if let Some(at) = until {
+            payload["until"] = json!(at);
+        }
         if let Some(token) = self.send_service("inbox", id, payload, cx) {
             self.live_inbox.error = None;
             self.live_inbox.action_in_flight = Some(PendingAction {
@@ -1159,6 +1641,8 @@ impl Workbench {
                 op: ActionOp::Later { item_id },
             });
             cx.notify();
+        } else {
+            self.notice(error_label("request_failed", self.theme), cx);
         }
     }
 
@@ -1232,7 +1716,7 @@ impl Workbench {
         if let Some(index) = self
             .sessions
             .iter()
-            .position(|s| !s.archived && s.live.session_key() == Some(session_id))
+            .position(|s| s.can_open_thread() && s.live.session_key() == Some(session_id))
         {
             self.open_session(index, window, cx);
             return;
@@ -1283,6 +1767,17 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_overview_layout(id, token, &result, cx)
+            || self.receive_overview_inspector(false, id, token, &result, cx)
+        {
+            return;
+        }
+        let page = self
+            .live_inbox
+            .list_in_flight
+            .as_ref()
+            .filter(|p| p.token == token && p.id == id)
+            .map(|p| p.manual);
         let outcome = self
             .live_inbox
             .apply_response(id, token, self.active, result);
@@ -1304,11 +1799,25 @@ impl Workbench {
             let text = match kind {
                 NoticeKind::Refreshed => t.tr("Inbox refreshed.", "收件箱已刷新。").to_owned(),
                 NoticeKind::Answered => t.tr("Response recorded.", "回复已提交。").to_owned(),
+                NoticeKind::Note(true) => t
+                    .tr("Reply queued in the session.", "回复已放入会话队列。")
+                    .to_owned(),
+                NoticeKind::Note(false) => t
+                    .tr("Reply sent to the session.", "回复已发送到会话。")
+                    .to_owned(),
                 NoticeKind::Archived => t.tr("Item archived.", "条目已归档。").to_owned(),
                 NoticeKind::Snoozed => t.tr("Moved to later.", "已移至稍后处理。").to_owned(),
                 NoticeKind::Reopened => t
-                    .tr("Reopened in Needs review.", "已重开并移回待评审。")
+                    .tr("Reopened in Inbox.", "已在收件箱重新打开。")
                     .to_owned(),
+                NoticeKind::Muted(true) => {
+                    t.tr("Sender muted.", "已关闭该发件人的提醒。").to_owned()
+                }
+                NoticeKind::Muted(false) => {
+                    t.tr("Sender unmuted.", "已恢复该发件人的提醒。").to_owned()
+                }
+                NoticeKind::Removed => t.tr("Removed from Inbox.", "已从收件箱移除。").to_owned(),
+                NoticeKind::Restored => t.tr("Restored to Inbox.", "已恢复到收件箱。").to_owned(),
                 NoticeKind::MarkedAllRead(count) => {
                     if t.zh {
                         format!("已将 {count} 条消息标为已读。")
@@ -1337,7 +1846,23 @@ impl Workbench {
 
         if reload && self.page == Page::Overview && self.services_ready() {
             self.request_live_inbox_list(false, cx);
+        } else if let Some(manual) = page
+            && !reload
+            && self.services_ready()
+            && self.live_inbox.error.is_none()
+            && self.live_inbox.next_cursor.is_some()
+        {
+            self.request_live_inbox_page(manual, cx);
         }
+        if id != self.active && token != 0 {
+            self.live_inbox.queued_reads.clear();
+        }
+        while self.live_inbox.mark_read_in_flight.is_none()
+            && let Some((item, unread)) = self.live_inbox.queued_reads.pop_front()
+        {
+            self.mark_live_inbox_read(item, unread, cx);
+        }
+        self.flush_inbox_changes(cx);
         cx.notify();
     }
 }
@@ -1345,6 +1870,25 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_links_hide_pending_answers_and_archived_work_but_keep_auto_summaries() {
+        let mut state = State::default();
+        let mut item: InboxItem = serde_json::from_value(sample_item("entry", "open", 2)).unwrap();
+        let archived = HashSet::from(["task-7"]);
+        let active = HashSet::new();
+        assert!(state.visible_in_overview(&item, false, None, &active));
+        assert!(!state.visible_in_overview(&item, false, None, &archived));
+        item.task_id = None;
+        assert!(!state.visible_in_overview(&item, false, Some("task-7"), &archived));
+        assert!(!state.visible_in_overview(&item, true, None, &active));
+        item.details.auto_archive_summary = true;
+        assert!(state.visible_in_overview(&item, true, None, &active));
+        state.committing = Some(item.id.clone());
+        assert!(!state.visible_in_overview(&item, false, None, &active));
+        state.committing = None;
+        assert!(state.visible_in_overview(&item, false, None, &active));
+    }
 
     fn sample_item(id: &str, status: &str, updated_at: i64) -> Value {
         let mut obj = json!({
@@ -1377,6 +1921,110 @@ mod tests {
             });
         }
         obj
+    }
+
+    #[test]
+    fn routine_sender_and_completed_reports_survive_paging_and_pushes() {
+        let mut state = State::default();
+        let mut first = sample_item("first", "open", 2);
+        first["routineId"] = json!("rt");
+        first["kind"] = json!("report");
+        first["items"] =
+            json!([{"id":"q","title":"Continue?","choices":[{"id":"y","title":"Yes"}]}]);
+        let sender = Sender {
+            kind: SenderKind::Routine,
+            id: "rt".to_owned(),
+        };
+        state.list_in_flight = Some(PendingList {
+            id: 1,
+            token: 1,
+            manual: false,
+        });
+        state.apply_response(
+            1,
+            1,
+            1,
+            Ok(json!({
+                "revision":1,"items":[first],"nextCursor":"2","muted":[sender]
+            })),
+        );
+        assert!(!state.loaded());
+        let item = state.item("first").unwrap();
+        assert_eq!(item.routine_id.as_deref(), Some("rt"));
+        assert_eq!(item.sender(), sender);
+        assert!(state.is_muted(&sender));
+        assert!(item.action_required(5));
+        assert!(!item.is_archivable_report());
+        state.list_in_flight = Some(PendingList {
+            id: 1,
+            token: 2,
+            manual: false,
+        });
+        let mut report = sample_item("completed", "done", 3);
+        report["done"]["label"] = json!("Reported");
+        report["finished"] = json!({"steps":7,"durationMs":12500});
+        state.apply_response(
+            0,
+            0,
+            1,
+            Ok(json!({"event":"changed","revision":2,"item":report})),
+        );
+        state.apply_response(
+            1,
+            2,
+            1,
+            Ok(json!({
+                "revision":3,"items":[sample_item("hidden","done",4)],"muted":[sender]
+            })),
+        );
+        assert!(state.loaded());
+        assert_eq!(state.visible_items().count(), 2);
+        assert_eq!(
+            state
+                .item("completed")
+                .unwrap()
+                .details
+                .finished
+                .as_ref()
+                .unwrap()
+                .steps,
+            7
+        );
+        state.apply_response(
+            0,
+            0,
+            1,
+            Ok(json!({"event":"changed","revision":4,"muted":[]})),
+        );
+        assert!(!state.is_muted(&sender));
+    }
+
+    #[test]
+    fn incorrect_mutation_target_never_clears_the_original_draft() {
+        let mut state = State::default();
+        state.action_in_flight = Some(PendingAction {
+            id: 0,
+            token: 4,
+            op: ActionOp::Answer {
+                item_id: "one".into(),
+            },
+        });
+        let outcome = state.apply_response(
+            0,
+            4,
+            0,
+            Ok(json!({"revision":8,"item":sample_item("other","done",8)})),
+        );
+        assert!(matches!(
+            outcome,
+            ReceiveOutcome::Updated {
+                cleared_draft_id: None,
+                notice: Some(NoticeKind::ActionFailed),
+                ..
+            }
+        ));
+        assert_eq!(state.error(), Some("invalid_response"));
+        assert!(state.item("other").is_none());
     }
 
     #[test]
@@ -1481,6 +2129,7 @@ mod tests {
         assert_eq!(
             primary.answer,
             Some(InboxAnswer::Reply(InboxAnswerReply {
+                items: vec![],
                 option: Some("lru".into()),
                 text: None,
             }))
@@ -1493,6 +2142,7 @@ mod tests {
         assert_eq!(
             alt.answer,
             Some(InboxAnswer::Reply(InboxAnswerReply {
+                items: vec![],
                 option: Some("redis".into()),
                 text: Some("with TTL".into()),
             }))

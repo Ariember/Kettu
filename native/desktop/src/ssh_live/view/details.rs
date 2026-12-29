@@ -1,6 +1,6 @@
-//! Display-only details from the vault snapshot. Local filenames, key material and
-//! connection errors stay on the host. Only public host fingerprints can be copied.
+//! Only public fingerprints and the final filename of a selected key reach the dialog.
 use super::{SshAgentProvider, SshAuthType, SshCredential, SshServer, SshSignIn};
+use crate::ssh_live::{Snapshot, SyncCredentialIssue};
 use crate::{
     Workbench,
     settings::controls::{PillTone, secondary_btn, status_pill},
@@ -10,7 +10,11 @@ use gpui::{ClipboardItem, Context, Div, div, prelude::*, px};
 use time::OffsetDateTime;
 
 pub(super) fn address(server: &SshServer) -> String {
-    let mut text = format!("{}@{}", server.username, server.host);
+    let mut text = if server.port != 22 && server.host.contains(':') {
+        format!("{}@[{}]", server.username, server.host)
+    } else {
+        format!("{}@{}", server.username, server.host)
+    };
     if server.port != 22 {
         text.push_str(&format!(":{}", server.port));
     }
@@ -153,22 +157,170 @@ pub(super) fn host_key(
     )
 }
 
-pub(super) fn auth_summary(
-    t: Theme,
-    server: &SshServer,
-    credentials: &[SshCredential],
-) -> Option<String> {
+fn compact_fingerprint(fp: &str) -> String {
+    if fp.len() <= 20 || !fp.is_ascii() {
+        return fp.to_owned();
+    }
+    format!("{}…{}", &fp[..12], &fp[fp.len() - 3..])
+}
+
+impl SyncCredentialIssue {
+    pub(in crate::ssh_live) fn message(self, t: Theme, server: &SshServer) -> String {
+        t.setting(match self {
+            Self::WaitingCredential => "sshServers.fix.waitingCredentialSync",
+            Self::SourceConflict => "sshServers.fix.credentialSourceConflict",
+        })
+        .replace("{{alias}}", server.display_name())
+    }
+
+    pub(super) fn status(self, t: Theme) -> &'static str {
+        t.setting(match self {
+            Self::WaitingCredential => "sshServers.status.waitingCredentialSync",
+            Self::SourceConflict => "sshServers.status.credentialSourceConflict",
+        })
+    }
+}
+
+impl SshCredential {
+    pub(in crate::ssh_live) fn origin(&self, t: Theme) -> String {
+        let base = match self.auth_type {
+            SshAuthType::ManagedKey => t.setting("sshServers.login.originSyncedKey"),
+            SshAuthType::ManagedPassword => t.setting("sshServers.login.originSyncedPassword"),
+            SshAuthType::KeyFile => t.setting("sshServers.login.originLocalFile"),
+            SshAuthType::SshAgent if self.agent_provider == Some(SshAgentProvider::OnePassword) => {
+                "1Password"
+            }
+            SshAuthType::SshAgent => t.setting("sshServers.login.originLocalAgent"),
+        };
+        let mut parts = vec![match self.key_file_name.as_deref() {
+            Some(file) if self.auth_type == SshAuthType::KeyFile => t
+                .setting("sshServers.login.originLocalFileNamed")
+                .replace("{{file}}", file),
+            _ => base.to_owned(),
+        }];
+        if let Some(fp) = &self.key_fingerprint {
+            if let Some(algorithm) = &self.key_algorithm {
+                parts.push(short_algorithm(algorithm));
+            }
+            parts.push(compact_fingerprint(fp));
+        }
+        parts.join(" · ")
+    }
+
+    pub(in crate::ssh_live) fn menu_summary(&self, t: Theme, servers: &[SshServer]) -> String {
+        let users = servers
+            .iter()
+            .filter(|s| s.credential_id.as_ref() == Some(&self.id))
+            .map(SshServer::display_name)
+            .collect::<Vec<_>>();
+        let usage = if users.is_empty() {
+            t.setting("sshServers.login.usedByNone").to_owned()
+        } else {
+            let mut names = users[..users.len().min(2)].join("、");
+            if users.len() > 2 {
+                let key = if users.len() == 3 && !t.zh {
+                    "sshServers.login.andMore_one"
+                } else {
+                    "sshServers.login.andMore_other"
+                };
+                names.push_str(
+                    &t.setting(key)
+                        .replace("{{count}}", &(users.len() - 2).to_string()),
+                );
+            }
+            t.setting("sshServers.login.usedBy")
+                .replace("{{names}}", &names)
+        };
+        format!("{} · {}", self.origin(t), usage)
+    }
+
+    pub(in crate::ssh_live) fn login_details(
+        &self,
+        t: Theme,
+        font: &'static str,
+        cx: &mut Context<Workbench>,
+    ) -> Div {
+        let mut body = col().gap(px(5.)).child(
+            div()
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(self.origin(t)),
+        );
+        if let Some(fp) = &self.key_fingerprint {
+            let value = fp.clone();
+            let algo = short_algorithm(self.key_algorithm.as_deref().unwrap_or("KEY"));
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(status_pill(t, PillTone::Neutral, &algo))
+                    .child(
+                        div()
+                            .font_family(font)
+                            .text_color(t.c("shell-ink"))
+                            .text_size(px(t.ui - 1.5))
+                            .child(value.clone()),
+                    )
+                    .child(secondary_btn(
+                        t,
+                        "ssh-copy-credential-fingerprint",
+                        t.setting("sshServers.actions.copy"),
+                        Some("Copy01Icon"),
+                        cx,
+                        move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                            this.notice(t.tr("Fingerprint copied.", "已复制指纹。"), cx);
+                        },
+                    )),
+            );
+        }
+        body
+    }
+}
+
+pub(super) fn auth_summary(t: Theme, server: &SshServer, snap: &Snapshot) -> Option<String> {
     if server.sign_in == SshSignIn::SshConfig {
         return None;
     }
-    let id = server.credential_id.as_ref()?;
-    let cred = credentials.iter().find(|cred| &cred.id == id)?;
-    let kind = match cred.auth_type {
-        SshAuthType::ManagedPassword => "sshServers.signIn.shortPassword",
-        SshAuthType::SshAgent => "sshServers.signIn.shortAgent",
-        _ => "sshServers.signIn.shortKey",
+    let Some(cred) = snap
+        .credentials
+        .iter()
+        .find(|cred| Some(&cred.id) == server.credential_id.as_ref())
+    else {
+        return Some(
+            t.setting(match server.login_issue() {
+                Some(SyncCredentialIssue::WaitingCredential) => {
+                    "sshServers.row.waitingCredentialSync"
+                }
+                Some(SyncCredentialIssue::SourceConflict) => {
+                    "sshServers.row.credentialSourceConflict"
+                }
+                None => "sshServers.row.noLogin",
+            })
+            .to_owned(),
+        );
     };
-    Some(format!("{} · {}", t.setting(kind), cred.name))
+    let shared = snap
+        .servers
+        .iter()
+        .filter(|s| s.id != server.id && s.credential_id.as_ref() == Some(&cred.id))
+        .map(SshServer::display_name)
+        .take(2)
+        .collect::<Vec<_>>();
+    if shared.is_empty() {
+        return Some(cred.origin(t));
+    }
+    let key = if cred.auth_type == SshAuthType::ManagedPassword {
+        "sshServers.row.sharedPassword"
+    } else {
+        "sshServers.row.sharedKey"
+    };
+    let mut text = t.setting(key).replace("{{names}}", &shared.join("、"));
+    if let Some(fp) = &cred.key_fingerprint {
+        text.push_str(" · ");
+        text.push_str(&compact_fingerprint(fp));
+    }
+    Some(text)
 }
 
 pub(super) fn credential_badge(t: Theme, cred: &SshCredential, encrypted: bool) -> &'static str {
@@ -223,6 +375,23 @@ mod tests {
         assert_eq!(short_algorithm("ssh-ed25519"), "ED25519");
         assert_eq!(short_algorithm("ecdsa-sha2-nistp256"), "ECDSA");
         assert_eq!(short_algorithm("rsa-sha2-512"), "RSA");
+    }
+
+    #[test]
+    fn login_summaries_show_origin_and_only_a_short_public_fingerprint() {
+        let cred: SshCredential = serde_json::from_value(json!({
+            "id":"key", "name":"Key", "authType":"key_file", "keyFileName":"id_work",
+            "keyAlgorithm":"ssh-ed25519", "keyFingerprint":"SHA256:abcdefghijklmno123456"
+        }))
+        .unwrap();
+        assert_eq!(
+            cred.origin(theme(false)),
+            "Local file (id_work) · ED25519 · SHA256:abcde…456"
+        );
+        assert!(
+            cred.menu_summary(theme(false), &[])
+                .ends_with("No server uses it")
+        );
     }
 
     #[test]

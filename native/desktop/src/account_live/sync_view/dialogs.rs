@@ -711,6 +711,11 @@ impl Workbench {
             .text_size(px(t.ui))
             .line_height(px(19.))
             .text_color(t.c("shell-strong"))
+            .children(
+                Target::for_dialog(dialog.kind)
+                    .and_then(|target| action_error(t, state, target))
+                    .map(|err| err.mb(px(10.))),
+            )
             .child(body);
         Some(
             div()

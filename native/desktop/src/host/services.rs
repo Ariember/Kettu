@@ -252,6 +252,7 @@ impl Workbench {
         self.live_terminal = Default::default();
         self.live_usage = Default::default();
         self.live_inbox = Default::default();
+        self.reset_overview_connection();
         self.live_artifacts = Default::default();
         self.live_routines = Default::default();
         self.clear_plugin_search();

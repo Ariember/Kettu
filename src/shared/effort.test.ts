@@ -4,14 +4,19 @@ import {
   carriedEffort,
   clampConfigThoughtLevel,
   effectiveEffortOf,
+  effortRank,
   formatEffortLabel,
   isFastModeOption,
   loweredEffort,
   loweredLevel,
   lowestEffort,
   namedEffortLevel,
+  normalizeEffortOption,
   reconcileThoughtLevelForModelSwitch,
+  rememberedEffortForModel,
   resolveSessionEffectiveEffortLabel,
+  stripEffortPrefix,
+  supportedRememberedEffort,
 } from './effort'
 
 function effortOption(
@@ -36,6 +41,61 @@ describe('names Kettu gives agent options', () => {
     for (const text of ['none', 'ultra', 'default', 'on', 'high-thinking', '', null, undefined]) {
       expect(namedEffortLevel(text)).toBeNull()
     }
+  })
+
+  it('strips redundant Thinking prefixes from effort labels and normalizes option choices (#11044)', () => {
+    expect(stripEffortPrefix('Thinking Off')).toBe('Off')
+    expect(stripEffortPrefix('Thinking Low')).toBe('Low')
+    expect(stripEffortPrefix('Thinking Medium')).toBe('Medium')
+    expect(stripEffortPrefix('Thinking High')).toBe('High')
+    expect(stripEffortPrefix('Thinking Xhigh')).toBe('Xhigh')
+    expect(stripEffortPrefix('Thinking Extra High')).toBe('Extra High')
+    expect(stripEffortPrefix('Thinking Max')).toBe('Max')
+    expect(stripEffortPrefix('Thinking: high', 'Thinking')).toBe('high')
+    expect(stripEffortPrefix('Thinking')).toBe('Thinking')
+    expect(stripEffortPrefix('Thinking mode')).toBe('Thinking mode')
+
+    expect(formatEffortLabel('Thinking High')).toBe('High')
+    expect(formatEffortLabel('Thinking Max')).toBe('Max')
+    expect(formatEffortLabel('Thinking Xhigh')).toBe('Xhigh')
+
+    const kimiOption: ConfigOption = {
+      id: 'thinking',
+      name: 'Thinking',
+      category: 'thought_level',
+      type: 'select',
+      value: 'max',
+      choices: [
+        { value: 'off', name: 'Thinking Off' },
+        { value: 'low', name: 'Thinking Low' },
+        { value: 'medium', name: 'Thinking Medium' },
+        { value: 'high', name: 'Thinking High' },
+        { value: 'xhigh', name: 'Thinking Xhigh' },
+        { value: 'max', name: 'Thinking Max' },
+      ],
+    }
+    expect(normalizeEffortOption(kimiOption).choices).toEqual([
+      { value: 'off', name: 'Off' },
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Xhigh' },
+      { value: 'max', name: 'Max' },
+    ])
+
+    const alreadyClean: ConfigOption = {
+      id: 'thinking',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+        { value: 'max', name: 'Max' },
+      ],
+    }
+    expect(normalizeEffortOption(alreadyClean)).toBe(alreadyClean)
   })
 
   it('tells fast mode from other options', () => {
@@ -263,5 +323,203 @@ describe('effort selection helpers', () => {
     expect(
       freshUpstream.config.find((o) => o.id === 'thought_level')?.choices?.map((c) => c.value),
     ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  })
+
+  it('resolves per-model remembered effort verbatim and falls back to model default when unsupported (#10227)', () => {
+    const modelOpt: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default', shownAs: 'opus' },
+        { value: 'opus', name: 'Opus' },
+        { value: 'sonnet', name: 'Sonnet' },
+      ],
+    }
+
+    // Resolves direct model keys and shownAs aliases without losing isolation across models.
+    const saved = { opus: 'xhigh', sonnet: 'low' }
+    expect(rememberedEffortForModel(saved, 'opus', modelOpt)).toBe('xhigh')
+    expect(rememberedEffortForModel(saved, 'default', modelOpt)).toBe('xhigh')
+    expect(rememberedEffortForModel(saved, 'sonnet', modelOpt)).toBe('low')
+    expect(rememberedEffortForModel(undefined, 'opus', modelOpt)).toBeUndefined()
+
+    // supportedRememberedEffort checks exact support and never clamps down to a lower level.
+    const narrow = effortOption('medium', ['low', 'medium', 'high'])
+    const wide = effortOption('medium', ['low', 'medium', 'high', 'xhigh'])
+    expect(supportedRememberedEffort(wide, 'xhigh')).toBe('xhigh')
+    expect(supportedRememberedEffort(narrow, 'xhigh')).toBeNull()
+
+    // Model switch with supported rememberedEffort restores it and emits effortSync.
+    const toOpus = reconcileThoughtLevelForModelSwitch({
+      config: [
+        { ...modelOpt, value: 'opus' },
+        effortOption('low', ['low', 'medium', 'high', 'xhigh']),
+      ],
+      targetModel: 'opus',
+      previousConfig: [
+        { ...modelOpt, value: 'sonnet' },
+        effortOption('low', ['low', 'medium', 'high', 'xhigh']),
+      ],
+      knownLevels: { opus: wide, sonnet: wide },
+      trustUpstreamChoices: true,
+      rememberedEffort: 'xhigh',
+    })
+    expect(toOpus.effortSync).toEqual({ id: 'thought_level', value: 'xhigh' })
+    expect(toOpus.config.find((o) => o.id === 'thought_level')?.value).toBe('xhigh')
+
+    // Model switch when saved xhigh is no longer supported falls back to model default (medium, NOT high).
+    const unsupported = reconcileThoughtLevelForModelSwitch({
+      config: [{ ...modelOpt, value: 'opus' }, effortOption('high', ['low', 'medium', 'high'])],
+      targetModel: 'opus',
+      previousConfig: [
+        { ...modelOpt, value: 'sonnet' },
+        effortOption('high', ['low', 'medium', 'high']),
+      ],
+      knownLevels: { opus: narrow, sonnet: wide },
+      trustUpstreamChoices: true,
+      rememberedEffort: 'xhigh',
+    })
+    expect(unsupported.effortSync).toEqual({ id: 'thought_level', value: 'medium' })
+    expect(unsupported.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+  })
+
+  it('keeps concrete model effort preferences isolated when an alias retargets to a new version', () => {
+    const choicesV1: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'opus',
+      choices: [
+        { value: 'default', name: 'Default', shownAs: 'opus' },
+        { value: 'opus', name: 'Opus 4.6' },
+        { value: 'claude-opus-4-6', name: 'Opus 4.6', shownAs: 'opus' },
+      ],
+    }
+    const choicesV2: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'opus',
+      choices: [
+        { value: 'default', name: 'Default', shownAs: 'opus' },
+        { value: 'opus', name: 'Opus 4.7' },
+        { value: 'claude-opus-4-7', name: 'Opus 4.7', shownAs: 'opus' },
+        { value: 'claude-opus-4-6', name: 'Opus 4.6' },
+      ],
+    }
+
+    const saved = { 'claude-opus-4-6': 'high' }
+    expect(rememberedEffortForModel(saved, 'opus', choicesV1)).toBe('high')
+    expect(rememberedEffortForModel(saved, 'default', choicesV1)).toBe('high')
+    expect(rememberedEffortForModel(saved, 'claude-opus-4-6', choicesV1)).toBe('high')
+
+    expect(rememberedEffortForModel(saved, 'claude-opus-4-6', choicesV2)).toBe('high')
+    expect(rememberedEffortForModel(saved, 'claude-opus-4-7', choicesV2)).toBeUndefined()
+    expect(rememberedEffortForModel(saved, 'opus', choicesV2)).toBeUndefined()
+  })
+
+  it('emits effortSync when upstream omits thought_level during a model switch only when resolved effort differs (#11606)', () => {
+    const modelOpt = (value: string): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'model-a', name: 'Model A' },
+        { value: 'model-b', name: 'Model B' },
+        { value: 'model-plain', name: 'Model Plain' },
+      ],
+    })
+    const knownLevels = {
+      'model-a': effortOption('medium', ['low', 'medium', 'high']),
+      'model-b': effortOption('medium', ['low', 'medium', 'high']),
+    }
+
+    // 1. Upstream omits thought_level, remembered effort ('low') differs from model-b default ('medium') -> must sync!
+    const rememberedDiffers = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-b')],
+      targetModel: 'model-b',
+      previousConfig: [modelOpt('model-a'), effortOption('medium', ['low', 'medium', 'high'])],
+      knownLevels,
+      trustUpstreamChoices: true,
+      rememberedEffort: 'low',
+    })
+    expect(rememberedDiffers.config.find((o) => o.id === 'thought_level')?.value).toBe('low')
+    expect(rememberedDiffers.effortSync).toEqual({ id: 'thought_level', value: 'low' })
+
+    // 2. Upstream omits thought_level, previous model ran at 'high', remembered effort for model-b is 'medium' (matches default, differs from prevValue) -> must sync!
+    const differsFromPrev = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-b')],
+      targetModel: 'model-b',
+      previousConfig: [modelOpt('model-a'), effortOption('high', ['low', 'medium', 'high'])],
+      knownLevels,
+      trustUpstreamChoices: true,
+      rememberedEffort: 'medium',
+    })
+    expect(differsFromPrev.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+    expect(differsFromPrev.effortSync).toEqual({ id: 'thought_level', value: 'medium' })
+
+    // 3. Upstream omits thought_level, resolved effort equals BOTH known default and previous model effort -> no redundant sync!
+    const unchanged = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-b')],
+      targetModel: 'model-b',
+      previousConfig: [modelOpt('model-a'), effortOption('medium', ['low', 'medium', 'high'])],
+      knownLevels,
+      trustUpstreamChoices: true,
+      rememberedEffort: 'medium',
+    })
+    expect(unchanged.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+    expect(unchanged.effortSync).toBeNull()
+
+    // 4. Target model has no effort levels (noLevels or unknown) -> never emits effortSync.
+    const unsupported = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-plain')],
+      targetModel: 'model-plain',
+      previousConfig: [modelOpt('model-a'), effortOption('high', ['low', 'medium', 'high'])],
+      knownLevels,
+      noLevels: ['model-plain'],
+      trustUpstreamChoices: true,
+      rememberedEffort: 'low',
+    })
+    expect(unsupported.config.find((o) => o.category === 'thought_level')).toBeUndefined()
+    expect(unsupported.effortSync).toBeNull()
+  })
+
+  it('normalizes none/off synonyms and clamps Codex levels for DeepSeek Harness (#12813)', () => {
+    const deepseekLevels = ['off', 'low', 'high', 'max']
+    expect(carriedEffort(deepseekLevels, 'none')).toBe('off')
+    expect(carriedEffort(deepseekLevels, 'off')).toBe('off')
+    expect(carriedEffort(deepseekLevels, 'minimal')).toBe('off')
+    expect(carriedEffort(deepseekLevels, 'low')).toBe('low')
+    expect(carriedEffort(deepseekLevels, 'medium')).toBe('low')
+    expect(carriedEffort(deepseekLevels, 'high')).toBe('high')
+    expect(carriedEffort(deepseekLevels, 'xhigh')).toBe('high')
+    expect(carriedEffort(deepseekLevels, 'max')).toBe('max')
+    expect(carriedEffort(deepseekLevels, 'ultra')).toBe('max')
+    expect(carriedEffort(['none', 'low', 'high', 'max'], 'off')).toBe('none')
+    expect(carriedEffort(['low', 'high'], 'none')).toBeNull()
+  })
+
+  it('orders standard effort ranks consistently and treats none/off as equivalent (#12960)', () => {
+    expect(effortRank('none')).toBe(0)
+    expect(effortRank('off')).toBe(0)
+    expect(effortRank('minimal')).toBeGreaterThan(effortRank('off'))
+    expect(effortRank('low')).toBeGreaterThan(effortRank('minimal'))
+    expect(effortRank('medium')).toBeGreaterThan(effortRank('low'))
+    expect(effortRank('high')).toBeGreaterThan(effortRank('medium'))
+    expect(effortRank('xhigh')).toBeGreaterThan(effortRank('high'))
+    expect(effortRank('max')).toBeGreaterThan(effortRank('xhigh'))
+    expect(effortRank('ultra')).toBeGreaterThan(effortRank('max'))
+    expect(effortRank('persistent')).toBeGreaterThan(effortRank('ultra'))
+    expect(effortRank('HIGH')).toBe(effortRank('high'))
+    expect(effortRank('default')).toBe(-1)
+    expect(effortRank('custom')).toBe(-1)
+    expect(effortRank(null)).toBe(-1)
   })
 })

@@ -8,6 +8,9 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px};
 
 impl SshServer {
     pub(super) fn effective_status(&self) -> &str {
+        if self.login_issue().is_some() {
+            return "signin_failed";
+        }
         if let Some(status) = self.check_status.as_deref() {
             return status;
         }
@@ -30,6 +33,12 @@ impl SshServer {
     }
 }
 
+fn count_text(t: Theme, key: &str, count: usize) -> String {
+    let suffix = if count == 1 && !t.zh { "one" } else { "other" };
+    t.setting(&format!("sshServers.{key}_{suffix}"))
+        .replace("{{count}}", &count.to_string())
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
     total: usize,
@@ -41,12 +50,23 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    pub(super) fn new(servers: &[SshServer]) -> Self {
+    #[cfg(test)]
+    fn new(servers: &[SshServer]) -> Self {
+        Self::visible(servers, &Default::default())
+    }
+
+    pub(super) fn visible(
+        servers: &[SshServer],
+        checking: &std::collections::BTreeSet<String>,
+    ) -> Self {
         let mut counts = Self {
             total: servers.len(),
             ..Default::default()
         };
         for server in servers {
+            if checking.contains(&server.id) {
+                continue;
+            }
             match server.effective_status() {
                 "ready" => counts.ready += 1,
                 "signin_failed" => counts.signin += 1,
@@ -65,72 +85,38 @@ impl Counts {
 
     pub(super) fn subtitle(&self, t: Theme) -> String {
         if self.total == 0 {
-            return t.setting("sshServers.page.emptySub").to_owned();
+            return String::new();
         }
-        let singular = self.total == 1 && !t.zh;
         if self.ready == self.total {
-            return t
-                .setting(if singular {
-                    "sshServers.page.allReady_one"
-                } else {
-                    "sshServers.page.allReady_other"
-                })
-                .replace("{{count}}", &self.total.to_string());
+            return count_text(t, "list.allReady", self.total);
         }
-        let mut parts = vec![
-            t.setting(if singular {
-                "sshServers.page.totalOnly_one"
-            } else {
-                "sshServers.page.totalOnly_other"
-            })
-            .replace("{{count}}", &self.total.to_string()),
-        ];
-        for (count, label) in [
-            (self.ready, "sshServers.page.readyPart"),
-            (self.attention(), "sshServers.page.needYouPart"),
-            (self.unreachable, "sshServers.page.unreachablePart"),
-        ] {
-            if count > 0 {
-                parts.push(t.setting(label).replace("{{count}}", &count.to_string()))
-            }
+        let mut parts = Vec::new();
+        if self.ready > 0 {
+            parts.push(count_text(t, "list.readyPart", self.ready));
         }
-        parts.join(" · ")
+        if self.attention() > 0 {
+            parts.push(count_text(t, "list.attentionPart", self.attention()));
+        }
+        if parts.is_empty() {
+            return count_text(t, "list.notChecked", self.total);
+        }
+        t.setting("sshServers.list.summary")
+            .replace("{{parts}}", &parts.join(t.setting("sshServers.list.sep")))
     }
 
     pub(super) fn warning(&self, t: Theme, limited: bool, cx: &mut Context<Workbench>) -> Div {
-        let affected = self.attention();
-        let title = t
-            .setting(if affected == 1 && !t.zh {
-                "sshServers.summary.title_one"
-            } else {
-                "sshServers.summary.title_other"
-            })
-            .replace("{{count}}", &affected.to_string());
+        let title = count_text(t, "attention.title", self.attention());
         let detail = [
-            (
-                self.new_key,
-                if self.new_key == 1 && !t.zh {
-                    "sshServers.summary.newKey_one"
-                } else {
-                    "sshServers.summary.newKey_other"
-                },
-            ),
-            (self.signin, "sshServers.summary.signin"),
-            (self.changed, "sshServers.summary.changed"),
-            (
-                self.unreachable,
-                if self.unreachable == 1 && !t.zh {
-                    "sshServers.attention.unreachable_one"
-                } else {
-                    "sshServers.attention.unreachable_other"
-                },
-            ),
+            (self.signin, "attention.signin"),
+            (self.new_key, "attention.newKey"),
+            (self.changed, "attention.changed"),
+            (self.unreachable, "attention.unreachable"),
         ]
         .into_iter()
-        .filter(|(count, _)| *count != 0)
-        .map(|(count, key)| t.setting(key).replace("{{count}}", &count.to_string()))
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, key)| count_text(t, key, n))
         .collect::<Vec<_>>()
-        .join(t.setting("sshServers.summary.sep"));
+        .join(t.setting("sshServers.list.sep"));
         row()
             .rounded(px(9.))
             .p(px(12.))
@@ -152,7 +138,7 @@ impl Counts {
                     )
                     .child(
                         div().text_size(px(t.ui - 1.)).child(
-                            t.setting("sshServers.summary.join")
+                            t.setting("sshServers.attention.detail")
                                 .replace("{{list}}", &detail),
                         ),
                     ),
@@ -161,9 +147,9 @@ impl Counts {
                 t,
                 "ssh-filter-attention",
                 if limited {
-                    t.setting("sshServers.summary.showAll")
+                    t.setting("sshServers.attention.showAll")
                 } else {
-                    t.setting("sshServers.summary.showOnlyThese")
+                    t.setting("sshServers.attention.showOnly")
                 },
                 None,
                 cx,
@@ -188,6 +174,21 @@ mod tests {
             "hasHostKey":trusted,"checkStatus":status,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn missing_synced_login_overrides_a_stale_ready_result_until_rebound() {
+        let mut server = entry(false, true, Some("ready"));
+        for issue in ["waiting_credential", "source_conflict"] {
+            server.sync_credential_issue = Some(serde_json::from_value(json!(issue)).unwrap());
+            assert_eq!(server.effective_status(), "signin_failed");
+            assert_eq!(Counts::new(std::slice::from_ref(&server)).attention(), 1);
+        }
+        server.credential_id = Some("replacement".to_owned());
+        assert_eq!(server.effective_status(), "ready");
+        server.credential_id = None;
+        server.sign_in = SshSignIn::SshConfig;
+        assert_eq!(server.effective_status(), "ready");
     }
 
     #[test]

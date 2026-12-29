@@ -1,4 +1,4 @@
-//! A foreground notification is short-lived and belongs to the current host.
+//! A foreground notification belongs to the current host and may stay until dismissed.
 //! Store navigation keys only. Neither host-supplied titles nor request text
 //! are accepted as copy, and opening a notification never answers a request.
 use super::*;
@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIFETIME: Duration = Duration::from_secs(6);
 static NEXT_NOTICE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,16 +55,23 @@ pub(super) struct Merged {
 
 impl Merged {
     fn current(&self, now: Instant) -> bool {
-        self.expires.is_some_and(|end| now < end)
+        !self.entries.is_empty() && self.expires.is_none_or(|end| now < end)
     }
 
-    fn push(&mut self, route: Route, kind: Attention, is_reminder: bool, now: Instant) -> u64 {
+    fn push(
+        &mut self,
+        route: Route,
+        kind: Attention,
+        is_reminder: bool,
+        now: Instant,
+        timeout: Option<Duration>,
+    ) -> u64 {
         if !self.current(now) {
             self.entries.clear();
         }
         self.entries.retain(|(previous, _, _)| route != *previous);
         self.entries.push_front((route, kind, is_reminder));
-        self.expires = Some(now + LIFETIME);
+        self.expires = timeout.map(|duration| now + duration);
         // A click or timer queued by an old host must not consume the new host's toast.
         self.serial = NEXT_NOTICE.fetch_add(1, Ordering::Relaxed);
         self.serial
@@ -145,6 +151,28 @@ impl Workbench {
         }
     }
 
+    // A manual notice must not reappear after the user leaves a session they
+    // opened via the sidebar, a split pane, or a workflow task.
+    pub(crate) fn prune_foreground_notice(&mut self, serial: u64) -> bool {
+        let Some(notices) = self.foreground_notices_mut() else {
+            return false;
+        };
+        if notices.serial != serial {
+            return false;
+        }
+        let mut entries = std::mem::take(&mut notices.entries);
+        if self.settings.notification_island {
+            entries.retain(|(route, kind, reminder)| {
+                route.available(self) && kind.allowed_for_event(*reminder, &self.settings)
+            });
+        } else {
+            entries.clear();
+        }
+        let remains = !entries.is_empty();
+        self.foreground_notices_mut().unwrap().entries = entries;
+        remains
+    }
+
     #[cfg(feature = "visual-tests")]
     pub(crate) fn capture_foreground_notice(&mut self, key: &str, cx: &mut Context<Self>) -> usize {
         // The in-memory service fixture may exercise the in-app route only.
@@ -216,11 +244,12 @@ impl Workbench {
             return;
         }
         let now = self.toasts.now(cx);
+        let timeout = self.settings.toast_duration.timeout();
         let Some(notices) = self.foreground_notices_mut() else {
             return;
         };
-        let serial = notices.push(route, kind, is_reminder, now);
-        self.show_toast(Source::Event(serial), LIFETIME, cx);
+        let serial = notices.push(route, kind, is_reminder, now, timeout);
+        self.show_toast(Source::Event(serial), timeout, cx);
     }
 
     pub(crate) fn dismiss_foreground_notice(
@@ -250,10 +279,23 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dismiss_foreground_notice(serial, cx)
-            || !route.available(self)
-            || !kind.allowed_for_event(is_reminder, &self.settings)
-        {
+        let now = self.toasts.now(cx);
+        let Some(notices) = self.foreground_notices_mut() else {
+            return;
+        };
+        if notices.serial != serial || !notices.current(now) {
+            return;
+        }
+        notices.entries.retain(|(target, _, _)| target != route);
+        if !notices.entries.is_empty() {
+            // The stack has consumed the clicked entry. Keep the other targets
+            // on the original (possibly paused or manual) presentation clock.
+            let remaining = notices.expires.map(|end| end - now);
+            notices.serial = NEXT_NOTICE.fetch_add(1, Ordering::Relaxed);
+            let next = notices.serial;
+            self.show_toast(Source::Event(next), remaining, cx);
+        }
+        if !route.available(self) || !kind.allowed_for_event(is_reminder, &self.settings) {
             return;
         }
         // Use the regular navigation path to preserve draft, history, worktree
@@ -331,14 +373,14 @@ mod tests {
         let mut notices = Merged::default();
         let first = session(0, "same-id");
         let task = Route::Task("same-id".into());
-        let prev = notices.push(first.clone(), Attention::Error, false, now);
-        let next = notices.push(task.clone(), Attention::TaskEnded, false, now);
+        let prev = notices.push(first.clone(), Attention::Error, false, now, None);
+        let next = notices.push(task.clone(), Attention::TaskEnded, false, now, None);
         assert_ne!(prev, next);
         let visible = notices.visible(now, false, |_, _, _| true).unwrap();
         assert_eq!(visible.latest, &task);
         assert!(visible.warning);
         assert_eq!(visible.title(false), "2 sessions need a look");
-        notices.push(first.clone(), Attention::TurnEnded, false, now);
+        notices.push(first.clone(), Attention::TurnEnded, false, now, None);
         let visible = notices.visible(now, false, |_, _, _| true).unwrap();
         assert_eq!(visible.latest, &first);
         assert_eq!(visible.total, 2);
@@ -353,7 +395,7 @@ mod tests {
 
         // Reminder notices render reminder-specific titles and count as needing attention.
         let mut reminder_notices = Merged::default();
-        reminder_notices.push(first.clone(), Attention::TurnEnded, true, now);
+        reminder_notices.push(first.clone(), Attention::TurnEnded, true, now, None);
         let rem_vis = reminder_notices
             .visible(now, false, |_, _, _| true)
             .unwrap();
@@ -364,10 +406,54 @@ mod tests {
     }
 
     #[test]
+    fn manual_notices_hold_until_replaced_and_new_events_read_the_current_preset() {
+        use crate::settings::sounds::ToastDuration;
+        let mut notices = Merged::default();
+        let now = Instant::now();
+        assert!(!notices.current(now));
+        notices.push(
+            session(0, "first"),
+            Attention::TurnEnded,
+            false,
+            now,
+            ToastDuration::Manual.timeout(),
+        );
+        let later = now + Duration::from_secs(3600);
+        assert!(notices.current(later));
+        notices.push(
+            session(1, "second"),
+            Attention::Error,
+            false,
+            later,
+            ToastDuration::Fifteen.timeout(),
+        );
+        assert_eq!(notices.entries.len(), 2);
+        assert!(notices.current(later + Duration::from_secs(14)));
+        assert!(!notices.current(later + Duration::from_secs(15)));
+        notices.push(
+            session(2, "third"),
+            Attention::Permission,
+            false,
+            later + Duration::from_secs(16),
+            ToastDuration::Thirty.timeout(),
+        );
+        assert_eq!(notices.entries.len(), 1);
+        assert!(notices.current(later + Duration::from_secs(45)));
+        assert!(!notices.current(later + Duration::from_secs(46)));
+    }
+
+    #[test]
     fn notices_expire_across_connections_and_do_not_cross_into_remote_windows() {
+        const LIFETIME: Duration = Duration::from_secs(6);
         let now = Instant::now();
         let mut notices = Merged::default();
-        let previous = notices.push(session(0, "s"), Attention::Error, false, now);
+        let previous = notices.push(
+            session(0, "s"),
+            Attention::Error,
+            false,
+            now,
+            Some(LIFETIME),
+        );
         assert!(notices.visible(now, true, |_, _, _| true).is_none());
         assert!(
             notices
@@ -379,6 +465,7 @@ mod tests {
             Attention::Permission,
             false,
             now + LIFETIME,
+            Some(LIFETIME),
         );
         let active = notices
             .visible(now + LIFETIME, false, |_, _, _| true)
@@ -386,7 +473,13 @@ mod tests {
         assert_eq!(active.total, 1);
         assert!(!active.warning);
         let mut reconnected = Merged::default();
-        let fresh = reconnected.push(session(0, "s"), Attention::Error, false, now);
+        let fresh = reconnected.push(
+            session(0, "s"),
+            Attention::Error,
+            false,
+            now,
+            Some(LIFETIME),
+        );
         assert_ne!(previous, fresh);
         assert_ne!(notices.serial, fresh);
     }

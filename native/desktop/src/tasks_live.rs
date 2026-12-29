@@ -19,10 +19,12 @@ use drafts::{InputSnapshot, PersonDraft, StepAttachmentDraft};
 use model::{
     ActionKind, AutoModelCandidate, ConfirmAction, ConfirmKind, DetailTab, NoticeKind,
     PendingAction, PendingDetail, PendingList, PendingSessions, PendingStepSession, ReceiveOutcome,
-    RoundState, StepBy, StepMode, StepSessionRequestKind, StepSubPane, StuckReason, TaskNeed,
-    TaskStatus, error_label, is_live_round_state, latest_round_for_step,
+    RoundState, StepBy, StepSessionRequestKind, StepSubPane, StuckReason, TaskNeed, error_label,
+    is_live_round_state, latest_round_for_step,
 };
-pub(crate) use model::{SidebarTask, State};
+pub(crate) use model::{
+    SidebarTask, State, StepMode, StepState, TaskStatus, TaskStepSummary, TaskSummary,
+};
 
 const TASK_ARCHIVE_UNDO_DURATION: Duration = Duration::from_secs(6);
 
@@ -256,10 +258,43 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_overview_inspector(true, id, token, &result, cx) {
+            return;
+        }
         self.flush_live_tasks_inputs(cx);
+        let advance_batch = !self.live_tasks.overview_batch.is_empty()
+            && self
+                .live_tasks
+                .pending_action
+                .as_ref()
+                .is_some_and(|p| p.id == id && p.token == token);
         let outcome = self
             .live_tasks
             .apply_response(id, token, self.active, result);
+        if advance_batch {
+            if id == self.active
+                && matches!(
+                    &outcome,
+                    ReceiveOutcome::Updated {
+                        notice: Some(NoticeKind::Archived | NoticeKind::Cancelled),
+                        ..
+                    }
+                )
+            {
+                self.next_overview_task_action(cx);
+            } else {
+                self.live_tasks.overview_batch.clear();
+                if id != self.active {
+                    self.notice(
+                        self.theme.tr(
+                            "Task selection changed. Remaining actions cancelled.",
+                            "任务选择已变更，已取消剩余操作。",
+                        ),
+                        cx,
+                    );
+                }
+            }
+        }
         let ReceiveOutcome::Updated {
             reload_detail,
             clear_inputs,
@@ -516,7 +551,32 @@ impl Workbench {
         cx.notify();
     }
 
-    fn mark_live_task_read_if_unread(&mut self, task_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_overview_task_step(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .live_tasks
+            .summary_by_id(&task_id)
+            .is_some_and(|task| !task.archived && task.steps.iter().any(|step| step.id == step_id))
+        {
+            self.notice(
+                self.theme
+                    .tr("Step no longer available.", "该步骤已不可用。"),
+                cx,
+            );
+            return;
+        }
+        self.open_live_tasks(Some(task_id.clone()), window, cx);
+        if self.live_tasks.visible && self.live_tasks.selected_task_id() == Some(task_id.as_str()) {
+            self.select_live_task_step(step_id, Some(DetailTab::Steps), window, cx);
+        }
+    }
+
+    pub(crate) fn mark_live_task_read_if_unread(&mut self, task_id: &str, cx: &mut Context<Self>) {
         if self.live.is_none()
             || !self.services_ready()
             || !self.live_tasks.task_should_auto_mark_read(task_id)
@@ -1806,6 +1866,67 @@ impl Workbench {
             TaskActionRequest::new(task_id, ActionKind::AllowSharedReview, payload).step(step_id),
             cx,
         );
+    }
+
+    // Tasks accepts one mutation at a time. Advance only on a matching successful reply.
+    pub(crate) fn batch_overview_tasks(
+        &mut self,
+        ids: Vec<String>,
+        stop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.live_tasks.action_busy() || !self.services_ready() {
+            self.notice(
+                self.theme
+                    .tr("Tasks unavailable. Try again.", "任务暂不可用，请重试。"),
+                cx,
+            );
+            return;
+        }
+        self.live_tasks.overview_batch = ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    if stop {
+                        ActionKind::Cancel
+                    } else {
+                        ActionKind::Archive
+                    },
+                )
+            })
+            .collect();
+        self.next_overview_task_action(cx);
+    }
+
+    fn next_overview_task_action(&mut self, cx: &mut Context<Self>) {
+        let Some((task_id, kind)) = self.live_tasks.overview_batch.pop_front() else {
+            return;
+        };
+        let stop = kind == ActionKind::Cancel;
+        let valid = self
+            .live_tasks
+            .summary_by_id(&task_id)
+            .is_some_and(|task| !task.archived && (task.status == TaskStatus::Running) == stop);
+        let payload = if stop {
+            json!({"action":"cancel", "taskId":task_id, "confirmed":true})
+        } else {
+            json!({"action":"update", "taskId":task_id, "archived":true})
+        };
+        if !valid || !self.send_live_task_action(TaskActionRequest::new(task_id, kind, payload), cx)
+        {
+            self.live_tasks.overview_batch.clear();
+            self.notice(
+                self.theme.tr(
+                    "Task unavailable. Remaining actions cancelled.",
+                    "任务已不可用，已取消剩余操作。",
+                ),
+                cx,
+            );
+        }
     }
 
     pub(crate) fn archive_live_task(&mut self, task_id: String, cx: &mut Context<Self>) {

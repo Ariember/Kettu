@@ -2,7 +2,13 @@
 // produces for the same work, so a Codex thread reads as it did through codex-acp.
 
 import path from 'node:path'
+import { crlfToLf, encodeOldEol } from '@shared/diff-hunks'
 import { CARRIED_MEDIA_BYTES, type MediaImageType } from '@shared/media'
+import {
+  LeadingThinkingStream,
+  splitLeadingThinking,
+  type LeadingThinkingChunk,
+} from '@shared/leading-thinking'
 import { kettuGatewayCallOf } from '@shared/mcp-call'
 import { resetTimeText } from '@shared/plan-limits'
 import {
@@ -52,6 +58,7 @@ import {
 import {
   isAsyncQuestion,
   parseReply,
+  parseUndeliveredQuestion,
   questionsMarkdown,
   type AsyncQuestionItem,
   type QuestionReply,
@@ -221,12 +228,22 @@ export function diffHunks(diff: string): ParsedDiffHunk[] | null {
 
 export function fileChangeContent(changes: readonly FileUpdateChange[]): ToolContent[] {
   return changes.flatMap((change): ToolContent[] => {
-    const diff = toLf(change.diff)
+    const diff = crlfToLf(change.diff)
     switch (change.kind.type) {
       case 'add':
         return [{ type: 'diff', path: change.path, oldText: null, newText: diff }]
-      case 'delete':
-        return [{ type: 'diff', path: change.path, oldText: diff, newText: '' }]
+      case 'delete': {
+        const oldEol = encodeOldEol(change.diff)
+        return [
+          {
+            type: 'diff',
+            path: change.path,
+            oldText: diff,
+            newText: '',
+            ...(oldEol ? { oldEol } : {}),
+          },
+        ]
+      }
       default: {
         const target = change.kind.move_path ?? change.path
         const hunks = diffHunks(diff)
@@ -291,6 +308,9 @@ function mcpContent(item: Item<'mcpToolCall'>): ToolContent[] {
         type: 'ref',
         ref: { kind: 'image', mimeType: value.mimeType, data: value.data },
       })
+    } else if (value.type === 'resource_link' && typeof value.uri === 'string') {
+      const name = typeof value.name === 'string' ? value.name : value.uri
+      content.push({ type: 'ref', ref: { kind: 'link', uri: value.uri, name } })
     }
   }
   return content
@@ -465,14 +485,39 @@ interface ReasoningParts {
   announced: boolean
 }
 
+/** Streaming parser state for a leading `<thinking>...</thinking>` prefix in an `agentMessage`. */
+interface AgentMessageThinking {
+  parser: LeadingThinkingStream
+  thoughtId: string | null
+  thoughtDone: boolean
+  streamedThought: string
+  bodyId: string | null
+  bodyStreaming: boolean
+  streamedBody: string
+}
+
+/** An item the model writes itself, which a lost stream can leave unfinished. */
+type WrittenItem = Extract<ThreadItem, { type: 'agentMessage' | 'reasoning' | 'plan' }>
+
+function isWritten(item: ThreadItem): item is WrittenItem {
+  if (item.type === 'agentMessage') return !isAsyncQuestion(item)
+  return item.type === 'reasoning' || item.type === 'plan'
+}
+
 /** One Codex thread's mapper: what Kettu shows of its items, live and replayed. */
 export class ThreadMapper {
   /** What each running command printed so far. */
   private readonly outputs = new Map<string, string>()
   /** The thoughts each reasoning item made so far, one per part, by the item's id. */
   private readonly reasoningParts = new Map<string, ReasoningParts>()
+  /** Streaming leading-`<thinking>` parsers for in-flight `agentMessage` items, by item id. */
+  private readonly messageThinking = new Map<string, AgentMessageThinking>()
   /** Thoughts with a summary, whose raw reasoning is not shown beside it. */
   private readonly summarized = new Set<string>()
+  /** The items the model has started writing and not finished, by item id. */
+  private readonly writing = new Map<string, { turnId: string; type: WrittenItem['type'] }>()
+  /** What a lost stream left unfinished, until the request sent again writes something. */
+  private abandoned: { turnId: string; entryIds: Set<string> } | null = null
   /** Deduplication keys for config warnings already emitted in this thread. */
   private readonly seenConfigWarnings = new Set<string>()
   /** Subagent thread ids that already received a fallback or formal title on this parent thread. */
@@ -485,6 +530,8 @@ export class ThreadMapper {
   private firstOutputAt: number | null = null
   /** Whether that request's reasoning reached Kettu, so its tokens came after its first output. */
   private reasoned = false
+  /** Whether the last completed agent message was a final answer rather than commentary. */
+  private answered = false
 
   constructor(
     configContext: CodexConfigWarningContext = {},
@@ -547,9 +594,11 @@ export class ThreadMapper {
     if (!ctx.replaying) this.timeOutput(ctx, out, method, p)
     switch (method) {
       case 'item/started':
+        if (!ctx.replaying) this.writes(p.turnId, p.item as ThreadItem)
         this.item(ctx, out, p.item as ThreadItem, false, threadId)
         break
       case 'item/completed':
+        this.writing.delete((p.item as ThreadItem).id)
         this.item(ctx, out, p.item as ThreadItem, true, threadId)
         break
       case 'item/agentMessage/delta':
@@ -628,6 +677,92 @@ export class ThreadMapper {
     return out
   }
 
+  /** Notes an item the model starts: it writes one at a time, but a plan beside its message. */
+  private writes(turnId: unknown, item: ThreadItem): void {
+    if (!isWritten(item)) return
+    const turn = typeof turnId === 'string' ? turnId : ''
+    for (const [id, open] of this.writing) {
+      if (open.turnId !== turn || (open.type !== 'plan' && item.type !== 'plan')) {
+        this.writing.delete(id)
+      }
+    }
+    this.writing.set(item.id, { turnId: turn, type: item.type })
+  }
+
+  /**
+   * Whether an item that starts tells of a stream lost before it. Codex keeps the first lost
+   * WebSocket and the change to HTTPS to itself, so all there is to see is a message that never
+   * ended, or a plan, which keeps its id, starting over.
+   */
+  showsLostStream(turnId: string, item: ThreadItem): boolean {
+    if (!isWritten(item)) return false
+    if (item.type === 'plan') return this.writing.get(item.id)?.turnId === turnId
+    return [...this.writing].some(
+      ([id, open]) => id !== item.id && open.turnId === turnId && open.type === 'agentMessage',
+    )
+  }
+
+  /** Gives up what the model was writing: it ends as it is unless `takeAbandoned` takes it. */
+  streamLost(turnId: string, ctx: MapperContext): MapperOutput {
+    const out = output()
+    const entryIds = new Set(this.abandoned?.turnId === turnId ? this.abandoned.entryIds : [])
+    for (const [itemId, open] of this.writing) {
+      if (open.turnId !== turnId) continue
+      for (const id of this.giveUp(ctx, out, itemId, open.type)) entryIds.add(id)
+    }
+    this.writing.clear()
+    this.abandoned = entryIds.size > 0 ? { turnId, entryIds } : null
+    return out
+  }
+
+  /** Takes what a lost stream of the turn left off the thread; null when it left nothing. */
+  takeAbandoned(turnId: string): MapperOutput | null {
+    const { abandoned } = this
+    this.abandoned = null
+    if (abandoned?.turnId !== turnId) return null
+    return { patches: [], effects: [{ kind: 'retract', entryIds: [...abandoned.entryIds] }] }
+  }
+
+  /** Forgets an unfinished item; the ids of its entries. */
+  private giveUp(
+    ctx: MapperContext,
+    out: MapperOutput,
+    itemId: string,
+    type: WrittenItem['type'],
+  ): string[] {
+    if (type === 'plan') {
+      const id = findActiveToolEntryId(ctx, itemId)
+      return id === null ? [] : [id]
+    }
+    if (type === 'reasoning') {
+      const ids = this.reasoningParts.get(itemId)?.ids ?? []
+      this.reasoningParts.delete(itemId)
+      this.summarized.delete(itemId)
+      return ids
+    }
+    const state = this.messageThinking.get(itemId)
+    if (!state) return []
+    this.applyThinkingChunk(ctx, out, itemId, state, state.parser.finish())
+    this.messageThinking.delete(itemId)
+    return [state.thoughtId, state.bodyId].filter((id) => id !== null)
+  }
+
+  /** Flushes any buffered leading-`<thinking>` stream state at turn end or abort. */
+  flushMessages(ctx: MapperContext): MapperOutput {
+    this.answered = false
+    const out = output()
+    if (this.messageThinking.size === 0) return out
+    for (const [itemId, state] of this.messageThinking) {
+      this.applyThinkingChunk(ctx, out, itemId, state, state.parser.finish())
+      if (state.thoughtId !== null && !state.thoughtDone) {
+        this.closePart(ctx, out, state.thoughtId)
+        state.thoughtDone = true
+      }
+    }
+    this.messageThinking.clear()
+    return out
+  }
+
   /** One item of the thread's history, as `session/load` replays one. */
   replay(item: ThreadItem, ctx: MapperContext, threadId?: string): MapperOutput {
     const out = output()
@@ -656,14 +791,21 @@ export class ThreadMapper {
     done: boolean,
     threadId?: string,
   ): void {
+    if (item.type !== 'userMessage') this.answered = false
     switch (item.type) {
       case 'userMessage':
+        // A steered user message delivered after a final answer opens a new round of its own.
+        if (!ctx.replaying && done && this.answered) {
+          this.answered = false
+          out.effects.push({ kind: 'roundResumed', background: false })
+        }
         // In a live turn the host already added the user entry, steered ones too.
         if (ctx.replaying && done) this.userMessage(ctx, out, item)
         break
       case 'agentMessage':
         if (isAsyncQuestion(item)) this.askedQuestion(ctx, out, item)
         else {
+          if (done) this.answered = item.phase === 'final_answer'
           const text = ctx.replaying ? stripSuggestionMarker(item.text).text : item.text
           this.message(ctx, out, item.id, text, done)
         }
@@ -825,15 +967,22 @@ export class ThreadMapper {
 
   private userMessage(ctx: MapperContext, out: MapperOutput, item: Item<'userMessage'>): void {
     ctx.scope.planId = null
-    const replies = parseReply(
-      item.content
-        .flatMap((input) =>
-          input.type === 'text' ? [withoutAhead(unwrapSubagentNotification(input.text))] : [],
-        )
-        .join(''),
-    )
+    const text = item.content
+      .flatMap((input) =>
+        input.type === 'text' ? [withoutAhead(unwrapSubagentNotification(input.text))] : [],
+      )
+      .join('')
+    const replies = parseReply(text)
     if (replies) {
       this.answeredQuestions(ctx, out, replies)
+      return
+    }
+    const undeliveredId = parseUndeliveredQuestion(text)
+    if (undeliveredId) {
+      const id = findToolEntryId(ctx, undeliveredId)
+      if (id && ctx.thread.byId[id]?.kind === 'tool') {
+        out.patches.push({ op: 'entry.update', id, changes: { permissionResult: 'withdrawn' } })
+      }
       return
     }
     const id = messageEntryId(ctx, 'user', item.id) ?? ctx.nextId()
@@ -886,6 +1035,79 @@ export class ThreadMapper {
     }
   }
 
+  private messageThinkingOf(itemId: string): AgentMessageThinking {
+    let state = this.messageThinking.get(itemId)
+    if (!state) {
+      state = {
+        parser: new LeadingThinkingStream(),
+        thoughtId: null,
+        thoughtDone: false,
+        streamedThought: '',
+        bodyId: null,
+        bodyStreaming: false,
+        streamedBody: '',
+      }
+      this.messageThinking.set(itemId, state)
+    }
+    return state
+  }
+
+  private applyThinkingChunk(
+    ctx: MapperContext,
+    out: MapperOutput,
+    itemId: string,
+    state: AgentMessageThinking,
+    chunk: LeadingThinkingChunk,
+  ): void {
+    if (chunk.thoughtDelta !== '') {
+      state.streamedThought += chunk.thoughtDelta
+      if (state.thoughtId === null) {
+        const id = messageEntryId(ctx, 'thought', itemId, { preferSuffix: true }) ?? ctx.nextId()
+        const streaming = !ctx.replaying && !chunk.thoughtDone
+        state.thoughtId = id
+        state.thoughtDone = !streaming
+        addEntry(ctx, out, { kind: 'thought', id, markdown: chunk.thoughtDelta, streaming })
+        if (streaming) ctx.scope.thoughts.set(id, ctx.now)
+      } else {
+        out.patches.push({ op: 'entry.appendText', id: state.thoughtId, text: chunk.thoughtDelta })
+        if (chunk.thoughtDone && !state.thoughtDone) {
+          this.closePart(ctx, out, state.thoughtId)
+          state.thoughtDone = true
+        }
+      }
+    } else if (chunk.thoughtDone && state.thoughtId !== null && !state.thoughtDone) {
+      this.closePart(ctx, out, state.thoughtId)
+      state.thoughtDone = true
+    }
+
+    if (chunk.bodyDelta !== '') {
+      state.streamedBody += chunk.bodyDelta
+      if (state.bodyId !== null) {
+        out.patches.push({ op: 'entry.appendText', id: state.bodyId, text: chunk.bodyDelta })
+        return
+      }
+      const existingId = findMessageEntryId(ctx, 'agent', itemId)
+      if (existingId && ctx.thread.byId[existingId]?.kind === 'agent') {
+        state.bodyId = existingId
+        state.bodyStreaming = ctx.thread.byId[existingId].streaming
+        out.patches.push({ op: 'entry.appendText', id: existingId, text: chunk.bodyDelta })
+        return
+      }
+      const id = messageEntryId(ctx, 'agent', itemId) ?? ctx.nextId()
+      const streaming = !ctx.replaying
+      state.bodyId = id
+      state.bodyStreaming = streaming
+      addEntry(ctx, out, {
+        kind: 'agent',
+        id,
+        markdown: chunk.bodyDelta,
+        attachments: [],
+        streaming,
+        ...(ctx.replaying ? {} : { at: ctx.now }),
+      })
+    }
+  }
+
   private message(
     ctx: MapperContext,
     out: MapperOutput,
@@ -893,29 +1115,109 @@ export class ThreadMapper {
     text: string,
     done: boolean,
   ): void {
+    if (!done) {
+      if (text !== '') this.appendMessage(ctx, out, itemId, text)
+      return
+    }
+
+    const state = this.messageThinking.get(itemId)
+    if (state) {
+      this.messageThinking.delete(itemId)
+      this.applyThinkingChunk(ctx, out, itemId, state, state.parser.finish())
+      const parsed = text !== '' ? splitLeadingThinking(text) : null
+
+      if (state.thoughtId !== null) {
+        if (!state.thoughtDone) {
+          this.closePart(ctx, out, state.thoughtId)
+          state.thoughtDone = true
+        }
+        if (parsed && parsed.thought !== null && parsed.thought !== state.streamedThought) {
+          out.patches.push({
+            op: 'entry.update',
+            id: state.thoughtId,
+            changes: { markdown: parsed.thought },
+          })
+        }
+      } else if (parsed && parsed.thought !== null) {
+        const id = messageEntryId(ctx, 'thought', itemId, { preferSuffix: true }) ?? ctx.nextId()
+        addEntry(ctx, out, { kind: 'thought', id, markdown: parsed.thought, streaming: false })
+      }
+
+      const existingId = state.bodyId ?? findMessageEntryId(ctx, 'agent', itemId)
+      if (existingId !== null) {
+        const changes: EntryChanges = {}
+        if (parsed && parsed.body !== '' && parsed.body !== state.streamedBody) {
+          Object.assign(changes, { markdown: parsed.body })
+        }
+        const existing = ctx.thread.byId[existingId]
+        if (state.bodyStreaming || (existing?.kind === 'agent' && existing.streaming)) {
+          Object.assign(changes, { streaming: false })
+        }
+        if (Object.keys(changes).length > 0) {
+          out.patches.push({ op: 'entry.update', id: existingId, changes })
+        }
+      } else if (parsed && parsed.body !== '') {
+        const id = messageEntryId(ctx, 'agent', itemId) ?? ctx.nextId()
+        addEntry(ctx, out, {
+          kind: 'agent',
+          id,
+          markdown: parsed.body,
+          attachments: [],
+          streaming: false,
+          ...(ctx.replaying ? {} : { at: ctx.now }),
+        })
+      }
+      return
+    }
+
+    // Not streamed through deltas: a replay or a completed item arriving directly.
+    if (text === '') {
+      const existingId = findMessageEntryId(ctx, 'agent', itemId)
+      const existing = existingId ? ctx.thread.byId[existingId] : undefined
+      if (existingId && existing?.kind === 'agent' && existing.streaming) {
+        out.patches.push({ op: 'entry.update', id: existingId, changes: { streaming: false } })
+      }
+      return
+    }
+    const parsed = splitLeadingThinking(text)
+    if (parsed.thought !== null) {
+      const existingThoughtId = findMessageEntryId(ctx, 'thought', itemId)
+      const existingThought = existingThoughtId ? ctx.thread.byId[existingThoughtId] : undefined
+      if (existingThoughtId && existingThought?.kind === 'thought') {
+        const changes: EntryChanges = {}
+        if (existingThought.markdown !== parsed.thought) {
+          Object.assign(changes, { markdown: parsed.thought })
+        }
+        if (existingThought.streaming) Object.assign(changes, { streaming: false })
+        if (Object.keys(changes).length > 0) {
+          out.patches.push({ op: 'entry.update', id: existingThoughtId, changes })
+        }
+      } else {
+        const id = messageEntryId(ctx, 'thought', itemId, { preferSuffix: true }) ?? ctx.nextId()
+        addEntry(ctx, out, { kind: 'thought', id, markdown: parsed.thought, streaming: false })
+      }
+    }
     const existingId = findMessageEntryId(ctx, 'agent', itemId)
     const existing = existingId ? ctx.thread.byId[existingId] : undefined
     if (existingId && existing?.kind === 'agent') {
       const changes: EntryChanges = {}
-      if (done && text !== '' && existing.markdown !== text) {
-        Object.assign(changes, { markdown: text })
+      if (parsed.body !== '' && existing.markdown !== parsed.body) {
+        Object.assign(changes, { markdown: parsed.body })
       }
-      if (done && existing.streaming) Object.assign(changes, { streaming: false })
+      if (existing.streaming) Object.assign(changes, { streaming: false })
       if (Object.keys(changes).length > 0) {
         out.patches.push({ op: 'entry.update', id: existingId, changes })
       }
       return
     }
-    // A message starts empty, and a review's own messages never get past that.
-    if (text === '') return
+    if (parsed.body === '') return
     const id = messageEntryId(ctx, 'agent', itemId) ?? ctx.nextId()
-    const streaming = !ctx.replaying && !done
     addEntry(ctx, out, {
       kind: 'agent',
       id,
-      markdown: text,
+      markdown: parsed.body,
       attachments: [],
-      streaming,
+      streaming: false,
       ...(ctx.replaying ? {} : { at: ctx.now }),
     })
   }
@@ -927,12 +1229,8 @@ export class ThreadMapper {
     delta: string,
   ): void {
     if (!delta) return
-    const id = messageEntryId(ctx, 'agent', itemId) ?? ctx.nextId()
-    if (ctx.thread.byId[id]?.kind === 'agent') {
-      out.patches.push({ op: 'entry.appendText', id, text: delta })
-      return
-    }
-    this.message(ctx, out, itemId, delta, false)
+    const state = this.messageThinkingOf(itemId)
+    this.applyThinkingChunk(ctx, out, itemId, state, state.parser.push(delta))
   }
 
   /**

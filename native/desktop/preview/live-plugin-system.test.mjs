@@ -16,8 +16,10 @@ const SECRET_CANARY = 'secret-plugin-system-canary-4419'
 function makeSettings(overrides = {}) {
   const soundEvents = []
   const snap = {
+    appearance: { pluginSlots: {} },
     notifications: {
       plugins: true,
+      pluginKinds: {},
       ...(overrides.notifications ?? {}),
     },
     shortcuts: {
@@ -221,6 +223,81 @@ export async function verifyLivePluginSystem(mod, osMod) {
     desktop.close()
     assert.equal(await pending, false)
     assert.equal(mac.supports.shortcuts(), false)
+  }
+  {
+    const desktop = new mod.PluginDesktopBridge()
+    const bridge = desktop.options('win32', {})
+    assert.equal(bridge.registry, undefined)
+    assert.equal(bridge.notify, undefined)
+    const { settings, snap, soundEvents } = makeSettings()
+    const { host, waitFor } = makeFakeHost('notice-kind')
+    const requests = []
+    const shown = []
+    let focused = true
+    let available = true
+    const live = new LivePluginSystem(settings, {
+      ...bridge,
+      platform: 'win32',
+      env: {},
+      supports: { notify: () => true, shortcuts: () => false },
+      notify: (words) => {
+        if (!available) return null
+        shown.push(words.title)
+        return { close() {} }
+      },
+    })
+    desktop.bind((request) => {
+      requests.push(request)
+      if (request.op === 'noticeBackground') {
+        desktop.receive({ key: request.key, event: focused ? 'failed' : 'ready' })
+      }
+    })
+    assert.deepEqual(requests, [])
+    desktop.announceSupport()
+    assert.equal(requests[0].op, 'noticeSupport')
+    assert.equal(requests[0].enabled, true)
+    const send = async (callId, noticeKind = 'deploy') => {
+      live.handle(host, {
+        type: 'host:plugin-system',
+        callId,
+        call: {
+          kind: 'notify',
+          pluginId: PLUGIN_A,
+          plugin: 'Example',
+          id: 'notice-' + callId,
+          noticeKind,
+          title: 'Release ' + callId,
+          body: SECRET_CANARY,
+          answers: false,
+        },
+      })
+      return waitFor(callId)
+    }
+    const kind = PLUGIN_A + '/deploy'
+    snap.appearance.pluginSlots[kind] = false
+    assert.deepEqual(await send(70), { ok: true, value: false })
+    delete snap.appearance.pluginSlots[kind]
+    snap.notifications.pluginKinds[kind] = { when: 'background', sound: 'chime' }
+    assert.deepEqual(await send(71), { ok: true, value: false })
+    assert.deepEqual(shown, [])
+    focused = false
+    assert.deepEqual(await send(72), { ok: true, value: true })
+    assert.equal(requests.at(-1).op, 'noticeTone')
+    assert.equal(requests.at(-1).preset, 'chime')
+    focused = true
+    snap.notifications.pluginKinds[kind] = { sound: 'none' }
+    assert.deepEqual(await send(73), { ok: true, value: true })
+    assert.deepEqual(soundEvents, [])
+    assert.deepEqual(await send(74, 'other'), { ok: true, value: true })
+    assert.deepEqual(soundEvents, [{ type: 'host:sound', scenario: 'turnEnded' }])
+    available = false
+    snap.notifications.pluginKinds[kind] = { sound: 'chime' }
+    assert.deepEqual(await send(75), { ok: true, value: false })
+    assert.deepEqual(shown, ['Release 72', 'Release 73', 'Release 74'])
+    assert.equal(requests.filter((r) => r.op === 'noticeTone').length, 1)
+    assert.equal(JSON.stringify(requests).includes(SECRET_CANARY), false)
+    await live.close()
+    desktop.close()
   }
   const { acceleratorToWindowsHotKey, WindowsPluginSystemWorker } = osMod
 

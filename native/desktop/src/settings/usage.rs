@@ -17,6 +17,52 @@ use crate::{
     usage_live::{format_bytes_compact, format_local_date, format_relative_ago},
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TurnUsageDisplay {
+    #[default]
+    Cost,
+    Tokens,
+    Both,
+}
+
+fn turn_display_row(this: &Workbench, cx: &mut Context<Workbench>) -> Stateful<Div> {
+    let t = this.theme;
+    setting_row(
+        t,
+        "usage-turn-display",
+        this.settings.row_state(),
+        false,
+        t.setting("usage:settings.turnDisplay.name"),
+        Some(t.setting("usage:settings.turnDisplay.description")),
+        segmented(
+            t,
+            "usage-turn-display-pick",
+            this.settings.usage_turn_display,
+            &[
+                (
+                    TurnUsageDisplay::Cost,
+                    t.setting("usage:settings.turnDisplay.cost"),
+                ),
+                (
+                    TurnUsageDisplay::Tokens,
+                    t.setting("usage:settings.turnDisplay.tokens"),
+                ),
+                (
+                    TurnUsageDisplay::Both,
+                    t.setting("usage:settings.turnDisplay.both"),
+                ),
+            ],
+            cx,
+            |this, display, _, cx| {
+                this.settings.usage_turn_display = display;
+                this.sync_live_settings(cx);
+                cx.notify();
+            },
+        ),
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Operation {
     Sync,
@@ -462,6 +508,7 @@ pub(crate) fn render_storage_usage_section(this: &Workbench, cx: &mut Context<Wo
                 },
             ),
         ))
+        .child(turn_display_row(this, cx))
         .child(setting_row(
             t,
             "usage-sidebar",
@@ -669,7 +716,8 @@ pub(super) fn render(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     cx.notify();
                 },
             ),
-        ));
+        ))
+        .child(turn_display_row(this, cx));
     let caption = t.setting("usage:settings.clear.button");
     let clear = if !recorded || busy {
         disabled(t, caption, true)

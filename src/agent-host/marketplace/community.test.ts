@@ -809,8 +809,20 @@ steps:
         { kind: 'directory', listingKind: 'workflow', cursor: 'page-2' },
         { kind: 'version', id: official.id, version: '1.0.0' },
         { kind: 'version', id: popular.id, version: '1.0.0' },
-        { kind: 'file', id: official.id, version: '1.0.0', path: 'workflow.yaml' },
-        { kind: 'file', id: popular.id, version: '1.0.0', path: 'workflow.yaml' },
+        {
+          kind: 'file',
+          id: official.id,
+          version: '1.0.0',
+          path: 'workflow.yaml',
+          maxBytes: Buffer.byteLength(f.files['workflow.yaml']!),
+        },
+        {
+          kind: 'file',
+          id: popular.id,
+          version: '1.0.0',
+          path: 'workflow.yaml',
+          maxBytes: Buffer.byteLength(f.files['workflow.yaml']!),
+        },
       ])
     })
 
@@ -832,7 +844,13 @@ steps:
       expect(f.calls.slice(-3)).toEqual([
         { kind: 'directory', listingKind: 'workflow' },
         { kind: 'version', id: 'abcdefgh23', version: '1.0.1' },
-        { kind: 'file', id: 'abcdefgh23', version: '1.0.1', path: 'workflow.yaml' },
+        {
+          kind: 'file',
+          id: 'abcdefgh23',
+          version: '1.0.1',
+          path: 'workflow.yaml',
+          maxBytes: Buffer.byteLength(f.files['workflow.yaml']!),
+        },
       ])
     })
 
@@ -1065,7 +1083,13 @@ steps:
         workflow: { name: 'Release notes', steps: [{ id: 'draft', youReview: true }] },
       })
       expect(f.calls.filter((call) => call.kind === 'file')).toEqual([
-        { kind: 'file', id: 'abcdefgh23', version: '1.0.0', path: 'workflow.yaml' },
+        {
+          kind: 'file',
+          id: 'abcdefgh23',
+          version: '1.0.0',
+          path: 'workflow.yaml',
+          maxBytes: Buffer.byteLength(f.files['workflow.yaml']!),
+        },
       ])
       expect(f.calls.some((call) => call.kind === 'install')).toBe(false)
       expect(await written()).toEqual([])
@@ -1546,5 +1570,254 @@ describe('a listing opened from a link', () => {
     expect(await plugin('nonsense')).toBeNull()
     expect(await needs('theme', 'theme.json', { minKettuVersion: '0.3.0' })).toBe('0.3.0')
     expect(await needs('theme', 'theme.json', {})).toBeNull()
+  })
+
+  it('requires Kettu 0.1.109 for workflow listings setting limits.parallel or listing minKettuVersion', async () => {
+    const parallelYaml = `format: 2
+name: Parallel flow
+description: Runs five steps at once.
+limits:
+  parallel: 5
+steps:
+  - id: run
+    name: Run
+    prompt: Work.
+    next: done
+`
+    const defaultYaml = `format: 2
+name: Default flow
+description: Uses default parallel limit.
+steps:
+  - id: run
+    name: Run
+    prompt: Work.
+    next: done
+`
+    // From workflow.yaml alone (even without listing.minKettuVersion)
+    const oldHost = fake({
+      listings: { abcdefgh23: listing({ kind: 'workflow' }) },
+      files: { 'workflow.yaml': parallelYaml },
+    })
+    expect(await service(oldHost, { appVersion: '0.1.108' }).needs('abcdefgh23')).toEqual({
+      kettu: '0.1.109',
+      current: '0.1.108',
+    })
+    expect(await service(oldHost, { appVersion: '0.1.109' }).needs('abcdefgh23')).toEqual({
+      kettu: null,
+      current: '0.1.109',
+    })
+    await expect(
+      service(oldHost, { appVersion: '0.1.108' }).installWorkflow('abcdefgh23'),
+    ).rejects.toThrow(/0\.1\.109/)
+
+    // From listing.minKettuVersion metadata directly
+    const listedMin = fake({
+      listings: { abcdefgh23: listing({ kind: 'workflow', minKettuVersion: '0.1.109' }) },
+      files: { 'workflow.yaml': defaultYaml },
+    })
+    expect(await service(listedMin, { appVersion: '0.1.108' }).needs('abcdefgh23')).toEqual({
+      kettu: '0.1.109',
+      current: '0.1.108',
+    })
+
+    // Default workflow without limits.parallel requires no minimum version
+    const plain = fake({
+      listings: { abcdefgh23: listing({ kind: 'workflow' }) },
+      files: { 'workflow.yaml': defaultYaml },
+    })
+    expect(await service(plain, { appVersion: '0.1.102' }).needs('abcdefgh23')).toEqual({
+      kettu: null,
+      current: '0.1.102',
+    })
+  })
+
+  it('bounds file downloads by declared size and reports too_large as a file mismatch (#11966)', async () => {
+    const cardJson = '{"name":"Card"}'
+    const f = fake({
+      listings: { abcdefgh23: listing({ kind: 'card' }) },
+      files: { 'card.json': cardJson },
+    })
+    const ok = service(f)
+    await ok.download('abcdefgh23', 'card')
+    const fileCall = f.calls.find((c) => c.kind === 'file')
+    expect(fileCall).toEqual({
+      kind: 'file',
+      id: 'abcdefgh23',
+      version: '1.0.0',
+      path: 'card.json',
+      maxBytes: Buffer.byteLength(cardJson),
+    })
+
+    // When main cancels an oversize stream with too_large, download reports the same mismatch error.
+    const oversize = new MarketCommunityService({
+      userDataPath: path.join(root, 'oversize'),
+      log: () => {},
+      account: () => ACCOUNT,
+      kept: () => [],
+      call: (async (call: MarketCall) => {
+        if (call.kind === 'listing') return listing({ kind: 'card' })
+        if (call.kind === 'version') {
+          return {
+            files: [
+              { path: 'card.json', size: Buffer.byteLength(cardJson), sha256: sha(cardJson) },
+            ],
+          }
+        }
+        if (call.kind === 'file') {
+          throw new MarketCallError({
+            code: 'too_large',
+            status: null,
+            message: 'The file is too large.',
+          })
+        }
+        throw new Error(`unexpected ${call.kind}`)
+      }) as never,
+      installWorkflow: () => {
+        throw new Error('unexpected')
+      },
+    })
+    await expect(oversize.download('abcdefgh23', 'card')).rejects.toThrow(/card\.json/)
+  })
+
+  it('downloads up to 16 files in parallel without changing other listing concurrency (#12175)', async () => {
+    const fileContents = Object.fromEntries(
+      Array.from({ length: 32 }, (_, index) => [`components/part-${index}.css`, `.p${index}{}`]),
+    )
+    const manifest = Object.entries(fileContents).map(([filePath, text]) => ({
+      path: filePath,
+      size: Buffer.byteLength(text),
+      sha256: sha(text),
+    }))
+    let active = 0
+    let peak = 0
+    const pending: (() => void)[] = []
+    const flushBatch = (): void => {
+      while (pending.length > 0) pending.shift()!()
+    }
+    const community = new MarketCommunityService({
+      userDataPath: path.join(root, 'parallel-16'),
+      log: () => {},
+      account: () => ACCOUNT,
+      kept: () => [],
+      call: (async (call: MarketCall) => {
+        if (call.kind === 'listing') return listing({ kind: 'agent-plugin' })
+        if (call.kind === 'version') return { files: manifest }
+        if (call.kind === 'file') {
+          active += 1
+          peak = Math.max(peak, active)
+          await new Promise<void>((resolve) => {
+            pending.push(resolve)
+            if (pending.length >= 16) queueMicrotask(flushBatch)
+            else setTimeout(flushBatch, 15)
+          })
+          active -= 1
+          const text = fileContents[call.path]!
+          return { data: Buffer.from(text).toString('base64'), sha256: sha(text) }
+        }
+        throw new Error(`unexpected ${call.kind}`)
+      }) as never,
+      installWorkflow: () => Promise.reject(new Error('not used')),
+    })
+
+    const result = await community.download('abcdefgh23', 'agent-plugin')
+    expect(result.files).toHaveLength(32)
+    expect(peak).toBe(16)
+  })
+
+  it('stops starting remaining file downloads once any file fails verification or transport (#12175)', async () => {
+    const fileContents = Object.fromEntries(
+      Array.from({ length: 40 }, (_, index) => [
+        `components/part-${index}.html`,
+        `<div>${index}</div>`,
+      ]),
+    )
+    const manifest = Object.entries(fileContents).map(([filePath, text]) => ({
+      path: filePath,
+      size: Buffer.byteLength(text),
+      sha256: sha(text),
+    }))
+    let started = 0
+    const pendingOthers: (() => void)[] = []
+    const community = new MarketCommunityService({
+      userDataPath: path.join(root, 'fail-fast'),
+      log: () => {},
+      account: () => ACCOUNT,
+      kept: () => [],
+      call: (async (call: MarketCall) => {
+        if (call.kind === 'listing') return listing({ kind: 'agent-plugin' })
+        if (call.kind === 'version') return { files: manifest }
+        if (call.kind === 'file') {
+          started += 1
+          if (call.path === 'components/part-2.html') {
+            return { data: Buffer.from('corrupted').toString('base64'), sha256: sha('corrupted') }
+          }
+          await new Promise<void>((resolve) => pendingOthers.push(resolve))
+          const text = fileContents[call.path]!
+          return { data: Buffer.from(text).toString('base64'), sha256: sha(text) }
+        }
+        throw new Error(`unexpected ${call.kind}`)
+      }) as never,
+      installWorkflow: () => Promise.reject(new Error('not used')),
+    })
+
+    await expect(community.download('abcdefgh23', 'agent-plugin')).rejects.toThrow(
+      /components\/part-2\.html/,
+    )
+    const startedAtReject = started
+    // Resolve every already-in-flight worker and verify none starts another queued file.
+    while (pendingOthers.length > 0) pendingOthers.shift()!()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(started).toBe(16)
+    expect(started).toBe(startedAtReject)
+  })
+
+  it('reports throttled plugin download progress and stops reporting on failure (#12175)', async () => {
+    const fileContents = Object.fromEntries(
+      Array.from({ length: 20 }, (_, index) => [`components/item-${index}.css`, `.x${index}{}`]),
+    )
+    const manifest = Object.entries(fileContents).map(([filePath, text]) => ({
+      path: filePath,
+      size: Buffer.byteLength(text),
+      sha256: sha(text),
+    }))
+    let clock = 1_000
+    const events: { type: 'market.pluginProgress'; id: string; done: number; total: number }[] = []
+    const community = new MarketCommunityService({
+      userDataPath: path.join(root, 'progress'),
+      log: () => {},
+      account: () => ACCOUNT,
+      kept: () => [],
+      now: () => clock,
+      call: (async (call: MarketCall) => {
+        if (call.kind === 'listing') return listing({ kind: 'agent-plugin' })
+        if (call.kind === 'version') return { files: manifest }
+        if (call.kind === 'file') {
+          clock += 25
+          const text = fileContents[call.path]!
+          return { data: Buffer.from(text).toString('base64'), sha256: sha(text) }
+        }
+        throw new Error(`unexpected ${call.kind}`)
+      }) as never,
+      installWorkflow: () => Promise.reject(new Error('not used')),
+    })
+
+    const result = await community.downloadPlugin('abcdefgh23', (event) => events.push(event))
+    expect(result.files).toHaveLength(20)
+    expect(events[0]).toEqual({
+      type: 'market.pluginProgress',
+      id: 'abcdefgh23',
+      done: 0,
+      total: 20,
+    })
+    expect(events.at(-1)).toEqual({
+      type: 'market.pluginProgress',
+      id: 'abcdefgh23',
+      done: 20,
+      total: 20,
+    })
+    expect(events.length).toBeGreaterThan(2)
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i]!.done).toBeGreaterThanOrEqual(events[i - 1]!.done)
+    }
   })
 })

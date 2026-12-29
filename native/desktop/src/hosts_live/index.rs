@@ -1018,6 +1018,27 @@ fn can_activate_target(
     })
 }
 
+fn flat_sidebar_scope(
+    flat: bool,
+    kind: WorkspaceKind,
+    channel: PageChannel,
+    local: bool,
+    remotes: usize,
+) -> bool {
+    flat && kind == WorkspaceKind::Sessions
+        && channel == PageChannel::Background
+        && remotes + usize::from(local) > 1
+}
+
+fn flat_sidebar_order(remotes: &[ScopedRemoteHost]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..remotes.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        let host = &remotes[index];
+        (!host.online, host.name.to_lowercase())
+    });
+    order
+}
+
 fn resolve_scoped_remotes(
     paired: &[PairedHost],
     hosts: &[HostItem],
@@ -1485,6 +1506,13 @@ impl Workbench {
         }
 
         if self.services_ready() {
+            let flat = flat_sidebar_scope(
+                self.settings.flat_sidebar,
+                kind,
+                channel,
+                self.workspace_includes_local(),
+                remotes.len(),
+            );
             for host in &remotes {
                 if !host.online || host.state != HostConnState::Online {
                     continue;
@@ -1497,10 +1525,12 @@ impl Workbench {
                         include_archived,
                     );
                 }
-                if !self
-                    .live_hosts
-                    .index
-                    .is_host_expanded(&host.id, kind, channel, host.online)
+                // A collapsed computer in the grouped view must still supply its flat rows.
+                if !flat
+                    && !self
+                        .live_hosts
+                        .index
+                        .is_host_expanded(&host.id, kind, channel, host.online)
                 {
                     continue;
                 }
@@ -1959,6 +1989,50 @@ mod tests {
 
         assert!(state.invalidate_host("h1", None));
         assert!(state.pages[&tasks_bg].dirty);
+    }
+
+    #[test]
+    fn flat_sidebar_only_replaces_multi_computer_session_groups() {
+        let sessions = WorkspaceKind::Sessions;
+        let background = PageChannel::Background;
+        assert!(flat_sidebar_scope(true, sessions, background, true, 1));
+        assert!(flat_sidebar_scope(true, sessions, background, false, 2));
+        assert!(!flat_sidebar_scope(true, sessions, background, false, 1));
+        assert!(!flat_sidebar_scope(true, sessions, background, true, 0));
+        assert!(!flat_sidebar_scope(false, sessions, background, true, 2));
+        assert!(!flat_sidebar_scope(
+            true,
+            sessions,
+            PageChannel::Search,
+            true,
+            1
+        ));
+        assert!(!flat_sidebar_scope(
+            true,
+            WorkspaceKind::Tasks,
+            background,
+            true,
+            1
+        ));
+    }
+
+    #[test]
+    fn flat_sidebar_sorts_online_computers_without_changing_navigation_identity() {
+        let hosts = vec![
+            sample_host("one", "Beta", HostConnState::Online, 3),
+            sample_host("two", "Abel", HostConnState::Offline, 5),
+            sample_host("three", "alpha", HostConnState::Online, 7),
+        ];
+        let paired = build_paired_hosts("Local".to_owned(), "win32", &hosts);
+        let remotes = resolve_scoped_remotes(&paired, &hosts, None, &[]);
+        let sorted = flat_sidebar_order(&remotes)
+            .into_iter()
+            .map(|index| remotes[index].id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sorted, ["three", "one", "two"]);
+        assert!(can_activate_target(&remotes, sorted[0], Some(7)));
+        assert!(!can_activate_target(&remotes, sorted[0], Some(3)));
+        assert!(!can_activate_target(&remotes, sorted[2], Some(5)));
     }
 
     #[test]

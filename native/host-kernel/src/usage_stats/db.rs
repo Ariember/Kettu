@@ -1,5 +1,5 @@
 //! Native SQLite usage database owned by the usage worker thread.
-//! Handles schema v1..v10 migrations, corruption recovery, embedded model pricing,
+//! Handles schema v1..v11 migrations, corruption recovery, embedded model pricing,
 //! transactional row upserts with `keeps_newer` deduplication and quarter-hour
 //! bucket accounting, gap settling, bucket paging, WAL folding, time-window/clock-zone/
 //! drill-down summaries, per-turn usage lookups, and bounded incremental freelist reclamation.
@@ -24,7 +24,9 @@ use crate::usage_stats::pricing::{
     resolve_static_agy_placeholder,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+mod unknown;
+
+pub(crate) const SCHEMA_VERSION: i64 = 11;
 pub(crate) const QUARTER_MS: i64 = 900_000;
 const GAP_PREFIX: &str = "claude-gap:";
 const HIDDEN_PREFIX: &str = "hidden-gap:";
@@ -81,7 +83,8 @@ const SCHEMA_SQL: &str = "
     cache_write_1h INTEGER NOT NULL,
     turn        INTEGER NOT NULL,
     cost        REAL,
-    model_turn  INTEGER NOT NULL DEFAULT 0
+    model_turn  INTEGER NOT NULL DEFAULT 0,
+    usage_unknown INTEGER NOT NULL DEFAULT 0
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX usage_by_agent ON usage (source, agent_id);
   CREATE TABLE buckets (
@@ -101,6 +104,7 @@ const SCHEMA_SQL: &str = "
     turns       INTEGER NOT NULL,
     cost        REAL NOT NULL DEFAULT 0,
     model_turns INTEGER NOT NULL DEFAULT 0,
+    unknown_requests INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (quarter, source, agent_id, model, project, reported)
   ) STRICT, WITHOUT ROWID;
   CREATE TABLE cursors (
@@ -335,7 +339,7 @@ const SUMS_SQL: &str = "
   SUM(b.cache_read) AS cache_read,
   SUM(b.cache_write) AS cache_write,
   SUM(CASE WHEN b.reported = 1 THEN b.cost
-    WHEN COALESCE(p.model, pd.model) IS NOT NULL THEN
+    WHEN COALESCE(p.model, pd.model) IS NOT NULL AND b.rows > 0 THEN
       b.input * COALESCE(p.input, pd.input)
       + (b.output + b.reasoning) * COALESCE(p.output, pd.output)
       + b.cache_read * COALESCE(p.cache_read, pd.cache_read)
@@ -347,7 +351,8 @@ const SUMS_SQL: &str = "
   SUM(CASE WHEN COALESCE(p.model, pd.model) IS NOT NULL
     THEN b.cache_read * (COALESCE(p.input, pd.input) - COALESCE(p.cache_read, pd.cache_read))
     ELSE 0 END) AS cache_saved,
-  SUM(b.model_turns) AS model_turns
+  SUM(b.model_turns) AS model_turns,
+  SUM(b.unknown_requests) AS unknown_requests
 ";
 
 const FILTER_WHERE_SQL: &str = "
@@ -471,6 +476,7 @@ fn read_opt_str(row: &rusqlite::Row<'_>, idx: usize) -> Option<String> {
 #[derive(Debug, Clone)]
 struct Parts {
     requests: f64,
+    unknown_requests: f64,
     turns: f64,
     input: f64,
     output: f64,
@@ -486,6 +492,7 @@ impl Parts {
     fn from_row(row: &rusqlite::Row<'_>, offset: usize, by_model: bool) -> Self {
         Self {
             requests: read_f64(row, offset),
+            unknown_requests: read_f64(row, offset + 11),
             turns: read_f64(row, offset + if by_model { 10 } else { 1 }),
             input: read_f64(row, offset + 2),
             output: read_f64(row, offset + 3),
@@ -500,6 +507,7 @@ impl Parts {
 
     fn add(&mut self, other: &Parts) {
         self.requests += other.requests;
+        self.unknown_requests += other.unknown_requests;
         self.turns += other.turns;
         self.input += other.input;
         self.output += other.output;
@@ -531,11 +539,12 @@ struct StoredUsageRow {
     cache_write_1h: i64,
     turn: i64,
     model_turn: i64,
+    usage_unknown: bool,
     cost: Option<f64>,
 }
 
 const SELECT_USAGE_COLS: &str = "key, source, agent_id, session_id, project, model, at, input, \
-    output, reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn";
+    output, reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn, usage_unknown";
 
 impl StoredUsageRow {
     fn from_row(r: &rusqlite::Row<'_>) -> Self {
@@ -556,6 +565,7 @@ impl StoredUsageRow {
             turn: r.get::<_, i64>(13).unwrap_or(0),
             cost: read_opt_f64(r, 14),
             model_turn: r.get::<_, i64>(15).unwrap_or(0),
+            usage_unknown: r.get::<_, bool>(16).unwrap_or(false),
         }
     }
 }
@@ -797,6 +807,7 @@ fn gap_rows_of(
             cache_write_1h: p.cache_write_1h,
             turn: 0,
             model_turn: 0,
+            usage_unknown: false,
             cost: None,
         })
         .collect()
@@ -823,10 +834,12 @@ fn compute_session_gaps(
 
     let mut from: Option<i64> = None;
     for (at, rows) in sorted_turns {
+        let mut has_unknown = false;
         let known: Vec<(String, GapParts)> = messages
             .iter()
             .filter(|r| from.is_none_or(|f| r.at > f) && r.at <= at)
             .map(|r| {
+                has_unknown |= r.usage_unknown;
                 (
                     r.model.clone(),
                     GapParts {
@@ -856,14 +869,21 @@ fn compute_session_gaps(
             .collect();
         let first = rows[0];
         let diff = beyond_gaps(&wanted, &known);
-        gaps.extend(gap_rows_of(
-            diff,
-            &format!("{GAP_PREFIX}turn:{session_id}:{at}"),
-            msg_agent.unwrap_or(&first.agent_id),
-            session_id,
-            first.project.as_deref(),
-            at,
-        ));
+        gaps.extend(
+            gap_rows_of(
+                diff,
+                &format!("{GAP_PREFIX}turn:{session_id}:{at}"),
+                msg_agent.unwrap_or(&first.agent_id),
+                session_id,
+                first.project.as_deref(),
+                at,
+            )
+            .into_iter()
+            .map(|mut row| {
+                row.usage_unknown = unknown::gap(&row, messages, has_unknown);
+                row
+            }),
+        );
         from = Some(at);
     }
 
@@ -913,11 +933,13 @@ fn compute_session_gaps(
             };
             after_start && before_end
         };
+        let mut has_unknown = false;
         let known: Vec<(String, GapParts)> = messages
             .iter()
             .chain(gaps.iter())
             .filter(|r| in_span(r.at))
             .map(|r| {
+                has_unknown |= r.usage_unknown;
                 (
                     r.model.clone(),
                     GapParts {
@@ -931,14 +953,21 @@ fn compute_session_gaps(
             })
             .collect();
         let diff = beyond_gaps(&used, &known);
-        gaps.extend(gap_rows_of(
-            diff,
-            &format!("{GAP_PREFIX}total:{session_id}:{}", total.seq),
-            session_agent_id,
-            session_id,
-            session_project,
-            total.at,
-        ));
+        gaps.extend(
+            gap_rows_of(
+                diff,
+                &format!("{GAP_PREFIX}total:{session_id}:{}", total.seq),
+                session_agent_id,
+                session_id,
+                session_project,
+                total.at,
+            )
+            .into_iter()
+            .map(|mut row| {
+                row.usage_unknown = unknown::gap(&row, messages, has_unknown);
+                row
+            }),
+        );
     }
 
     gaps
@@ -953,6 +982,7 @@ fn same_usage(a: &StoredUsageRow, b: &StoredUsageRow) -> bool {
         && a.cache_read == b.cache_read
         && a.cache_write == b.cache_write
         && a.cache_write_1h == b.cache_write_1h
+        && a.usage_unknown == b.usage_unknown
 }
 
 fn checkpoint_mode(conn: &Connection, mode: &str) -> rusqlite::Result<bool> {
@@ -1320,21 +1350,46 @@ struct BucketDelta<'a> {
     cache_write_1h: i64,
     turn: i64,
     model_turn: i64,
+    usage_unknown: bool,
     cost: Option<f64>,
+}
+
+impl<'a> From<&'a StoredUsageRow> for BucketDelta<'a> {
+    fn from(row: &'a StoredUsageRow) -> Self {
+        Self {
+            source: &row.source,
+            agent_id: &row.agent_id,
+            model: &row.model,
+            project: row.project.as_deref(),
+            at: row.at,
+            input: row.input,
+            output: row.output,
+            reasoning: row.reasoning,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            cache_write_1h: row.cache_write_1h,
+            turn: row.turn,
+            model_turn: row.model_turn,
+            usage_unknown: row.usage_unknown,
+            cost: sanitize_row_cost(row.cost),
+        }
+    }
 }
 
 fn apply_bucket(conn: &Connection, delta: &BucketDelta<'_>, sign: i64) -> rusqlite::Result<()> {
     let quarter = quarter_of(delta.at as f64);
     let proj = delta.project.unwrap_or("");
-    let reported: i64 = if delta.cost.is_some() { 1 } else { 0 };
+    let reported = i64::from(delta.cost.is_some() && !delta.usage_unknown);
+    let unknown = if delta.usage_unknown { sign } else { 0 };
+    let sign = sign - unknown;
     let cost_val = match delta.cost {
         Some(c) if c != 0.0 => (sign as f64) * c,
         _ => 0.0,
     };
     let mut add_stmt = conn.prepare_cached(
         "INSERT INTO buckets (quarter, source, agent_id, model, project, reported, rows, input, output, \
-           reasoning, cache_read, cache_write, cache_write_1h, turns, cost, model_turns) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+           reasoning, cache_read, cache_write, cache_write_1h, turns, cost, model_turns, unknown_requests) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (quarter, source, agent_id, model, project, reported) DO UPDATE SET \
            rows = rows + excluded.rows, \
            input = input + excluded.input, \
@@ -1345,6 +1400,7 @@ fn apply_bucket(conn: &Connection, delta: &BucketDelta<'_>, sign: i64) -> rusqli
            cache_write_1h = cache_write_1h + excluded.cache_write_1h, \
            turns = turns + excluded.turns, \
            model_turns = model_turns + excluded.model_turns, \
+           unknown_requests = unknown_requests + excluded.unknown_requests, \
            cost = cost + excluded.cost",
     )?;
     add_stmt.execute(params![
@@ -1364,12 +1420,13 @@ fn apply_bucket(conn: &Connection, delta: &BucketDelta<'_>, sign: i64) -> rusqli
         sign * delta.turn,
         cost_val,
         sign * delta.model_turn,
+        unknown,
     ])?;
-    if sign < 0 {
+    if sign < 0 || unknown < 0 {
         let mut drop_stmt = conn.prepare_cached(
             "DELETE FROM buckets \
              WHERE quarter = ? AND source = ? AND agent_id = ? AND model = ? AND project = ? AND reported = ? \
-               AND rows <= 0",
+               AND rows <= 0 AND unknown_requests <= 0",
         )?;
         drop_stmt.execute(params![
             quarter,
@@ -1414,6 +1471,7 @@ pub struct NativeUsageRowInput {
     pub model_turn: Option<u32>,
     pub cost: Option<f64>,
     pub copied: Option<bool>,
+    pub usage_unknown: Option<bool>,
 }
 
 #[napi(object, use_nullable = true)]
@@ -1473,6 +1531,7 @@ pub struct NativeDayUsage {
     pub cache_read: f64,
     pub cache_write: f64,
     pub requests: f64,
+    pub unknown_requests: f64,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -1490,6 +1549,7 @@ pub struct NativeHourUsage {
     pub cache_read: f64,
     pub cache_write: f64,
     pub requests: f64,
+    pub unknown_requests: f64,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -1507,6 +1567,7 @@ pub struct NativeModelUsage {
     pub cache_read: f64,
     pub cache_write: f64,
     pub requests: f64,
+    pub unknown_requests: f64,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -1524,6 +1585,7 @@ pub struct NativeProjectSummaryRow {
     pub cache_read: f64,
     pub cache_write: f64,
     pub requests: f64,
+    pub unknown_requests: f64,
     pub turns: f64,
     pub cost: Option<f64>,
     pub unpriced_tokens: f64,
@@ -1796,6 +1858,9 @@ impl NativeUsageDb {
             if from <= 9 {
                 upgrade_to_v10(conn)?;
             }
+            if from <= 10 {
+                unknown::upgrade(conn)?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             Ok(())
         })();
@@ -1919,8 +1984,8 @@ impl NativeUsageDb {
         let cost = sanitize_row_cost(row.cost);
         let mut ins = conn.prepare_cached(
             "INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output, \
-               reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn, usage_unknown) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?;
         ins.execute(params![
             &row.key,
@@ -1939,52 +2004,15 @@ impl NativeUsageDb {
             row.turn,
             cost,
             row.model_turn,
+            row.usage_unknown,
         ])?;
-        apply_bucket(
-            conn,
-            &BucketDelta {
-                source: &row.source,
-                agent_id: &row.agent_id,
-                model: &row.model,
-                project: row.project.as_deref(),
-                at: row.at,
-                input: row.input,
-                output: row.output,
-                reasoning: row.reasoning,
-                cache_read: row.cache_read,
-                cache_write: row.cache_write,
-                cache_write_1h: row.cache_write_1h,
-                turn: row.turn,
-                model_turn: row.model_turn,
-                cost,
-            },
-            1,
-        )
+        apply_bucket(conn, &BucketDelta::from(row), 1)
     }
 
     fn remove_stored_row(conn: &Connection, row: &StoredUsageRow) -> rusqlite::Result<()> {
         let mut del = conn.prepare_cached("DELETE FROM usage WHERE key = ?")?;
         del.execute(params![&row.key])?;
-        apply_bucket(
-            conn,
-            &BucketDelta {
-                source: &row.source,
-                agent_id: &row.agent_id,
-                model: &row.model,
-                project: row.project.as_deref(),
-                at: row.at,
-                input: row.input,
-                output: row.output,
-                reasoning: row.reasoning,
-                cache_read: row.cache_read,
-                cache_write: row.cache_write,
-                cache_write_1h: row.cache_write_1h,
-                turn: row.turn,
-                model_turn: row.model_turn,
-                cost: row.cost,
-            },
-            -1,
-        )
+        apply_bucket(conn, &BucketDelta::from(row), -1)
     }
 
     fn unsettle_row(
@@ -2177,6 +2205,7 @@ impl NativeUsageDb {
             }
         }
 
+        let mut changed = unknown::mark_messages(conn, &mut messages, false)?;
         let gaps = compute_session_gaps(
             session_id,
             &messages,
@@ -2187,7 +2216,6 @@ impl NativeUsageDb {
             !kin_ids.is_empty(),
         );
 
-        let mut changed = 0usize;
         for row in gaps {
             let old = stored.remove(&row.key);
             if let Some(ref prev) = old
@@ -2262,6 +2290,7 @@ impl NativeUsageDb {
                         cache_write_1h,
                         turn,
                         model_turn,
+                        usage_unknown: row.usage_unknown.unwrap_or(false),
                         cost,
                     };
                     Self::insert_stored_row(conn, &mut self.known_models, &inserted)?;
@@ -2298,7 +2327,17 @@ impl NativeUsageDb {
                     cache_write_1h: cache_write_1h as f64,
                     cost,
                 };
-                if !agent_changed && !keeps_newer_core(&prev_fields, &next_fields) {
+                let newly_unknown = !previous.usage_unknown
+                    && row.usage_unknown == Some(true)
+                    && previous.output == output
+                    && previous.cache_write_1h == cache_write_1h
+                    && previous.input
+                        + previous.reasoning.unwrap_or(0)
+                        + previous.cache_read
+                        + previous.cache_write
+                        == input + reasoning.unwrap_or(0) + cache_read + cache_write;
+                if !agent_changed && !newly_unknown && !keeps_newer_core(&prev_fields, &next_fields)
+                {
                     continue;
                 }
 
@@ -2311,7 +2350,7 @@ impl NativeUsageDb {
                 let mut upd = conn.prepare_cached(
                     "UPDATE usage SET agent_id = ?, session_id = ?, project = ?, model = ?, at = ?, \
                        input = ?, output = ?, reasoning = ?, cache_read = ?, cache_write = ?, \
-                       cache_write_1h = ?, turn = ?, cost = ?, model_turn = ? \
+                       cache_write_1h = ?, turn = ?, cost = ?, model_turn = ?, usage_unknown = ? \
                      WHERE key = ?",
                 )?;
                 upd.execute(params![
@@ -2329,28 +2368,10 @@ impl NativeUsageDb {
                     turn,
                     cost,
                     model_turn,
+                    row.usage_unknown.unwrap_or(false),
                     &row.key,
                 ])?;
-                apply_bucket(
-                    conn,
-                    &BucketDelta {
-                        source: &previous.source,
-                        agent_id: &previous.agent_id,
-                        model: &previous.model,
-                        project: previous.project.as_deref(),
-                        at: previous.at,
-                        input: previous.input,
-                        output: previous.output,
-                        reasoning: previous.reasoning,
-                        cache_read: previous.cache_read,
-                        cache_write: previous.cache_write,
-                        cache_write_1h: previous.cache_write_1h,
-                        turn: previous.turn,
-                        model_turn: previous.model_turn,
-                        cost: previous.cost,
-                    },
-                    -1,
-                )?;
+                apply_bucket(conn, &BucketDelta::from(&previous), -1)?;
                 apply_bucket(
                     conn,
                     &BucketDelta {
@@ -2367,6 +2388,7 @@ impl NativeUsageDb {
                         cache_write_1h,
                         turn,
                         model_turn,
+                        usage_unknown: row.usage_unknown.unwrap_or(false),
                         cost,
                     },
                     1,
@@ -2508,7 +2530,7 @@ impl NativeUsageDb {
                 "SELECT b.quarter, b.source, b.agent_id, b.model, b.project, \
                    SUM(b.cache_write_1h) AS cache_write_1h, {SUMS_SQL} \
                  FROM buckets b {PRICE_JOIN_SQL} \
-                 WHERE b.quarter >= ? AND b.quarter < ? \
+                 WHERE b.quarter >= ? AND b.quarter < ? AND b.rows > 0 \
                    AND (? IS NULL OR b.agent_id = ?) \
                    AND (? IS NULL OR b.source = ?) \
                    AND (? IS NULL OR b.project IN (SELECT value FROM json_each(?))) \
@@ -2716,6 +2738,7 @@ impl NativeUsageDb {
                         existing.cache_read += p.cache_read;
                         existing.cache_write += p.cache_write;
                         existing.requests += p.requests;
+                        existing.unknown_requests += p.unknown_requests;
                         existing.turns += p.turns;
                         existing.unpriced_tokens += p.unpriced_tokens;
                         existing.cache_saved += p.cache_saved;
@@ -2734,6 +2757,7 @@ impl NativeUsageDb {
                             cache_read: p.cache_read,
                             cache_write: p.cache_write,
                             requests: p.requests,
+                            unknown_requests: p.unknown_requests,
                             turns: p.turns,
                             cost: p.cost,
                             unpriced_tokens: p.unpriced_tokens,
@@ -2766,6 +2790,7 @@ impl NativeUsageDb {
                         existing.cache_read += p.cache_read;
                         existing.cache_write += p.cache_write;
                         existing.requests += p.requests;
+                        existing.unknown_requests += p.unknown_requests;
                         existing.turns += p.turns;
                         existing.unpriced_tokens += p.unpriced_tokens;
                         existing.cache_saved += p.cache_saved;
@@ -2784,6 +2809,7 @@ impl NativeUsageDb {
                             cache_read: p.cache_read,
                             cache_write: p.cache_write,
                             requests: p.requests,
+                            unknown_requests: p.unknown_requests,
                             turns: p.turns,
                             cost: p.cost,
                             unpriced_tokens: p.unpriced_tokens,
@@ -2850,6 +2876,7 @@ impl NativeUsageDb {
                         existing.cache_read += p.cache_read;
                         existing.cache_write += p.cache_write;
                         existing.requests += p.requests;
+                        existing.unknown_requests += p.unknown_requests;
                         existing.turns += p.turns;
                         existing.unpriced_tokens += p.unpriced_tokens;
                         existing.cache_saved += p.cache_saved;
@@ -2868,6 +2895,7 @@ impl NativeUsageDb {
                             cache_read: p.cache_read,
                             cache_write: p.cache_write,
                             requests: p.requests,
+                            unknown_requests: p.unknown_requests,
                             turns: p.turns,
                             cost: p.cost,
                             unpriced_tokens: p.unpriced_tokens,
@@ -2941,6 +2969,7 @@ impl NativeUsageDb {
                             existing.cache_read += p.cache_read;
                             existing.cache_write += p.cache_write;
                             existing.requests += p.requests;
+                            existing.unknown_requests += p.unknown_requests;
                             existing.turns += p.turns;
                             existing.unpriced_tokens += p.unpriced_tokens;
                             existing.cache_saved += p.cache_saved;
@@ -2959,6 +2988,7 @@ impl NativeUsageDb {
                                 cache_read: p.cache_read,
                                 cache_write: p.cache_write,
                                 requests: p.requests,
+                                unknown_requests: p.unknown_requests,
                                 turns: p.turns,
                                 cost: p.cost,
                                 unpriced_tokens: p.unpriced_tokens,
@@ -3065,6 +3095,7 @@ impl NativeUsageDb {
                     cache_read: p.cache_read,
                     cache_write: p.cache_write,
                     requests: p.requests,
+                    unknown_requests: Some(p.unknown_requests),
                     turns: p.turns,
                     cost: p.cost,
                     unpriced_tokens: p.unpriced_tokens,
@@ -3085,7 +3116,7 @@ impl NativeUsageDb {
         };
         let res = (|| -> rusqlite::Result<Vec<NativeSourceStats>> {
             let mut stmt = conn.prepare_cached(
-                "SELECT agent_id, source, SUM(rows) AS rows, MIN(quarter) AS first, MAX(quarter) AS last \
+                "SELECT agent_id, source, SUM(rows + unknown_requests) AS rows, MIN(quarter) AS first, MAX(quarter) AS last \
                  FROM buckets GROUP BY agent_id, source",
             )?;
             let mut rows = stmt.query([])?;
@@ -3650,6 +3681,15 @@ impl NativeUsageDb {
     }
 
     #[napi]
+    pub fn shrink_memory(&mut self, now_ms: f64) -> Result<()> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(());
+        };
+        conn.execute_batch("PRAGMA shrink_memory")
+            .map_err(|err| self.handle_err(err, now_ms))
+    }
+
+    #[napi]
     pub fn checkpoint_passive(&mut self, now_ms: f64) -> Result<()> {
         let Some(conn) = self.conn.as_ref() else {
             return Ok(());
@@ -3781,6 +3821,7 @@ mod tests {
                         model_turn: None,
                         cost: None,
                         copied: None,
+                        usage_unknown: None,
                     },
                     NativeUsageRowInput {
                         key: "k:2".to_string(),
@@ -3800,6 +3841,7 @@ mod tests {
                         model_turn: None,
                         cost: Some(0.05),
                         copied: None,
+                        usage_unknown: None,
                     },
                 ],
                 None,

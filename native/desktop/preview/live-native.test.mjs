@@ -1029,7 +1029,25 @@ export async function verifyLiveNative(deps) {
         accessibility: true,
       })
       const emitted = []
-      const native = new LiveNative(profile, createFakeSettings(deps), {
+      const settings = createFakeSettings(deps)
+      let desktopChanged
+      settings.onRemoteDesktopChange = (fn) => {
+        desktopChanged = fn
+        return () => {
+          desktopChanged = undefined
+        }
+      }
+      let reads = 0
+      const native = new LiveNative(profile, settings, {
+        clipboard: {
+          async read() {
+            reads++
+            return { kind: 'private' }
+          },
+          async write() {
+            assert.fail('No text was sent')
+          },
+        },
         platform: 'darwin',
         arch: 'arm64',
         appVersion: '1.0.0',
@@ -1120,10 +1138,19 @@ export async function verifyLiveNative(deps) {
       emitted.length = 0
       const viewer1 = makeIncomingLaneRequest(deps, {
         channel: REMOTE_DESKTOP_CONTROL_CHANNEL,
-        meta: { viewerId: 'v-1', mode: 'control' },
+        meta: { viewerId: 'v-1', mode: 'control', clipboard: true },
       })
+      assert.equal(reads, 0, 'starting the helper alone must not read the clipboard')
       await router1.dispatch(viewer1.request)
       assert.equal(viewer1.accepted, true)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assert.equal(reads, 1)
+      settings.snapshot().remoteDesktop.shareClipboard = false
+      desktopChanged()
+      settings.snapshot().remoteDesktop.shareClipboard = true
+      desktopChanged()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assert.equal(reads, 2, 're-enabling sharing takes a fresh baseline')
       const sharingPush = emitted.find((e) => e.data.state === 'sharing')
       assert.ok(sharingPush, 'viewer connect must emit sharing push')
       assert.equal(sharingPush.data.viewerCount, 1)
@@ -1209,6 +1236,8 @@ export async function verifyLiveNative(deps) {
       unbind2()
       await service.close()
       await native.close()
+
+      assert.equal(desktopChanged, undefined, 'close releases settings listeners')
 
       // 5h. Restarting LiveNative on same profile always starts off (never persisted).
       const restarted = new LiveNative(profile, createFakeSettings(deps), {

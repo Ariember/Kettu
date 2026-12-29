@@ -51,14 +51,14 @@ import {
   type ProjectScript,
 } from '@shared/project-scripts'
 import type { RoutineDraft, RoutineView } from '@shared/routines'
-import type { SessionImportTier } from '@shared/session-import'
+import { opensInAnyFolder, type SessionImportTier } from '@shared/session-import'
 import type { Project, SessionSummary } from '@shared/agent-host'
 import { configLocations } from '../agent-details'
 import { notFound } from '../errors'
 import { getEnv } from '../find-command'
 import { t } from '../i18n'
 import { cut, hasEntryHeader, parseEntry } from '../memory/entry-file'
-import { canonicalPath, normalizeLocalPath, pathKey } from '../paths'
+import { canonicalPath, pathKey } from '../paths'
 import { canonicalizeConfigDir, primaryConfigDirFor } from '../session-import/config-dirs'
 import type { DiskReplicaTurn } from '../session-import/reader-types'
 import type { TitledImportParams } from '../sessions/imports'
@@ -69,6 +69,7 @@ import {
   inspectOfflineMigrationTarget,
   type OfflineBotSource,
 } from './offline-import'
+import { normalizeMigrationPath } from './paths'
 import { sanitizeMigrationPlanSecrets, scanMigrationTextForSecrets } from './secret-scan'
 
 /** How long a chosen package may wait in a dialog before it has to be chosen again. */
@@ -82,6 +83,44 @@ export interface MigrationServiceAgentInfo {
   configDir: string | null
 }
 
+/**
+ * Coalesces bursts of `projects.changed` notifications (such as bulk migration imports) into a
+ * single final callback carrying the latest snapshot once the outermost batch finishes.
+ */
+export interface ProjectChangeBatcher {
+  wrap<Args extends unknown[]>(listener: (...args: Args) => void): (...args: Args) => void
+  run<T>(fn: () => Promise<T>): Promise<T>
+}
+
+export function createProjectChangeBatcher(): ProjectChangeBatcher {
+  let depth = 0
+  let pending: (() => void) | null = null
+  return {
+    wrap(listener) {
+      return (...args) => {
+        if (depth > 0) {
+          pending = () => listener(...args)
+          return
+        }
+        listener(...args)
+      }
+    },
+    async run(fn) {
+      depth += 1
+      try {
+        return await fn()
+      } finally {
+        depth -= 1
+        if (depth === 0 && pending !== null) {
+          const flush = pending
+          pending = null
+          flush()
+        }
+      }
+    },
+  }
+}
+
 export interface MigrationServiceDeps {
   platform: Platform
   homeDir: string
@@ -90,6 +129,8 @@ export interface MigrationServiceDeps {
   listProjects: () => Project[]
   addProject: (folderPath: string) => Promise<Project>
   updateProjectScripts: (projectPath: string, scripts: ProjectScript[]) => Promise<Project>
+  /** Batches `projects.changed` broadcasts across a bulk apply into one final notification. */
+  batchProjectChanges?: <T>(fn: () => Promise<T>) => Promise<T>
   listAgents: () => MigrationServiceAgentInfo[]
   defaultAgentId: () => AgentId | null
   findImportedSession: (lookup: {
@@ -117,6 +158,7 @@ export interface MigrationServiceDeps {
   ) => Promise<unknown>
   createRoutine: (draft: RoutineDraft) => Promise<RoutineView>
   onProgress?: (event: MigrationProgressEvent) => void
+  dirExists?: (folderPath: string) => Promise<boolean>
   now?: () => number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }
@@ -178,6 +220,21 @@ function mapTier(tier: MigratedSession['tier']): SessionImportTier {
   if (tier === 'A') return 'native'
   if (tier === 'B') return 'resumable'
   return 'replica'
+}
+
+/**
+ * How a session comes in. One whose folder is gone would not be found by most harnesses from
+ * anywhere else, so it comes as a copy of its history.
+ */
+function importTierOf(
+  session: MigratedSession,
+  target: SessionTarget,
+  cwdExists: boolean,
+): SessionImportTier {
+  if (target.forceReplica) return 'replica'
+  if (!cwdExists && !(target.knownHarness && opensInAnyFolder(target.knownHarness)))
+    return 'replica'
+  return mapTier(session.tier)
 }
 
 /** Checks whether a 5-field cron expression looks structurally valid before passing to RoutinesManager. */
@@ -559,7 +616,7 @@ export class MigrationService {
   > {
     const { platform } = this.deps
     const keyOf = async (folder: string): Promise<string> =>
-      pathKey(await canonicalPath(normalizeLocalPath(folder, platform)), platform)
+      pathKey(await canonicalPath(normalizeMigrationPath(folder, platform)), platform)
     const existing = new Set<string>()
     for (const project of this.deps.listProjects()) existing.add(await keyOf(project.path))
     const seen = new Set<string>()
@@ -574,22 +631,26 @@ export class MigrationService {
   /** Computes deduplicated review summary counts against current Kettu projects and sessions. */
   async buildSummary(plan: MigrationPlanV1): Promise<MigrationPreviewSummary> {
     const standingOf = await this.projectStandings()
+    const checkDir = this.deps.dirExists ?? dirExists
     const projectNames: string[] = []
     let projectsAlreadyAdded = 0
     let projectsRepeated = 0
     const worktreeSet = new Set<string>()
     for (const project of plan.projects) {
-      const standing = await standingOf(project.path)
+      const projectPath = normalizeMigrationPath(project.path, this.deps.platform)
+      const standing = await standingOf(projectPath)
       if (standing === 'repeated') projectsRepeated += 1
       else projectNames.push(project.name)
       if (standing === 'existing') projectsAlreadyAdded += 1
       for (const wt of project.worktreePaths) {
-        worktreeSet.add(pathKey(wt, this.deps.platform))
+        worktreeSet.add(pathKey(normalizeMigrationPath(wt, this.deps.platform), this.deps.platform))
       }
     }
     for (const session of plan.sessions) {
       if (session.externalWorktree) {
-        worktreeSet.add(pathKey(session.cwd, this.deps.platform))
+        worktreeSet.add(
+          pathKey(normalizeMigrationPath(session.cwd, this.deps.platform), this.deps.platform),
+        )
       }
     }
 
@@ -603,7 +664,8 @@ export class MigrationService {
         sessionsAlreadyImported += 1
         continue
       }
-      const effectiveTier = target.forceReplica ? 'replica' : mapTier(session.tier)
+      const sessionCwd = normalizeMigrationPath(session.cwd, this.deps.platform)
+      const effectiveTier = importTierOf(session, target, await checkDir(sessionCwd))
       if (effectiveTier === 'replica') sessionsReplicaCount += 1
       else sessionsNativeCount += 1
     }
@@ -684,6 +746,17 @@ export class MigrationService {
     options: MigrationApplyOptions,
     offlinePackage: { path: string; onRestored: () => void } | null,
   ): Promise<MigrationApplyResult> {
+    const run = async (): Promise<MigrationApplyResult> => {
+      return this.applyPlanInner(plan, options, offlinePackage)
+    }
+    return this.deps.batchProjectChanges ? this.deps.batchProjectChanges(run) : run()
+  }
+
+  private async applyPlanInner(
+    plan: MigrationPlanV1,
+    options: MigrationApplyOptions,
+    offlinePackage: { path: string; onRestored: () => void } | null,
+  ): Promise<MigrationApplyResult> {
     let projectsAdded = 0
     let projectsSkipped = 0
     let projectsRepeated = 0
@@ -707,28 +780,30 @@ export class MigrationService {
     }
 
     // 1. Projects (deduplicated by real path, against Kettu's own and within the plan)
+    const checkDir = this.deps.dirExists ?? dirExists
     if (options.importProjects) {
       const standingOf = await this.projectStandings()
       for (const project of plan.projects) {
-        const standing = await standingOf(project.path)
+        const projectPath = normalizeMigrationPath(project.path, this.deps.platform)
+        const standing = await standingOf(projectPath)
         if (standing !== 'new') {
           if (standing === 'existing') projectsSkipped += 1
           else projectsRepeated += 1
           continue
         }
-        if (!(await dirExists(project.path))) {
+        if (!(await checkDir(projectPath))) {
           warnings.push({
             source: project.source,
             code: 'project_dir_missing',
             label: project.name,
-            message: t('migration.folderMissing', { path: project.path }),
-            path: project.path,
+            message: t('migration.folderMissing', { path: projectPath }),
+            path: projectPath,
           })
           projectsFailed += 1
           continue
         }
         try {
-          await this.deps.addProject(project.path)
+          await this.deps.addProject(projectPath)
           projectsAdded += 1
         } catch (error) {
           projectsFailed += 1
@@ -737,7 +812,7 @@ export class MigrationService {
             code: 'project_add_failed',
             label: project.name,
             message: errorText(error),
-            path: project.path,
+            path: projectPath,
           })
         }
       }
@@ -773,10 +848,6 @@ export class MigrationService {
           continue
         }
 
-        const effectiveTier: SessionImportTier = target.forceReplica
-          ? 'replica'
-          : mapTier(session.tier)
-
         let turns: DiskReplicaTurn[] = (session.transcript ?? []).map((turn) => {
           const parsedTs = turn.timestamp ? Date.parse(turn.timestamp) : NaN
           return {
@@ -789,22 +860,17 @@ export class MigrationService {
         const createdMs = session.createdAt ? Date.parse(session.createdAt) : NaN
         const updatedMs = session.updatedAt ? Date.parse(session.updatedAt) : NaN
 
-        const cwdExists = await dirExists(session.cwd)
-        const rootExists = await dirExists(session.projectRoot)
-        if (!cwdExists && !rootExists) {
-          warnings.push({
-            source: session.source,
-            code: 'session_cwd_missing',
-            label,
-            message: t('migration.folderMissing', { path: session.cwd }),
-            path: session.cwd,
-          })
-          sessionsFailed += 1
-          continue
-        }
+        const sessionCwd = normalizeMigrationPath(session.cwd, this.deps.platform)
+        const sessionProjectRoot = normalizeMigrationPath(session.projectRoot, this.deps.platform)
+        const cwdExists = await checkDir(sessionCwd)
+        const rootExists = await checkDir(sessionProjectRoot)
+        // Its history is worth keeping also when its project was deleted or moved: it goes into
+        // the repository around the folder, or else into No project.
+        const noProject = !cwdExists && !rootExists
+        const effectiveTier = importTierOf(session, target, cwdExists)
 
         // Only sessions with no native history come with a transcript; the others' is on disk.
-        if (target.isolated && turns.length === 0) {
+        if (effectiveTier === 'replica' && turns.length === 0) {
           const nativeSessionId = session.nativeSessionId?.trim()
           const stored =
             nativeSessionId && target.knownHarness
@@ -822,7 +888,11 @@ export class MigrationService {
           }
           if (turns.length === 0) {
             // An empty copy would only keep a later run from bringing the real session.
-            failSession(t('migration.isolatedHistoryMissing', { path: target.sourceDir }))
+            failSession(
+              target.isolated
+                ? t('migration.isolatedHistoryMissing', { path: target.sourceDir })
+                : t('migration.historyMissing'),
+            )
             continue
           }
         }
@@ -830,14 +900,18 @@ export class MigrationService {
         const importParams: TitledImportParams = {
           agentId: target.agentId,
           acpSessionId: target.importId,
-          projectPath: rootExists ? session.projectRoot : session.cwd,
-          overrideCwd: cwdExists ? session.cwd : session.projectRoot,
+          ...(noProject
+            ? { projectPath: null }
+            : {
+                projectPath: rootExists ? sessionProjectRoot : sessionCwd,
+                overrideCwd: cwdExists ? sessionCwd : sessionProjectRoot,
+              }),
           ...(target.sourceHarness ? { sourceHarnessId: target.sourceHarness } : {}),
           ...(target.configDir !== null ? { configDir: target.configDir } : {}),
           tier: effectiveTier,
           ...(session.title ? { title: session.title } : {}),
-          autoAddProject: options.importProjects,
-          ...(session.externalWorktree ? { externalWorktree: true } : {}),
+          autoAddProject: options.importProjects && !noProject,
+          ...(session.externalWorktree && cwdExists ? { externalWorktree: true } : {}),
           ...(effectiveTier === 'replica'
             ? {
                 replica: {
@@ -978,7 +1052,23 @@ export class MigrationService {
             createdBotIds.push(created.id)
             if (workspace) {
               offlinePackage?.onRestored()
-              append(skippedItems, workspace.skipped)
+              const seen = new Set(
+                skippedItems.map((item) =>
+                  item.path && item.label.includes('/space/')
+                    ? `${item.category}\0space\0${item.path}`
+                    : `${item.category}\0${item.label}\0${item.path ?? ''}`,
+                ),
+              )
+              const fresh = workspace.skipped.filter((item) => {
+                const key =
+                  item.path && item.label.includes('/space/')
+                    ? `${item.category}\0space\0${item.path}`
+                    : `${item.category}\0${item.label}\0${item.path ?? ''}`
+                if (seen.has(key)) return false
+                seen.add(key)
+                return true
+              })
+              append(skippedItems, fresh)
             }
 
             if (workspace && workspace.files.length > 0) {
@@ -1085,8 +1175,9 @@ export class MigrationService {
         projectsByKey.set(pathKey(await canonicalPath(existing.path), this.deps.platform), existing)
       }
       for (const script of plan.repoInitScripts) {
-        const rawKey = pathKey(script.projectPath, this.deps.platform)
-        const realKey = pathKey(await canonicalPath(script.projectPath), this.deps.platform)
+        const scriptProjectPath = normalizeMigrationPath(script.projectPath, this.deps.platform)
+        const rawKey = pathKey(scriptProjectPath, this.deps.platform)
+        const realKey = pathKey(await canonicalPath(scriptProjectPath), this.deps.platform)
         const project = projectsByKey.get(rawKey) ?? projectsByKey.get(realKey)
         if (!project) {
           warnings.push({

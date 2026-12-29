@@ -3,6 +3,8 @@
 //! sync or clipboard actions automatically, and never logs or retains recovery codes.
 
 mod dialog;
+mod errors;
+pub(super) use errors::{Choice, Target};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Starter {
@@ -526,6 +528,7 @@ struct SyncPending {
     project: String,
     token: u32,
     action: SyncAction,
+    target: Target,
     context: SyncContext,
     generation: u64,
 }
@@ -549,6 +552,7 @@ pub(super) struct SyncState {
     _restore_sub: Option<Subscription>,
     draft_error: Option<SyncDraftError>,
     request_error: Option<SyncRequestError>,
+    error_target: Target,
     notice: Option<SyncNoticeKind>,
     copied_notice: bool,
 }
@@ -1014,7 +1018,9 @@ impl SyncState {
         self.request_error = None;
         self.notice = None;
         self.copied_notice = false;
+        self.error_target = Target::Master;
         self.pending = Some(SyncPending {
+            target: Target::for_action(action, self.snapshot.as_ref().and_then(|s| s.preferences)),
             id,
             project,
             token,
@@ -1072,6 +1078,7 @@ impl SyncState {
             // Requiring a fresh click prevents reusing an obsolete review.
             self.clear_transient_ui();
             self.snapshot = Some(snap);
+            self.error_target = Target::Master;
             self.request_error = None;
             return SyncReceiveOutcome::Updated { toast: None };
         }
@@ -1088,6 +1095,7 @@ impl SyncState {
             return SyncReceiveOutcome::Updated { toast: None };
         }
 
+        self.error_target = pending.target;
         let value = match result {
             Ok(val) => val,
             Err(code) => {
@@ -1113,6 +1121,7 @@ impl SyncState {
             .as_ref()
             .is_some_and(|cur| snap.revision < cur.revision)
         {
+            self.error_target = Target::Master;
             return SyncReceiveOutcome::Updated { toast: None };
         }
 
@@ -1193,6 +1202,9 @@ impl SyncState {
             | SyncAction::Gate(..) => {}
         }
 
+        if self.request_error.is_none() && snap.problem.is_none() {
+            self.error_target = Target::Master;
+        }
         self.snapshot = Some(snap);
         SyncReceiveOutcome::Updated { toast }
     }
@@ -1494,6 +1506,9 @@ impl Workbench {
     ) {
         self.clean_restore_input(Some(window), cx);
         self.live_account.sync.confirm = None;
+        if let Some(kind) = self.live_account.sync.dialog.as_ref().map(|d| d.kind) {
+            self.live_account.sync.clear_dialog_error(kind);
+        }
         let resetting = self
             .live_account
             .sync
@@ -1655,7 +1670,9 @@ impl Workbench {
         }
         let revision = self.live_account.sync.snapshot.as_ref().map(|s| s.revision);
         let Some(mut payload) = build_request_payload(SyncAction::SyncNow, revision, None) else {
-            self.live_account.sync.request_error = Some(SyncRequestError::InvalidRequest);
+            self.live_account
+                .sync
+                .local_error(SyncAction::SyncNow, SyncRequestError::InvalidRequest);
             cx.notify();
             return;
         };
@@ -1670,7 +1687,9 @@ impl Workbench {
                 .sync
                 .begin(id, project, token, SyncAction::SyncNow, ctx);
         } else {
-            self.live_account.sync.request_error = Some(SyncRequestError::RequestFailed);
+            self.live_account
+                .sync
+                .local_error(SyncAction::SyncNow, SyncRequestError::RequestFailed);
         }
         cx.notify();
     }
@@ -1687,7 +1706,9 @@ impl Workbench {
         }
         let revision = self.live_account.sync.snapshot.as_ref().map(|s| s.revision);
         let Some(mut payload) = build_request_payload(action, revision, recovery_code) else {
-            self.live_account.sync.request_error = Some(SyncRequestError::InvalidRequest);
+            self.live_account
+                .sync
+                .local_error(action, SyncRequestError::InvalidRequest);
             cx.notify();
             return;
         };
@@ -1706,7 +1727,9 @@ impl Workbench {
                 .sync
                 .begin(id, project, token, action, ctx);
         } else {
-            self.live_account.sync.request_error = Some(SyncRequestError::RequestFailed);
+            self.live_account
+                .sync
+                .local_error(action, SyncRequestError::RequestFailed);
         }
         cx.notify();
     }
@@ -1747,7 +1770,25 @@ impl Workbench {
                     self.notice(msg, cx);
                 }
                 if self.settings.subpage == Some(SubPage::CloudSync) {
+                    let failed_dialog =
+                        request.and_then(|action| self.live_account.sync.failed_dialog(action));
                     if self.overlay == Some(crate::actions::Overlay::Settings)
+                        && let Some(kind) = failed_dialog
+                        && let Some(revision) =
+                            self.live_account.sync.snapshot().map(|s| s.revision)
+                    {
+                        if kind == DialogKind::Restore {
+                            self.open_live_sync_restore(window, cx);
+                        } else {
+                            self.open_sync_review(kind, revision, window, cx);
+                        }
+                        if let Some(SyncAction::Gate(_, selected)) = request
+                            && let Some(d) = self.live_account.sync.dialog.as_mut()
+                            && d.kind == DialogKind::Gate
+                        {
+                            d.selected &= selected;
+                        }
+                    } else if self.overlay == Some(crate::actions::Overlay::Settings)
                         && self
                             .live_account
                             .sync

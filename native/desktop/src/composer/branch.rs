@@ -1,5 +1,6 @@
 use super::*;
-use gpui::{AnyElement, ClickEvent};
+use gpui::{AnyElement, ClickEvent, KeyDownEvent};
+use std::{cell::Cell, rc::Rc};
 
 fn counts(ahead: usize, behind: usize) -> Option<String> {
     match (ahead, behind) {
@@ -27,9 +28,66 @@ impl Workbench {
         counts(tracking.ahead, tracking.behind)
     }
 
+    pub(super) fn branch_tray_trigger(
+        &self,
+        trigger: Stateful<Div>,
+        focused: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let origin = Rc::new(Cell::new(Point::<Pixels>::default()));
+        let painted = origin.clone();
+        let pointer = origin.clone();
+        div()
+            .min_w_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(rect) = bounds.first() {
+                    painted.set(rect.origin);
+                    #[cfg(feature = "visual-tests")]
+                    crate::visual_tests::record_target("composer-tray-branch", *rect);
+                }
+            })
+            .child(trigger.when(focused, |button| {
+                button
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.open_branch_tray_at(
+                            pointer.get(),
+                            event.position(),
+                            event.modifiers().alt,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.modifiers.alt && matches!(key.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.open_branch_tray_at(origin.get(), origin.get(), true, window, cx);
+                        }
+                    }))
+            }))
+    }
+
     pub(crate) fn open_branch_tray(
         &mut self,
         event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_branch_tray_at(
+            event.position(),
+            event.position(),
+            event.modifiers().alt,
+            window,
+            cx,
+        );
+    }
+
+    fn open_branch_tray_at(
+        &mut self,
+        origin: Point<Pixels>,
+        clicked: Point<Pixels>,
+        switch: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -37,11 +95,11 @@ impl Workbench {
             self.show_pane(Some(Pane::Git), cx);
             return;
         }
-        self.composer.branch_position = event.position();
-        self.toggle_composer_menu(ComposerMenu::Branch, event.position(), cx);
+        self.composer.branch_position = origin;
+        self.toggle_composer_menu(ComposerMenu::Branch, clicked, cx);
         if self.composer.open_menu == Some(ComposerMenu::Branch) {
             self.live_git.refresh_repositories();
-            if event.modifiers().alt {
+            if switch {
                 self.open_live_branch_switcher(window, cx);
             } else {
                 self.close_live_branch_switcher();
@@ -90,7 +148,7 @@ impl Workbench {
             anchored()
                 .position(pos)
                 .anchor(Anchor::BottomLeft)
-                .offset(point(px(0.), px(-12.)))
+                .offset(point(px(0.), px(-8.)))
                 .snap_to_window_with_margin(px(8.))
                 .child(popup)
                 .into_any_element(),

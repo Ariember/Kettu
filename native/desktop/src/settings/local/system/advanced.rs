@@ -624,7 +624,7 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             }),
         );
     let title = t.setting("advanced.debugMode.name");
-    if let Some(port) = debug {
+    let result = if let Some(port) = debug {
         let address = format!("127.0.0.1:{port}");
         let endpoint = row()
             .gap(px(8.))
@@ -663,5 +663,38 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             }),
             control,
         ))
-    }
+    };
+    result.when(!this.is_remote_workspace(), |el| {
+        let disabled = busy || diag.restarting || this.live.is_none() || !this.services_ready();
+        el.child(setting_row(
+            t,
+            "advanced-restart",
+            state,
+            false,
+            t.setting("advanced.restart.name"),
+            Some(t.tr(
+                "Quit and start Kettu again. Save open files and drafts before restarting.",
+                "退出并重新启动 Kettu。请先保存打开的文件和草稿。",
+            )),
+            secondary_btn(
+                t,
+                "advanced-restart-button",
+                if diag.restarting {
+                    t.setting("advanced.debugMode.restarting")
+                } else {
+                    t.setting("advanced.restart.button")
+                },
+                None,
+                cx,
+                move |this, window, cx| {
+                    if !disabled {
+                        this.request_settings_restart(window, cx);
+                    }
+                },
+            )
+            .when(disabled, |el| {
+                el.opacity(0.45).cursor_default().tab_stop(false)
+            }),
+        ))
+    })
 }

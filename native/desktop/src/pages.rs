@@ -63,6 +63,7 @@ impl Workbench {
             let ph = t.tr("Optional note before continuing…", "继续前的可选备注…");
             input.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
         }
+        self.refresh_overview_message_placeholders(window, cx);
         for input in [
             self.pages.artifacts.search_input.clone(),
             self.live_artifacts.search_input.clone(),

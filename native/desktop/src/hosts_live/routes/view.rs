@@ -22,7 +22,7 @@ fn note(t: Theme, label: impl Into<String>) -> Div {
 }
 
 impl Relay {
-    fn label(&self, t: Theme) -> String {
+    pub(super) fn label(&self, t: Theme) -> String {
         match self.kind.as_str() {
             "community" => t.setting("hosts.page.channelCommunity").to_owned(),
             "official" => t.setting("hosts.page.channelOfficialPro").to_owned(),

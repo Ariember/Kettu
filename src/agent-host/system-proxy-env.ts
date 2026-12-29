@@ -9,7 +9,13 @@ import { classifyHost } from '@shared/network-host'
 import type { Platform } from '@shared/platform'
 import { bypassEntries } from '@shared/proxy-bypass'
 import { deleteEnv, getEnv, type Env } from './find-command'
-import { isLoopbackHost, parsePacProxyResult, type SystemProxyResolver } from './proxy-resolve'
+import {
+  clearOsProxyCache,
+  isLoopbackHost,
+  matchesNoProxy,
+  parsePacProxyResult,
+  type SystemProxyResolver,
+} from './proxy-resolve'
 
 /** How long a start waits for the system's proxy; it goes on without one after that. */
 export const SYSTEM_PROXY_WAIT_MS = 300
@@ -48,6 +54,8 @@ export interface SystemProxyDeps {
   resolve: SystemProxyResolver
   /** Read only when there is a proxy. */
   bypass?: SystemBypassReader
+  /** Whether the OS system proxy uses a PAC/WPAD script (cannot be flattened into global env vars). */
+  isPac?: () => Promise<boolean>
   /** The environment without the system's proxy, for the registries npm is told to use. */
   env: () => Env
   /** Addresses of services Kettu hands to agents, of which the local ones are named one by one. */
@@ -103,8 +111,8 @@ function localHosts(addresses: Iterable<string | undefined>): string[] {
 export class SystemProxyEnv {
   private current: SystemProxy | null = null
   private readAt = -Infinity
-  private reading: Promise<void> | null = null
-  private wait: Promise<void> | null = null
+  private reading: Promise<boolean> | null = null
+  private wait: Promise<boolean> | null = null
   private slow = false
   private listeners = new Set<() => void>()
 
@@ -114,38 +122,47 @@ export class SystemProxyEnv {
    * Reads the system's proxy unless it was just read. Never takes longer than the limit: past it
    * there is no proxy until the read ends. While reads are that slow, such as with a PAC file
    * that is far away, nobody waits for the next ones either and the last answer stays.
+   * Returns `true` when this refresh observed a change in the effective system proxy.
    */
-  refresh(): Promise<void> {
+  refresh(options?: { force?: boolean }): Promise<boolean> {
+    const force = options?.force === true
+    if (force) {
+      clearOsProxyCache()
+      this.readAt = -Infinity
+      if (this.reading) {
+        return this.reading.then(() => this.refresh({ force: true }))
+      }
+    }
     const now = this.deps.now ?? Date.now
     if (!this.reading) {
-      if (now() - this.readAt < FRESH_MS) return Promise.resolve()
+      if (!force && now() - this.readAt < FRESH_MS) return Promise.resolve(false)
       this.reading = this.read()
         .catch(() => null)
         .then((found) => {
           this.reading = null
           this.readAt = now()
-          this.set(found)
+          return this.set(found)
         })
       const { reading } = this
-      const known = this.slow
-      const inTime = new Promise<void>((resolve) => {
+      const known = this.slow && !force
+      const inTime = new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => {
           this.slow = true
-          if (!known) this.set(null)
-          resolve()
+          const changed = !known ? this.set(null) : false
+          resolve(changed)
         }, this.deps.waitMs ?? SYSTEM_PROXY_WAIT_MS)
-        void reading.then(() => {
+        void reading.then((changed) => {
           clearTimeout(timer)
-          resolve()
+          resolve(changed)
         })
       })
       const started = now()
       void reading.then(() => {
         this.slow = now() - started > (this.deps.waitMs ?? SYSTEM_PROXY_WAIT_MS)
       })
-      this.wait = known ? Promise.resolve() : inTime
+      this.wait = known ? Promise.resolve(false) : inTime
     }
-    return this.wait ?? Promise.resolve()
+    return this.wait ?? Promise.resolve(false)
   }
 
   onChange(listener: () => void): () => void {
@@ -195,14 +212,22 @@ export class SystemProxyEnv {
     return out
   }
 
-  private set(next: SystemProxy | null): void {
-    if (JSON.stringify(next) === JSON.stringify(this.current)) return
+  private set(next: SystemProxy | null): boolean {
+    if (JSON.stringify(next) === JSON.stringify(this.current)) return false
     this.current = next
     for (const listener of this.listeners) listener()
+    return true
   }
 
   private async read(): Promise<SystemProxy | null> {
     const { platform, resolve } = this.deps
+    const guardsPac = platform === 'darwin' || platform === 'win32'
+    // On macOS and Windows, a PAC/WPAD system proxy (such as OpenVPN/corporate PAC) decides per
+    // domain; flattening one probe's answer into global HTTP_PROXY/HTTPS_PROXY breaks domain
+    // routing for CLI agents compared to native/terminal runs.
+    if (guardsPac && (await this.deps.isPac?.().catch(() => false))) {
+      return null
+    }
     const env = this.deps.env()
     const ask = async (address: string): Promise<{ host: string; proxy: string | null }> => ({
       host: new URL(address).hostname.replace(/^\[|\]$/g, ''),
@@ -215,8 +240,23 @@ export class SystemProxyEnv {
     const https = secure.find(({ proxy }) => proxy)?.proxy ?? null
     if (!http && !https) return null
     const bypass = await (this.deps.bypass?.().catch(() => []) ?? [])
-    const direct = https ? secure.filter(({ proxy }) => !proxy).map(({ host }) => host) : []
     const around = bypass.flatMap((entry) => noProxyEntry(entry) ?? [])
+    if (guardsPac) {
+      // Even when OS PAC metadata is unavailable, refuse to flatten split-horizon probe results
+      // (multiple proxies across hosts, or DIRECT hosts not in the static bypass list).
+      const coreSecure = secure.slice(asked.length)
+      const distinctHttps = new Set(coreSecure.map(({ proxy }) => proxy).filter((p) => p !== null))
+      if (distinctHttps.size > 1) return null
+      const bypassList = [...bypass, ...around].join(',')
+      const hasUnlistedDirect =
+        https !== null &&
+        coreSecure.some(
+          ({ host, proxy }) =>
+            proxy === null && !matchesNoProxy(new URL(`https://${host}/`), bypassList),
+        )
+      if (hasUnlistedDirect) return null
+    }
+    const direct = https ? secure.filter(({ proxy }) => !proxy).map(({ host }) => host) : []
     return { http, https, direct: [...direct, ...around, ...localHosts(named)] }
   }
 }

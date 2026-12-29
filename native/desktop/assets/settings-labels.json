@@ -602,5 +602,17 @@
   "sync.dialogs.conflict.badgeWorkflow": {
     "en": "Workflow conflict",
     "zh-CN": "Workflow 并发修改"
+  },
+  "marketplace:themes.configuredBadge": {
+    "en": "Configured",
+    "zh-CN": "已配置"
+  },
+  "marketplace:themes.contrastWarningSummary": {
+    "en": "{{count}} color pair(s) in this theme fall below recommended contrast and may be harder to read.",
+    "zh-CN": "该主题有 {{count}} 组配色低于建议对比度，部分界面文字或控件可能较难看清。"
+  },
+  "marketplace:themes.home.resetDefaults": {
+    "en": "Reset to defaults",
+    "zh-CN": "恢复主题默认"
   }
 }

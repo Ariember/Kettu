@@ -1007,6 +1007,12 @@ impl NativeSqliteDatabase {
     }
 
     #[napi]
+    pub fn thread_configure_storage(&self, env: &Env, blobs_dir: Option<String>) -> Result<()> {
+        crate::thread_storage::configure(self.connection()?, blobs_dir)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
     pub fn thread_write_entries(
         &self,
         env: &Env,

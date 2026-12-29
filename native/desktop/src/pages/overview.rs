@@ -132,10 +132,7 @@ impl OverviewState {
     }
 
     pub(super) fn note_inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
-        self.notes
-            .iter()
-            .map(|(_, input)| input)
-            .chain(self.live.reply_inputs())
+        self.notes.iter().map(|(_, input)| input)
     }
 }
 

@@ -1,6 +1,10 @@
 mod bot_routine_views;
 mod context;
+mod dashboard;
 mod facts;
+mod flow;
+mod model;
+mod reader;
 
 use std::collections::HashSet;
 
@@ -9,7 +13,7 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_component::{
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
 };
 
@@ -247,6 +251,7 @@ fn compact_queue_max_h(body_height: f32) -> f32 {
 
 #[derive(Default)]
 pub(super) struct LiveOverviewUi {
+    dashboard: dashboard::Dashboard,
     filter: LiveFilter,
     selected: Option<LiveQueueKey>,
     visible: Vec<LiveQueueKey>,
@@ -256,10 +261,6 @@ pub(super) struct LiveOverviewUi {
 }
 
 impl LiveOverviewUi {
-    pub(super) fn reply_inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
-        self.reply_inputs.iter().map(|(_, input)| input)
-    }
-
     fn reply_input(&self, item_id: &str) -> Option<&Entity<InputState>> {
         self.reply_inputs
             .iter()
@@ -283,6 +284,14 @@ fn inbox_agent_mark(item: &InboxItem) -> &'static str {
         return mark(harness);
     }
     "Layers01Icon"
+}
+
+fn reply_placeholder(t: Theme, mode: MessageViewMode) -> &'static str {
+    if mode == MessageViewMode::Question {
+        t.tr("Write your reply…", "输入回复内容…")
+    } else {
+        t.tr("Optional follow-up note…", "可选补充说明…")
+    }
 }
 
 fn inbox_agent_label(item: &InboxItem, t: Theme) -> &str {
@@ -435,13 +444,35 @@ impl Workbench {
         if self.pages.overview.live.reply_input(item_id).is_some() {
             return;
         }
-        let t = self.theme;
-        let ph = if mode == MessageViewMode::Question {
-            t.tr("Write your reply…", "输入回复内容…")
-        } else {
-            t.tr("Optional follow-up note…", "可选补充说明…")
-        };
+        let ph = reply_placeholder(self.theme, mode);
         let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        let key = LiveQueueKey::Inbox(item_id.to_owned());
+        cx.subscribe_in(
+            &entity,
+            window,
+            move |this, state, event: &InputEvent, window, cx| {
+                if this.page != Page::Overview
+                    || this.live_tasks.visible
+                    || this.pages.overview.live.selected.as_ref() != Some(&key)
+                {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter {
+                        secondary: false, ..
+                    } if !state.read(cx).is_composing()
+                        && !state.read(cx).value().trim().is_empty() =>
+                    {
+                        if let LiveQueueKey::Inbox(id) = &key {
+                            this.submit_live_inbox_primary(id, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .detach();
         self.pages
             .overview
             .live
@@ -458,6 +489,32 @@ impl Workbench {
         let Some(item) = self.live_inbox.item(item_id).cloned() else {
             return;
         };
+        if self.live_inbox.busy_item(item_id)
+            || self
+                .pages
+                .overview
+                .live
+                .reply_input(item_id)
+                .is_some_and(|input| input.read(cx).is_composing())
+        {
+            return;
+        }
+        if item.status == crate::inbox_live::InboxStatus::Done {
+            let text = self
+                .pages
+                .overview
+                .live
+                .reply_input(&item.id)
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default();
+            let unarchive = self.inbox_restore_on_send(&item);
+            self.send_completed_inbox_note(item.id, text, unarchive, cx);
+            return;
+        }
+        if !item.details.items.is_empty() {
+            self.submit_inbox_decisions(&item, cx);
+            return;
+        }
         let drafted_opt = self.live_inbox.drafted_option(item_id).map(str::to_owned);
         let drafted_text = self
             .pages
@@ -590,14 +647,16 @@ impl Workbench {
                 .live
                 .reply_inputs
                 .retain(|(id, _)| !cleared.iter().any(|c| c == id));
+            self.pages.overview.live.dashboard.clear_drafts(&cleared);
         }
 
-        if let Some(focus_id) = self.live_inbox.focus_item_id.take() {
-            self.pages.overview.tab = Some(OverviewTab::Review);
-            self.pages.overview.live.filter = LiveFilter::All;
-            self.pages.overview.batch_selected.clear();
-            self.pages.overview.live.selected = Some(LiveQueueKey::Inbox(focus_id));
+        if self.live_inbox.focus_item_id.is_some() {
+            self.pages.overview.live.dashboard.review_tools = false;
         }
+        if !self.pages.overview.live.dashboard.review_tools {
+            return self.render_dashboard(width, height, window, cx);
+        }
+        self.sync_overview_viewer(None, cx);
 
         let t = self.theme;
         let now_ms = now_millis();
@@ -729,6 +788,7 @@ impl Workbench {
                 && let Some(item) = open_inbox.iter().find(|i| &i.id == item_id)
             {
                 self.ensure_live_inbox_input(&item.id, item.view_mode(), window, cx);
+                self.ensure_decision_inputs(item, window, cx);
             } else if let Some(LiveQueueKey::Reminder(rem_id)) = &current_selected
                 && let Some(rem) = due_reminders.iter().find(|r| &r.id == rem_id)
             {
@@ -802,6 +862,7 @@ impl Workbench {
             .h(px(height.max(0.0)))
             .bg(t.c("bg-app"))
             .overflow_hidden()
+            .child(self.overview_return_bar(cx))
             .child(topbar)
             .child(body)
             .children(self.render_reminder_modal(window, cx))
@@ -2736,6 +2797,8 @@ impl Workbench {
         let item_busy = self.live_inbox.busy_item(&item.id);
         let mark_busy = self.live_inbox.mark_read_busy(&item.id);
         let mode = item.view_mode();
+        let resolved = item.status == crate::inbox_live::InboxStatus::Done;
+        let multi = !item.details.items.is_empty();
         let agent_ic = inbox_agent_mark(item);
         let agent_lbl = inbox_agent_label(item, t);
         let project = self.inbox_project_label(item);
@@ -2818,7 +2881,7 @@ impl Workbench {
                 .when(!ready || mark_busy, |el| el.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.services_ready() && !this.live_inbox.mark_read_busy(&read_id) {
-                        this.mark_live_inbox_read(read_id.clone(), next_unread, cx);
+                        this.mark_overview_message(read_id.clone(), next_unread, cx);
                     }
                 })),
             )
@@ -2909,7 +2972,20 @@ impl Workbench {
                     .child(item.title.clone()),
             );
 
-        if let Some(context) = item.context.as_deref() {
+        if item.details.finished.is_some()
+            || item.details.auto_archive_summary
+            || item.details.not_done.is_some()
+            || item.details.times.is_some_and(|n| n > 1)
+            || item.is_deferred(now_ms)
+        {
+            content = content.child(self.message_details(item, now_ms, cx));
+        }
+        let context = if multi {
+            item.details.intro.as_deref()
+        } else {
+            item.context.as_deref()
+        };
+        if let Some(context) = context {
             content = content.child(
                 surface_card(t).p(px(15.0)).child(
                     div()
@@ -2997,7 +3073,27 @@ impl Workbench {
             );
         }
 
-        if !item.options.is_empty()
+        if self.live_inbox.has_pending_change(&item.id) {
+            return Self::reader_scroll(
+                content.child(
+                    surface_card(t)
+                        .p(px(14.))
+                        .text_color(t.c("text-secondary"))
+                        .text_size(px(13.))
+                        .child(t.tr(
+                            "Pending for 6 seconds. Undo to keep editing.",
+                            "操作会在 6 秒后提交，可撤销后继续编辑。",
+                        )),
+                ),
+                compact,
+            );
+        }
+        if multi {
+            content = content.child(self.decision_list(item, cx));
+        }
+        if !resolved
+            && !multi
+            && !item.options.is_empty()
             && matches!(mode, MessageViewMode::Pick | MessageViewMode::Decision)
         {
             let mut opts_col = col().gap(px(8.0));
@@ -3162,7 +3258,7 @@ impl Workbench {
 
         if !item.facts.is_empty() {
             let mut facts_card = surface_card(t).p(px(12.0)).gap(px(8.0));
-            for fact in &item.facts {
+            for (idx, fact) in item.facts.iter().enumerate() {
                 let mut val = div()
                     .flex_1()
                     .min_w_0()
@@ -3185,15 +3281,34 @@ impl Workbench {
                                 .text_color(t.c("text-tertiary"))
                                 .child(fact.label.clone()),
                         )
-                        .child(val),
+                        .child(val)
+                        .when_some(fact.url.clone(), |r, url| {
+                            r.child(
+                                action_btn(
+                                    ("ov-inbox-fact", idx),
+                                    Some("ArrowUpRight01Icon"),
+                                    t.tr("Open", "打开"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.request_link(&url, window, cx),
+                                )),
+                            )
+                        }),
                 );
             }
             content = content.child(facts_card);
         }
 
-        if !item.artifacts.is_empty() {
+        let artifacts = item
+            .artifacts
+            .iter()
+            .chain(item.done.iter().flat_map(|d| &d.artifacts));
+        if !item.artifacts.is_empty() || item.done.as_ref().is_some_and(|d| !d.artifacts.is_empty())
+        {
             let mut chips = row().flex_wrap().gap(px(6.0));
-            for (idx, art) in item.artifacts.iter().enumerate() {
+            for (idx, art) in artifacts.enumerate() {
                 let art_id = art.id.clone();
                 let art_sess = item.session_id.clone();
                 let mut label = art.title.clone();
@@ -3220,7 +3335,15 @@ impl Workbench {
             content = content.child(chips);
         }
 
-        if mode == MessageViewMode::Question && !item.suggestions.is_empty() {
+        if resolved {
+            content = content.child(self.resolved_reader_footer(item, cx));
+            if inline_drawer {
+                content = content.child(self.render_live_inbox_context_drawer(item, true, cx));
+            }
+            return Self::reader_scroll(content, compact);
+        }
+
+        if !multi && mode == MessageViewMode::Question && !item.suggestions.is_empty() {
             let mut sugg_row = row().flex_wrap().gap(px(6.0));
             for (idx, suggestion) in item.suggestions.iter().enumerate() {
                 let text = suggestion.clone();
@@ -3276,7 +3399,7 @@ impl Workbench {
         let later_id = item.id.clone();
         let archive_id = item.id.clone();
         let decline_id = item.id.clone();
-        let submit_id = item.id.clone();
+        let submit_item = item.clone();
 
         let mut left_actions = row().flex_wrap().gap(px(8.0)).child(
             action_btn(
@@ -3288,12 +3411,12 @@ impl Workbench {
             )
             .flex_none()
             .when(!ready || busy, |el| el.opacity(0.5))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.later_live_inbox(later_id.clone(), cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_inbox_later(&later_id, window, cx);
             })),
         );
 
-        if mode == MessageViewMode::Approval {
+        if !multi && mode == MessageViewMode::Approval {
             left_actions = left_actions.child(
                 action_btn(
                     "ov-inbox-decline",
@@ -3312,7 +3435,29 @@ impl Workbench {
                     );
                 })),
             );
-        } else if mode != MessageViewMode::Report {
+        } else if !multi && mode != MessageViewMode::Report {
+            if item.kind == InboxKind::HandOff && mode == MessageViewMode::Question {
+                let request = item.clone();
+                left_actions = left_actions.child(
+                    action_btn(
+                        "ov-inbox-done",
+                        Some("Tick02Icon"),
+                        t.tr("Done", "完成"),
+                        false,
+                        t,
+                    )
+                    .when(!ready || busy, |el| el.opacity(0.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if ready && !busy && this.live_inbox.matches_inbox_snapshot(&request) {
+                            this.answer_live_inbox(
+                                request.id.clone(),
+                                InboxAnswer::Action(InboxAnswerAction::Approve),
+                                cx,
+                            );
+                        }
+                    })),
+                );
+            }
             left_actions = left_actions.child(
                 action_btn(
                     "ov-inbox-archive",
@@ -3329,12 +3474,17 @@ impl Workbench {
             );
         }
 
-        let primary_label = if item_busy {
-            t.tr("Submitting…", "正在提交…")
+        let (primary_label, can_submit) = if item_busy {
+            (t.tr("Submitting…", "正在提交…").to_owned(), false)
+        } else if multi {
+            self.decision_button(item, !reply_text.trim().is_empty(), cx)
         } else {
-            primary_button_label(mode, primary.kind, t)
+            (
+                primary_button_label(mode, primary.kind, t).to_owned(),
+                primary.answer.is_some(),
+            )
         };
-        let primary_ready = ready && !busy && primary.answer.is_some();
+        let primary_ready = ready && !busy && can_submit;
 
         let right_actions = row()
             .flex_none()
@@ -3360,10 +3510,15 @@ impl Workbench {
                 .flex_none()
                 .when(!primary_ready, |el| el.opacity(0.55))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.submit_live_inbox_primary(&submit_id, window, cx);
+                    if primary_ready && this.live_inbox.matches_inbox_snapshot(&submit_item) {
+                        this.submit_live_inbox_primary(&submit_item.id, window, cx);
+                    }
                 })),
             );
 
+        if self.pages.overview.live.dashboard.snooze.as_deref() == Some(item.id.as_str()) {
+            content = content.child(self.later_choices(item, now_ms, cx));
+        }
         content = content.child(
             row()
                 .flex_wrap()
@@ -3378,6 +3533,10 @@ impl Workbench {
             content = content.child(self.render_live_inbox_context_drawer(item, true, cx));
         }
 
+        Self::reader_scroll(content, compact)
+    }
+
+    fn reader_scroll(content: Div, compact: bool) -> AnyElement {
         div()
             .id("ov-live-stage-scroll")
             .flex_1()
@@ -4884,6 +5043,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.pages.overview.live.dashboard.review_tools {
+            if let Some(handled) = self.dashboard_key(event, window, cx) {
+                return handled;
+            }
+        }
         let Some(selected) = self.pages.overview.live.selected.clone() else {
             return false;
         };
@@ -5187,6 +5351,8 @@ mod tests {
         InboxItem {
             id: "ibx-test".into(),
             session_id: "sess-1".into(),
+            routine_id: None,
+            details: Default::default(),
             task_id: None,
             project_path: None,
             project_name: None,

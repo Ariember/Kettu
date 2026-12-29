@@ -632,6 +632,35 @@ export async function verifyLiveMarketViews({
   ])
 
   rpcCalls.length = 0
+  const draftClick = (projectPath) => ({
+    action: 'views.slotRun',
+    pluginId: PLUGIN_A,
+    entryId: 'open-count',
+    subject: { kind: 'draft', text: multilineDraft, projectPath },
+  })
+  await assert.rejects(service.handle(0, 136, draftClick('/workspace/app')), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(service.handle(8, 137, draftClick('/private')), { code: 'invalid_path' })
+  assert.deepEqual(rpcCalls, [])
+  const valid = draftClick('/workspace/app')
+  await service.handle(8, 138, valid)
+  assert.deepEqual(rpcCalls.pop(), [
+    'plugins.slotRun',
+    {
+      pluginId: PLUGIN_A,
+      entryId: 'open-count',
+      subject: valid.subject,
+    },
+  ])
+  await assert.rejects(
+    service.handle(8, 139, {
+      ...valid,
+      subject: { ...valid.subject, kind: 'text' },
+    }),
+    { code: 'unexpected_field' },
+  )
+
   const windowSlotItems = await service.handle(0, 131, {
     action: 'views.slotItems',
     pluginId: PLUGIN_A,
@@ -773,6 +802,19 @@ export async function verifyLiveMarketViews({
     emitted.some((e) => e.data?.event === 'views.ui'),
     true,
   )
+
+  for (const project of [
+    {},
+    { projectPath: null },
+    { projectPath: '/workspace/app', workflowId: 'review' },
+  ]) {
+    const request = { kind: 'compose', text: multilineDraft, focus: false, ...project }
+    service.receive({ type: 'plugins.ui', pluginId: PLUGIN_A, title: 'Issue Tracker', request })
+    assert.deepEqual(emitted.at(-1), {
+      id: 0,
+      data: { event: 'views.ui', pluginId: PLUGIN_A, title: 'Issue Tracker', request },
+    })
+  }
 
   service.receive({ type: 'plugins.projectAddAsked', ask: pendingAsks[0] })
   assert.equal(

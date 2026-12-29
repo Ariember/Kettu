@@ -434,8 +434,7 @@ impl Workbench {
                         .is_some_and(|device| device.added_at == added_at)
                 {
                     activate_notification_window(window, cx);
-                    self.leave_settings_host(window, cx);
-                    self.open_host_settings(window, cx);
+                    self.open_remote_access_settings(window, cx);
                     self.stage_revoke_hosting_device(id, window, cx);
                 }
             }

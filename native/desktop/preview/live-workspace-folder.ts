@@ -13,6 +13,8 @@ export interface WorkspaceSummary {
   id: string
   projectPath: string
   archivedAt: number | null
+  origin?: string
+  botId?: string
   scratch?: true
   worktree?: LiveWorktree
 }
@@ -116,6 +118,7 @@ export function resolveWorkspacePath(
   id: number,
   requested: unknown,
   targetPlatform: Platform = platform,
+  terminalSession?: string,
 ): string {
   if (parseU32(id) === undefined) throw new PreviewError('invalid_session_id')
   if (
@@ -149,6 +152,14 @@ export function resolveWorkspacePath(
     !samePath(requested, summary.projectPath, targetPlatform)
   ) {
     throw new PreviewError('project_unavailable')
+  }
+  // A main Bot chat runs in its own host-owned folder outside the project catalog.
+  // Only a terminal on the currently attached row may use that exact folder.
+  if (terminalSession === key && summary.id === key && summary.origin === 'bot_main') {
+    if (!summary.botId || !isSafeWorktreePath(summary.projectPath, targetPlatform)) {
+      throw new PreviewError('project_unavailable')
+    }
+    return summary.projectPath
   }
   return ctx.project(summary.projectPath)
 }

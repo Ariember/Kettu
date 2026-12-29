@@ -1741,6 +1741,19 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn prefetch_market_publish(&mut self, cx: &mut Context<Self>) {
+        let state = &self.live_market.publish;
+        if self.settings.use_kettu_cloud
+            && !self.is_remote_workspace()
+            && !state.has_overlay()
+            && state.review.is_none()
+            && (state.bound_row != Some(self.active) || state.dirty || state.overview.is_none())
+            && state.overview_error.is_none()
+        {
+            self.request_publish_overview(false, cx);
+        }
+    }
+
     pub(super) fn request_publish_overview(&mut self, refresh: bool, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;

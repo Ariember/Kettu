@@ -1,6 +1,7 @@
 // Privileged preferences bypass the ordinary SettingsTools patch surface.
 // Only the local workbench's trusted private pipe can invoke these actions.
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { access, lstat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -11,6 +12,8 @@ import type { FileAccessStatus } from '@shared/file-access'
 import type { SettingsFile } from '@shared/settings'
 import {
   isStopShortcut,
+  sameComputerAppGrant,
+  type ComputerApp,
   type ComputerHold,
   type ComputerPermission,
   type ComputerPermissionKind,
@@ -30,6 +33,7 @@ import type { LiveSettings } from './live-settings'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
 import { verifyInstalledDriver } from './package-cua-driver.mjs'
+import { addAppBlock, removeAppBlock } from './live-blocked-apps'
 import { BrowserSites } from './live-browser-sites'
 import { BroughtSites } from './live-desktop-preferences-brought'
 
@@ -62,6 +66,8 @@ export const DESKTOP_PREFERENCE_ACTIONS = new Set([
   'broughtSites',
   'removeBroughtSite',
   'forgetComputerApp',
+  'blockComputerApp',
+  'unblockComputerApp',
   'desktopFolders',
   'setScratchRoot',
   'reviewRemoveSessions',
@@ -245,7 +251,7 @@ export class LocalComputer {
       // Another permission change may revoke the generation while this write
       // waits for earlier settings updates. Never restore that grant later.
       const epoch = this.epoch
-      const app = { id: message.app.id, name: message.app.name }
+      const app = { ...message.app }
       this.writes = this.writes
         .then(async () => {
           await this.settings.mutate((current) => {
@@ -259,7 +265,7 @@ export class LocalComputer {
               throw new PreviewError('operation_restricted')
             }
             const next = withAllowedComputerApp(current, app)
-            if (!next.computerUse.allowedApps.some((item) => item.id === app.id))
+            if (!next.computerUse.allowedApps.some((item) => sameComputerAppGrant(item, app)))
               throw new PreviewError('operation_restricted')
             return next
           })
@@ -306,6 +312,7 @@ export class LocalComputer {
 export class DesktopPreferences {
   private challenge?: { sequence: number; ids: string[]; expires: number }
   private sequence = 0
+  private readonly appTokens = new Map<string, ComputerApp>()
   private readonly browserSites: BrowserSites
   private readonly broughtSites: BroughtSites
   private readonly platform: NodeJS.Platform
@@ -408,6 +415,7 @@ export class DesktopPreferences {
             ? 'x11'
             : null
         : null
+    this.appTokens.clear()
     return {
       ...driver,
       fullDiskAccess,
@@ -418,7 +426,15 @@ export class DesktopPreferences {
       allowRemoteAgentAutomation,
       pauseOnUse,
       stopShortcut,
-      allowedApps: allowedApps.map(({ id, name }) => ({ id, name })),
+      allowedApps: allowedApps.map((app) => {
+        const { id, name } = app
+        if (!app.installRoot && !app.publisher) return { id, name }
+        // A basename alone cannot distinguish grants for different installations.
+        const item = randomBytes(16).toString('hex')
+        this.appTokens.set(item, app)
+        return { id, name, item }
+      }),
+      blockedApps: current.computerUse.blockedApps.map(({ id, name }) => ({ id, name })),
       agentPasswords: current.general.agentPasswords,
       documentProjectFiles: current.general.documentProjectFiles,
       artifactsBuiltinMcp: !current.mcp.kettu.disabledGroups?.includes('artifacts'),
@@ -493,13 +509,34 @@ export class DesktopPreferences {
         )
         return this.snapshot()
       }
+      case 'blockComputerApp':
+      case 'unblockComputerApp': {
+        const add = data.action === 'blockComputerApp'
+        only(data, add ? ['action', 'id', 'name'] : ['action', 'id'])
+        this.computer?.invalidate()
+        await this.settings.mutate((current) => {
+          const apps = current.computerUse.blockedApps
+          const blockedApps = add
+            ? addAppBlock(apps, data.id, data.name)
+            : removeAppBlock(apps, data.id)
+          return mergeSettings(current, validateSettingsPatch({ computerUse: { blockedApps } }))
+        })
+        return this.snapshot()
+      }
       case 'forgetComputerApp': {
-        only(data, ['action', 'id'])
+        only(data, ['action', 'id', 'item'])
         if (typeof data.id !== 'string' || !data.id) throw new PreviewError('invalid_request')
+        const target =
+          data.item === undefined
+            ? { id: data.id }
+            : typeof data.item === 'string'
+              ? this.appTokens.get(data.item)
+              : undefined
+        if (!target || target.id !== data.id) throw new PreviewError('operation_restricted')
         this.computer?.invalidate()
         await this.settings.mutate((current) => {
           const previous = current.computerUse.allowedApps
-          const remaining = previous.filter((app) => app.id !== data.id)
+          const remaining = previous.filter((app) => !sameComputerAppGrant(app, target))
           if (previous.length === remaining.length) throw new PreviewError('not_found')
           return mergeSettings(
             current,

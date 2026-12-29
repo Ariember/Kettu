@@ -485,6 +485,15 @@ pub(super) fn resolve_inbox_open_target(
             }
         }
     }
+    if let Some(id) = item.routine_id.as_ref() {
+        return OverviewOpenTarget::RoutineDetail {
+            routine_id: id.clone(),
+            bot_id: routines
+                .iter()
+                .find(|rt| &rt.id == id)
+                .and_then(|rt| rt.bot_id.clone()),
+        };
+    }
     if let Some(bot_id) = item.bot_id.as_deref() {
         let chat_id = bots.iter().find(|b| b.id == bot_id).and_then(|b| {
             b.chats
@@ -900,10 +909,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loaded_idx = self
-            .sessions
-            .iter()
-            .position(|s| !s.archived && s.live.session_key() == Some(item.session_id.as_str()));
+        let loaded_idx = self.sessions.iter().position(|s| {
+            s.can_open_thread() && s.live.session_key() == Some(item.session_id.as_str())
+        });
         let target = resolve_inbox_open_target(
             item,
             loaded_idx,
@@ -1247,6 +1255,8 @@ mod tests {
         let inbox_bot = InboxItem {
             id: "ibx-1".into(),
             session_id: "sess-main".into(),
+            routine_id: None,
+            details: Default::default(),
             task_id: None,
             project_path: None,
             project_name: None,

@@ -11,6 +11,8 @@ export function routineBots(bots: () => BotManager): RoutineBotBridge {
     prepareRun: (botId, routine) => bots().prepareRoutineRun(botId, routine),
     recordRun: (params) => bots().recordRoutineRun(params),
     notifyRunEnded: (botId, routine, run) => bots().notifyRoutineRunEnded(botId, routine, run),
+    hasOpenChildWork: (botId, runId) => bots().hasOpenRoutineChildWork(botId, runId),
+    settledChildWorkOutcome: (botId, runId) => bots().settledRoutineChildWorkOutcome(botId, runId),
     deliverResult: (routine, run, text) => bots().routineResults.send(routine, run, text),
   }
 }

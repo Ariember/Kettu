@@ -7,8 +7,8 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 
 use super::controls::{
-    PillTone, card, danger_btn, empty_state_card, first_group_head, group_head, inline_select_menu,
-    page_header, primary_btn, secondary_btn, select_trigger, status_pill, subpage_header,
+    PillTone, card, danger_btn, empty_state_card, first_group_head, group_head, page_header,
+    primary_btn, secondary_btn, select_trigger, status_pill, subpage_header,
 };
 use crate::{
     Workbench,
@@ -66,7 +66,17 @@ impl Workbench {
         if current != Some(super::SectionId::Memory) {
             self.live_memory.leave_page();
         }
-        if current != Some(super::SectionId::Roles) && self.live_roles.title_input.is_some() {
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        let choosing_models = current == Some(super::SectionId::Providers)
+            && self.settings.host_scope.is_none()
+            && page.role_provider.is_some();
+        if !choosing_models {
+            page.role_provider = None;
+        }
+        if current != Some(super::SectionId::Roles)
+            && !choosing_models
+            && self.live_roles.title_input.is_some()
+        {
             self.live_roles.leave_editor();
         }
         if current != Some(super::SectionId::Agents) {
@@ -352,8 +362,19 @@ impl Workbench {
             ));
         }
 
-        let user_roles: Vec<LiveRole> = self.live_roles.user_roles().cloned().collect();
-        let plugin_roles: Vec<LiveRole> = self.live_roles.plugin_roles().cloned().collect();
+        self.read_role_models(false, cx);
+        let page = &self.live_settings.agents_extra.controls.page;
+        let mut labels = page.role_lines.iter();
+        let mut display = |role: &LiveRole| {
+            let mut item = role.clone();
+            if let Some(Some(line)) = labels.next() {
+                item.suggests.model = Some(line.clone());
+                item.suggests.effort = None;
+            }
+            item
+        };
+        let user_roles: Vec<LiveRole> = self.live_roles.user_roles().map(&mut display).collect();
+        let plugin_roles: Vec<LiveRole> = self.live_roles.plugin_roles().map(display).collect();
         let user_count = user_roles.len();
         let plugin_count = plugin_roles.len();
 
@@ -435,6 +456,27 @@ impl Workbench {
         }
         col()
             .child(header)
+            .when(page.role_failed, |el| {
+                el.child(notice_banner(
+                    t,
+                    false,
+                    t.setting("agents.models.readFailed"),
+                    Some(
+                        secondary_btn(
+                            t,
+                            "retry-role-lines",
+                            t.tr("Retry", "重试"),
+                            None,
+                            cx,
+                            |this, _, cx| {
+                                this.read_role_models(true, cx);
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
+                    ),
+                ))
+            })
             .when_some(action_error, |el, code| {
                 el.child(notice_banner(t, true, roles_error_label(&code, t), None))
             })
@@ -482,6 +524,19 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         self.ensure_live_roles_inputs(window, cx);
+        if self.live.is_some() {
+            let page = &mut self.live_settings.agents_extra.controls.page;
+            let menu_open = self.settings.open_menu == Some("role-model");
+            let read_first = menu_open && !page.role_menu_open;
+            page.role_menu_open = menu_open;
+            if !editor.agent.is_empty() {
+                self.read_agent_models(
+                    &editor.agent,
+                    if read_first { "firstModels" } else { "models" },
+                    cx,
+                );
+            }
+        }
 
         let t = self.theme;
         let draft = self.read_live_role_draft(cx);
@@ -495,13 +550,18 @@ impl Workbench {
         let validation = validate_role_draft(&draft, previous_slug, &existing_slugs, preview_bytes);
         let slug_trimmed = draft.slug.trim();
         let slug_error = if slug_trimmed.is_empty() {
-            editor
-                .show_validation
-                .then_some(DraftValidationError::SlugRequired)
+            (editor.show_validation || editor.slug_touched)
+                .then(|| t.setting("roles.editor.slugRequired"))
+        } else if !slug_trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+            Some(t.setting("roles.editor.slugInvalidStart"))
         } else if !is_valid_role_slug(slug_trimmed) {
-            Some(DraftValidationError::SlugInvalid)
-        } else if previous_slug != Some(slug_trimmed) && existing_slugs.contains(&slug_trimmed) {
-            Some(DraftValidationError::SlugExists)
+            Some(t.setting("roles.editor.slugInvalid"))
+        } else if !previous_slug.is_some_and(|s| s.eq_ignore_ascii_case(slug_trimmed))
+            && existing_slugs
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(slug_trimmed))
+        {
+            Some(t.setting("roles.editor.slugExists"))
         } else {
             None
         };
@@ -531,25 +591,60 @@ impl Workbench {
         )];
         let mut model_options = Vec::new();
         let mut efforts = Vec::new();
+        let page = &self.live_settings.agents_extra.controls.page;
+        let table = page.models_for(&editor.agent);
+        let canonical = table.map_or(draft.model.as_str(), |rows| rows.shown(&draft.model));
+        let mut selected = draft.model.as_str();
+        let mut use_fallback = true;
         if let Some(live) = self.live.as_ref() {
-            agent_options.extend(
-                live.agents()
-                    .iter()
-                    .filter(|a| a.id != "fake-agent")
-                    .map(|a| (a.id.clone(), a.name.clone())),
-            );
-            if let Some(agent) = self
-                .live_settings
-                .agents_overview
-                .as_ref()
-                .and_then(|all| all.agents.iter().find(|a| a.id == editor.agent))
+            let overview = self.live_settings.agents_overview.as_ref();
+            if let Some(all) = overview {
+                agent_options.extend(
+                    all.agents
+                        .iter()
+                        .filter(|a| !a.disabled && a.harness_id != "fake-agent")
+                        .map(|a| (a.id.clone(), a.name.clone())),
+                );
+            } else {
+                agent_options.extend(
+                    live.agents()
+                        .iter()
+                        .filter(|a| a.id != "fake-agent")
+                        .map(|a| (a.id.clone(), a.name.clone())),
+                );
+            }
+            let source = overview.and_then(|all| all.agents.iter().find(|a| a.id == editor.agent));
+            if let Some(rows) = table {
+                model_options.extend(rows.rows.iter().map(|m| (m.id.clone(), m.name.clone())));
+                if let Some(row) = rows.rows.iter().find(|row| row.id == canonical) {
+                    selected = canonical;
+                    use_fallback = !row.no_levels && !row.id.starts_with("kettu-provider:");
+                    efforts.extend(row.efforts.iter().map(|m| (m.id.clone(), m.name.clone())));
+                } else if draft.model.starts_with("kettu-provider:") {
+                    use_fallback = false;
+                }
+            }
+            if use_fallback
+                && efforts.is_empty()
+                && let Some(agent) = source
             {
-                model_options.extend(agent.models.iter().map(|m| (m.id.clone(), m.name.clone())));
-                if let Some(levels) = agent
+                let levels = agent
                     .role_efforts
                     .get(&draft.model)
-                    .or_else(|| agent.role_efforts.get(""))
-                {
+                    .filter(|_| !draft.model.is_empty())
+                    .or_else(|| {
+                        agent
+                            .role_efforts
+                            .get(canonical)
+                            .filter(|_| !canonical.is_empty())
+                    })
+                    .or_else(|| {
+                        agent
+                            .role_efforts
+                            .get("")
+                            .filter(|_| !table.is_some_and(|rows| rows.official_disabled))
+                    });
+                if let Some(levels) = levels {
                     efforts.extend(levels.iter().map(|m| (m.id.clone(), m.name.clone())));
                 }
             }
@@ -565,7 +660,7 @@ impl Workbench {
                 }
             }
         }
-        if efforts.is_empty() {
+        if use_fallback && efforts.is_empty() {
             efforts.extend(
                 EFFORT_CHOICES
                     .iter()
@@ -589,14 +684,14 @@ impl Workbench {
         let mcp_input = self.live_roles.mcp_input.clone();
         let instructions_input = self.live_roles.instructions_input.clone();
 
-        let slug_file_name = if slug_trimmed.is_empty() {
-            "my-role.md".to_string()
-        } else {
-            format!("{slug_trimmed}.md")
-        };
-        let slug_hint = t
-            .setting("roles.editor.slugHint")
-            .replace("{{file}}", &slug_file_name);
+        let slug_file_name = (!slug_trimmed.is_empty()).then(|| format!("{slug_trimmed}.md"));
+        let slug_hint = slug_file_name
+            .as_ref()
+            .filter(|_| slug_error.is_none())
+            .map(|file| {
+                t.setting("roles.editor.slugHint")
+                    .replace("{{path}}", &format!("marketplace/roles/{file}"))
+            });
 
         let title_field = field_block(
             t,
@@ -623,12 +718,8 @@ impl Workbench {
                     .into_any_element()
                 })
                 .unwrap_or_else(|| div().into_any_element()),
-            if slug_error.is_none() {
-                Some(slug_hint)
-            } else {
-                None
-            },
-            slug_error.map(|e| e.label(t).to_string()),
+            slug_hint,
+            slug_error.map(str::to_owned),
         );
         let name_slug_pair = two_col_or_stack(narrow, title_field, slug_field);
 
@@ -659,38 +750,39 @@ impl Workbench {
                 }
             },
         );
-        let model_field = if model_options.is_empty() {
-            field_block(
-                t,
-                t.setting("roles.editor.modelLabel"),
-                model_input
-                    .as_ref()
-                    .map(|inp| styled_input(t, inp, None, false).into_any_element())
-                    .unwrap_or_else(|| div().into_any_element()),
-                None,
-                None,
-            )
-        } else {
-            model_options.insert(
-                0,
-                (
-                    String::new(),
-                    t.setting("roles.editor.followAgentDefault").to_string(),
-                ),
-            );
-            self.role_select(
-                "role-model",
-                "roles.editor.modelLabel",
-                &draft.model,
-                model_options,
-                cx,
-                |this, value, window, cx| {
-                    if let Some(input) = &this.live_roles.model_input {
-                        input.update(cx, |s, cx| s.set_value(value, window, cx));
-                    }
-                },
-            )
-        };
+        let model_field =
+            if model_options.is_empty() && table.is_none_or(|data| data.cleared.is_empty()) {
+                field_block(
+                    t,
+                    t.setting("roles.editor.modelLabel"),
+                    model_input
+                        .as_ref()
+                        .map(|inp| styled_input(t, inp, None, false).into_any_element())
+                        .unwrap_or_else(|| div().into_any_element()),
+                    None,
+                    None,
+                )
+            } else {
+                model_options.insert(
+                    0,
+                    (
+                        String::new(),
+                        t.setting("roles.editor.followAgentDefault").to_string(),
+                    ),
+                );
+                self.role_select(
+                    "role-model",
+                    "roles.editor.modelLabel",
+                    selected,
+                    model_options,
+                    cx,
+                    |this, value, window, cx| {
+                        if let Some(input) = &this.live_roles.model_input {
+                            input.update(cx, |s, cx| s.set_value(value, window, cx));
+                        }
+                    },
+                )
+            };
         let effort_field = self.role_select(
             "role-effort",
             "roles.editor.effortLabel",
@@ -718,6 +810,31 @@ impl Workbench {
                 .child(model_field.flex_1().min_w_0())
                 .child(effort_field.flex_1().min_w_0())
         };
+
+        let suggests_group =
+            if self.live.is_some() && !editor.agent.is_empty() && page.model_error.is_some() {
+                let id = editor.agent.clone();
+                col().gap(px(6.)).child(suggests_group).child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_color(t.c("danger"))
+                                .text_size(px(t.ui - 1.))
+                                .child(t.setting("agents.models.readFailed")),
+                        )
+                        .child(secondary_btn(
+                            t,
+                            "role-retry-models",
+                            t.tr("Retry", "重试"),
+                            Some("RefreshIcon"),
+                            cx,
+                            move |this, _, cx| this.read_agent_models(&id, "firstModels", cx),
+                        )),
+                )
+            } else {
+                suggests_group
+            };
 
         let needs_hint = t.setting("roles.editor.needsHint").to_owned();
         let skills_field = field_block(
@@ -914,7 +1031,9 @@ impl Workbench {
                 t,
                 t.setting("roles.editor.previewTitle"),
                 None,
-                Some(code_badge(t, &slug_file_name).into_any_element()),
+                slug_file_name
+                    .as_deref()
+                    .map(|name| code_badge(t, name).into_any_element()),
                 None,
             ))
             .child(preview_card)
@@ -942,32 +1061,81 @@ impl Workbench {
                 options.push((current.to_owned(), current.to_owned()));
                 options.len() - 1
             });
+        let table = match &self.live_roles.mode {
+            RolesViewMode::Editor(ed) if menu == "role-model" => self
+                .live_settings
+                .agents_extra
+                .controls
+                .page
+                .models_for(&ed.agent),
+            _ => None,
+        };
+        let origin = |row: &crate::settings_live::AgentModelRow| {
+            let source = if row.source.is_empty() {
+                t.setting("agents.modelProviders.officialDefault")
+            } else {
+                &row.source
+            };
+            [source, row.upstream.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let face = table
+            .and_then(|rows| rows.rows.iter().find(|row| row.id == current))
+            .map_or_else(
+                || options[index].1.clone(),
+                |row| format!("{} · {}", row.name, origin(row)),
+            );
         let body = col()
-            .child(
-                select_trigger(
-                    t,
-                    menu,
-                    self.settings.open_menu,
-                    None,
-                    &options[index].1,
-                    cx,
-                )
-                .w_full(),
-            )
+            .child(select_trigger(t, menu, self.settings.open_menu, None, &face, cx).w_full())
             .when(self.settings.open_menu == Some(menu), |el| {
                 let values: Vec<_> = options.iter().map(|(id, _)| id.clone()).collect();
-                let items: Vec<_> = options
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, label))| (i, label.as_str(), None))
+                let mut items = vec![];
+                let hints: std::collections::HashMap<_, _> = table
+                    .into_iter()
+                    .flat_map(|r| r.rows.iter())
+                    .map(|row| (row.id.as_str(), origin(row)))
                     .collect();
-                el.child(inline_select_menu(
+                for (idx, (id, name)) in options.iter().enumerate() {
+                    items.push((
+                        idx,
+                        name.as_str(),
+                        hints.get(id.as_str()).map(String::as_str),
+                    ));
+                }
+                let mut providers = Vec::new();
+                if let Some(rows) = table {
+                    for provider in &rows.cleared {
+                        providers.push(provider.id.clone());
+                        items.push((
+                            items.len(),
+                            &provider.name,
+                            Some(t.tr("Choose models", "选择模型")),
+                        ));
+                    }
+                }
+                let selectable = values.len();
+                el.child(super::controls::inline_select_menu(
                     t,
                     menu,
                     index,
                     &items,
                     cx,
                     move |this, i, window, cx| {
+                        if i >= selectable {
+                            let id = providers[i - selectable].clone();
+                            let page = &mut this.live_settings.agents_extra.controls.page;
+                            page.role_provider = Some(id.clone());
+                            page.role_menu_open = false;
+                            this.live_providers.selected_provider_id = Some(id);
+                            this.live_providers.browsing = false;
+                            this.settings.open_section(super::SectionId::Providers);
+                            this.load_live_providers(cx);
+                            cx.notify();
+                            return;
+                        }
                         on_pick(this, values[i].clone(), window, cx);
                         this.live_roles.action_error = None;
                         cx.notify();
@@ -979,6 +1147,14 @@ impl Workbench {
 
     fn resolve_role_agent_label(&self, role: &LiveRole) -> Option<String> {
         let agent_id = role.suggests.agent.as_deref()?;
+        if let Some(agent) = self
+            .live_settings
+            .agents_overview
+            .as_ref()
+            .and_then(|all| all.agents.iter().find(|a| a.id == agent_id))
+        {
+            return Some(agent.name.clone());
+        }
         if let Some(live) = self.live.as_ref()
             && let Some(found) = live.agents().iter().find(|a| a.id == agent_id)
         {
@@ -1015,7 +1191,7 @@ fn render_user_role_row(
     let info = render_role_info(t, &role, agent_label.as_deref(), None);
     let show_slug = role.slug.clone();
     let delete_name = t
-        .setting("roles.actions.deleteAria")
+        .setting("roles.deleteConfirm.title")
         .replace("{{title}}", &role.title);
     let actions =
         row()

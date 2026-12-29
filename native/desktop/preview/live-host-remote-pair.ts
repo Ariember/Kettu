@@ -90,6 +90,7 @@ export interface WireRemotePairSession {
   browsers?: WireRemotePairBrowser[]
   canShortCode?: boolean
   code?: string
+  attempt?: string
   deviceName?: string
   deviceKind?: string
   devicePlatform?: string
@@ -292,6 +293,7 @@ function projectPairingState(
         generation,
         codeId,
         phase: 'confirm',
+        ...(pairing.attempt ? { attempt: pairing.attempt } : {}),
         ...(pairing.code ? { code: pairing.code } : {}),
         ...(sanitizeText(pairing.device.name, MAX_LABEL_CHARS)
           ? { deviceName: sanitizeText(pairing.device.name, MAX_LABEL_CHARS) }
@@ -648,6 +650,7 @@ export class RemoteHostAdminController {
     codeId: number,
     add: boolean,
     name: string,
+    attempt?: string,
   ): Promise<WireRemotePairSession> {
     if (!Number.isSafeInteger(codeId) || codeId < 1 || typeof add !== 'boolean') {
       throw new PreviewError('invalid_request')
@@ -659,8 +662,12 @@ export class RemoteHostAdminController {
     if (!tracking || tracking.hostId !== hostId || tracking.codeId !== codeId) {
       throw new PreviewError('conflict')
     }
+    if (tracking.session.phase !== 'confirm' || tracking.session.attempt !== attempt) {
+      throw new PreviewError('conflict')
+    }
     await this.requestAdmin(hostId, 'remote.answerPairing', {
       codeId,
+      ...(attempt && { attempt }),
       add,
       name: add ? name : '',
     })

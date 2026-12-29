@@ -92,6 +92,7 @@ pub(crate) fn is_queue_send_now_shortcut(
 struct QueueCapabilities {
     agent_id: String,
     steering: bool,
+    quick_reply: bool,
     can_interrupt_or_steer: bool,
     held_outside: bool,
     active_running: bool,
@@ -217,6 +218,8 @@ enum WireResponse {
         agent_id: String,
         #[serde(default)]
         steering: bool,
+        #[serde(default)]
+        quick_reply: bool,
         #[serde(default)]
         can_interrupt_or_steer: bool,
         #[serde(default)]
@@ -569,6 +572,7 @@ impl State {
                     Ok(WireResponse::Capabilities {
                         agent_id,
                         steering,
+                        quick_reply,
                         can_interrupt_or_steer,
                         held_outside,
                         active_running,
@@ -577,6 +581,7 @@ impl State {
                         row.caps = CapState::Ready(QueueCapabilities {
                             agent_id,
                             steering,
+                            quick_reply,
                             can_interrupt_or_steer,
                             held_outside,
                             active_running,
@@ -1026,6 +1031,20 @@ impl Workbench {
         };
         self.live_queueundo
             .is_entry_busy(session_ix, session_key, entry)
+    }
+
+    pub(crate) fn live_queue_quick_reply(&self, session_ix: usize) -> bool {
+        let Some(session) = self.sessions.get(session_ix) else {
+            return false;
+        };
+        let Some(key) = live_session_key(session) else {
+            return false;
+        };
+        self.live_queue_steering(session_ix)
+            && self
+                .live_queueundo
+                .row_for(session_ix, key)
+                .is_some_and(|row| matches!(&row.caps, CapState::Ready(caps) if caps.quick_reply))
     }
 
     pub(crate) fn live_queue_steering(&self, session_ix: usize) -> bool {

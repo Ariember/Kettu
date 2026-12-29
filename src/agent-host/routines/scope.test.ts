@@ -157,6 +157,7 @@ describe('askingModeForScope', () => {
     expect(modes).toEqual({
       'claude-code': ['default', 'default', 'default'],
       codex: ['read-only', 'workspace-write', 'workspace-write'],
+      codebuddy: ['default', 'default', 'default'],
       antigravity: ['default', 'default', 'default'],
       grok: ['default', 'default', 'default'],
       pi: ['default', 'default', 'default'],
@@ -165,6 +166,8 @@ describe('askingModeForScope', () => {
       opencode: ['plan', 'build', 'build'],
       zcode: ['plan', 'edit', 'build'],
       trae: ['plan', 'default', 'default'],
+      doubao: ['plan', 'default', 'default'],
+      'gitlab-duo': ['plan', 'build', 'build'],
       cline: ['plan', null, null],
       'fake-agent': ['ask', 'ask', 'ask'],
     })

@@ -36,6 +36,35 @@ pub(super) fn choices(queue_default: bool, enter: bool) -> [(bool, &'static str)
     [(!queue_default, keys[0]), (queue_default, keys[1])]
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Delivery {
+    Queue,
+    Steer,
+    QuickReply,
+}
+
+impl Delivery {
+    fn choice(now: bool, quick: bool) -> Self {
+        match (now, quick) {
+            (false, _) => Self::Queue,
+            (true, true) => Self::QuickReply,
+            (true, false) => Self::Steer,
+        }
+    }
+
+    fn menu(self, quick: bool, enter: bool) -> Vec<(Self, &'static str)> {
+        use Delivery::*;
+        let [(_, primary), (_, alternate)] = choices(self == Queue, enter);
+        match (self, quick) {
+            (Queue, true) => vec![(Queue, primary), (Steer, alternate), (QuickReply, "")],
+            (Steer, true) => vec![(Steer, primary), (QuickReply, ""), (Queue, alternate)],
+            (QuickReply, true) => vec![(QuickReply, primary), (Steer, ""), (Queue, alternate)],
+            (Queue, false) => vec![(Queue, primary), (Steer, alternate)],
+            (_, false) => vec![(Steer, primary), (Queue, alternate)],
+        }
+    }
+}
+
 impl Workbench {
     fn can_steer_draft(&self, index: usize) -> bool {
         let Some(session) = self.sessions.get(index) else {
@@ -67,6 +96,21 @@ impl Workbench {
             self.settings.queue_while_running,
             alternate,
         ) && (self.live.is_none() || self.can_steer_draft(index))
+    }
+
+    fn quick_reply_available(&self, index: usize) -> bool {
+        self.can_steer_draft(index)
+            && self.sessions[index].host_info.swarm.is_none()
+            && self.live_queue_quick_reply(index)
+    }
+
+    pub(super) fn draft_delivery(&self, index: usize, alternate: bool) -> Delivery {
+        Delivery::choice(
+            self.draft_send_now(index, alternate),
+            !alternate
+                && self.settings.quick_reply_while_running
+                && self.quick_reply_available(index),
+        )
     }
 
     pub(super) fn can_offer_send_choices(&self, index: usize, cx: &App) -> bool {
@@ -155,76 +199,99 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
-        let options = choices(
-            self.settings.queue_while_running,
+        let options = self.draft_delivery(index, false).menu(
+            self.quick_reply_available(index),
             self.settings.send_with_enter,
         );
-        let menu = col().gap(px(2.)).children(options.map(|(now, shortcut)| {
-            let (glyph, name, hint) = if now {
-                (
-                    "ArrowUp02Icon",
-                    t.tr("Send now", "立即发送"),
-                    t.tr(
-                        "Sends it into this turn straight away",
-                        "立即插入当前这一轮",
-                    ),
-                )
-            } else {
-                (
-                    "Clock01Icon",
-                    t.tr("Queue it", "加入队列"),
-                    t.tr("Sends when this turn ends", "本轮结束后发送"),
-                )
-            };
-            row()
-                .id(if now { "send-now" } else { "send-queue" })
-                .role(Role::MenuItem)
-                .aria_label(name)
-                .aria_description(hint)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                .px(px(8.))
-                .py(px(6.))
-                .gap(px(8.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .active(|s| s.bg(t.c("bg-selected")))
-                .child(icon(glyph, 16., t.c("text-secondary")))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_size(px(t.ui)).child(name))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.c("text-tertiary"))
-                                .whitespace_normal()
-                                .child(hint),
+        let menu = col()
+            .gap(px(2.))
+            .children(options.into_iter().map(|(delivery, shortcut)| {
+                let (id, glyph, name, hint) = match delivery {
+                    Delivery::Steer => (
+                        "send-now",
+                        "ArrowUp02Icon",
+                        t.tr("Send now", "立即发送"),
+                        t.tr(
+                            "Sends it into this turn straight away",
+                            "立即插入当前这一轮",
                         ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-tertiary"))
-                        .child(shortcut),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    if this.composer.open_menu != Some(ComposerMenu::Send) {
-                        return;
-                    }
-                    this.composer.open_menu = None;
-                    if this.can_offer_send_choices(index, cx) {
-                        let alternate = now == this.settings.queue_while_running;
-                        this.composer_submit(alternate, window, cx);
-                    }
-                    cx.notify();
-                }))
-        }));
+                    ),
+                    Delivery::Queue => (
+                        "send-queue",
+                        "Clock01Icon",
+                        t.tr("Queue it", "加入队列"),
+                        t.tr("Sends when this turn ends", "本轮结束后发送"),
+                    ),
+                    Delivery::QuickReply => (
+                        "send-quick-reply",
+                        "FlashIcon",
+                        t.tr("Quick reply", "先快速回复"),
+                        t.tr(
+                            "Replies briefly now, then the main task handles it next",
+                            "先简短回复，主任务不打断并在下一步处理",
+                        ),
+                    ),
+                };
+                row()
+                    .id(id)
+                    .role(Role::MenuItem)
+                    .aria_label(name)
+                    .aria_description(hint)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .active(|s| s.bg(t.c("bg-selected")))
+                    .child(icon(glyph, 16., t.c("text-secondary")))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(t.ui)).child(name))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .whitespace_normal()
+                                    .child(hint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(shortcut),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        if this.composer.open_menu != Some(ComposerMenu::Send) {
+                            return;
+                        }
+                        this.composer.open_menu = None;
+                        if this.can_offer_send_choices(index, cx) {
+                            if delivery == Delivery::QuickReply
+                                && !this.quick_reply_available(index)
+                            {
+                                this.notice(
+                                    t.tr(
+                                        "Quick reply is no longer available.",
+                                        "快速回复已不可用。",
+                                    ),
+                                    cx,
+                                );
+                            } else {
+                                this.composer_submit_with(delivery, window, cx);
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }));
         self.render_popup_surface(
             ComposerMenu::Send,
             "composer-send-choices",
@@ -249,6 +316,33 @@ mod tests {
         assert!(!press.accepts_click(true));
         assert!(press.accepts_click(true));
         assert!(press.accepts_click(false));
+    }
+
+    #[test]
+    fn quick_reply_keeps_the_alternate_queue_shortcut_and_a_separate_steer_action() {
+        use Delivery::*;
+        assert_eq!(
+            QuickReply.menu(true, true),
+            [(QuickReply, "Enter"), (Steer, ""), (Queue, "Ctrl+Enter")]
+        );
+        assert_eq!(
+            Steer.menu(true, false),
+            [
+                (Steer, "Ctrl+Enter"),
+                (QuickReply, ""),
+                (Queue, "Ctrl+Shift+Enter")
+            ]
+        );
+        assert_eq!(
+            Queue.menu(true, true),
+            [(Queue, "Enter"), (Steer, "Ctrl+Enter"), (QuickReply, "")]
+        );
+        assert_eq!(
+            QuickReply.menu(false, true),
+            [(Steer, "Enter"), (Queue, "Ctrl+Enter")]
+        );
+        assert_eq!(Delivery::choice(false, true), Queue);
+        assert_eq!(Delivery::choice(true, true), QuickReply);
     }
 
     #[test]

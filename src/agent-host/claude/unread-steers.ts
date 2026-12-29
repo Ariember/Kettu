@@ -15,7 +15,7 @@ function settle(session: object, uuid: string, read: boolean): void {
 
 /** Tells the host what becomes of a message that waits for a step; returns the message's uuid. */
 export function followSteer(session: object, uuid: string, options?: PromptOptions): string {
-  if (!options?.betweenSteps || !options.read) return uuid
+  if ((!options?.betweenSteps && !options?.quickReply) || !options.read) return uuid
   const held = unread.get(session) ?? new Map<string, (read: boolean) => void>()
   unread.set(session, held)
   options.read(new Promise((resolve) => held.set(uuid, resolve)))
@@ -27,14 +27,23 @@ export function steersRead(session: object, uuids: readonly (string | undefined)
   for (const uuid of uuids) if (uuid) settle(session, uuid, true)
 }
 
+/** One steered message was cancelled before Claude Code read it. */
+export function steerUnread(session: object, uuid: string): void {
+  settle(session, uuid, false)
+}
+
 const waiting = (session: object): string[] => [...(unread.get(session)?.keys() ?? [])]
 
 /** A turn that ran to its end took every message in, also with a version that tells of none. */
 export function turnSettled(
   session: object,
   turn: { cancelled: boolean; pendingSteers: Set<string> },
+  skip?: ReadonlySet<string>,
 ): void {
-  if (!turn.cancelled) steersRead(session, waiting(session))
+  if (!turn.cancelled) {
+    const uuids = skip?.size ? waiting(session).filter((uuid) => !skip.has(uuid)) : waiting(session)
+    steersRead(session, uuids)
+  }
   turn.pendingSteers.clear()
 }
 

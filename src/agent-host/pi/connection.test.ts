@@ -27,6 +27,7 @@ import {
   threadFromSnapshot,
   type ThreadEntry,
   type ThreadState,
+  type ToolEntry,
   type UserContent,
 } from '@shared/thread'
 import { PI } from '../agents/pi'
@@ -74,7 +75,7 @@ import {
 import { estimateWindowsCommandLineLength } from './windows-launch'
 import { PiRpc } from './rpc'
 import { PI_SESSION_ALLOW_OPTION_ID } from './policy'
-import { scopeAnswer } from '../routines/scope'
+import { resolvedScopeAnswer, scopeAnswer } from '../routines/scope'
 import stored from './fixtures/entries.json'
 import old from './fixtures/old-081.json'
 import failed from './fixtures/provider-error.json'
@@ -2806,6 +2807,60 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
         type: 'extension_ui_response',
         id: 'req-escape',
         confirmed: false,
+      }),
+    )
+
+    // 3b. Pi 1.11+ literal `@`, Unicode NBSP, and macOS curly-quote symlink escapes are also held.
+    await symlink(outside, path.join(cwd, '@draft.md'))
+    await symlink(outside, path.join(cwd, 'notes\u00A0v2.md'))
+    await symlink(outside, path.join(cwd, 'it\u2019s.md'))
+    for (const [reqId, callId, targetPath] of [
+      ['req-escape-at', 'call-escape-at', '@draft.md'],
+      ['req-escape-nbsp', 'call-escape-nbsp', 'notes\u00A0v2.md'],
+      ['req-escape-curly', 'call-escape-curly', "it's.md"],
+    ] as const) {
+      sendGate(reqId, callId, 'read', { path: targetPath })
+      await vi.waitFor(() => expect(pendingResolve).not.toBeNull())
+      const entry = seen.thread().byId[`t:${callId}`]
+      expect(entry?.kind).toBe('tool')
+      if (entry?.kind === 'tool') {
+        expect(
+          resolvedScopeAnswer(
+            readScope,
+            cwd,
+            {
+              toolKind: entry.toolKind,
+              locations: entry.locations.map((loc) => loc.path),
+              options: [
+                { id: 'allow-once', kind: 'allow_once' },
+                { id: 'reject', kind: 'reject_once' },
+              ],
+            },
+            process.platform as 'darwin' | 'linux' | 'win32',
+          ),
+        ).toBeNull()
+      }
+      pendingResolve!({ optionId: 'reject' })
+      pendingResolve = null
+      pendingSignal = null
+      await vi.waitFor(() =>
+        expect(pi.sent('extension_ui_response')).toContainEqual({
+          type: 'extension_ui_response',
+          id: reqId,
+          confirmed: false,
+        }),
+      )
+    }
+
+    // 3c. Benign in-workspace literal `@` file auto-allows in read scope.
+    await mkdir(path.join(cwd, '@types'), { recursive: true })
+    await writeFile(path.join(cwd, '@types', 'global.d.ts'), 'export {}\n')
+    sendGate('req-at-ok', 'call-at-ok', 'read', { path: '@types/global.d.ts' })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toContainEqual({
+        type: 'extension_ui_response',
+        id: 'req-at-ok',
+        confirmed: true,
       }),
     )
 
@@ -6615,5 +6670,108 @@ describe('Pi cancellation during ready() preparation (#6426)', () => {
     expect(spawned[3]!.sent('prompt')).toHaveLength(1)
 
     await connection.closeSession(opened.sessionId)
+  })
+
+  it('captures real before-snapshots accurately for new, unchanged, CRLF, >1 MiB, binary, and dangling-symlink writes', async () => {
+    const { connection, spawned, cwd } = await connect()
+    await connection.initialize()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+
+    const unchangedFile = path.join(cwd, 'same.json')
+    const crlfFile = path.join(cwd, 'win.ini')
+    const bigFile = path.join(cwd, 'big.dat')
+    const binFile = path.join(cwd, 'bin.dat')
+    const freshFile = path.join(cwd, 'fresh.txt')
+    const danglingLink = path.join(cwd, 'dangling.txt')
+
+    await writeFile(unchangedFile, Buffer.from('{"ok":true}\r\n', 'utf8'))
+    await writeFile(crlfFile, Buffer.from('k=1\r\nk=2\r\n', 'utf8'))
+    await writeFile(bigFile, Buffer.alloc(1024 * 1024 + 1, 0x78))
+    await writeFile(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe]))
+    await symlink(path.join(cwd, 'missing-target.txt'), danglingLink)
+
+    const calls = [
+      { id: 'c-fresh', path: freshFile, content: 'brand new\n' },
+      { id: 'c-same', path: unchangedFile, content: '{"ok":true}\r\n' },
+      { id: 'c-crlf', path: crlfFile, content: 'k=1\nk=3\n' },
+      { id: 'c-big', path: bigFile, content: 'small\n' },
+      { id: 'c-bin', path: binFile, content: 'text\n' },
+      { id: 'c-link', path: danglingLink, content: 'via-link\n' },
+    ]
+    spawned[0]!.runs.push([
+      { type: 'agent_start' },
+      ...calls.map((c) => ({
+        type: 'message_update',
+        assistantMessageEvent: {
+          type: 'toolcall_end',
+          toolCall: { id: c.id, name: 'write', arguments: { path: c.path, content: c.content } },
+        },
+      })),
+      ...calls.flatMap((c) => [
+        {
+          type: 'tool_execution_start',
+          toolCallId: c.id,
+          toolName: 'write',
+          args: { path: c.path, content: c.content },
+        },
+        {
+          type: 'tool_execution_end',
+          toolCallId: c.id,
+          toolName: 'write',
+          result: { content: [{ type: 'text', text: 'ok' }] },
+          isError: false,
+        },
+      ]),
+      { type: 'agent_settled', aborted: false },
+    ])
+
+    await connection.prompt(sessionId, text('write files'))
+    const byId = new Map(
+      seen
+        .entries()
+        .filter((e): e is ToolEntry => e.kind === 'tool')
+        .map((e) => [e.id, e]),
+    )
+
+    expect(byId.get('t:c-fresh')?.content).toEqual([
+      { type: 'diff', path: freshFile, oldText: null, newText: 'brand new\n' },
+    ])
+    expect(byId.get('t:c-same')?.content).toEqual([
+      {
+        type: 'diff',
+        path: unchangedFile,
+        oldText: '{"ok":true}\n',
+        newText: '{"ok":true}\n',
+        oldEol: 'crlf',
+      },
+    ])
+    expect(byId.get('t:c-crlf')?.content).toEqual([
+      {
+        type: 'diff',
+        path: crlfFile,
+        oldText: 'k=1\nk=2\n',
+        newText: 'k=1\nk=3\n',
+        oldEol: 'crlf',
+      },
+    ])
+    expect(byId.get('t:c-big')?.content).toEqual([
+      { type: 'diff', path: bigFile, oldText: null, newText: 'small\n', beforeUnknown: true },
+    ])
+    expect(byId.get('t:c-bin')?.content).toEqual([
+      { type: 'diff', path: binFile, oldText: null, newText: 'text\n', beforeUnknown: true },
+    ])
+    expect(byId.get('t:c-link')?.content).toEqual([
+      {
+        type: 'diff',
+        path: danglingLink,
+        oldText: null,
+        newText: 'via-link\n',
+        beforeUnknown: true,
+      },
+    ])
+
+    await connection.closeSession(sessionId)
   })
 })

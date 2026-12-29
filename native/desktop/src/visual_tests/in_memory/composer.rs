@@ -223,6 +223,42 @@ fn connect_session_fixture(h: &mut Harness) -> async_channel::Receiver<super::ho
 }
 
 #[test]
+fn keyboard_stash_menu_previews_deletes_and_restores_without_sending() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        h.update(|app, window, cx| {
+            app.sessions[0].project = "example".into();
+            app.settings.send_with_enter = true;
+            for text in ["first", "second"] {
+                app.composer.set_value(text.into(), window, cx);
+                app.stash_shortcut(window, cx);
+            }
+            app.stash_shortcut(window, cx);
+        });
+        h.draw();
+        h.window.simulate_keystroke("down");
+        h.draw();
+        h.read(|app, cx| {
+            assert_eq!(app.stash_state(0), (2, true));
+            assert!(app.composer.value(cx).is_empty());
+        });
+        h.window.simulate_keystroke("delete");
+        h.draw();
+        h.read(|app, _| {
+            assert_eq!(app.stash_state(0), (1, true));
+            assert_eq!(app.prompt_stash(0).manual_plain_texts(), ["second"]);
+        });
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        h.read(|app, cx| {
+            assert_eq!(app.stash_state(0), (0, false));
+            assert_eq!(app.composer.value(cx), "second");
+            assert!(app.sessions[0].messages.is_empty());
+        });
+    }
+}
+
+#[test]
 fn first_send_keeps_other_stashed_prompts_in_the_project_draft() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);
@@ -243,12 +279,12 @@ fn first_send_keeps_other_stashed_prompts_in_the_project_draft() {
             assert!(
                 matches!(app.sessions[0].messages.first(), Some(Message::User(s)) if s == "send this")
             );
-            assert_eq!(app.prompt_stash(0).state().0, 0);
+            assert_eq!(app.stash_state(0).0, 0);
             app.composer.set_value("follow-up".into(), window, cx);
             app.stash_shortcut(window, cx);
             app.new_session(Some("another".into()), window, cx);
             assert!(app.sessions[app.active].is_draft());
-            assert_eq!(app.prompt_stash(app.active).state().0, 0);
+            assert_eq!(app.stash_state(app.active).0, 0);
             app.new_session(Some("example".into()), window, cx);
         });
         h.draw();
@@ -329,7 +365,7 @@ fn scratch_stash_survives_a_failed_create_and_a_retry() {
             window,
             cx,
         );
-        assert_eq!(app.prompt_stash(0).state().0, 0);
+        assert_eq!(app.stash_state(0).0, 0);
         assert!(app.composer.has_new_session_stash());
         app.leave_active_session(window, cx);
         app.restore_stash(0, window, cx);

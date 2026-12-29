@@ -45,7 +45,7 @@ impl Workbench {
             })
     }
 
-    fn session_hosts(&self) -> impl Iterator<Item = &HostItem> {
+    pub(super) fn session_hosts(&self) -> impl Iterator<Item = &HostItem> {
         let scope = self.active_host_workspace();
         self.live_hosts
             .snapshot

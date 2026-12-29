@@ -68,7 +68,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let review = server.key_review.as_ref()?;
-        if self.live_ssh.dismissed_keys.contains(&server.id) {
+        if self.live_ssh.dismissed_keys.contains(&server.id)
+            || server.login_issue().is_some()
+            || self.live_ssh.checking_ids.contains(&server.id)
+        {
             return None;
         }
         let t = self.theme;

@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    Anchor, App, Context, Div, Entity, FontWeight, Subscription, Window, div, prelude::*, px,
+    Anchor, App, Context, Div, Entity, FontWeight, Pixels, Subscription, Window, div, prelude::*,
+    px,
 };
 use gpui_component::{
     Sizable as _,
@@ -2413,6 +2414,7 @@ impl Workbench {
         index: usize,
         focused: bool,
         width: f32,
+        viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         if !self.composer_worktree_eligible(index) {
@@ -2615,12 +2617,14 @@ impl Workbench {
                     .when(!compact, |d| d.child(trigger_label)),
                 )
                 .when(open, |d| {
+                    let pop_w = (viewport.width.as_f32() - 24.).clamp(1., 340.);
                     d.child(
                         div()
                             .absolute()
                             .top_0()
-                            .left_0()
-                            .child(self.render_worktree_popover(width, cx)),
+                            .left(gpui::relative(0.5))
+                            .ml(px(-pop_w / 2.))
+                            .child(self.render_worktree_popover(pop_w, viewport.height, cx)),
                     )
                 }),
         )
@@ -2901,8 +2905,12 @@ impl Workbench {
         Some(line)
     }
 
-    fn render_worktree_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let pop_w = (width - 16.).clamp(260., 340.);
+    fn render_worktree_popover(
+        &self,
+        pop_w: f32,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let project = self
             .sessions
             .get(self.active)
@@ -2921,7 +2929,12 @@ impl Workbench {
             "composer-menu-worktree",
             Anchor::BottomLeft,
             pop_w,
-            panel,
+            col().child(
+                panel
+                    .id("composer-worktree-scroll")
+                    .max_h((height - px(24.)).max(px(1.)))
+                    .overflow_y_scroll(),
+            ),
             cx,
         )
     }

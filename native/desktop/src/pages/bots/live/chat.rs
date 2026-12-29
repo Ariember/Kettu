@@ -165,6 +165,66 @@ impl Workbench {
             .border_b_1()
             .border_color(t.c("border-subtle"))
             .child(chat_strip)
+            .when_some(self.bot_terminal_button(), |strip, state| {
+                let id = state.row;
+                let label = if state.password {
+                    t.tr("Terminal · Password", "终端 · 需输入密码")
+                } else {
+                    t.tr("Terminal", "终端")
+                };
+                let hint = if state.open {
+                    t.tr(
+                        "Hide terminal (keep tabs running)",
+                        "收起终端（标签页保持后台运行）",
+                    )
+                } else {
+                    t.tr("Open terminal", "打开终端")
+                };
+                let color = t.c(if state.password {
+                    "warning"
+                } else {
+                    "text-secondary"
+                });
+                strip.child(
+                    row()
+                        .id(("bot-terminal-toggle", id))
+                        .role(gpui::Role::Button)
+                        .tab_stop(true)
+                        .aria_label(format!("{label} · {hint}"))
+                        .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                        .flex_none()
+                        .h(px(28.))
+                        .px(px(7.))
+                        .gap(px(5.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(color)
+                        .when(state.open, |el| el.bg(t.c("bg-selected")))
+                        .hover(|el| el.bg(t.c("bg-hover")))
+                        .when(state.password, |el| {
+                            el.child(div().size(px(7.)).rounded_full().bg(color))
+                        })
+                        .when(!state.password && state.running, |el| {
+                            el.child(crate::sidebar::render_turn_dots(
+                                ("bot-terminal-running", id),
+                                t,
+                            ))
+                        })
+                        .when(!state.password && !state.running, |el| {
+                            el.child(icon("ComputerTerminal01Icon", 15., color))
+                        })
+                        .when(!narrow, |el| el.child(label))
+                        .when(state.count > 1, |el| el.child(state.count.to_string()))
+                        .when(state.activity, |el| {
+                            el.child(div().size(px(6.)).rounded_full().bg(t.c("accent")))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_bot_terminal(id, cx);
+                        })),
+                )
+            })
             .child(
                 action_btn(
                     "live-bot-new-chat",

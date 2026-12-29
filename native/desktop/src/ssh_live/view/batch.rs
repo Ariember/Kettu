@@ -1,4 +1,3 @@
-use super::auth_label;
 use crate::{
     Workbench,
     settings::controls::{
@@ -62,7 +61,7 @@ impl Workbench {
                             .text_size(px(t.ui + 1.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("shell-strong"))
-                            .child(t.setting("sshServers.add.title")),
+                            .child(t.setting("sshServers.addDialog.title")),
                     )
                     .child(
                         ghost_btn(
@@ -72,6 +71,7 @@ impl Workbench {
                             cx,
                             |this, _, cx| {
                                 if !this.live_ssh.busy() {
+                                    this.cancel_ssh_draft_probe(cx);
                                     this.live_ssh.close_add();
                                     this.settings.open_menu = None;
                                     cx.notify();
@@ -86,8 +86,8 @@ impl Workbench {
                 "ssh-import-tabs",
                 tab,
                 &[
+                    (AddTab::Manual, t.setting("sshServers.addDialog.tabManual")),
                     (AddTab::Config, t.setting("sshServers.add.tabs.sshConfig")),
-                    (AddTab::Manual, t.setting("sshServers.add.tabs.manual")),
                     (AddTab::Csv, t.setting("sshServers.add.tabs.csv")),
                 ],
                 !busy,
@@ -144,12 +144,17 @@ impl Workbench {
             .iter()
             .position(|c| Some(&c.id) == draft.credential_id.as_ref())
             .map_or(0, |index| index + 1);
+        let summaries = snap
+            .credentials
+            .iter()
+            .map(|cred| cred.menu_summary(t, &snap.servers))
+            .collect::<Vec<_>>();
         let mut choices = vec![(0, t.setting("sshServers.fields.unboundCredential"), None)];
         choices.extend(
             snap.credentials
                 .iter()
                 .enumerate()
-                .map(|(i, c)| (i + 1, c.name.as_str(), Some(auth_label(c, t)))),
+                .map(|(i, c)| (i + 1, c.name.as_str(), Some(summaries[i].as_str()))),
         );
         let mut page = col()
             .gap(px(10.))

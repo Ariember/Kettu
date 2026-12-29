@@ -2,6 +2,7 @@
 // acts on. Every protocol's mapper produces these, and the helpers here hold for each of them.
 
 import type { PlanLimit } from '@shared/agent-host'
+import type { SessionGoal } from '@shared/session-goal'
 import type { Platform } from '@shared/platform'
 import { startsWithPromptHeader, stripPromptHeaders } from '@shared/prompt-headers'
 import type { SwarmMemberInfo } from '@shared/swarm'
@@ -75,6 +76,26 @@ export function newTurnScope(): TurnScope {
     plans: new Map(),
     claimed: new Set(),
   }
+}
+
+/** A shallow copy of `scope` for plugin preflights whose output may never apply to the live turn. */
+export function cloneTurnScope(scope: TurnScope): TurnScope {
+  return {
+    planId: scope.planId,
+    thoughts: new Map(scope.thoughts),
+    thoughtStarts: new Map(scope.thoughtStarts),
+    messages: new Map(scope.messages),
+    tools: new Map(scope.tools),
+    compactions: new Map(scope.compactions),
+    sessionMessages: new Map(scope.sessionMessages),
+    plans: new Map(scope.plans),
+    claimed: new Set(scope.claimed),
+  }
+}
+
+/** A mapper context with a detached copy of `ctx.scope` so discarded previews cannot mutate live state. */
+export function previewContext(ctx: MapperContext): MapperContext {
+  return { ...ctx, scope: cloneTurnScope(ctx.scope) }
 }
 
 export interface MapperContext {
@@ -177,6 +198,9 @@ export type MapperEffect =
       /** Epoch ms when the retry was logged/observed, used to drop stale async reads. */
       observedAt?: number
     }
+  // Entries the agent gave up, such as the half reply of a model stream it lost and asked again:
+  // they leave the thread, and what came after them stays.
+  | { kind: 'retract'; entryIds: string[] }
   // The estimated tokens of the thought the agent is in, null once it ended or when the estimate
   // belongs to none. `heard`: the agent itself just sent one, so its turn is alive.
   | { kind: 'thinking'; tokens: number | null; heard: boolean }
@@ -193,8 +217,9 @@ export type MapperEffect =
   | { kind: 'agentTurn'; phase: 'ended'; result: PromptResult }
   | { kind: 'agentTurn'; phase: 'failed'; error: unknown }
   // The agent goes on by itself after it gave its reply, which may be within one run of its:
-  // because background work ended, or for something else that spoke to it.
-  | { kind: 'roundResumed'; background: boolean }
+  // because background work ended, for something else that spoke to it, or without saying why
+  // (when omitted, RoundBreaks infers whether background work ended during the turn).
+  | { kind: 'roundResumed'; background?: boolean }
   // The session's own thread sent a request to its model, which renews its prompt cache, with what
   // it read from and wrote to that cache when the agent says.
   | { kind: 'request'; cache?: RequestCache }
@@ -218,6 +243,12 @@ export type MapperEffect =
       attachmentId: string
       mimeType: string
       data: string // base64
+    }
+  // Native harness goal state observed via tool calls, ACP events, or durable wire logs.
+  | {
+      kind: 'goal'
+      goal: SessionGoal | null
+      source?: 'tool' | 'event' | 'wire'
     }
 
 export interface MapperOutput {
@@ -586,7 +617,8 @@ export function closeThoughts(ctx: MapperContext, out: MapperOutput, except?: st
   for (const [id, startedAt] of ctx.scope.thoughts) {
     if (id === except) continue
     ctx.scope.thoughts.delete(id)
-    if (ctx.thread.byId[id]) {
+    const entry = ctx.thread.byId[id]
+    if (entry?.kind === 'thought' && entry.streaming) {
       out.patches.push({
         op: 'entry.update',
         id,
@@ -1011,9 +1043,61 @@ export function allowedLimit(limit: PlanLimit): PlanLimit {
   return { ...uncovered(limit), state: 'ok' }
 }
 
+const SAME_WINDOW_TOLERANCE_MS = 60_000
+
+const readLimitsResponseAt = new WeakMap<readonly PlanLimit[], number>()
+
+/**
+ * Tags a `readLimits()` result array with the epoch ms of the API response that populated it
+ * (host-internal only; never serialized onto wire `PlanLimit` objects).
+ */
+export function withLimitsResponseAt(limits: PlanLimit[], at: number | null): PlanLimit[] {
+  if (typeof at === 'number' && Number.isFinite(at)) readLimitsResponseAt.set(limits, at)
+  return limits
+}
+
+/** Reads the internal API response timestamp attached by `withLimitsResponseAt`, if any. */
+export function limitsResponseAt(limits: readonly PlanLimit[]): number | null {
+  return readLimitsResponseAt.get(limits) ?? null
+}
+
+/** Options controlling how polled limit reads merge over previously known windows. */
+export interface MergeReadLimitOptions {
+  /**
+   * Within the same active reset window, prevent a stale lower polled reading from regressing a
+   * higher live reading (e.g. Claude Code's cached in-memory `get_usage` after a newer
+   * `rate_limit_event`).
+   */
+  monotonic?: boolean
+  /**
+   * Epoch ms of the API response that produced this polled reading, when known. Readings strictly
+   * older than `before.observedAt` cannot regress a higher reading in the same active window;
+   * readings at or after `before.observedAt` are adopted even when lower (e.g. after an upgrade).
+   */
+  responseAt?: number | null
+}
+
+function differentWindow(before: PlanLimit, read: PlanLimit): boolean {
+  return (
+    before.resetsAt !== null &&
+    read.resetsAt !== null &&
+    Math.abs(before.resetsAt - read.resetsAt) >= SAME_WINDOW_TOLERANCE_MS
+  )
+}
+
+function sameActiveWindow(before: PlanLimit, read: PlanLimit, now: number): boolean {
+  return (
+    before.resetsAt !== null &&
+    read.resetsAt !== null &&
+    before.resetsAt > now &&
+    read.resetsAt > now &&
+    Math.abs(before.resetsAt - read.resetsAt) < SAME_WINDOW_TOLERANCE_MS
+  )
+}
+
 function readOver(before: PlanLimit | undefined, read: PlanLimit, now: number): PlanLimit {
   if (read.state !== 'ok' || !before || before.state === 'ok') return read
-  if ((before.resetsAt ?? 0) <= now) return read
+  if ((before.resetsAt ?? 0) <= now || differentWindow(before, read)) return read
   if (before.state === 'reached' && read.usedPercent !== null) return read
   return { ...read, state: before.state }
 }
@@ -1027,9 +1111,31 @@ export function mergeReadLimit(
   before: PlanLimit | undefined,
   read: PlanLimit,
   now: number,
+  options?: MergeReadLimitOptions,
 ): PlanLimit {
+  if (
+    options?.monotonic &&
+    before &&
+    before.usedPercent !== null &&
+    sameActiveWindow(before, read, now) &&
+    (read.usedPercent === null || read.usedPercent < before.usedPercent)
+  ) {
+    const hasResponseAt =
+      typeof options.responseAt === 'number' && Number.isFinite(options.responseAt)
+    const staleReading = hasResponseAt
+      ? options.responseAt! < before.observedAt
+      : !(before.state === 'reached' && read.usedPercent !== null)
+    if (staleReading) return before
+  }
   const merged = readOver(before, read, now)
-  if (!before?.extraUsage || merged.state !== 'reached' || !stillOn(before, now)) return merged
+  if (
+    !before?.extraUsage ||
+    merged.state !== 'reached' ||
+    !stillOn(before, now) ||
+    differentWindow(before, read)
+  ) {
+    return merged
+  }
   return { ...merged, extraUsage: true }
 }
 
@@ -1044,14 +1150,20 @@ export function mergeReadLimits(
   known: readonly PlanLimit[],
   read: readonly PlanLimit[],
   now: number,
+  options?: MergeReadLimitOptions,
 ): PlanLimit[] {
   if (read.length === 0) return [...known]
+  const resolvedOptions =
+    options?.monotonic && options.responseAt === undefined
+      ? { ...options, responseAt: limitsResponseAt(read) }
+      : options
   const listed = new Set(read.map((limit) => limit.window))
   const merged = read.map((limit) =>
     mergeReadLimit(
       known.find((before) => before.window === limit.window),
       limit,
       now,
+      resolvedOptions,
     ),
   )
   const inUse = merged.some((limit) => limit.extraUsage)

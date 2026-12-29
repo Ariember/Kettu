@@ -3,6 +3,7 @@
 // stdio, one message per line. Drop the named startup variables before loading the SDK so the
 // agent's commands do not inherit them. This file is never imported.
 
+import { blockInspectorSignal } from '@shared/log/debug-inspector'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { Host, HostError, messageOf } from './host-sessions'
@@ -31,6 +32,8 @@ function ask<T>(method: string, params: unknown): Promise<T> {
 }
 
 async function main(): Promise<void> {
+  // Suppress Node.js's built-in SIGUSR1 inspector activation in this standalone host process.
+  blockInspectorSignal()
   const [entry, ...own] = process.argv.slice(2)
   if (!entry) throw new Error('No SDK entry module was given')
   for (const name of own) delete process.env[name]

@@ -2,8 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Div, Entity, Focusable, FontWeight, MouseButton, Stateful, Window,
-    WindowControlArea, div, px,
+    AnyElement, Div, Entity, Focusable, FontWeight, MouseButton, Window, WindowControlArea, div, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -21,8 +20,8 @@ pub(crate) enum RailMode {
 }
 
 impl RailMode {
-    pub(crate) fn for_width(width: f32) -> Self {
-        if width > 860. {
+    pub(crate) fn for_width(width: f32, zh: bool) -> Self {
+        if width > if zh { 900. } else { 940. } {
             Self::Wide
         } else {
             Self::Compact
@@ -51,7 +50,7 @@ impl RailNavTarget {
         searching: bool,
     ) -> bool {
         if searching {
-            return self == Self::for_kind(discover_kind);
+            return discover_kind != MarketKindFilter::All && self == Self::for_kind(discover_kind);
         }
         match space {
             MarketSpace::Discover => self == Self::for_kind(discover_kind),
@@ -88,7 +87,7 @@ impl RailNavTarget {
 
     pub(crate) fn icon_name(self) -> &'static str {
         match self {
-            Self::Discover => "Compass01Icon",
+            Self::Discover => "DiscoverCircleIcon",
             Self::Plugins => "PuzzleIcon",
             Self::Skills => "SparklesIcon",
             Self::Mcp => "PlugSocketIcon",
@@ -97,6 +96,18 @@ impl RailNavTarget {
             Self::Updates => "ArrowReloadHorizontalIcon",
             Self::Builtin => "PlugSocketIcon",
             Self::Publish => "Upload04Icon",
+        }
+    }
+
+    fn anchor(self) -> bool {
+        matches!(self, Self::Discover | Self::Installed | Self::Publish)
+    }
+
+    pub(super) fn icon_only(self, room: f32, zh: bool) -> bool {
+        match self {
+            Self::Discover => !zh && room <= 740.,
+            Self::Installed | Self::Publish => room <= if zh { 620. } else { 1080. },
+            _ => false,
         }
     }
 
@@ -257,7 +268,7 @@ fn render_search_box(
             el.child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.5))
+                    .text_size(px(11.5 * t.ui_scale()))
                     .text_color(t.c("shell-faint"))
                     .child(hint),
             )
@@ -272,13 +283,15 @@ fn render_search_box(
                     .tab_stop(true)
                     .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
                     .cursor_pointer()
-                    .w(px(18.))
-                    .h(px(18.))
+                    .size(px(16.))
                     .justify_center()
                     .rounded(px(99.))
                     .bg(t.c("shell-chip"))
                     .hover(|s| s.bg(t.c("bg-hover")))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(move |_, _, window, cx| {
                         clear_input.update(cx, |state, cx| {
                             state.clean(window, cx);
@@ -286,7 +299,7 @@ fn render_search_box(
                         });
                         cx.notify();
                     }))
-                    .child(icon("Cancel01Icon", 10., t.c("shell-muted"))),
+                    .child(icon("Cancel01Icon", 11., t.c("shell-muted"))),
             )
         })
 }
@@ -449,6 +462,17 @@ impl Workbench {
                 ))
     }
 
+    fn prefetch_market_target(&mut self, target: RailNavTarget, cx: &mut gpui::Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        match target {
+            RailNavTarget::Installed => self.ensure_extension_status(cx),
+            RailNavTarget::Publish => self.prefetch_market_publish(cx),
+            _ => {}
+        }
+    }
+
     pub(crate) fn market_header(
         &mut self,
         width: f32,
@@ -462,14 +486,14 @@ impl Workbench {
         let left = self.header_left_padding(cornered, 20.);
         let right = crate::shell::header_right_padding(crate::layout::HAS_CAPTION_BUTTONS);
         let room = (width - shift - left - right).max(0.);
-        let compact = RailMode::for_width(room) == RailMode::Compact;
-        let tight = room <= 640.;
-        let gap = if tight && !t.zh {
+        let compact = RailMode::for_width(room, t.zh) == RailMode::Compact;
+        let tight = room <= if t.zh { 700. } else { 810. };
+        let gap = if room <= 620. {
             6.
         } else if compact {
             8.
         } else {
-            12.
+            10.
         };
         let input = self
             .catalog
@@ -487,31 +511,47 @@ impl Workbench {
         let locked = self.market_add_wizard_open()
             || self.live_market.install.modal_mode.is_some()
             || self.market_publish_has_overlay();
-        let mut items =
-            row()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .gap(px(gap))
-                .when(!finding && !tight, |el| {
-                    el.child(
-                        row()
-                            .flex_none()
-                            .gap(px(8.))
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(icon(
-                                crate::sidebar::page_icon(crate::Page::Marketplace),
-                                16.,
-                                t.c("shell-ink"),
-                            ))
-                            .when(room > if t.zh { 940. } else { 1080. }, |el| {
-                                el.text_size(px(t.ui))
-                                    .font_weight(text_medium(title))
-                                    .text_color(t.c("shell-ink"))
-                                    .child(title)
-                            }),
-                    )
-                });
+        let mut items = row()
+            .relative()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .gap(px(gap))
+            .when(!finding && !tight, |el| {
+                el.child(
+                    row()
+                        .flex_none()
+                        .gap(px(8.))
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(icon(
+                            crate::sidebar::page_icon(crate::Page::Marketplace),
+                            16.,
+                            t.c("shell-ink"),
+                        ))
+                        .when(room > if t.zh { 960. } else { 1180. }, |el| {
+                            el.text_size(px(t.ui))
+                                .font_weight(text_medium(title))
+                                .text_color(t.c("shell-ink"))
+                                .child(title)
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .ml(px(4.))
+                                .w(px(1.))
+                                .h(px(16.))
+                                .bg(t.c("border-default")),
+                        ),
+                )
+            });
+        // The 48px title drag strip overlaps 6px of each neighbouring gap.
+        let drag = || {
+            div()
+                .flex_none()
+                .w(px(36.))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+        };
         if !finding {
             let nav = render_navigation(
                 room,
@@ -523,10 +563,11 @@ impl Workbench {
                 t,
                 cx,
             );
-            items = items.child(nav);
+            items = items.child(nav).child(drag());
         }
         if compact && !finding {
             let label = t.tr("Search the Marketplace", "搜索市场");
+            let shortcut = format!("{label}   Ctrl+F");
             items =
                 items.child(
                     test_target(row(), "market-search-open")
@@ -542,7 +583,7 @@ impl Workbench {
                         .tab_stop(true)
                         .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .tooltip(move |window, cx| Tooltip::new(shortcut.clone()).build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.focus_marketplace_search(window, cx)
                         }))
@@ -553,7 +594,7 @@ impl Workbench {
             let search = render_search_box(
                 &input,
                 &query,
-                !compact && search_width >= 154. * t.ui_scale(),
+                finding || search_width >= 154. * t.ui_scale(),
                 window,
                 t,
                 cx,
@@ -562,7 +603,9 @@ impl Workbench {
             .when(!finding, |el| el.flex_none().w(px(search_width)));
             items = items.child(search);
         }
-        items = items.child(self.market_add_button(compact, cx));
+        items = items
+            .when(finding, |el| el.child(drag()))
+            .child(self.market_add_button(compact, cx));
 
         row()
             .id("market-header")
@@ -595,16 +638,8 @@ fn render_navigation(
     window: &mut Window,
     t: Theme,
     cx: &mut gpui::Context<Workbench>,
-) -> Stateful<Div> {
-    let tight = room <= 640.;
-    let icons = tight && !t.zh;
-    let pad = if icons {
-        3.
-    } else if tight {
-        8.
-    } else {
-        10.
-    };
+) -> Div {
+    let tight = room <= if t.zh { 700. } else { 810. };
     let targets: Vec<_> = BROWSE_TARGETS
         .into_iter()
         .chain(library_targets(counts.show_publishing))
@@ -616,7 +651,7 @@ fn render_navigation(
         (gpui::ScrollHandle::new(), None)
     });
     // The absolute hover layer and the group separator are also scroll children.
-    let child = |index: usize| index + 1 + usize::from(!icons && index >= BROWSE_TARGETS.len());
+    let child = |index: usize| index + 1 + usize::from(index >= BROWSE_TARGETS.len());
     let scroll = state.update(cx, |(scroll, last), _| {
         let key = (selected, room, t.ui, t.zh, counts);
         if *last != Some(key) {
@@ -638,7 +673,7 @@ fn render_navigation(
         .flex_1()
         .min_w_0()
         .h(px(32. * t.ui_scale()))
-        .gap(px(if tight { 0. } else { 2. }))
+        .gap(px(if room <= 620. { 1. } else { 2. }))
         .overflow_x_scroll()
         .track_scroll(&scroll)
         .child(fill.layer(crate::ui::motion::Fill::Market, t));
@@ -654,17 +689,18 @@ fn render_navigation(
         })
         .collect();
     for (i, &target) in targets.iter().enumerate() {
-        if !icons && i == BROWSE_TARGETS.len() {
+        if i == BROWSE_TARGETS.len() {
             nav = nav.child(
                 div()
                     .flex_none()
                     .w(px(1.))
                     .h(px(16.))
-                    .mx(px(if tight { 5. } else { 8. }))
+                    .mx(px(if tight { 5. } else { 7. }))
                     .bg(t.c("border-default")),
             );
         }
-        let icon_only = icons && i >= BROWSE_TARGETS.len();
+        let icon_only = target.icon_only(room, t.zh);
+        let pad = if tight || icon_only { 7. } else { 9. };
         let selected = selected == Some(i);
         let badge = match target {
             RailNavTarget::Installed => counts.installed_needs,
@@ -693,7 +729,7 @@ fn render_navigation(
             .aria_selected(selected)
             .relative()
             .flex_none()
-            .gap(px(6.))
+            .gap(px(5.))
             .px(px(pad))
             .h(px(28. * t.ui_scale()))
             .min_w(px(if icon_only { 26. } else { 0. }))
@@ -713,12 +749,8 @@ fn render_navigation(
                 el.tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
             })
             .on_hover(cx.listener(move |this, &over: &bool, _, cx| {
-                if over
-                    && target == RailNavTarget::Installed
-                    && this.live.is_some()
-                    && this.services_ready()
-                {
-                    this.ensure_extension_status(cx);
+                if over {
+                    this.prefetch_market_target(target, cx);
                 }
                 hovered.update(cx, |current, cx| {
                     if over {
@@ -731,22 +763,34 @@ fn render_navigation(
                     cx.notify();
                 });
             }))
-            .on_key_down(move |event, window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let count = handles.len();
-                let next = match event.keystroke.key.as_str() {
-                    "left" => (i + count - 1) % count,
-                    "right" => (i + 1) % count,
-                    "home" => 0,
-                    "end" => count - 1,
-                    _ => return,
-                };
-                handles[next].focus(window, cx);
-                window.prevent_default();
-                cx.stop_propagation();
-            })
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    let count = handles.len();
+                    let next = match event.keystroke.key.as_str() {
+                        "left" => (i + count - 1) % count,
+                        "right" => (i + 1) % count,
+                        "home" => 0,
+                        "end" => count - 1,
+                        _ => return,
+                    };
+                    handles[next].focus(window, cx);
+                    if next >= BROWSE_TARGETS.len() {
+                        this.prefetch_market_target(
+                            if next == BROWSE_TARGETS.len() {
+                                RailNavTarget::Installed
+                            } else {
+                                RailNavTarget::Publish
+                            },
+                            cx,
+                        );
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_market_section(target, window, cx);
             }))
@@ -758,7 +802,17 @@ fn render_navigation(
             })
             .font_weight(text_medium(label))
             .whitespace_nowrap()
-            .when(icon_only, |el| el.child(icon(glyph, 16., t.c("shell-ink"))))
+            .when(target.anchor(), |el| {
+                el.child(icon(
+                    glyph,
+                    14.,
+                    if selected || active == Some(target) {
+                        t.c("shell-ink")
+                    } else {
+                        t.c("shell-row")
+                    },
+                ))
+            })
             .when(!icon_only, |el| el.child(label))
             .when(badge > 0, |el| {
                 el.child(
@@ -782,11 +836,36 @@ fn render_navigation(
             });
         nav = nav.child(button);
     }
-    nav.child(
-        div()
-            .flex_1()
-            .min_w(px(12.))
-            .h_full()
-            .window_control_area(WindowControlArea::Drag),
+    row().relative().flex_1().min_w_0().child(nav).child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let offset = -scroll.offset().x;
+                let bg = t.c("bg-sidebar");
+                for (right, visible) in [
+                    (false, offset > px(1.)),
+                    (true, offset + px(1.) < scroll.max_offset().x),
+                ] {
+                    if !visible {
+                        continue;
+                    }
+                    let mut edge = bounds;
+                    edge.size.width = bounds.size.width.min(px(16.));
+                    if right {
+                        edge.origin.x = bounds.right() - edge.size.width;
+                    }
+                    window.paint_quad(gpui::fill(
+                        edge,
+                        gpui::linear_gradient(
+                            if right { 270. } else { 90. },
+                            gpui::linear_color_stop(bg, 0.),
+                            gpui::linear_color_stop(bg.opacity(0.), 1.),
+                        ),
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
     )
 }

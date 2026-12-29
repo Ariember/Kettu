@@ -15,9 +15,8 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use super::{
-    FolderStats, HoveredItem, Metrics, SIDEBAR_PAGES, SidebarData, SidebarPopup, TOP_BAR_H,
-    account_initials, icon_btn, menu_divider, overview_badge_count, page_icon, page_label,
-    plan_ring, rows, show_top_nav_page,
+    FolderStats, HoveredItem, Metrics, SIDEBAR_PAGES, SidebarData, SidebarPopup, account_initials,
+    icon_btn, menu_divider, page_icon, page_label, plan_ring, rows, show_top_nav_page,
 };
 use crate::{
     Page, Workbench,
@@ -321,6 +320,7 @@ pub(crate) enum RoutineActivitySignal {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ActivityPageSignalsInput {
     pub(crate) overview_waiting: usize,
+    pub(crate) overview_unread: usize,
     pub(crate) routine_signal: Option<RoutineActivitySignal>,
     pub(crate) routine_running_count: usize,
     pub(crate) marketplace_attention: usize,
@@ -438,6 +438,13 @@ pub(crate) fn resolve_activity_page_signal(
             badge: ActivityBarBadge::Count {
                 label: format_activity_badge_count(input.overview_waiting),
                 blue: false,
+            },
+        }),
+        SidebarPage::Overview if input.overview_unread > 0 => Some(RankedActivitySignal {
+            priority: 20,
+            waiting_count: 0,
+            badge: ActivityBarBadge::Dot {
+                tone: ActivityBadgeTone::Blue,
             },
         }),
         SidebarPage::Routines => match input.routine_signal {
@@ -729,7 +736,7 @@ fn sidebar_page_to_page(page: SidebarPage) -> Page {
     SIDEBAR_PAGES[page.index()]
 }
 
-fn page_setting_row_id(page: Option<SidebarPage>) -> &'static str {
+pub(super) fn page_setting_row_id(page: Option<SidebarPage>) -> &'static str {
     match page {
         Some(SidebarPage::Overview) => "appearance-sidebar-overview",
         Some(SidebarPage::Artifacts) => "appearance-sidebar-artifacts",
@@ -948,7 +955,10 @@ impl Workbench {
         }
     }
 
-    fn collect_activity_page_signals(&self, overview_waiting: usize) -> ActivityPageSignalsInput {
+    pub(super) fn collect_activity_page_signals(
+        &self,
+        (overview_waiting, overview_unread): (usize, usize),
+    ) -> ActivityPageSignalsInput {
         let mut routine_waiting = 0usize;
         let mut routine_failed = false;
         let mut routine_running = 0usize;
@@ -988,6 +998,7 @@ impl Workbench {
             aggregate_remote_desktop_signals(self.live_sharing.snapshot.as_ref());
         ActivityPageSignalsInput {
             overview_waiting,
+            overview_unread,
             routine_signal,
             routine_running_count: routine_running,
             marketplace_attention,
@@ -1000,7 +1011,7 @@ impl Workbench {
 
     fn collect_activity_sessions_signal(&self, total_stats: FolderStats) -> ActivitySessionsSignal {
         let mut waiting = total_stats.waiting;
-        let mut has_error = false;
+        let mut has_error = total_stats.failed;
         let mut has_unread = total_stats.unread > 0;
         if self.live.is_some() {
             for bot in self.live_bots.sorted_bots() {
@@ -1038,7 +1049,7 @@ impl Workbench {
             .collect()
     }
 
-    fn activity_visible_and_hidden_pages(&self) -> (Vec<SidebarPage>, Vec<SidebarPage>) {
+    pub(super) fn activity_visible_and_hidden_pages(&self) -> (Vec<SidebarPage>, Vec<SidebarPage>) {
         let mut visible = Vec::new();
         let mut hidden = Vec::new();
         for sp in self.activity_available_pages() {
@@ -1051,7 +1062,7 @@ impl Workbench {
         (visible, hidden)
     }
 
-    fn page_signal_detail(
+    pub(super) fn page_signal_detail(
         &self,
         page: SidebarPage,
         signals: &ActivityPageSignalsInput,
@@ -1065,6 +1076,14 @@ impl Workbench {
                     format!("{c} 件等你处理")
                 } else {
                     format!("{c} waiting for you")
+                })
+            }
+            SidebarPage::Overview if signals.overview_unread > 0 => {
+                let c = signals.overview_unread;
+                Some(if t.zh {
+                    format!("{c} 条未读")
+                } else {
+                    format!("{c} unread")
                 })
             }
             SidebarPage::Routines => match signals.routine_signal {
@@ -1184,7 +1203,7 @@ impl Workbench {
             window.viewport_size().width.as_f32(),
         );
         let remote_workspace = self.is_remote_workspace();
-        let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
+        let (real_indices, mut total_stats, _) = rows::visible_rows(&self.sessions);
         let live_tasks = if self.live.is_some() && !remote_workspace {
             self.live_tasks.sidebar_tasks()
         } else {
@@ -1193,22 +1212,7 @@ impl Workbench {
         for task in &live_tasks {
             total_stats.record_task(task);
         }
-        let covered_task_ids: HashSet<&str> = if self.live.is_some() && !remote_workspace {
-            self.live_inbox
-                .open_items(crate::inbox_live::now_millis())
-                .into_iter()
-                .filter_map(|item| item.task_id.as_deref())
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let overview_waiting = overview_badge_count(
-            self.live.is_some(),
-            approvals,
-            self.live_inbox.unread_open_count(),
-            self.live_tasks
-                .attention_task_count_excluding(&covered_task_ids),
-        );
+        let signals = self.collect_activity_page_signals(self.sidebar_overview_counts());
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
         let signed_in = demo_signed_in || (self.live.is_some() && self.live_account_signed_in());
@@ -1247,7 +1251,7 @@ impl Workbench {
                     active_is_empty_chat,
                     panel_collapsed: true,
                     total_stats,
-                    overview_waiting,
+                    signals,
                     signed_in,
                     demo_signed_in,
                     remote_workspace,
@@ -1262,7 +1266,8 @@ impl Workbench {
                 demo_signed_in,
                 current_plan_key.as_deref(),
                 real_indices.len(),
-                overview_waiting,
+                signals,
+                window.viewport_size().height,
                 cx,
             ))
     }
@@ -1271,7 +1276,7 @@ impl Workbench {
     pub(super) fn render_activity_sidebar_body(
         &self,
         data: &SidebarData<'_>,
-        overview_waiting: usize,
+        signals: ActivityPageSignalsInput,
         active_is_empty_chat: bool,
         archives: bool,
         signed_in: bool,
@@ -1301,7 +1306,7 @@ impl Workbench {
                     active_is_empty_chat,
                     panel_collapsed,
                     total_stats: data.total_stats,
-                    overview_waiting,
+                    signals,
                     signed_in,
                     demo_signed_in,
                     remote_workspace,
@@ -1327,16 +1332,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-        let signals = self.collect_activity_page_signals(params.overview_waiting);
+        let signals = params.signals;
         let (visible_pages, hidden_pages) = self.activity_visible_and_hidden_pages();
         let settings_open =
             self.page == Page::Settings || matches!(self.overlay, Some(Overlay::Settings));
 
         // 1. New session button
-        let has_new_draft = self
-            .sessions
-            .iter()
-            .any(|s| s.session_available() && s.is_draft() && !s.draft.trim().is_empty());
+        let has_new_draft = self.sidebar_new_session_has_draft(cx);
         let new_title = if has_new_draft {
             t.tr("Resume draft", "继续草稿")
         } else {
@@ -1524,9 +1526,7 @@ impl Workbench {
                         Some(d) => format!("{label} · {d}"),
                         None => label.to_owned(),
                     });
-                    let is_current = !settings_open
-                        && self.page == nav_page
-                        && self.sidebar.plugins.active_page_key.is_none();
+                    let is_current = self.sidebar_page_active(sp);
                     let ranked = resolve_activity_page_signal(sp, &signals);
                     let accent = t.c("shell-accent");
                     let vis_snapshot = visible_for_drop.clone();
@@ -1538,10 +1538,7 @@ impl Workbench {
                                 el.child(render_corner_badge(&sig.badge, t))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_sidebar_popups(cx);
-                                this.clear_active_plugin_sidebar_page();
-                                this.hide_archives();
-                                this.navigate(nav_page, window, cx);
+                                this.open_sidebar_page(sp, window, cx);
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -1681,11 +1678,7 @@ impl Workbench {
         let more_open = matches!(self.sidebar.popup, Some(SidebarPopup::ActivityMore { .. }));
         let has_hidden_any = !hidden_pages.is_empty() || !hidden_plugin_pages.is_empty();
         let more_active = more_open
-            || (!settings_open
-                && self.sidebar.plugins.active_page_key.is_none()
-                && hidden_pages
-                    .iter()
-                    .any(|&p| sidebar_page_to_page(p) == self.page))
+            || hidden_pages.iter().any(|&p| self.sidebar_page_active(p))
             || hidden_plugin_pages
                 .iter()
                 .any(|entry| self.is_plugin_sidebar_page_active(&entry.key));
@@ -1838,7 +1831,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-        let host_switcher = self.render_host_switcher_compact(m, cx);
 
         let body: AnyElement = if archives {
             let mut scroller = col()
@@ -1921,88 +1913,31 @@ impl Workbench {
             .pt(m.snap(6.0))
             .pb(m.snap(8.0))
             .on_drag_move::<ActivityViewSash>(cx.listener(Self::drag_activity_sash))
-            .child(host_switcher)
-            .when(!archives, |el| {
+            .when(self.is_remote_workspace(), |el| {
+                el.child(self.render_remote_host_header(m, cx))
+            })
+            .when(!archives && !self.flat_sidebar_with_local(), |el| {
                 el.children(self.render_workspace_index("sessions", "", cx).map(|list| {
                     div()
                         .id("activity-host-sessions")
                         .overflow_y_scroll()
-                        .max_h(px(210.))
+                        .when(self.workspace_includes_local(), |el| el.max_h(px(210.)))
+                        .when(!self.workspace_includes_local(), |el| el.flex_1().min_h_0())
                         .child(list)
                 }))
             })
             .when(archives || self.workspace_includes_local(), |el| {
                 el.child(body)
             })
+            .children(self.render_request_bar(data.overview, m, window, cx))
+            .children(self.render_completed_selection_bar(m, cx))
             .when_some(self.render_sidebar_idle_bots_card(cx), |el, card| {
                 el.child(div().pt(m.snap(6.)).pr(m.side_pr).child(card))
             })
             .when_some(star_card, |el, card| {
                 el.child(div().pt(m.snap(6.0)).pr(m.side_pr).child(card))
             })
-    }
-
-    fn render_host_switcher_compact(&self, m: Metrics, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let remote_workspace = self.is_remote_workspace();
-        let host_name = self.workspace_switcher_label();
-        let menu_open = matches!(self.sidebar.popup, Some(SidebarPopup::Host));
-        div()
-            .w_full()
-            .mb(m.snap(6.0))
-            .pr(m.side_pr)
-            .flex_shrink_0()
-            .child(
-                row()
-                    .id("sidebar-host-switcher")
-                    .w_full()
-                    .h(m.snap(32.0))
-                    .pl(m.snap(4.0))
-                    .pr(m.snap(8.0))
-                    .gap(m.snap(6.0))
-                    .rounded(px(8.))
-                    .role(Role::Button)
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                    .when(menu_open, |el| el.bg(t.c("shell-hover")))
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let closing = matches!(this.sidebar.popup, Some(SidebarPopup::Host));
-                        this.sidebar.popup = if closing {
-                            None
-                        } else {
-                            Some(SidebarPopup::Host)
-                        };
-                        if this.is_remote_workspace() {
-                            if closing {
-                                this.unwatch_remote_host_load(cx);
-                            } else {
-                                this.watch_remote_host_load(cx);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child(super::host_tile(t, m.snap(20.0), remote_workspace))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(m.text(14.))
-                            .font_weight(crate::ui::text_medium(&host_name))
-                            .text_color(t.c("shell-ink"))
-                            .child(host_name),
-                    )
-                    .when(remote_workspace, |el| {
-                        el.child(self.render_remote_host_status_badge(true))
-                    })
-                    .child(div().ml_auto().flex_shrink_0().child(icon(
-                        "UnfoldMoreIcon",
-                        14.,
-                        t.c("shell-faint"),
-                    ))),
-            )
+            .children(self.render_host_foot(m, cx))
     }
 
     fn render_activity_stacked_views(
@@ -2627,25 +2562,27 @@ impl Workbench {
 
     pub(super) fn render_activity_more_items(
         &self,
-        overview_waiting: usize,
+        signals: &ActivityPageSignalsInput,
         demo_signed_in: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.theme;
         let (_, hidden) = self.activity_visible_and_hidden_pages();
-        let signals = self.collect_activity_page_signals(overview_waiting);
+        let first = hidden.first().copied();
         let mut rows: Vec<AnyElement> = hidden
             .into_iter()
             .map(|sp| {
                 let nav_page = sidebar_page_to_page(sp);
-                let active =
-                    self.page == nav_page && self.sidebar.plugins.active_page_key.is_none();
+                let active = self.sidebar_page_active(sp);
                 let label = page_label(nav_page, t);
-                let detail = self.page_signal_detail(sp, &signals, demo_signed_in);
-                let ranked = resolve_activity_page_signal(sp, &signals);
+                let end = self.render_nav_page_end(sp, demo_signed_in, signals);
                 row()
+                    .when(sp == SidebarPage::Overview, |el| {
+                        crate::ui::test_target(el, "nav-more-overview")
+                    })
                     .id(("ab-more-page", sp.index()))
-                    .role(Role::Button)
+                    .role(Role::MenuItem)
+                    .aria_label(label)
                     .w_full()
                     .h(px(30.))
                     .px(px(8.))
@@ -2661,10 +2598,7 @@ impl Workbench {
                     })
                     .hover(|s| s.bg(t.c("shell-hover")))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_sidebar_popups(cx);
-                        this.clear_active_plugin_sidebar_page();
-                        this.hide_archives();
-                        this.navigate(nav_page, window, cx);
+                        this.open_sidebar_page(sp, window, cx);
                     }))
                     .child(
                         row()
@@ -2682,40 +2616,9 @@ impl Workbench {
                             )),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when_some(
-                        ranked.and_then(|r| match r.badge {
-                            ActivityBarBadge::Count { label, blue } => Some((label, blue)),
-                            ActivityBarBadge::Dot { .. } => None,
-                        }),
-                        |el, (count_text, blue)| {
-                            el.child(
-                                row()
-                                    .min_w(px(16.))
-                                    .h(px(16.))
-                                    .px(px(5.))
-                                    .rounded_full()
-                                    .bg(if blue {
-                                        t.c("shell-accent")
-                                    } else {
-                                        t.c("attention-dot")
-                                    })
-                                    .justify_center()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("on-fill"))
-                                    .child(count_text),
-                            )
-                        },
-                    )
-                    .when_some(detail.filter(|_| nav_page == Page::Usage), |el, text| {
-                        el.child(
-                            div()
-                                .ml_auto()
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .text_color(t.c("shell-faint"))
-                                .child(text),
-                        )
+                    .children(end)
+                    .when(active, |el| {
+                        el.child(icon("Tick02Icon", 14., t.c("shell-muted")))
                     })
                     .into_any_element()
             })
@@ -2733,7 +2636,7 @@ impl Workbench {
             rows.push(
                 row()
                     .id(SharedString::from(format!("ab-more-plugin:{}", entry.key)))
-                    .role(Role::Button)
+                    .role(Role::MenuItem)
                     .aria_label(title.clone())
                     .w_full()
                     .h(px(30.))
@@ -2777,6 +2680,9 @@ impl Workbench {
                             )),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when(active, |el| {
+                        el.child(icon("Tick02Icon", 14., t.c("shell-muted")))
+                    })
                     .when_some(badge, |el, b| match b.classic_label() {
                         Some(count_text) => el.child(
                             row()
@@ -2802,6 +2708,8 @@ impl Workbench {
                     .into_any_element(),
             );
         }
+        rows.push(menu_divider(t).into_any_element());
+        rows.push(self.customize_sidebar_item(first, cx));
         rows
     }
 }
@@ -2810,7 +2718,7 @@ struct ActivityBarRenderParams<'a> {
     active_is_empty_chat: bool,
     panel_collapsed: bool,
     total_stats: FolderStats,
-    overview_waiting: usize,
+    signals: ActivityPageSignalsInput,
     signed_in: bool,
     demo_signed_in: bool,
     remote_workspace: bool,
@@ -2819,19 +2727,12 @@ struct ActivityBarRenderParams<'a> {
 }
 
 /// Anchored popup x-offset aligned to the explorer panel or right of the 52 px Activity bar.
-pub(super) fn activity_popup_x(activity_sidebar: bool, for_host_switcher: bool) -> Pixels {
-    if !activity_sidebar {
-        return px(10.0);
-    }
-    if for_host_switcher {
-        px(ACTIVITY_BAR_COLUMN_WIDTH + 9.0)
-    } else {
+pub(super) fn activity_popup_x(activity_sidebar: bool) -> Pixels {
+    if activity_sidebar {
         px(ACTIVITY_BAR_COLUMN_WIDTH + 4.0)
+    } else {
+        px(10.0)
     }
-}
-
-pub(super) fn activity_host_popup_y() -> Pixels {
-    px(TOP_BAR_H + 40.0)
 }
 
 #[cfg(test)]
@@ -2968,6 +2869,7 @@ mod tests {
 
         let input = ActivityPageSignalsInput {
             overview_waiting: 4,
+            overview_unread: 8,
             routine_signal: Some(RoutineActivitySignal::Waiting(7)),
             routine_running_count: 1,
             marketplace_attention: 0,
@@ -2981,6 +2883,16 @@ mod tests {
             Some(ActivityBarBadge::Count {
                 label: "4".into(),
                 blue: false,
+            })
+        );
+        let unread = ActivityPageSignalsInput {
+            overview_unread: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hidden_pages_badge(&[SidebarPage::Overview], &unread),
+            Some(ActivityBarBadge::Dot {
+                tone: ActivityBadgeTone::Blue
             })
         );
         // Usage never displays a corner badge.

@@ -4,6 +4,7 @@ mod channels;
 pub(crate) mod external;
 pub(crate) mod groups;
 pub(crate) mod space;
+mod terminal;
 
 use std::{
     cmp::Ordering,
@@ -3252,6 +3253,7 @@ pub(crate) struct State {
     pub(crate) inspect_work_session_id: Option<String>,
     pub(crate) history_session_id: Option<String>,
     pub(crate) history_read_only: bool,
+    terminal: terminal::BotTerminal,
     pub(crate) history_status: Option<String>,
     pub(crate) history_entries: Vec<LiveTranscriptEntry>,
     pub(crate) grant_drafts: HashMap<String, GrantDraft>,
@@ -3599,6 +3601,7 @@ impl State {
 
     pub(crate) fn clear_history_view(&mut self) {
         self.history_pending = None;
+        self.terminal = Default::default();
         self.history_session_id = None;
         self.history_read_only = false;
         self.history_status = None;
@@ -5461,6 +5464,13 @@ impl Workbench {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn refresh_live_bot_avatar_packs(&mut self, cx: &mut Context<Self>) {
+        // Supersede any listing sent before the host confirmed the install.
+        self.live_bots.packs_pending = None;
+        self.live_bots.avatar_packs_loaded = false;
+        self.ensure_live_bot_avatar_packs(cx);
     }
 
     pub(crate) fn ensure_live_bot_avatar_packs(&mut self, cx: &mut Context<Self>) {

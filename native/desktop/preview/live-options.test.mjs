@@ -73,7 +73,12 @@ export async function verifyLiveOptions(LiveClient) {
           return [{ name: 'project', path: project, missing: false }]
         case 'agents.list':
         case 'agents.check':
-          return [status, { ...status, id: 'claude-code', name: 'Claude Code' }]
+          return [
+            status,
+            { ...status, id: 'claude-code', name: 'Claude Code' },
+            { ...status, id: 'kimi', name: 'Kimi' },
+            { ...status, id: 'deepseek', name: 'DeepSeek' },
+          ]
         case 'agents.readOptions':
           return
         case 'agents.options':
@@ -85,7 +90,20 @@ export async function verifyLiveOptions(LiveClient) {
               noSpeeds: ['unknown'],
               levels: { two: select('level', 'thought_level', 'medium', ['medium', 'max']) },
               noLevels: ['unknown'],
-              remembered: { 'fast-mode': true },
+              remembered: { 'fast-mode': true, level: 'max' },
+              rememberedEfforts: { one: 'high', two: 'unsupported' },
+            },
+            {
+              agentId: 'deepseek',
+              config: [model, select('agent_preset', 'other', 'standard', ['standard', 'custom'])],
+              levels: {},
+              remembered: {},
+            },
+            {
+              agentId: 'kimi',
+              config: [select('mode', 'mode', 'yolo', ['auto', 'yolo'])],
+              levels: {},
+              remembered: {},
             },
             {
               agentId: 'claude-code',
@@ -201,6 +219,22 @@ export async function verifyLiveOptions(LiveClient) {
   assert.equal((await options({ ...setModel, epoch: 8 })).error, 'session_not_started')
   assert.deepEqual(writes, [])
 
+  // Gateway labels are carried separately so the desktop can hide or reorder them.
+  publish([
+    {
+      ...model,
+      choices: [
+        { value: 'one', modelId: 'codex/one', name: 'One · ChatGPT', description: 'via relay' },
+        { value: 'two', modelId: 'anthropic/two', name: 'Two · Anthropic' },
+        { value: 'three', name: 'Three', description: 'via https://private-host-value.invalid' },
+      ],
+    },
+  ])
+  const gateway = (await options(list)).data.groups[0].choices
+  assert.deepEqual(gateway[0].origin, { source: 'Relay', upstream: 'ChatGPT' })
+  assert.equal(gateway[0].name, 'One')
+  assert.deepEqual(gateway[1].origin, { source: 'Relay', upstream: 'Anthropic' })
+
   // A buffered patch changes the choice at the old index before the next frame.
   publish([{ ...model, choices: model.choices.slice(1) }, mode, effort])
   assert.equal((await options(setModel)).error, 'conflict')
@@ -284,6 +318,11 @@ export async function verifyLiveOptions(LiveClient) {
   assert.equal((await options(unconfirmed)).error, 'conflict')
   assert.equal((await options(unconfirmed)).error, 'conflict')
   assert.equal(writes.length, 8)
+  publish([{ ...model, locked: true, lockedReason: hidden }], 'ready')
+  const fixed = (await options(list)).data
+  assert.equal(fixed.groups[0].disabled, true)
+  assert.equal(fixed.groups[0].locked, true)
+  assert.equal((await options(pick(fixed, 'model', 1))).error, 'operation_restricted')
   publish([model, ultra], 'running')
   const locked = (await options(list)).data
   assert.equal(locked.groups[1].toggle, true)
@@ -342,6 +381,19 @@ export async function verifyLiveOptions(LiveClient) {
   const draft = { action: 'draft', model: 'two' }
   assert.ok((await options(draft, 0)).error)
   await client.loadAgents()
+  await send({ ...check, id: 5, token: 42, agent: 'deepseek' })
+  const presets = (await options(draft, 5)).data
+  assert.equal(presets.groups[0].kind, 'preset')
+  const newPreset = await options(
+    { ...draft, action: 'setDraft', kind: 'preset', index: 1, revision: presets.revision },
+    5,
+  )
+  assert.equal(newPreset.data.groups[0].choices[1].selected, true)
+  const kimi = await send({ ...check, id: 6, token: 43, agent: 'kimi' })
+  assert.deepEqual(kimi.find((f) => f.op === 'agent')?.agent.modes, [
+    { id: 'auto', name: 'AUTO', look: 'full', fullAccess: true },
+    { id: 'yolo', name: 'YOLO', look: 'auto' },
+  ])
   await send(check)
   await send({
     op: 'service',
@@ -350,6 +402,9 @@ export async function verifyLiveOptions(LiveClient) {
     data: { action: 'prepare', agentId: 'codex', projectPath: project },
   })
   const levels = (await options(draft, 2)).data
+  assert.equal(levels.groups[0].choices[0].selected, true)
+  const firstModel = (await options({ ...draft, model: 'one' }, 2)).data
+  assert.equal(firstModel.groups[0].choices[1].selected, true)
   assert.deepEqual(
     levels.groups[0].choices.map((c) => c.name),
     ['MEDIUM', 'MAX'],

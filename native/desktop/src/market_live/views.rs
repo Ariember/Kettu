@@ -5,6 +5,7 @@
 //! confirmation cards over the typed `views.*` market service protocol.
 
 mod blocks;
+mod compose;
 mod form;
 pub(crate) mod frame_window;
 pub(crate) mod model;
@@ -306,6 +307,7 @@ pub(crate) struct State {
 
     confirming_action: Option<ConfirmingAction>,
     ui_view_prompt: Option<PendingUiViewPrompt>,
+    compose: compose::ComposeState,
     project_add_queue: VecDeque<WireProjectAddAsk>,
     project_add_error: Option<String>,
 
@@ -484,6 +486,7 @@ impl State {
         self.active_frame = None;
         self.confirming_action = None;
         self.ui_view_prompt = None;
+        self.compose = Default::default();
         self.project_add_queue.clear();
         self.project_add_error = None;
         self.quiet_coalesce_task = None;
@@ -2696,6 +2699,9 @@ impl Workbench {
                 title,
                 request,
             } => match request {
+                PluginUiRequest::Compose(request) => {
+                    self.open_plugin_compose(title, request, window, cx);
+                }
                 PluginUiRequest::Toast { text, .. } => {
                     self.notice(text, cx);
                 }
@@ -4434,6 +4440,9 @@ impl Workbench {
     }
 
     pub(crate) fn render_ui_view_prompt_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if let Some(prompt) = self.compose_prompt_banner(cx) {
+            return Some(prompt);
+        }
         let prompt = self.live_market.views.ui_view_prompt.as_ref()?.clone();
         let t = self.theme;
         let msg = if t.zh {
@@ -4610,6 +4619,7 @@ impl Workbench {
     pub(crate) fn has_market_view_prompt(&self) -> bool {
         let views = &self.live_market.views;
         !views.project_add_queue.is_empty()
+            || self.has_compose_prompt()
             || views.ui_view_prompt.is_some()
             || views.confirming_action.is_some()
     }
@@ -4618,6 +4628,9 @@ impl Workbench {
         if let Some(ask) = self.live_market.views.project_add_queue.front() {
             self.answer_project_add(ask.request_id.clone(), false, cx);
         } else if self.live_market.views.confirming_action.take().is_some() {
+            cx.notify();
+        } else if self.has_compose_prompt() {
+            self.live_market.views.compose = Default::default();
             cx.notify();
         } else {
             self.live_market.views.ui_view_prompt = None;

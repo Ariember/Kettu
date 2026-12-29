@@ -1,5 +1,6 @@
 // What the session tools are given and what they answer.
 
+import type { AgentInboxArtifact, AgentInboxFact, AgentInboxLink } from '@shared/agent-inbox'
 import type {
   AgentOptions,
   AgentStatus,
@@ -21,6 +22,7 @@ import type {
 import type { Platform } from '@shared/platform'
 import type { PermissionScope } from '@shared/routines'
 import type { AutoArchiveSettings } from '@shared/session-auto-archive'
+import type { SessionGoal } from '@shared/session-goal'
 import type { StartedSessionLimits } from '@shared/started-sessions'
 import type { AgentId, FromSession, SessionStatus } from '@shared/thread'
 import type { HistoryPage } from '../carried-context'
@@ -61,6 +63,8 @@ export interface ToolSession {
   waitingRequests?: number
   /** Active background work snapshot when detailed `RunningWork` entries are unavailable. */
   stillRunning?: StillRunning | null
+  /** Active or paused native harness goal (e.g. Kimi Code), when present. */
+  goal?: SessionGoal | null
   /** 会话失败或工作树被删除时的具体错误原因。 */
   error?: string | null
   /** 会话关联的工作树及分支已被删除，无法继续在原工作树执行。 */
@@ -72,6 +76,8 @@ export interface ToolSession {
   updatedAt: number
   createdAt: number
   parentId: string | null
+  /** The session it is a side chat of, whose tools it lists; a side chat is in no list itself. */
+  sideOf?: string
   startedBy: string | null
   /** Off the sidebar, its own archive or a parent's. */
   archived: boolean
@@ -124,6 +130,8 @@ export interface BotDispatchBridgeResult {
 export interface SessionToolsDeps {
   /** The session, or null for one Kettu does not list: a subagent, prepared or unknown. */
   info(sessionId: string): ToolSession | null
+  /** Whether it may change nothing: a side chat that only looks, or a subagent of one. */
+  looksOnly?(sessionId: string): boolean
   /** The project's top-level sessions and their sub-sessions, newest first. */
   list(projectPath: string): ToolSession[]
   /** Ordinary sessions of every local project, for list_sessions across projects. */
@@ -136,11 +144,35 @@ export interface SessionToolsDeps {
    * Sets the session's title; when `ownSession` is true (caller renaming itself), updates
    * `customTitle` directly, whereas for another session a user's title still wins.
    */
-  rename(sessionId: string, title: string, options?: { ownSession?: boolean }): void
+  rename(
+    sessionId: string,
+    title: string,
+    options?: { ownSession?: boolean },
+  ): boolean | void | Promise<boolean | void>
+  /** Notifies host-side Bot request tracking after a paired-host session rename succeeds. */
+  onRemoteRenamed?(hostId: string, sessionId: string, title: string): Promise<void>
   /** What ending the session and its sub-sessions would stop, for the ones with any. */
   work(sessionId: string): RunningWork[]
   /** Archives the caller once its running turn ends, unless that turn left work running. */
-  archiveAfterTurn(sessionId: string, agentName: string): void
+  archiveAfterTurn(sessionId: string, agentName: string, options?: { inboxItemId?: string }): void
+  /** Writes the user-facing Inbox summary required before a top-level user session self-archives. */
+  postAutoArchiveSummary?(
+    sessionId: string,
+    summary: {
+      title: string
+      context: string
+      notDone?: string
+      facts?: AgentInboxFact[]
+      artifacts?: AgentInboxArtifact[]
+      link?: AgentInboxLink
+      suggestions?: string[]
+    },
+  ): Promise<{ id: string }>
+  /** Resolves artifact metadata for output references in `archive_session` summaries. */
+  resolveArtifactInfo?(
+    projectPath: string,
+    artifactId: string,
+  ): Promise<{ title: string; kind?: string; version?: number } | null>
   /** Archives a session, not working, at once; its waiting reports go too. */
   archiveNow(sessionId: string, agentName: string): Promise<void>
   /** User auto-archive preferences from Settings › Conversation. */
@@ -234,6 +266,12 @@ export interface SessionToolsDeps {
   }): Promise<RemoteStops>
   /** Releases a `beginStop` guard if `stop_session` fails before stopping the target. */
   cancelStop?(stopId: string): void
+  /** Reconciles matching unfinished remote Bot work when a remote stop/archive confirms not_found. */
+  reconcileMissingRemoteWork?(
+    hostId: string,
+    sessionId: string,
+    options?: { callerBotId?: string | null; archive?: boolean },
+  ): Promise<{ reconciled: number; requestIds: string[]; archived: boolean }>
   /**
    * Removes already-queued completion reports from `stoppedSessionIds` waiting in
    * `targetSessionId`'s inter-session channel or composer queue.
@@ -309,6 +347,26 @@ export interface SessionToolsDeps {
   /** The level work in `botId`'s own folder was given; null for any other session. */
   botFolderWorkLevel?(sessionId: string, botId: string): BotGrantLevel | null
   /**
+   * Whether `callerSessionId` is an owner-direct Bot chat holding an existing `full` grant for
+   * the Bot work order at `(targetHostId, sessionId)`, allowing in-place permission elevation.
+   */
+  botCanElevateWork?(
+    callerSessionId: string,
+    targetHostId: string | null,
+    sessionId: string,
+  ): boolean
+  /**
+   * Elevates an in-flight Bot work order's recorded permission ceiling in place after
+   * `switch_session_agent` switches its session mode under an existing `full` grant.
+   */
+  elevateBotWorkPermission?(params: {
+    callerSessionId: string
+    targetHostId: string | null
+    sessionId: string
+    agentId: AgentId
+    mode: string
+  }): Promise<boolean> | boolean
+  /**
    * The level a Bot's session reaches the user's own sessions in a project at, from the Bot's
    * grants and where the caller's work came from; null when no grant covers the project.
    */
@@ -355,6 +413,14 @@ export interface SessionToolsDeps {
     text: string,
     now?: boolean,
   ): Promise<ToolDelivery | null>
+  /** Sends a follow-up to a remote Bot session started via cross-host `handoff_to_bot`. */
+  remoteHandoffFollowUp?(
+    callerSessionId: string,
+    hostId: string,
+    targetSessionId: string,
+    text: string,
+    now?: boolean,
+  ): Promise<ToolDelivery | null>
   /**
    * 显式重新武装处于终态或已归档的 Bot 工作任务，供 `send_message` 返工使用；
    * 返回幂等回滚句柄，供后续消息投递失败时恢复任务原状态。
@@ -383,6 +449,12 @@ export interface SessionToolsDeps {
   ): void
   /** Whether the session's agent has `handoff_to_bot` now. */
   canHandOff?(sessionId: string): boolean
+  /**
+   * Originating session ID of the workflow task that owns `sessionId` as a step session (on
+   * `hostId` when remote, or locally when null/omitted); null when not a workflow step or the task
+   * was not started from a session.
+   */
+  workflowStepInitiator?(sessionId: string, hostId?: string | null): string | null
   /** Lists authorized computers, projects, and extra folders for a Bot main session. */
   botTargets?(botId: string, sessionId: string): Promise<BotHostTarget[]>
   /** Routes `start_session` from a Bot main conversation through Bot quotas, queue, and ledger. */

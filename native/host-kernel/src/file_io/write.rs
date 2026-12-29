@@ -18,9 +18,9 @@ use super::read::{
     ensure_regular_file, file_stamp_sync, matches_version_sync, open_resolved_file, sha256_hex,
 };
 use super::{
-    FileIoError, FileIoResult, NativeWriteTextResult, PlatformKind, canonicalize_strip,
-    editable_relative, folder_of, lock_key, make_folders_with_tracking, name_of, real_folder,
-    remove_empty_folders, resolve_confined, within_paths,
+    FileIoError, FileIoResult, NativeFileStamp, NativeWriteTextResult, PlatformKind,
+    canonicalize_strip, editable_relative, folder_of, lock_key, make_folders_with_tracking,
+    name_of, real_folder, remove_empty_folders, resolve_confined, within_paths,
 };
 use crate::host_paths::join_path;
 
@@ -567,7 +567,7 @@ fn unique_put_temp_path(parent: &str, is_windows: bool) -> String {
     )
 }
 
-fn put_file_with<F>(
+fn put_file_with<F, T>(
     parent: &str,
     name: &str,
     relative: &str,
@@ -575,9 +575,9 @@ fn put_file_with<F>(
     platform: PlatformKind,
     make: F,
     expected: Option<(&str, f64, f64)>,
-) -> FileIoResult<()>
+) -> FileIoResult<T>
 where
-    F: Fn(&Path) -> io::Result<()>,
+    F: Fn(&Path) -> io::Result<T>,
 {
     let is_windows = platform.is_windows();
     let target = join_path(parent, name, is_windows);
@@ -585,7 +585,7 @@ where
 
     if expected.is_none() {
         match make(target_path) {
-            Ok(()) => return Ok(()),
+            Ok(written) => return Ok(written),
             // Windows CREATE_NEW can report access denied for an existing directory.
             // Only classify that case as a collision after verifying the entry itself.
             Err(err)
@@ -625,25 +625,23 @@ where
 
     check_expected()?;
 
-    let mut temp_path = PathBuf::new();
-    let mut created = false;
+    let mut created = None;
     for _ in 0..8 {
         let candidate = PathBuf::from(unique_put_temp_path(parent, is_windows));
         match make(&candidate) {
-            Ok(()) => {
-                temp_path = candidate;
-                created = true;
+            Ok(written) => {
+                created = Some((candidate, written));
                 break;
             }
             Err(err) if is_taken_io(&err) => continue,
             Err(err) => return Err(FileIoError::from_os("open", &err)),
         }
     }
-    if !created {
+    let Some((temp_path, written)) = created else {
         return Err(FileIoError::internal(
             "could not allocate unique temporary file",
         ));
-    }
+    };
 
     let result = (|| -> FileIoResult<()> {
         check_expected()?;
@@ -652,7 +650,7 @@ where
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
-    result
+    result.map(|()| written)
 }
 
 pub(super) fn save_bytes_sync(
@@ -662,7 +660,7 @@ pub(super) fn save_bytes_sync(
     bytes: &[u8],
     replace: bool,
     expected_stamp: Option<(f64, f64)>,
-) -> FileIoResult<()> {
+) -> FileIoResult<NativeFileStamp> {
     let relative = editable_relative(relative_path, platform)?;
     let (parent, created) = make_folders_with_tracking(root, folder_of(&relative), platform)?;
     let expected = expected_stamp.map(|(mtime, size)| (root, mtime, size));
@@ -672,7 +670,17 @@ pub(super) fn save_bytes_sync(
         &relative,
         replace,
         platform,
-        |at| write_new_bytes(at, bytes),
+        |at| {
+            write_new_bytes(at, bytes)?;
+            // Record the file we wrote, before a replacement becomes visible to outside editors.
+            let info = stat_path(at).inspect_err(|_| {
+                let _ = fs::remove_file(at);
+            })?;
+            Ok(NativeFileStamp {
+                mtime: info.mtime_ms,
+                size: info.size as f64,
+            })
+        },
         expected,
     );
     if res.is_err() {

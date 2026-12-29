@@ -5,6 +5,8 @@
 // every child process, active notification, and global shortcut registration on close().
 
 import type { HostToMain } from '@shared/host-control'
+import type { NotificationSoundPreset } from '@shared/notification-sounds'
+import { pluginNoticeShown } from '@shared/plugin-notice-choices'
 import {
   withoutDesktop,
   type PluginSystemAnswer,
@@ -43,6 +45,9 @@ export interface LivePluginSystemSettings {
 
 export interface LivePluginSystemOptions extends Omit<LivePluginSystemOsOptions, 'signal'> {
   supports?: { notify?(): boolean; shortcuts?(): boolean }
+  noticeSupport?: (check: () => boolean) => void
+  noticeBackground?: () => Promise<boolean>
+  noticeTone?: (preset: NotificationSoundPreset) => void
   notify?: (
     words: { title: string; body: string; plugin: string },
     done: { clicked(): void; closed(): void },
@@ -54,6 +59,9 @@ export interface LivePluginSystemOptions extends Omit<LivePluginSystemOsOptions,
 }
 
 type DesktopRequest =
+  | { op: 'noticeSupport'; enabled: boolean }
+  | { op: 'noticeBackground' }
+  | { op: 'noticeTone'; preset: NotificationSoundPreset }
   | { op: 'register'; accelerator: string }
   | { op: 'notify'; title: string; body: string }
   | { op: 'release' }
@@ -63,6 +71,11 @@ type DesktopEmitter = (request: DesktopRequest & { key: number }) => void
 // on the wire and are never reused for replacements or timed-out registrations.
 export class PluginDesktopBridge {
   private emit?: DesktopEmitter
+  private supported?: () => boolean
+  announceSupport(): void {
+    if (this.supported)
+      this.emit?.({ op: 'noticeSupport', key: ++this.seq, enabled: this.supported() })
+  }
   private seq = 0
   private readonly pending = new Map<number, (ok: boolean) => void>()
   private readonly keys = new Map<string, number>()
@@ -89,12 +102,16 @@ export class PluginDesktopBridge {
 
   private request(
     key: number,
-    request: Exclude<DesktopRequest, { op: 'release' }>,
-    callback: (clicked: boolean) => void,
+    request: Extract<DesktopRequest, { op: 'notify' | 'register' | 'noticeBackground' }>,
+    callback?: (clicked: boolean) => void,
   ): Promise<boolean> {
     const emit = this.emit
-    if (!emit || this.callbacks.size >= 256) return Promise.resolve(false)
-    this.callbacks.set(key, { op: request.op, callback })
+    if (!emit || this.callbacks.size >= 256 || this.pending.size >= 256)
+      return Promise.resolve(false)
+    if (request.op !== 'noticeBackground') {
+      if (!callback) return Promise.resolve(false)
+      this.callbacks.set(key, { op: request.op, callback })
+    }
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => finish(false), 5000)
       timer.unref()
@@ -150,8 +167,17 @@ export class PluginDesktopBridge {
   }
 
   options(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): LivePluginSystemOptions {
-    if (platform !== 'linux' && platform !== 'darwin') return {}
+    const preferences: LivePluginSystemOptions = {
+      noticeSupport: (check) => {
+        this.supported = check
+      },
+      noticeBackground: () => this.request(++this.seq, { op: 'noticeBackground' }),
+      noticeTone: (preset) => this.emit?.({ op: 'noticeTone', key: ++this.seq, preset }),
+    }
+    // Windows still uses the OS worker for both notifications and shortcut registration.
+    if (platform !== 'linux' && platform !== 'darwin') return preferences
     return {
+      ...preferences,
       registry: this.registry,
       supports: {
         shortcuts: () =>
@@ -253,18 +279,33 @@ export class LivePluginSystem {
     const supportsNotify = options.supports?.notify ?? this.os.supports.notify
     const supportsShortcuts = options.supports?.shortcuts ?? this.os.supports.shortcuts
 
+    options.noticeSupport?.(() => !this.closed && supportsNotify())
     this.system = new PluginSystem({
       platform: this.platform,
       supports: {
         notify: () => !this.closed && supportsNotify(),
         shortcuts: () => !this.closed && supportsShortcuts(),
       },
-      notify: (words, done) => {
+      notify: async (words, done) => {
         if (this.closed) return null
         const current = this.settings.snapshot()
-        if (!current.notifications.plugins) return null
-        this.settings.notifications?.handle({ type: 'host:sound', scenario: 'turnEnded' })
-        return notifyImpl(words, done)
+        const kind = words.kind
+        if (!pluginNoticeShown(current, kind, false)) return null
+        // Only a background-only kind needs a round trip to the native window. A missing
+        // or timed-out reply must never let a foreground notification through.
+        const background =
+          kind !== null && current.notifications.pluginKinds[kind]?.when === 'background'
+            ? (await options.noticeBackground?.()) === true
+            : false
+        const choice = pluginNoticeShown(this.settings.snapshot(), kind, !background)
+        if (!choice || this.closed) return null
+        const shown = await notifyImpl(words, done)
+        if (shown && !this.closed) {
+          if (choice.sound === undefined)
+            this.settings.notifications?.handle({ type: 'host:sound', scenario: 'turnEnded' })
+          else if (choice.sound !== 'none') options.noticeTone?.(choice.sound)
+        }
+        return shown
       },
       openUrl: options.openUrl ?? this.os.openUrl,
       openFile: options.openFile ?? this.os.openFile,

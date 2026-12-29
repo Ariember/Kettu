@@ -2448,6 +2448,7 @@ impl Workbench {
                             turn_usage_open,
                             turn_subscription,
                             self.settings.usage_token_unit,
+                            self.settings.usage_turn_display,
                             t,
                             cx,
                         )

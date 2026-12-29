@@ -200,6 +200,8 @@ pub(crate) struct TokenParts {
     #[serde(default)]
     pub(crate) requests: u64,
     #[serde(default)]
+    pub(crate) unknown_requests: u64,
+    #[serde(default)]
     pub(crate) turns: u64,
     #[serde(default)]
     pub(crate) cost: Option<f64>,
@@ -221,6 +223,7 @@ impl TokenParts {
         self.cache_read += other.cache_read;
         self.cache_write += other.cache_write;
         self.requests = self.requests.saturating_add(other.requests);
+        self.unknown_requests = self.unknown_requests.saturating_add(other.unknown_requests);
         self.turns = self.turns.saturating_add(other.turns);
         self.unpriced_tokens += other.unpriced_tokens;
         self.cache_saved += other.cache_saved;
@@ -468,6 +471,10 @@ pub(crate) struct ExternalQuotaSource {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExternalQuotaCard {
+    #[serde(default)]
+    pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) skip_in_ring: bool,
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) brand: Option<String>,
@@ -510,6 +517,32 @@ pub(crate) struct ExternalQuotas {
     pub(crate) hidden_merged_count: usize,
     #[serde(default)]
     pub(crate) total_merged_count: usize,
+}
+
+impl ExternalQuotaGroup {
+    pub(crate) fn plan_cards(&self, ring_only: bool) -> impl Iterator<Item = PlanCard> + '_ {
+        self.cards
+            .iter()
+            .filter(move |card| {
+                !self.hidden_because_all_merged
+                    && self.source.state != "disabled"
+                    && (!ring_only || !card.skip_in_ring)
+                    && (!card.limits.is_empty() || !card.balances.is_empty())
+            })
+            .map(|card| {
+                let brand = card.brand.as_deref().unwrap_or("custom");
+                PlanCard {
+                    id: format!("external:{}:{}", self.source.source_key, card.key),
+                    agent_id: brand.to_owned(),
+                    harness_id: brand.to_owned(),
+                    agent_name: Some(card.title.clone()),
+                    name: card.title.clone(),
+                    tier: card.tier.clone(),
+                    limits: card.limits.clone(),
+                    balances: card.balances.clone(),
+                }
+            })
+    }
 }
 
 impl PlanCard {
@@ -699,6 +732,7 @@ pub(crate) struct State {
     pub(crate) card_order: Vec<String>,
     pub(crate) collapsed_external_sources: BTreeSet<String>,
     pub(crate) ring_external_sources: BTreeSet<String>,
+    pub(crate) plan_first_focus: Option<gpui::FocusHandle>,
     pub(crate) prefs_in_flight: Option<(u32, usize)>,
     pub(crate) limits_in_flight: Option<(u32, usize)>,
     pub(crate) external_in_flight: Option<(u32, usize)>,
@@ -1254,6 +1288,9 @@ pub(crate) fn compute_figures(days: &[DayAggregate], from: i64, to: i64) -> Figu
         }
         days_in_range += 1;
         if day.total_tokens <= 0.0 {
+            parts.unknown_requests = parts
+                .unknown_requests
+                .saturating_add(day.parts.unknown_requests);
             continue;
         }
         active_days += 1;
@@ -2993,6 +3030,22 @@ mod tests {
         assert_eq!(calendar_month_days(2025, 2).1, 28);
         assert_eq!(shift_year_month(2025, 1, -1), (2024, 12));
         assert_eq!(shift_year_month(2025, 12, 1), (2026, 1));
+    }
+
+    #[test]
+    fn unknown_requests_survive_without_counting_as_tokens_or_activity() {
+        let days = [DayAggregate {
+            day_ms: 1,
+            total_tokens: 0.0,
+            parts: serde_json::from_value(serde_json::json!({"unknownRequests":2})).unwrap(),
+            by_agent: BTreeMap::new(),
+        }];
+        let figures = compute_figures(&days, 0, 2);
+        assert_eq!(figures.parts.unknown_requests, 2);
+        assert_eq!(figures.parts.requests, 0);
+        assert_eq!(figures.active_days, 0);
+        assert_eq!(figures.total_tokens, 0.0);
+        assert_eq!(figures.parts.cost, None);
     }
 
     #[test]

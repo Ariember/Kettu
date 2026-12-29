@@ -328,6 +328,26 @@ fn safety(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         ))
         .child(setting_row(
             t,
+            "auto-close-tabs",
+            this.settings.row_state(),
+            false,
+            t.setting("browser.externalSafety.autoCloseTabs.name"),
+            Some(t.setting("browser.externalSafety.autoCloseTabs.description")),
+            switch_btn(
+                t,
+                "sw-browser-auto-close-tabs",
+                prefs.auto_close_tabs,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.browser.auto_close_tabs = !this.settings.browser.auto_close_tabs;
+                    this.sync_live_settings(cx);
+                    cx.notify();
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
             "idle-detach",
             this.settings.row_state(),
             false,

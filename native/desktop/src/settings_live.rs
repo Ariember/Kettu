@@ -5,8 +5,8 @@ use crate::{
     settings::{
         CODE_SIZE_MAX, CODE_SIZE_MIN, ColorMode, DEFAULT_CODE_SIZE, DEFAULT_TEXT_SIZE,
         DEFAULT_UI_SIZE, EffortStyle, IdleReleaseMode, LanguagePref, LightModelPref, SHORTCUT_DEFS,
-        Settings, TEXT_SIZE_MAX, TEXT_SIZE_MIN, ThinkingModelPref, TokenUnit, UI_SIZE_MAX,
-        UI_SIZE_MIN,
+        Settings, TEXT_SIZE_MAX, TEXT_SIZE_MIN, ThinkingModelPref, TokenUnit, TurnUsageDisplay,
+        UI_SIZE_MAX, UI_SIZE_MIN,
     },
 };
 use gpui::{Context, Window};
@@ -124,6 +124,7 @@ pub(super) struct General {
     session_title_constraints: String,
     #[serde(default)]
     thinking_translation_model: Option<WireThinkingModel>,
+    tool_loop_abort_cap: Option<u8>,
     continue_after_limit: bool,
     #[serde(default)]
     auto_switch_account_on_limit: bool,
@@ -256,6 +257,8 @@ struct IdleSessions {
     limit: Option<u8>,
     #[serde(default)]
     compact: bool,
+    #[serde(flatten)]
+    compact_policy: IdleCompactPolicy,
 }
 
 fn default_out_of_view() -> u16 {
@@ -330,6 +333,12 @@ struct Appearance {
     effort_style: String,
     #[serde(default)]
     effort_translated: bool,
+    #[serde(default)]
+    model_line: crate::settings::ModelLine,
+    #[serde(default = "default_true")]
+    new_session_glow: bool,
+    #[serde(default)]
+    power_saving: bool,
     reduce_motion: String,
     #[serde(default)]
     background_motion: bool,
@@ -393,6 +402,8 @@ struct Notifications {
     sound_timing: String,
     #[serde(default)]
     sounds: crate::settings::sounds::Sounds,
+    #[serde(default)]
+    toast_duration: crate::settings::sounds::ToastDuration,
     badge: bool,
     #[serde(default = "default_true")]
     island: bool,
@@ -407,6 +418,8 @@ struct Shortcuts {
     capture_area: String,
     #[serde(default)]
     capture_area_global: bool,
+    #[serde(default)]
+    stop_session: String,
     overrides: BTreeMap<String, String>,
 }
 
@@ -455,6 +468,8 @@ struct Usage {
     sidebar: String,
     limits: String,
     token_unit: String,
+    #[serde(default)]
+    turn_display: String,
     indicators: Vec<String>,
 }
 
@@ -490,6 +505,8 @@ pub(super) struct Snapshot {
     #[serde(default, rename = "terminalDock")]
     pub(super) terminal_dock: Option<Value>,
     pub(super) general: General,
+    #[serde(flatten)]
+    agent_rules: updates::AgentRules,
     #[serde(rename = "idleSessions", default)]
     idle_sessions: IdleSessions,
     #[serde(rename = "startedSessions", default)]
@@ -527,7 +544,7 @@ impl Snapshot {
         s.use_last_agent = g.default_agent_unset.as_deref() == Some("last");
         s.last_used_agent = g.last_used_agent.clone();
         s.send_with_enter = g.send_key == "enter";
-        s.queue_while_running = g.running_send == "queue";
+        s.set_running_send(&g.running_send);
         s.restore_last_session = g.restore_last_session;
         s.launch_at_login = g.open_at_login;
         s.keep_in_tray = g.background;
@@ -559,6 +576,8 @@ impl Snapshot {
             },
             _ => ThinkingModelPref::Follow,
         };
+        self.agent_rules
+            .install(s, g.tool_loop_abort_cap, self.idle_sessions.compact_policy);
         s.plan_limit_fallback = g.continue_after_limit;
         s.pi_permission_modes = self.pi_permission_modes;
         s.auto_switch_account_on_limit = g.auto_switch_account_on_limit;
@@ -616,6 +635,9 @@ impl Snapshot {
         s.fonts.clone_from(&a.fonts);
         s.effort_ambient_glow = a.effort_glow;
         s.effort_translated = a.effort_translated;
+        s.model_line.clone_from(&a.model_line);
+        s.new_session_glow = a.new_session_glow;
+        s.power_saving = a.power_saving;
         s.always_reduce_motion = a.reduce_motion == "always";
         s.background_motion = a.background_motion;
         s.effort_style = match a.effort_style.as_str() {
@@ -670,10 +692,12 @@ impl Snapshot {
         s.notify_sound = n.sound;
         s.notify_sound_always = n.sound_timing == "always";
         s.notify_sounds = n.sounds;
+        s.toast_duration = n.toast_duration;
         s.dock_badge = n.badge;
         s.notification_island = n.island;
         s.shortcuts.set_global_toggle(&self.shortcuts.toggle_window);
         s.shortcuts.set_capture_area(&self.shortcuts.capture_area);
+        s.shortcuts.set_stop_session(&self.shortcuts.stop_session);
         s.shortcuts
             .set_capture_area_global(self.shortcuts.capture_area_global);
         for (binding, def) in s.shortcuts.bindings.iter_mut().zip(SHORTCUT_DEFS) {
@@ -713,6 +737,11 @@ impl Snapshot {
         } else {
             TokenUnit::Compact
         };
+        s.usage_turn_display = match self.usage.turn_display.as_str() {
+            "tokens" => TurnUsageDisplay::Tokens,
+            "both" => TurnUsageDisplay::Both,
+            _ => TurnUsageDisplay::Cost,
+        };
         for (i, name) in INDICATORS.iter().enumerate() {
             s.usage_composer_pills[i] = self.usage.indicators.iter().any(|v| v == name);
         }
@@ -742,7 +771,7 @@ fn capture_general(s: &Settings) -> Value {
         "defaultAgentUnset": if s.use_last_agent { "last" } else { "ask" },
         "lastUsedAgent": s.last_used_agent,
         "sendKey": if s.send_with_enter { "enter" } else { "mod-enter" },
-        "runningSend": if s.queue_while_running { "queue" } else { "steer" },
+        "runningSend": s.running_send(),
         "restoreLastSession": s.restore_last_session,
         "openAtLogin": s.launch_at_login,
         "background": s.keep_in_tray,
@@ -847,6 +876,9 @@ fn capture_appearance(s: &Settings) -> Value {
         }),
     );
     map.insert("backgroundMotion".into(), json!(s.background_motion));
+    map.insert("powerSaving".into(), json!(s.power_saving));
+    map.insert("newSessionGlow".into(), json!(s.new_session_glow));
+    map.insert("modelLine".into(), json!(s.model_line));
     map.insert("sidebarHover".into(), json!(s.hover_open_sidebar));
     map.insert("sidebarAutoFollow".into(), json!(s.sidebar_auto_follow));
     map.insert(
@@ -904,6 +936,7 @@ fn capture_notifications(s: &Settings) -> Value {
         "sound": s.notify_sound,
         "soundTiming": if s.notify_sound_always { "always" } else { "background" },
         "sounds": s.notify_sounds,
+        "toastDuration": s.toast_duration,
         "badge": s.dock_badge,
         "island": s.notification_island,
     })
@@ -942,6 +975,7 @@ pub(crate) fn capture(s: &Settings) -> Value {
         "toggleWindow": s.shortcuts.global_toggle().unwrap_or_default(),
         "captureArea": s.shortcuts.capture_area().unwrap_or_default(),
         "captureAreaGlobal": s.shortcuts.capture_area_global(),
+        "stopSession": s.shortcuts.stop_session(),
     });
     let git = json!({
         "backgroundFetch": s.git_background_fetch,
@@ -969,6 +1003,11 @@ pub(crate) fn capture(s: &Settings) -> Value {
         "sidebar": SIDEBAR[s.usage_sidebar_mode],
         "limits": if s.usage_show_left { "left" } else { "used" },
         "tokenUnit": if s.usage_token_unit == TokenUnit::Kmb { "kmb" } else { "locale" },
+        "turnDisplay": match s.usage_turn_display {
+            TurnUsageDisplay::Cost => "cost",
+            TurnUsageDisplay::Tokens => "tokens",
+            TurnUsageDisplay::Both => "both",
+        },
         "indicators": indicators,
     });
     let cloud = json!({
@@ -992,6 +1031,7 @@ pub(crate) fn capture(s: &Settings) -> Value {
     root.insert("usage".into(), usage);
     root.insert("cloud".into(), cloud);
     root.insert("remoteDesktop".into(), json!(s.remote_desktop));
+    updates::capture_agent_settings(s, &mut root);
     Value::Object(root)
 }
 
@@ -1255,6 +1295,7 @@ pub(crate) struct State {
     pub(crate) site_visit_requests: crate::links::VisitRequests,
     pub(crate) browser_connection: browser::State,
     pub(crate) hotkeys: hotkeys::State,
+    pub(crate) plugin_notice_support: bool,
     startup_language: Option<bool>,
     welcome_language: Option<LanguagePref>,
     startup_dark: Option<bool>,
@@ -1361,6 +1402,7 @@ impl State {
 
     pub(crate) fn disconnected(&mut self) {
         self.hotkeys.clear_plugins();
+        self.plugin_notice_support = false;
         self.remembering = None;
         self.remembering_project = None;
         self.baseline = None;
@@ -1765,29 +1807,6 @@ impl Workbench {
                     state.set_value(val, window, cx);
                 }
             });
-        }
-        for (inp_opt, val_opt) in [
-            (
-                self.settings.started_working_input.clone(),
-                self.settings.started_working,
-            ),
-            (
-                self.settings.started_reports_input.clone(),
-                self.settings.started_reports,
-            ),
-            (
-                self.settings.started_unarchived_input.clone(),
-                self.settings.started_unarchived,
-            ),
-        ] {
-            if let Some(inp) = inp_opt {
-                let text = val_opt.map(|v| v.to_string()).unwrap_or_default();
-                inp.update(cx, |state, cx| {
-                    if state.value().as_str() != text {
-                        state.set_value(text, window, cx);
-                    }
-                });
-            }
         }
         self.composer
             .set_submit_on_enter(self.settings.send_with_enter, cx);

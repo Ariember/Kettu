@@ -405,10 +405,99 @@ fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -
             cx.notify();
         },
     );
-    fields.child(
+    let fields = fields.child(
         rows.apply(manage, "remote-desktop-row", t, false, desktop)
             .role(Role::Button),
-    )
+    );
+    if !app.remote_desktop_preferences_available() {
+        return fields;
+    }
+    desktop_preferences(app, fields, cx)
+}
+
+fn desktop_preferences(app: &Workbench, fields: Div, cx: &mut Context<Workbench>) -> Div {
+    let t = app.theme;
+    let rows = app.settings.row_state();
+    let prefs = &app.settings.remote_desktop;
+    let quality = match prefs.default_quality.as_str() {
+        "smooth" => "smooth",
+        "crisp" => "crisp",
+        "native" => "native",
+        _ => "auto",
+    };
+    let options = segmented(
+        t,
+        "hosting-desktop-quality",
+        quality,
+        &[
+            ("smooth", t.setting("remote.remoteDesktop.quality.smooth")),
+            ("auto", t.setting("remote.remoteDesktop.quality.auto")),
+            ("crisp", t.setting("remote.remoteDesktop.quality.crisp")),
+            ("native", t.setting("remote.remoteDesktop.quality.native")),
+        ],
+        cx,
+        |app, value, _, cx| {
+            if app.remote_desktop_preferences_available() {
+                app.settings.remote_desktop.default_quality = value.to_owned();
+                app.sync_live_settings(cx);
+                cx.notify();
+            }
+        },
+    );
+    let mut toggle =
+        |id: &'static str,
+         label: &'static str,
+         description: &'static str,
+         checked: bool,
+         set: fn(&mut crate::settings::RemoteDesktopPrefs, bool)| {
+            let control = switch_btn(
+                t,
+                SharedString::from(format!("toggle-{id}")),
+                checked,
+                false,
+                cx,
+                move |app, _, cx| {
+                    if app.remote_desktop_preferences_available() {
+                        set(&mut app.settings.remote_desktop, !checked);
+                        app.sync_live_settings(cx);
+                        cx.notify();
+                    }
+                },
+            )
+            .aria_label(label);
+            setting_row(t, id, rows, false, label, Some(description), control)
+        };
+    fields
+        .child(setting_row(
+            t,
+            "remote-desktop-quality",
+            rows,
+            false,
+            t.setting("remote.remoteDesktop.quality.name"),
+            Some(t.setting("remote.remoteDesktop.quality.description")),
+            options,
+        ))
+        .child(toggle(
+            "remote-desktop-lock",
+            t.setting("remote.remoteDesktop.lock.name"),
+            t.setting("remote.remoteDesktop.lock.description"),
+            prefs.auto_lock_on_disconnect,
+            |prefs, checked| prefs.auto_lock_on_disconnect = checked,
+        ))
+        .child(toggle(
+            "remote-desktop-clipboard",
+            t.setting("remote.remoteDesktop.clipboard.name"),
+            t.setting("remote.remoteDesktop.clipboard.description"),
+            prefs.share_clipboard,
+            |prefs, checked| prefs.share_clipboard = checked,
+        ))
+        .child(toggle(
+            "remote-desktop-modifiers",
+            t.setting("remote.remoteDesktop.modifiers.name"),
+            t.setting("remote.remoteDesktop.modifiers.description"),
+            prefs.smart_modifier_map,
+            |prefs, checked| prefs.smart_modifier_map = checked,
+        ))
 }
 
 pub(super) fn device_type(t: Theme, d: &PairedDevice) -> (&'static str, String) {

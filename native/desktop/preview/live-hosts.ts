@@ -9,6 +9,7 @@ import { groupCodeOf, MAX_GROUP_HOSTS, type PairTranscript } from '@shared/remot
 import {
   hostDisplayName,
   hostOriginalName,
+  isHostOnDemandStandby,
   nextRemoteHostName,
   parseHostPairingState,
   parseSshAddress,
@@ -23,8 +24,19 @@ import {
   type WslPauseReason,
   type WslStartupMode,
 } from '@shared/remote/hosts'
-import { PAIRING_URL, normalizeShortPairingCode, parsePairingLink } from '@shared/remote/pairing'
+import {
+  PAIRING_URL,
+  isPairingAttempt,
+  normalizeShortPairingCode,
+  parsePairingLink,
+} from '@shared/remote/pairing'
 import type { RedeemShortPairingResult } from '@shared/remote/short-pairing'
+import {
+  handleSshHost,
+  projectSshHost,
+  type WireSshHostFields,
+  type WireSshHostReply,
+} from './live-ssh-hosts'
 import type { RemoteEvent, RemoteHostRow, RemoteHub, RemoteIdentityStatus } from './live-remote-hub'
 import type {
   LiveRemoteRelay,
@@ -169,7 +181,7 @@ const REMOTE_DEVICE_ACTIVITY_KEYS = new Set(['action', 'hostId', 'deviceId'])
 const REMOTE_RENAME_DEVICE_KEYS = new Set(['action', 'hostId', 'deviceId', 'name'])
 const REMOTE_REMOVE_DEVICE_KEYS = new Set(['action', 'hostId', 'deviceId', 'confirmed'])
 const REMOTE_PAIR_START_KEYS = new Set(['action', 'hostId'])
-const REMOTE_PAIR_ANSWER_KEYS = new Set(['action', 'hostId', 'codeId', 'add', 'name'])
+const REMOTE_PAIR_ANSWER_KEYS = new Set(['action', 'hostId', 'codeId', 'add', 'name', 'attempt'])
 const REMOTE_PAIR_CLOSE_KEYS = new Set(['action', 'hostId', 'codeId'])
 const REMOTE_PAIR_SHORT_CODE_KEYS = new Set(['action', 'hostId', 'codeId'])
 const FLEET_TOPOLOGY_KEYS = new Set(['action', 'active'])
@@ -207,12 +219,13 @@ const KNOWN_RELAY_REASONS: ReadonlySet<WireRelayDiscoveryReason> = new Set([
 
 export type WireHostState = 'online' | 'connecting' | 'offline' | 'stopped'
 
-export interface WireHost {
+export interface WireHost extends WireSshHostFields {
   id: string
   name: string
   systemName?: string
   platform: string
   online: boolean
+  standby?: boolean
   state: WireHostState
   disconnected?: boolean
   stopReason?: HostStop
@@ -372,7 +385,14 @@ type ParsedRequest =
   | { action: 'remoteRenameDevice'; hostId: string; deviceId: string; name: string }
   | { action: 'remoteRemoveDevice'; hostId: string; deviceId: string }
   | { action: 'remotePairStart'; hostId: string }
-  | { action: 'remotePairAnswer'; hostId: string; codeId: number; add: boolean; name: string }
+  | {
+      action: 'remotePairAnswer'
+      hostId: string
+      codeId: number
+      add: boolean
+      name: string
+      attempt?: string
+    }
   | { action: 'remotePairClose'; hostId: string; codeId?: number }
   | { action: 'remotePairShortCode'; hostId: string; codeId: number }
   | { action: 'fleetTopology'; active: boolean }
@@ -828,6 +848,9 @@ function parseRequest(data: unknown): ParsedRequest {
       return { action: 'remotePairStart', hostId: parseHostIdParam(data.hostId) }
     case 'remotePairAnswer':
       checkAllowedKeys(data, REMOTE_PAIR_ANSWER_KEYS)
+      if (data.attempt !== undefined && !isPairingAttempt(data.attempt)) {
+        throw new PreviewError('invalid_request')
+      }
       if (typeof data.add !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
@@ -841,6 +864,7 @@ function parseRequest(data: unknown): ParsedRequest {
         action: 'remotePairAnswer',
         hostId: parseHostIdParam(data.hostId),
         codeId: requirePositiveInt(data.codeId),
+        ...(data.attempt ? { attempt: data.attempt } : {}),
         add: data.add,
         name: typeof data.name === 'string' ? data.name : '',
       }
@@ -986,6 +1010,7 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
     ...(systemName !== undefined ? { systemName } : {}),
     platform,
     online,
+    ...(isHostOnDemandStandby(detail) && { standby: true }),
     state,
     ...(disconnected ? { disconnected: true } : {}),
     ...(stopReason !== undefined ? { stopReason } : {}),
@@ -993,6 +1018,7 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
     version,
     ...(via !== undefined ? { via } : {}),
     isSsh,
+    ...projectSshHost(detail),
     ...(sshTarget !== undefined ? { sshTarget } : {}),
     ...(wsl !== undefined ? { wsl } : {}),
     ...(wslPaused !== undefined ? { wslPaused } : {}),
@@ -2441,6 +2467,7 @@ export class HostsService {
     data: unknown,
   ): Promise<
     | WireHostsSnapshot
+    | WireSshHostReply
     | HostSettingsView
     | FleetView
     | HostFilesView
@@ -2458,6 +2485,19 @@ export class HostsService {
   > {
     if (this.closed) throw new PreviewError('operation_restricted')
     if (!Number.isSafeInteger(id) || id < 0) throw new PreviewError('invalid_session_id')
+    if (isRecord(data) && (data.action === 'setSshPolicy' || data.action === 'sshRunningWork')) {
+      if (id !== 0) throw new PreviewError('invalid_session_id')
+      const hostId = parseHostIdParam(data.hostId)
+      this.requireShownHostForAdmin(hostId)
+      try {
+        const reply = await handleSshHost(this.hub, this.shownHostIds, hostId, data)
+        if (this.closed || !this.shownHostIds.has(hostId)) throw new PreviewError('session_closed')
+        if (reply.action === 'setSshPolicy' && reply.ok) this.emitIfChanged()
+        return reply
+      } catch (error) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+    }
     if (isRecord(data) && data.action === 'workspacePage') {
       if (id !== 0) throw new PreviewError('invalid_session_id')
       try {
@@ -2651,6 +2691,7 @@ export class HostsService {
             request.codeId,
             request.add,
             request.name,
+            request.attempt,
           )
         case 'remotePairClose':
           this.requireShownHostForAdmin(request.hostId)

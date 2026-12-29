@@ -1,16 +1,22 @@
-use gpui::{Context, Div, FocusHandle, Keystroke, Role, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    Context, Div, Entity, FocusHandle, Focusable, FontWeight, Keystroke, Role, Subscription,
+    Window, div, prelude::*, px,
+};
 
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
 
 use crate::{
     Workbench,
     settings_live::hotkeys::{self, Status},
-    ui::{Theme, col, row},
+    ui::{Theme, col, icon, row},
 };
 
 use super::controls::{
-    PillTone, card, first_group_head, ghost_btn_small, group_head, kbd_combo, page_header,
-    setting_row, status_pill, switch_btn,
+    PillTone, RowState, card, first_group_head, ghost_btn_small, group_head, inline_select_menu,
+    kbd_combo, page_header, select_trigger, setting_row, status_pill, switch_btn,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -23,12 +29,9 @@ pub(crate) enum ShortcutGroup {
 }
 
 impl ShortcutGroup {
-    const ALL: &[Self] = &[
-        Self::General,
-        Self::Sessions,
-        Self::Composer,
-        Self::Terminal,
-        Self::Git,
+    const COLUMNS: [&[Self]; 2] = [
+        &[Self::General, Self::Terminal],
+        &[Self::Sessions, Self::Composer, Self::Git],
     ];
 
     fn title(self, t: Theme) -> &'static str {
@@ -62,6 +65,7 @@ pub(crate) const SHORTCUT_DEFS: [ShortcutDef; SHORTCUT_COUNT] =
 pub(crate) enum RecordingTarget {
     GlobalToggle,
     CaptureArea,
+    StopSession,
     Item(usize),
 }
 
@@ -75,6 +79,7 @@ enum Conflict {
     Global,
     CaptureArea,
     Stop,
+    StopSession,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,11 +94,21 @@ pub(crate) struct ShortcutsState {
     global_toggle: Option<String>,
     capture_area: Option<String>,
     capture_area_global: bool,
+    stop_session: String,
     stop: Option<global_hotkey::hotkey::HotKey>,
     pub(crate) bindings: [String; SHORTCUT_COUNT],
     pub(crate) recording: Option<RecordingTarget>,
     error: Option<ShortcutError>,
+    blocked_reset: Option<usize>,
     recording_blur: Option<Subscription>,
+    filter: Option<ShortcutFilter>,
+}
+
+struct ShortcutFilter {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    epoch: usize,
+    zh: bool,
 }
 
 impl Default for ShortcutsState {
@@ -102,16 +117,23 @@ impl Default for ShortcutsState {
             global_toggle: None,
             capture_area: None,
             capture_area_global: false,
+            stop_session: "esc".into(),
             stop: None,
             bindings: SHORTCUT_DEFS.map(|def| def.default_combo.to_owned()),
             recording: None,
             error: None,
+            blocked_reset: None,
             recording_blur: None,
+            filter: None,
         }
     }
 }
 
 impl ShortcutsState {
+    pub(super) fn filter_input(&self) -> Option<&Entity<InputState>> {
+        self.filter.as_ref().map(|f| &f.input)
+    }
+
     pub(crate) fn global_toggle(&self) -> Option<&str> {
         self.global_toggle.as_deref()
     }
@@ -134,6 +156,33 @@ impl ShortcutsState {
 
     pub(crate) fn set_capture_area_global(&mut self, enabled: bool) {
         self.capture_area_global = enabled;
+    }
+
+    pub(crate) fn stop_session(&self) -> &str {
+        &self.stop_session
+    }
+
+    pub(crate) fn set_stop_session(&mut self, value: &str) {
+        self.stop_session = match value {
+            "esc" | "double-esc" | "off" => value.to_owned(),
+            _ => normalize_custom_binding(value).unwrap_or_else(|| "esc".into()),
+        };
+    }
+
+    pub(crate) fn stop_session_keys(&self) -> Option<&str> {
+        match self.stop_session() {
+            "esc" => Some("Esc"),
+            "double-esc" => Some("Esc Esc"),
+            "off" => None,
+            binding => Some(binding),
+        }
+    }
+
+    fn custom_stop_session(&self) -> Option<&str> {
+        match self.stop_session() {
+            "esc" | "double-esc" | "off" => None,
+            binding => Some(binding),
+        }
     }
 
     pub(crate) fn binding(&self, id: &str) -> &str {
@@ -168,6 +217,7 @@ impl ShortcutsState {
     pub(super) fn cancel_recording(&mut self) {
         self.recording = None;
         self.error = None;
+        self.blocked_reset = None;
         self.recording_blur = None;
     }
 
@@ -208,8 +258,14 @@ impl ShortcutsState {
         match target {
             RecordingTarget::GlobalToggle => self.set_global_toggle(""),
             RecordingTarget::CaptureArea => self.set_capture_area(""),
+            RecordingTarget::StopSession => self.set_stop_session("esc"),
             RecordingTarget::Item(index) => {
-                self.bindings[index] = SHORTCUT_DEFS[index].default_combo.to_owned()
+                let default = SHORTCUT_DEFS[index].default_combo;
+                if self.find_conflict(target, default).is_some() {
+                    self.blocked_reset = Some(index);
+                } else {
+                    self.bindings[index] = default.to_owned();
+                }
             }
         }
     }
@@ -229,9 +285,8 @@ impl ShortcutsState {
         }) {
             return Some(Conflict::Custom(index));
         }
-        if let Some(&(action, _)) = RESERVED_SHORTCUTS
-            .iter()
-            .find(|(_, keys)| combos_equivalent(keys, candidate))
+        if let Some(&(action, _)) =
+            reserved_shortcuts().find(|(_, keys)| combos_equivalent(keys, candidate))
         {
             return Some(Conflict::Builtin(action));
         }
@@ -240,6 +295,13 @@ impl ShortcutsState {
             .is_some_and(|stop| hotkeys::key(candidate) == Some(stop))
         {
             return Some(Conflict::Stop);
+        }
+        if target != RecordingTarget::StopSession
+            && self
+                .custom_stop_session()
+                .is_some_and(|stop| combos_equivalent(stop, candidate))
+        {
+            return Some(Conflict::StopSession);
         }
         if target != RecordingTarget::GlobalToggle
             && self
@@ -282,6 +344,7 @@ impl ShortcutsState {
         match target {
             RecordingTarget::GlobalToggle => self.set_global_toggle(&combo),
             RecordingTarget::CaptureArea => self.set_capture_area(&combo),
+            RecordingTarget::StopSession => self.stop_session = combo,
             RecordingTarget::Item(index) => {
                 let default = SHORTCUT_DEFS[index].default_combo;
                 self.bindings[index] = if combos_equivalent(&combo, default) {
@@ -293,6 +356,57 @@ impl ShortcutsState {
         }
         self.cancel_recording();
     }
+}
+
+fn reserved_shortcuts() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    // Older generated tables included Ctrl+T. Only the focused browser pane owns it.
+    RESERVED_SHORTCUTS
+        .iter()
+        .filter(|(id, _)| *id != "newBrowserTab")
+}
+
+fn normalize_custom_binding(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
+    let mut tokens = value.split('+');
+    let raw_key = tokens.next_back()?;
+    let key = normalize_key_label(&raw_key.to_ascii_lowercase())?;
+    if (raw_key.len() == 1 || key.len() == 1) && !raw_key.eq_ignore_ascii_case(&key) {
+        return None;
+    }
+    let mut modifiers = [false; 4];
+    for token in tokens {
+        let slot = match token.trim().to_ascii_lowercase().as_str() {
+            "mod" | "cmd" | "command" | "cmdorctrl" => 0,
+            "ctrl" | "control" => 1,
+            "alt" | "option" | "opt" => 2,
+            "shift" => 3,
+            _ => return None,
+        };
+        if std::mem::replace(&mut modifiers[slot], true) {
+            return None;
+        }
+    }
+    let [primary, control, alt, shift] = modifiers;
+    let function = key.starts_with('F') && key.len() > 1;
+    if !(primary || control || alt || function)
+        || (!control && is_reserved_system_combo(primary, alt, shift, &key))
+    {
+        return None;
+    }
+    let mut result = String::new();
+    for (pressed, prefix) in modifiers
+        .into_iter()
+        .zip(["Mod+", "Ctrl+", "Alt+", "Shift+"])
+    {
+        if pressed {
+            result.push_str(prefix);
+        }
+    }
+    result.push_str(&key);
+    Some(result)
 }
 
 fn split_combo_tokens(combo: &str) -> Vec<&str> {
@@ -319,7 +433,8 @@ fn combos_equivalent(a: &str, b: &str) -> bool {
     // Both sources use the canonical modifier order from shared/shortcuts.ts.
     fn control_suffix(binding: &str) -> Option<&str> {
         binding
-            .strip_prefix("Mod+")
+            .strip_prefix("Mod+Ctrl+")
+            .or_else(|| binding.strip_prefix("Mod+"))
             .or_else(|| binding.strip_prefix("Ctrl+"))
     }
     a == b
@@ -330,6 +445,9 @@ fn combos_equivalent(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn combo_to_caps(combo: &str) -> Vec<String> {
+    if combo == "Esc Esc" {
+        return vec!["Esc".into(), "Esc".into()];
+    }
     platform_caps(combo, cfg!(target_os = "macos"))
 }
 
@@ -507,10 +625,11 @@ pub(crate) fn render_shortcuts_page(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
+    let (filter, query) = shortcut_filter(this, window, cx);
     this.settings.shortcuts.stop = hotkeys::key(this.configured_stop_shortcut());
     let state = &this.settings.shortcuts;
     let handles = window.use_state(cx, |_, cx| {
-        std::array::from_fn::<_, { SHORTCUT_COUNT + 2 }, _>(|_| cx.focus_handle().tab_stop(true))
+        std::array::from_fn::<_, { SHORTCUT_COUNT + 3 }, _>(|_| cx.focus_handle().tab_stop(true))
     });
     let handles = handles.read(cx).clone();
     let mut flashed = this.settings.row_state();
@@ -523,6 +642,8 @@ pub(crate) fn render_shortcuts_page(
                     "shortcut-global-toggle"
                 } else if index == SHORTCUT_COUNT + 1 {
                     "shortcut-captureArea"
+                } else if index == SHORTCUT_COUNT + 2 {
+                    "shortcut-stopSession"
                 } else {
                     SHORTCUT_DEFS[index].row_id
                 }
@@ -542,6 +663,7 @@ pub(crate) fn render_shortcuts_page(
             cx,
             |this, _, cx| {
                 this.settings.shortcuts.reset_all(this.live.is_some());
+                this.sync_live_settings(cx);
                 cx.notify();
             },
         )
@@ -652,6 +774,20 @@ pub(crate) fn render_shortcuts_page(
                     )),
             );
     }
+    root = root
+        .child(group_head(
+            t,
+            t.setting("shortcuts.groups.sessions"),
+            None,
+            None,
+            None,
+        ))
+        .child(stop_session_card(
+            this,
+            flashed,
+            &handles[SHORTCUT_COUNT + 2],
+            cx,
+        ));
     // The section action aligns to the bottom of the guide and stacks below it
     // when the main settings container is at most 600px wide.
     let header = if flashed.narrow {
@@ -663,47 +799,452 @@ pub(crate) fn render_shortcuts_page(
         header
             .mt(px(36.))
             .child(
-                group_head(t, ShortcutGroup::General.title(t), None, None, Some(&guide))
-                    .mt(px(0.))
-                    .min_w_0()
-                    .max_w_full(),
+                group_head(
+                    t,
+                    t.setting("shortcuts.groups.inApp"),
+                    None,
+                    None,
+                    Some(&guide),
+                )
+                .mt(px(0.))
+                .min_w_0()
+                .max_w_full(),
             )
             .child(
-                crate::ui::test_target(div(), "shortcut-all")
-                    .flex_shrink_0()
-                    .child(reset),
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .max_w_full()
+                    .child(filter)
+                    .child(
+                        crate::ui::test_target(div(), "shortcut-all")
+                            .flex_shrink_0()
+                            .child(reset),
+                    ),
             ),
     );
 
-    for &group in ShortcutGroup::ALL {
-        if group != ShortcutGroup::General {
-            root = root.child(group_head(t, group.title(t), None, None, None));
-        }
-        let mut rows = card(t, false);
-        let mut first = true;
-        for (index, def) in SHORTCUT_DEFS
-            .iter()
-            .enumerate()
-            .filter(|(_, def)| def.group == group && (!live || super::live_shortcut(def.row_id)))
-        {
-            let target = RecordingTarget::Item(index);
-            let (control, warning) = recorder(t, state, target, &handles[index], Status::Off, cx);
-            rows = rows
-                .child(setting_row(
-                    t,
-                    def.row_id,
-                    flashed,
-                    first,
-                    t.tr(def.en_title, def.zh_title),
-                    Some(t.tr(def.en_desc, def.zh_desc)),
-                    control,
-                ))
-                .children(warning);
-            first = false;
-        }
-        root = root.child(rows);
+    root.child(shortcut_sheet(this, &handles, flashed, &query, cx))
+}
+
+fn shortcut_filter(
+    this: &mut Workbench,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> (Div, String) {
+    let t = this.theme;
+    let epoch = this.settings.scroll_epoch;
+    let label = t.setting("shortcuts.filterPlaceholder");
+    let filter = &mut this.settings.shortcuts.filter;
+    if filter
+        .as_ref()
+        .is_none_or(|f| f.epoch != epoch || f.zh != t.zh)
+    {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(label));
+        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        *filter = Some(ShortcutFilter {
+            input,
+            _subscription: subscription,
+            epoch,
+            zh: t.zh,
+        });
     }
-    root
+    let input = &filter.as_ref().unwrap().input;
+    let query = input.read(cx).value().trim().to_lowercase();
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let control = row()
+        .w(px(176. * t.ui_scale()))
+        .max_w_full()
+        .h(px(28. * t.ui_scale()))
+        .px(px(8.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(t.c("bg-subtle"))
+        .border_1()
+        .border_color(t.c(if focused {
+            "control-on"
+        } else {
+            "border-default"
+        }))
+        .child(icon("Search01Icon", 13., t.c("shell-muted")))
+        .child(
+            div()
+                .id("shortcut-filter")
+                .aria_label(label)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .cleanable(true)
+                        .text_size(px(t.ui - 1.))
+                        .px_0()
+                        .py_0()
+                        .w_full(),
+                ),
+        );
+    (control, query)
+}
+
+fn stop_session_card(
+    this: &Workbench,
+    flashed: RowState<'_>,
+    handle: &FocusHandle,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let state = &this.settings.shortcuts;
+    let target = RecordingTarget::StopSession;
+    let custom = state.recording == Some(target) || state.custom_stop_session().is_some();
+    let mode = if custom {
+        "custom"
+    } else {
+        state.stop_session()
+    };
+    let modes = [
+        (
+            "esc",
+            t.setting("shortcuts.stopSession.modes.esc"),
+            Some(t.setting("shortcuts.stopSession.modes.escHint")),
+        ),
+        (
+            "double-esc",
+            t.setting("shortcuts.stopSession.modes.doubleEsc"),
+            Some(t.setting("shortcuts.stopSession.modes.doubleEscHint")),
+        ),
+        (
+            "custom",
+            t.setting("shortcuts.stopSession.modes.custom"),
+            Some(t.setting("shortcuts.stopSession.modes.customHint")),
+        ),
+        (
+            "off",
+            t.setting("shortcuts.stopSession.modes.off"),
+            Some(t.setting("shortcuts.stopSession.modes.offHint")),
+        ),
+    ];
+    let menu = "menu-shortcut-stop-session";
+    let (record, warning) = recorder(t, state, target, handle, Status::Off, cx);
+    let &(mode, mode_label, _) = modes
+        .iter()
+        .find(|(value, _, _)| *value == mode)
+        .expect("normalized stop session mode");
+    let controls = row()
+        .max_w_full()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(8.))
+        .when(custom, |el| el.child(record))
+        .child(select_trigger(
+            t,
+            menu,
+            this.settings.open_menu,
+            None,
+            mode_label,
+            cx,
+        ));
+    card(t, false)
+        .child(setting_row(
+            t,
+            "shortcut-stopSession",
+            flashed,
+            true,
+            t.setting("shortcuts.items.stopSession.name"),
+            Some(t.setting("shortcuts.items.stopSession.description")),
+            controls,
+        ))
+        .children(warning)
+        .when(this.settings.open_menu == Some(menu), |card| {
+            let focus = handle.clone();
+            card.child(inline_select_menu(
+                t,
+                "menu-shortcut-stop-session-opt",
+                mode,
+                &modes,
+                cx,
+                move |this, choice, window, cx| {
+                    let state = &mut this.settings.shortcuts;
+                    state.cancel_recording();
+                    if choice == "custom" {
+                        state.toggle_recording(target, &focus, window, cx);
+                    } else if choice != state.stop_session() {
+                        state.set_stop_session(choice);
+                        this.sync_live_settings(cx);
+                    }
+                    cx.notify();
+                },
+            ))
+        })
+}
+
+fn fixed_shortcuts(group: ShortcutGroup, settings: &super::Settings) -> Vec<(&'static str, &str)> {
+    let mac = cfg!(target_os = "macos");
+    match group {
+        ShortcutGroup::General => vec![
+            ("back", if mac { "Mod+[" } else { "Alt+Left" }),
+            ("forward", if mac { "Mod+]" } else { "Alt+Right" }),
+            ("history", if mac { "Mod+Y" } else { "Mod+H" }),
+            ("zoomIn", "Mod+="),
+            ("zoomOut", "Mod+-"),
+            ("resetZoom", "Mod+0"),
+            ("wheelZoom", "Mod+Wheel"),
+            ("filesSearch", "Mod+P"),
+            ("newBrowserTab", "Mod+T"),
+            ("devTools", if mac { "Mod+Alt+I" } else { "Mod+Shift+I" }),
+            ("close", "Mod+W"),
+            ("quit", "Mod+Q"),
+        ],
+        ShortcutGroup::Sessions => {
+            let mut entries = vec![("focusPane", "Mod+1-9"), ("answerPermission", "1-9")];
+            if let Some(keys) = settings.shortcuts.stop_session_keys() {
+                entries.push(("cancelTurn", keys));
+            }
+            entries.push(("findInSession", "Mod+F"));
+            entries
+        }
+        ShortcutGroup::Composer => {
+            let (send, alternate, newline) = if settings.send_with_enter {
+                ("Enter", "Mod+Enter", "Shift+Enter")
+            } else {
+                ("Mod+Enter", "Mod+Shift+Enter", "Enter")
+            };
+            vec![
+                ("send", send),
+                (
+                    if settings.queue_while_running {
+                        "sendNow"
+                    } else {
+                        "queue"
+                    },
+                    alternate,
+                ),
+                ("newLine", newline),
+                ("addFiles", "Mod+U"),
+                ("addMenu", "Mod+Shift+A"),
+                ("stashPrompt", "Alt+Shift+S"),
+            ]
+        }
+        ShortcutGroup::Terminal => vec![("newTerminal", "Ctrl+Shift+`"), ("askSelection", "Mod+L")],
+        ShortcutGroup::Git => Vec::new(),
+    }
+}
+
+fn sheet_caps(t: Theme, keys: &str) -> Vec<String> {
+    combo_to_caps(keys)
+        .into_iter()
+        .map(|key| match key.as_str() {
+            "Enter" => "↵".to_owned(),
+            "1-9" => "1–9".to_owned(),
+            "Wheel" => builtin_title(t, "wheel").to_owned(),
+            _ => key,
+        })
+        .collect()
+}
+
+fn fixed_display(t: Theme, keys: &str) -> String {
+    if keys == "Esc Esc" {
+        return keys.to_owned();
+    }
+    sheet_caps(t, keys).join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+fn shortcut_matches(t: Theme, query: &str, keys: &str, name: &str, description: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let caps = sheet_caps(t, keys);
+    let shown = caps.join(if cfg!(target_os = "macos") { "" } else { "+" });
+    [name, description, &shown, &caps.join(" "), keys]
+        .join(" ")
+        .to_lowercase()
+        .contains(query)
+}
+
+fn shortcut_sheet(
+    this: &Workbench,
+    handles: &[FocusHandle],
+    flashed: RowState<'_>,
+    query: &str,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let state = &this.settings.shortcuts;
+    let mono = this.settings.code_family();
+    let live = this.live.is_some();
+    let mut columns = Vec::new();
+    for groups in ShortcutGroup::COLUMNS {
+        let mut column = col().min_w_0().gap(px(16.));
+        let mut populated = false;
+        for &group in groups {
+            let mut rows = col().min_w_0();
+            let mut first = true;
+            let line = || {
+                row()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .justify_between()
+                    .min_h(px(34. * t.ui_scale()))
+                    .py(px(3.))
+                    .text_size(px(t.ui))
+                    .line_height(px(20. * t.ui_scale()))
+            };
+            for (index, def) in SHORTCUT_DEFS.iter().enumerate() {
+                if def.group != group || (live && !super::live_shortcut(def.row_id)) {
+                    continue;
+                }
+                let title = t.tr(def.en_title, def.zh_title);
+                let desc = t.tr(def.en_desc, def.zh_desc);
+                let keys = &state.bindings[index];
+                if !shortcut_matches(t, query, keys, title, desc) {
+                    continue;
+                }
+                let customized = !combos_equivalent(keys, def.default_combo);
+                let target = RecordingTarget::Item(index);
+                let (control, warning) =
+                    recorder(t, state, target, &handles[index], Status::Off, cx);
+                let label = row()
+                    .id((def.row_id, 5usize))
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(6.))
+                    .aria_description(desc)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("{title} · {desc}")).build(window, cx)
+                    })
+                    .when(customized, |el| {
+                        el.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_none()
+                                .bg(t.c("control-on")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.c("shell-ink"))
+                            .child(title),
+                    );
+                let item = line().child(label).child(
+                    control
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .when(state.recording != Some(target), |el| el.font_family(mono)),
+                );
+                rows = rows.child(
+                    flashed
+                        .apply(col().id(def.row_id).min_w_0(), def.row_id, t, first, title)
+                        .child(item)
+                        .children(warning),
+                );
+                first = false;
+            }
+            for (action, keys) in fixed_shortcuts(group, &this.settings) {
+                let title = builtin_title(t, action);
+                if !shortcut_matches(t, query, keys, title, "") {
+                    continue;
+                }
+                let hint = match action {
+                    "newBrowserTab" => t.setting("shortcuts.browserPaneOnlyHint"),
+                    "cancelTurn" => t.setting("shortcuts.stopSessionHint"),
+                    _ => t.setting("shortcuts.fixedHint"),
+                };
+                let fixed = line()
+                    .id(action)
+                    .text_color(t.c("text-secondary"))
+                    .aria_description(hint)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("{title} · {hint}")).build(window, cx)
+                    })
+                    .child(div().min_w_0().flex_1().truncate().child(title))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(4.))
+                            .font_family(mono)
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(fixed_display(t, keys)),
+                    );
+                rows = rows.child(flashed.apply(fixed, action, t, first, title));
+                first = false;
+            }
+            if first {
+                continue;
+            }
+            populated = true;
+            let heading = div()
+                .mb(px(4.))
+                .text_size(px(11.5 * t.ui_scale()))
+                .line_height(px(16. * t.ui_scale()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.c("shell-muted"))
+                .child(group.title(t));
+            column = column.child(col().min_w_0().child(heading).child(rows).when(
+                group == ShortcutGroup::Composer,
+                |el| {
+                    let link = t.setting("shortcuts.sendKeyLink");
+                    el.child(
+                        row()
+                            .mt(px(8.))
+                            .gap(px(4.))
+                            .flex_wrap()
+                            .text_size(px(11.5 * t.ui_scale()))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.setting("shortcuts.sendKeyNote"))
+                            .child(
+                                div()
+                                    .id("shortcut-send-key-link")
+                                    .role(Role::Button)
+                                    .aria_label(link)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .text_color(t.c("control-on"))
+                                    .hover(|s| s.underline())
+                                    .focus_visible(|s| s.underline())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.open_section(super::SectionId::Conversation);
+                                        this.flash_setting("conv-send-key", cx);
+                                    }))
+                                    .child(link),
+                            ),
+                    )
+                },
+            ));
+        }
+        if populated {
+            columns.push(column);
+        }
+    }
+    let sheet = card(t, false).pt(px(14.)).px(px(16.)).pb(px(16.));
+    if columns.is_empty() {
+        return sheet.child(
+            div()
+                .py(px(12.))
+                .text_center()
+                .text_color(t.c("shell-muted"))
+                .child(t.setting("shortcuts.noMatch")),
+        );
+    }
+    if this.settings.body_width <= 528. * t.ui_scale() {
+        sheet.gap(px(16.)).children(columns)
+    } else {
+        sheet.child(
+            row()
+                .items_start()
+                .gap(px(26.))
+                .children(columns.into_iter().map(|column| column.flex_1())),
+        )
+    }
 }
 
 fn global_title(t: Theme) -> &'static str {
@@ -723,6 +1264,7 @@ fn recorder(
     cx: &mut Context<Workbench>,
 ) -> (Div, Option<gpui::Stateful<Div>>) {
     let recording = state.recording == Some(target);
+    let compact = matches!(target, RecordingTarget::Item(_));
     let (id, title, combo, reset) = match target {
         RecordingTarget::GlobalToggle => (
             "rec-global",
@@ -742,6 +1284,12 @@ fn recorder(
                 .as_ref()
                 .map(|_| t.setting("shortcuts.global.clear")),
         ),
+        RecordingTarget::StopSession => (
+            "rec-stop-session",
+            t.setting("shortcuts.items.stopSession.name"),
+            state.custom_stop_session(),
+            None,
+        ),
         RecordingTarget::Item(index) => {
             let def = &SHORTCUT_DEFS[index];
             let combo = state.bindings[index].as_str();
@@ -756,7 +1304,12 @@ fn recorder(
     };
 
     let existing_conflict = combo.and_then(|binding| state.find_conflict(target, binding));
+    let blocked = state
+        .blocked_reset
+        .filter(|&index| target == RecordingTarget::Item(index))
+        .and_then(|index| state.find_conflict(target, SHORTCUT_DEFS[index].default_combo));
     let warning = if recording { state.error } else { None }
+        .or_else(|| blocked.map(ShortcutError::Conflict))
         .or_else(|| existing_conflict.map(ShortcutError::Conflict));
     let aria = t.setting("shortcuts.change").replace("{{name}}", title);
     let hint = if recording {
@@ -773,13 +1326,18 @@ fn recorder(
         .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
         .track_focus(focus)
         .cursor_pointer()
-        .h(px(28.))
+        .h(px(if compact { 24. } else { 28. } * t.ui_scale()))
         .px(px(6.))
         .rounded(px(6.))
         .border_1()
         .border_color(gpui::transparent_black())
         .text_size(px(t.ui - 1.))
         .text_color(t.c("shell-muted"))
+        .when(compact, |s| {
+            s.bg(t.c("bg-surface"))
+                .border_color(t.c("border-strong"))
+                .text_color(t.c("shell-ink"))
+        })
         .hover(|s| s.bg(t.c("shell-hover")))
         .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
         .when(recording, |s| {
@@ -787,6 +1345,7 @@ fn recorder(
                 .border_color(t.c("control-on"))
                 .text_color(t.c("shell-ink"))
         })
+        .when(warning.is_some(), |s| s.border_color(t.c("danger")))
         .capture_key_down(
             cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.settings.shortcuts.recording != Some(target) {
@@ -796,6 +1355,9 @@ fn recorder(
                 window.prevent_default();
                 if !event.is_held {
                     this.settings.shortcuts.record(&event.keystroke);
+                    if this.settings.shortcuts.recording.is_none() {
+                        this.sync_live_settings(cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -808,15 +1370,19 @@ fn recorder(
         .child(if recording {
             div().px(px(4.)).child(t.setting("shortcuts.recording"))
         } else if let Some(binding) = combo {
-            kbd_combo(t, &combo_to_caps(binding))
+            if compact {
+                div().child(formatted_combo(binding))
+            } else {
+                kbd_combo(t, &combo_to_caps(binding))
+            }
         } else {
             div().px(px(4.)).child(t.setting("shortcuts.global.notSet"))
         });
 
     let control = row()
         .flex_wrap()
-        .gap(px(8.))
-        .when(!recording && existing_conflict.is_some(), |s| {
+        .gap(px(if compact { 4. } else { 8. }))
+        .when(!compact && !recording && existing_conflict.is_some(), |s| {
             s.child(status_pill(
                 t,
                 PillTone::Warning,
@@ -865,16 +1431,37 @@ fn recorder(
                 RecordingTarget::CaptureArea => {
                     t.setting("shortcuts.captureArea.clearTitle").to_owned()
                 }
+                RecordingTarget::StopSession => unreachable!("uses the mode selector"),
                 RecordingTarget::Item(index) => t.setting("shortcuts.resetOneTitle").replace(
                     "{{shortcut}}",
                     &formatted_combo(SHORTCUT_DEFS[index].default_combo),
                 ),
             };
-            let reset = ghost_btn_small(t, (id, 2usize), label, cx, move |this, window, cx| {
-                this.settings.shortcuts.reset_one(target);
-                focus.focus(window, cx);
-                cx.notify();
-            })
+            let on_reset =
+                move |this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>| {
+                    this.settings.shortcuts.reset_one(target);
+                    this.sync_live_settings(cx);
+                    focus.focus(window, cx);
+                    cx.notify();
+                };
+            let reset = if compact {
+                row()
+                    .id((id, 2usize))
+                    .role(Role::Button)
+                    .aria_label(hint.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .size(px(24. * t.ui_scale()))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("shell-hover")))
+                    .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                    .child(icon("ArrowTurnBackwardIcon", 13., t.c("shell-muted")))
+                    .on_click(cx.listener(move |this, _, window, cx| on_reset(this, window, cx)))
+            } else {
+                ghost_btn_small(t, (id, 2usize), label, cx, on_reset)
+            }
             .aria_description(hint.clone())
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
             #[cfg(feature = "visual-tests")]
@@ -910,8 +1497,8 @@ fn recorder(
                 .id((id, 3usize))
                 .role(Role::Alert)
                 .aria_label(text.clone())
-                .px(px(16.))
-                .pb(px(11.))
+                .px(px(if compact { 0. } else { 16. }))
+                .pb(px(if compact { 6. } else { 11. }))
                 .text_size(px(t.ui - 1.))
                 .line_height(px(17.))
                 .text_color(if failure {
@@ -926,9 +1513,9 @@ fn recorder(
 
 fn builtin_title(t: Theme, action: &str) -> &'static str {
     match action {
-        "filesSearch" => t.tr("Find file in workspace", "在工作区中查找文件"),
-        "devTools" => t.tr("Toggle browser DevTools", "切换浏览器开发者工具"),
-        "newBrowserTab" => t.tr("New browser tab", "新建浏览器标签页"),
+        "filesSearch" => t.setting("shortcuts.builtin.filesSearch"),
+        "devTools" => t.setting("shortcuts.builtin.devTools"),
+        "newBrowserTab" => t.setting("shortcuts.builtin.newBrowserTab"),
         _ => include!(concat!(env!("OUT_DIR"), "/shortcut_labels.rs")),
     }
 }
@@ -952,6 +1539,9 @@ impl ShortcutError {
                 t.setting("shortcuts.errors.conflictCaptureArea")
             }
             Self::Conflict(Conflict::Stop) => t.setting("shortcuts.errors.conflictStopShortcut"),
+            Self::Conflict(Conflict::StopSession) => {
+                t.setting("shortcuts.errors.conflictStopSession")
+            }
             Self::ReservedSystem => t.setting("shortcuts.errors.reservedSystem"),
             Self::Unsupported if cfg!(target_os = "macos") => {
                 t.setting("shortcuts.errors.unsupportedMac")
@@ -984,9 +1574,11 @@ impl Workbench {
             Conflict::Global
         } else if cfg!(target_os = "macos") && state.capture_area().is_some_and(same) {
             Conflict::CaptureArea
+        } else if state.custom_stop_session().is_some_and(same) {
+            Conflict::StopSession
         } else if let Some(i) = state.bindings.iter().position(|s| same(s)) {
             Conflict::Custom(i)
-        } else if let Some((action, _)) = RESERVED_SHORTCUTS.iter().find(|(_, combo)| same(combo)) {
+        } else if let Some((action, _)) = reserved_shortcuts().find(|(_, combo)| same(combo)) {
             Conflict::Builtin(action)
         } else if ["Mod+Shift+Z", "Alt+F4"].iter().any(|s| same(s))
             || (cfg!(target_os = "macos") && same("Mod+Alt+H"))
@@ -1070,7 +1662,6 @@ mod tests {
             ("0", "resetZoom"),
             ("=", "zoomIn"),
             ("-", "zoomOut"),
-            ("t", "newBrowserTab"),
         ] {
             state.record(&primary(key));
             assert_eq!(
@@ -1100,9 +1691,139 @@ mod tests {
     }
 
     #[test]
+    fn filter_matches_translated_text_key_names_and_displayed_caps() {
+        let t = Theme {
+            dark: false,
+            zh: true,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let keys = "Mod+Shift+Enter";
+        let matches = |query| shortcut_matches(t, query, keys, "快速回复", "运行中排队");
+        assert!(matches("回复"));
+        assert!(matches("排队"));
+        assert!(matches("mod+shift+enter"));
+        if !cfg!(target_os = "macos") {
+            assert!(matches("ctrl+shift+↵"));
+            assert!(matches("ctrl shift ↵"));
+        }
+        assert!(!matches("ctrl+z"));
+        assert!(shortcut_matches(t, "esc esc", "Esc Esc", "", ""));
+        assert_eq!(fixed_display(t, "Esc Esc"), "Esc Esc");
+        let settings = super::super::Settings::default();
+        for group in ShortcutGroup::COLUMNS.into_iter().flatten() {
+            for (action, keys) in fixed_shortcuts(*group, &settings) {
+                assert!(!builtin_title(t, action).is_empty());
+                assert!(!fixed_display(t, keys).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn browser_tab_binding_can_also_be_recorded_outside_the_pane() {
+        let index = item("newSession");
+        let mut state = ShortcutsState {
+            recording: Some(RecordingTarget::Item(index)),
+            ..Default::default()
+        };
+        state.record(&primary("t"));
+        assert_eq!(state.error, None);
+        assert_eq!(state.bindings[index], "Mod+T");
+        assert_eq!(
+            state.find_conflict(RecordingTarget::StopSession, "Mod+T"),
+            Some(Conflict::Custom(index))
+        );
+    }
+
+    #[test]
+    fn stop_session_presets_and_custom_bindings_drive_the_reference_sheet() {
+        let mut settings = super::super::Settings::default();
+        for (raw, saved, label) in [
+            ("esc", "esc", Some("Esc")),
+            ("double-esc", "double-esc", Some("Esc Esc")),
+            ("off", "off", None),
+            ("shift+option+f8", "Alt+Shift+F8", Some("Alt+Shift+F8")),
+            ("F12", "F12", Some("F12")),
+            ("Mod+C", "esc", Some("Esc")),
+            ("Alt+?", "esc", Some("Esc")),
+            ("Alt+Alt+R", "esc", Some("Esc")),
+            ("R", "esc", Some("Esc")),
+            ("", "esc", Some("Esc")),
+        ] {
+            settings.shortcuts.set_stop_session(raw);
+            assert_eq!(settings.shortcuts.stop_session(), saved);
+            assert_eq!(
+                fixed_shortcuts(ShortcutGroup::Sessions, &settings)
+                    .into_iter()
+                    .find(|(action, _)| *action == "cancelTurn")
+                    .map(|(_, keys)| keys),
+                label,
+            );
+        }
+        settings.send_with_enter = false;
+        for (mode, action) in [
+            ("queue", "sendNow"),
+            ("steer", "queue"),
+            ("quickReply", "queue"),
+        ] {
+            settings.set_running_send(mode);
+            let rows = fixed_shortcuts(ShortcutGroup::Composer, &settings);
+            assert_eq!(rows[0], ("send", "Mod+Enter"));
+            assert_eq!(rows[1], (action, "Mod+Shift+Enter"));
+            assert_eq!(rows[2], ("newLine", "Enter"));
+        }
+    }
+
+    #[test]
+    fn stop_session_recording_checks_both_directions_and_preserves_cancelled_edits() {
+        let mut state = ShortcutsState::default();
+        state.set_stop_session("double-esc");
+        state.set_global_toggle("Mod+F8");
+        state.set_capture_area("Alt+F7");
+        let target = RecordingTarget::StopSession;
+        assert_eq!(
+            state.find_conflict_on(target, "Alt+F7", true),
+            Some(Conflict::CaptureArea)
+        );
+        state.recording = Some(target);
+        for (key, conflict) in [
+            ("n", Conflict::Custom(item("newSession"))),
+            ("f8", Conflict::Global),
+            ("p", Conflict::Builtin("filesSearch")),
+        ] {
+            state.record(&primary(key));
+            assert_eq!(state.error, Some(ShortcutError::Conflict(conflict)));
+            assert_eq!(state.recording, Some(target));
+            assert_eq!(state.stop_session(), "double-esc");
+        }
+        state.record(&Keystroke::parse("escape").unwrap());
+        assert_eq!(state.recording, None);
+        assert_eq!(state.stop_session(), "double-esc");
+        state.recording = Some(target);
+        state.record(&primary("f9"));
+        assert_eq!(state.stop_session(), "Mod+F9");
+        assert_eq!(state.find_conflict(target, "Mod+F9"), None);
+        for other in [
+            RecordingTarget::Item(item("newSession")),
+            RecordingTarget::CaptureArea,
+            RecordingTarget::GlobalToggle,
+        ] {
+            assert_eq!(
+                state.find_conflict(other, "Mod+F9"),
+                Some(Conflict::StopSession)
+            );
+        }
+        state.reset_all(false);
+        assert_eq!(state.stop_session(), "Mod+F9");
+        assert_eq!(state.customized_count(false), 0);
+    }
+
+    #[test]
     fn all_reserved_shortcuts_have_localized_conflict_messages() {
         let state = ShortcutsState::default();
-        for &(action, keys) in RESERVED_SHORTCUTS {
+        for &(action, keys) in reserved_shortcuts() {
             assert_eq!(
                 state.find_conflict(RecordingTarget::GlobalToggle, keys),
                 Some(Conflict::Builtin(action))
@@ -1132,6 +1853,7 @@ mod tests {
         };
         for target in [
             RecordingTarget::GlobalToggle,
+            RecordingTarget::StopSession,
             RecordingTarget::Item(item("newSession")),
         ] {
             state.recording = Some(target);
@@ -1200,14 +1922,19 @@ mod tests {
         state.record(&primary("n"));
         assert_eq!(state.customized_count(false), 2);
         state.reset_one(RecordingTarget::Item(first));
-        assert_eq!(state.bindings[first], "Mod+N");
-        assert_eq!(state.customized_count(false), 1);
+        assert_eq!(state.bindings[first], "F8");
+        assert_eq!(state.customized_count(false), 2);
+        assert_eq!(state.blocked_reset, Some(first));
         assert_eq!(
-            state.find_conflict(RecordingTarget::Item(first), &state.bindings[first]),
+            state.find_conflict(RecordingTarget::Item(first), "Mod+N"),
             Some(Conflict::Custom(second))
         );
+        state.reset_one(RecordingTarget::Item(second));
+        assert_eq!(state.blocked_reset, None);
+        assert_eq!(state.customized_count(false), 1);
         state.reset_all(false);
         assert_eq!(state.customized_count(false), 0);
+        assert_eq!(state.bindings[first], "Mod+N");
         assert_eq!(state.bindings[second], "Mod+O");
         assert_eq!(state.global_toggle(), Some("Mod+F8"));
         state.reset_one(RecordingTarget::GlobalToggle);

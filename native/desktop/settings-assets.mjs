@@ -25,7 +25,9 @@ function messages(locale) {
   collect(redesign.publish, 'marketplace:redesign.publish.')
   result.set('marketplace:published.publish', published.publish)
   const session = readFileSync('../../src/shared/locales/' + locale + '/session.json', 'utf8')
-  collect(JSON.parse(session).marketPublish, 'session:marketPublish.')
+  const { marketPublish, limitReached } = JSON.parse(session)
+  collect(marketPublish, 'session:marketPublish.')
+  collect(limitReached, 'session:limitReached.')
   const updates = JSON.parse(
     readFileSync('../../src/shared/locales/' + locale + '/updates.json', 'utf8'),
   )
@@ -122,7 +124,7 @@ export async function compileSettings(output, referencedKeys, platform) {
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
-    const itemWords = [label[0], ...terms].filter(Boolean).join(' ').toLowerCase()
+    const itemWords = [...label, ...terms, aliases[id]].filter(Boolean).join(' ').toLowerCase()
     const onHost = (key) =>
       JSON.stringify(
         [en, zh].map((dict) => {
@@ -150,6 +152,8 @@ export async function compileSettings(output, referencedKeys, platform) {
         anchor(live) +
         ', scene: ' +
         anchor(scene) +
+        ', agent_detail: ' +
+        (scope === 'agents' && item.item === 'agent') +
         ', part: ' +
         JSON.stringify(item.section) +
         ', title: ' +

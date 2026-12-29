@@ -5,15 +5,19 @@ use super::{
     agents_page::{agent_tile, render_agent_task_confirm_card, render_host_cli_toolbar},
     controls::{
         PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-        nav_row, page_header, primary_btn, secondary_btn, setting_block_row, setting_row,
-        status_pill, subpage_header, switch_btn,
+        nav_row, page_header, primary_btn, secondary_btn, setting_row, status_pill, subpage_header,
+        switch_btn,
     },
 };
 use crate::{
     Workbench,
     ui::{Theme, col, icon, row},
 };
-use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Div, Entity, FontWeight, Role, SharedString, Subscription, Window, div,
+    prelude::*, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -67,6 +71,8 @@ enum Operation {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) filter: Option<Entity<InputState>>,
+    filter_watch: Option<Subscription>,
     confirmation: Option<(String, Operation)>,
     remove_program: bool,
     advanced: bool,
@@ -75,6 +81,29 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(super) fn mount_filter(
+        &mut self,
+        section: SectionId,
+        t: Theme,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        if section != SectionId::Harnesses {
+            self.filter = None;
+            self.filter_watch = None;
+        } else if self.filter.is_none() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t.setting("harnesses.searchPlaceholder"))
+            });
+            self.filter_watch = Some(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+            self.filter = Some(input);
+        }
+    }
+
     pub(super) fn cancel(&mut self) -> bool {
         self.remove_program = false;
         self.confirmation.take().is_some()
@@ -480,6 +509,234 @@ fn program_description(
     } else {
         t.setting("harnesses.programOwn").to_owned()
     }
+}
+
+fn plugin_line(t: Theme, plugin: &crate::settings_live::DshPlugin) -> Div {
+    let name = plugin.name.as_deref().unwrap_or_default();
+    let title = plugin.title.as_deref().unwrap_or(name);
+    let mut caption = title.to_owned();
+    if title != name && !name.is_empty() {
+        caption.push_str(&format!(" ({name})"));
+    }
+    if let Some(version) = &plugin.version {
+        caption.push_str(&format!(" · {version}"));
+    }
+    let details = [
+        plugin.description.as_deref(),
+        plugin
+            .client_ui
+            .then(|| t.setting("harnesses.deepseek.clientUiInline")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let mut badges = row().flex_wrap().gap(px(5.));
+    if let Some(status) = plugin.status.as_deref() {
+        let (tone, label) = match status {
+            "enabled" => (PillTone::Success, "harnesses.deepseek.status.enabled"),
+            "disabled" => (PillTone::Neutral, "harnesses.deepseek.status.disabled"),
+            _ => (PillTone::Neutral, "harnesses.deepseek.status.installed"),
+        };
+        badges = badges.child(status_pill(t, tone, t.setting(label)));
+    }
+    for profile in &plugin.profiles {
+        badges = badges.child(status_pill(t, PillTone::Neutral, profile));
+    }
+    row()
+        .gap(px(10.))
+        .px(px(16.))
+        .py(px(10.))
+        .flex_wrap()
+        .border_t(px(0.5))
+        .border_color(t.c("border-subtle"))
+        .child(super::controls::row_label(
+            t,
+            &caption,
+            (!details.is_empty()).then_some(details.as_str()),
+        ))
+        .child(badges)
+}
+
+fn dsh_section(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let page = &this.live_settings.agents_extra.controls.page;
+    let epoch = this.settings.scroll_epoch;
+    let version = format!(
+        "{}:{}:{}",
+        h.state,
+        h.version.as_deref().unwrap_or_default(),
+        h.task_state.as_deref().unwrap_or_default()
+    );
+    let current = page
+        .dsh_key
+        .as_ref()
+        .is_some_and(|(e, v)| *e == epoch && *v == version);
+    if !current && page.dsh_token.is_none() && this.services_ready() {
+        let key = version.clone();
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |this, cx| {
+                if this.settings.scroll_epoch == epoch {
+                    this.load_dsh_diagnostics(key, cx);
+                }
+            });
+        });
+    }
+    let busy = !current || page.dsh_token.is_some();
+    let refresh = if busy {
+        status_pill(t, PillTone::Neutral, t.tr("Reading…", "读取中…")).into_any_element()
+    } else {
+        secondary_btn(
+            t,
+            "dsh-refresh",
+            t.tr("Refresh", "刷新"),
+            Some("RefreshIcon"),
+            cx,
+            move |this, _, cx| this.load_dsh_diagnostics(version.clone(), cx),
+        )
+        .aria_label(t.setting("harnesses.deepseek.refresh"))
+        .into_any_element()
+    };
+    let mut content = col().child(group_head(
+        t,
+        t.setting("harnesses.deepseek.group"),
+        None,
+        Some(refresh),
+        None,
+    ));
+    let Some(dsh) = page.dsh.as_ref().filter(|_| current) else {
+        return if busy {
+            content.child(
+                card(t, false).child(
+                    col()
+                        .p(px(16.))
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .h(px(12.))
+                                .rounded(px(5.))
+                                .bg(t.c("shell-hover")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(10.))
+                                .rounded(px(5.))
+                                .bg(t.c("shell-hover")),
+                        ),
+                ),
+            )
+        } else {
+            content.child(empty_state_card(
+                t,
+                "AiBrain01Icon",
+                t.setting("harnesses.deepseek.unavailableTitle"),
+                page.dsh_error
+                    .as_deref()
+                    .unwrap_or(t.setting("harnesses.deepseek.unavailableBody")),
+                None,
+            ))
+        };
+    };
+    let hint = match (dsh.supports_presets, dsh.profile_exists) {
+        (true, true) => "harnesses.deepseek.profilePresetHint",
+        (true, false) => "harnesses.deepseek.profilePresetUninitialized",
+        (false, true) => "harnesses.deepseek.profileLegacyHint",
+        (false, false) => "harnesses.deepseek.profileLegacyUninitialized",
+    };
+    let mut active = card(t, false).child(setting_row(
+        t,
+        "dsh-plugins",
+        this.settings.row_state(),
+        true,
+        t.setting("harnesses.deepseek.profileName"),
+        Some(t.setting(hint)),
+        status_pill(t, PillTone::Neutral, &dsh.profile),
+    ));
+    if dsh.active.is_empty() {
+        active = active.child(
+            div()
+                .px(px(16.))
+                .py(px(10.))
+                .child(super::controls::row_label(
+                    t,
+                    t.setting("harnesses.deepseek.emptyActiveTitle"),
+                    Some(
+                        &t.setting("harnesses.deepseek.emptyActiveBody")
+                            .replace("{{profile}}", &dsh.profile),
+                    ),
+                )),
+        );
+    }
+    for plugin in &dsh.active {
+        active = active.child(plugin_line(t, plugin));
+    }
+    content = content.child(active);
+    if !dsh.others.is_empty() {
+        let mut others = card(t, false);
+        for plugin in &dsh.others {
+            others = others.child(plugin_line(t, plugin));
+        }
+        content = content
+            .child(group_head(
+                t,
+                t.setting("harnesses.deepseek.otherProfilesGroup"),
+                Some(dsh.others.len()),
+                None,
+                Some(
+                    &t.setting("harnesses.deepseek.otherProfilesHint")
+                        .replace("{{profile}}", &dsh.profile),
+                ),
+            ))
+            .child(others);
+    }
+    if dsh.active.iter().chain(&dsh.others).any(|p| p.client_ui) {
+        content = content.child(
+            div()
+                .mt(px(6.))
+                .text_color(t.c("shell-muted"))
+                .text_size(px(t.ui - 1.))
+                .child(t.setting("harnesses.deepseek.nativeUiNote")),
+        );
+    }
+    if !dsh.warnings.is_empty() {
+        let mut warnings = card(t, false);
+        for warning in &dsh.warnings {
+            let key = match warning.kind.as_str() {
+                "failed" => "harnesses.deepseek.warningKind.failed",
+                "incompatible" => "harnesses.deepseek.warningKind.incompatible",
+                "skipped" => "harnesses.deepseek.warningKind.skipped",
+                _ => "harnesses.deepseek.warningKind.warning",
+            };
+            warnings = warnings.child(
+                row()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .gap(px(8.))
+                    .child(super::controls::row_label(
+                        t,
+                        warning
+                            .plugin
+                            .as_deref()
+                            .unwrap_or(t.setting("harnesses.deepseek.warningGeneric")),
+                        warning.message.as_deref(),
+                    ))
+                    .child(status_pill(t, PillTone::Warning, t.setting(key))),
+            );
+        }
+        content = content
+            .child(group_head(
+                t,
+                t.setting("harnesses.deepseek.warningsGroup"),
+                Some(dsh.warnings.len()),
+                None,
+                None,
+            ))
+            .child(warnings);
+    }
+    content
 }
 
 fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
@@ -995,6 +1252,9 @@ fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
                 div(),
             )));
     }
+    if this.live.is_some() && h.id == "deepseek" {
+        page = page.child(dsh_section(this, h, cx));
+    }
     if !accounts.is_empty() {
         let names = accounts.join(t.setting("harnesses.listSeparator"));
         page = page
@@ -1101,6 +1361,12 @@ fn grid_columns(content_width: f32, count: usize) -> usize {
     } else {
         1
     }
+}
+
+fn matches_query(item: &Harness, needle: &str) -> bool {
+    needle.is_empty()
+        || item.name.to_lowercase().contains(needle)
+        || item.id.to_lowercase().contains(needle)
 }
 
 pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Workbench>) -> Div {
@@ -1212,43 +1478,27 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
                     .child(SharedString::from(note)),
             )
         });
-    let check_updates_card = card(t, false).child(setting_block_row(
-        t,
-        ("harnesses-check-updates", this.settings.row_state(), true),
-        (
-            t.setting("harnesses.checkUpdates.name"),
-            Some(t.setting("harnesses.checkUpdates.description")),
-        ),
-        Some(
-            switch_btn(
-                t,
-                "sw-harnesses-check-updates",
-                this.settings.check_agents,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.check_agents = !this.settings.check_agents;
-                    cx.notify();
-                },
-            )
-            .into_any_element(),
-        ),
-        check_updates_body,
-    ));
-    page = page
-        .child(first_group_head(
-            t,
-            t.setting("harnesses.checkUpdates.group"),
-            None,
-            None,
-            None,
-        ))
-        .child(check_updates_card);
+    let mut check = Some(check_updates_body.into_any_element());
+    let filter = this.settings.harness.filter.as_ref();
+    let query = filter
+        .map(|input| input.read(cx).value().trim().to_lowercase())
+        .unwrap_or_default();
     for installed in [true, false] {
-        let items = rows
+        let mut items = rows
             .iter()
             .filter(|item| item.installed == installed)
             .collect::<Vec<_>>();
+        let total = items.len();
+        if total == 0 {
+            continue;
+        }
+        if this.live.is_none() {
+            items.sort_by_cached_key(|h| h.name.to_lowercase());
+        }
+        let filtering = !installed && !query.is_empty();
+        if filtering {
+            items.retain(|item| matches_query(item, &query));
+        }
         let label = if installed {
             t.setting("harnesses.groups.installed")
         } else {
@@ -1259,9 +1509,53 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
         } else {
             "harnesses-missing"
         };
-        let mut group = col()
-            .id(row_id)
-            .child(group_head(t, label, Some(items.len()), None, None));
+        let header_action = if installed {
+            check.take()
+        } else {
+            filter.map(|input| {
+                row()
+                    .w(px(if this.settings.narrow_page {
+                        146.
+                    } else {
+                        218.
+                    }))
+                    .min_w_0()
+                    .min_h(px(28.))
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(icon("Search01Icon", 14., t.c("shell-muted")))
+                    .child(
+                        Input::new(input)
+                            .cleanable(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(t.ui)),
+                    )
+                    .into_any_element()
+            })
+        };
+        let title = if filtering {
+            format!("{label}  {} / {total}", items.len())
+        } else {
+            label.to_owned()
+        };
+        let heading = if installed {
+            first_group_head
+        } else {
+            group_head
+        };
+        let mut group = col().id(row_id).child(heading(
+            t,
+            &title,
+            (!filtering).then_some(total),
+            header_action,
+            None,
+        ));
         let columns = grid_columns(this.settings.body_width, items.len());
         let mut list = col().mt(px(12.)).gap(px(12.)).min_w_0().w_full();
         for (row_index, cells) in items.chunks(columns).enumerate() {
@@ -1338,6 +1632,13 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
         }
         if !items.is_empty() {
             group = group.child(list);
+        } else {
+            group = group.child(
+                div()
+                    .mt(px(12.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.setting("harnesses.noMatches")),
+            );
         }
         page = page.child(
             this.settings
@@ -1377,6 +1678,18 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn harness_query_accepts_the_display_name_and_the_program_id() {
+        let item = super::Harness {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            ..Default::default()
+        };
+        assert!(super::matches_query(&item, "google"));
+        assert!(super::matches_query(&item, "gravity"));
+        assert!(super::matches_query(&item, ""));
+        assert!(!super::matches_query(&item, "code"));
+    }
     use super::*;
     #[test]
     fn auto_fit_harness_cards_need_two_cells_and_the_full_gap() {

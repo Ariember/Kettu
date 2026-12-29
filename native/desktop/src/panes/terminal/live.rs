@@ -102,7 +102,12 @@ struct Unavailable {
 
 fn unavailable(this: &Workbench) -> Option<Unavailable> {
     let t = this.theme;
-    let row = &this.sessions[this.active];
+    let Some(row) = this.terminal_row().and_then(|id| this.sessions.get(id)) else {
+        return Some(Unavailable {
+            message: t.tr("Session unavailable.", "会话不可用。"),
+            inspect_worktree: false,
+        });
+    };
     if !this.services_ready() {
         return Some(Unavailable {
             message: if this.live.as_ref().is_some_and(|live| live.error.is_some()) {
@@ -114,9 +119,7 @@ fn unavailable(this: &Workbench) -> Option<Unavailable> {
         });
     }
     if this
-        .live_terminal
-        .panels
-        .get(&this.active)
+        .current_terminal_panel()
         .is_some_and(|p| p.home_sign_in)
     {
         return None;
@@ -130,11 +133,13 @@ fn unavailable(this: &Workbench) -> Option<Unavailable> {
             inspect_worktree: false,
         });
     }
-    if !this.live.as_ref().is_some_and(|live| {
-        live.projects
-            .iter()
-            .any(|p| p.path == row.project && !p.missing)
-    }) {
+    if this.page != crate::Page::Bots
+        && !this.live.as_ref().is_some_and(|live| {
+            live.projects
+                .iter()
+                .any(|p| p.path == row.project && !p.missing)
+        })
+    {
         return Some(Unavailable {
             message: t.tr("Project folder unavailable.", "项目目录不可用。"),
             inspect_worktree: false,
@@ -246,7 +251,7 @@ impl Workbench {
         }
         self.show_pane(Some(crate::Pane::Terminal), cx);
         self.load_terminals(cx);
-        if let Some(panel) = self.live_terminal.panels.get_mut(&self.active)
+        if let Some(panel) = self.current_terminal_panel_mut()
             && !panel.remote
             && !panel.restricted
             && !panel.creating()
@@ -280,7 +285,7 @@ impl Workbench {
             return;
         }
         self.load_terminals(cx);
-        let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
+        let Some(panel) = self.current_terminal_panel_mut() else {
             return;
         };
         if panel.restricted || panel.creating() || panel.error == Some(Action::List) {
@@ -313,7 +318,9 @@ impl Workbench {
         if unavailable(self).is_some() {
             return;
         }
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let Some(row) = self.sessions.get(id) else {
             return;
         };
@@ -347,7 +354,9 @@ impl Workbench {
         if unavailable(self).is_some() || self.is_remote_workspace() {
             return;
         }
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let Some(row) = self.sessions.get(id) else {
             return;
         };
@@ -389,7 +398,9 @@ impl Workbench {
         if self.overlay.is_some() {
             return;
         }
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let Some(row) = self.sessions.get(id) else {
             self.focus_terminal_fallback(window, cx);
             return;
@@ -457,7 +468,7 @@ impl Workbench {
         close_panel: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
+        let Some(panel) = self.current_terminal_panel_mut() else {
             return false;
         };
         let Some(id) = target.or_else(|| panel.focused()) else {
@@ -476,7 +487,9 @@ impl Workbench {
     }
 
     fn rename_live_terminal(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let owner = self.active;
+        let Some(owner) = self.terminal_row() else {
+            return;
+        };
         let Some(panel) = self.live_terminal.panels.get_mut(&owner) else {
             return;
         };
@@ -491,7 +504,7 @@ impl Workbench {
         let subscription = cx.subscribe(
             &input,
             move |this: &mut Workbench, input, event: &InputEvent, cx| {
-                if owner != this.active || input.read(cx).is_composing() {
+                if Some(owner) != this.terminal_row() || input.read(cx).is_composing() {
                     return;
                 }
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -510,7 +523,7 @@ impl Workbench {
     }
 
     fn refocus_live_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+        if let Some(panel) = self.current_terminal_panel_mut() {
             if let Some(focus) = panel
                 .focused()
                 .and_then(|id| panel.tab(id))
@@ -530,7 +543,7 @@ impl Workbench {
         direction: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
+        let Some(panel) = self.current_terminal_panel_mut() else {
             return;
         };
         let Some(search) = panel.search.as_mut().filter(|s| s.tab == tab) else {
@@ -569,7 +582,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let owner = self.active;
+        let Some(owner) = self.terminal_row() else {
+            return;
+        };
         let seed = self
             .terminal_selection_text(window, cx)
             .map(|s| s.trim().to_owned())
@@ -652,7 +667,7 @@ impl Workbench {
             &input,
             window,
             move |this: &mut Workbench, state, event: &InputEvent, _window, cx| {
-                if owner != this.active || state.read(cx).is_composing() {
+                if Some(owner) != this.terminal_row() || state.read(cx).is_composing() {
                     return;
                 }
                 match event {
@@ -717,9 +732,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some((tab, has_query)) = self
-            .live_terminal
-            .panels
-            .get(&self.active)
+            .current_terminal_panel()
             .and_then(|panel| panel.search.as_ref())
             .map(|s| (s.tab, !s.query.is_empty()))
         else {
@@ -736,7 +749,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
+        let Some(panel) = self.current_terminal_panel_mut() else {
             return false;
         };
         let Some(search) = panel.search.take() else {
@@ -765,9 +778,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let is_open = self
-            .live_terminal
-            .panels
-            .get(&self.active)
+            .current_terminal_panel()
             .is_some_and(|panel| panel.search.is_some());
         if is_open {
             self.close_live_terminal_search(window, cx);
@@ -799,7 +810,7 @@ impl Workbench {
         let bottom_active = !in_bottom
             || self.layout.bottom_terminal_used
             || self.bottom_terminal_has_focus(window, cx);
-        let Some(panel) = self.live_terminal.panels.get(&self.active) else {
+        let Some(panel) = self.current_terminal_panel() else {
             return false;
         };
         if let Some(search) = panel.search.as_ref() {
@@ -827,7 +838,7 @@ impl Workbench {
                 return false;
             }
             if panel.confirm.is_some() {
-                if let Some(panel) = this_panel_mut(&mut self.live_terminal.panels, self.active) {
+                if let Some(panel) = self.current_terminal_panel_mut() {
                     panel.confirm = None;
                 }
                 self.refocus_live_terminal(window, cx);
@@ -840,7 +851,7 @@ impl Workbench {
                 return true;
             }
             if panel.menu.is_some() {
-                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                if let Some(panel) = self.current_terminal_panel_mut() {
                     panel.menu = None;
                 }
                 self.refocus_live_terminal(window, cx);
@@ -848,7 +859,7 @@ impl Workbench {
                 return true;
             }
             if panel.held_input_notice.is_some() {
-                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                if let Some(panel) = self.current_terminal_panel_mut() {
                     panel.held_input_notice = None;
                 }
                 cx.notify();
@@ -858,7 +869,7 @@ impl Workbench {
                 if input.read(cx).is_composing() {
                     return false;
                 }
-                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                if let Some(panel) = self.current_terminal_panel_mut() {
                     panel.rename = None;
                 }
                 self.refocus_live_terminal(window, cx);
@@ -933,8 +944,7 @@ fn tabbar(
                     .child(
                         icon_tool_btn("term-live-rename-cancel", "Cancel01Icon", false, false, t)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active)
-                                {
+                                if let Some(panel) = this.current_terminal_panel_mut() {
                                     panel.rename = None;
                                 }
                                 this.refocus_live_terminal(window, cx);
@@ -974,7 +984,7 @@ fn tabbar(
                     }
                 })
                 .on_drop(cx.listener(move |this, d: &TermTabDrag, _, cx| {
-                    if d.row == owner && owner == this.active {
+                    if d.row == owner && Some(owner) == this.terminal_row() {
                         this.move_live_terminal_tab(d.tab, id, cx);
                     }
                 }))
@@ -983,7 +993,7 @@ fn tabbar(
                         this.close_live_terminal(Some(id), false, cx);
                     } else if is_double_click(event) {
                         this.rename_live_terminal(id, window, cx);
-                    } else if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                    } else if let Some(panel) = this.current_terminal_panel_mut() {
                         panel.select(id, allow_split);
                         cx.notify();
                     }
@@ -1058,7 +1068,7 @@ fn tabbar(
                 .role(Role::Button)
                 .aria_label(t.tr("More terminal actions", "更多终端操作"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                    if let Some(panel) = this.current_terminal_panel_mut() {
                         panel.menu = if panel.menu == Some(TabMenu::CloseMenu) {
                             None
                         } else {
@@ -1081,8 +1091,7 @@ fn tabbar(
                             t.tr("Split", "拆分")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let Some(panel) = this.live_terminal.panels.get_mut(&this.active)
-                            else {
+                            let Some(panel) = this.current_terminal_panel_mut() else {
                                 return;
                             };
                             if panel.creating() {
@@ -1128,7 +1137,7 @@ fn tabbar(
                         t.tr("New terminal in…", "在目录中新建终端…")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                        if let Some(panel) = this.current_terminal_panel_mut() {
                             panel.menu = if panel.menu == Some(TabMenu::NewMenu) {
                                 None
                             } else {
@@ -1320,9 +1329,7 @@ fn search_bar(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let changed = this
-                                .live_terminal
-                                .panels
-                                .get_mut(&this.active)
+                                .current_terminal_panel_mut()
                                 .and_then(|panel| panel.search.as_mut())
                                 .filter(|s| s.tab == tab)
                                 .map(|s| {
@@ -1365,9 +1372,7 @@ fn search_bar(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let changed = this
-                                .live_terminal
-                                .panels
-                                .get_mut(&this.active)
+                                .current_terminal_panel_mut()
                                 .and_then(|panel| panel.search.as_mut())
                                 .filter(|s| s.tab == tab)
                                 .map(|s| {
@@ -1480,7 +1485,9 @@ fn viewport(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let id = this.active;
+    let Some(id) = this.terminal_row() else {
+        return div();
+    };
     let t = this.theme;
     let local_started = !this.is_remote_workspace()
         && this
@@ -1772,7 +1779,7 @@ fn viewport(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
-                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                if let Some(panel) = this.current_terminal_panel_mut() {
                     panel.focus_side(side == TermSide::Right);
                     panel.focus_requested = false;
                 }
@@ -1783,7 +1790,7 @@ fn viewport(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, _, window, cx| {
-                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                if let Some(panel) = this.current_terminal_panel_mut() {
                     panel.focus_side(side == TermSide::Right);
                     panel.focus_requested = false;
                 }
@@ -1845,7 +1852,7 @@ fn viewport(
             this.live_terminal_key(id, tab, event, window, cx);
         }))
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
-            if this.active != id {
+            if this.terminal_row() != Some(id) {
                 return;
             }
             let dy = event.delta.pixel_delta(px(metrics.line)).y.as_f32();
@@ -2008,7 +2015,7 @@ fn preserved_drafts_strip(count: usize, t: Theme, cx: &mut Context<Workbench>) -
             .role(Role::Button)
             .aria_label(t.tr("Dismiss", "关闭"))
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                if let Some(panel) = this.current_terminal_panel_mut() {
                     panel.preserved_drafts = 0;
                     cx.notify();
                 }
@@ -2061,18 +2068,14 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
             .on_click(cx.listener(move |this, _, _, cx| {
                 let retry_search = action == Action::Search
                     && this
-                        .live_terminal
-                        .panels
-                        .get(&this.active)
+                        .current_terminal_panel()
                         .and_then(|panel| panel.search.as_ref())
                         .is_some_and(|s| !s.query.is_empty());
                 let search_tab = this
-                    .live_terminal
-                    .panels
-                    .get(&this.active)
+                    .current_terminal_panel()
                     .and_then(|panel| panel.search.as_ref())
                     .map(|s| s.tab);
-                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                if let Some(panel) = this.current_terminal_panel_mut() {
                     panel.error = None;
                     panel.new_requested = false;
                     panel.sign_in = None;
@@ -2084,13 +2087,6 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
                 }
             })),
         )
-}
-
-fn this_panel_mut(
-    panels: &mut std::collections::HashMap<usize, Panel>,
-    id: usize,
-) -> Option<&mut Panel> {
-    panels.get_mut(&id)
 }
 
 fn confirm_close_all_overlay(
@@ -2200,7 +2196,7 @@ fn folder_option_row(
         .hover(|s| s.bg(t.c("bg-hover")))
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+            if let Some(p) = this.current_terminal_panel_mut() {
                 p.menu = None;
             }
             this.create_live_terminal_in_option(false, key.clone(), cx);
@@ -2307,10 +2303,12 @@ fn tab_menu_overlay(
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                if let Some(p) = this.current_terminal_panel_mut() {
                                     p.menu = None;
                                 }
-                                this.run_live_project_script(script_id.clone(), window, cx);
+                                if this.page == crate::Page::Chat {
+                                    this.run_live_project_script(script_id.clone(), window, cx);
+                                }
                             }))
                             .child(icon(
                                 match script.icon.as_deref() {
@@ -2441,7 +2439,7 @@ fn tab_menu_overlay(
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                if let Some(p) = this.current_terminal_panel_mut() {
                                     p.menu = None;
                                 }
                                 this.create_live_terminal_with(false, Some(rel.clone()), None, cx);
@@ -2487,7 +2485,7 @@ fn tab_menu_overlay(
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                if let Some(p) = this.current_terminal_panel_mut() {
                                     p.menu = None;
                                 }
                                 if let Some(id) = terminal_id.as_deref() {
@@ -2515,7 +2513,7 @@ fn tab_menu_overlay(
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                if let Some(p) = this.current_terminal_panel_mut() {
                                     p.menu = None;
                                 }
                                 this.rename_live_terminal(fid, window, cx);
@@ -2541,7 +2539,7 @@ fn tab_menu_overlay(
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                if let Some(p) = this.current_terminal_panel_mut() {
                                     p.menu = None;
                                 }
                                 this.clear_live_terminal(fid, cx);
@@ -2570,7 +2568,7 @@ fn tab_menu_overlay(
                         .hover(|s| s.bg(t.c("bg-hover")))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                            if let Some(p) = this.current_terminal_panel_mut() {
                                 p.menu = None;
                             }
                             let _ = this.close_all_live_terminals(
@@ -2603,7 +2601,7 @@ fn tab_menu_overlay(
                         .hover(|s| s.bg(t.c("bg-hover")))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                            if let Some(p) = this.current_terminal_panel_mut() {
                                 p.menu = None;
                             }
                             let _ = this.close_all_live_terminals(
@@ -2636,7 +2634,7 @@ fn tab_menu_overlay(
                         .hover(|s| s.bg(t.c("danger-tint")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                            if let Some(p) = this.current_terminal_panel_mut() {
                                 p.menu = None;
                             }
                             let _ = this.close_all_live_terminals(None, true, false, cx);
@@ -2703,7 +2701,7 @@ fn confirm_stop(
                         t,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                        if let Some(panel) = this.current_terminal_panel_mut() {
                             panel.confirm = None;
                         }
                         this.refocus_live_terminal(window, cx);
@@ -2720,7 +2718,7 @@ fn confirm_stop(
                         t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                        if let Some(panel) = this.current_terminal_panel_mut() {
                             panel.confirm = None;
                             this.terminal_request(
                                 Action::Kill { close_panel },
@@ -2786,7 +2784,9 @@ pub(super) fn render(
     }
     this.load_terminals(cx);
     this.sync_terminal_selection(window, cx);
-    let id = this.active;
+    let Some(id) = this.terminal_row() else {
+        return pane.into_any_element();
+    };
     let metrics = Metrics::new(
         f32::from(this.settings.terminal_font_size),
         this.settings.terminal_family(),
@@ -2859,7 +2859,7 @@ pub(super) fn render(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                if let Some(p) = this.live_terminal.panels.get_mut(&this.active)
+                if let Some(p) = this.current_terminal_panel_mut()
                     && p.menu.take().is_some()
                 {
                     cx.notify();
@@ -2909,7 +2909,7 @@ pub(super) fn render(
                             .aria_label(t.tr("New terminal in…", "在目录中新建终端…"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                if let Some(p) = this.current_terminal_panel_mut() {
                                     p.menu = if p.menu == Some(TabMenu::NewMenu) {
                                         None
                                     } else {

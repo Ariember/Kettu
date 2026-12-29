@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { basename, relative } from 'node:path'
 import {
   MAX_PINNED_MODELS,
+  reorderPinnedModels,
   type AgentDetails,
   type AgentOptions,
   type AgentProvider,
@@ -21,9 +22,14 @@ import {
   type ProviderBalance,
 } from '@shared/agent-host'
 import {
+  canonicalClaudeModel,
   harnessOf,
   isAgentId,
   isDefaultAgent,
+  isFullAccessMode,
+  isStartMode,
+  isSyntheticClaudeGatewayAlias,
+  isUnrestrictedSandboxMode,
   MULTI_AGENT_HARNESSES,
   signsInWithKeyOnly,
   sortAgentIds,
@@ -35,7 +41,29 @@ import {
   type HarnessId,
 } from '@shared/agents'
 import { compactSteps, takesAutoCompact, type CompactUnit } from '@shared/auto-compact'
-import { decodeProviderModelChoice, supportsModelProviders } from '@shared/agent-providers'
+import {
+  decodeProviderModelChoice,
+  encodeProviderModelChoice,
+  formatContextTokens,
+  isKettuManagedModelChoice,
+  protocolsForModel,
+  resolveProviderEffortOption,
+  resolveProviderRoute,
+  supportsModelProviders,
+  type AgentProvidersConfig,
+} from '@shared/agent-providers'
+import type { AgentGateway, AgentGatewayModels } from '@shared/agent-gateway'
+import { candidateExhaustedResetAt, candidateRemainingPercent } from '@shared/at-limit'
+import { modelHasNoLevels } from '@shared/effort'
+import { matchModelVendor } from '@shared/model-vendor'
+import { readModelLine, shownModelParts } from '@shared/model-line'
+import { resolveModelOrigins, type ModelOriginItem } from '@shared/provider-model-display'
+import {
+  offeredProviderModels,
+  providerModelsCleared,
+  PROVIDER_NEW_MODELS,
+  type ModelProvider,
+} from '@shared/providers'
 import {
   resolveHarnessCapabilities,
   summarizeHarnessCapabilities,
@@ -46,9 +74,15 @@ import {
 } from '@shared/harness-capabilities'
 import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
 import { awaitsPackage, hasProgram, isHarnessInstalled } from '@shared/harness-install-state'
+import { sortHarnessesByName } from '@shared/harness-list'
 import type { IdleReleaseState } from '@shared/idle-release'
 import { redactLogText } from '@shared/log/process-log'
-import { limitLevel, summarizeAgentPlanLimits, type LimitLevel } from '@shared/plan-limits'
+import {
+  limitLevel,
+  modelOptionForValue,
+  summarizeAgentPlanLimits,
+  type LimitLevel,
+} from '@shared/plan-limits'
 import { portErrorCode } from '@shared/port-rpc'
 import {
   isAgentAffectedByProxyOutage,
@@ -59,6 +93,7 @@ import {
 import { agentColor, piPermissionModesEnabled, type SettingsFile } from '@shared/settings'
 import { orderSignInMethods, resolveSignInRecovery } from '@shared/sign-in-recovery'
 import { selectChoices } from './live-agents'
+import { validateMarketBrowserUrl } from './authorization-url'
 import { providerTerminalKey, signInMethods, type WireSignIn } from './live-agent-signin'
 import { googleSignIn, type WireGoogleSignIn } from './live-agent-google'
 import { publicProxy } from './live-network-preferences'
@@ -307,7 +342,7 @@ export interface WireProxyTestResult {
   source: 'custom' | 'agent-custom' | 'env' | 'system' | 'direct' | null
   latencyMs: number | null
   errorCode: string | null
-  issue: 'invalid' | 'socks-credentials' | null
+  issue: 'invalid' | 'socks-credentials' | 'path-query-fragment' | null
 }
 
 export interface WirePlanResetCredit {
@@ -380,6 +415,9 @@ export interface WireHarnessCapabilitySummary {
 
 export interface WireAgentPanel {
   agentId: AgentId
+  configCreated: boolean
+  configFolder: string | null
+  gateway: AgentGateway | null
   credentialExpired: boolean
   canClearCredentials: boolean
   sharesSignIn: boolean
@@ -531,7 +569,18 @@ function safeChoices(
   const opt = entry.config.find((item) => item.category === category && item.type === 'select')
   if (!opt) return []
   try {
-    return selectChoices(agentId, opt)
+    const choices = selectChoices(
+      agentId,
+      category === 'model' ? { ...opt, choices: officialChoices(entry) } : opt,
+    )
+    if (category !== 'mode') return choices
+    return choices.map(({ id, name }) => ({
+      id,
+      name,
+      ...(isFullAccessMode(id, agentId) || isUnrestrictedSandboxMode(id)
+        ? { fullAccess: true }
+        : {}),
+    }))
   } catch {
     return []
   }
@@ -628,7 +677,10 @@ export function projectProxyTestResult(raw: ProxyTestResult): WireProxyTestResul
     source: null,
     latencyMs: null,
     errorCode: null,
-    issue: raw.issue === 'socks-credentials' ? 'socks-credentials' : 'invalid',
+    issue:
+      raw.issue === 'socks-credentials' || raw.issue === 'path-query-fragment'
+        ? raw.issue
+        : 'invalid',
   }
 }
 
@@ -737,6 +789,11 @@ export function projectAgentPanel(
   const capabilitiesSummary = summarizeHarnessCapabilities(resolvedCapabilities)
   return {
     agentId: status.id,
+    configCreated: !status.isDefault && status.configDir?.created === true,
+    configFolder: status.configDir?.runs
+      ? safeText(compactPlace(status.configDir.runs), 240)
+      : null,
+    gateway: publicGateway(status.gateway),
     credentialExpired: recovery.credentialExpired,
     canClearCredentials: recovery.canClearCredentials,
     sharesSignIn: status.sharesSignIn === true,
@@ -1468,11 +1525,576 @@ export function projectAutoCompact(
   }
 }
 
+function publicGateway(raw: AgentGateway | undefined): AgentGateway | null {
+  if (!raw) return null
+  const address = safeText(raw.address, 256)
+  // The host sends an address, never a URL with user info, a query or a fragment.
+  if (!address || /[@?#]/.test(address)) return null
+  return {
+    address,
+    file: raw.file ? safeText(compactPlace(raw.file), 240) : null,
+    revision: raw.revision,
+    checkedAt: raw.checkedAt,
+    trouble:
+      raw.trouble === 'not-running' ||
+      raw.trouble === 'key-refused' ||
+      raw.trouble === 'unreachable'
+        ? raw.trouble
+        : null,
+  }
+}
+
+const GOOGLE_SECURITY = 'https://myaccount.google.com/security'
+const GOOGLE_ALERTS = 'https://support.google.com/accounts?p=al_alert'
+
+function verificationLinks(status: AgentStatus) {
+  if (!status.limitsError) return null
+  const action = status.limitsErrorAction
+  if (!action && !/\bVALIDATION_REQUIRED\b|verify\s+your\s+account/i.test(status.limitsError)) {
+    return null
+  }
+  const antigravity = status.harnessId === 'antigravity'
+  const https = (url: unknown) => {
+    const valid = validateMarketBrowserUrl(url)
+    return valid?.startsWith('https://') ? valid : null
+  }
+  const verify = https(action?.url) ?? (antigravity ? GOOGLE_SECURITY : null)
+  const help = https(action?.learnMoreUrl) ?? (antigravity && !action ? GOOGLE_ALERTS : null)
+  return { verify, help }
+}
+
+function verificationNotice(status: AgentStatus) {
+  const links = verificationLinks(status)
+  if (!links) return null
+  return {
+    verify: !!links.verify,
+    help: !!links.help,
+    fallback: links.verify === GOOGLE_SECURITY,
+  }
+}
+
+function limitsError(status: AgentStatus) {
+  const message = status.limitsError
+  if (!message) return null
+  return safeText(message.replace(/https?:\/\/\S+/gi, '[URL]'), 240)
+}
+
+function ownOption(entry: AgentOptions | undefined) {
+  return entry?.config.find((item) => item.category === 'model' && item.type === 'select')
+}
+
+function officialChoices(entry: AgentOptions | undefined) {
+  return (ownOption(entry)?.choices ?? []).filter(
+    (item) => !isKettuManagedModelChoice(item) && !decodeProviderModelChoice(item.value),
+  )
+}
+
+function modelAliases(entry: AgentOptions | undefined) {
+  const aliases = new Map<string, string>()
+  for (const choice of officialChoices(entry)) {
+    if (
+      choice.shownAs &&
+      safeText(choice.shownAs, 256) === choice.shownAs &&
+      safeText(choice.value, 256) === choice.value
+    ) {
+      aliases.set(choice.value, choice.shownAs)
+    }
+  }
+  return aliases
+}
+
+function quotaChoices(status: AgentStatus, entry: AgentOptions | undefined, now: number) {
+  const option = ownOption(entry)
+  const models = officialChoices(entry)
+  const selected = option?.value
+  const defaultModel =
+    typeof selected === 'string' && models.some((m) => m.value === selected)
+      ? selected
+      : models[0]?.value
+  const readings = new Map<
+    string,
+    { exhausted: boolean; resetsAt: number | null; left: number | null }
+  >()
+  if (status.limits?.length) {
+    for (const value of ['', ...models.map((model) => model.value)]) {
+      if (value && safeText(value, 256) !== value) continue
+      const selected = modelOptionForValue(option, value || defaultModel)
+      const quota = candidateExhaustedResetAt(status.limits, selected, now)
+      const left = candidateRemainingPercent(status.limits, selected, now)
+      if (quota.exhausted || left !== null) readings.set(value, { ...quota, left })
+    }
+  }
+  return {
+    signedOut: status.signIn === 'required' || status.credentialExpired === true,
+    defaultModel: safeText(defaultModel, 256),
+    readings: Object.fromEntries(readings),
+  }
+}
+
+interface ModelDetail {
+  id: string
+  name: string
+  noLevels: boolean
+  modelId: string
+  sourceId: string
+  compactKey: string | null
+  context: string
+  efforts: WireSettingsChoice[]
+}
+
+function modelEfforts(
+  choices: readonly { value: string; name: string }[] | undefined,
+): WireSettingsChoice[] {
+  return (choices ?? []).flatMap(({ value, name }) =>
+    value && safeText(value, 64) === value
+      ? [{ id: value, name: safeText(name, 128) ?? value }]
+      : [],
+  )
+}
+
+/** Settings, roles and the lightweight task picker all use the same model identities. */
+export function agentModelRows(
+  status: AgentStatus,
+  entry: AgentOptions | undefined,
+  config: AgentProvidersConfig | undefined,
+  providers: readonly ModelProvider[],
+) {
+  const { id, harnessId, account } = status
+  const own = officialChoices(entry)
+  const bound = supportsModelProviders(harnessId) ? config : undefined
+  const officialDisabled = bound?.officialDisabled === true
+  const rows: ModelDetail[] = []
+  const items: ModelOriginItem[] = []
+  const seen = new Set<string>()
+  const add = (row: ModelDetail, sourceName: string, sourceHint?: string) => {
+    if (seen.has(row.id) || safeText(row.id, 1024) !== row.id) return
+    seen.add(row.id)
+    rows.push(row)
+    items.push({
+      key: row.id,
+      modelId: row.modelId,
+      displayName: row.name,
+      sourceId: row.sourceId,
+      sourceName,
+      ...(sourceHint ? { sourceHint } : {}),
+    })
+  }
+  const visible = own.filter((c) => !c.shownAs)
+  const groups = new Set(visible.map((c) => c.group).filter(Boolean))
+  const via = new Set(
+    visible.flatMap((c) => /(?:^|\s·\s)via (\S.*)$/.exec(c.description ?? '')?.[1]?.trim() ?? []),
+  )
+  const gateway = via.size === 1 ? safeText([...via][0], 128) : null
+  const ownSource =
+    gateway || (account && account.kind !== 'none' ? safeText(account.label, 128) : null) || ''
+  const fallback = entry?.config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  if (!officialDisabled) {
+    const listed = new Map(safeChoices(id, entry, 'model').map((choice) => [choice.id, choice]))
+    for (const choice of visible) {
+      const value = choice.value
+      const name = safeText(listed.get(value)?.name, 256)
+      if (!name) continue
+      const raw = choice.modelId && !value.endsWith('/' + choice.modelId) ? choice.modelId : value
+      const modelId = safeText(raw, 512) ?? value
+      const group =
+        groups.size > 1 && account?.kind !== 'gateway' ? safeText(choice.group, 128) : null
+      const compactKey = harnessId === 'claude-code' ? canonicalClaudeModel(value) : value
+      const length = account?.kind === 'gateway' && /\[(\d+[km])\]$/i.exec(modelId)?.[1]
+      const effort = entry?.levels?.[value] ?? fallback
+      add(
+        {
+          id: value,
+          name,
+          noLevels: modelHasNoLevels(entry?.noLevels, value),
+          modelId,
+          sourceId: group ? 'native:' + group : '',
+          context: length ? length.toUpperCase() : formatContextTokens(choice.contextWindow ?? 0),
+          compactKey:
+            harnessId === 'claude-code' && isSyntheticClaudeGatewayAlias(compactKey)
+              ? null
+              : compactKey,
+          efforts: modelHasNoLevels(entry?.noLevels, value) ? [] : modelEfforts(effort?.choices),
+        },
+        group ?? ownSource,
+      )
+    }
+  }
+
+  const cleared: { id: string; name: string }[] = []
+  const byId = new Map(providers.map((p) => [p.id, p]))
+  for (const binding of bound?.bindings ?? []) {
+    const provider = byId.get(binding.providerId)
+    if (
+      !provider ||
+      provider.disabled ||
+      resolveProviderRoute(harnessId, provider, binding).kind === 'unavailable'
+    )
+      continue
+    const source = safeText(provider.name, 128) ?? provider.id
+    if (providerModelsCleared(provider)) {
+      if (!provider.disabled) cleared.push({ id: provider.id, name: source })
+      continue
+    }
+    const offered = offeredProviderModels(provider)
+    const main = binding.mainModel?.trim()
+    const ids = offered.length ? offered.map((m) => m.id) : main ? [main] : []
+    const models = new Map(offered.map((m) => [m.id, m]))
+    const host = Object.values(provider.endpoints).flatMap((url) => {
+      try {
+        return [new URL(url).host]
+      } catch {
+        return []
+      }
+    })[0]
+    for (const modelId of ids) {
+      if (protocolsForModel(harnessId, modelId).length === 0) continue
+      const model = models.get(modelId)
+      const effort = resolveProviderEffortOption({
+        harnessId,
+        providerView: { providerId: provider.id, model: modelId },
+        providerRecord: provider,
+        knownLevels: entry?.levels,
+        fallbackOption: undefined,
+        pickedValue: undefined,
+      })
+      add(
+        {
+          id: encodeProviderModelChoice(provider.id, modelId),
+          name: safeText(model?.name, 256) ?? modelId,
+          noLevels: !effort?.choices?.length,
+          modelId,
+          sourceId: provider.id,
+          context:
+            model?.codexKeepsWindow && harnessId === 'codex'
+              ? ''
+              : formatContextTokens(model?.contextWindow ?? 0),
+          compactKey: null,
+          efforts: modelEfforts(effort?.choices),
+        },
+        source,
+        host,
+      )
+    }
+  }
+  const origins = resolveModelOrigins(items)
+  return {
+    agentId: id,
+    rows: rows.map((row) => ({
+      namedSource: row.sourceId ? (origins.get(row.id)?.source ?? '') : (gateway ?? ''),
+      ...row,
+      ...(origins.get(row.id) ?? { source: '', upstream: '' }),
+    })),
+    aliases: Object.fromEntries(modelAliases(entry)),
+    implicitModels: providers
+      .filter((provider) => !provider.disabled && !provider.modelsPicked)
+      .map((provider) => provider.id),
+    officialDisabled,
+    cleared,
+    writes: bound?.bindings.some((binding) => binding.terminal?.enabled === true) ?? false,
+    observedAt: entry?.observedAt ?? null,
+    withheld:
+      harnessId === 'cursor' &&
+      !entry?.newModels?.length &&
+      own.length > 1 &&
+      !own.some((c) => /claude|gpt|gemini/i.test(c.value + ' ' + c.name)),
+  }
+}
+
+const MAKERS = [
+  ['claude', 'Anthropic'],
+  ['openai', 'OpenAI'],
+  ['gemini', 'Google'],
+  ['deepseek', 'DeepSeek'],
+  ['kimi', 'Kimi'],
+  ['zhipu', 'Z.AI'],
+  ['qwen', 'Qwen'],
+  ['minimax', 'MiniMax'],
+  ['grok', 'xAI'],
+  ['mistral', 'Mistral'],
+] as const
+
+function gatewayModels(result: AgentGatewayModels) {
+  const makers = new Map<string, string>(MAKERS)
+  const order = new Map<string, number>(MAKERS.map(([, title], i) => [title, i]))
+  const totals = new Map<string, number>()
+  const models = result.models.flatMap((m) => {
+    if (!m.id || safeText(m.id, 512) !== m.id || m.missingUpstream) return []
+    const name = safeText(m.name, 256) ?? m.id
+    const mark = matchModelVendor({ value: m.id, name })
+    const brand = mark?.kind === 'vendor' ? mark.vendor : mark?.brand
+    const maker = brand ? (makers.get(brand) ?? brand) : ''
+    totals.set(maker, (totals.get(maker) ?? 0) + 1)
+    return [
+      {
+        id: m.id,
+        name,
+        maker,
+        enabled: m.enabled === true,
+        context: formatContextTokens(m.contextWindow ?? 0),
+      },
+    ]
+  })
+  const rank = (name: string) => order.get(name) ?? (name ? MAKERS.length : MAKERS.length + 1)
+  models.sort(
+    (a, b) =>
+      rank(a.maker) - rank(b.maker) ||
+      (totals.get(b.maker) ?? 0) - (totals.get(a.maker) ?? 0) ||
+      a.maker.localeCompare(b.maker),
+  )
+  return { newModels: result.newModels, models }
+}
+
+function dshDiagnostics(details: AgentDetails) {
+  const dsh = details.dsh
+  if (!dsh) return null
+  const plugin = (
+    p: (typeof dsh.activePlugins)[number] | (typeof dsh.otherProfilePlugins)[number],
+  ) => ({
+    name: safeText(p.name, 160),
+    title: safeText(p.title, 160),
+    description: safeText(p.description, 400),
+    version: safeText(p.version, 80),
+    clientUi: p.hasClientUi === true,
+  })
+  return {
+    profile: safeText(dsh.profile, 80),
+    supportsPresets: dsh.supportsPresets,
+    profileExists: dsh.profileExists,
+    active: dsh.activePlugins.map((p) => ({ ...plugin(p), status: p.status })),
+    others: dsh.otherProfilePlugins.map((p) => ({
+      ...plugin(p),
+      profiles: p.profiles.map((s) => safeText(s, 80)).filter(Boolean),
+    })),
+    warnings: dsh.warnings.map((warning) => ({
+      kind: warning.kind,
+      plugin: safeText(warning.plugin, 160),
+      message: safeText(warning.message, 480),
+    })),
+  }
+}
+
+function checkedIds(raw: unknown, max: number): string[] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > max ||
+    raw.some((id) => typeof id !== 'string' || !id || safeText(id, 512) !== id) ||
+    new Set(raw).size !== raw.length
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  return raw as string[]
+}
+
+async function roleModelLines(port: HostRequester, settings: SettingsFile, raw: unknown) {
+  if (!Array.isArray(raw) || raw.length > 4096) throw new PreviewError('invalid_request')
+  const queries = raw.map((entry: unknown) => {
+    if (!Array.isArray(entry) || entry.length !== 3) throw new PreviewError('invalid_request')
+    const [agent, model, effort] = entry as unknown[]
+    if (
+      typeof agent !== 'string' ||
+      typeof model !== 'string' ||
+      typeof effort !== 'string' ||
+      [agent, model, effort].some((value) => value.length > 1024)
+    )
+      throw new PreviewError('invalid_request')
+    return { agent, model, effort }
+  })
+  const [statuses, options, configs, providers] = await Promise.all([
+    port.request('agents.list', undefined),
+    port.request('agents.options', undefined),
+    port.request('agentProviders.listAll', undefined),
+    port.request('providers.list', undefined),
+  ])
+  const cache = new Map<AgentId, ReturnType<typeof agentModelRows>>()
+  const line = readModelLine(settings.appearance.modelLine)
+  const parts = shownModelParts(line)
+  return queries.map(({ agent, model, effort }) => {
+    if (!model) return null
+    const status = statuses.find((item) => item.id === agent)
+    if (status && !cache.has(status.id)) {
+      const entry = options.find((item) => item.agentId === status.id)
+      cache.set(status.id, agentModelRows(status, entry, configs[status.id], providers))
+    }
+    const table = status && cache.get(status.id)
+    const value = table && Object.hasOwn(table.aliases, model) ? table.aliases[model] : model
+    const row = table?.rows.find((item) => item.id === value)
+    const decoded = decodeProviderModelChoice(model)
+    const provider = decoded && providers.find((p) => p.id === decoded.providerId)
+    const record = provider?.models.find((m) => m.id === decoded?.modelId)
+    const name = row?.name ?? safeText(record?.name, 256) ?? decoded?.modelId ?? model
+    const origin = row?.namedSource ?? safeText(provider?.name, 128) ?? ''
+    const upstream = row?.upstream ?? ''
+    const source =
+      line.source === 'full' ? [origin, upstream].filter(Boolean).join(' · ') : upstream || origin
+    const words = { model: name, effort, source }
+    const shown = parts.filter((part) => words[part])
+    const label = shown.reduce((text, part, i) => {
+      const separator = part === 'source' || shown[i - 1] === 'source' ? ' · ' : ' '
+      return text ? text + separator + words[part] : words[part]
+    }, '')
+    return safeText(label, 768)
+  })
+}
+
+/** The agent page has a narrow set of operations. The service keeps config paths and keys. */
+export async function agentSettingsPage(
+  port: HostRequester,
+  settings: SettingsFile,
+  data: Record<string, unknown>,
+) {
+  const { agentId, op } = data
+  if (data.action === 'agentPage' && op === 'roleModels') {
+    if (Object.keys(data).some((key) => !['action', 'op', 'roles'].includes(key))) {
+      throw new PreviewError('unexpected_field')
+    }
+    try {
+      return await roleModelLines(port, settings, data.roles)
+    } catch (error) {
+      throw mapAgentHostError(error, 'request_failed')
+    }
+  }
+  if (
+    data.action !== 'agentPage' ||
+    !isAgentId(agentId) ||
+    harnessOf(agentId) === 'fake-agent' ||
+    typeof op !== 'string'
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  const fields = (...extra: string[]) => {
+    const allowed = ['action', 'agentId', 'op', ...extra]
+    if (Object.keys(data).some((key) => !allowed.includes(key))) {
+      throw new PreviewError('unexpected_field')
+    }
+  }
+  try {
+    if (op === 'verifyAccount') {
+      fields('link')
+      if (data.link !== 'verify' && data.link !== 'help') throw new PreviewError('invalid_request')
+      const status = (await port.request('agents.list', undefined)).find((s) => s.id === agentId)
+      if (!status || status.disabled || status.hidden || status.registered === false) {
+        throw new PreviewError('not_found')
+      }
+      // Re-resolve at click time. Neither credentials in a verification URL nor an
+      // arbitrary client-provided URL should cross the preview protocol.
+      const url = verificationLinks(status)?.[data.link]
+      if (!url) throw new PreviewError('operation_restricted')
+      const { openSystemBrowser } = await import('./live-market-calls')
+      await openSystemBrowser(url, new AbortController().signal)
+      return { agentId, opened: true }
+    }
+    if (op === 'dsh') {
+      fields()
+      if (agentId !== 'deepseek') throw new PreviewError('invalid_request')
+      return {
+        agentId,
+        diagnostics: dshDiagnostics(await port.request('agents.details', { agentId })),
+      }
+    }
+    if (op === 'gateway' || op === 'readGateway' || op === 'refreshGateway') {
+      fields()
+      let refreshFailed = false
+      if (op !== 'readGateway') {
+        try {
+          await port.request('agents.refreshGateway', { agentId, force: op === 'refreshGateway' })
+        } catch {
+          // A failed refresh does not invalidate the model list already saved by the host.
+          refreshFailed = true
+        }
+      }
+      const list = await port.request('agents.gatewayModels', { agentId })
+      return { agentId, ...gatewayModels(list), refreshFailed }
+    }
+    if (op === 'gatewayTicks') {
+      fields('ids', 'enabled')
+      const ids = checkedIds(data.ids, 10_000)
+      if (typeof data.enabled !== 'boolean') throw new PreviewError('invalid_request')
+      const result = await port.request('agents.updateGateway', {
+        agentId,
+        ticks: { ids, enabled: data.enabled },
+      })
+      return { agentId, ...gatewayModels(result) }
+    }
+    if (op === 'gatewayPolicy') {
+      fields('newModels')
+      const newModels = PROVIDER_NEW_MODELS.find((policy) => policy === data.newModels)
+      if (!newModels) throw new PreviewError('invalid_request')
+      const result = await port.request('agents.updateGateway', { agentId, newModels })
+      return { agentId, ...gatewayModels(result) }
+    }
+    if (op === 'unpin' || op === 'reorder') {
+      fields('ids')
+      const ids = checkedIds(data.ids, op === 'unpin' ? 1 : MAX_PINNED_MODELS)
+      const options = await port.request('agents.options', undefined)
+      const entry = options.find((one) => one.agentId === agentId)
+      const aliases = modelAliases(entry)
+      const pins = entry?.pinned ?? []
+      const saved = ids.flatMap((id) => pins.filter((v) => (aliases.get(v) ?? v) === id))
+      if (op === 'unpin') {
+        for (const model of saved) {
+          await port.request('agents.pinModel', { agentId, model, pinned: false })
+        }
+      } else if (saved.length) {
+        await port.request('agents.setPinnedModels', {
+          agentId,
+          models: reorderPinnedModels(pins, saved),
+          reorder: true,
+        })
+      }
+      return await buildAgentsOverview(port, settings, { requireOptions: true })
+    }
+    fields()
+    if (op !== 'models' && op !== 'refreshModels' && op !== 'firstModels') {
+      throw new PreviewError('invalid_request')
+    }
+    const statuses = await port.request('agents.list', undefined)
+    const active = statuses.filter(
+      (s) => s.registered !== false && !s.hidden && !s.uninstalled && isAgentId(s.id),
+    )
+    const status = active.find((s) => s.id === agentId)
+    if (!status) throw new PreviewError('not_found')
+    const config = supportsModelProviders(status.harnessId)
+      ? (await port.request('agentProviders.listAll', undefined))[agentId]
+      : undefined
+    let refresh: 'read' | 'later' | 'unread' | null = null
+    if (op !== 'models' && !config?.officialDisabled && !status.disabled) {
+      if (op === 'refreshModels') {
+        refresh = await port.request('agents.refreshOptions', { agentId })
+      } else {
+        await port.request('agents.readFirstOptions', { agentId })
+      }
+    }
+    const [options, providers] = await Promise.all([
+      port.request('agents.options', undefined),
+      config?.bindings.length ? port.request('providers.list', undefined) : [],
+    ])
+    const entries = new Map(options.map((one) => [one.agentId, one]))
+    const now = Date.now()
+    const stored = settings.startModes?.[agentId]
+    return {
+      ...agentModelRows(status, entries.get(agentId), config, providers),
+      verifyAccount: verificationNotice(status),
+      storedModeDanger:
+        isStartMode(agentId, stored) &&
+        (isFullAccessMode(stored, agentId) || isUnrestrictedSandboxMode(stored)),
+      refresh,
+      quotas: Object.fromEntries(
+        active.map((s) => [s.id, quotaChoices(s, entries.get(s.id), now)]),
+      ),
+    }
+  } catch (error) {
+    throw mapAgentHostError(error, 'request_failed')
+  }
+}
+
 interface LightModelChoice {
   id: string
   name: string
   group: string | null
   provider: boolean
+  upstream?: string
+  aliases?: string[]
 }
 
 async function lightSources(port: HostRequester) {
@@ -1543,7 +2165,8 @@ export async function lightModelChoices(port: HostRequester, read: boolean) {
     providers,
   })
   const byProvider = new Map(providers.map((provider) => [provider.id, provider]))
-  return statuses.map(({ id, harnessId }) => {
+  return statuses.map((status) => {
+    const { id, harnessId } = status
     const models: LightModelChoice[] = []
     if (!(supportsModelProviders(harnessId) && configs[id]?.officialDisabled)) {
       const option = options
@@ -1553,7 +2176,7 @@ export async function lightModelChoices(port: HostRequester, read: boolean) {
         const choices = (option.choices ?? []).filter(
           (c) =>
             c.shownAs === undefined &&
-            !c.value.startsWith('kettu_') &&
+            !isKettuManagedModelChoice(c) &&
             !decodeProviderModelChoice(c.value),
         )
         const groups = new Map(choices.map((c) => [c.value, safeText(c.group, 128)]))
@@ -1574,6 +2197,21 @@ export async function lightModelChoices(port: HostRequester, read: boolean) {
       const name = safeText(entry?.name, 256) ?? decoded.modelId
       const group = safeText(provider?.name, 128)
       models.push({ id: model.value, name, group, provider: true })
+    }
+    const rows = agentModelRows(status, options.get(id), configs[id], providers)
+    const byId = new Map(rows.rows.map((row) => [row.id, row]))
+    const aliases = new Map<string, string[]>()
+    for (const [alias, shown] of Object.entries(rows.aliases)) {
+      const values = aliases.get(shown) ?? []
+      values.push(alias)
+      aliases.set(shown, values)
+    }
+    for (const model of models) {
+      const row = byId.get(model.id)
+      if (row?.source) model.group = row.source
+      if (row?.upstream) model.upstream = row.upstream
+      const saved = aliases.get(model.id)
+      if (saved) model.aliases = saved
     }
     return { id, models, failed: failures.has(id) }
   })
@@ -1737,7 +2375,7 @@ export async function buildAgentsOverview(
       accountTier: safeText(account?.tier, 60),
       reportsLimits: status.capabilities?.reports === true,
       limitsReason: status.limitsReason ?? null,
-      limitsError: safeText(status.limitsError, 240),
+      limitsError: limitsError(status),
       observedAt: observed > 0 ? observed : null,
       primaryLimit: summary.primary ? toWireLimit(summary.primary) : null,
       limits: rawLimits.map(toWireLimit),
@@ -1759,7 +2397,7 @@ export async function buildAgentsOverview(
         typeof status.isolation?.sharedConfig === 'boolean' ? status.isolation.sharedConfig : null,
       takesStartMode: takesStartMode(id),
       takesOptionalPermissionModes: takesOptionalPermissionModes(id),
-      startMode: settings.startModes?.[id] ?? null,
+      startMode: isStartMode(id, settings.startModes?.[id]) ? settings.startModes[id]! : null,
       modes: safeChoices(id, entry, 'mode'),
       models,
       roleEfforts: Object.fromEntries(roleEfforts),
@@ -1799,7 +2437,14 @@ export async function buildAgentsOverview(
 
   return {
     agents,
-    harnesses: [...harnesses.values()],
+    harnesses: sortHarnessesByName(
+      [...harnesses.values()].map((item) => ({
+        harnessId: item.id,
+        harnessName: item.name,
+        item,
+      })),
+      settings.general.language === 'system' ? undefined : settings.general.language,
+    ).map(({ item }) => item),
     addable,
     idleRelease: projectIdleRelease(idleResult),
     environment: projectEnvironment(envResult),

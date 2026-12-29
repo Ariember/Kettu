@@ -283,12 +283,14 @@ impl RdImeInput {
 impl EntityInputHandler for RdImeInput {
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.is_focused(window)
-            && let Some(text) = item.text()
-            && !text.is_empty()
             && let Some(view) = self.workbench.upgrade()
         {
             view.update(cx, |this, cx| {
-                this.rd_send_text(&text, window, cx);
+                if !this.rd_paste_own_clipboard(window, cx)
+                    && let Some(text) = item.text()
+                {
+                    this.rd_send_text(&text, window, cx);
+                }
             });
         }
     }
@@ -386,6 +388,7 @@ pub(super) struct RdViewerState {
     pub phase: RdPhase,
     pub mode: RdMode,
     pub mode_switching: bool,
+    shares_clipboard: bool,
     pub quality: RdQuality,
     pub route_kind: Option<String>,
     pub viewer_id: Option<String>,
@@ -424,6 +427,7 @@ impl RdViewerState {
             phase: RdPhase::Connecting,
             mode: RdMode::View,
             mode_switching: false,
+            shares_clipboard: false,
             quality,
             route_kind: None,
             viewer_id: None,
@@ -528,6 +532,7 @@ pub(super) struct LiveRdState {
     pub ime_input: Option<Entity<RdImeInput>>,
     pub focus_blur_sub: Option<Subscription>,
     window_was_active: bool,
+    clipboard_session: Option<u32>,
 }
 
 impl LiveRdState {
@@ -552,6 +557,7 @@ impl LiveRdState {
         self.pause_tokens.clear();
         self.pause_tick_task = None;
         self.window_was_active = false;
+        self.clipboard_session = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -760,6 +766,8 @@ pub(super) fn format_duration(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireSessionSummary {
+    #[serde(default)]
+    clipboard: bool,
     session_seq: u32,
     host_id: String,
     host_name: String,
@@ -803,6 +811,7 @@ fn apply_summary(viewer: &mut RdViewerState, summary: WireSessionSummary) {
     viewer.host_name = summary.host_name;
     viewer.phase = parse_phase(&summary.phase);
     viewer.mode = RdMode::from_wire(&summary.mode);
+    viewer.shares_clipboard = summary.clipboard;
     viewer.quality = RdQuality::from_wire(&summary.quality);
     viewer.route_kind = summary.route_kind;
     viewer.viewer_id = summary.viewer_id;
@@ -1633,6 +1642,7 @@ impl Workbench {
     }
 
     pub(super) fn rd_release_all(&mut self, cx: &mut Context<Self>) {
+        self.pages.remote_desktop.live.clipboard_session = None;
         let Some(session_seq) = self
             .pages
             .remote_desktop
@@ -1665,12 +1675,54 @@ impl Workbench {
             .map(|v| v.session_seq)
     }
 
+    fn rd_focused_clipboard_session(&self, window: &Window) -> Option<u32> {
+        let rd = &self.pages.remote_desktop.live;
+        if !window.is_visible()
+            || self.overlay.is_some()
+            || !self.settings.remote_desktop.share_clipboard
+            || !rd.viewer.as_ref()?.shares_clipboard
+            || !rd.stage_focus.as_ref()?.is_focused(window)
+        {
+            return None;
+        }
+        self.rd_can_send_input(window)
+    }
+
+    fn rd_paste_own_clipboard(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(seq) = self.rd_focused_clipboard_session(window) else {
+            return false;
+        };
+        self.rd_sync_window_active(window, cx);
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({ "action": "clipboardPaste", "sessionSeq": seq }),
+            cx,
+        );
+        true
+    }
+
     pub(super) fn rd_sync_window_active(&mut self, window: &Window, cx: &mut Context<Self>) {
         let active = window.is_window_active();
         let was_active = self.pages.remote_desktop.live.window_was_active;
         self.pages.remote_desktop.live.window_was_active = active;
-        if was_active && !active {
+        let previous = self.pages.remote_desktop.live.clipboard_session;
+        let focused = self.rd_focused_clipboard_session(window);
+        if (was_active && !active) || (previous.is_some() && previous != focused) {
             self.rd_release_all(cx);
+        }
+        if let Some(seq) = focused
+            && previous != focused
+            && self
+                .send_service(
+                    "rd",
+                    0,
+                    json!({ "action": "clipboardFocus", "sessionSeq": seq }),
+                    cx,
+                )
+                .is_some()
+        {
+            self.pages.remote_desktop.live.clipboard_session = Some(seq);
         }
     }
 
@@ -1686,6 +1738,19 @@ impl Workbench {
             let blur_sub = cx.on_blur(&created, window, |this, _, cx| {
                 this.rd_release_all(cx);
             });
+            // A minimized window need not paint another frame before the host replies.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if this.page == Page::RemoteDesktop {
+                    this.rd_sync_window_active(window, cx);
+                }
+            })
+            .detach();
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                if !visibility.is_visible() && this.page == Page::RemoteDesktop {
+                    this.rd_release_all(cx);
+                }
+            })
+            .detach();
             let rd = &mut self.pages.remote_desktop.live;
             rd.stage_focus = Some(created.clone());
             rd.focus_blur_sub = Some(blur_sub);
@@ -1856,6 +1921,18 @@ impl Workbench {
             .as_ref()
             .is_some_and(|ime| ime.read(cx).has_marked())
         {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if mods.control
+            && !mods.shift
+            && !mods.alt
+            && !mods.platform
+            && event.keystroke.key.eq_ignore_ascii_case("v")
+            && self.rd_paste_own_clipboard(window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         let capture = self
@@ -2510,6 +2587,8 @@ impl Workbench {
             "ready" => {
                 let now = Instant::now();
                 viewer.phase = RdPhase::Live;
+                viewer.shares_clipboard =
+                    value.get("clipboard").and_then(Value::as_bool) == Some(true);
                 viewer.pause_expires_at = None;
                 let started_at = *viewer.connected_at.get_or_insert(now);
                 if let Some(vid) = value.get("viewerId").and_then(Value::as_str)
@@ -2602,11 +2681,29 @@ impl Workbench {
                 }
                 cx.notify();
             }
+            "clipboardNotice" => {
+                if viewer
+                    .notice_code
+                    .as_deref()
+                    .is_none_or(|code| code.starts_with("clipboard_"))
+                {
+                    viewer.notice_code = match value.get("code").and_then(Value::as_str) {
+                        Some("long") => Some("clipboard_long".into()),
+                        Some("blocked") => Some("clipboard_blocked".into()),
+                        Some("private") => Some("clipboard_private".into()),
+                        _ => None,
+                    };
+                    cx.notify();
+                }
+            }
             "notice" => {
                 viewer.notice_code = value
                     .get("code")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                if viewer.notice_code.as_deref() == Some("permission_lost") {
+                    viewer.shares_clipboard = false;
+                }
                 cx.notify();
             }
             "stats" => {

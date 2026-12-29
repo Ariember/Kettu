@@ -38,6 +38,11 @@ import {
   type RemoteDesktopViewerOutbound,
   type RemoteDesktopViewerToHostControl,
 } from '@shared/remote-desktop'
+import {
+  parseClipboardPart,
+  type RemoteDesktopOwnClipboard,
+} from '@shared/remote-desktop-clipboard'
+import { ViewerClipboard } from '@shared/remote-desktop-viewer-clipboard'
 import type { LogFn } from '../../../src/agent-host/storage'
 import type { HostClient } from '../../../src/remote-host/client'
 import { attachRemoteDesktopViewerPort } from '../../../src/remote-host/rd-viewer-bridge'
@@ -154,6 +159,7 @@ export interface WireRdAgentOperator {
 }
 
 export interface WireRdSessionSummary {
+  clipboard?: boolean
   sessionSeq: number
   hostId: string
   hostName: string
@@ -172,6 +178,11 @@ export interface WireRdSessionSummary {
 }
 
 export interface RdServiceOptions {
+  clipboard?: {
+    own: RemoteDesktopOwnClipboard
+    enabled(): boolean
+    onChange(listener: () => void): () => void
+  }
   attachViewerPort?: typeof attachRemoteDesktopViewerPort
   monotonicMs?: () => number
   minFrameIntervalMs?: number
@@ -199,6 +210,7 @@ type ParsedRequest =
   | { action: 'selectDisplay'; sessionSeq: number; displayIndex: number }
   | { action: 'input'; sessionSeq: number; event: RemoteDesktopInputEvent }
   | { action: 'releaseAll'; sessionSeq: number }
+  | { action: 'clipboardFocus' | 'clipboardPaste'; sessionSeq: number }
   | { action: 'requestKeyframe'; sessionSeq: number }
   | { action: 'ack'; sessionSeq: number; seq: number; decodeMs?: number }
 
@@ -225,6 +237,9 @@ interface ActiveSession {
   userWantsControl: boolean
   /** Remote host confirmation of control mode for this session while `userWantsControl` is true. */
   remoteConfirmedControl: boolean
+  readonly offeredClipboard: boolean
+  sharesClipboard: boolean
+  clipboard: { viewer: ViewerClipboard; lifetime: AbortController } | null
   quality: RemoteDesktopQuality
   codec: RemoteDesktopCodec
   routeKind: RemoteDesktopRouteKind | null
@@ -626,6 +641,11 @@ function parseRequest(data: unknown): ParsedRequest {
       if (!event) throw new PreviewError('invalid_request')
       return { action: 'input', sessionSeq, event }
     }
+    case 'clipboardFocus':
+    case 'clipboardPaste': {
+      assertAllowedKeys(data, SESSION_ONLY_KEYS)
+      return { action: data.action, sessionSeq: parseSessionSeq(data.sessionSeq) }
+    }
     case 'releaseAll': {
       assertAllowedKeys(data, SESSION_ONLY_KEYS)
       return { action: 'releaseAll', sessionSeq: parseSessionSeq(data.sessionSeq) }
@@ -670,6 +690,8 @@ function parseRequest(data: unknown): ParsedRequest {
 }
 
 export class RdService {
+  private readonly clipboard: RdServiceOptions['clipboard']
+  private readonly unsubscribeClipboard?: () => void
   private readonly attachViewerPort: typeof attachRemoteDesktopViewerPort
   private readonly monotonicMs: () => number
   private readonly minFrameIntervalMs: number
@@ -699,6 +721,12 @@ export class RdService {
     this.pingIntervalMs = options.pingIntervalMs ?? RTT_PING_INTERVAL_MS
     this.statsIntervalMs = options.statsIntervalMs ?? STATS_EMIT_INTERVAL_MS
     this.idleSuspendMs = options.idleSuspendMs ?? REMOTE_DESKTOP_IDLE_SUSPEND_MS
+    this.clipboard = options.clipboard
+    this.unsubscribeClipboard = this.clipboard?.onChange(() => {
+      if (!this.clipboard?.enabled()) {
+        for (const session of this.sessions.values()) this.revokeClipboard(session)
+      }
+    })
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
@@ -723,6 +751,9 @@ export class RdService {
         return this.handleSelectDisplay(req.sessionSeq, req.displayIndex)
       case 'input':
         return this.handleInput(req.sessionSeq, req.event)
+      case 'clipboardFocus':
+      case 'clipboardPaste':
+        return this.handleClipboard(req.sessionSeq, req.action)
       case 'releaseAll':
         return this.handleReleaseAll(req.sessionSeq)
       case 'requestKeyframe':
@@ -733,7 +764,9 @@ export class RdService {
   }
 
   async close(): Promise<void> {
+    if (this.closing) return
     this.closing = true
+    this.unsubscribeClipboard?.()
     const unsub = this.hubUnsub
     this.hubUnsub = null
     unsub?.()
@@ -853,6 +886,7 @@ export class RdService {
       hostName: session.hostName,
       phase: session.phase,
       mode: effectiveModeOf(session),
+      ...(session.sharesClipboard && { clipboard: true }),
       quality: session.quality,
       routeKind: session.routeKind,
       viewerId: session.viewerId,
@@ -989,6 +1023,9 @@ export class RdService {
       // AND the remote host confirms control mode.
       userWantsControl: false,
       remoteConfirmedControl: false,
+      offeredClipboard: this.clipboard?.enabled() === true,
+      sharesClipboard: false,
+      clipboard: null,
       quality: req.quality,
       codec: 'jpeg',
       routeKind: null,
@@ -1033,6 +1070,7 @@ export class RdService {
       codec: 'jpeg',
       quality: req.quality,
       localCursor: false,
+      ...(session.offeredClipboard && { clipboard: true }),
       ...(req.displayIndex !== undefined ? { displayIndex: req.displayIndex } : {}),
       ...(req.bypassP2pBackoff ? { bypassP2pBackoff: true } : {}),
     }
@@ -1135,6 +1173,7 @@ export class RdService {
 
   private pauseSession(session: ActiveSession): void {
     if (session.closed || session.phase !== 'live') return
+    this.revokeClipboard(session)
     this.sendControl(session, { type: 'input.releaseAll' })
     this.clearRuntimeTimers(session)
     session.phase = 'paused'
@@ -1212,6 +1251,7 @@ export class RdService {
   ): { action: 'setMode'; sessionSeq: number; mode: RemoteDesktopMode } {
     const session = this.requireLiveSession(sessionSeq)
     if (mode === 'view') {
+      this.revokeClipboard(session)
       this.sendControl(session, { type: 'input.releaseAll' })
       // Immediately clear both local intent and confirmed control when returning to read-only.
       session.userWantsControl = false
@@ -1273,6 +1313,80 @@ export class RdService {
     return { action: 'selectDisplay', sessionSeq: session.sessionSeq, displayIndex }
   }
 
+  private canShareClipboard(session: ActiveSession): boolean {
+    return (
+      !this.closing &&
+      !session.closed &&
+      session.phase === 'live' &&
+      session.sharesClipboard &&
+      this.activeSession() === session &&
+      effectiveModeOf(session) === 'control' &&
+      (!session.activeController || session.activeController.viewerId === session.viewerId) &&
+      this.clipboard?.enabled() === true
+    )
+  }
+
+  private revokeClipboard(session: ActiveSession): void {
+    const previous = session.clipboard
+    session.clipboard = null
+    previous?.lifetime.abort()
+  }
+
+  private clipboardNotice(
+    session: ActiveSession,
+    kind: 'long' | 'blocked' | 'private' | null,
+  ): void {
+    this.emitEvent({
+      event: 'clipboardNotice',
+      sessionSeq: session.sessionSeq,
+      hostId: session.hostId,
+      code: kind,
+    })
+  }
+
+  private handleClipboard(sessionSeq: number, action: 'clipboardFocus' | 'clipboardPaste') {
+    const session = this.requireLiveSession(sessionSeq)
+    const device = this.clipboard?.own
+    if (!device || !this.canShareClipboard(session)) throw new PreviewError('operation_restricted')
+    if (action === 'clipboardFocus' && !session.clipboard) {
+      // A fresh assembler and abort signal belong to each focused, authorized interval.
+      const lifetime = new AbortController()
+      const current = () => !lifetime.signal.aborted && this.canShareClipboard(session)
+      const viewer = new ViewerClipboard({
+        own: {
+          read: async () => {
+            if (!current()) return { kind: 'private' }
+            const held = await device.read(lifetime.signal)
+            return current() ? held : { kind: 'private' }
+          },
+          write: async (text, signal) => {
+            if (!current()) return
+            const active = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
+            await device.write(text, active)
+          },
+        },
+        send: (part) => {
+          if (current()) this.sendControl(session, part)
+        },
+        type: (event) => {
+          if (current()) this.sendControl(session, { type: 'input', event })
+        },
+        say: (notice) => {
+          if (current()) this.clipboardNotice(session, notice?.kind ?? null)
+        },
+      })
+      session.clipboard = { viewer, lifetime }
+    }
+    const active = session.clipboard
+    if (!active) throw new PreviewError('operation_restricted')
+    // Keep the service lane free for revocation while a system clipboard operation waits.
+    const sending = action === 'clipboardPaste' ? active.viewer.pasteOwn() : active.viewer.offer()
+    void sending.catch(() => {
+      if (session.clipboard === active) this.clipboardNotice(session, 'blocked')
+    })
+    return { action, ok: true }
+  }
+
   private handleInput(
     sessionSeq: number,
     event: RemoteDesktopInputEvent,
@@ -1282,7 +1396,18 @@ export class RdService {
     if (!session.userWantsControl || !session.remoteConfirmedControl) {
       throw new PreviewError('operation_restricted')
     }
-    this.sendControl(session, { type: 'input', event })
+    const selected = session.clipboard
+    const pending = selected?.viewer.pending
+    if (pending) {
+      const sendInput = () => {
+        if (session.clipboard === selected && this.canShareClipboard(session)) {
+          this.sendControl(session, { type: 'input', event })
+        }
+      }
+      void pending.then(sendInput, sendInput)
+    } else {
+      this.sendControl(session, { type: 'input', event })
+    }
     return { action: 'input', ok: true }
   }
 
@@ -1296,6 +1421,7 @@ export class RdService {
       return { action: 'releaseAll', ok: true, stale: true }
     }
     if (session.phase === 'live') {
+      this.revokeClipboard(session)
       this.sendControl(session, { type: 'input.releaseAll' })
     }
     return { action: 'releaseAll', ok: true }
@@ -1363,6 +1489,7 @@ export class RdService {
   }
 
   private clearSessionResources(session: ActiveSession): void {
+    this.revokeClipboard(session)
     this.clearRuntimeTimers(session)
     this.clearIdleTimer(session)
     session.pausedAtMs = null
@@ -1525,6 +1652,11 @@ export class RdService {
   private onBridgeMessage(session: ActiveSession, msg: RemoteDesktopViewerInbound): void {
     switch (msg.type) {
       case 'phase': {
+        if (session.phase === 'paused') return
+        if (msg.phase !== 'live') {
+          this.revokeClipboard(session)
+          session.sharesClipboard = false
+        }
         const routeKind = safeRouteKind(msg.routeKind)
         if (routeKind) session.routeKind = routeKind
         session.phase = msg.phase
@@ -1570,6 +1702,13 @@ export class RdService {
     switch (message.type) {
       case 'session.ready': {
         const viewerId = cleanSingleLine(message.viewerId, 64)
+        this.revokeClipboard(session)
+        if (session.viewerId && session.viewerId !== viewerId) {
+          session.userWantsControl = false
+          session.remoteConfirmedControl = false
+        }
+        session.sharesClipboard =
+          !!viewerId && session.offeredClipboard && message.clipboard === true
         const displays = projectDisplays(message.displays)
         const activeDisplayIndex =
           typeof message.activeDisplayIndex === 'number' &&
@@ -1616,6 +1755,7 @@ export class RdService {
 
         this.emitEvent({
           event: 'ready',
+          ...(session.sharesClipboard && { clipboard: true }),
           sessionSeq: session.sessionSeq,
           hostId: session.hostId,
           viewerId: session.viewerId ?? '',
@@ -1656,6 +1796,10 @@ export class RdService {
         return
       }
       case 'mode.changed': {
+        if (message.viewerId !== session.viewerId) {
+          this.revokeClipboard(session)
+          session.sharesClipboard = false
+        }
         const wasControlling = effectiveModeOf(session) === 'control'
         const incomingMode: RemoteDesktopMode = isRemoteDesktopMode(message.mode)
           ? message.mode
@@ -1670,6 +1814,7 @@ export class RdService {
           }
         } else {
           // Remote revoked control or confirmed view: clear both intent and confirmation.
+          this.revokeClipboard(session)
           if (wasControlling && session.phase === 'live') {
             this.sendControl(session, { type: 'input.releaseAll' })
           }
@@ -1677,6 +1822,7 @@ export class RdService {
           session.userWantsControl = false
         }
         session.activeController = projectController(message.activeController)
+        if (!this.canShareClipboard(session)) this.revokeClipboard(session)
         this.emitEvent({
           event: 'mode',
           sessionSeq: session.sessionSeq,
@@ -1686,6 +1832,18 @@ export class RdService {
         })
         return
       }
+      case 'clipboard': {
+        const active = session.clipboard
+        if (!active || !this.canShareClipboard(session)) return
+        const part = parseClipboardPart({ ...message })
+        if (part && !part.paste) void active.viewer.receive(part)
+        return
+      }
+      case 'clipboard.long':
+        if (session.clipboard && this.canShareClipboard(session)) {
+          this.clipboardNotice(session, 'long')
+        }
+        return
       case 'cursor.state': {
         const x =
           typeof message.x === 'number' && Number.isFinite(message.x)
@@ -1708,6 +1866,10 @@ export class RdService {
       }
       case 'notice': {
         if (!isRemoteDesktopNoticeCode(message.code)) return
+        if (message.code === 'permission_lost') {
+          this.revokeClipboard(session)
+          session.sharesClipboard = false
+        }
         // Forward only the whitelisted notice code; never untrusted free-form strings.
         this.emitEvent({
           event: 'notice',

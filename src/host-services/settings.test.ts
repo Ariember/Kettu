@@ -13,6 +13,7 @@ import {
   withHostSettings,
 } from '@shared/remote/host-admin'
 import {
+  antigravityAutoCompactThreshold,
   appliesCustomProxyToBrowser,
   APP_ICONS,
   checkCustomProxyUrl,
@@ -23,15 +24,20 @@ import {
   DEFAULT_INBOX_MIN_FREE_BYTES,
   DEFAULT_REMOTE_INBOX_SETTINGS,
   DEFAULT_SETTINGS,
+  effectiveDesktopCloudEnabled,
+  effectiveDesktopMarketplaceCatalogEnabled,
   hasUnsupportedSocksAgentProxyCredentials,
   hasUnsupportedSocksBrowserProxyCredentials,
   hasUnsupportedSocksProxyCredentials,
   INBOX_MIN_FREE_BYTES_MAX,
+  isOnboardingModeSelected,
+  normalizeCustomProxyUrl,
   resolveEffectiveAgentProxy,
   stepZoom,
   TERMINAL_FONT_SIZE_PRESETS,
   TEXT_SIZE_PRESETS,
   TOKEN_UNITS,
+  TURN_USAGE_DISPLAYS,
 } from '@shared/settings'
 import { lockedNow } from '@shared/proxy-text'
 import { asksAlways, CATALOG, coerce, mergePatches, present } from '@shared/settings-catalog'
@@ -102,10 +108,18 @@ describe('the first start record on load', () => {
 })
 
 describe('the onboarding and the cloud switch on load', () => {
-  it('starts the onboarding on a fresh install, with the cloud on until a choice', async () => {
+  it('starts the onboarding on a fresh install with mode unselected', async () => {
     const store = await SettingsStore.load(dir)
     expect(store.get().onboarding).toEqual({ done: false, step: 'welcome' })
     expect(store.get().cloud).toEqual({ enabled: true, marketplaceCatalog: false })
+    expect(isOnboardingModeSelected(store.get().onboarding)).toBe(false)
+    expect(effectiveDesktopCloudEnabled(store.get())).toBe(false)
+    expect(effectiveDesktopMarketplaceCatalogEnabled(store.get())).toBe(false)
+    expect(hostSettings(store.get(), 'en', { onboardingPending: true })).toMatchObject({
+      downloadService: false,
+      marketplaceCatalog: false,
+      checkAgentUpdates: false,
+    })
   })
 
   it('skips the onboarding for a file from before it, keeping the cloud on', async () => {
@@ -113,24 +127,111 @@ describe('the onboarding and the cloud switch on load', () => {
     const store = await SettingsStore.load(dir)
     expect(store.get().onboarding.done).toBe(true)
     expect(store.get().cloud.enabled).toBe(true)
+    expect(isOnboardingModeSelected(store.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(store.get())).toBe(true)
   })
 
   it('skips it for an unreadable file too, since it has history', async () => {
     await save('{ not json')
     const store = await SettingsStore.load(dir)
     expect(store.get().onboarding.done).toBe(true)
+    expect(isOnboardingModeSelected(store.get().onboarding)).toBe(true)
   })
 
-  it('resumes an unfinished onboarding at its step and keeps a self-hosted choice', async () => {
+  it('resets unfinished onboarding past choose back to choose on relaunch so mode stays unselected', async () => {
+    for (const [step, cloudEnabled] of [
+      ['welcome', true],
+      ['choose', true],
+      ['sign-in', true],
+      ['agents', true],
+      ['agents', false],
+    ] as const) {
+      await save({
+        version: 1,
+        initialSetup: { done: true },
+        onboarding: { done: false, step },
+        cloud: { enabled: cloudEnabled },
+      })
+      const store = await SettingsStore.load(dir)
+      const expectedStep = step === 'welcome' ? 'welcome' : 'choose'
+      expect(store.get().onboarding).toEqual({ done: false, step: expectedStep })
+      expect(isOnboardingModeSelected(store.get().onboarding)).toBe(false)
+      expect(effectiveDesktopCloudEnabled(store.get())).toBe(false)
+      expect(effectiveDesktopMarketplaceCatalogEnabled(store.get())).toBe(false)
+      await store.flush()
+    }
+  })
+
+  it('treats all legacy upgraded settings shapes as already having a selected mode', async () => {
+    // 1. Minimal pre-onboarding file with no onboarding or cloud keys.
+    await save({ version: 1 })
+    const minimal = await SettingsStore.load(dir)
+    expect(minimal.get().onboarding.done).toBe(true)
+    expect(isOnboardingModeSelected(minimal.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(minimal.get())).toBe(true)
+
+    // 2. Pre-onboarding file with explicit local mode and no onboarding key.
+    await save({ version: 1, initialSetup: { done: true }, cloud: { enabled: false } })
+    const legacyLocal = await SettingsStore.load(dir)
+    expect(legacyLocal.get().onboarding.done).toBe(true)
+    expect(isOnboardingModeSelected(legacyLocal.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(legacyLocal.get())).toBe(false)
+    expect(effectiveDesktopMarketplaceCatalogEnabled(legacyLocal.get())).toBe(false)
+
+    // 3. Post-onboarding completed in Account mode (before marketplaceCatalog existed).
     await save({
       version: 1,
       initialSetup: { done: true },
-      onboarding: { done: false, step: 'agents' },
+      onboarding: { done: true, step: 'agents' },
+      cloud: { enabled: true },
+    })
+    const completedAccount = await SettingsStore.load(dir)
+    expect(completedAccount.get().onboarding).toEqual({ done: true, step: 'agents' })
+    expect(isOnboardingModeSelected(completedAccount.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(completedAccount.get())).toBe(true)
+    expect(effectiveDesktopMarketplaceCatalogEnabled(completedAccount.get())).toBe(true)
+
+    // 4. Post-onboarding completed in Local mode (before marketplaceCatalog existed).
+    await save({
+      version: 1,
+      initialSetup: { done: true },
+      onboarding: { done: true, step: 'agents' },
       cloud: { enabled: false },
     })
-    const store = await SettingsStore.load(dir)
-    expect(store.get().onboarding).toEqual({ done: false, step: 'agents' })
-    expect(store.get().cloud).toEqual({ enabled: false, marketplaceCatalog: false })
+    const completedLocal = await SettingsStore.load(dir)
+    expect(completedLocal.get().onboarding).toEqual({ done: true, step: 'agents' })
+    expect(isOnboardingModeSelected(completedLocal.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(completedLocal.get())).toBe(false)
+    expect(effectiveDesktopMarketplaceCatalogEnabled(completedLocal.get())).toBe(false)
+
+    // 5. Post-onboarding completed in Local mode with opt-in public Marketplace catalog.
+    await save({
+      version: 1,
+      onboarding: { done: true, step: 'agents' },
+      cloud: { enabled: false, marketplaceCatalog: true },
+    })
+    const completedLocalCatalog = await SettingsStore.load(dir)
+    expect(isOnboardingModeSelected(completedLocalCatalog.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(completedLocalCatalog.get())).toBe(false)
+    expect(effectiveDesktopMarketplaceCatalogEnabled(completedLocalCatalog.get())).toBe(true)
+
+    // 6. Post-onboarding completed with omitted step and cloud section.
+    await save({ version: 1, onboarding: { done: true } })
+    const completedMinimal = await SettingsStore.load(dir)
+    expect(completedMinimal.get().onboarding).toEqual({ done: true, step: 'welcome' })
+    expect(isOnboardingModeSelected(completedMinimal.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(completedMinimal.get())).toBe(true)
+
+    // 7. Newer-version settings file (read-only) with onboarding done.
+    await save({
+      version: 2,
+      onboarding: { done: true, step: 'agents' },
+      cloud: { enabled: false },
+    })
+    const newerVersion = await SettingsStore.load(dir)
+    expect(newerVersion.get().onboarding).toEqual({ done: true, step: 'agents' })
+    expect(isOnboardingModeSelected(newerVersion.get().onboarding)).toBe(true)
+    expect(effectiveDesktopCloudEnabled(newerVersion.get())).toBe(false)
   })
 
   it('defaults cloud.marketplaceCatalog to false on fresh and upgraded installs and preserves it across cloud toggles', async () => {
@@ -379,6 +480,124 @@ describe('the mode new sessions start in', () => {
     for (const bad of [{ opencode: 'build' }, { codex: '' }, { codex: 7 }]) {
       expect(() => validateSettingsPatch({ startModes: bad })).toThrow()
     }
+  })
+})
+
+describe('per-agent atLimit rules', () => {
+  it('defaults to empty, validates untrusted patches, preserves steps across mode changes, and clears with null', () => {
+    expect(DEFAULT_SETTINGS.atLimit).toEqual({})
+    expect(hostSettings(DEFAULT_SETTINGS, 'en').atLimit).toEqual({})
+
+    const rule = {
+      mode: 'swap' as const,
+      to: [
+        { agent: 'claude-code' as const, model: 'claude-opus-4-6' },
+        { agent: 'antigravity' as const, model: 'gemini-4-neon', effort: 'high' },
+      ],
+    }
+    expect(validateSettingsPatch({ atLimit: { codex: rule } })).toEqual({
+      atLimit: { codex: rule },
+    })
+    expect(validateSettingsPatch({ atLimit: { codex: null } })).toEqual({
+      atLimit: { codex: null },
+    })
+
+    const badPatches: unknown[] = [
+      'wait',
+      { codex: { mode: 'unknown', to: [] } },
+      { codex: { mode: 'swap', to: 'bad' } },
+      { codex: { mode: 'swap', to: [{ agent: 'codex' }] } },
+      {
+        codex: {
+          mode: 'swap',
+          to: [{ agent: 'claude-code' }, { agent: 'claude-code' }],
+        },
+      },
+      { codex: { mode: 'swap', to: [{ agent: 'claude-code', model: '' }] } },
+      { codex: { mode: 'swap', to: [{ agent: 'claude-code', model: 'm'.repeat(257) }] } },
+      { codex: { mode: 'swap', to: [{ agent: 'claude-code', effort: 'e'.repeat(65) }] } },
+      { codex: { mode: 'swap', to: [{ agent: 'claude-code', extra: 1 }] } },
+      { codex: { mode: 'wait', to: [], extra: 1 } },
+      {
+        codex: {
+          mode: 'swap',
+          to: Array.from({ length: 33 }, (_, i) => ({ agent: `codex~${i}` })),
+        },
+      },
+    ]
+    for (const bad of badPatches) {
+      expect(() => validateSettingsPatch({ atLimit: bad })).toThrow()
+    }
+
+    const withSwap = mergeSettings(DEFAULT_SETTINGS, { atLimit: { codex: rule } })
+    expect(withSwap.atLimit.codex).toEqual(rule)
+    const switchedToWait = mergeSettings(withSwap, {
+      atLimit: { codex: { mode: 'wait', to: rule.to } },
+    })
+    expect(switchedToWait.atLimit.codex).toEqual({ mode: 'wait', to: rule.to })
+    const cleared = mergeSettings(switchedToWait, { atLimit: { codex: null } })
+    expect(cleared.atLimit.codex).toBeUndefined()
+  })
+
+  it('reads stored rules leniently from disk and drops invalid entries', async () => {
+    await save({
+      version: 1,
+      atLimit: {
+        codex: {
+          mode: 'swap',
+          to: [
+            { agent: 'codex' },
+            { agent: 'claude-code', model: 'claude-opus-4-6' },
+            { agent: 'claude-code', model: 'duplicate' },
+          ],
+        },
+        badAgent: { mode: 'wait', to: [] },
+      },
+    })
+    expect((await SettingsStore.load(dir)).get().atLimit).toEqual({
+      codex: { mode: 'swap', to: [{ agent: 'claude-code', model: 'claude-opus-4-6' }] },
+    })
+  })
+
+  it('removes a deleted agent from its own rule and out of every other agent steps', () => {
+    const withAdded = mergeSettings(
+      {
+        ...structuredClone(DEFAULT_SETTINGS),
+        addedAgents: [{ id: 'codex~work', name: 'Codex Work', configDir: '/tmp/c', created: true }],
+      },
+      {
+        atLimit: {
+          'codex~work': { mode: 'stop', to: [] },
+          codex: { mode: 'swap', to: [{ agent: 'codex~work' }] },
+          'claude-code': {
+            mode: 'swap',
+            to: [
+              { agent: 'codex~work', model: 'gpt-5.4' },
+              { agent: 'codex', model: 'gpt-5.4' },
+            ],
+          },
+        },
+      },
+    )
+    const afterRemove = withoutAgent(withAdded, 'codex~work')
+    expect(afterRemove.atLimit['codex~work']).toBeUndefined()
+    expect(afterRemove.atLimit.codex).toEqual({ mode: 'wait', to: [] })
+    expect(afterRemove.atLimit['claude-code']).toEqual({
+      mode: 'swap',
+      to: [{ agent: 'codex', model: 'gpt-5.4' }],
+    })
+  })
+
+  it('splits to host, flows through hostSettingsPart, and hides on older hosts omitting atLimit', () => {
+    const patch = { atLimit: { codex: { mode: 'stop' as const, to: [] } } }
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+    const host = mergeSettings(DEFAULT_SETTINGS, patch)
+    const part = hostSettingsPart(host)
+    expect(part.atLimit).toEqual(patch.atLimit)
+    expect(withHostSettings(structuredClone(DEFAULT_SETTINGS), part).atLimit).toEqual(patch.atLimit)
+    const olderPart = { ...part }
+    delete olderPart.atLimit
+    expect(withHostSettings(structuredClone(DEFAULT_SETTINGS), olderPart).atLimit).toBeUndefined()
   })
 })
 
@@ -1126,6 +1345,33 @@ describe('strict permissions', () => {
   })
 })
 
+describe('tool-call loop hard abort cap (#11738)', () => {
+  it('defaults to null (off), validates allowed caps, stays host-scoped, and exposes catalog metadata', () => {
+    expect(DEFAULT_SETTINGS.general.toolLoopAbortCap).toBeNull()
+    expect(hostSettings(DEFAULT_SETTINGS, 'en').toolLoopAbortCap).toBeNull()
+    expect(splitSettingsPatch({ general: { toolLoopAbortCap: 8 } })).toEqual({
+      host: { general: { toolLoopAbortCap: 8 } },
+      client: null,
+    })
+    for (const bad of [0, 3, 5, 99, '8', false]) {
+      expect(() => validateSettingsPatch({ general: { toolLoopAbortCap: bad as never } })).toThrow()
+    }
+    const updated = mergeSettings(DEFAULT_SETTINGS, { general: { toolLoopAbortCap: 8 } })
+    expect(hostSettingsPart(updated).general.toolLoopAbortCap).toBe(8)
+    expect(hostSettings(updated, 'en').toolLoopAbortCap).toBe(8)
+
+    const older = hostSettingsPart(updated)
+    delete older.general.toolLoopAbortCap
+    expect(withHostSettings(DEFAULT_SETTINGS, older).general.toolLoopAbortCap).toBeNull()
+
+    const entry = CATALOG['general.tool-loop-abort-cap']
+    expect(entry.section).toBe('agents')
+    expect(entry.row).toBe('tool-loop-abort-cap')
+    expect(entry.access).toBe('ask')
+    expect(entry.plugins).toBe('closed')
+  })
+})
+
 describe('letting agents type passwords', () => {
   it('is off until the user turns it on', () => {
     expect(DEFAULT_SETTINGS.general.agentPasswords).toBe(false)
@@ -1157,11 +1403,17 @@ describe('continuing after a plan limit resets', () => {
 })
 
 describe('auto-switching to a same-model backup account on plan limit', () => {
-  it('defaults to false, splits to host, and registers under Agents settings', () => {
+  it('defaults to false, splits to host, and is replaced by per-agent agents.at-limit in catalog', () => {
     expect(DEFAULT_SETTINGS.general.autoSwitchAccountOnLimit).toBe(false)
     expect(hostSettings(DEFAULT_SETTINGS, 'en').autoSwitchAccountOnLimit).toBe(false)
-    expect(CATALOG['conversation.auto-switch-account-on-limit']?.section).toBe('agents')
-    expect(CATALOG['conversation.auto-switch-account-on-limit']?.part).toBe('host')
+    expect('general.continue-after-limit' in CATALOG).toBe(false)
+    expect('conversation.auto-switch-account-on-limit' in CATALOG).toBe(false)
+    expect(CATALOG['agents.at-limit']).toMatchObject({
+      section: 'agents',
+      part: 'host',
+      item: 'agent',
+      row: 'at-limit',
+    })
     expect(splitSettingsPatch({ general: { autoSwitchAccountOnLimit: true } })).toEqual({
       host: { general: { autoSwitchAccountOnLimit: true } },
       client: null,
@@ -1183,6 +1435,9 @@ describe('when idle sessions let their agent go', () => {
       inView: 30,
       limit: null,
       compact: false,
+      compactMinPercent: 50,
+      compactLeadMinutes: 5,
+      compactShortCache: false,
     })
     expect(hostSettings(store.get(), 'en').idleSessions).toEqual(store.get().idleSessions)
   })
@@ -1205,6 +1460,15 @@ describe('when idle sessions let their agent go', () => {
     for (const compact of [true, false]) {
       expect(() => validateSettingsPatch({ idleSessions: { compact } })).not.toThrow()
     }
+    for (const compactMinPercent of [30, 40, 50, 60, 70, 80, 90]) {
+      expect(() => validateSettingsPatch({ idleSessions: { compactMinPercent } })).not.toThrow()
+    }
+    for (const compactLeadMinutes of [2, 5, 10, 15]) {
+      expect(() => validateSettingsPatch({ idleSessions: { compactLeadMinutes } })).not.toThrow()
+    }
+    for (const compactShortCache of [true, false]) {
+      expect(() => validateSettingsPatch({ idleSessions: { compactShortCache } })).not.toThrow()
+    }
     for (const bad of [
       { release: 'always' },
       { release: null },
@@ -1220,6 +1484,12 @@ describe('when idle sessions let their agent go', () => {
       { limit: 1.5 },
       { compact: 'on' },
       { compact: null },
+      { compactMinPercent: 25 },
+      { compactMinPercent: 55 },
+      { compactMinPercent: '50' },
+      { compactLeadMinutes: 1 },
+      { compactLeadMinutes: 20 },
+      { compactShortCache: 'yes' },
       { other: true },
     ]) {
       expect(() => validateSettingsPatch({ idleSessions: bad })).toThrow()
@@ -1236,6 +1506,9 @@ describe('when idle sessions let their agent go', () => {
       inView: 30,
       limit: 2,
       compact: false,
+      compactMinPercent: 50,
+      compactLeadMinutes: 5,
+      compactShortCache: false,
     })
     expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
   })
@@ -1251,6 +1524,9 @@ describe('when idle sessions let their agent go', () => {
       inView: 30,
       limit: 3,
       compact: false,
+      compactMinPercent: 50,
+      compactLeadMinutes: 5,
+      compactShortCache: false,
     })
     await save({ version: 1, idleSessions: 'never' })
     expect((await SettingsStore.load(dir)).get().idleSessions.release).toBe('auto')
@@ -1350,6 +1626,68 @@ describe("a server's tools and projects in a patch", () => {
       marketplace: { mcpEdit: { put: [{ ...server, terminal: true }] } },
     })
     expect(() => put({ terminal: 'yes' })).toThrow()
+  })
+})
+
+describe("a skill's projects", () => {
+  const skill = {
+    id: 'github:owner/repo',
+    name: 'pdf',
+    description: 'Reads PDF files.',
+    source: 'github' as const,
+    origin: 'https://github.com/owner/repo',
+    version: null,
+    agents: 'all' as const,
+    on: true,
+  }
+  const projects = { mode: 'except' as const, paths: [resolve('/work/app')] }
+  const patch = (item: object) =>
+    validateSettingsPatch({ marketplace: { skillsEdit: { put: [item] } } })
+
+  it('are kept over a start, and are none for a skill saved before there were any', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-skill-projects-'))
+    try {
+      const store = await SettingsStore.load(dir)
+      const other = { ...skill, id: 'github:owner/other', name: 'other' }
+      store.update(patch({ ...skill, projects }))
+      store.update(patch(other))
+      await store.flush()
+      expect((await SettingsStore.load(dir)).get().marketplace.skills).toEqual([
+        { ...skill, projects },
+        other,
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a relative folder, an unknown mode and more than 200 folders', () => {
+    const many = Array.from({ length: 201 }, (_, index) => resolve(`/work/${index}`))
+    for (const bad of [
+      { mode: 'only', paths: ['work/app'] },
+      { mode: 'some', paths: [] },
+      { mode: 'only', paths: many },
+      { ...projects, extra: true },
+    ]) {
+      expect(() => patch({ ...skill, projects: bad })).toThrow()
+    }
+  })
+
+  it("can be chosen for a plugin's skill, whose other parts stay the plugin's", () => {
+    const own = {
+      ...skill,
+      id: 'plugin:p0123456789ab:pdf',
+      source: 'plugin' as const,
+      origin: 'kit',
+    }
+    const base = mergeSettings(
+      DEFAULT_SETTINGS,
+      { marketplace: { skills: [own] as never } },
+      { plugins: true },
+    )
+    const next = mergeSettings(base, patch({ ...own, description: 'Other.', projects }))
+    expect(next.marketplace.skills).toEqual([{ ...own, projects }])
+    expect(mergeSettings(next, patch(own)).marketplace.skills).toEqual([own])
   })
 })
 
@@ -2587,7 +2925,7 @@ describe('the relay a host uses', () => {
 describe('sending while a turn is running', () => {
   it('queues by default and keeps a valid choice on load', async () => {
     expect((await SettingsStore.load(dir)).get().general.runningSend).toBe('queue')
-    for (const choice of ['queue', 'steer'] as const) {
+    for (const choice of ['queue', 'steer', 'quickReply'] as const) {
       await save({ version: 1, general: { runningSend: choice } })
       expect((await SettingsStore.load(dir)).get().general.runningSend).toBe(choice)
     }
@@ -2597,15 +2935,17 @@ describe('sending while a turn is running', () => {
     }
   })
 
-  it('accepts queue or steer in a change, refuses the rest, and keeps it on the client', () => {
-    const patch = validateSettingsPatch({ general: { runningSend: 'steer' } })
-    expect(patch).toEqual({ general: { runningSend: 'steer' } })
-    const next = mergeSettings(DEFAULT_SETTINGS, patch)
-    expect(next.general.runningSend).toBe('steer')
-    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
-    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).general.runningSend).toBe(
-      'steer',
-    )
+  it('accepts queue, steer, or quickReply in a change, refuses the rest, and keeps it on the client', () => {
+    for (const choice of ['steer', 'quickReply'] as const) {
+      const patch = validateSettingsPatch({ general: { runningSend: choice } })
+      expect(patch).toEqual({ general: { runningSend: choice } })
+      const next = mergeSettings(DEFAULT_SETTINGS, patch)
+      expect(next.general.runningSend).toBe(choice)
+      expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+      expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).general.runningSend).toBe(
+        choice,
+      )
+    }
     for (const bad of ['now', '', false, null, 0]) {
       expect(() => validateSettingsPatch({ general: { runningSend: bad } })).toThrow()
     }
@@ -3395,6 +3735,7 @@ describe('host computerUse setting exposure to paired devices', () => {
     enabled.computerUse = {
       enabled: true,
       allowedApps: [{ id: 'com.apple.Safari', name: 'Safari' }],
+      blockedApps: [{ id: 'com.example.bank', name: 'Bank' }],
       pauseOnUse: false,
       stopShortcut: 'Control+Alt+Command+K',
       allowRemoteAgentAutomation: true,
@@ -3416,7 +3757,7 @@ describe('host computerUse setting exposure to paired devices', () => {
     delete olderPart.computerUse
     expect(withHostSettings(enabled, olderPart).computerUse).toEqual(DEFAULT_SETTINGS.computerUse)
 
-    // Malformed entries from a partial payload are sanitized safely.
+    // Malformed entries from a partial payload (including an older host omitting blockedApps) are sanitized safely.
     const partialPart = structuredClone(offPart)
     partialPart.computerUse = {
       enabled: true,
@@ -3427,10 +3768,11 @@ describe('host computerUse setting exposure to paired devices', () => {
       pauseOnUse: 'yes' as unknown as boolean,
       stopShortcut: 'not-a-shortcut',
       allowRemoteAgentAutomation: 'true' as unknown as boolean,
-    }
+    } as unknown as typeof partialPart.computerUse
     expect(withHostSettings(disabled, partialPart).computerUse).toEqual({
       enabled: true,
       allowedApps: [{ id: 'com.apple.Finder', name: 'Finder' }],
+      blockedApps: [],
       pauseOnUse: DEFAULT_SETTINGS.computerUse.pauseOnUse,
       stopShortcut: DEFAULT_SETTINGS.computerUse.stopShortcut,
       allowRemoteAgentAutomation: false,
@@ -3443,6 +3785,7 @@ describe('host computerUse setting exposure to paired devices', () => {
     })
     expect(readOnlyHostKeys({ computerUse: { enabled: true } })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: { allowedApps: [] } })).toEqual([])
+    expect(readOnlyHostKeys({ computerUse: { blockedApps: [] } })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: {} })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: { allowRemoteAgentAutomation: true } })).toEqual([
       'computerUse.allowRemoteAgentAutomation',
@@ -3464,6 +3807,147 @@ describe('host computerUse setting exposure to paired devices', () => {
     const remoteAgentEntry = CATALOG['computer-use.allow-remote-agent-automation']
     expect(remoteAgentEntry.kind).toBe('info')
     expect(remoteAgentEntry.patch).toBeUndefined()
+  })
+
+  it('defaults missing computerUse.blockedApps on old settings files, strips blocked apps from allowedApps, and prevents re-allowing blocked apps', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-blocked-apps-'))
+    try {
+      // Old settings.json without blockedApps loads cleanly with blockedApps: [].
+      await writeFile(
+        join(dir, 'settings.json'),
+        JSON.stringify({
+          version: 1,
+          computerUse: {
+            enabled: true,
+            allowedApps: [
+              { id: 'com.apple.TextEdit', name: 'TextEdit' },
+              { id: 'com.apple.notes', name: 'Notes' },
+            ],
+            pauseOnUse: true,
+            stopShortcut: '',
+          },
+        }),
+      )
+      const store = await SettingsStore.load(dir)
+      expect(store.get().computerUse.blockedApps).toEqual([])
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'com.apple.TextEdit', name: 'TextEdit' },
+        { id: 'com.apple.notes', name: 'Notes' },
+      ])
+
+      // Adding an app to blockedApps removes it from allowedApps (case-insensitively by id).
+      store.update({
+        computerUse: {
+          blockedApps: [{ id: 'com.apple.textedit', name: 'TextEdit' }],
+        },
+      })
+      expect(store.get().computerUse.blockedApps).toEqual([
+        { id: 'com.apple.textedit', name: 'TextEdit' },
+      ])
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'com.apple.notes', name: 'Notes' },
+      ])
+
+      // Always-allowing a blocked app via session card is a no-op and never puts it back into allowedApps.
+      store.allowComputerApp({ id: 'Com.Apple.TextEdit', name: 'TextEdit' })
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'com.apple.notes', name: 'Notes' },
+      ])
+
+      // Patching allowedApps with a blocked app strips the blocked app so blockedApps always wins.
+      store.update({
+        computerUse: {
+          allowedApps: [
+            { id: 'com.apple.textedit', name: 'TextEdit' },
+            { id: 'com.apple.notes', name: 'Notes' },
+          ],
+        },
+      })
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'com.apple.notes', name: 'Notes' },
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps valid computerUse.blockedApps entries and merges case-only duplicates when settings.json contains corrupt entries', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-blocked-lenient-'))
+    try {
+      await writeFile(
+        join(dir, 'settings.json'),
+        JSON.stringify({
+          version: 1,
+          computerUse: {
+            enabled: true,
+            allowedApps: [
+              { id: 'Com.Example.Bank', name: 'Acme Bank' },
+              { id: 'com.example.notes', name: 'Mock Notes' },
+            ],
+            blockedApps: [
+              { id: 123, name: 'Corrupt Entry' },
+              { id: 'Com.Example.Bank', name: 'Acme Bank', extraField: 'ignored' },
+              { id: 'com.example.bank', name: 'Acme Bank Duplicate' },
+              { id: 'com.example.vault', name: 'Acme Vault' },
+            ],
+            pauseOnUse: true,
+            stopShortcut: '',
+          },
+        }),
+      )
+      const store = await SettingsStore.load(dir)
+      expect(store.get().computerUse.blockedApps).toEqual([
+        { id: 'com.example.bank', name: 'Acme Bank' },
+        { id: 'com.example.vault', name: 'Acme Vault' },
+      ])
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'com.example.notes', name: 'Mock Notes' },
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('normalizes new allowComputerApp ids while matching existing mixed-case allowedApps and blockedApps', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-allowed-case-'))
+    try {
+      await writeFile(
+        join(dir, 'settings.json'),
+        JSON.stringify({
+          version: 1,
+          computerUse: {
+            enabled: true,
+            allowedApps: [{ id: 'Code.exe', name: 'VS Code' }],
+            blockedApps: [{ id: 'Com.Example.Vault', name: 'Vault' }],
+            pauseOnUse: true,
+            stopShortcut: '',
+          },
+        }),
+      )
+      const store = await SettingsStore.load(dir)
+      // Existing stored mixed-case allowedApps entry is kept without forced migration.
+      expect(store.get().computerUse.allowedApps).toEqual([{ id: 'Code.exe', name: 'VS Code' }])
+
+      // Re-allowing the same app in different case deduplicates without adding a second row.
+      store.allowComputerApp({ id: 'code.exe', name: 'VS Code' })
+      expect(store.get().computerUse.allowedApps).toEqual([{ id: 'Code.exe', name: 'VS Code' }])
+
+      // Newly allowed apps are stored with normalized lowercase id.
+      store.allowComputerApp({ id: ' Com.Apple.Preview ', name: ' Preview ' })
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'Code.exe', name: 'VS Code' },
+        { id: 'com.apple.preview', name: 'Preview' },
+      ])
+
+      // Blocked apps cannot be added to allowedApps regardless of casing.
+      store.allowComputerApp({ id: 'com.example.vault', name: 'Vault' })
+      expect(store.get().computerUse.allowedApps).toEqual([
+        { id: 'Code.exe', name: 'VS Code' },
+        { id: 'com.apple.preview', name: 'Preview' },
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('migrates legacy remote.terminal=false to true on load and always allows devices in terminalSettings', async () => {
@@ -3921,6 +4405,7 @@ describe('legacy Antigravity plan limits off-list setting', () => {
       sidebar: 'today',
       limits: 'used',
       tokenUnit: 'locale',
+      turnDisplay: 'cost',
       indicators: ['context', 'quota', 'reset'],
     })
     expect('antigravityLimitsOff' in loaded.get().usage).toBe(false)
@@ -3946,6 +4431,7 @@ describe('legacy Antigravity plan limits off-list setting', () => {
       sidebar: 'today',
       limits: 'used',
       tokenUnit: 'locale',
+      turnDisplay: 'cost',
       indicators: ['context', 'quota', 'reset'],
     })
     expect('antigravityLimitsOff' in merged.usage).toBe(false)
@@ -4263,6 +4749,17 @@ describe('proxy.applyToBrowser setting (#3546)', () => {
       ).toEqual({ mode: 'custom', url: okUrl, noProxy: '' })
     }
     expect(checkCustomProxyUrl('not-a-url')).toBe('invalid')
+    for (const zeroPortUrl of [
+      'http://127.0.0.1:0',
+      'http://127.0.0.1:00',
+      'socks5://127.0.0.1:0',
+      'http://[::1]:0',
+    ]) {
+      expect(checkCustomProxyUrl(zeroPortUrl), zeroPortUrl).toBe('invalid')
+      expect(() =>
+        validateSettingsPatch({ proxy: { mode: 'custom', url: zeroPortUrl, noProxy: '' } }),
+      ).toThrow(/1 to 65535/i)
+    }
 
     // 历史已写入磁盘的带账密 SOCKS5 代理可安全读入供界面醒目告警，且支持切回 environment 恢复
     await save({
@@ -4281,6 +4778,58 @@ describe('proxy.applyToBrowser setting (#3546)', () => {
     await loaded.flush()
     expect((await SettingsStore.load(dir)).get().proxy).toEqual({ mode: 'environment' })
   })
+
+  it('rejects proxy URLs with path, query, or fragment and strips a single trailing slash (#11000)', async () => {
+    for (const bad of [
+      'http://127.0.0.1:18080/some/path',
+      'http://127.0.0.1:18080//',
+      'http://127.0.0.1:18080/.',
+      'http://127.0.0.1:18080?a=1',
+      'http://127.0.0.1:18080?',
+      'http://127.0.0.1:18080#frag',
+      'http://127.0.0.1:18080#',
+      'socks5://127.0.0.1:1080/path',
+    ]) {
+      expect(checkCustomProxyUrl(bad), bad).toBe('path-query-fragment')
+      expect(() =>
+        validateSettingsPatch({ proxy: { mode: 'custom', url: bad, noProxy: '' } }),
+      ).toThrow(/path, query, or fragment/i)
+      expect(() =>
+        validateSettingsPatch({ browser: { proxy: { mode: 'custom', url: bad, noProxy: '' } } }),
+      ).toThrow(/path, query, or fragment/i)
+      expect(() =>
+        validateSettingsPatch({
+          agentProxies: { codex: { mode: 'custom', url: bad, noProxy: '' } },
+        }),
+      ).toThrow(/path, query, or fragment/i)
+    }
+
+    // A single trailing slash is accepted and stripped on save.
+    for (const [input, expected] of [
+      ['http://127.0.0.1:7890/', 'http://127.0.0.1:7890'],
+      ['  https://user:pass@proxy.example.com:8443/  ', 'https://user:pass@proxy.example.com:8443'],
+      ['socks5://127.0.0.1:1080/', 'socks5://127.0.0.1:1080'],
+    ] as const) {
+      expect(checkCustomProxyUrl(input)).toBeNull()
+      expect(normalizeCustomProxyUrl(input)).toBe(expected)
+      expect(
+        validateSettingsPatch({ proxy: { mode: 'custom', url: input, noProxy: '' } }).proxy,
+      ).toEqual({ mode: 'custom', url: expected, noProxy: '' })
+    }
+
+    // Legacy on-disk proxy URLs with a path still load so the daemon can warn instead of
+    // quarantining settings.json.
+    await save({
+      version: 1,
+      proxy: { mode: 'custom', url: 'http://127.0.0.1:18080/some/path', noProxy: '' },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().proxy).toEqual({
+      mode: 'custom',
+      url: 'http://127.0.0.1:18080/some/path',
+      noProxy: '',
+    })
+  })
 })
 
 describe('browser.proxy 独立代理设置 (#4579)', () => {
@@ -4295,6 +4844,15 @@ describe('browser.proxy 独立代理设置 (#4579)', () => {
     })
     const legacy = await SettingsStore.load(dir)
     expect(legacy.get().browser.proxy).toEqual({ mode: 'follow' })
+    expect(legacy.get().browser.autoCloseTabs).toBe(true)
+
+    // browser.autoCloseTabs 校验与持久化 (#12799)
+    expect(validateSettingsPatch({ browser: { autoCloseTabs: false } })).toEqual({
+      browser: { autoCloseTabs: false },
+    })
+    legacy.update({ browser: { autoCloseTabs: false } })
+    await legacy.flush()
+    expect((await SettingsStore.load(dir)).get().browser.autoCloseTabs).toBe(false)
 
     // 非法 browser.proxy 回落 follow
     for (const bad of [
@@ -4451,6 +5009,7 @@ describe('usage.tokenUnit setting (#3482)', () => {
       sidebar: 'cost',
       limits: 'used',
       tokenUnit: 'locale',
+      turnDisplay: 'cost',
       indicators: ['context', 'quota', 'reset'],
     })
 
@@ -4489,11 +5048,71 @@ describe('usage.tokenUnit setting (#3482)', () => {
       sidebar: 'today',
       limits: 'used',
       tokenUnit: 'kmb',
+      turnDisplay: 'cost',
       indicators: ['context', 'quota', 'reset'],
     })
 
     for (const bad of ['auto', 'metric', '', 1, null, []]) {
       expect(() => validateSettingsPatch({ usage: { tokenUnit: bad } })).toThrow()
+    }
+  })
+})
+
+describe('usage.turnDisplay setting', () => {
+  it('defaults to cost for fresh and legacy files, loads valid values, and sanitizes invalid ones', async () => {
+    expect((await SettingsStore.load(dir)).get().usage.turnDisplay).toBe('cost')
+
+    // Legacy files without turnDisplay fall back cleanly to cost.
+    await save({ version: 1, usage: { fromComputer: true, tokenUnit: 'kmb' } })
+    const legacy = (await SettingsStore.load(dir)).get().usage
+    expect(legacy).toEqual({
+      fromComputer: true,
+      sidebar: 'today',
+      limits: 'used',
+      tokenUnit: 'kmb',
+      turnDisplay: 'cost',
+      indicators: ['context', 'quota', 'reset'],
+    })
+
+    for (const mode of TURN_USAGE_DISPLAYS) {
+      await save({ version: 1, usage: { turnDisplay: mode } })
+      expect((await SettingsStore.load(dir)).get().usage.turnDisplay).toBe(mode)
+    }
+
+    for (const bad of ['all', 'usd', '', 1, null, {}]) {
+      await save({ version: 1, usage: { turnDisplay: bad } })
+      expect((await SettingsStore.load(dir)).get().usage.turnDisplay).toBe('cost')
+    }
+  })
+
+  it('validates patches, persists updates, stays client-scoped, and registers in settings-catalog', async () => {
+    const patch = validateSettingsPatch({ usage: { turnDisplay: 'both' } })
+    expect(patch).toEqual({ usage: { turnDisplay: 'both' } })
+    expect(mergeSettings(DEFAULT_SETTINGS, patch).usage.turnDisplay).toBe('both')
+
+    const store = await SettingsStore.load(dir)
+    store.update({ usage: { turnDisplay: 'tokens' } })
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().usage.turnDisplay).toBe('tokens')
+
+    // Client-scoped preference: stays out of hostSettingsPart and survives sync with older hosts.
+    expect('turnDisplay' in hostSettingsPart(store.get()).usage).toBe(false)
+    expect(splitSettingsPatch({ usage: { fromComputer: true, turnDisplay: 'tokens' } })).toEqual({
+      host: { usage: { fromComputer: true } },
+      client: { usage: { turnDisplay: 'tokens' } },
+    })
+
+    const hostWithLogs = mergeSettings(DEFAULT_SETTINGS, { usage: { fromComputer: true } })
+    const synced = withHostSettings(store.get(), hostSettingsPart(hostWithLogs))
+    expect(synced.usage.turnDisplay).toBe('tokens')
+
+    expect(CATALOG['usage.turn-display']).toBeDefined()
+    expect(CATALOG['usage.turn-display'].section).toBe('storage')
+    expect(CATALOG['usage.turn-display'].row).toBe('turn-display')
+    expect(PORTABLE_SETTINGS_KEYS).toContain('usage.turnDisplay')
+
+    for (const bad of ['all', 'usd', '', 1, null, []]) {
+      expect(() => validateSettingsPatch({ usage: { turnDisplay: bad } })).toThrow()
     }
   })
 })
@@ -4666,6 +5285,27 @@ describe('notification sound settings validation, merging, and legacy persistenc
       validateSettingsPatch({ notifications: { sounds: { unknownScenario: 'glass' } } }),
     ).toThrow()
     expect(() => validateSettingsPatch({ notifications: { sounds: 'glass' } })).toThrow()
+  })
+
+  it('defaults notifications.toastDuration to 6s, persists presets, fills legacy files, and rejects invalid values (#9979)', async () => {
+    expect(DEFAULT_SETTINGS.notifications.toastDuration).toBe('6s')
+
+    for (const duration of ['6s', '15s', '30s', 'manual'] as const) {
+      const patch = validateSettingsPatch({ notifications: { toastDuration: duration } })
+      const store = await SettingsStore.load(dir)
+      store.update(patch)
+      await store.flush()
+      expect((await SettingsStore.load(dir)).get().notifications.toastDuration).toBe(duration)
+    }
+
+    await writeFile(
+      join(dir, 'settings.json'),
+      JSON.stringify({ version: 1, notifications: { sound: true } }),
+    )
+    expect((await SettingsStore.load(dir)).get().notifications.toastDuration).toBe('6s')
+
+    expect(() => validateSettingsPatch({ notifications: { toastDuration: '10s' } })).toThrow()
+    expect(() => validateSettingsPatch({ notifications: { toastDuration: 6000 } })).toThrow()
   })
 })
 
@@ -5331,6 +5971,47 @@ describe('global toggle window shortcut setting (#4242)', () => {
   })
 })
 
+describe('stop running session shortcut setting (#12224)', () => {
+  it('defaults to esc, validates presets and custom shortcuts, and persists cleanly', async () => {
+    expect(DEFAULT_SETTINGS.shortcuts.stopSession).toBe('esc')
+    expect(CATALOG['shortcuts.stopSession']?.section).toBe('shortcuts')
+    expect(CATALOG['shortcuts.stopSession']?.get?.(DEFAULT_SETTINGS, null)).toBe('esc')
+
+    const doubleEsc = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ shortcuts: { stopSession: 'double-esc' } }),
+    )
+    expect(doubleEsc.shortcuts.stopSession).toBe('double-esc')
+    expect(changedSections(DEFAULT_SETTINGS, doubleEsc).has('shortcuts')).toBe(true)
+
+    const custom = mergeSettings(
+      doubleEsc,
+      validateSettingsPatch({ shortcuts: { stopSession: 'cmd+.' } }),
+    )
+    expect(custom.shortcuts.stopSession).toBe('Mod+.')
+
+    const off = mergeSettings(custom, validateSettingsPatch({ shortcuts: { stopSession: 'off' } }))
+    expect(off.shortcuts.stopSession).toBe('off')
+
+    for (const bad of ['K', 'Shift+A', 'Mod+C', 'Mod+Q', 'Esc', '', null, 123, {}]) {
+      expect(() => validateSettingsPatch({ shortcuts: { stopSession: bad as never } })).toThrow()
+    }
+
+    const legacy = parseSettingsFile({ version: 1, shortcuts: { overrides: {} } })
+    expect(legacy.settings.shortcuts.stopSession).toBe('esc')
+    expect(legacy.problems).toEqual([])
+
+    const invalidDisk = parseSettingsFile({ version: 1, shortcuts: { stopSession: 'Mod+C' } })
+    expect(invalidDisk.settings.shortcuts.stopSession).toBe('esc')
+    expect(invalidDisk.problems.length).toBeGreaterThan(0)
+
+    const store = await SettingsStore.load(dir)
+    store.update({ shortcuts: { stopSession: 'double-esc' } })
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().shortcuts.stopSession).toBe('double-esc')
+  })
+})
+
 describe('area capture shortcut setting', () => {
   it('starts unset and in the foreground only, and keeps valid values across a restart', async () => {
     expect(DEFAULT_SETTINGS.shortcuts).toMatchObject({ captureArea: '', captureAreaGlobal: false })
@@ -5880,6 +6561,96 @@ describe('agents.pi.permissionModes setting', () => {
   })
 })
 
+describe('agents.antigravity.autoCompactThreshold setting', () => {
+  it('defaults to 85% for omitted/old files, validates thresholds and off only for Antigravity, persists, and syncs to hosts', async () => {
+    const store = await SettingsStore.load(dir)
+    expect(store.get().agents.antigravity?.autoCompactThreshold).toBeUndefined()
+    expect(antigravityAutoCompactThreshold(store.get())).toBe(85)
+
+    // Old settings file without the field keeps the default 85% threshold.
+    const legacyDir = await mkdtemp(join(tmpdir(), 'kettu-settings-compact-legacy-'))
+    try {
+      await writeFile(
+        join(legacyDir, 'settings.json'),
+        JSON.stringify({ version: 1, agents: { antigravity: { enabled: true } } }),
+      )
+      const legacy = await SettingsStore.load(legacyDir)
+      expect(legacy.get().agents.antigravity?.autoCompactThreshold).toBeUndefined()
+      expect(antigravityAutoCompactThreshold(legacy.get())).toBe(85)
+    } finally {
+      await rm(legacyDir, { recursive: true, force: true })
+    }
+
+    expect(
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: 70 } } }),
+    ).toEqual({
+      agents: { antigravity: { autoCompactThreshold: 70 } },
+    })
+    expect(
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: false } } }),
+    ).toEqual({
+      agents: { antigravity: { autoCompactThreshold: false } },
+    })
+    expect(
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: null } } }),
+    ).toEqual({
+      agents: { antigravity: { autoCompactThreshold: null } },
+    })
+    expect(() =>
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: 9 } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: 101 } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: 72.5 } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ agents: { antigravity: { autoCompactThreshold: true } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ agents: { codex: { autoCompactThreshold: 70 } } }),
+    ).toThrow()
+
+    // Custom threshold persists and syncs to hostSettings / hostSettingsPart.
+    store.update({ agents: { antigravity: { autoCompactThreshold: 70 } } })
+    await store.flush()
+    expect(store.get().agents.antigravity?.autoCompactThreshold).toBe(70)
+    expect(antigravityAutoCompactThreshold(store.get())).toBe(70)
+    expect((await SettingsStore.load(dir)).get().agents.antigravity?.autoCompactThreshold).toBe(70)
+    expect(antigravityAutoCompactThreshold(hostSettings(store.get(), 'en'))).toBe(70)
+    expect(hostSettingsPart(store.get()).agents.antigravity?.autoCompactThreshold).toBe(70)
+
+    // Turning off stores false and resolves to null.
+    store.update({ agents: { antigravity: { autoCompactThreshold: false } } })
+    await store.flush()
+    expect(store.get().agents.antigravity?.autoCompactThreshold).toBe(false)
+    expect(antigravityAutoCompactThreshold(store.get())).toBeNull()
+    expect((await SettingsStore.load(dir)).get().agents.antigravity?.autoCompactThreshold).toBe(
+      false,
+    )
+    expect(antigravityAutoCompactThreshold(hostSettings(store.get(), 'en'))).toBeNull()
+
+    // Resetting to 85% (default) or null omits the stored key cleanly.
+    store.update({ agents: { antigravity: { autoCompactThreshold: 85 } } })
+    await store.flush()
+    expect(store.get().agents.antigravity).toBeUndefined()
+    expect(antigravityAutoCompactThreshold(store.get())).toBe(85)
+
+    // On-disk invalid harness key is ignored while valid Antigravity values load.
+    await save({
+      version: 1,
+      agents: {
+        antigravity: { autoCompactThreshold: 75 },
+        codex: { autoCompactThreshold: 75 },
+      },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().agents.antigravity?.autoCompactThreshold).toBe(75)
+    expect(loaded.get().agents.codex?.autoCompactThreshold).toBeUndefined()
+  })
+})
+
 describe('notifications.islandStyle setting', () => {
   it('defaults to auto, validates auto/notch/pill, and persists across reloads', async () => {
     const store = await SettingsStore.load(dir)
@@ -5897,6 +6668,111 @@ describe('notifications.islandStyle setting', () => {
     await store.flush()
     expect(store.get().notifications.islandStyle).toBe('pill')
     expect((await SettingsStore.load(dir)).get().notifications.islandStyle).toBe('pill')
+  })
+})
+
+describe('notifications.islandDisplay setting', () => {
+  it('defaults to follow, validates follow/cursor/fixed, and persists across reloads', async () => {
+    const store = await SettingsStore.load(dir)
+    expect(store.get().notifications.islandDisplay).toEqual({ mode: 'follow' })
+
+    expect(validateSettingsPatch({ notifications: { islandDisplay: { mode: 'cursor' } } })).toEqual(
+      {
+        notifications: { islandDisplay: { mode: 'cursor' } },
+      },
+    )
+    expect(
+      validateSettingsPatch({
+        notifications: {
+          islandDisplay: { mode: 'fixed', displayId: 69734400, name: 'DELL U2723QE' },
+        },
+      }),
+    ).toEqual({
+      notifications: {
+        islandDisplay: { mode: 'fixed', displayId: 69734400, name: 'DELL U2723QE' },
+      },
+    })
+    expect(() =>
+      validateSettingsPatch({ notifications: { islandDisplay: { mode: 'fixed', displayId: 0 } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({
+        notifications: { islandDisplay: { mode: 'follow', displayId: 1 } as never },
+      }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ notifications: { islandDisplay: { mode: 'other' } as never } }),
+    ).toThrow()
+
+    store.update({
+      notifications: {
+        islandDisplay: { mode: 'fixed', displayId: 69734400, name: 'DELL U2723QE' },
+      },
+    })
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().notifications.islandDisplay).toEqual({
+      mode: 'fixed',
+      displayId: 69734400,
+      name: 'DELL U2723QE',
+    })
+
+    store.update({ notifications: { islandDisplay: { mode: 'follow' } } })
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().notifications.islandDisplay).toEqual({
+      mode: 'follow',
+    })
+  })
+})
+
+describe('how a model reads in one line', () => {
+  const load = async () => (await SettingsStore.load(dir)).get().appearance.modelLine
+  const line = { order: ['source', 'model', 'effort'], hidden: ['effort'], source: 'full' }
+
+  it('starts with the model, its effort and the nearest source, and keeps a stored choice', async () => {
+    expect(await load()).toEqual({
+      order: ['model', 'effort', 'source'],
+      hidden: [],
+      source: 'nearest',
+    })
+    await save({ version: 1, appearance: { modelLine: line } })
+    expect(await load()).toEqual(line)
+  })
+
+  it('keeps what it knows of a stored line, and never hides the model', async () => {
+    await save({
+      version: 1,
+      appearance: {
+        modelLine: {
+          order: ['effort', 'speed', 'effort', 'source'],
+          hidden: ['model', 'speed', 'source'],
+          source: 'middle',
+        },
+      },
+    })
+    expect(await load()).toEqual({
+      order: ['effort', 'source', 'model'],
+      hidden: ['source'],
+      source: 'nearest',
+    })
+  })
+
+  it('takes a whole line only', () => {
+    expect(validateSettingsPatch({ appearance: { modelLine: line } })).toEqual({
+      appearance: { modelLine: line },
+    })
+    for (const bad of [
+      null,
+      [],
+      { ...line, order: ['model', 'effort'] },
+      { ...line, order: ['model', 'effort', 'effort'] },
+      { ...line, order: ['model', 'effort', 'speed'] },
+      { ...line, hidden: ['model'] },
+      { ...line, hidden: ['effort', 'effort'] },
+      { ...line, source: 'all' },
+      { ...line, more: true },
+    ]) {
+      expect(() => validateSettingsPatch({ appearance: { modelLine: bad } })).toThrow()
+    }
   })
 })
 
@@ -6182,7 +7058,7 @@ describe('notifications.botWork setting (#5503)', () => {
     expect(DEFAULT_SETTINGS.usage.fromComputer).toBe(true)
   })
 
-  it("has a project's servers follow it to its new folder, once for each move", async () => {
+  it("has a project's servers and skills follow it to its new folder, once for each move", async () => {
     const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-moves-'))
     const at = (name: string) => resolve('/w', name)
     const server = (id: string, mode: 'only' | 'except', project: string) => ({
@@ -6205,6 +7081,21 @@ describe('notifications.botWork setting (#5503)', () => {
       store.update({
         marketplace: {
           mcpEdit: { put: [server('p', 'only', 'app'), server('d', 'except', 'app-new')] },
+          skillsEdit: {
+            put: [
+              {
+                id: 'github:owner/repo',
+                name: 'pdf',
+                description: 'Reads PDF files.',
+                source: 'github',
+                origin: 'https://github.com/owner/repo',
+                version: null,
+                agents: 'all',
+                on: true,
+                projects: { mode: 'except', paths: [at('app')] },
+              },
+            ],
+          },
         },
       })
       const changes: string[][] = []
@@ -6222,6 +7113,10 @@ describe('notifications.botWork setting (#5503)', () => {
         ])
         expect(p!.spec).toMatchObject({ command: at('app'), args: [at('app')] })
         expect(d!.projects).toEqual({ mode: 'except', paths: [at('app'), at('app-2')] })
+        expect(store.get().marketplace.skills[0]!.projects).toEqual({
+          mode: 'except',
+          paths: [at('app-old')],
+        })
       }
       expect(() => store.update({ projectMoves: [] })).toThrow()
     } finally {
@@ -6907,5 +7802,127 @@ describe('general.replyCards', () => {
       ask: '按需',
       off: '关闭',
     })
+  })
+})
+
+describe('SettingsStore external edit detection and field-level merge (#12310)', () => {
+  it('merges only modified fields onto externally edited settings.json and refreshes in-memory state', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-ext-merge-'))
+    const filePath = join(dir, 'settings.json')
+    try {
+      const store = await SettingsStore.load(dir)
+      store.update({
+        appearance: { textSize: 13 },
+        remote: { webRemoteAdmin: false, direct: { web: false } },
+      })
+      await store.flush()
+
+      const observed: Array<{ textSize: number; webRemoteAdmin: boolean; sections: string[] }> = []
+      store.onChange((next, changed) => {
+        observed.push({
+          textSize: next.appearance.textSize,
+          webRemoteAdmin: next.remote.webRemoteAdmin,
+          sections: [...changed].sort(),
+        })
+      })
+
+      // External edit modifies appearance.textSize (same byte length: 13 -> 16) and remote.webRemoteAdmin.
+      const onDisk = JSON.parse(await readFile(filePath, 'utf8'))
+      onDisk.appearance.textSize = 16
+      onDisk.remote.webRemoteAdmin = true
+      await writeFile(filePath, `${JSON.stringify(onDisk, null, 2)}\n`, 'utf8')
+
+      // Unrelated local write only touches diagnostics.verboseUntil.
+      const until = Date.now() + 60_000
+      store.update({ diagnostics: { verboseUntil: until } })
+      await store.flush()
+
+      const saved = JSON.parse(await readFile(filePath, 'utf8'))
+      expect(saved.appearance.textSize).toBe(16)
+      expect(saved.remote.webRemoteAdmin).toBe(true)
+      expect(saved.diagnostics.verboseUntil).toBe(until)
+
+      // In-memory state and listeners refreshed with the external edits.
+      expect(store.get().appearance.textSize).toBe(16)
+      expect(store.get().remote.webRemoteAdmin).toBe(true)
+      expect(store.get().diagnostics.verboseUntil).toBe(until)
+      expect(observed.some((entry) => entry.sections.includes('appearance'))).toBe(true)
+      expect(observed.some((entry) => entry.sections.includes('remote'))).toBe(true)
+
+      // Sibling keys within the same section (`remote`) also merge cleanly.
+      const onDisk2 = JSON.parse(await readFile(filePath, 'utf8'))
+      onDisk2.remote.webRemoteAdmin = false
+      await writeFile(filePath, `${JSON.stringify(onDisk2, null, 2)}\n`, 'utf8')
+
+      store.update({ remote: { direct: { web: true } } })
+      await store.flush()
+
+      const saved2 = JSON.parse(await readFile(filePath, 'utf8'))
+      expect(saved2.remote.webRemoteAdmin).toBe(false)
+      expect(saved2.remote.direct.web).toBe(true)
+      expect(store.get().remote.webRemoteAdmin).toBe(false)
+      expect(store.get().remote.direct.web).toBe(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses to overwrite settings.json when externally replaced by a newer version, corrupt JSON, or invalid schema (#12310)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-ext-guard-'))
+    const filePath = join(dir, 'settings.json')
+    try {
+      const store = await SettingsStore.load(dir)
+      store.update({ appearance: { textSize: 15 } })
+      await store.flush()
+
+      // 1. External edit upgrades file to a newer schema version.
+      const newerRaw = `${JSON.stringify({ version: 99999, appearance: { textSize: 20 } }, null, 2)}\n`
+      await writeFile(filePath, newerRaw, 'utf8')
+      store.update({ diagnostics: { verboseUntil: Date.now() + 60_000 } })
+      await expect(store.flush()).rejects.toThrow(/newer version/i)
+      expect(await readFile(filePath, 'utf8')).toBe(newerRaw)
+      expect(store.hasPendingWrite).toBe(false)
+
+      // 2. External edit leaves corrupt JSON.
+      await writeFile(filePath, '{ not valid json', 'utf8')
+      store.update({ diagnostics: { verboseUntil: null } })
+      await expect(store.flush()).rejects.toThrow(/corrupt/i)
+      expect(await readFile(filePath, 'utf8')).toBe('{ not valid json')
+      expect(store.hasPendingWrite).toBe(false)
+
+      // 3. External edit writes invalid field value.
+      const invalidRaw = `${JSON.stringify({ version: 1, proxy: { mode: 'bogus' } })}\n`
+      await writeFile(filePath, invalidRaw, 'utf8')
+      store.update({ appearance: { textSize: 16 } })
+      await expect(store.flush()).rejects.toThrow(/invalid/i)
+      expect(await readFile(filePath, 'utf8')).toBe(invalidRaw)
+      expect(store.hasPendingWrite).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('applies only current changes onto defaults when settings.json was externally deleted (#12310)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-ext-del-'))
+    const filePath = join(dir, 'settings.json')
+    try {
+      const store = await SettingsStore.load(dir)
+      store.update({ appearance: { textSize: 19 }, remote: { webRemoteAdmin: true } })
+      await store.flush()
+
+      await rm(filePath)
+      const until = Date.now() + 60_000
+      store.update({ diagnostics: { verboseUntil: until } })
+      await store.flush()
+
+      const saved = JSON.parse(await readFile(filePath, 'utf8'))
+      expect(saved.diagnostics.verboseUntil).toBe(until)
+      // Previously modified fields are not resurrected after external deletion.
+      expect(saved.appearance.textSize).toBe(DEFAULT_SETTINGS.appearance.textSize)
+      expect(saved.remote.webRemoteAdmin).toBe(DEFAULT_SETTINGS.remote.webRemoteAdmin)
+      expect(store.get().appearance.textSize).toBe(DEFAULT_SETTINGS.appearance.textSize)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

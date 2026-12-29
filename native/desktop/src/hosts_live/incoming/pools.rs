@@ -890,6 +890,7 @@ impl Workbench {
             true,
             t.tr("Private relay", "自建中继"),
         ));
+        list = list.child(self.relay_overrides_row(cx));
         if should_show_webhook_relay_selector(own.len(), relay.webhook_relay_id.as_deref()) {
             list = list.child(self.render_webhook_relay_row(s, &own, cx));
         }

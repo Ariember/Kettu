@@ -8,6 +8,7 @@ import { ARTIFACT_ID } from '@shared/artifacts'
 import type { AttachmentGrant } from '@shared/attachments'
 import { parseSessionBrowserTabs, type SessionBrowserTab } from '@shared/browser'
 import { isControlOutcome } from '@shared/control'
+import { isAgentId } from '@shared/thread'
 import type { HostToMain, MainToHost } from '@shared/host-control'
 import type { AgentToPluginHost } from '@shared/plugin-host'
 import { isProtocolBridgeFailureCode } from '@shared/protocol-bridge'
@@ -111,6 +112,8 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       ...(typeof message.liveActivityEnabled === 'boolean'
         ? { liveActivityEnabled: message.liveActivityEnabled }
         : {}),
+      holdTasks: message.holdTasks === true,
+      replacesSilent: message.replacesSilent === true,
       send,
       authCommands: (commands) => send({ type: 'host:auth-commands', commands }),
       exit: () => setImmediate(() => process.exit(0)),
@@ -164,6 +167,9 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
     switch (message.type) {
       case 'host:init':
         init(message)
+        break
+      case 'host:alive':
+        send({ type: 'host:alive' })
         break
       case 'host:settings':
         withHost((h) => h.updateSettings(message.settings))
@@ -382,7 +388,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         break
       case 'host:external-mcp-status-request':
         withHost(
-          (h) => void h.externalMcpStatusForHost(message.requestId, message.rotateToken === true),
+          (h) =>
+            void h.externalMcpStatusForHost(
+              message.requestId,
+              message.rotateToken === true,
+              message.retry === true,
+            ),
         )
         break
       case 'host:update-resume-request':
@@ -409,6 +420,26 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
               ok: false,
               error: 'Agent host is not ready',
             })
+          }
+        }
+        break
+      case 'host:prepare-agent-remove-request':
+        if (Number.isSafeInteger(message.requestId) && isAgentId(message.agentId)) {
+          const { requestId, agentId, release } = message
+          const dispatched = withHost((h) => {
+            void h.prepareAgentRemove(agentId, release === true).then(
+              () => send({ type: 'host:prepare-agent-remove', requestId, ok: true }),
+              (error: unknown) =>
+                send({
+                  type: 'host:prepare-agent-remove',
+                  requestId,
+                  ok: false,
+                  error: error instanceof Error ? error.message : String(error),
+                }),
+            )
+          })
+          if (!dispatched) {
+            send({ type: 'host:prepare-agent-remove', requestId, ok: true })
           }
         }
         break
@@ -477,8 +508,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.format,
             Number.isSafeInteger(message.sheet) ? message.sheet : undefined,
             message.results,
+            message.diagrams,
           ),
         )
+        break
+      case 'host:artifact-embedded-diagrams-request':
+        withHost((h) => h.artifactEmbeddedDiagrams(message.requestId, message.id, message.version))
         break
       case 'browser-result':
         if (Number.isSafeInteger(message.callId)) {

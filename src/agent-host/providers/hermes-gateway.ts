@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
+import { powerShellScriptArgs } from '@shared/windows-shell'
 import { spawnArguments } from '../agent-process'
 import { deleteEnv, needsShell, type Env } from '../find-command'
 import { runNativeExec } from '../native-exec'
@@ -326,6 +327,8 @@ export async function stopLeftoverGateways(
     platform?: Platform
     deps?: Partial<GatewayDeps>
     log?: StopGatewayOptions['log']
+    /** Restricts cleanup to run folder names snapshotted before host:ready. */
+    onlyRuns?: readonly string[]
   } = {},
 ): Promise<number> {
   const deps = gatewayDeps({
@@ -333,12 +336,17 @@ export async function stopLeftoverGateways(
     ...options.deps,
   })
   const root = await realOrResolved(runsFolder, deps.platform)
-  let runs: string[]
-  try {
-    runs = await readdir(root)
-  } catch {
-    return 0
+  let runs: readonly string[]
+  if (options.onlyRuns !== undefined) {
+    runs = options.onlyRuns
+  } else {
+    try {
+      runs = await readdir(root)
+    } catch {
+      return 0
+    }
   }
+  if (runs.length === 0) return 0
   let stopped = 0
   await Promise.all(
     runs.map(async (name) => {
@@ -486,14 +494,9 @@ export async function inspectWindowsProcess(
   if (!Number.isInteger(pid) || pid <= 1) return null
   const run = options.runToolFn ?? runTool
   const file = windowsPowerShellPath(options.systemRoot)
-  const encoded = Buffer.from(buildWindowsInspectScript(pid), 'utf16le').toString('base64')
   const timeoutMs = options.timeoutMs ?? WINDOWS_INSPECT_TIMEOUT_MS
   try {
-    const stdout = await run(
-      file,
-      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-      timeoutMs,
-    )
+    const stdout = await run(file, powerShellScriptArgs(buildWindowsInspectScript(pid)), timeoutMs)
     return parseWindowsProcessInfo(stdout, pid)
   } catch {
     return null

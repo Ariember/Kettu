@@ -75,6 +75,11 @@ impl State {
         self.config_open = false;
         self.import_batch = None;
         self.server_draft = None;
+        self.inline_login = None;
+        self.draft_probe = None;
+        self.trusted_draft_key = None;
+        self.split_note = None;
+        self.more_open = false;
         self.clear_transient();
     }
 
@@ -114,6 +119,7 @@ impl Workbench {
         {
             return;
         }
+        self.cancel_ssh_draft_probe(cx);
         self.live_ssh.close_add();
         self.live_ssh.cred_draft = None;
         self.live_ssh.notice = None;

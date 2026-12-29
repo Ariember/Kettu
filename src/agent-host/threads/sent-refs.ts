@@ -28,7 +28,7 @@ export function addSentHashes(text: string, into: Set<string>): void {
 
 function messagesNaming(db: SqliteDatabase): (sessionId: string, into: Set<string>) => void {
   const messages = db.prepare(`
-    SELECT json FROM entries INDEXED BY entries_by_kind
+    SELECT json FROM kettu_thread_entries_by_kind
       WHERE session_id = ? AND kind = 'user' AND instr(json, '${FOLDER}') > 0
     UNION ALL
     SELECT json FROM set_aside WHERE session_id = ? AND instr(json, '${FOLDER}') > 0`)

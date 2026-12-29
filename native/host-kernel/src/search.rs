@@ -1124,6 +1124,13 @@ mod tests {
             )
             .unwrap();
         threads_db
+            .execute_batch(
+                "ALTER TABLE entries ADD COLUMN json_zstd BLOB;
+            CREATE INDEX entries_by_kind ON entries(session_id, kind, pos);",
+            )
+            .unwrap();
+        crate::thread_storage::configure(&threads_db, None).unwrap();
+        threads_db
             .execute(
                 "INSERT INTO threads VALUES ('s1', 'claude-code', 'acp', '{}', 2, 100)",
                 [],
@@ -1137,13 +1144,13 @@ mod tests {
             .unwrap();
         threads_db
             .execute(
-                "INSERT INTO entries VALUES ('s1', 0, 0, 'u0', 'user', ?)",
+                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 0, 0, 'u0', 'user', ?)",
                 [r#"{"kind":"user","id":"u0","content":[{"type":"text","text":"CAFÉ batch prompt"}]}"#],
             )
             .unwrap();
         threads_db
             .execute(
-                "INSERT INTO entries VALUES ('s1', 1, 0, 't1', 'tool', ?)",
+                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s1', 1, 0, 't1', 'tool', ?)",
                 [r#"{"kind":"tool","id":"t1","title":"Shell","toolKind":"execute","status":"completed","content":[{"type":"markdown","markdown":"TOOL_ONLY_TOKEN"}],"locations":[]}"#],
             )
             .unwrap();

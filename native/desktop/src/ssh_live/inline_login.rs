@@ -8,14 +8,13 @@ use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value, json};
 
 use super::{
-    AgentKeysState, DraftProbePhase, ServerDraft, ServerFormMode, Snapshot, SshAgentProvider,
-    SshAuthType, SshCredential, SshServer, SshSignIn, safe_error_text,
+    AgentKeysState, ServerDraft, Snapshot, SshAgentProvider, SshAuthType, SshCredential, SshServer,
+    SshSignIn, safe_error_text,
 };
 use crate::{
     Workbench,
     settings::controls::{
-        PillTone, ghost_btn, inline_select_menu, primary_btn, secondary_btn, segmented_when,
-        select_trigger, status_pill,
+        PillTone, ghost_btn, primary_btn, secondary_btn, segmented_when, status_pill,
     },
     ui::{Theme, col, row},
 };
@@ -67,74 +66,20 @@ fn valid_secret(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.contains(['\0', '\r', '\n'])
 }
 
-/// Splits `user@host:port`, `user@host`, `[ipv6]:port`, or `host:port` pasted into the Host field.
-/// Returns `None` if there is nothing to split (a plain host or invalid input).
-pub(crate) fn parse_ssh_address(raw: &str) -> Option<(Option<String>, String, Option<u16>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let (user, rest) = match trimmed.split_once('@') {
-        Some((u, r)) if !u.is_empty() && !r.is_empty() && !r.contains('@') => {
-            (Some(u.to_owned()), r)
-        }
-        Some(_) => return None,
-        None => (None, trimmed),
-    };
-    let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
-        let (addr, tail) = after_open.split_once(']')?;
-        if addr.is_empty() {
-            return None;
-        }
-        if tail.is_empty() {
-            (addr.to_owned(), None)
-        } else {
-            let port_str = tail.strip_prefix(':')?;
-            let p = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
-            (addr.to_owned(), Some(p))
-        }
-    } else if rest.matches(':').count() == 1 {
-        let (addr, port_str) = rest.split_once(':')?;
-        let p = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
-        if addr.is_empty() {
-            return None;
-        }
-        (addr.to_owned(), Some(p))
-    } else {
-        (rest.to_owned(), None)
-    };
-    if user.is_none() && port.is_none() {
-        return None;
-    }
-    if host.starts_with('-')
-        || host.len() > 253
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    {
-        return None;
-    }
-    Some((user, host, port))
-}
+#[cfg(test)]
+use super::address::split_address as parse_ssh_address;
 
 fn default_cred_name(display_name: &str, mode: InlineLoginMode, t: Theme) -> String {
-    let suffix = match mode {
-        InlineLoginMode::Password | InlineLoginMode::SharedPasswordChange => {
-            t.tr("password", "密码")
-        }
-        InlineLoginMode::Key => t.tr("key", "密钥"),
-        InlineLoginMode::SshAgent => t.tr("SSH agent", "SSH Agent"),
-        _ => t.tr("login", "登录"),
+    let key = match mode {
+        InlineLoginMode::Key => "sshServers.login.keyOf",
+        InlineLoginMode::SshAgent => "sshServers.login.agentOf",
+        _ => "sshServers.login.passwordOf",
     };
-    let base = display_name.trim();
-    let label = if base.is_empty() {
-        suffix.to_owned()
-    } else if t.zh {
-        format!("{base} 的{suffix}")
-    } else {
-        format!("{base}'s {suffix}")
-    };
-    label.chars().take(72).collect()
+    t.setting(key)
+        .replace("{{name}}", display_name.trim())
+        .chars()
+        .take(72)
+        .collect()
 }
 
 fn agent_provider_str(preset: SshAgentProvider) -> &'static str {
@@ -146,6 +91,18 @@ fn agent_provider_str(preset: SshAgentProvider) -> &'static str {
 }
 
 impl InlineLoginDraft {
+    pub(super) fn composing(&self, cx: &Context<Workbench>) -> bool {
+        [
+            &self.password,
+            &self.key_path,
+            &self.passphrase,
+            &self.agent_socket,
+            &self.agent_filter,
+        ]
+        .into_iter()
+        .any(|ent| ent.read(cx).is_composing())
+    }
+
     pub(crate) fn is_composing(&self, window: &Window, cx: &Context<Workbench>) -> bool {
         [
             &self.password,
@@ -163,7 +120,10 @@ impl InlineLoginDraft {
             InlineLoginMode::Saved => draft.credential_id.is_some(),
             InlineLoginMode::Password => !self.password.read(cx).value().is_empty(),
             InlineLoginMode::Key => {
-                self.pasted_key.is_some() || !self.key_path.read(cx).value().trim().is_empty()
+                self.pasted_key.is_some()
+                    || (!self.key_path.read(cx).value().trim().is_empty()
+                        && (self.key_encrypted != Some(true)
+                            || !self.passphrase.read(cx).value().is_empty()))
             }
             InlineLoginMode::SshAgent => {
                 self.agent_preset != SshAgentProvider::Custom
@@ -256,10 +216,17 @@ impl InlineLoginDraft {
         &self,
         display_name: &str,
         existing_cred: Option<&SshCredential>,
+        keep_unbound: bool,
         encrypted: bool,
         t: Theme,
         cx: &Context<Workbench>,
     ) -> Result<Option<Value>, &'static str> {
+        let create_name = || {
+            existing_cred
+                .filter(|_| !self.forking_shared && self.shared_cred_id.is_none())
+                .map(|cred| cred.name.clone())
+                .unwrap_or_else(|| default_cred_name(display_name, self.mode, t))
+        };
         let can_update_in_place = |expected: SshAuthType| -> Option<&SshCredential> {
             if self.forking_shared || self.shared_cred_id.is_some() {
                 return None;
@@ -295,7 +262,7 @@ impl InlineLoginDraft {
                 }
                 let password = self.password.read(cx).value().to_string();
                 if password.is_empty() {
-                    if can_update_in_place(SshAuthType::ManagedPassword).is_some() {
+                    if keep_unbound || can_update_in_place(SshAuthType::ManagedPassword).is_some() {
                         return Ok(None);
                     }
                     return Err("invalid_secret");
@@ -314,7 +281,7 @@ impl InlineLoginDraft {
                 }
                 Ok(Some(json!({
                     "mode": "create",
-                    "name": default_cred_name(display_name, self.mode, t),
+                    "name": create_name(),
                     "authType": "managed_password",
                     "password": password,
                 })))
@@ -349,7 +316,7 @@ impl InlineLoginDraft {
                         } else {
                             json!({
                                 "mode": "create",
-                                "name": default_cred_name(display_name, self.mode, t),
+                                "name": create_name(),
                                 "authType": "managed_key",
                                 "privateKey": pem,
                             })
@@ -360,6 +327,9 @@ impl InlineLoginDraft {
                     return Ok(Some(obj));
                 }
                 if path.is_empty() {
+                    if keep_unbound && passphrase.is_empty() {
+                        return Ok(None);
+                    }
                     if let Some(existing) = can_update_in_place(SshAuthType::KeyFile)
                         .or_else(|| can_update_in_place(SshAuthType::ManagedKey))
                     {
@@ -391,7 +361,7 @@ impl InlineLoginDraft {
                 } else {
                     json!({
                         "mode": "create",
-                        "name": default_cred_name(display_name, self.mode, t),
+                        "name": create_name(),
                         "authType": "key_file",
                         "keyFilePath": path,
                     })
@@ -433,7 +403,7 @@ impl InlineLoginDraft {
                 } else {
                     json!({
                         "mode": "create",
-                        "name": default_cred_name(display_name, self.mode, t),
+                        "name": create_name(),
                         "authType": "ssh_agent",
                         "agentProvider": agent_provider_str(self.agent_preset),
                     })
@@ -574,26 +544,22 @@ impl Workbench {
                             && !state.read(cx).value().trim().is_empty()
                         {
                             login.pasted_key = None;
+                            let path = state.read(cx).value();
+                            login.key_encrypted = this
+                                .live_ssh
+                                .key_files
+                                .as_ref()
+                                .and_then(|files| {
+                                    files.iter().find(|file| file.path == path.trim())
+                                })
+                                .map(|file| file.encrypted);
                         }
-                        if let Some(probe) = &this.live_ssh.draft_probe
-                            && probe.phase != DraftProbePhase::Connecting
-                        {
-                            this.live_ssh.draft_probe = None;
-                        }
+                        this.cancel_ssh_draft_probe(cx);
                         cx.notify();
                     } else if matches!(event, InputEvent::PressEnter { .. })
                         && !state.read(cx).is_composing()
                     {
-                        let is_add = this
-                            .live_ssh
-                            .server_draft
-                            .as_ref()
-                            .is_some_and(|d| d.mode == ServerFormMode::Add);
-                        if is_add {
-                            this.probe_ssh_draft(None, cx);
-                        } else {
-                            this.submit_ssh_server_form(cx);
-                        }
+                        this.submit_ssh_server_form(cx);
                     }
                 },
             ));
@@ -627,6 +593,7 @@ impl Workbench {
         mode: InlineLoginMode,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_ssh_draft_probe(cx);
         let Some(login) = &mut self.live_ssh.inline_login else {
             return;
         };
@@ -706,6 +673,7 @@ impl Workbench {
     }
 
     pub(super) fn paste_ssh_inline_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_ssh_draft_probe(cx);
         let Some(login) = &mut self.live_ssh.inline_login else {
             return;
         };
@@ -733,6 +701,18 @@ impl Workbench {
         if !self.local_ssh_available() || self.live_ssh.busy() {
             return;
         }
+        if !self.live_ssh.snapshot.as_ref().is_some_and(|snap| {
+            snap.encrypted_secrets
+                && snap.servers.iter().any(|s| {
+                    s.id == server_id
+                        && s.sign_in == SshSignIn::Credential
+                        && s.login_issue().is_none()
+                })
+        }) {
+            return;
+        }
+        self.live_ssh.notice = None;
+        self.settings.open_menu = None;
         let t = self.theme;
         let password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -798,6 +778,12 @@ impl Workbench {
             cx.notify();
             return;
         };
+        if srv.sign_in != SshSignIn::Credential || srv.login_issue().is_some() {
+            self.live_ssh.quick_password = None;
+            self.live_ssh.notice = Some((false, "conflict".into()));
+            cx.notify();
+            return;
+        }
         let existing_cred = srv.credential_id.as_deref().and_then(|id| {
             snap.credentials
                 .iter()
@@ -838,9 +824,10 @@ impl Workbench {
             "inlineLogin": inline_login,
             "expectedRevision": snap.revision,
         });
-        // Immediately drop the transient quick-password input before dispatch.
-        self.live_ssh.quick_password = None;
         self.dispatch_ssh_mutation(payload, cx);
+        if self.live_ssh.pending_token.is_some() {
+            self.live_ssh.quick_password = None;
+        }
     }
 
     pub(super) fn render_quick_password_panel(
@@ -890,7 +877,13 @@ impl Workbench {
                             .replace("{{name}}", srv.display_name()),
                     ),
             )
-            .child(super::view::field_input(
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.setting("sshServers.passwordDialog.sub")),
+            )
+            .child(super::view::secret_input(
                 t,
                 t.setting("sshServers.editDialog.newPassword"),
                 &qp.password,
@@ -962,6 +955,27 @@ impl Workbench {
         let encrypted = snap.encrypted_secrets;
 
         let mut section = col().gap(px(8.)).min_w_0();
+        let editing = snap
+            .servers
+            .iter()
+            .find(|s| Some(s.id.as_str()) == draft.editing_id());
+        let current = editing
+            .and_then(|server| server.credential_id.as_ref())
+            .and_then(|id| snap.credentials.iter().find(|c| &c.id == id));
+        if let Some(server) = editing
+            && let Some(issue) = server.login_issue()
+            && login.mode != InlineLoginMode::Saved
+        {
+            section = section.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(t.c("settings-warn-bg"))
+                    .text_color(t.c("settings-warn-ink"))
+                    .text_size(px(t.ui - 1.))
+                    .child(issue.message(t, server)),
+            );
+        }
 
         // Shared credential notice in Edit mode (matches upstream SshEditDialog).
         if let Some(shared_id) = login.shared_cred_id.as_deref()
@@ -1035,16 +1049,18 @@ impl Workbench {
                                 move |this, _, cx| {
                                     if let Some(l) = &mut this.live_ssh.inline_login {
                                         l.forking_shared = true;
-                                        l.mode = if encrypted {
+                                    }
+                                    if let Some(d) = &mut this.live_ssh.server_draft {
+                                        d.credential_id = None;
+                                    }
+                                    this.switch_ssh_inline_login_mode(
+                                        if encrypted {
                                             InlineLoginMode::Password
                                         } else {
                                             InlineLoginMode::Key
-                                        };
-                                    }
-                                    if let Some(d) = &mut this.live_ssh.server_draft {
-                                        d.sign_in = SshSignIn::Credential;
-                                        d.credential_id = None;
-                                    }
+                                        },
+                                        cx,
+                                    );
                                     cx.notify();
                                 },
                             )),
@@ -1061,7 +1077,7 @@ impl Workbench {
                 .collect::<Vec<_>>()
                 .join("、");
             return section
-                .child(super::view::field_input(
+                .child(super::view::secret_input(
                     t,
                     t.setting("sshServers.editDialog.newPassword"),
                     &login.password,
@@ -1145,49 +1161,11 @@ impl Workbench {
                 );
             }
             InlineLoginMode::Saved => {
-                let menu = "ssh-server-credential";
-                let current = snap
-                    .credentials
-                    .iter()
-                    .position(|c| Some(&c.id) == draft.credential_id.as_ref())
-                    .map_or(0, |i| i + 1);
-                let mut labels = vec![(0, t.setting("sshServers.fields.unboundCredential"), None)];
-                labels.extend(
-                    snap.credentials.iter().enumerate().map(|(i, c)| {
-                        (i + 1, c.name.as_str(), Some(super::view::auth_label(c, t)))
-                    }),
-                );
-                section = section.child(row().child(select_trigger(
-                    t,
-                    menu,
-                    self.settings.open_menu,
-                    None,
-                    labels[current].1,
-                    cx,
-                )));
-                if self.settings.open_menu == Some(menu) {
-                    let ids: Vec<_> = snap.credentials.iter().map(|c| c.id.clone()).collect();
-                    section = section.child(inline_select_menu(
-                        t,
-                        menu,
-                        current,
-                        &labels,
-                        cx,
-                        move |this, index, _, cx| {
-                            if let Some(d) = &mut this.live_ssh.server_draft {
-                                d.sign_in = SshSignIn::Credential;
-                                d.credential_id =
-                                    index.checked_sub(1).and_then(|i| ids.get(i).cloned());
-                                this.live_ssh.draft_probe = None;
-                                cx.notify();
-                            }
-                        },
-                    ));
-                }
+                section = section.child(self.server_credential_field(snap, draft, cx));
             }
             InlineLoginMode::Password => {
                 section = section
-                    .child(super::view::field_input(
+                    .child(super::view::secret_input(
                         t,
                         t.setting("sshServers.login.methodPassword"),
                         &login.password,
@@ -1207,6 +1185,23 @@ impl Workbench {
                             .text_size(px(t.ui - 1.5))
                             .text_color(t.c("shell-muted"))
                             .child(t.setting("sshServers.login.lookingForKeys")),
+                    );
+                } else if self.live_ssh.key_files_error {
+                    section = section.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("danger"))
+                            .child(t.tr(
+                                "Could not list SSH keys. Scan again or choose a file.",
+                                "无法列出 SSH 密钥，请重新扫描或选择文件。",
+                            )),
+                    );
+                } else if self.live_ssh.key_files.as_ref().is_some_and(Vec::is_empty) {
+                    section = section.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.setting("sshServers.login.noKeysFound")),
                     );
                 } else if let Some(files) = self.live_ssh.key_files.as_ref()
                     && !files.is_empty()
@@ -1262,6 +1257,7 @@ impl Workbench {
                                 t.setting("sshServers.actions.remove"),
                                 cx,
                                 |this, _, cx| {
+                                    this.cancel_ssh_draft_probe(cx);
                                     if let Some(l) = &mut this.live_ssh.inline_login {
                                         l.pasted_key = None;
                                         l.key_encrypted = None;
@@ -1308,7 +1304,7 @@ impl Workbench {
                         )),
                 );
                 if encrypted {
-                    section = section.child(super::view::field_input(
+                    section = section.child(super::view::secret_input(
                         t,
                         t.setting("sshServers.login.passphrase"),
                         &login.passphrase,
@@ -1348,6 +1344,7 @@ impl Workbench {
                         |_| !busy,
                         cx,
                         |this, next, _, cx| {
+                            this.cancel_ssh_draft_probe(cx);
                             if let Some(l) = &mut this.live_ssh.inline_login {
                                 l.agent_preset = next;
                             }
@@ -1449,6 +1446,15 @@ impl Workbench {
             InlineLoginMode::SharedPasswordChange => {}
         }
 
+        if !login.forking_shared
+            && !matches!(
+                login.mode,
+                InlineLoginMode::Saved | InlineLoginMode::SshConfig
+            )
+            && let Some(cred) = current
+        {
+            section = section.child(cred.login_details(t, self.settings.code_family(), cx));
+        }
         section
     }
 }

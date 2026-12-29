@@ -97,6 +97,7 @@ pub(crate) enum ConnectionState {
 pub(crate) enum ErrorKind {
     AuthInvalid,
     AuthForbidden,
+    RegionBlocked,
     InsufficientBalance,
     RateLimited,
     InvalidAddress,

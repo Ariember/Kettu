@@ -95,6 +95,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn can_edit_preferences(&self) -> bool {
+        !self.is_stopping()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.supported && s.installed && s.enabled && s.permissions_ready)
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -255,6 +263,14 @@ pub(crate) fn safe_reason_message(t: Theme, code: &str) -> &'static str {
 }
 
 impl Workbench {
+    pub(crate) fn remote_desktop_preferences_available(&self) -> bool {
+        self.live.is_some()
+            && !self.is_remote_workspace()
+            && self.settings.host_scope.is_none()
+            && self.live_settings.loaded()
+            && self.live_sharing.can_edit_preferences()
+    }
+
     pub(crate) fn load_live_sharing(&mut self, cx: &mut Context<Self>) {
         if self.live_sharing.needs_load() && self.services_ready() {
             self.request_sharing(json!({ "action": "status" }), PendingKind::Load, cx);
@@ -361,6 +377,35 @@ mod tests {
             "mode": if state == "sharing" { Value::String("control".to_owned()) } else { Value::Null },
             "state": state,
         })
+    }
+
+    #[test]
+    fn desktop_preferences_require_an_enabled_local_component_and_permissions() {
+        let mut state = State::default();
+        assert!(!state.can_edit_preferences());
+        assert!(state.receive(0, 0, Ok(sample_snapshot(1, true, true, false, "off"))));
+        assert!(!state.can_edit_preferences());
+        for (i, field) in ["installed", "supported", "permissionsReady"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut blocked = sample_snapshot(i as u64 + 2, true, true, true, "ready");
+            blocked[field] = json!(false);
+            assert!(state.receive(0, 0, Ok(blocked)));
+            assert!(!state.can_edit_preferences());
+        }
+        assert!(state.receive(0, 0, Ok(sample_snapshot(5, true, true, true, "ready"))));
+        assert!(state.can_edit_preferences());
+        assert!(state.receive(0, 0, Ok(sample_snapshot(6, true, true, true, "sharing"))));
+        assert!(state.can_edit_preferences());
+        state.pending = Some(Pending {
+            id: 0,
+            token: 1,
+            kind: PendingKind::Stop,
+        });
+        assert!(!state.can_edit_preferences());
+        assert!(state.receive(0, 1, Ok(sample_snapshot(7, true, true, false, "off"))));
+        assert!(!state.can_edit_preferences());
     }
 
     #[test]

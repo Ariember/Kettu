@@ -256,7 +256,7 @@ try {
       upserts: [prefs({ relayMode: 'priority' })],
       deletes: [],
     }),
-    { upserts: [], deletes: [] },
+    { settings: [], upserts: [], deletes: [] },
   )
   assert.equal(settings.snapshot().remote.relayMode, 'auto')
 

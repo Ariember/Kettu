@@ -304,6 +304,31 @@ pub(super) fn render(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     } else {
         group
     };
+    let group = group.when(show_release, |group| {
+        group.child(setting_row(
+            t,
+            "updates-check-agents",
+            this.settings.row_state(),
+            false,
+            t.setting("harnesses.checkUpdates.name"),
+            Some(t.setting("harnesses.checkUpdates.description")),
+            switch_btn(
+                t,
+                "sw-updates-check-agents",
+                this.settings.check_agents,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.check_agents = !this.settings.check_agents;
+                    if this.live_settings.active_agent_action() != Some("checkUpdates") {
+                        this.live_settings.agents_extra.last_updates_note = None;
+                    }
+                    this.sync_live_settings(cx);
+                    cx.notify();
+                },
+            ),
+        ))
+    });
     group.child(setting_row(
         t,
         "updates-extensions",

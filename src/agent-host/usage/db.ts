@@ -19,7 +19,7 @@ import {
   type NativeUsageDbHandle,
 } from './native-stats'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 export { QUARTER_MS }
 
@@ -218,6 +218,7 @@ export class UsageDb {
         cacheRead: row.cacheRead,
         cacheWrite: row.cacheWrite,
         requests: row.requests,
+        ...(row.unknownRequests && { unknownRequests: row.unknownRequests }),
         turns: row.turns,
         cost: row.cost ?? null,
         unpricedTokens: row.unpricedTokens,
@@ -330,6 +331,10 @@ export class UsageDb {
    */
   reclaim(pages = INCREMENTAL_VACUUM_PAGES): UsageReclaimResult {
     return this.run((native) => native.reclaim(pages, this.now()))
+  }
+
+  shrinkMemory(): void {
+    this.run((native) => native.shrinkMemory(this.now()))
   }
 
   /** Runs a non-blocking passive WAL checkpoint so reclaimed pages can truncate on disk. */

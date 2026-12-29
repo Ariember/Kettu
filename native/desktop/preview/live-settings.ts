@@ -46,7 +46,6 @@ import {
   withFirstStart,
   withUsedAgent,
   withRenamedAgent,
-  withoutAgent,
 } from '../../../src/host-services/settings-schema'
 import { desktopFields as fields } from './live-settings-fields'
 import { liveIdentityCipher } from './live-identity-cipher'
@@ -111,6 +110,7 @@ import {
   projectGitTools,
 } from './live-developer-tools'
 import {
+  agentSettingsPage,
   buildAgentsOverview,
   lightModelChoices,
   findHarnessTaskStatus,
@@ -371,6 +371,19 @@ function checkDesktopShortcuts(
 function checked(patch: unknown) {
   if (!object(patch) || !Object.keys(patch).length) throw new PreviewError('invalid_request')
   for (const [section, value] of Object.entries(patch)) {
+    // Rules are keyed by agent id. The host schema validates each id and takeover step.
+    if (section === 'atLimit' && object(value)) continue
+    // Never expose paths, credentials or arbitrary harness options to the desktop.
+    if (
+      section === 'agents' &&
+      object(value) &&
+      Object.keys(value).length === 1 &&
+      Object.hasOwn(value, 'antigravity') &&
+      object(value.antigravity) &&
+      Object.keys(value.antigravity).length === 1 &&
+      Object.hasOwn(value.antigravity, 'autoCompactThreshold')
+    )
+      continue
     if (!Object.hasOwn(fields, section) || !object(value))
       throw new PreviewError('unexpected_field')
     const allowed: readonly string[] = fields[section as keyof typeof fields]
@@ -490,6 +503,17 @@ function hostingPreferences({ remote }: SettingsFile) {
 }
 
 function project(settings: SettingsFile) {
+  const autoCompactThreshold = settings.agents.antigravity?.autoCompactThreshold
+  return {
+    ...storedDesktopFields(settings),
+    atLimit: settings.atLimit,
+    ...(autoCompactThreshold !== undefined && {
+      agents: { antigravity: { autoCompactThreshold } },
+    }),
+  }
+}
+
+function storedDesktopFields(settings: SettingsFile) {
   return Object.fromEntries(
     Object.entries(fields).map(([section, keys]) => {
       const group = settings[section as keyof typeof fields] as unknown as Record<string, unknown>
@@ -800,6 +824,7 @@ export class LiveSettings {
   private readonly restoreDisableHandlers = new Set<() => Promise<void>>()
   private readonly cloudListeners = new Set<(enabled: boolean) => void>()
   private readonly remotePowerListeners = new Set<() => void>()
+  private readonly remoteDesktopListeners = new Set<() => void>()
   private readonly sshAutoUpdateListeners = new Set<(enabled: boolean) => void>()
   private readonly updatesPrefsListeners = new Set<() => void>()
   private readonly privacyListeners = new Set<(hideAccount: boolean) => void>()
@@ -920,6 +945,8 @@ export class LiveSettings {
     delete patch.hostWorkspaces
     const agentOrder = patch.agentOrder
     delete patch.agentOrder
+    const atLimit = patch.atLimit
+    delete patch.atLimit
     const startModes = patch.startModes
     delete patch.startModes
     const agentOverrides = patch.agentOverrides
@@ -973,6 +1000,7 @@ export class LiveSettings {
     }
     if (
       disabledAgents !== undefined ||
+      atLimit !== undefined ||
       startModes !== undefined ||
       agentOrder !== undefined ||
       hostWorkspaces !== undefined
@@ -981,6 +1009,7 @@ export class LiveSettings {
       if (agentOrder !== undefined) extraPatch.agentOrder = agentOrder
       if (hostWorkspaces !== undefined) extraPatch.hostWorkspaces = hostWorkspaces
       if (disabledAgents !== undefined) extraPatch.disabledAgents = disabledAgents
+      if (atLimit !== undefined) extraPatch.atLimit = atLimit
       if (startModes !== undefined) extraPatch.startModes = startModes
       try {
         next = mergeSettings(next, validateSettingsPatch(extraPatch))
@@ -1188,6 +1217,11 @@ export class LiveSettings {
   onRemotePowerChange(listener: () => void): () => void {
     this.remotePowerListeners.add(listener)
     return () => this.remotePowerListeners.delete(listener)
+  }
+
+  onRemoteDesktopChange(listener: () => void): () => void {
+    this.remoteDesktopListeners.add(listener)
+    return () => this.remoteDesktopListeners.delete(listener)
   }
 
   onSshAutoUpdateChange(listener: (enabled: boolean) => void): () => void {
@@ -1446,6 +1480,7 @@ export class LiveSettings {
     if (settings.agentOrder.length > 0) extra.agentOrder = settings.agentOrder
     if (settings.hostWorkspaces.length > 0) extra.hostWorkspaces = settings.hostWorkspaces
     if (settings.disabledAgents.length > 0) extra.disabledAgents = settings.disabledAgents
+    if (Object.keys(settings.atLimit).length > 0) extra.atLimit = settings.atLimit
     if (Object.keys(settings.startModes).length > 0) extra.startModes = settings.startModes
     const binaries = agentBinaries(settings)
     if (Object.keys(binaries).length > 0) extra.agentBinaries = binaries
@@ -1490,7 +1525,7 @@ export class LiveSettings {
         terminalDock,
         detected,
         ...extra,
-        ...project(settings),
+        ...storedDesktopFields(settings),
       }) + '\n',
       0o600,
     )
@@ -1510,6 +1545,7 @@ export class LiveSettings {
   ): Promise<void> {
     if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
     const previousRemote = this.current.remote
+    const previousDesktop = this.current.remoteDesktop
     const previousSshUpdates = this.current.remote.autoUpdateSshDaemons
     const previousUpdates = this.current.updates
     const previousHideAccount = this.current.privacy.hideAccount
@@ -1616,6 +1652,20 @@ export class LiveSettings {
           listener()
         } catch {
           writeLog('warn', 'live-service', 'remote_power_notification_failed')
+        }
+      }
+    }
+    if (
+      previousDesktop.shareClipboard !== next.remoteDesktop.shareClipboard ||
+      previousDesktop.autoLockOnDisconnect !== next.remoteDesktop.autoLockOnDisconnect ||
+      previousDesktop.smartModifierMap !== next.remoteDesktop.smartModifierMap ||
+      previousDesktop.defaultQuality !== next.remoteDesktop.defaultQuality
+    ) {
+      for (const listener of [...this.remoteDesktopListeners]) {
+        try {
+          listener()
+        } catch {
+          writeLog('warn', 'live-service', 'remote_desktop_notification_failed')
         }
       }
     }
@@ -1992,6 +2042,7 @@ export class SettingsService {
     native?: NativeUpdatesProvider,
     updatesRuntime?: Partial<DesktopUpdatesRuntime>,
     setAgentEnv?: (agentId: string, variable: string, value: string | null) => Promise<void>,
+    prepareAgentRemove?: (agentId: AgentId, release: boolean) => Promise<void>,
   ) {
     if (browserHost)
       this.browserConnections = new BrowserConnections({
@@ -2085,7 +2136,12 @@ export class SettingsService {
       settings,
       setAgentEnv ? { setAgentEnv } : {},
     )
-    this.agentFolders = new LiveAgentFolders(ctx.port, settings)
+    this.agentFolders = new LiveAgentFolders(
+      ctx.port,
+      settings,
+      undefined,
+      prepareAgentRemove ? { prepareAgentRemove } : undefined,
+    )
     void publishing?.resume()
     this.desktop = new DesktopPreferences(ctx, settings, computer)
     this.unsubscribeComputer = computer?.listen((event) => this.ctx.emit(0, event))
@@ -2155,6 +2211,8 @@ export class SettingsService {
     if (action === 'agentCommands' || action === 'agentShowCommand') {
       return handleUserCommands(this.ctx, data)
     }
+    if (action === 'agentPage')
+      return agentSettingsPage(this.ctx.port, this.settings.snapshot(), data)
     if (action === 'agentsOverview') {
       if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
       return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
@@ -2761,8 +2819,7 @@ export class SettingsService {
         }
       }
       case 'agentRemove': {
-        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
-        await this.settings.mutate((current) => withoutAgent(current, agentId), true)
+        await this.agentFolders.remove(agentId, data)
         return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
       }
       default:
@@ -2788,7 +2845,8 @@ export class SettingsService {
     }
     const isAgentAction =
       typeof action === 'string' &&
-      (action === 'agentsOverview' ||
+      (action === 'agentPage' ||
+        action === 'agentsOverview' ||
         action === 'agentLightModels' ||
         action === 'agentCommands' ||
         action === 'agentShowCommand' ||

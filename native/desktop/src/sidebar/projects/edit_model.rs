@@ -29,7 +29,6 @@ pub(crate) enum FolderValidationError {
     Empty,
     NotAbsolute,
     Duplicate,
-    OtherProject { name: String },
 }
 
 impl FolderValidationError {
@@ -47,13 +46,6 @@ impl FolderValidationError {
                     "该文件夹已属于此项目。",
                 )
                 .to_owned(),
-            Self::OtherProject { name } => {
-                if t.zh {
-                    format!("该文件夹已属于项目「{name}」。")
-                } else {
-                    format!("This folder already belongs to “{name}”.")
-                }
-            }
         }
     }
 }
@@ -263,47 +255,49 @@ pub(crate) fn visible_discovered_repositories(
     items
 }
 
-/// Suggested external folders from `.code-workspace` files that are not yet in
-/// `current_folders` and do not already belong to another registered project.
+/// The active project list is scoped to the current host and excludes archived projects.
+pub(crate) fn matching_folder_projects<'a>(
+    projects: &'a [Project],
+    current_folders: &[String],
+    query: &str,
+) -> Vec<&'a Project> {
+    let current: HashSet<_> = current_folders
+        .iter()
+        .map(|path| compare_path_key(path))
+        .collect();
+    let wanted = query.trim().to_lowercase();
+    let match_path = wanted.chars().count() > 2;
+    projects
+        .iter()
+        .filter(|project| {
+            !project.missing
+                && !current.contains(&compare_path_key(&project.path))
+                && (wanted.is_empty()
+                    || project.name.to_lowercase().contains(&wanted)
+                    || (match_path && project.path.to_lowercase().contains(&wanted)))
+        })
+        .collect()
+}
+
+/// A source folder may belong to multiple projects, including its own primary project.
 pub(crate) fn available_suggested_folders(
-    project_path: &str,
     suggested: &[SuggestedFolder],
     current_folders: &[String],
-    all_projects: &[Project],
 ) -> Vec<SuggestedFolder> {
-    if suggested.is_empty() {
-        return Vec::new();
-    }
-    let current_keys: HashSet<String> = current_folders
+    let mut seen: HashSet<_> = current_folders
         .iter()
         .map(|f| compare_path_key(f))
         .collect();
-    let mut other_keys = HashSet::new();
-    for other in all_projects {
-        if same_project_path(&other.path, project_path) {
-            continue;
-        }
-        for folder in other.all_folders() {
-            other_keys.insert(compare_path_key(folder));
-        }
-    }
-    let mut seen = HashSet::new();
     suggested
         .iter()
-        .filter(|item| {
-            let key = compare_path_key(&item.path);
-            !current_keys.contains(&key) && !other_keys.contains(&key) && seen.insert(key)
-        })
+        .filter(|item| seen.insert(compare_path_key(&item.path)))
         .cloned()
         .collect()
 }
 
-/// Validates a candidate source folder being added to `project_path` in the Edit project dialog.
 pub(crate) fn validate_additional_folder(
     raw_input: &str,
-    project_path: &str,
     current_folders: &[String],
-    all_projects: &[Project],
 ) -> Result<String, FolderValidationError> {
     let normalized = normalize_folder_input(raw_input);
     if normalized.is_empty() {
@@ -318,20 +312,6 @@ pub(crate) fn validate_additional_folder(
         .any(|existing| compare_path_key(existing) == target_key)
     {
         return Err(FolderValidationError::Duplicate);
-    }
-    for other in all_projects {
-        if same_project_path(&other.path, project_path) {
-            continue;
-        }
-        if other
-            .all_folders()
-            .into_iter()
-            .any(|folder| compare_path_key(folder) == target_key)
-        {
-            return Err(FolderValidationError::OtherProject {
-                name: other.name.clone(),
-            });
-        }
     }
     Ok(normalized)
 }
@@ -738,40 +718,54 @@ mod tests {
             "missing": false,
             "folders": ["/work/beta", "/work/other-extra"]
         }));
-        let all = vec![alpha, beta];
+        let missing = test_project(json!({
+            "path": "/work/gone", "name": "Gone", "missing": true
+        }));
+        let all = vec![alpha, beta, missing];
         let current = vec!["/work/alpha".into(), "/work/shared".into()];
 
+        assert_eq!(matching_folder_projects(&all, &current, "").len(), 1);
         assert_eq!(
-            validate_additional_folder("   ", "/work/alpha", &current, &all),
+            matching_folder_projects(&all, &current, "BET")[0].path,
+            "/work/beta"
+        );
+        assert!(matching_folder_projects(&all, &current, "wo").is_empty());
+        assert_eq!(
+            matching_folder_projects(&all, &current, "work/")[0].path,
+            "/work/beta"
+        );
+        let mut with_beta = current.clone();
+        with_beta.push("/work/beta/".into());
+        assert!(matching_folder_projects(&all, &with_beta, "").is_empty());
+        assert_eq!(
+            validate_additional_folder("   ", &current),
             Err(FolderValidationError::Empty)
         );
         assert_eq!(
-            validate_additional_folder("relative/path", "/work/alpha", &current, &all),
+            validate_additional_folder("relative/path", &current),
             Err(FolderValidationError::NotAbsolute)
         );
         assert_eq!(
-            validate_additional_folder("/work/shared/", "/work/alpha", &current, &all),
+            validate_additional_folder("/work/shared/", &current),
             Err(FolderValidationError::Duplicate)
         );
         assert_eq!(
-            validate_additional_folder("/work/other-extra/", "/work/alpha", &current, &all),
-            Err(FolderValidationError::OtherProject {
-                name: "Beta".into()
-            })
+            validate_additional_folder("/work/other-extra/", &current),
+            Ok("/work/other-extra".into())
         );
         assert_eq!(
-            validate_additional_folder("/work/new-lib/", "/work/alpha", &current, &all),
+            validate_additional_folder("/work/new-lib/", &current),
             Ok("/work/new-lib".into())
         );
 
         // Windows case-insensitive duplicate & drive root normalization
         let win_current = vec![r"E:\Code\Alpha".into()];
         assert_eq!(
-            validate_additional_folder(r"e:/code/alpha/", r"E:\Code\Alpha", &win_current, &[]),
+            validate_additional_folder(r"e:/code/alpha/", &win_current),
             Err(FolderValidationError::Duplicate)
         );
         assert_eq!(
-            validate_additional_folder(r"D:\Workspace\Lib\", r"E:\Code\Alpha", &win_current, &[]),
+            validate_additional_folder(r"D:\Workspace\Lib\", &win_current),
             Ok(r"D:\Workspace\Lib".into())
         );
     }
@@ -828,12 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn suggested_folders_exclude_current_and_other_projects() {
-        let beta = test_project(json!({
-            "path": "/work/beta",
-            "name": "Beta",
-            "missing": false
-        }));
+    fn suggested_folders_exclude_existing_folders_and_allow_sharing() {
         let suggested = vec![
             SuggestedFolder {
                 path: "/work/alpha".into(),
@@ -852,14 +841,10 @@ mod tests {
                 name: "shared-dup".into(),
             },
         ];
-        let out = available_suggested_folders(
-            "/work/alpha",
-            &suggested,
-            &["/work/alpha".into()],
-            &[beta],
-        );
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].path, "/work/shared");
+        let out = available_suggested_folders(&suggested, &["/work/alpha".into()]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].path, "/work/beta");
+        assert_eq!(out[1].path, "/work/shared");
     }
 
     #[test]

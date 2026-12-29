@@ -262,6 +262,12 @@ impl Workbench {
         if live && self.page == Page::Overview && self.live_tasks.visible {
             self.flush_live_tasks_for_history(cx);
         }
+        if live
+            && self.page == Page::Overview
+            && (page != Page::Overview || subpage == SubPage::Tasks)
+        {
+            self.leave_overview();
+        }
         if self.overlay == Some(Overlay::Settings) {
             self.settings.cancel_recording();
             self.leave_settings_host(window, cx);
@@ -575,7 +581,7 @@ impl Workbench {
         if self
             .sessions
             .get(index)
-            .is_some_and(Session::session_available)
+            .is_some_and(Session::can_open_thread)
         {
             self.visit(
                 Place {
@@ -748,7 +754,7 @@ impl Workbench {
         if index >= session.messages.len() {
             return;
         }
-        if session.archived {
+        if session.archived && !session.can_open_thread() {
             self.notice(
                 self.theme.tr(
                     "Restore this session before opening it.",

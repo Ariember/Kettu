@@ -656,6 +656,22 @@ impl<'a> SessionSnapshot<'a> {
         None
     }
 
+    pub(super) fn active_origin(&self) -> Option<&'a crate::host::live::ModelOrigin> {
+        if self.is_draft {
+            let checked = self.checked?;
+            let current = checked.model.as_ref()?;
+            return checked
+                .models
+                .iter()
+                .find(|m| &m.id == current)?
+                .origin
+                .as_ref();
+        }
+        selected_or_pending_choice(self.options.group(Kind::Model)?)?
+            .origin
+            .as_ref()
+    }
+
     pub(super) fn active_effort(&self) -> Option<&'a str> {
         if let Some(effort) = self.host_effort {
             return Some(effort);
@@ -1609,6 +1625,7 @@ mod tests {
             name: "Claude Opus".into(),
             full_access: false,
             look: None,
+            origin: None,
         });
         let mut snap = base_draft(None);
         snap.agent_id = &agy.id;
@@ -1832,6 +1849,7 @@ mod tests {
             name: "Claude Opus 4.6".into(),
             full_access: false,
             look: None,
+            origin: None,
         });
         checked_agent.model = Some("opus".into());
 
@@ -1840,6 +1858,7 @@ mod tests {
                 kind: Kind::Effort,
                 toggle: None,
                 disabled: false,
+                locked: false,
                 choices: vec![
                     Item {
                         name: "Medium".into(),
@@ -1847,6 +1866,7 @@ mod tests {
                         pending: false,
                         full_access: false,
                         look: None,
+                        origin: None,
                     },
                     Item {
                         name: "Max".into(),
@@ -1854,6 +1874,7 @@ mod tests {
                         pending: false,
                         full_access: false,
                         look: None,
+                        origin: None,
                     },
                 ],
             },
@@ -1861,6 +1882,7 @@ mod tests {
                 kind: Kind::Speed,
                 toggle: Some(true),
                 disabled: false,
+                locked: false,
                 choices: vec![
                     Item {
                         name: "Standard".into(),
@@ -1868,6 +1890,7 @@ mod tests {
                         pending: false,
                         full_access: false,
                         look: None,
+                        origin: None,
                     },
                     Item {
                         name: "Fast".into(),
@@ -1875,6 +1898,7 @@ mod tests {
                         pending: false,
                         full_access: false,
                         look: None,
+                        origin: None,
                     },
                 ],
             },
@@ -1988,6 +2012,7 @@ mod tests {
             kind: Kind::Speed,
             toggle: Some(true),
             disabled: false,
+            locked: false,
             choices: ["标准", "快速"]
                 .map(|label| Item {
                     name: label.to_string(),
@@ -1995,6 +2020,7 @@ mod tests {
                     pending: false,
                     full_access: false,
                     look: None,
+                    origin: None,
                 })
                 .into(),
         };
@@ -2011,6 +2037,7 @@ mod tests {
             name: "Relay · GPT-6.1 Terra".into(),
             full_access: false,
             look: None,
+            origin: None,
         };
         assert_eq!(
             draft_model_label(&gateway),

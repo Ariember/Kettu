@@ -2,7 +2,7 @@
 // Aligns with upstream SmartAddDialog (add-dialogs.tsx + market-add-host.tsx) and
 // ImportFromAgentsDialog (import-dialog.tsx + @shared/marketplace-import):
 // - Multi-kind GitHub/URL and Local folder/file/.zip discovery across plugins, skills,
-//   MCP bundles (.mcpb), MCP servers and workflows.
+//   MCP bundles (.mcpb), MCP servers, local avatar packs and workflows.
 // - Direct workflow installation for staged valid handles. Other kinds
 //   hand off to their existing native GPUI flows (plugin consent preview, skill preview,
 //   local .mcpb bundle installer and manual MCP paste/review).
@@ -13,6 +13,11 @@ import { randomBytes } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
+import {
+  isValidAvatarPackId,
+  resolveAvatarPackLocaleText,
+  type InstalledAvatarPack,
+} from '@shared/avatar-packs'
 import { redactLogText } from '@shared/log/process-log'
 import type { MarketInspectItem, MarketInspectSummary } from '@shared/market-inspect'
 import { displayTitle, type MarketSkill, type McpSpec } from '@shared/marketplace'
@@ -58,6 +63,8 @@ export function isDesktopMarketKind(
 }
 
 const ACTION_KEYS: Record<string, ReadonlySet<string>> = {
+  'avatars.state': new Set(['action']),
+  'avatars.installFolder': new Set(['action', 'path']),
   'add.inspectGithub': new Set(['action', 'url']),
   'add.inspectLocal': new Set(['action', 'path']),
   'add.releaseLocal': new Set(['action']),
@@ -524,11 +531,16 @@ export class MarketAdd {
     sourceKind: 'github' | 'local',
     canonicalUrl: string | null,
   ): WireAddInspectItem[] {
-    this.stagedItems.clear()
     const out: WireAddInspectItem[] = []
     for (const item of rawItems) {
       if (out.length >= MAX_INSPECT_ITEMS) break
-      if (!item || !isDesktopMarketKind(item.kind)) continue
+      if (!item) continue
+      const avatarFolder =
+        sourceKind === 'local' &&
+        item.kind === 'avatar-pack' &&
+        !item.isFile &&
+        item.unpackedFrom === undefined
+      if (!avatarFolder && !isDesktopMarketKind(item.kind)) continue
       const githubUrl =
         sourceKind === 'github'
           ? typeof item.githubUrl === 'string' && parseGithubInput(item.githubUrl)
@@ -637,6 +649,39 @@ export class MarketAdd {
       commit: null,
       items,
     }
+  }
+
+  private avatarSummary(pack: InstalledAvatarPack) {
+    if (!pack || !isValidAvatarPackId(pack.id)) throw new PreviewError('request_failed')
+    return {
+      id: pack.id,
+      name: sanitizeText(resolveAvatarPackLocaleText(pack, this.ctx.locale()).name, 80) || pack.id,
+      version: sanitizeText(pack.version, 64),
+    }
+  }
+
+  private async installAvatarFolder(raw: unknown) {
+    if (this.closing) throw new PreviewError('operation_restricted')
+    const folder = parseLocalPath(raw)
+    if (!this.ctx.remoteWorkspace) {
+      // Only the local folder selected and inspected in this dialog can be installed.
+      const inspected = [...this.stagedItems.values()].some(
+        (item) => item.kind === 'avatar-pack' && item.localPath === folder,
+      )
+      if (!inspected || !this.settings) throw new PreviewError('operation_restricted')
+    } else if (
+      (!/^\/[^/]/.test(folder) && !/^[A-Za-z]:[\\/]/.test(folder)) ||
+      folder.split(/[\\/]/).some((part) => part === '..' || part === '.')
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    // The active host owns folder access and validates every manifest and image again.
+    const result = await this.ctx.port.request('avatarPacks.installFolder', { path: folder })
+    const action = 'avatars.installFolder'
+    if (result.ok === true) return { action, ok: true, pack: this.avatarSummary(result.pack) }
+    const problem = sanitizeText(result.problems?.[0]?.message, MAX_PROBLEM_CHARS)
+    if (!problem) throw new PreviewError('request_failed')
+    return { action, ok: false, problem }
   }
 
   private async handlePrepareLocalMcp(handle: string): Promise<unknown> {
@@ -948,7 +993,7 @@ export class MarketAdd {
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
-    if (!isRecord(data) || typeof data.action !== 'string' || !data.action.startsWith('add.')) {
+    if (!isRecord(data) || typeof data.action !== 'string') {
       throw new PreviewError('invalid_request')
     }
     const { action } = data
@@ -956,17 +1001,36 @@ export class MarketAdd {
 
     try {
       switch (action) {
+        case 'avatars.state': {
+          const result = await this.ctx.port.request('avatarPacks.list', undefined)
+          if (!Array.isArray(result.packs)) throw new PreviewError('request_failed')
+          return {
+            action,
+            packs: result.packs.slice(0, 64).map((pack) => this.avatarSummary(pack)),
+          }
+        }
+        case 'avatars.installFolder':
+          return await this.serializeWrite(() => this.installAvatarFolder(data.path))
         case 'add.inspectGithub': {
           const url = parseGithubUrl(data.url)
-          return await this.handleInspectGithub(url)
+          return await this.serializeWrite(() => {
+            this.stagedItems.clear()
+            return this.handleInspectGithub(url)
+          })
         }
         case 'add.inspectLocal': {
           const targetPath = parseLocalPath(data.path)
-          return await this.handleInspectLocal(targetPath)
+          return await this.serializeWrite(() => {
+            this.stagedItems.clear()
+            return this.handleInspectLocal(targetPath)
+          })
         }
         case 'add.releaseLocal': {
-          await this.releasePendingLocalCopy()
-          return { action: 'add.releaseLocal', released: true }
+          return await this.serializeWrite(async () => {
+            this.stagedItems.clear()
+            await this.releasePendingLocalCopy()
+            return { action: 'add.releaseLocal', released: true }
+          })
         }
         case 'add.prepareLocalMcp': {
           if (typeof data.handle !== 'string') throw new PreviewError('invalid_request')

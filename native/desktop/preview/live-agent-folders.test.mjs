@@ -24,6 +24,9 @@ const options = {
 const {
   module: { LiveAgentFolders, registerExistingAgentFolder },
 } = await runnerImport(path.join(import.meta.dirname, 'live-agent-folders.ts'), options)
+const {
+  module: { TRASH_FAILED, TRASH_TIMED_OUT },
+} = await runnerImport(path.join(import.meta.dirname, 'live-file-actions.ts'), options)
 const home = await realpath(await mkdtemp(join(tmpdir(), 'gpui-agent-folders-')))
 const existing = join(home, 'selected')
 const defaultConfig = join(home, '.gemini', 'config')
@@ -178,7 +181,146 @@ try {
     ),
     { code: 'invalid_request' },
   )
-  console.log('Agent folder picks, isolation checks, write rollback and shared settings passed.')
+  const events = []
+  let failPrepare = false
+  let trashResult = TRASH_FAILED
+  const bin = join(home, 'recycle-bin')
+  await mkdir(bin)
+  const remover = new LiveAgentFolders(port, settings, home, {
+    platform: 'win32',
+    trashRetryDelaysMs: [0, 0],
+    async prepareAgentRemove(agentId, release) {
+      events.push([release ? 'release' : 'prepare', agentId])
+      if (!release && failPrepare) throw new Error('test stop failed')
+    },
+    async trash(folder) {
+      events.push(['trash', folder])
+      assert.equal(path.dirname(folder), join(home, '.kettu', 'agents'))
+      assert.ok(files.addedAgents.some((a) => a.created && a.configDir === folder))
+      if (path.basename(folder) === isolated.agentId) {
+        await assert.rejects(lstat(join(folder, '.gemini', 'config')), { code: 'ENOENT' })
+      }
+      if (trashResult) return trashResult
+      await rename(folder, join(bin, path.basename(folder)))
+      return null
+    },
+  })
+  const remove = (agentId, extra = {}) =>
+    remover.remove(agentId, { action: 'agentRemove', agentId, ...extra })
+  const recycle = { trashFolder: true }
+  const permanent = { trashFolder: true, permanent: true }
+  const registered = (id) => files.addedAgents.some((a) => a.id === id)
+  const managed = (id) => join(home, '.kettu', 'agents', id)
+  await assert.rejects(remove(registeredId, recycle), { code: 'operation_restricted' })
+  await assert.rejects(remove(added.agentId, permanent), { code: 'operation_restricted' })
+  assert(registered(registeredId))
+  await remove(registeredId)
+  assert(!registered(registeredId))
+  assert((await lstat(externalAgy)).isDirectory())
+  await assert.rejects(remove(zcode.agentId, { permanent: true }), { code: 'invalid_request' })
+  await assert.rejects(remove(zcode.agentId, { trashFolder: false }), { code: 'invalid_request' })
+  await assert.rejects(remove(zcode.agentId, { ...recycle, path: existing }), {
+    code: 'unexpected_field',
+  })
+  await assert.rejects(remove(zcode.agentId, permanent), { code: 'operation_restricted' })
+  await assert.rejects(remove(zcode.agentId, { agentId: isolated.agentId }), {
+    code: 'invalid_request',
+  })
+  assert.deepEqual(events, [])
+  await remove(zcode.agentId)
+  assert(!registered(zcode.agentId))
+  assert((await stat(secret)).size > 16)
+
+  // All failed attempts must leave the agent and its shared link usable.
+  const config = join(managed(isolated.agentId), '.gemini', 'config')
+  await assert.rejects(remove(isolated.agentId, recycle), { code: 'agent_trash_failed' })
+  assert.deepEqual(
+    events.map(([op]) => op),
+    ['prepare', 'trash', 'trash', 'trash', 'release'],
+  )
+  assert(registered(isolated.agentId))
+  assert.equal(await readFile(join(config, 'keep.txt'), 'utf8'), 'shared')
+  assert((await lstat(config)).isSymbolicLink())
+  await remove(isolated.agentId, permanent)
+  assert(!registered(isolated.agentId))
+  await assert.rejects(lstat(managed(isolated.agentId)), { code: 'ENOENT' })
+  assert.equal(await readFile(join(defaultConfig, 'keep.txt'), 'utf8'), 'shared')
+  assert.deepEqual(
+    events.map(([op]) => op),
+    ['prepare', 'trash', 'trash', 'trash', 'release', 'prepare'],
+  )
+
+  // Neither a forged managed marker nor a nested account may expand the deletion boundary.
+  const { agentId: parent } = await add('Parent', 'codex')
+  const parentEntry = files.addedAgents.find((agent) => agent.id === parent)
+  parentEntry.configDir = externalAgy
+  await assert.rejects(remove(parent, recycle), { code: 'operation_restricted' })
+  assert((await lstat(externalAgy)).isDirectory())
+  parentEntry.configDir = managed(parent)
+  const nestedPath = join(managed(parent), 'picked')
+  await mkdir(nestedPath)
+  const nested = await service.registerExisting('trae', 'Nested', nestedPath)
+  await assert.rejects(remove(parent, recycle), { code: 'operation_restricted' })
+  assert(registered(parent))
+  assert(registered(nested))
+  await remove(nested)
+  await remove(parent)
+  assert((await lstat(nestedPath)).isDirectory())
+
+  const { agentId: normal } = await add('Normal', 'codex')
+  const marker = join(managed(normal), 'marker')
+  await writeFile(marker, 'keep')
+  events.length = 0
+  failPrepare = true
+  await assert.rejects(remove(normal, recycle), /test stop failed/)
+  failPrepare = false
+  await assert.rejects(remove(normal, permanent), { code: 'operation_restricted' })
+  assert.deepEqual(
+    events.map(([op]) => op),
+    ['prepare', 'release'],
+  )
+  trashResult = TRASH_TIMED_OUT
+  await assert.rejects(remove(normal, recycle), { code: 'request_failed' })
+  await assert.rejects(remove(normal, permanent), { code: 'operation_restricted' })
+  assert(registered(normal))
+  assert.equal(await readFile(marker, 'utf8'), 'keep')
+  trashResult = null
+  await remove(normal, recycle)
+  assert(!registered(normal))
+  await assert.rejects(lstat(managed(normal)), { code: 'ENOENT' })
+  assert.equal(await readFile(join(bin, normal, 'marker'), 'utf8'), 'keep')
+
+  // A replacement at the same path is outside the original confirmation.
+  const { agentId: replaced } = await add('Replace', 'codex')
+  trashResult = TRASH_FAILED
+  await assert.rejects(remove(replaced, recycle), { code: 'agent_trash_failed' })
+  await rename(managed(replaced), join(home, 'old-managed'))
+  await mkdir(managed(replaced))
+  await writeFile(join(managed(replaced), 'new'), 'replacement')
+  await assert.rejects(remove(replaced, permanent), { code: 'operation_restricted' })
+  assert.equal(await readFile(join(managed(replaced), 'new'), 'utf8'), 'replacement')
+  assert(registered(replaced))
+  await rename(managed(replaced), join(home, 'new-managed'))
+  await writeFile(join(existing, 'outside-marker'), 'outside')
+  await symlink(existing, managed(replaced), 'junction')
+  await assert.rejects(remove(replaced, recycle), { code: 'operation_restricted' })
+  assert((await lstat(managed(replaced))).isSymbolicLink())
+  assert.equal(await readFile(join(existing, 'outside-marker'), 'utf8'), 'outside')
+  await remove(replaced)
+
+  const { agentId: rejected } = await add('Rejected', 'codex')
+  trashResult = null
+  rejectWrite = true
+  await assert.rejects(remove(rejected, recycle), /test write failed/)
+  rejectWrite = false
+  assert(registered(rejected))
+  assert.deepEqual(events.at(-1), ['release', rejected])
+  await assert.rejects(remove(rejected, permanent), { code: 'operation_restricted' })
+  await remove(rejected, recycle)
+  assert(!registered(rejected))
+  assert((await lstat(join(bin, rejected))).isDirectory())
+
+  console.log('Agent folder isolation, rollback, recycle and explicit permanent removal passed.')
 } finally {
   await rm(home, { recursive: true, force: true })
 }

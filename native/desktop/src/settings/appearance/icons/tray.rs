@@ -60,91 +60,178 @@ fn low_contrast(style: TrayStyle, color: &str, Scene(_, bg, dark): Scene) -> Opt
     (ratio < 3.).then_some(ratio)
 }
 
+// While typing, three digits may be the first half of a six-digit color.
+fn input_hex(raw: &str, commit: bool) -> Option<u32> {
+    let raw = raw.trim();
+    let digits = raw.strip_prefix('#').unwrap_or(raw);
+    if digits.len() != 6 && !(commit && digits.len() == 3) {
+        return None;
+    }
+    hex(&format!("#{digits}"))
+}
+
 pub(super) struct ColorControls {
     field: Entity<InputState>,
     picker: Entity<ColorPickerState>,
     _subscriptions: [Subscription; 2],
-    last: String,
+    draft: Option<String>,
+    invalid: bool,
+    last_preview: u32,
+}
+
+impl ColorControls {
+    fn preview(&self) -> Option<u32> {
+        self.draft
+            .as_deref()
+            .and_then(|draft| input_hex(draft, false))
+    }
+
+    fn reset(&mut self, saved: &str, window: &mut Window, cx: &mut gpui::App) {
+        self.draft = None;
+        self.invalid = false;
+        self.field.update(cx, |field, cx| {
+            field.set_value(saved.to_owned(), window, cx)
+        });
+    }
+}
+
+impl Settings {
+    pub(in crate::settings) fn tray_hex_input(&self) -> Option<&Entity<InputState>> {
+        self.appearance.icons.color.as_ref().map(|c| &c.field)
+    }
+
+    pub(in crate::settings) fn cancel_tray_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let Some(controls) = self.appearance.icons.color.as_mut() else {
+            return false;
+        };
+        if (controls.draft.is_some() || controls.invalid)
+            && controls.field.read(cx).focus_handle(cx).is_focused(window)
+        {
+            controls.reset(&self.tray_icon_color, window, cx);
+            return true;
+        }
+        false
+    }
 }
 
 impl Workbench {
-    fn tray_color(&mut self, rgb: u32, cx: &mut Context<Self>) {
-        let hex = format!("#{rgb:06X}");
-        if self.settings.tray_icon_color != hex
+    fn tray_color(&mut self, rgb: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let color = format!("#{rgb:06X}");
+        if let Some(controls) = &mut self.settings.appearance.icons.color {
+            controls.reset(&color, window, cx);
+        }
+        if self.settings.tray_icon_color != color
             || self.settings.tray_icon_style != Some(TrayStyle::Color)
         {
-            self.settings.tray_icon_color = hex;
+            self.settings.tray_icon_color = color;
             self.settings.tray_icon_style = Some(TrayStyle::Color);
             self.sync_live_settings(cx);
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn tray_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &ColorControls {
         let current = self.settings.tray_icon_color.clone();
-        let color = rgb(hex(&current).expect("validated tray color"));
+        let saved = hex(&current).expect("validated tray color");
+        let color = rgb(saved);
+
         let controls = self.settings.appearance.icons.color.get_or_insert_with(|| {
             let field = cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(current.clone())
-                    .validate(|s, _| s.chars().count() <= 7)
+                    .validate(|s, _| s.chars().count() <= 16)
             });
             let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(color));
-            let typed = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
-                let raw = field.read(cx).value().to_string();
-                match event {
-                    InputEvent::Change => {
-                        if let Some(rgb) = hex(&raw) {
-                            this.tray_color(rgb, cx);
+            let typed = cx.subscribe_in(
+                &field,
+                window,
+                |this, field, event: &InputEvent, window, cx| {
+                    let Some(controls) = this.settings.appearance.icons.color.as_mut() else {
+                        return;
+                    };
+                    if &controls.field != field {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Change => {
+                            controls.draft = Some(field.read(cx).value().to_string());
+                            controls.invalid = false;
+                            cx.notify();
                         }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            if field.read(cx).is_composing() {
+                                return;
+                            }
+                            let Some(raw) = controls.draft.take() else {
+                                return;
+                            };
+                            if let Some(color) = input_hex(&raw, true) {
+                                this.tray_color(color, window, cx);
+                            } else {
+                                controls.reset(&this.settings.tray_icon_color, window, cx);
+                                controls.invalid = true;
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
                     }
-                    InputEvent::Blur | InputEvent::PressEnter { .. }
-                        if raw != this.settings.tray_icon_color =>
-                    {
-                        field.update(cx, |state, cx| {
-                            state.set_value(this.settings.tray_icon_color.clone(), window, cx)
-                        });
+                },
+            );
+            let picked = cx.subscribe_in(
+                &picker,
+                window,
+                |this, _, event: &ColorPickerEvent, window, cx| {
+                    if let ColorPickerEvent::Change(Some(color)) = event {
+                        let rgb = color.to_rgb();
+                        let byte = |v: f32| (v * 255.).round() as u8;
+                        this.tray_color(
+                            u32::from_be_bytes([0, byte(rgb.r), byte(rgb.g), byte(rgb.b)]),
+                            window,
+                            cx,
+                        );
                     }
-                    _ => {}
-                }
-            });
-            let picked = cx.subscribe(&picker, |this, _, event: &ColorPickerEvent, cx| {
-                if let ColorPickerEvent::Change(Some(color)) = event {
-                    let rgb = color.to_rgb();
-                    let byte = |v: f32| (v * 255.).round() as u8;
-                    this.tray_color(
-                        u32::from_be_bytes([0, byte(rgb.r), byte(rgb.g), byte(rgb.b)]),
-                        cx,
-                    );
-                }
-            });
+                },
+            );
             ColorControls {
                 field,
                 picker,
                 _subscriptions: [typed, picked],
-                last: current.clone(),
+                draft: None,
+                invalid: false,
+                last_preview: saved,
             }
         });
-        if controls.last != current {
+        let preview = controls.preview().unwrap_or(saved);
+        if controls.last_preview != preview {
             controls
                 .picker
-                .update(cx, |state, cx| state.set_value(color, window, cx));
-            if !controls.field.read(cx).focus_handle(cx).is_focused(window) {
-                controls
-                    .field
-                    .update(cx, |state, cx| state.set_value(current.clone(), window, cx));
-            }
-            controls.last = current;
+                .update(cx, |state, cx| state.set_value(rgb(preview), window, cx));
+            controls.last_preview = preview;
         }
+        if controls.draft.is_none()
+            && controls.field.read(cx).value().as_str() != current.as_str()
+            && !controls.field.read(cx).is_composing()
+        {
+            controls.reset(&current, window, cx);
+        }
+
         controls
     }
 }
 
 fn swatches(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
-    let active = hex(&this.settings.tray_icon_color);
+    let saved = hex(&this.settings.tray_icon_color);
     let code_font = gpui::font(this.settings.code_family());
     let controls = this.tray_inputs(window, cx);
+    let active = controls.preview().or(saved);
+    let invalid = controls.invalid;
+    let error = t.setting("appearance.trayIcon.swatches.hexInvalid");
+
     let mut chips = row().gap(px(9.)).flex_wrap();
     for (i, (name, color)) in SWATCHES.into_iter().enumerate() {
         let label = t.setting(&format!("appearance.trayIcon.swatches.{name}"));
@@ -170,7 +257,9 @@ fn swatches(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbenc
                 .hover(|s| s.border_color(t.c("shell-muted")))
                 .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.tray_color(color, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.tray_color(color, window, cx)),
+                )
                 .child(div().size_full().rounded_full().bg(rgb(color))),
         );
     }
@@ -195,6 +284,12 @@ fn swatches(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbenc
                     ..code_font
                 })
                 .aria_label(t.setting("appearance.trayIcon.swatches.hex"))
+                .when(invalid, |el| {
+                    el.aria_description(error)
+                        .border_1()
+                        .rounded(px(6.))
+                        .border_color(t.c("danger"))
+                })
                 .child(Input::new(&controls.field)),
         );
     let id = "appearance-tray-icon-color";
@@ -212,7 +307,19 @@ fn swatches(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbenc
                 .id("tray-swatches")
                 .aria_label(t.setting("appearance.trayIcon.swatches.label")),
         )
-        .child(fields);
+        .child(fields)
+        .when(invalid, |el| {
+            el.child(
+                div()
+                    .id("tray-hex-error")
+                    .role(Role::Status)
+                    .aria_label(error)
+                    .w_full()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(error),
+            )
+        });
     div().child(this.settings.row_state().apply(
         panel,
         id,
@@ -241,8 +348,23 @@ struct Preview<'a> {
     scene: Scene,
 }
 
+fn app_edge(app: AppIcon, dark: bool) -> Option<&'static str> {
+    use AppIcon::*;
+    match app {
+        Ink | InkSheets | OrigamiInk | OrigamiNight | OrigamiIndigo | CurledNight | CurledSnow
+            if dark =>
+        {
+            Some("tray-edge-light")
+        }
+        Paper | PaperSheets | OrigamiWarm | OrigamiPaper | CurledWarm | CurledInk if !dark => {
+            Some("tray-edge-dark")
+        }
+        _ => None,
+    }
+}
+
 impl Preview<'_> {
-    fn glyph(&self, style: TrayStyle, dark: bool, size: f32) -> impl IntoElement {
+    fn glyph(&self, t: Theme, style: TrayStyle, dark: bool, size: f32) -> gpui::AnyElement {
         fn raster(cache: &'static OnceLock<Arc<Image>>, png: &[u8]) -> Arc<Image> {
             cache
                 .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())))
@@ -256,11 +378,25 @@ impl Preview<'_> {
             TrayStyle::White => raster(&WHITE, png),
             TrayStyle::Black => raster(&BLACK, png),
             TrayStyle::Brand => raster(&BRAND, png),
-            TrayStyle::AppIcon => return img(self.app.image()).size(px(size)),
+            TrayStyle::AppIcon => {
+                return row()
+                    .size(px(size))
+                    .flex_none()
+                    .justify_center()
+                    .rounded(px(size * 0.22))
+                    .overflow_hidden()
+                    .when_some(app_edge(self.app, dark), |el, edge| {
+                        el.shadow(vec![
+                            BoxShadow::new(px(0.), px(0.), t.c(edge)).spread_radius(px(0.75)),
+                        ])
+                    })
+                    .child(img(self.app.image()).size(px(size * 1.067)).flex_none())
+                    .into_any_element();
+            }
             TrayStyle::Color => self.tint.clone(),
             TrayStyle::Auto => unreachable!("auto resolved for preview background"),
         };
-        img(image).size(px(size))
+        img(image).size(px(size)).into_any_element()
     }
 
     fn style(&self, t: Theme, option: TrayStyle, cx: &mut Context<Workbench>) -> Stateful<Div> {
@@ -297,18 +433,18 @@ impl Preview<'_> {
                     } else {
                         t.c("tray-stage-light")
                     })
-                    .child(self.glyph(TrayStyle::Auto, dark, 22.))
+                    .child(self.glyph(t, TrayStyle::Auto, dark, 22.))
             })),
             TrayStyle::AppIcon => stage
                 .bg(t.c("bg-subtle"))
-                .child(self.glyph(option, false, 26.)),
+                .child(self.glyph(t, option, false, 26.)),
             _ => stage
                 .bg(if option == TrayStyle::Black {
                     t.c("tray-stage-light")
                 } else {
                     t.c("tray-stage-dark")
                 })
-                .child(self.glyph(option, false, 24.)),
+                .child(self.glyph(t, option, false, 24.)),
         };
         tile(t, ("tray-style", option as usize), label, selected)
             .child(stage)
@@ -323,6 +459,7 @@ impl Preview<'_> {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !selected {
+                    this.settings.appearance.icons.color = None;
                     this.settings.tray_icon_style = Some(option);
                     this.sync_live_settings(cx);
                     cx.notify();
@@ -399,7 +536,7 @@ impl Preview<'_> {
                     .justify_center()
                     .rounded(px(5.))
                     .bg(ink.opacity(0.10))
-                    .child(self.glyph(self.current, dark, 18.)),
+                    .child(self.glyph(t, self.current, dark, 18.)),
             )
             .when(cfg!(windows), |el| el.child("EN"))
             .child(icon("Wifi01Icon", 15., ink))
@@ -465,10 +602,12 @@ impl Preview<'_> {
                             suggest,
                             None,
                             cx,
-                            move |this, _, cx| {
+                            move |this, window, cx| {
                                 if custom && dark {
-                                    this.tray_color(SWATCHES[0].1, cx);
+                                    this.tray_color(SWATCHES[0].1, window, cx);
                                 } else {
+                                    this.settings.appearance.icons.color = None;
+
                                     this.settings.tray_icon_style = Some(if dark {
                                         TrayStyle::White
                                     } else {
@@ -531,7 +670,15 @@ pub(super) fn picker(
         .tray_icon_style
         .unwrap_or_else(TrayStyle::platform_default);
     let icons = &mut this.settings.appearance.icons;
-    let color = &this.settings.tray_icon_color;
+    if current != TrayStyle::Color {
+        icons.color = None;
+    }
+    let draft = icons
+        .color
+        .as_ref()
+        .and_then(ColorControls::preview)
+        .map(|rgb| format!("#{rgb:06X}"));
+    let color = draft.as_ref().unwrap_or(&this.settings.tray_icon_color);
     if icons.tint.as_ref().is_none_or(|(value, _)| value != color) {
         match tinted(color) {
             Ok(icon) => icons.tint = Some((color.clone(), icon)),
@@ -566,6 +713,44 @@ pub(super) fn picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_tray_background_gets_a_contrasting_edge() {
+        for dark_tile in [
+            AppIcon::CurledNight,
+            AppIcon::CurledSnow,
+            AppIcon::OrigamiInk,
+        ] {
+            assert_eq!(app_edge(dark_tile, true), Some("tray-edge-light"));
+            assert_eq!(app_edge(dark_tile, false), None);
+        }
+        for light_tile in [
+            AppIcon::CurledWarm,
+            AppIcon::CurledInk,
+            AppIcon::OrigamiPaper,
+        ] {
+            assert_eq!(app_edge(light_tile, false), Some("tray-edge-dark"));
+            assert_eq!(app_edge(light_tile, true), None);
+        }
+    }
+
+    #[test]
+    fn live_hex_waits_for_six_digits_and_commit_accepts_shorthand() {
+        for input in ["#a3F", " a3f "] {
+            assert_eq!(input_hex(input, false), None);
+            assert_eq!(input_hex(input, true), Some(0xaa33ff));
+        }
+        for input in [" #fA5615 ", "FA5615"] {
+            assert_eq!(input_hex(input, false), Some(0xfa5615));
+            assert_eq!(input_hex(input, true), Some(0xfa5615));
+        }
+        for input in [
+            "", "#", "##fff", "#fag", "0xFF00FF", "1234", "fa561500", "a b c", "12345+",
+        ] {
+            assert_eq!(input_hex(input, false), None);
+            assert_eq!(input_hex(input, true), None);
+        }
+    }
 
     #[test]
     fn automatic_tint_adapts_and_fixed_tints_report_low_contrast() {

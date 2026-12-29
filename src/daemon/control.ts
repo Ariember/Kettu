@@ -37,7 +37,7 @@ import {
   type HostStatus as RemoteHostStatus,
   type SshAddress,
 } from '@shared/remote/hosts'
-import { parsePairingLink, type PairingState } from '@shared/remote/pairing'
+import { isPairingAttempt, parsePairingLink, type PairingState } from '@shared/remote/pairing'
 import { isRelayHostId, isRelayRoutingMode, type RelayRoutingMode } from '@shared/remote/relay'
 import {
   parseReportRequest,
@@ -49,10 +49,11 @@ import { checkListen, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { RelayReport } from '@shared/remote/status'
 import type { OwnRelayCheck } from '@shared/remote/own-relay'
-import { checkCustomProxyUrl, type ProxySettings } from '@shared/settings'
+import { normalizeCustomProxyUrl, type ProxySettings } from '@shared/settings'
 import { connectPort, listenPorts } from '@shared/socket-port'
 import { publicKeyBytes } from '../remote-host/devices'
 import type { HostState } from './forked-host'
+import { validateDaemonCustomProxy } from './proxy'
 
 /** A host that takes ports; the remote host takes devices' connections instead. */
 export type HostName = 'agent' | 'terminal'
@@ -105,6 +106,10 @@ export interface DaemonStatus {
   webRemoteAdmin?: boolean
   /** 已配对出向远端主机统计（总数与在线数）；旧版 daemon 缺省。 */
   remoteHosts?: { total: number; online: number }
+  /** Present when the configured proxy could not be applied and the daemon connects directly. */
+  proxyWarning?: string
+  /** Present when settings.json could not be read or cannot be saved on this daemon. */
+  settingsWarning?: string
 }
 
 /** Direct connections: what the settings ask for and what the remote host makes of them. */
@@ -117,6 +122,8 @@ export interface DirectReport {
   own: DirectAddress[]
   /** What the owner picked to listen on, or null for every address; absent from older daemons. */
   listen?: DirectListen
+  /** True when an invalid `KETTU_DIRECT_LISTEN` keeps direct connections closed for this run. */
+  listenEnvInvalid?: boolean
   /** As the remote host runs them, or null while remote access is not running. */
   status: DirectStatus | null
 }
@@ -181,7 +188,10 @@ export interface ControlCalls {
    */
   'pair.open': { params: undefined; result: { codeId: number } }
   /** Adds the device this connection's code was asked about, under `name`, or rejects it. */
-  'pair.answer': { params: { codeId: number; add: boolean; name: string }; result: null }
+  'pair.answer': {
+    params: { codeId: number; add: boolean; name: string; attempt?: string }
+    result: null
+  }
   'direct.get': { params: undefined; result: DirectReport }
   /**
    * Listens on another port, or tries the same one again after it could not be opened; settles
@@ -310,6 +320,14 @@ export interface ProxyReport {
   ownRelayHosts?: string[]
   /** True when served by a live running daemon; false when read/written offline. */
   live: boolean
+  /** Warning about settings.json state (for example unread or newer version). */
+  warning?: string
+  /** True when the reported proxy is a fallback rather than the persisted configuration. */
+  fallback?: boolean
+  /** True when the configured proxy is not active and the daemon connects directly instead. */
+  inactiveDirect?: boolean
+  /** Credential-redacted reason why the configured proxy is not active. */
+  inactiveReason?: string
 }
 
 /** Why the terminal is not turned off, and what takes a device's access away instead. */
@@ -471,14 +489,22 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
   },
   'pair.open': none,
   'pair.answer': (raw) => {
-    const { codeId, add, name } = record(raw)
+    const { codeId, add, name, attempt } = record(raw)
     if (!Number.isSafeInteger(codeId)) {
       throw new ControlError('invalid_params', 'codeId must be an integer')
     }
     if (typeof add !== 'boolean') throw new ControlError('invalid_params', 'add must be a boolean')
+    if (attempt !== undefined && !isPairingAttempt(attempt)) {
+      throw new ControlError('invalid_params', 'attempt must be a valid pairing attempt id')
+    }
     const kept = add ? normalizeDeviceName(name) : ''
     if (kept === null) throw new ControlError('invalid_params', 'The name must not be empty')
-    return { codeId: codeId as number, add, name: kept }
+    return {
+      codeId: codeId as number,
+      add,
+      name: kept,
+      ...(attempt !== undefined ? { attempt } : {}),
+    }
   },
   'direct.get': none,
   'direct.port': (raw) => {
@@ -797,18 +823,9 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
         'proxy.url must be a string of at most 2048 characters',
       )
     }
-    const issue = checkCustomProxyUrl(value.url)
-    if (issue === 'socks-credentials') {
-      throw new ControlError(
-        'invalid_params',
-        'proxy.url cannot include SOCKS credentials; use an HTTP/HTTPS proxy or an unauthenticated local SOCKS bridge',
-      )
-    }
-    if (issue === 'invalid') {
-      throw new ControlError(
-        'invalid_params',
-        'proxy.url must be a proxy URL such as http://proxy.example.com:8080',
-      )
+    const problem = validateDaemonCustomProxy({ mode: 'custom', url: value.url, noProxy: '' })
+    if (problem !== null) {
+      throw new ControlError('invalid_params', problem)
     }
     if (typeof value.noProxy !== 'string' || value.noProxy.length > 4096) {
       throw new ControlError(
@@ -822,7 +839,7 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return {
       proxy: {
         mode: 'custom',
-        url: value.url.trim(),
+        url: normalizeCustomProxyUrl(value.url),
         noProxy: value.noProxy.trim(),
         ...(value.applyToBrowser ? { applyToBrowser: true } : {}),
       },

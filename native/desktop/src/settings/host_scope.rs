@@ -1,10 +1,10 @@
 //! A host selected inside Settings is independent of the active session and
 //! never installs a remote snapshot into the window's local preferences.
 use super::{
-    SectionId, catalog,
+    SectionId, SubPage, blocked_apps, catalog,
     controls::{
         PillTone, card, first_group_head, ghost_btn, group_head, inline_select_menu, page_header,
-        primary_btn, row_label, secondary_btn, select_trigger, setting_content, status_pill,
+        primary_btn, row_label, secondary_btn, select_trigger_keyed, setting_content, status_pill,
         switch_btn,
     },
 };
@@ -30,12 +30,18 @@ struct Choice {
 }
 
 impl Choice {
-    fn label(&self, t: crate::ui::Theme) -> &str {
-        if self.localized {
-            t.setting(&self.label)
-        } else {
-            &self.label
+    fn label(&self, t: crate::ui::Theme) -> String {
+        if !self.localized {
+            return self.label.clone();
         }
+        let label = t.setting(&self.label);
+        if let Some(n) = self.value.as_u64() {
+            let value = n.to_string();
+            return label
+                .replace("{{count}}", &value)
+                .replace("{{minutes}}", &value);
+        }
+        label.to_owned()
     }
 }
 
@@ -108,7 +114,7 @@ impl Field {
                 self.choices
                     .iter()
                     .find(|c| c.value == self.value)
-                    .map(|c| c.label(t).to_owned())
+                    .map(|c| c.label(t))
             })
             .unwrap_or_else(|| match &self.value {
                 Value::String(s) => s.clone(),
@@ -306,6 +312,38 @@ impl Scope {
         }
     }
 
+    pub(super) fn blocked_apps(&self) -> blocked_apps::View {
+        let fields = self
+            .snapshot
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| &s.fields)
+            .filter(|field| field.key == blocked_apps::KEY);
+        let supported = fields
+            .clone()
+            .any(|field| field.value == false && field.editable);
+        let entries = fields
+            .filter_map(|field| {
+                Some(blocked_apps::Entry {
+                    id: field.display.clone()?,
+                    name: field.label.clone()?,
+                    token: field.item.clone()?,
+                })
+            })
+            .collect();
+        blocked_apps::View {
+            entries,
+            supported,
+            pending: self.pending.is_some(),
+            failed: self.failed,
+        }
+    }
+
+    fn password_request(&self, index: usize) -> Option<Value> {
+        let request = self.data(SectionId::Permissions, Some((index, json!(true))))?;
+        (request["edit"]["key"] == "general.agent-passwords").then_some(request)
+    }
+
     fn pending_disable(&self) -> Option<(String, usize, Value)> {
         let snapshot = self.snapshot.as_ref()?;
         let confirm = snapshot
@@ -417,12 +455,14 @@ fn localize_remote_program_error(code: &str, op: &str, t: crate::ui::Theme) -> S
 
 fn section_code(section: SectionId) -> &'static str {
     match section {
+        SectionId::Conversation => "conversation",
         SectionId::Agents => "agents",
         SectionId::Roles => "roles",
         SectionId::Harnesses => "harnesses",
         SectionId::Providers => "providers",
         SectionId::Memory => "memory",
         SectionId::Workflows => "workflows",
+        SectionId::Bots => "bots",
         SectionId::Devtools => "devtools",
         SectionId::Artifacts => "artifacts",
         SectionId::Remote => "remote",
@@ -436,12 +476,14 @@ fn section_code(section: SectionId) -> &'static str {
 
 fn page_description(t: crate::ui::Theme, section: SectionId, name: &str) -> String {
     let text = match section {
+        SectionId::Conversation => t.setting("pages.conversation_web"),
         SectionId::Agents => t.setting("pages.agents_web"),
         SectionId::Roles => t.setting("pages.roles_web"),
         SectionId::Harnesses => t.setting("pages.harnesses"),
         SectionId::Providers => t.setting("pages.providers_web"),
         SectionId::Memory => t.setting("pages.memory_web"),
         SectionId::Workflows => t.setting("pages.workflows_web"),
+        SectionId::Bots => t.setting("pages.bots_web"),
         SectionId::Devtools => t.setting("pages.devtools_web"),
         SectionId::Artifacts => t.setting("pages.artifactsSection"),
         SectionId::Remote => t.setting("pages.remote_web"),
@@ -455,6 +497,57 @@ fn page_description(t: crate::ui::Theme, section: SectionId, name: &str) -> Stri
 }
 
 impl Workbench {
+    fn confirm_host_passwords(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.settings.host_scope.as_ref() else {
+            return;
+        };
+        let Some(expected) = scope.password_request(index) else {
+            return;
+        };
+        let t = self.theme;
+        let title = format!(
+            "{} · {}",
+            scope.name,
+            t.setting("general.agentPasswords.name")
+        );
+        self.settings.request_confirmation(
+            title,
+            t.setting("general.agentPasswords.description"),
+            t.tr("Allow", "允许"),
+            window,
+            cx,
+            move |app, _, cx| {
+                if app.overlay == Some(crate::actions::Overlay::Settings)
+                    && app.settings.section == SectionId::Permissions
+                    && app
+                        .settings
+                        .host_scope
+                        .as_ref()
+                        .and_then(|s| s.password_request(index))
+                        .as_ref()
+                        == Some(&expected)
+                {
+                    let mut request = expected;
+                    request["edit"]["confirmed"] = json!(true);
+                    app.send_host_settings(request, cx);
+                } else {
+                    app.notice(
+                        t.tr(
+                            "This computer changed. Check its settings again.",
+                            "电脑状态已变化，请重新检查设置。",
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
+    }
+
     pub(crate) fn confirm_remote_agent_disable(
         &mut self,
         window: &mut Window,
@@ -509,6 +602,41 @@ impl Workbench {
                 }
             },
         );
+    }
+
+    pub(super) fn change_scoped_block(
+        &mut self,
+        target: Option<&str>,
+        id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = &self.settings.host_scope else {
+            return;
+        };
+        let Some(snapshot) = &scope.snapshot else {
+            return;
+        };
+        let Some(index) = snapshot.fields.iter().position(|field| {
+            field.key == blocked_apps::KEY
+                && match target {
+                    Some(item) => field.item.as_deref() == Some(item) && field.value == true,
+                    None => field.value == false,
+                }
+        }) else {
+            return;
+        };
+        let Some(mut data) = scope.data(
+            SectionId::Permissions,
+            Some((index, json!(target.is_none()))),
+        ) else {
+            return;
+        };
+        if target.is_none() {
+            data["edit"]["id"] = json!(id);
+            data["edit"]["name"] = json!(name);
+        }
+        self.send_host_settings(data, cx);
     }
 
     fn request_host_settings(&mut self, change: Option<(usize, Value)>, cx: &mut Context<Self>) {
@@ -672,6 +800,10 @@ impl Workbench {
                 ),
             );
         }
+        if current == SectionId::Permissions && self.settings.subpage == Some(SubPage::BlockedApps)
+        {
+            return self.render_blocked_apps(window, cx);
+        }
         if current == SectionId::Harnesses {
             let needs_input = self
                 .settings
@@ -746,23 +878,43 @@ impl Workbench {
                 list = card(t, meta.group.is_empty());
                 group = Some(meta.group);
             }
+            if field.key == blocked_apps::KEY {
+                if field.value == false {
+                    let size = snapshot
+                        .fields
+                        .iter()
+                        .filter(|f| f.key == blocked_apps::KEY && f.value == true)
+                        .count();
+                    list = list.child(self.blocked_apps_link(size, count == 0, cx));
+                    count += 1;
+                }
+                continue;
+            }
             let id = meta.id;
-            let is_app = field.key == "computer-use.allowed-apps";
+            let blocked = field.key == "computer-use.blocked-apps";
+            let is_app = blocked || field.key == "computer-use.allowed-apps";
             let is_harness = current == SectionId::Harnesses && field.key == "harnesses.installed";
             let label = if is_app && field.item.is_none() {
-                t.setting("computer.allowedApps.none")
+                t.setting(if blocked {
+                    "computer.blockedApps.none"
+                } else {
+                    "computer.allowedApps.none"
+                })
             } else {
                 field.label.as_deref().unwrap_or(&meta.title)
             };
             let hint = if is_app {
-                Some(
-                    field
-                        .display
-                        .as_deref()
-                        .unwrap_or_else(|| t.setting("computer.allowedApps.description")),
-                )
+                Some(field.display.as_deref().unwrap_or_else(|| {
+                    t.setting(if blocked {
+                        "computer.blockedApps.description"
+                    } else {
+                        "computer.allowedApps.description"
+                    })
+                }))
             } else if field.key == "terminal.shell" && field.value == "windows" {
                 Some(t.setting("terminal.shell.descriptionWindows"))
+            } else if field.key == "agents.at-limit" {
+                Some(meta.title.as_str())
             } else if field.label.is_some() {
                 None
             } else {
@@ -833,7 +985,14 @@ impl Workbench {
                     let expected = scope.data(current, Some((i, json!(false))));
                     secondary_btn(
                         t,
-                        ("scope-remove-allowed", i),
+                        (
+                            if blocked {
+                                "scope-remove-blocked"
+                            } else {
+                                "scope-remove-allowed"
+                            },
+                            i,
+                        ),
                         t.setting("computer.allowedApps.remove"),
                         None,
                         cx,
@@ -855,29 +1014,29 @@ impl Workbench {
                     div().into_any_element()
                 }
             } else if field.editable && !field.choices.is_empty() && !pending {
-                let options: Vec<_> = field
-                    .choices
+                let labels = field.choices.iter().map(|o| o.label(t)).collect::<Vec<_>>();
+                let options: Vec<_> = labels
                     .iter()
                     .enumerate()
-                    .map(|(i, o)| (i, o.label(t), None))
+                    .map(|(i, label)| (i, label.as_str(), None))
                     .collect();
                 let selected = field.choices.iter().position(|o| o.value == field.value);
-                let label = selected.map(|i| field.choices[i].label(t)).unwrap_or("—");
+                let label = selected.map(|i| labels[i].as_str()).unwrap_or("—");
+                let open =
+                    self.settings.open_menu == Some(id) && self.settings.select_anchor.item == i;
                 let values = field
                     .choices
                     .iter()
                     .map(|o| o.value.clone())
                     .collect::<Vec<_>>();
+                let before = field.value.clone();
+                let key = field.key.clone();
+                let item = field.item.clone();
+                let owner = scope.id.clone();
+                let generation = scope.generation;
                 col()
-                    .child(select_trigger(
-                        t,
-                        id,
-                        self.settings.open_menu,
-                        None,
-                        label,
-                        cx,
-                    ))
-                    .when(self.settings.open_menu == Some(id), |el| {
+                    .child(select_trigger_keyed(t, id, i, open, None, label, cx))
+                    .when(open, |el| {
                         el.child(inline_select_menu(
                             t,
                             id,
@@ -885,7 +1044,16 @@ impl Workbench {
                             &options,
                             cx,
                             move |app, next, _, cx| {
-                                if let Some(next) = values.get(next) {
+                                let unchanged = app
+                                    .settings
+                                    .host_scope
+                                    .as_ref()
+                                    .filter(|s| s.id == owner && s.generation == generation)
+                                    .and_then(|s| s.snapshot.as_ref()?.fields.get(i))
+                                    .is_some_and(|f| {
+                                        f.key == key && f.item == item && f.value == before
+                                    });
+                                if unchanged && let Some(next) = values.get(next) {
                                     app.request_host_settings(Some((i, next.clone())), cx);
                                 }
                             },
@@ -893,13 +1061,20 @@ impl Workbench {
                     })
                     .into_any_element()
             } else if let Some(on) = field.value.as_bool() {
+                let needs_confirmation = !on && field.key == "general.agent-passwords";
                 switch_btn(
                     t,
                     ("scoped-setting", i),
                     on,
                     !field.editable || pending,
                     cx,
-                    move |app, _, cx| app.request_host_settings(Some((i, json!(!on))), cx),
+                    move |app, window, cx| {
+                        if needs_confirmation {
+                            app.confirm_host_passwords(i, window, cx);
+                        } else {
+                            app.request_host_settings(Some((i, json!(!on))), cx);
+                        }
+                    },
                 )
                 .aria_label(label.to_owned())
                 .into_any_element()
@@ -1199,6 +1374,31 @@ mod tests {
         }
     }
     #[test]
+    fn password_access_needs_the_same_host_permission_and_connection() {
+        let mut s = scope();
+        s.requested = Some(SectionId::Permissions);
+        s.receive(Ok(
+            json!({"hostId":"A","generation":3,"section":"permissions",
+                "fields":[
+                    {"key":"general.strict-permissions","value":false,"editable":true},
+                    {"key":"general.agent-passwords","value":false,"editable":true}
+                ]
+            }),
+        ));
+        let request = s.password_request(1).unwrap();
+        assert_eq!(request["hostId"], "A");
+        assert_eq!(
+            request["edit"],
+            json!({
+                "key": "general.agent-passwords", "before": false, "value": true, "generation": 3
+            })
+        );
+        assert!(s.password_request(0).is_none());
+        s.sync_generation(Some(4));
+        assert!(s.password_request(1).is_none());
+    }
+
+    #[test]
     fn confirmed_disable_is_bound_to_the_running_count_agent_and_connection() {
         let mut s = scope();
         s.requested = Some(SectionId::Agents);
@@ -1316,6 +1516,7 @@ mod tests {
             json!({"action":"hostSettings","hostId":"A","section":"workflows","edit":{"key":"agents.workflow-enabled","generation":3,"before":true,"value":false}})
         );
         assert_eq!(section_code(SectionId::SshServers), "ssh-servers");
+        assert_eq!(section_code(SectionId::Conversation), "conversation");
         assert!(
             s.data(SectionId::Devtools, Some((0, json!(false))))
                 .is_none()

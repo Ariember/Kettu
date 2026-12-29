@@ -183,6 +183,10 @@ pub(crate) struct LiveHarnessCapabilitySummary {
 pub(crate) struct LiveAgentPanel {
     pub(crate) agent_id: String,
     #[serde(default)]
+    pub(crate) config_created: bool,
+    pub(crate) config_folder: Option<String>,
+    pub(crate) gateway: Option<LiveGateway>,
+    #[serde(default)]
     pub(crate) credential_expired: bool,
     #[serde(default)]
     pub(crate) can_clear_credentials: bool,
@@ -379,8 +383,201 @@ pub(crate) struct LiveHarnessProgram {
     pub(crate) unused_why_detail: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveGateway {
+    pub(crate) address: String,
+    pub(crate) file: Option<String>,
+    pub(crate) checked_at: Option<i64>,
+    pub(crate) trouble: Option<String>,
+    pub(crate) revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GatewayModels {
+    #[serde(default)]
+    pub(crate) refresh_failed: bool,
+    pub(crate) models: Vec<GatewayModel>,
+    pub(crate) new_models: crate::providers_live::NewModelsPolicy,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GatewayModel {
+    pub(crate) maker: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) context: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentModelRow {
+    pub(crate) no_levels: bool,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) model_id: String,
+    pub(crate) compact_key: Option<String>,
+    pub(crate) source_id: String,
+    pub(crate) source: String,
+    pub(crate) upstream: String,
+    pub(crate) context: String,
+    pub(crate) efforts: Vec<crate::settings_live::LiveSettingsChoice>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelReadings {
+    pub(crate) signed_out: bool,
+    pub(crate) default_model: Option<String>,
+    pub(crate) readings: HashMap<String, ModelQuota>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelQuota {
+    pub(crate) exhausted: bool,
+    pub(crate) resets_at: Option<i64>,
+    pub(crate) left: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VerifyAccount {
+    pub(crate) verify: bool,
+    pub(crate) help: bool,
+    pub(crate) fallback: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentModelRows {
+    pub(crate) rows: Vec<AgentModelRow>,
+    pub(crate) verify_account: Option<VerifyAccount>,
+    #[serde(default)]
+    pub(crate) stored_mode_danger: bool,
+    #[serde(default)]
+    pub(crate) implicit_models: Vec<String>,
+    pub(crate) aliases: HashMap<String, String>,
+    pub(crate) official_disabled: bool,
+    pub(crate) cleared: Vec<crate::settings_live::LiveSettingsChoice>,
+    pub(crate) observed_at: Option<i64>,
+    pub(crate) withheld: bool,
+    pub(crate) writes: bool,
+    pub(crate) refresh: Option<String>,
+    pub(crate) quotas: HashMap<String, ModelReadings>,
+}
+
+impl AgentModelRows {
+    pub(crate) fn shown<'a>(&'a self, value: &'a str) -> &'a str {
+        self.aliases.get(value).map_or(value, String::as_str)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DshPlugin {
+    pub(crate) name: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) client_ui: bool,
+    pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) profiles: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DshWarning {
+    pub(crate) plugin: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DshDiagnostics {
+    pub(crate) profile: String,
+    pub(crate) supports_presets: bool,
+    pub(crate) profile_exists: bool,
+    pub(crate) active: Vec<DshPlugin>,
+    pub(crate) others: Vec<DshPlugin>,
+    pub(crate) warnings: Vec<DshWarning>,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentPageState {
+    verify_token: Option<(u32, String)>,
+    last_limit_error: Option<String>,
+    observed: Option<i64>,
+    pub(crate) panel_failed: Option<String>,
+    pub(crate) role_menu_open: bool,
+    pub(crate) role_provider: Option<String>,
+    role_key: Option<(usize, Option<u64>, Vec<crate::roles_live::RoleSuggests>)>,
+    role_token: Option<u32>,
+    pub(crate) role_lines: Vec<Option<String>>,
+    pub(crate) role_failed: bool,
+    pub(crate) visible_models: usize,
+    pub(crate) provider_limit: Option<(String, crate::providers_live::ModelFilter, usize)>,
+    pub(crate) sync_pages: Option<(String, [usize; 2])>,
+    pub(crate) models: Option<AgentModelRows>,
+    pub(crate) model_error: Option<String>,
+    model_key: Option<(String, usize, Option<u64>)>,
+    model_token: Option<(u32, String, &'static str)>,
+    pub(crate) gateway: Option<GatewayModels>,
+    pub(crate) gateway_error: Option<String>,
+    pub(crate) gateway_closed: bool,
+    pub(crate) gateway_limit: usize,
+    gateway_key: Option<(String, usize, u64)>,
+    gateway_token: Option<(u32, String, &'static str)>,
+    pub(crate) dsh: Option<DshDiagnostics>,
+    pub(crate) dsh_error: Option<String>,
+    pub(crate) dsh_key: Option<(usize, String)>,
+    pub(crate) dsh_token: Option<u32>,
+    pub(crate) trash_folder: bool,
+    pub(crate) remove_error: Option<String>,
+    pub(crate) remove_fallback: bool,
+    pub(crate) remove_token: Option<(u32, String, bool, usize)>,
+}
+
+impl AgentPageState {
+    pub(crate) fn opening_verification(&self) -> bool {
+        self.verify_token.is_some()
+    }
+
+    pub(crate) fn models_for(&self, id: &str) -> Option<&AgentModelRows> {
+        self.model_key
+            .as_ref()
+            .filter(|(agent, _, _)| agent == id)?;
+        self.models.as_ref()
+    }
+
+    pub(crate) fn reading_models(&self, id: &str) -> bool {
+        self.model_token
+            .as_ref()
+            .is_some_and(|(_, agent, _)| agent == id)
+    }
+
+    pub(crate) fn gateway_busy(&self) -> bool {
+        self.gateway_token.is_some()
+    }
+
+    pub(crate) fn viewing_gateway(&self, id: &str) -> bool {
+        self.gateway_key
+            .as_ref()
+            .is_some_and(|(agent, _, _)| agent == id)
+    }
+
+    pub(crate) fn clear_removal(&mut self) {
+        self.trash_folder = false;
+        self.remove_error = None;
+        self.remove_fallback = false;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LiveAgentControlsState {
+    pub(crate) page: AgentPageState,
     pub(crate) proxy_health: Option<LiveProxyHealth>,
     pub(crate) proxy_status_token: Option<u32>,
     pub(crate) proxy_test: HashMap<String, LiveProxyTestState>,
@@ -439,6 +636,7 @@ pub(crate) struct LiveAgentControlsState {
 
 impl LiveAgentControlsState {
     pub(crate) fn clear(&mut self) {
+        self.page = AgentPageState::default();
         self.proxy_health = None;
         self.proxy_status_token = None;
         self.proxy_test.clear();
@@ -496,6 +694,9 @@ impl LiveAgentControlsState {
 
     /// Drops transient detail-page drafts (including masked secret inputs) when leaving an agent.
     pub(crate) fn clear_agent_detail_ephemeral(&mut self) {
+        self.page.clear_removal();
+        self.page.visible_models = 0;
+        self.page.panel_failed = None;
         self.expanded_official_account = None;
         self.env_drafts.clear();
         self.env_errors.clear();
@@ -649,6 +850,374 @@ pub(crate) fn spend_reset_notice(code: &str, account: &str, t: Theme) -> String 
 }
 
 impl Workbench {
+    pub(crate) fn read_role_models(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        let epoch = self.settings.scroll_epoch;
+        let revision = self.live_providers.snapshot.as_ref().map(|s| s.revision);
+        if !force
+            && page.role_key.as_ref().is_some_and(|(e, rev, prev)| {
+                *e == epoch
+                    && *rev == revision
+                    && prev.iter().eq(self
+                        .live_roles
+                        .user_roles()
+                        .chain(self.live_roles.plugin_roles())
+                        .map(|role| &role.suggests))
+            })
+        {
+            return;
+        }
+        let roles: Vec<_> = self
+            .live_roles
+            .user_roles()
+            .chain(self.live_roles.plugin_roles())
+            .map(|role| role.suggests.clone())
+            .collect();
+        let values: Vec<_> = roles
+            .iter()
+            .map(|s| {
+                [
+                    s.agent.as_deref().unwrap_or_default(),
+                    s.model.as_deref().unwrap_or_default(),
+                    s.effort.as_deref().unwrap_or_default(),
+                ]
+            })
+            .collect();
+        let payload = values
+            .iter()
+            .any(|r| !r[1].is_empty())
+            .then(|| json!({"action": "agentPage", "op": "roleModels", "roles": values}));
+        page.role_key = Some((epoch, revision, roles));
+        page.role_token = None;
+        page.role_lines.clear();
+        page.role_failed = false;
+        if let Some(payload) = payload {
+            let token = self.send_service("settings", self.active, payload, cx);
+            let page = &mut self.live_settings.agents_extra.controls.page;
+            page.role_token = token;
+            page.role_failed = token.is_none();
+        }
+    }
+
+    pub(crate) fn read_agent_models(
+        &mut self,
+        agent_id: &str,
+        op: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || agent_id.is_empty() {
+            return;
+        }
+        let revision = self.live_providers.snapshot.as_ref().map(|s| s.revision);
+        let key = (agent_id.to_owned(), self.settings.scroll_epoch, revision);
+        let agents = self
+            .live_settings
+            .agents_overview
+            .as_ref()
+            .map_or(&[][..], |view| view.agents.as_slice());
+        let observed = agents.iter().filter_map(|agent| agent.observed_at).max();
+        let error = agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .and_then(|agent| agent.limits_error.as_deref());
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        if page.model_key.as_ref() == Some(&key)
+            && ((op == "models"
+                && page.last_limit_error.as_deref() == error
+                && page.observed == observed)
+                || page
+                    .model_token
+                    .as_ref()
+                    .is_some_and(|(_, _, current)| *current != "models"))
+        {
+            return;
+        }
+        if page
+            .model_key
+            .as_ref()
+            .is_none_or(|(id, _, _)| id != agent_id)
+        {
+            page.models = None;
+            page.visible_models = 0;
+        }
+        page.model_key = Some(key);
+        page.last_limit_error = error.map(str::to_owned);
+        page.observed = observed;
+        let data = json!({"action": "agentPage", "op": op, "agentId": agent_id});
+        let token = self.send_service("settings", self.active, data, cx);
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        page.model_token = token.map(|token| (token, agent_id.to_owned(), op));
+        page.model_error = token
+            .is_none()
+            .then(|| self.theme.setting("agents.models.readFailed").into());
+        cx.notify();
+    }
+
+    pub(crate) fn open_limit_verification(&mut self, id: &str, link: &str, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || self
+                .live_settings
+                .agents_extra
+                .controls
+                .page
+                .opening_verification()
+        {
+            return;
+        }
+        let data = json!({"action":"agentPage", "agentId": id, "op":"verifyAccount", "link": link});
+        if let Some(token) = self.send_service("settings", self.active, data, cx) {
+            self.live_settings.agents_extra.controls.page.verify_token =
+                Some((token, id.to_owned()));
+        } else {
+            self.notice(localize_agent_error("request_failed", None, self.theme), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_agent_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
+        let controls = &mut self.live_settings.agents_extra.controls;
+        let Some(gateway) = controls
+            .panels
+            .get(id)
+            .and_then(|panel| panel.gateway.as_ref())
+        else {
+            return;
+        };
+        let key = (id.to_owned(), self.settings.scroll_epoch, gateway.revision);
+        if controls.page.gateway_key.as_ref() == Some(&key)
+            || (controls.page.viewing_gateway(id) && controls.page.gateway_busy())
+        {
+            return;
+        }
+        let read_only = controls
+            .page
+            .gateway_key
+            .as_ref()
+            .is_some_and(|(current, epoch, _)| current == id && *epoch == key.1);
+        if !controls.page.viewing_gateway(id) {
+            controls.page.gateway_closed = false;
+            controls.page.gateway = None;
+            controls.page.gateway_limit = 40;
+        }
+        controls.page.gateway_key = Some(key);
+        self.request_gateway(
+            id,
+            if read_only { "readGateway" } else { "gateway" },
+            json!({}),
+            cx,
+        );
+    }
+
+    pub(crate) fn request_gateway(
+        &mut self,
+        id: &str,
+        op: &'static str,
+        mut data: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let page = &self.live_settings.agents_extra.controls.page;
+        if self.live.is_none()
+            || !page.viewing_gateway(id)
+            || (page.gateway_busy() && op != "gateway")
+        {
+            return;
+        }
+        data["action"] = json!("agentPage");
+        data["op"] = json!(op);
+        data["agentId"] = json!(id);
+        let token = self.send_service("settings", self.active, data, cx);
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        page.gateway_token = token.map(|token| (token, id.to_owned(), op));
+        page.gateway_error = token
+            .is_none()
+            .then(|| self.theme.setting("agents.models.readFailed").into());
+        cx.notify();
+    }
+
+    pub(crate) fn load_dsh_diagnostics(&mut self, version: String, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || self
+                .live_settings
+                .agents_extra
+                .controls
+                .page
+                .dsh_token
+                .is_some()
+        {
+            return;
+        }
+        let token = self.send_service(
+            "settings",
+            self.active,
+            json!({"action":"agentPage", "op":"dsh", "agentId":"deepseek"}),
+            cx,
+        );
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        page.dsh_key = Some((self.settings.scroll_epoch, version));
+        page.dsh_token = token;
+        page.dsh_error = token.is_none().then(|| {
+            self.theme
+                .setting("harnesses.deepseek.unavailableBody")
+                .into()
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn request_agent_removal(
+        &mut self,
+        id: &str,
+        trash: bool,
+        permanent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let controls = &self.live_settings.agents_extra.controls;
+        let created = controls
+            .panels
+            .get(id)
+            .is_some_and(|panel| panel.config_created);
+        let fallback = controls.page.remove_fallback;
+        if self.live.is_none()
+            || !self.settings.confirm_remove_agent
+            || controls.page.remove_token.is_some()
+            || (trash && !created)
+            || (permanent && !(trash && fallback))
+        {
+            return;
+        }
+        let mut payload = json!({"action": "agentRemove", "agentId": id});
+        if trash {
+            payload["trashFolder"] = json!(true);
+        }
+        if permanent {
+            payload["permanent"] = json!(true);
+        }
+        let token = self.send_service("settings", self.active, payload, cx);
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        page.remove_token = token.map(|token| {
+            (
+                token,
+                id.to_owned(),
+                created && (trash || fallback),
+                self.settings.scroll_epoch,
+            )
+        });
+        page.remove_error = token
+            .is_none()
+            .then(|| localize_agent_error("request_failed", Some("remove"), self.theme));
+        cx.notify();
+    }
+
+    fn receive_agent_page(
+        &mut self,
+        token: u32,
+        result: &Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let page = &mut self.live_settings.agents_extra.controls.page;
+        let data = result.as_ref().ok();
+        let failure = result
+            .as_ref()
+            .err()
+            .map_or("request_failed", String::as_str);
+        if let Some((_, id)) = page.verify_token.take_if(|(seq, _)| *seq == token) {
+            if !data.is_some_and(|v| v["agentId"] == id && v["opened"] == true) {
+                self.notice(localize_agent_error(failure, None, self.theme), cx);
+            }
+        } else if page.role_token == Some(token) {
+            page.role_token = None;
+            if let Some(lines) =
+                data.and_then(|v| serde_json::from_value::<Vec<Option<String>>>(v.clone()).ok())
+                && page
+                    .role_key
+                    .as_ref()
+                    .is_some_and(|(_, _, roles)| roles.len() == lines.len())
+            {
+                page.role_lines = lines;
+            } else {
+                page.role_failed = true;
+            }
+        } else if let Some((_, id, op)) = page.model_token.take_if(|(seq, _, _)| *seq == token) {
+            if let Some(rows) = data
+                .filter(|data| data["agentId"] == id)
+                .and_then(|data| serde_json::from_value::<AgentModelRows>(data.clone()).ok())
+            {
+                page.models = Some(rows);
+                page.model_error = None;
+                if op != "models" {
+                    self.refresh_live_agents_overview(cx);
+                }
+            } else {
+                page.model_error = Some(self.theme.setting("agents.models.readFailed").into());
+            }
+        } else if let Some((_, id, op)) = page.gateway_token.take_if(|(seq, _, _)| *seq == token) {
+            if let Some(list) = data
+                .filter(|data| data["agentId"] == id)
+                .and_then(|data| serde_json::from_value::<GatewayModels>(data.clone()).ok())
+            {
+                page.gateway_error = list
+                    .refresh_failed
+                    .then(|| self.theme.setting("agents.models.readFailed").into());
+                page.gateway = Some(list);
+                page.model_key = None;
+                if op != "readGateway" {
+                    self.load_live_agent_panel(&id, cx);
+                }
+                if !matches!(op, "gateway" | "readGateway") {
+                    self.refresh_live_agents_overview(cx);
+                }
+            } else {
+                page.gateway_error =
+                    Some(localize_agent_error(failure, Some("gateway"), self.theme));
+            }
+        } else if page.dsh_token == Some(token) {
+            page.dsh_token = None;
+            page.dsh = data
+                .filter(|data| data["agentId"] == "deepseek")
+                .and_then(|data| serde_json::from_value(data["diagnostics"].clone()).ok());
+            page.dsh_error = page.dsh.is_none().then(|| {
+                self.theme
+                    .setting("harnesses.deepseek.unavailableBody")
+                    .into()
+            });
+        } else if let Some((_, id, fallback, epoch)) =
+            page.remove_token.take_if(|(seq, _, _, _)| *seq == token)
+        {
+            let same = self.settings.scroll_epoch == epoch
+                && matches!(
+                    &self.settings.subpage, Some(crate::settings::SubPage::AgentDetail(agent)) if *agent == id
+                );
+            if let Some(overview) =
+                data.and_then(|v| serde_json::from_value::<LiveAgentsOverview>(v.clone()).ok())
+            {
+                self.live_settings.agents_overview = Some(overview);
+                self.live_settings.agents_overview_failed = false;
+                page.clear_removal();
+                self.live_settings.agents_extra.controls.panels.remove(&id);
+                if same {
+                    self.settings.confirm_remove_agent = false;
+                    self.settings.subpage = None;
+                    self.settings.scroll_epoch += 1;
+                }
+            } else {
+                let message = localize_agent_error(failure, Some("remove"), self.theme);
+                if same {
+                    page.remove_fallback = fallback && failure == "agent_trash_failed";
+                    page.remove_error = Some(message);
+                    self.settings.confirm_remove_agent = page.remove_fallback;
+                } else {
+                    self.notice(message, cx);
+                }
+            }
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     pub(crate) fn load_live_proxy_status(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none()
             || self
@@ -726,9 +1295,12 @@ impl Workbench {
             return;
         }
         let payload = json!({"action": "agentPanel", "agentId": agent_id});
+        self.live_settings.agents_extra.controls.page.panel_failed = None;
         if let Some(token) = self.send_service("settings", self.active, payload, cx) {
             self.live_settings.agents_extra.controls.panel_token =
                 Some((token, agent_id.to_owned()));
+        } else {
+            self.live_settings.agents_extra.controls.page.panel_failed = Some(agent_id.to_owned());
         }
     }
 
@@ -1181,12 +1753,11 @@ impl Workbench {
         self.run_live_agent_action_for(
             "setPinned",
             Some(agent_id.to_owned()),
-            json!({
-                "action": "agentPinModel",
-                "agentId": agent_id,
-                "model": model,
-                "pinned": pinned
-            }),
+            if pinned {
+                json!({"action":"agentPinModel", "agentId":agent_id, "model":model, "pinned":true})
+            } else {
+                json!({"action":"agentPage", "op":"unpin", "agentId":agent_id, "ids":[model]})
+            },
             cx,
         );
     }
@@ -1204,11 +1775,7 @@ impl Workbench {
         self.run_live_agent_action_for(
             "setPinned",
             Some(agent_id.to_owned()),
-            json!({
-                "action": "agentReorderPinnedModels",
-                "agentId": agent_id,
-                "models": models
-            }),
+            json!({"action":"agentPage", "op":"reorder", "agentId":agent_id, "ids":models}),
             cx,
         );
     }
@@ -2089,6 +2656,9 @@ impl Workbench {
         result: &Result<Value, String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.receive_agent_page(token, result, cx) {
+            return true;
+        }
         let controls = &mut self.live_settings.agents_extra.controls;
         if controls.proxy_status_token == Some(token) {
             controls.proxy_status_token = None;
@@ -2124,14 +2694,17 @@ impl Workbench {
             cx.notify();
             return true;
         }
-        if let Some((_, _agent_id)) = controls.panel_token.take_if(|(id, _)| *id == token) {
+        if let Some((_, agent_id)) = controls.panel_token.take_if(|(id, _)| *id == token) {
             if let Ok(val) = result
                 && let Ok(panel) = serde_json::from_value::<LiveAgentPanel>(val.clone())
+                && panel.agent_id == agent_id
             {
                 if let Some(health) = panel.proxy_health.clone() {
                     controls.proxy_health = Some(health);
                 }
                 controls.panels.insert(panel.agent_id.clone(), panel);
+            } else {
+                controls.page.panel_failed = Some(agent_id);
             }
             cx.notify();
             return true;

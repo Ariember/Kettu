@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 
 const SECRET = 'rd-secret-canary-9981-bearer-token'
 
@@ -310,6 +311,7 @@ export async function verifyLiveRd(RdService) {
   assert.equal(call1.params.mode, 'view')
   assert.equal(call1.params.codec, 'jpeg')
   assert.equal(call1.params.localCursor, false)
+  assert.equal(call1.params.clipboard, undefined)
 
   // 6. Unsolicited remote escalation on BOTH `session.ready` AND `mode.changed` MUST NOT allow input.
   call1.port.send({ type: 'phase', phase: 'live', routeKind: 'lan-direct' })
@@ -843,9 +845,196 @@ export async function verifyLiveRd(RdService) {
   })
   await noBinaryService.close()
 
+  await verifyViewerClipboard(RdService, ctx, hub, fakeAttach, bridgeCalls, emitted)
+
   // 14. Keep-alive pause/resume, multi-host session pool, revocation while paused,
   //     async idle_timeout expiry, and concurrent request isolation.
   await verifyLiveRdKeepAlivePool(RdService)
+}
+
+async function verifyViewerClipboard(RdService, ctx, hub, attachViewerPort, calls, emitted) {
+  let enabled = false
+  let changed
+  let reads = 0
+  let readSignal
+  let read = async () => ({ kind: 'private' })
+  const writes = []
+  let write = async (text) => writes.push(text)
+  const service = new RdService(ctx, hub, {
+    attachViewerPort,
+    pingIntervalMs: 0,
+    statsIntervalMs: 0,
+    clipboard: {
+      own: {
+        async read(signal) {
+          readSignal = signal
+          reads++
+          return read()
+        },
+        write: (text, signal) => write(text, signal),
+      },
+      enabled: () => enabled,
+      onChange(listener) {
+        changed = listener
+        return () => {
+          changed = undefined
+        }
+      },
+    },
+  })
+  const open = async () => {
+    const result = await service.handle(0, 1, { action: 'open', hostId: 'host_mac_1' })
+    const seq = result.session.sessionSeq
+    const { port, params, outbound } = calls.at(-1)
+    const ask = (action, extra = {}) => service.handle(0, 1, { action, sessionSeq: seq, ...extra })
+    const receive = (message) => port.send({ type: 'control', message })
+    const ready = (clipboard) =>
+      receive({
+        type: 'session.ready',
+        mode: 'view',
+        viewerId: 'v1',
+        codec: 'jpeg',
+        displays: [],
+        clipboard,
+      })
+    const mode = (mode) =>
+      receive({ type: 'mode.changed', viewerId: 'v1', mode, activeController: null })
+    port.send({ type: 'phase', phase: 'live', routeKind: 'lan-direct' })
+    return { params, ask, ready, mode, receive, outbound }
+  }
+  const denied = { code: 'operation_restricted' }
+  const part = { type: 'clipboard', id: 4, part: 0, parts: 1, text: SECRET }
+  const off = await open()
+  assert.equal(off.params.clipboard, undefined)
+  off.ready(true)
+  await off.ask('setMode', { mode: 'control' })
+  off.mode('control')
+  enabled = true
+  changed()
+  await assert.rejects(off.ask('clipboardFocus'), denied)
+  const { params, ask, ready, mode, receive, outbound } = await open()
+  assert.equal(params.clipboard, true)
+  ready(false)
+  await ask('setMode', { mode: 'control' })
+  mode('control')
+  await assert.rejects(ask('clipboardFocus'), denied)
+  ready(true)
+  mode('control')
+  await assert.rejects(ask('clipboardFocus'), denied)
+  await ask('setMode', { mode: 'control' })
+  await assert.rejects(ask('clipboardFocus'), denied)
+  mode('control')
+  await assert.rejects(ask('clipboardPaste'), denied)
+  await assert.rejects(ask('clipboardPaste', { text: SECRET }), { code: 'unexpected_field' })
+  receive(part)
+  assert.equal(reads, 0)
+  assert.deepEqual(writes, [])
+
+  await ask('clipboardFocus')
+  await nextTurn()
+  assert.equal(reads, 1)
+  assert.equal(
+    outbound.some((m) => m.message?.type === 'clipboard'),
+    false,
+  )
+  receive({ ...part, text: 'a'.repeat(10_001) })
+  receive({ ...part, paste: true })
+  assert.deepEqual(writes, [])
+  receive(part)
+  await nextTurn()
+  assert.deepEqual(writes, [SECRET])
+
+  // A local paste is sent before the following keystroke, with no clipboard text in UI frames.
+  let finishRead
+  read = () =>
+    new Promise((resolve) => {
+      finishRead = resolve
+    })
+  await ask('clipboardPaste')
+  await nextTurn()
+  await ask('input', { event: { kind: 'key', code: 'Enter', action: 'press' } })
+  assert.equal(
+    outbound.some((m) => m.message?.type === 'input'),
+    false,
+  )
+  finishRead({ kind: 'text', text: 'paste me' })
+  await nextTurn()
+  assert.equal(outbound.at(-2).message.text, 'paste me')
+  assert.equal(outbound.at(-2).message.paste, true)
+  assert.equal(outbound.at(-1).message.event.code, 'Enter')
+  await ask('releaseAll')
+  receive(part)
+  assert.deepEqual(writes, [SECRET])
+
+  // A slow offer cannot escape after a pause, even if the same session resumes.
+  await ask('clipboardFocus')
+  await nextTurn()
+  await ask('pause', { paused: true })
+  assert.equal(readSignal.aborted, true)
+  await ask('pause', { paused: false })
+  finishRead({ kind: 'text', text: SECRET })
+  await nextTurn()
+  assert.equal(JSON.stringify(outbound).includes(SECRET), false)
+  receive(part)
+  assert.deepEqual(writes, [SECRET])
+
+  await ask('clipboardFocus')
+  await nextTurn()
+  await ask('releaseAll')
+  assert.equal(readSignal.aborted, true)
+  finishRead({ kind: 'text', text: SECRET })
+  await nextTurn()
+  assert.equal(JSON.stringify(outbound).includes(SECRET), false)
+
+  read = async () => ({ kind: 'text', text: 'public' })
+  let signal
+  write = async (_text, active) => {
+    signal = active
+    await new Promise((resolve) => active.addEventListener('abort', resolve, { once: true }))
+  }
+  for (const revoke of ['preference', 'control', 'blur', 'pause', 'switch']) {
+    await ask('clipboardFocus')
+    await nextTurn()
+    assert.equal(outbound.at(-1).message.text, 'public')
+    receive(part)
+    assert.equal(signal.aborted, false)
+    if (revoke === 'preference') {
+      enabled = false
+      changed()
+      await assert.rejects(ask('clipboardFocus'), denied)
+      enabled = true
+      changed()
+    } else if (revoke === 'control') {
+      mode('view')
+      await ask('takeOver')
+      mode('control')
+    } else if (revoke === 'blur') {
+      await ask('releaseAll')
+    } else if (revoke === 'pause') {
+      await ask('pause', { paused: true })
+      await ask('pause', { paused: false })
+    } else {
+      await open()
+    }
+    assert.equal(signal.aborted, true)
+    receive(part)
+    assert.equal(signal.aborted, true)
+  }
+  const active = await open()
+  active.ready(true)
+  await active.ask('takeOver')
+  active.mode('control')
+  await active.ask('clipboardFocus')
+  write = async () => {
+    throw new Error(SECRET)
+  }
+  active.receive(part)
+  await nextTurn()
+  assert.equal(emitted.at(-1).data.event, 'clipboardNotice')
+  assert.equal(emitted.at(-1).data.code, 'blocked')
+  assert.equal(JSON.stringify(emitted).includes(SECRET), false)
+  await service.close()
+  assert.equal(changed, undefined)
 }
 
 export async function verifyLiveRdKeepAlivePool(RdService) {

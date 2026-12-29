@@ -2,6 +2,8 @@
 // 彻底剥离密钥/凭据/本机路径/记忆/会话等红线数据，并在远端条目应用到本地前执行校验与安全降级。
 
 import { basename } from 'node:path'
+import { dedupeFailedSyncItems, type FailedSyncItem } from './item-scopes'
+export type { FailedSyncItem }
 import { harnessOf, isHarnessId, type AgentId, type HarnessId } from '@shared/agents'
 import {
   botSyncMode,
@@ -102,6 +104,7 @@ import {
 } from '@shared/theme-tweaks'
 import type { WorkflowDefaultStepAgent } from '@shared/workflow'
 import { keepSplitParts, splitSetting, withoutSplitParts } from './split-settings'
+import { portableAtLimit, withPortableAtLimit } from './at-limit'
 import { portableHostKey, type PortableHostKey } from './ssh-bookmarks'
 
 /** 单个自定义 Skill 文件的体积上限（128 KB）。 */
@@ -127,6 +130,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.defaultAgentUnset',
   'general.sendKey',
   'general.runningSend',
+  'general.runningSend.choice',
   'general.restoreLastSession',
   'general.newSessionList',
   'general.confirmQuitWhileRunning',
@@ -135,7 +139,6 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.trayIcon',
   'general.sessionTitles',
   'general.promptSuggestions',
-  'general.replyCards',
   'general.continueAfterLimit',
   'general.autoResumeAfterUpdate',
   'general.autoSwitchAccountOnLimit',
@@ -145,6 +148,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   // from another archives nothing until its own user saw how many sessions would go.
   'general.archiveInactiveDays',
   'general.documentProjectFiles',
+  'general.replyCards',
   'general.lightModel',
   'general.localizeUpstreamTitles',
   'general.sessionTitleConstraints',
@@ -155,21 +159,25 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.themeComponents',
   'appearance.trustInKettuLook',
   'appearance.appIcon',
+  'appearance.appIcon.choice',
   // Note: appearance.macSyncAppBundleIcon stays local-only because writing custom icon metadata
   // onto a macOS .app bundle affects strict codesign verification and must be opted into per Mac.
   // Note: appearance.trayIconStyle and appearance.trayIconColor stay local-only so a Windows
   // colored tray choice does not overwrite a macOS monochrome template preference across machines.
-  // Note: appearance.backgroundMotion stays local-only: it depends on what each computer can spare.
+  // Note: appearance.backgroundMotion and appearance.powerSaving stay local-only: they depend on
+  // what each computer can spare.
   // Note: appearance.uiSize stays local-only: it depends on each computer's screen.
   'appearance.effortStyle',
   'appearance.effortGlow',
   'appearance.effortTranslated',
+  'appearance.modelLine',
   'appearance.textSize',
   'appearance.codeSize',
   'appearance.codeLigatures',
   'appearance.conversationWidth',
   'appearance.codeBlockWrap',
   'appearance.codeBlockExpand',
+  'appearance.newSessionGlow',
   'appearance.reduceMotion',
   'appearance.zoom',
   'appearance.alwaysOnTop',
@@ -215,6 +223,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.sound',
   'notifications.soundTiming',
   'notifications.sounds',
+  'notifications.toastDuration',
   'notifications.badge',
   'notifications.island',
   'terminal.fontSize',
@@ -225,6 +234,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'git.autoFixMaxFailures',
   'browser.defaultEngine',
   'browser.isolateTabs',
+  'browser.autoCloseTabs',
   'browser.idleDetach',
   'workflow.enabled',
   'workflow.maxWorkingSteps',
@@ -232,13 +242,18 @@ export const PORTABLE_SETTINGS_KEYS = [
   'workflow.customModels',
   'workflow.customModelTiers',
   'startModes',
+  'atLimit',
   'idleSessions',
   'idleSessions.compact',
+  'idleSessions.compactMinPercent',
+  'idleSessions.compactLeadMinutes',
+  'idleSessions.compactShortCache',
   'startedSessions',
   'bots',
   'usage.sidebar',
   'usage.limits',
   'usage.tokenUnit',
+  'usage.turnDisplay',
   'usage.indicators',
   'usage.indicators.cacheHit',
   'updates.automatic',
@@ -860,6 +875,8 @@ export interface LocalSyncInput {
   unavailableScopes?: readonly SyncUnavailableScope[]
   /** 本地主题目录中存在文件但解析/读取失败的主题 ID 列表（阻止下次同步误推删除墓碑）。 */
   failedThemeIds?: readonly string[]
+  /** Local collection items that failed to read with non-ENOENT errors (shielded from deletion tombstones). */
+  failedItems?: readonly FailedSyncItem[]
   /** 以下红线数据即使意外传入也必须被彻底忽略。 */
   memory?: unknown
   conversations?: unknown
@@ -916,6 +933,8 @@ export interface ExportedSyncItems {
   unavailableScopes?: SyncUnavailableScope[]
   /** 仅当本地存在加载失败的主题文件时附带，用于跳过对应主题的删除墓碑判定。 */
   failedThemeIds?: string[]
+  /** Local collection items that failed to read with non-ENOENT errors (shielded from deletion tombstones). */
+  failedItems?: FailedSyncItem[]
   /** Items on disk that cannot be exported (secret-like content or size) so sync never tombstones remote copies. */
   skippedSensitiveItems?: SkippedSensitiveSyncItem[]
   /** The memories that are gone because they were deleted. */
@@ -962,6 +981,7 @@ const AGENT_KEYED_SETTINGS: ReadonlyMap<string, (itemKey: string) => string> = n
   (itemKey: string) => string
 >([
   ['startModes', (itemKey) => itemKey],
+  ['atLimit', (itemKey) => itemKey],
   ['workflow.customModels', (itemKey) => itemKey],
   ['workflow.customModelTiers', agentOfModelKey],
 ])
@@ -1060,7 +1080,10 @@ export function extractPortableSettings(
 
     const agentOf = AGENT_KEYED_SETTINGS.get(key)
     if (agentOf) {
-      if (isRecord(raw)) out[key] = cloneJson(agentItems(raw, agentOf, true))
+      if (isRecord(raw)) {
+        out[key] =
+          key === 'atLimit' ? portableAtLimit(raw) : cloneJson(agentItems(raw, agentOf, true))
+      }
       continue
     }
 
@@ -1070,7 +1093,8 @@ export function extractPortableSettings(
       continue
     }
 
-    out[key] = cloneJson(withoutSplitParts(key, raw))
+    const value = withoutSplitParts(key, raw)
+    if (value !== undefined) out[key] = cloneJson(value)
   }
 
   return out
@@ -1099,6 +1123,10 @@ export function applyPortableSettings<T extends Record<string, unknown>>(
     const agentOf = AGENT_KEYED_SETTINGS.get(key)
     if (agentOf && isRecord(value)) {
       const current = getNestedValue(next, key)
+      if (key === 'atLimit') {
+        setNestedValue(next, key, withPortableAtLimit(isRecord(current) ? current : {}, value))
+        continue
+      }
       setNestedValue(next, key, {
         ...agentItems(value, agentOf, true),
         ...(isRecord(current) ? agentItems(current, agentOf, false) : {}),
@@ -2700,6 +2728,7 @@ export function exportPortableWorkspace(
     input.failedThemeIds && input.failedThemeIds.length > 0
       ? [...new Set(input.failedThemeIds.filter((id) => THEME_ID.test(id)))]
       : undefined
+  const failedItems = dedupeFailedSyncItems(input.failedItems)
 
   const bundle: ExportedSyncItems = {
     settings,
@@ -2718,6 +2747,7 @@ export function exportPortableWorkspace(
     warnings,
     ...(unavailableScopes ? { unavailableScopes } : {}),
     ...(failedThemeIds && failedThemeIds.length > 0 ? { failedThemeIds } : {}),
+    ...(failedItems ? { failedItems } : {}),
     ...(skippedSensitiveItems.length > 0 ? { skippedSensitiveItems } : {}),
     ...(input.deletedMemories ? { deletedMemories: input.deletedMemories } : {}),
   }

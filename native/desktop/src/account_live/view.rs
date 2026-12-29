@@ -434,16 +434,7 @@ impl Workbench {
     fn account_profile(&self, mut panel: Div, profile: &Profile, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let state = self.settings.row_state();
-        if let Some(plan) = profile.plan.as_deref() {
-            panel = panel.child(setting_row(
-                t,
-                "plan",
-                state,
-                false,
-                t.setting("account.plan.name"),
-                Some(t.setting("account.plan.description")),
-                status_pill(t, PillTone::Neutral, plan),
-            ));
+        if profile.plan.is_some() {
             if let Some(used) = profile.devices {
                 let limit = profile.max_devices;
                 let text = t

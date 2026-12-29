@@ -251,7 +251,7 @@ impl Workbench {
         let next = next_prevent_sleep(current);
         if self.live_hosts.incoming.snapshot.is_none() {
             self.close_tray_panel(cx);
-            self.open_host_settings(window, cx);
+            self.open_remote_access_settings(window, cx);
             return;
         }
         self.configure_hosting("preventSleep", json!(next), None, cx);

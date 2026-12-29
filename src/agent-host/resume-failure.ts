@@ -4,6 +4,7 @@
 
 import { harnessOf, type AgentId, type HarnessId } from '@shared/agents'
 import { classifyTurnError } from '@shared/plan-limits'
+import { isAgySessionLoadFallbackError } from './acp/agy-session-load-fallback'
 import { AgentRequestError } from './connection'
 import { HostError } from './errors'
 import { t } from './i18n'
@@ -20,7 +21,7 @@ export type ResumeFailure = 'missing' | 'temporary' | 'unclear'
 const RESOURCE_NOT_FOUND = -32002
 
 const TEMPORARY =
-  /\btime(?:d[ -]?)?[ -]?out\b|\bnetwork\b|\bfetch failed\b|\boffline\b|\bE(?:CONN\w+|TIMEDOUT|NOTFOUND|AI_AGAIN|HOSTUNREACH|NETUNREACH|PIPE|BUSY|MFILE)\b|\brate[ -]?limit|\btoo many requests\b|\bquota\b|\b(?:usage|session|spending) limit\b|\boverloaded\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:log|sign)(?:ged)?[ -]?in\b|\btoken (?:has )?expired\b|\bspawn\b.*\bE[A-Z]+\b/i
+  /\btime(?:d[ -]?)?[ -]?out\b|\bnetwork\b|\bfetch failed\b|\boffline\b|\bE(?:CONN\w+|TIMEDOUT|NOTFOUND|AI_AGAIN|HOSTUNREACH|NETUNREACH|PIPE|BUSY|MFILE)\b|\brate[ -]?limit|\btoo many requests\b|\bquota\b|\b(?:usage|session|spending) limit\b|\boverloaded\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:log|sign)(?:ged)?[ -]?in\b|\btoken (?:has )?expired\b|\bspawn\b.*\bE[A-Z]+\b|\bis closing;\s*retry\b/i
 
 // The session's own id reads `<id>` in both, so another word before "not found" does not match.
 const SESSION_NOT_FOUND =
@@ -72,6 +73,9 @@ export function resumeFailure(agentId: AgentId, sessionId: string, error: unknow
   if (error instanceof HostError) return 'temporary'
   const request = error instanceof AgentRequestError ? error : null
   if (request && request.kind !== 'agent_error') return 'temporary'
+  if (harnessOf(agentId) === 'antigravity' && isAgySessionLoadFallbackError(error)) {
+    return 'unclear'
+  }
   const message = error instanceof Error ? error.message : String(error)
   const text = sessionId === '' ? message : message.replaceAll(sessionId, '<id>')
   const data = request?.data
@@ -102,6 +106,7 @@ const OTHER_NOT_FOUND = /\bresource not found\s*:\s*(?!["'`(]*<id>)\S/i
  */
 export function sessionGone(agentId: AgentId, sessionId: string, error: unknown): boolean {
   if (!(error instanceof AgentRequestError)) return false
+  if (harnessOf(agentId) === 'antigravity' && isAgySessionLoadFallbackError(error)) return false
   const failure = resumeFailure(agentId, sessionId, error)
   if (failure === 'temporary') return false
   const text = sessionId === '' ? error.message : error.message.replaceAll(sessionId, '<id>')

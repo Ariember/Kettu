@@ -18,6 +18,28 @@ export type {
   NativeExportWriteKernel,
 } from './native-export-write'
 
+export interface ExportFileHandle {
+  write(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): Promise<{ bytesWritten: number }>
+  chmod(mode: number): Promise<void>
+  sync(): Promise<void>
+  close(): Promise<void>
+}
+
+export interface ExportReadHandle {
+  read(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): Promise<{ bytesRead: number }>
+  close(): Promise<void>
+}
+
 export interface ExportWriteOptions {
   /** Optional cancellation signal. Aborting closes handles and removes the staged temporary file. */
   signal?: AbortSignal

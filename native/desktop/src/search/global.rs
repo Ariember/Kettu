@@ -16,7 +16,7 @@ use crate::{
     Page, Pane, Workbench,
     catalog::{MarketKindFilter, MarketSpace, MarketSubView, WorkflowEntryOrigin},
     session::{ExampleArtifact, Session},
-    settings::{SectionId, SidebarPage},
+    settings::{ALL_SECTIONS as ALL_SETTINGS_SECTIONS, SectionId, SidebarPage},
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, motion, row, test_target},
     worktrees_live::icons::ProjectIcon,
@@ -33,33 +33,6 @@ const RECENT_LIMIT: usize = 6;
 const ALL_GROUP_LIMIT: usize = 3;
 const SCOPE_EMPTY_LIMIT: usize = 20;
 const SCOPE_QUERY_LIMIT: usize = 50;
-
-const ALL_SETTINGS_SECTIONS: &[SectionId] = &[
-    SectionId::General,
-    SectionId::Appearance,
-    SectionId::Layout,
-    SectionId::Conversation,
-    SectionId::Notifications,
-    SectionId::Shortcuts,
-    SectionId::Browser,
-    SectionId::Account,
-    SectionId::Hosts,
-    SectionId::Agents,
-    SectionId::Roles,
-    SectionId::Harnesses,
-    SectionId::Providers,
-    SectionId::Memory,
-    SectionId::Workflows,
-    SectionId::Devtools,
-    SectionId::Artifacts,
-    SectionId::Remote,
-    SectionId::SshServers,
-    SectionId::Permissions,
-    SectionId::Storage,
-    SectionId::Advanced,
-    SectionId::Updates,
-    SectionId::About,
-];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum GlobalScope {
@@ -875,6 +848,7 @@ fn section_description(sec: SectionId, t: Theme) -> &'static str {
         SectionId::Providers => t.setting("pages.providers"),
         SectionId::Memory => t.setting("pages.memory"),
         SectionId::Workflows => t.setting("pages.workflows"),
+        SectionId::Bots => t.setting("pages.bots"),
         SectionId::Devtools => t.setting("pages.devtools"),
         SectionId::Artifacts => t.setting("pages.artifactsSection"),
         SectionId::Remote => t.setting("pages.remote"),
@@ -903,7 +877,8 @@ fn section_keywords(sec: SectionId) -> &'static str {
         SectionId::Harnesses => "harnesses sdk acp cli 驱动器",
         SectionId::Providers => "model providers api key endpoint 模型 服务商 密钥",
         SectionId::Memory => "memory facts context 记忆 上下文",
-        SectionId::Workflows => "workflows steps yaml bots automation 工作流 流程 机器人 自动化",
+        SectionId::Workflows => "workflows steps yaml automation 工作流 流程 自动化",
+        SectionId::Bots => "bots handoff concurrent channels 机器人 交接 并发 渠道",
         SectionId::Devtools => "developer tools git terminal 开发工具 终端",
         SectionId::Artifacts => "artifacts preview slides canvas 产物 作品 预览",
         SectionId::Remote => "remote control access devices qr relay 远程控制 远程访问 设备 中继",

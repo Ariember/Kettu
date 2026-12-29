@@ -41,6 +41,10 @@ impl Permission {
             Self::ProjectFiles => s.artifacts_mirror_workspace = value,
         }
     }
+    fn requires_confirmation(self, value: bool) -> bool {
+        value && matches!(self, Self::RemoteAutomation | Self::Passwords)
+    }
+
     fn field(self) -> &'static str {
         match self {
             Self::Computer => "enabled",
@@ -75,6 +79,7 @@ impl Permission {
 
 #[derive(Deserialize)]
 pub(crate) struct Application {
+    pub(crate) item: Option<String>,
     pub(crate) id: String,
     pub(crate) name: String,
 }
@@ -169,6 +174,8 @@ pub(crate) struct Permissions {
     document_project_files: bool,
     artifacts_builtin_mcp: bool,
     pub(crate) allowed_apps: Vec<Application>,
+    #[serde(default)]
+    pub(crate) blocked_apps: Vec<Application>,
 }
 
 impl Permissions {
@@ -478,10 +485,13 @@ impl Workbench {
         if self.is_remote_workspace() || self.live_settings.preferences.permissions.is_none() {
             return;
         }
-        self.request_permission_change(json!({
-            "action":"setDesktopPermission","field":permission.field(),"value":value,
-            "confirmed":matches!(permission,Permission::RemoteAutomation|Permission::Passwords) && value
-        }),cx);
+        self.request_permission_change(
+            json!({
+                "action":"setDesktopPermission","field":permission.field(),"value":value,
+                "confirmed":permission.requires_confirmation(value)
+            }),
+            cx,
+        );
     }
 
     pub(crate) fn toggle_permission(
@@ -491,36 +501,28 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let value = !permission.read(&self.settings);
-        if value
-            && matches!(
-                permission,
-                Permission::RemoteAutomation | Permission::Passwords
-            )
-        {
+        if permission.requires_confirmation(value) {
             let t = self.theme;
             let (title, desc) = permission.labels();
-            let result = window.prompt(
-                PromptLevel::Warning,
+            let epoch = self.settings.scroll_epoch;
+            self.settings.request_confirmation(
                 t.setting(title),
-                Some(t.setting(desc)),
-                &[
-                    PromptButton::cancel(t.tr("Cancel", "取消")),
-                    PromptButton::new(t.tr("Allow", "允许")),
-                ],
+                t.setting(desc),
+                t.tr("Allow", "允许"),
+                window,
                 cx,
+                move |this, _, cx| {
+                    if this.overlay == Some(Overlay::Settings)
+                        && this.settings.section == SectionId::Permissions
+                        && this.settings.scroll_epoch == epoch
+                        && this.settings.host_scope.is_none()
+                        && !this.is_remote_workspace()
+                        && !permission.read(&this.settings)
+                    {
+                        this.commit_permission_change(permission, true, cx);
+                    }
+                },
             );
-            cx.spawn(async move |this, cx| {
-                if matches!(result.await, Ok(1)) {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.overlay == Some(Overlay::Settings)
-                            && this.settings.section == SectionId::Permissions
-                        {
-                            this.commit_permission_change(permission, true, cx);
-                        }
-                    });
-                }
-            })
-            .detach();
         } else {
             self.commit_permission_change(permission, value, cx);
         }
@@ -871,6 +873,15 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enabling_passwords_and_remote_automation_requires_an_explicit_grant() {
+        for permission in [Permission::Passwords, Permission::RemoteAutomation] {
+            assert!(permission.requires_confirmation(true));
+            assert!(!permission.requires_confirmation(false));
+        }
+        assert!(!Permission::Pause.requires_confirmation(true));
+    }
+
     #[test]
     fn stop_keys_require_two_modifiers_and_keep_platform_keys() {
         let mut stroke = Keystroke {

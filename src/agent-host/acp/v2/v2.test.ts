@@ -5479,6 +5479,112 @@ describe('DualAcpConnection protocol negotiation', () => {
     },
   )
 
+  it('strips <USER_SETTINGS_CHANGE> in ACP v2, warns once when empty or > 4 KB, and avoids double-counting full snapshots (#11690)', async () => {
+    const settingsBlock = [
+      '<USER_SETTINGS_CHANGE>',
+      'The user changed setting `Model Selection` from None to Gemini.',
+      '</USER_SETTINGS_CHANGE>',
+    ].join('\n')
+    const mediumFlood = `${settingsBlock}\n`.repeat(25) // ~2.8 KB (< 4 KB; double-counting would exceed 4 KB)
+    const bigFlood = `${settingsBlock}\n`.repeat(60) // > 4 KB
+    expect(Buffer.byteLength(mediumFlood, 'utf8')).toBeGreaterThan(2_100)
+    expect(Buffer.byteLength(mediumFlood, 'utf8')).toBeLessThan(4_096)
+    expect(Buffer.byteLength(bigFlood, 'utf8')).toBeGreaterThan(4_096)
+
+    let promptCalls = 0
+    const app = v2Agent({ name: 'ACP v2 Test Agent' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-11690' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        promptCalls += 1
+        const call = promptCalls
+        setTimeout(() => {
+          void (async () => {
+            if (call === 1) {
+              // Stream ~2.8 KB then send a full agent_message snapshot for the SAME messageId.
+              const payload = `Reply 1.\n${mediumFlood}`
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-same',
+                  content: { type: 'text', text: payload },
+                },
+              })
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message',
+                  messageId: 'm-same',
+                  content: [{ type: 'text', text: payload }],
+                },
+              })
+            } else if (call === 2) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-empty',
+                  content: { type: 'text', text: `${settingsBlock}\n` },
+                },
+              })
+            } else {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-big',
+                  content: { type: 'text', text: `Reply 3.\n${bigFlood}` },
+                },
+              })
+            }
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: `u-${call}` }
+      })
+
+    const state = makeTarget()
+    const { hooks } = makeHooks({ agentId: 'antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo')
+      conn.register(sessionId, state.target)
+
+      const warnings = () =>
+        state
+          .entries()
+          .filter(
+            (e): e is Extract<typeof e, { kind: 'notice' }> =>
+              e.kind === 'notice' && e.severity === 'warning',
+          )
+
+      // Turn 1: ~2.8 KB streamed + replaced by same-messageId snapshot stays quiet (not double-counted).
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+      expect(warnings()).toHaveLength(0)
+
+      // Turn 2: stripping leaves nothing -> emits 1 warning notice.
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+      expect(warnings()).toHaveLength(1)
+      expect(warnings()[0]!.description).toContain('/compact')
+
+      // Turn 3: > 4 KB flood alongside reply -> emits 1 warning notice.
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 3' }])
+      expect(warnings()).toHaveLength(2)
+      expect(warnings()[1]!.description).toContain('/compact')
+    } finally {
+      conn.close()
+    }
+  })
+
   it('preserves full PowerShell hook failure command, exit code, and stderr from rawOutput when ACP v2 omits content (#7029)', () => {
     const state = makeTarget()
     const fullCommand =
@@ -5685,6 +5791,232 @@ describe('DualAcpConnection protocol negotiation', () => {
         { server: 'my_docs', tool: 'list_pages', rawInput: { page: 1 } },
         { server: 'figma', tool: 'get_file', rawInput: { fileKey: 'abc' } },
       ])
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('forces clean session/resume with fresh mcpServers before next turn after an unexpected agy v2 server restart (#11321)', async () => {
+    const RESTART_TEXT =
+      '[Notice] All your subagents and background tasks have been stopped due to server restart.'
+    const kettuServer = {
+      type: 'http' as const,
+      name: 'kettu',
+      url: 'http://127.0.0.1:43125/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer kettu-v2-token' }],
+    }
+    const resumeCalls: Array<{ sessionId: string; mcpServers: unknown; replayFrom: unknown }> = []
+    const events: string[] = []
+    let promptCount = 0
+
+    const app = v2Agent({ name: 'antigravity-v2-restart' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'antigravity', version: '2.0.0' },
+        capabilities: {
+          session: { mcp: { http: {} } },
+        },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({
+        sessionId: 'agy-v2-restart-1',
+      }))
+      .onRequest(v2Methods.agent.session.resume, (ctx) => {
+        events.push('resume')
+        resumeCalls.push({
+          sessionId: ctx.params.sessionId,
+          mcpServers: ctx.params.mcpServers,
+          replayFrom: ctx.params.replayFrom,
+        })
+        return {}
+      })
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        promptCount++
+        const turn = promptCount
+        events.push(`prompt-${turn}`)
+        setTimeout(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            if (turn === 1) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'session_message',
+                  messageId: 'v2-restart-1',
+                  content: [{ type: 'text', text: RESTART_TEXT }],
+                },
+              })
+            } else if (turn === 2) {
+              // Spurious notice from the cleanly re-attached server must not loop re-attach.
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'notice',
+                  severity: 'warning',
+                  title: RESTART_TEXT,
+                },
+              })
+            }
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: `u-${turn}` }
+      })
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+
+    const state = makeTarget()
+    const { hooks } = makeHooks({ agentId: 'antigravity', name: 'Google Antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo', { mcpServers: [kettuServer] })
+      conn.register(sessionId, state.target)
+
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+      expect(resumeCalls).toHaveLength(0)
+
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+      expect(resumeCalls).toHaveLength(1)
+      expect(resumeCalls[0]).toEqual({
+        sessionId: 'agy-v2-restart-1',
+        mcpServers: [
+          {
+            type: 'http',
+            name: 'kettu',
+            url: 'http://127.0.0.1:43125/mcp',
+            headers: [{ name: 'Authorization', value: 'Bearer kettu-v2-token' }],
+          },
+        ],
+        replayFrom: undefined,
+      })
+      expect(events).toEqual(['prompt-1', 'resume', 'prompt-2'])
+
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 3' }])
+      expect(resumeCalls).toHaveLength(1)
+      expect(events).toEqual(['prompt-1', 'resume', 'prompt-2', 'prompt-3'])
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('falls back to muted replayFrom start with fresh mcpServers during agy v2 restart re-attach (#11321)', async () => {
+    const RESTART_TEXT =
+      'All your subagents and background tasks have been stopped due to server restart.'
+    const kettuServer = {
+      type: 'http' as const,
+      name: 'kettu',
+      url: 'http://127.0.0.1:43126/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer kettu-v2-fallback' }],
+    }
+    const resumeCalls: Array<{ replayFrom: unknown; mcpServers: unknown }> = []
+    let promptCount = 0
+
+    const app = v2Agent({ name: 'antigravity-v2-restart-fallback' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'antigravity', version: '2.0.0' },
+        capabilities: {
+          session: { mcp: { http: {} } },
+        },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 'agy-v2-fallback-1' }))
+      .onRequest(v2Methods.agent.session.resume, async (ctx) => {
+        resumeCalls.push({
+          replayFrom: ctx.params.replayFrom,
+          mcpServers: ctx.params.mcpServers,
+        })
+        if (!ctx.params.replayFrom) {
+          throw new V2RequestError(
+            -32603,
+            `Failed to read session ${ctx.params.sessionId}; retry, or load it with session/load`,
+          )
+        }
+        await ctx.client.notify(v2Methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'replayed-1',
+            content: { type: 'text', text: 'Replayed history text' },
+          },
+        })
+        await ctx.client.notify(v2Methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: { sessionUpdate: 'replay_complete' },
+        })
+        return {}
+      })
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        promptCount++
+        const turn = promptCount
+        setTimeout(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            if (turn === 1) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'notice',
+                  severity: 'warning',
+                  title: RESTART_TEXT,
+                },
+              })
+            } else {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'fresh-2',
+                  content: { type: 'text', text: 'Fresh v2 reply' },
+                },
+              })
+            }
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: `u-${turn}` }
+      })
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+
+    const state = makeTarget()
+    const { hooks } = makeHooks({ agentId: 'antigravity', name: 'Google Antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo', { mcpServers: [kettuServer] })
+      conn.register(sessionId, state.target)
+
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+
+      expect(resumeCalls).toHaveLength(2)
+      expect(resumeCalls[1]).toEqual({
+        replayFrom: { type: 'start' },
+        mcpServers: [
+          {
+            type: 'http',
+            name: 'kettu',
+            url: 'http://127.0.0.1:43126/mcp',
+            headers: [{ name: 'Authorization', value: 'Bearer kettu-v2-fallback' }],
+          },
+        ],
+      })
+      expect(
+        state
+          .entries()
+          .filter((e) => e.kind === 'agent')
+          .map((e) => e.markdown),
+      ).toEqual(['Fresh v2 reply'])
     } finally {
       conn.close()
     }

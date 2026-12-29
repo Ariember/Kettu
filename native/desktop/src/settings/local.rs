@@ -65,6 +65,7 @@ enum LiveRoute {
     Remote,
     SshServers,
     Workflows,
+    Bots,
     Devtools,
     Advanced,
     Updates,
@@ -87,6 +88,7 @@ fn route_for(section: SectionId, subpage: Option<&SubPage>) -> LiveRoute {
         Remote => LiveRoute::Remote,
         SshServers => LiveRoute::SshServers,
         Workflows => LiveRoute::Workflows,
+        Bots => LiveRoute::Bots,
         Devtools => LiveRoute::Devtools,
         Advanced => LiveRoute::Advanced,
         Updates => LiveRoute::Updates,
@@ -121,6 +123,7 @@ pub(super) fn section(
         LiveRoute::Remote => Some(this.render_live_access_settings(window, cx)),
         LiveRoute::SshServers => Some(this.render_live_ssh_section(window, cx)),
         LiveRoute::Workflows => Some(super::workflows::render(this, window, cx)),
+        LiveRoute::Bots => Some(super::bots::render(this, window, cx)),
         LiveRoute::Devtools => Some(devtools::render(this, window, cx)),
         LiveRoute::Advanced => Some(system::advanced(this, window, cx)),
         LiveRoute::Updates => Some(system::updates(this, cx)),
@@ -164,6 +167,7 @@ mod tests {
         assert_eq!(route_for(Hosts, None), LiveRoute::Hosts);
         assert_eq!(route_for(SshServers, None), LiveRoute::SshServers);
         assert_eq!(route_for(Devtools, None), LiveRoute::Devtools);
+        assert_eq!(route_for(Bots, None), LiveRoute::Bots);
         assert_eq!(route_for(Advanced, None), LiveRoute::Advanced);
         assert_eq!(route_for(Updates, None), LiveRoute::Updates);
         assert_eq!(route_for(About, None), LiveRoute::About);

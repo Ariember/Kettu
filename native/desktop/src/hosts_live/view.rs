@@ -1004,12 +1004,13 @@ fn render_ssh_confirm_banner(
     narrow: bool,
     busy: bool,
     validated: &ValidatedSsh,
+    targets: String,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let title = if t.zh {
-        format!("确认经 SSH 部署并添加：{}", validated.target)
+        format!("确认经 SSH 部署并添加：{}", targets)
     } else {
-        format!("Confirm SSH deployment for {}", validated.target)
+        format!("Confirm SSH deployment for {}", targets)
     };
     let port_note = validated.ssh_port.map(|p| {
         if t.zh {
@@ -1029,14 +1030,14 @@ fn render_ssh_confirm_banner(
     let detail = if t.zh {
         format!(
             "Kettu 将通过 SSH 登录 {}{}，并在未安装或版本过旧时自动安装或更新 Kettu 守护进程，然后建立加密连接。{}",
-            validated.target,
+            targets,
             port_note.as_deref().unwrap_or(""),
             key_note,
         )
     } else {
         format!(
             "Kettu will log in to {}{} over SSH and may install or update the Kettu daemon there before opening an encrypted channel.{key_note}",
-            validated.target,
+            targets,
             port_note.as_deref().unwrap_or(""),
         )
     };
@@ -1086,14 +1087,21 @@ fn render_remove_confirm_banner(
     narrow: bool,
     busy: bool,
     confirm: &PendingRemove,
+    uninstall: bool,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let title = if t.zh {
+    let title = if uninstall {
+        t.setting("hosts.page.uninstall.title")
+            .replace("{{name}}", &confirm.host_name)
+    } else if t.zh {
         format!("从这台电脑移除“{}”？", confirm.host_name)
     } else {
         format!("Remove “{}” from this computer?", confirm.host_name)
     };
-    let detail = if t.zh {
+    let detail = if uninstall {
+        t.setting("hosts.page.uninstall.body")
+            .replace("{{name}}", &confirm.host_name)
+    } else if t.zh {
         format!(
             "这台电脑将立即断开与 {} 的连接。{} 上的会话、项目和文件不受影响，如需再次使用需重新添加。",
             confirm.host_name, confirm.host_name
@@ -1123,7 +1131,11 @@ fn render_remove_confirm_banner(
             .child(danger_btn(
                 t,
                 "live-hosts-submit-remove",
-                t.tr("Remove", "确认移除"),
+                if uninstall {
+                    t.setting("hosts.page.uninstall.confirm")
+                } else {
+                    t.tr("Remove", "确认移除")
+                },
                 true,
                 cx,
                 |this, _, cx| this.confirm_remove_live_host(cx),
@@ -1146,16 +1158,17 @@ fn render_remove_confirm_banner(
 }
 
 fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
     let narrow = this.settings.narrow_page;
+    let t = this.theme;
     let busy = this.live_hosts.is_busy() || this.live_hosts.snapshot.is_none();
     let mode = this.live_hosts.add_mode;
     let form_error = this.live_hosts.form_error;
 
     let update = this.live_hosts.update_name();
     let wsl_supported = this.wsl_supported();
-    let wsl_active = update.is_none() && wsl_supported && this.live_hosts.wsl.tab_active;
-    let mut body = col().gap(px(12.)).when(update.is_none(), |el| {
+    let tabs = update.is_none() && this.live_hosts.ssh.editing.is_none();
+    let wsl_active = tabs && wsl_supported && this.live_hosts.wsl.tab_active;
+    let mut body = col().gap(px(12.)).when(tabs, |el| {
         el.child(render_mode_tabs(t, mode, wsl_supported, wsl_active, cx))
     });
 
@@ -1215,71 +1228,7 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 }
             }
             AddMode::Ssh => {
-                body = body.child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(17.))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(
-                        t.tr(
-                            "Connect to a Linux or Apple silicon Mac over your local SSH setup. Kettu never stores passwords or key contents, and asks before deploying its daemon.",
-                            "使用本机 SSH 配置连接 Linux 或 Apple 芯片 Mac。Kettu 不会保存密码或密钥内容，并在部署守护进程前要求你的明确确认。",
-                        )
-                        .to_owned(),
-                    )),
-            );
-                if let (Some(target_in), Some(port_in), Some(key_in)) = (
-                    &this.live_hosts.ssh_target_input,
-                    &this.live_hosts.ssh_port_input,
-                    &this.live_hosts.ssh_key_input,
-                ) {
-                    let target_bad = matches!(
-                        form_error,
-                        Some(
-                            super::FormError::MissingSshTarget | super::FormError::InvalidSshTarget
-                        )
-                    );
-                    let port_bad = form_error == Some(super::FormError::InvalidSshPort);
-                    let key_bad = form_error == Some(super::FormError::InvalidKeyFile);
-                    let target_field = field_block(
-                        t,
-                        t.tr("SSH address", "SSH 地址"),
-                        styled_input(t, target_in, true, target_bad),
-                    );
-                    let port_field = field_block(
-                        t,
-                        t.tr("Port (optional)", "端口（选填）"),
-                        styled_input(t, port_in, true, port_bad),
-                    );
-                    let top_row = if narrow {
-                        col().gap(px(10.)).child(target_field).child(port_field)
-                    } else {
-                        row()
-                            .gap(px(10.))
-                            .child(target_field.flex_1().min_w_0())
-                            .child(port_field.w(px(140.)).flex_shrink_0())
-                    };
-                    let key_field = field_block(
-                        t,
-                        t.tr("Key file path (optional)", "密钥文件路径（选填）"),
-                        styled_input(t, key_in, true, key_bad),
-                    );
-                    let actions = row().justify_end().gap(px(8.)).child(if busy {
-                        status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…"))
-                            .into_any_element()
-                    } else {
-                        primary_btn(
-                            t,
-                            "live-hosts-stage-ssh",
-                            t.tr("Review & deploy…", "核对并部署…"),
-                            Some("ComputerTerminal01Icon"),
-                            cx,
-                            |this, window, cx| this.stage_ssh_host_add(window, cx),
-                        )
-                        .into_any_element()
-                    });
-                    body = body.child(top_row).child(key_field).child(actions);
-                }
+                body = body.child(this.render_host_ssh_form(busy, cx));
             }
         }
     }
@@ -1613,10 +1562,19 @@ impl Workbench {
                     .text_color(t.c("danger"))
                     .child(t.setting("hosts.keyFailed")),
             );
+        } else if state.ssh.editing.is_some() {
+            body = body.child(render_add_card(self, cx));
         } else if let Some(pairing) = state.snapshot.as_ref().and_then(|s| s.pairing.as_ref()) {
             body = body.child(render_pairing_banner(self, t, narrow, busy, pairing, cx));
         } else if let Some(confirm) = &state.confirm_ssh {
-            body = body.child(render_ssh_confirm_banner(t, narrow, busy, confirm, cx));
+            body = body.child(render_ssh_confirm_banner(
+                t,
+                narrow,
+                busy,
+                confirm,
+                state.ssh.confirm_targets(&confirm.target),
+                cx,
+            ));
         } else if self.live.is_none() {
             body = body.child(div().p(px(16.)).child(t.tr(
                 "Connect to the local service to add a computer.",
@@ -1635,7 +1593,20 @@ impl Workbench {
             }))
             .child(icon("Cancel01Icon", 16., t.c("shell-muted")));
         let title = state.update_name().map_or_else(
-            || t.setting("hosts.add.title").to_owned(),
+            || {
+                state
+                    .ssh
+                    .editing
+                    .as_deref()
+                    .and_then(|id| state.snapshot.as_ref()?.host(id))
+                    .map_or_else(
+                        || t.setting("hosts.add.title").to_owned(),
+                        |host| {
+                            t.setting("hosts.page.ssh.changeTitle")
+                                .replace("{{name}}", &host.name)
+                        },
+                    )
+            },
             |name| {
                 t.setting("hosts.page.updateRelay.title")
                     .replace("{{name}}", name)
@@ -1816,7 +1787,20 @@ impl Workbench {
         if let Some(confirm) = confirm_remove.as_ref()
             && confirm.still_valid_for(&snapshot)
         {
-            section = section.child(render_remove_confirm_banner(t, narrow, busy, confirm, cx));
+            if let Some(host) = snapshot
+                .host(&confirm.host_id)
+                .filter(|h| h.is_ssh && !h.is_removed())
+            {
+                section = section.child(self.ssh_remove_options(host, cx));
+            }
+            section = section.child(render_remove_confirm_banner(
+                t,
+                narrow,
+                busy || self.live_hosts.ssh.checking_work(),
+                confirm,
+                self.live_hosts.ssh.uninstall,
+                cx,
+            ));
         }
 
         let mut list = controls::card(t, false).child(self.local_computer_row(cx));

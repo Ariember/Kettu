@@ -75,6 +75,12 @@ pub(crate) struct Submission {
     plugin_mentions: Vec<PluginMentionRef>,
     #[serde(skip_serializing_if = "Vec::is_empty", rename = "terminalRefs")]
     terminal_refs: Vec<TerminalMentionRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty", rename = "hostMentions")]
+    host_mentions: Vec<super::host_mentions::HostMention>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "quickReply")]
+    quick_reply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unarchive: Option<bool>,
     #[serde(skip)]
     draft: Option<Box<ReturnedDraft>>,
 }
@@ -93,6 +99,9 @@ impl Submission {
             attachments: Vec::new(),
             plugin_mentions: Vec::new(),
             terminal_refs: Vec::new(),
+            host_mentions: Vec::new(),
+            quick_reply: None,
+            unarchive: None,
             draft: None,
         }
     }
@@ -113,6 +122,9 @@ impl Submission {
             attachments,
             plugin_mentions: plugin_mentions.clone(),
             terminal_refs: Vec::new(),
+            host_mentions: Vec::new(),
+            quick_reply: None,
+            unarchive: None,
             reply_card: None,
             draft: Some(Box::new(ReturnedDraft {
                 text: raw,
@@ -121,6 +133,20 @@ impl Submission {
                 plugin_mentions,
             })),
         }
+    }
+
+    pub(super) fn with_host_mentions(
+        mut self,
+        mentions: Vec<super::host_mentions::HostMention>,
+    ) -> Self {
+        self.host_mentions = mentions;
+        self
+    }
+
+    pub(super) fn with_delivery(mut self, quick: bool, unarchive: bool) -> Self {
+        self.quick_reply = quick.then_some(true);
+        self.unarchive = unarchive.then_some(true);
+        self
     }
 
     pub(super) fn with_terminal_refs(mut self, terminal_refs: Vec<TerminalMentionRef>) -> Self {
@@ -239,6 +265,9 @@ impl Submission {
             attachments,
             plugin_mentions: Vec::new(),
             terminal_refs: Vec::new(),
+            host_mentions: Vec::new(),
+            quick_reply: None,
+            unarchive: None,
             reply_card: None,
             draft: ((live && !items.is_empty()) || !quotes.is_empty()).then(|| {
                 Box::new(ReturnedDraft {
@@ -1152,6 +1181,34 @@ mod tests {
         tile(AttachmentKind::Selected(
             Selection::from_bytes("note.txt".into(), b"abc".to_vec(), false).unwrap(),
         ))
+    }
+
+    #[test]
+    fn quick_reply_is_an_explicit_steer_request() {
+        let message = Submission::plain("Update?".into());
+        let wire = |quick| {
+            to_value(Request::Queue {
+                text: message.clone().with_delivery(quick, false),
+                now: true,
+                token: 7,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            wire(true),
+            json!({"op":"queue","text":"Update?","now":true,"token":7,"quickReply":true})
+        );
+        assert_eq!(
+            wire(false),
+            json!({"op":"queue","text":"Update?","now":true,"token":7})
+        );
+        assert_eq!(
+            to_value(Request::Prompt {
+                text: message.with_delivery(false, true),
+            })
+            .unwrap(),
+            json!({"op":"prompt","text":"Update?","unarchive":true})
+        );
     }
 
     #[test]

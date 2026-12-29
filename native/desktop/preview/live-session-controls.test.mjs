@@ -952,6 +952,8 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
         case 'sessions.dismissReference':
         case 'sessions.reportDrafts':
         case 'sessions.removeEmpty':
+        case 'sessions.planContinue':
+        case 'sessions.retry':
         case 'sessions.cancelContinue':
         case 'sessions.dismissNotice':
         case 'sessions.restart':
@@ -1081,6 +1083,33 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
     profile: '',
     port,
     sessionDirectory: directory,
+    session: (id) => (id === 1 ? 'saved' : 'other'),
+    limitContext: () => ({
+      loaded: true,
+      candidates: [
+        { id: 'codex', name: 'Codex', state: 'ready', startable: true, limits: [] },
+        {
+          id: 'claude-code',
+          name: 'Claude Code',
+          state: 'ready',
+          startable: true,
+          limits: [],
+          config: [
+            {
+              id: 'model',
+              category: 'model',
+              type: 'select',
+              value: 'sonnet',
+              choices: [{ value: 'sonnet', name: 'Sonnet' }],
+            },
+          ],
+        },
+      ],
+      settings: {
+        general: {},
+        atLimit: { codex: { mode: 'swap', to: [{ agent: 'claude-code', model: 'sonnet' }] } },
+      },
+    }),
     locale: () => 'en',
     project: (p) => {
       if (p !== projectPath) throw new Error('invalid_path')
@@ -1124,6 +1153,70 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
   assert.equal(read.state.pendingHooks[0].entryId, 'hook-1')
   assert.equal(read.state.notices[0].entryId, 'notice-1')
   assert.equal(read.state.references[0].label, 'acme/repo#42')
+
+  assert.equal(read.state.limitNotice, null)
+  const { provider, pendingProvider } = snapshotSession
+  snapshotSession.provider = null
+  snapshotSession.pendingProvider = null
+  const resetsAt = Date.now() + 100_000
+  const lastTurn = {
+    reason: 'limit',
+    endedAt: 42,
+    continuesAt: resetsAt,
+    continuesBy: 'claude-code',
+    limit: { window: 'five_hour', account: 'Work', label: 'Five hours', resetsAt },
+  }
+  const changeLimit = (turn) =>
+    service.receive({ type: 'session.summary', summary: { ...saved, lastTurn: turn } })
+  changeLimit(lastTurn)
+  const limitView = await run({ action: 'readControlState', handle: savedHandle })
+  const notice = limitView.state.limitNotice
+  assert.equal(notice.kind, 'stopped')
+  assert.equal(notice.next, 'Claude Code')
+  assert.equal(notice.continuesAt, resetsAt)
+  assert.equal(notice.canSwitch, true)
+  assert.equal(notice.backup.id, 'claude-code')
+  const action = {
+    action: 'limitAction',
+    handle: savedHandle,
+    at: 42,
+    agent: 'codex',
+    choice: 'cancel',
+  }
+  await expectErr({ ...action, at: 43 }, 'conflict')
+  await expectErr({ ...action, choice: 'backup', backup: 'invented' }, 'conflict')
+  await expectErr(
+    { ...action, choice: 'backup', backup: 'claude-code', options: {} },
+    'unexpected_field',
+  )
+  await expectErr(action, 'conflict', 2)
+  await run(action)
+  assert.deepEqual(calls.at(-1), ['sessions.cancelContinue', { sessionId: 'saved' }])
+  changeLimit({ ...lastTurn, continuesAt: null, continuePaused: { reason: 'cold_cache' } })
+  const paused = emitted.findLast(({ data }) => data.limitNotice)?.data.limitNotice
+  assert.equal(paused.coldCache, true)
+  assert.equal(paused.next, undefined)
+  await run({ ...action, choice: 'plan' })
+  assert.deepEqual(calls.at(-1), ['sessions.planContinue', { sessionId: 'saved' }])
+  await run({ ...action, choice: 'backup', backup: 'claude-code' })
+  assert.equal(calls.at(-1)[0], 'sessions.retry')
+  assert.equal(calls.at(-1)[1].switchAgent.agentId, 'claude-code')
+  assert.equal(calls.at(-1)[1].switchAgent.options.model, 'sonnet')
+  changeLimit({
+    ...lastTurn,
+    continuesAt: null,
+    limit: { ...lastTurn.limit, resetsAt: Date.now() - 1000 },
+  })
+  assert.equal(emitted.at(-1).data.limitNotice.resetPassed, true)
+  await run({ ...action, choice: 'retry' })
+  assert.deepEqual(calls.at(-1), ['sessions.retry', { sessionId: 'saved' }])
+  changeLimit({ reason: 'completed', endedAt: 43 })
+  assert.equal(emitted.at(-1).data.limitNotice, null)
+  await expectErr({ ...action, choice: 'retry' }, 'conflict')
+  snapshotSession.provider = provider
+  snapshotSession.pendingProvider = pendingProvider
+  changeLimit(saved.lastTurn)
+  await run({ action: 'readControlState', handle: savedHandle })
 
   const arch = await run({
     action: 'archiveCompletedSubsessions',

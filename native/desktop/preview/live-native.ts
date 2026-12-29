@@ -45,6 +45,7 @@ import {
   type RemoteDesktopPermissionKind,
   type RemoteDesktopSettings,
 } from '@shared/remote-desktop'
+import type { RemoteDesktopOwnClipboard } from '@shared/remote-desktop-clipboard'
 import type { UpdateStatus } from '@shared/updates'
 import { version as PACKAGE_VERSION } from '../../../package.json'
 import type { AgentHost } from '../../../src/agent-host/host'
@@ -218,6 +219,7 @@ export type NativeLogCode =
 export type NativeLogWriter = (level: LogLevel, source: 'sharing', code: NativeLogCode) => void
 
 export interface LiveNativeOptions {
+  clipboard?: RemoteDesktopOwnClipboard
   platform?: NodeJS.Platform
   arch?: string
   appVersion?: string
@@ -660,6 +662,7 @@ export class LiveNative {
   private pluginHostReady: Promise<void> | null = null
   private remoteDesktop: RemoteDesktopHostService | null = null
   private remoteDesktopDriver: NativePluginDriver | null = null
+  private unsubRemoteDesktop: (() => void) | null = null
   private unsubRunState: (() => void) | null = null
 
   private attachedRouter: RemoteServer['dataLaneRouter'] | null = null
@@ -722,7 +725,7 @@ export class LiveNative {
   constructor(
     private readonly profile: string,
     private readonly settings: Pick<LiveSettings, 'snapshot'> &
-      Partial<Pick<LiveSettings, 'applyExternalPatch' | 'locale'>>,
+      Partial<Pick<LiveSettings, 'applyExternalPatch' | 'locale' | 'onRemoteDesktopChange'>>,
     private readonly options: LiveNativeOptions = {},
   ) {
     // Pure in-memory initialization: strictly zero filesystem, network, or subprocess I/O.
@@ -765,7 +768,7 @@ export class LiveNative {
     const snap = this.settings.snapshot().remoteDesktop
     return {
       enabled: !this.closed && (this.sharingEnabled || this.phase === 'starting'),
-      shareClipboard: snap.shareClipboard,
+      shareClipboard: !this.closed && this.sharingEnabled && snap.shareClipboard,
       smartModifierMap: snap.smartModifierMap,
       autoLockOnDisconnect: snap.autoLockOnDisconnect,
       defaultQuality: snap.defaultQuality,
@@ -1123,6 +1126,7 @@ export class LiveNative {
       supported: this.supported,
       platform: this.platform,
       getSettings: () => this.remoteDesktopSettings(),
+      clipboard: this.options.clipboard,
       getComputerUseEnabled: () =>
         !this.closed && this.settings.snapshot().computerUse?.enabled === true,
       getAllowRemoteAgentAutomation: () =>
@@ -1144,6 +1148,10 @@ export class LiveNative {
         this.handleHelperRunState(runState)
       }) ?? null
     this.remoteDesktop = service
+    this.unsubRemoteDesktop =
+      this.settings.onRemoteDesktopChange?.(() => {
+        service.onSettingsChanged(this.remoteDesktopSettings())
+      }) ?? null
     this.remoteDesktopDriver = driver
     return service
   }
@@ -3544,6 +3552,8 @@ export class LiveNative {
 
   private async closeOnce(): Promise<void> {
     this.closed = true
+    this.unsubRemoteDesktop?.()
+    this.unsubRemoteDesktop = null
     this.operationGen++
     this.bridgeOperationGen++
     this.subscribers.clear()

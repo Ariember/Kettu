@@ -12,7 +12,7 @@ import type { PluginAsked } from '@shared/plugin-asked'
 import { PLUGIN_SYNC_LIMITS, syncBackendTrigger } from '@shared/plugin-sync'
 import { PLUGIN_CRYPTO_MAX_BYTES } from '@shared/plugins'
 import { loadEngine, type Engine } from './engine'
-import type { EnvironmentLimits } from './environment'
+import { PluginEnvironment, type EnvironmentLimits } from './environment'
 import {
   cryptoHmacSha256,
   cryptoSha256,
@@ -714,6 +714,24 @@ describe('crashes', () => {
     expect(await code(wake('old', HELPERS))).toBe('disabled')
     expect(state(manager, 'old')).toMatchObject({ state: 'disabled', reason: 'memory' })
   })
+
+  it('keeps crashes on deactivate, and drops entry and disabled flag when forgotten', async () => {
+    const { manager, wake } = setup()
+    for (let crash = 0; crash < 3; crash++) {
+      await wake('flaky', HELPERS)
+      expect(await code(manager.call('flaky', 'loop', [], 'call'))).toBe('crashed')
+    }
+    expect(state(manager, 'flaky')).toMatchObject({ state: 'disabled', crashes: 3 })
+
+    manager.deactivate('flaky')
+    expect(state(manager, 'flaky')).toMatchObject({ state: 'disabled', crashes: 3 })
+    expect(await code(wake('flaky', HELPERS))).toBe('disabled')
+
+    manager.deactivate('flaky', true)
+    expect(state(manager, 'flaky')).toBeUndefined()
+    await wake('flaky', HELPERS)
+    expect(await manager.call('flaky', 'ping', [7], 'call')).toEqual({ pong: 7 })
+  })
 })
 
 describe('botChannel.send QuickJS hook contract (#7500)', () => {
@@ -801,5 +819,385 @@ describe('botChannel.send QuickJS hook contract (#7500)', () => {
     )
     expect(errored.answers).toEqual([])
     expect(errored.errors).toEqual(['Error: upstream 502'])
+  })
+})
+
+describe('load failure backoff', () => {
+  it('backs off repeated load errors from 5s up to 60s without disabling, and clears on enable, deactivate, or script change', async () => {
+    let source = `throw new Error('boom at load')`
+    let reads = 0
+    let stamp: { mtimeMs: number; size: number } | null = { mtimeMs: 1000, size: 30 }
+    const clock = { now: 1_000_000 }
+    const logs: { pluginId: string; level: string; text: string }[] = []
+    const manager = new PluginManager({
+      engine,
+      functions: HOST_FUNCTIONS,
+      forward: async () => null,
+      readScript: async () => {
+        reads++
+        return source
+      },
+      statScript: async () => (stamp ? { ...stamp } : null),
+      log: (pluginId, level, text) => logs.push({ pluginId, level, text }),
+      now: () => clock.now,
+      limits: LIMITS,
+    })
+    const plugin: PluginScript = {
+      id: 'broken',
+      scriptPath: '/broken.js',
+      activation: ['event:test'],
+    }
+
+    // Failure 1 -> 5s backoff.
+    const firstErr = await manager.activate(plugin, 'event:test').catch((e: unknown) => e)
+    expect(firstErr).toBeInstanceOf(PluginRequestError)
+    expect((firstErr as PluginRequestError).code).toBe('failed')
+    expect((firstErr as PluginRequestError).message).toContain('boom at load')
+    expect(reads).toBe(1)
+    expect(state(manager, 'broken')).toMatchObject({ state: 'idle', crashes: 0, reason: null })
+
+    // Calls inside the 5s window reject immediately with the same error without re-reading.
+    clock.now += 4_999
+    const cachedErr = await manager.activate(plugin, 'event:test').catch((e: unknown) => e)
+    expect(cachedErr).toBeInstanceOf(PluginRequestError)
+    expect((cachedErr as PluginRequestError).code).toBe((firstErr as PluginRequestError).code)
+    expect((cachedErr as PluginRequestError).message).toBe((firstErr as PluginRequestError).message)
+    expect(reads).toBe(1)
+    expect(logs).toHaveLength(1)
+
+    // Advance 1ms to exit the 5s window, then verify doubling: 10s -> 20s -> 40s -> 60s -> 60s.
+    let expectedReads = 1
+    let currentWindow = 1
+    for (const nextWindow of [10_000, 20_000, 40_000, 60_000, 60_000]) {
+      clock.now += currentWindow
+      await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+      expectedReads++
+      expect(reads).toBe(expectedReads)
+      // Still blocked 1ms before the new window expires.
+      clock.now += nextWindow - 1
+      await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+      expect(reads).toBe(expectedReads)
+      // Never auto-disabled by load errors.
+      expect(state(manager, 'broken')).toMatchObject({ state: 'idle', crashes: 0, reason: null })
+      currentWindow = 1
+    }
+
+    // Script file mtime change clears backoff immediately.
+    stamp = { mtimeMs: 2000, size: 30 }
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+    // Backoff restarted at 5s (not 60s) because the script file changed.
+    clock.now += 4_999
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expect(reads).toBe(expectedReads)
+    clock.now += 1
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+
+    // Script file size change clears backoff immediately even with identical mtime.
+    stamp = { mtimeMs: 2000, size: 35 }
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+
+    // enable() clears backoff immediately.
+    manager.enable('broken')
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+
+    // deactivate(id, true) (plugin update/reinstall) clears backoff immediately and loads fixed script.
+    source = `exports.ok = () => 'fixed'`
+    manager.deactivate('broken', true)
+    await manager.activate(plugin, 'event:test')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+    expect(await manager.call('broken', 'ok', [], 'call')).toBe('fixed')
+  })
+
+  it('backs off unreadable and oversized scripts and clears as soon as the file appears or changes', async () => {
+    let missing = true
+    let reads = 0
+    const clock = { now: 2_000_000 }
+    const manager = new PluginManager({
+      engine,
+      functions: HOST_FUNCTIONS,
+      forward: async () => null,
+      readScript: async () => {
+        reads++
+        if (missing) throw new Error('ENOENT')
+        return 'x'.repeat(9 * 1024 * 1024)
+      },
+      statScript: async () => (missing ? null : { mtimeMs: 5000, size: 9 * 1024 * 1024 }),
+      log: () => {},
+      now: () => clock.now,
+      limits: LIMITS,
+    })
+    const plugin: PluginScript = {
+      id: 'missing',
+      scriptPath: '/missing.js',
+      activation: ['event:test'],
+    }
+
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('failed')
+    expect(reads).toBe(1)
+    // Still missing inside 5s backoff: rejected without re-reading.
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('failed')
+    expect(reads).toBe(1)
+
+    // File appears on disk: stamp changes from null -> non-null, clearing backoff immediately.
+    missing = false
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('too_large')
+    expect(reads).toBe(2)
+    // Oversized script also backs off without re-reading while unchanged.
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('too_large')
+    expect(reads).toBe(2)
+    expect(state(manager, 'missing')).toMatchObject({ state: 'idle', crashes: 0, reason: null })
+  })
+
+  it('keeps deadline crash counting at load unchanged', async () => {
+    const { manager, wake, clock } = setup()
+    for (let crash = 1; crash <= 3; crash++) {
+      expect(await code(wake('spin-load', `for (;;) {}`))).toBe('crashed')
+      clock.now += 100
+      expect(state(manager, 'spin-load')?.crashes).toBe(crash)
+    }
+    expect(state(manager, 'spin-load')).toMatchObject({
+      state: 'disabled',
+      crashes: 3,
+      reason: 'deadline',
+    })
+  })
+})
+
+describe('QuickJS handle disposal and reload teardown (#12712)', () => {
+  const disposeWarnings = (logs: { level: string; text: string }[]) =>
+    logs.filter((entry) => entry.text.includes('Could not release the engine cleanly'))
+
+  it('unconditionally disposes jobs.error when a prior sync or job error already set failed', async () => {
+    const { manager, wake, logs } = setup()
+    const badPromise = `
+      class BadPromise extends Promise {
+        constructor(executor) {
+          super((res, rej) => executor(res, () => { throw new Error('reject-capability-threw') }))
+        }
+      }
+    `
+    await expect(
+      wake(
+        'sync-and-job',
+        `${badPromise}
+         BadPromise.resolve(1).then(() => { throw new Error('reaction-1') })
+         throw new Error('sync-load-error')`,
+      ),
+    ).rejects.toThrow('sync-load-error')
+
+    await expect(
+      wake(
+        'two-failed-jobs',
+        `${badPromise}
+         BadPromise.resolve(1).then(() => { throw new Error('reaction-1') })
+         BadPromise.resolve(2).then(() => { throw new Error('reaction-2') })`,
+      ),
+    ).rejects.toThrow('reject-capability-threw')
+
+    await wake(
+      'runtime-jobs',
+      `${badPromise}
+       exports.run = () => {
+         BadPromise.resolve(1).then(() => { throw new Error('reaction-1') })
+         BadPromise.resolve(2).then(() => { throw new Error('reaction-2') })
+         throw new Error('sync-call-error')
+       }
+       exports.throwPromise = () => { throw Promise.resolve('thrown-promise') }`,
+    )
+    expect(await code(manager.call('runtime-jobs', 'run', [], 'call'))).toBe('failed')
+    expect(await code(manager.call('runtime-jobs', 'throwPromise', [], 'call'))).toBe('failed')
+    expect(state(manager, 'runtime-jobs')).toMatchObject({ state: 'active', crashes: 0 })
+
+    manager.deactivate('runtime-jobs', true)
+    expect(disposeWarnings(logs)).toEqual([])
+  })
+
+  it('disposes already-allocated argument handles when dispatch fails mid-allocation', async () => {
+    const logs: { level: string; text: string }[] = []
+    const crashes: string[] = []
+    let failOnStringCall = false
+    let stringCalls = 0
+    const wrappedEngine: Engine = {
+      async instantiate() {
+        const mod = await engine.instantiate()
+        return {
+          ...mod,
+          newRuntime: () => {
+            const rt = mod.newRuntime()
+            const origNewContext = rt.newContext.bind(rt)
+            rt.newContext = ((...ctxArgs: Parameters<typeof rt.newContext>) => {
+              const vm = origNewContext(...ctxArgs)
+              const origNewString = vm.newString.bind(vm)
+              vm.newString = (str: string) => {
+                if (failOnStringCall) {
+                  stringCalls++
+                  if (stringCalls === 2) throw new Error('simulated OOM during arg allocation')
+                }
+                return origNewString(str)
+              }
+              return vm
+            }) as typeof rt.newContext
+            return rt
+          },
+        } as typeof mod
+      },
+    }
+
+    const env = await PluginEnvironment.create(
+      {
+        engine: wrappedEngine,
+        callHost: () => null,
+        log: (level, text) => logs.push({ level, text }),
+        onCrash: (reason) => crashes.push(reason),
+        limits: LIMITS,
+      },
+      `exports.ping = (v) => v`,
+    )
+
+    failOnStringCall = true
+    await expect(env.call('ping', ['hello'], 'call')).rejects.toThrow()
+    expect(crashes).toEqual(['memory'])
+    expect(disposeWarnings(logs)).toEqual([])
+  })
+
+  it('disposes bootstrap handles, context, and runtime cleanly when create() fails', async () => {
+    const logs: { level: string; text: string }[] = []
+    const tracked: { alive: boolean }[] = []
+
+    const failingEngine = (failAt: 'setProp' | 'evalError' | 'callFunction'): Engine => ({
+      async instantiate() {
+        const mod = await engine.instantiate()
+        return {
+          ...mod,
+          newRuntime: () => {
+            const rt = mod.newRuntime()
+            tracked.push(rt)
+            const origNewContext = rt.newContext.bind(rt)
+            rt.newContext = ((...ctxArgs: Parameters<typeof rt.newContext>) => {
+              const vm = origNewContext(...ctxArgs)
+              tracked.push(vm)
+              const origNewObject = vm.newObject.bind(vm)
+              vm.newObject = ((...args: Parameters<typeof vm.newObject>) => {
+                const obj = origNewObject(...args)
+                tracked.push(obj)
+                return obj
+              }) as typeof vm.newObject
+              if (failAt === 'setProp') {
+                const origSetProp = vm.setProp.bind(vm)
+                let sets = 0
+                vm.setProp = ((...args: Parameters<typeof vm.setProp>) => {
+                  if (++sets === 2) throw new Error('simulated setProp failure')
+                  return origSetProp(...args)
+                }) as typeof vm.setProp
+              } else if (failAt === 'evalError') {
+                const origEvalCode = vm.evalCode.bind(vm)
+                vm.evalCode = (() =>
+                  origEvalCode(
+                    'throw new Error("simulated bootstrap eval failure")',
+                  )) as typeof vm.evalCode
+              } else {
+                vm.callFunction = (() => {
+                  throw new Error('simulated bootstrap call failure')
+                }) as typeof vm.callFunction
+              }
+              return vm
+            }) as typeof rt.newContext
+            return rt
+          },
+        } as typeof mod
+      },
+    })
+
+    for (const failAt of ['setProp', 'evalError', 'callFunction'] as const) {
+      let caught: unknown = null
+      try {
+        const created = await PluginEnvironment.create(
+          {
+            engine: failingEngine(failAt),
+            callHost: () => null,
+            log: (level, text) => logs.push({ level, text }),
+            onCrash: () => {},
+            limits: LIMITS,
+          },
+          `exports.ok = () => 1`,
+        )
+        created.dispose()
+      } catch (error) {
+        caught = error
+      }
+      expect(caught, failAt).toBeInstanceOf(Error)
+    }
+
+    expect(tracked.length).toBeGreaterThanOrEqual(9)
+    expect(tracked.every((part) => !part.alive)).toBe(true)
+    expect(disposeWarnings(logs)).toEqual([])
+  })
+
+  it('tears down QuickJS runtimes cleanly across repeated plugins.reload cycles', async () => {
+    const logs: { pluginId: string; level: string; text: string }[] = []
+    let releaseHostCall: (() => void) | null = null
+    const manager = new PluginManager({
+      engine,
+      functions: HOST_FUNCTIONS,
+      forward: async (_pluginId, name, args) => {
+        if (name === 'slow.wait') {
+          await new Promise<void>((resolve) => {
+            releaseHostCall = resolve
+          })
+          return 'late'
+        }
+        return args[0] ?? null
+      },
+      readScript: async () => `
+        const state = []
+        kettu.on('tick', (p) => { state.push(p) })
+        kettu.on('boom', () => { throw new Error('listener-fail') })
+        kettu.on('before', async (p) => ({ seen: p, count: state.length }))
+        exports.work = async () => {
+          setTimeout(() => { state.push('timer') }, 5000)
+          const v = await kettu.call('echo', 'ok')
+          return { v, count: state.length }
+        }
+        exports.hangHost = () => kettu.call('slow.wait')
+        exports.fail = () => { throw new Error('call-fail') }
+      `,
+      log: (pluginId, level, text) => logs.push({ pluginId, level, text }),
+      limits: LIMITS,
+    })
+    const plugin: PluginScript = {
+      id: 'tier2-dev',
+      scriptPath: '/tier2-dev.js',
+      activation: ['event:test'],
+    }
+
+    for (let round = 0; round < 3; round++) {
+      releaseHostCall = null
+      await manager.activate(plugin, 'event:test')
+      manager.event('tier2-dev', 'tick', round)
+      manager.event('tier2-dev', 'boom', round)
+      expect(await manager.call('tier2-dev', 'work', [], 'call')).toEqual({ v: 'ok', count: 1 })
+      expect(await manager.hook('tier2-dev', 'before', round, 'before-send')).toEqual({
+        answers: [{ seen: round, count: 1 }],
+        errors: [],
+      })
+      expect(await code(manager.call('tier2-dev', 'fail', [], 'call'))).toBe('failed')
+      const pending = manager.call('tier2-dev', 'hangHost', [], 'call')
+      await vi.waitFor(() => expect(releaseHostCall).not.toBeNull())
+      // Mirrors plugins.reload: deactivate old sandbox while timers and host calls are in flight.
+      manager.deactivate('tier2-dev', true)
+      expect(await code(pending)).toBe('crashed')
+      releaseHostCall!()
+    }
+
+    expect(disposeWarnings(logs)).toEqual([])
   })
 })

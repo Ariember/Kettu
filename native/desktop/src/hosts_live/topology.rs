@@ -470,7 +470,9 @@ impl Workbench {
         let Some(host) = snapshot.host(&host_id) else {
             return;
         };
-        if !host.online || self.live_hosts.is_busy() {
+        if !(host.online || (host.is_ssh && host.state == super::HostConnState::Connecting))
+            || self.live_hosts.is_busy()
+        {
             return;
         }
         let revision = snapshot.revision;
@@ -545,14 +547,14 @@ impl Workbench {
         if end.account == Some(AccountState::Available)
             && let Some(cand_id) = end.candidate_id.clone()
         {
-            self.settings.open_section(SectionId::Remote);
+            self.settings.open_section(SectionId::Hosts);
             self.settings.subpage = None;
             self.stage_pair_relay_candidate(cand_id, cx);
             return;
         }
         if end.kind == model::EndKind::Device {
             if let Some(Some(host_id)) = end.paired_with.first() {
-                self.settings.open_section(SectionId::Remote);
+                self.settings.open_section(SectionId::Hosts);
                 self.settings.subpage = Some(SubPage::HostDetail(host_id.clone()));
                 cx.notify();
                 return;
@@ -563,7 +565,7 @@ impl Workbench {
             }
         }
         if let Some(host_id) = end.host_id.clone() {
-            self.settings.open_section(SectionId::Remote);
+            self.settings.open_section(SectionId::Hosts);
             self.settings.subpage = Some(SubPage::HostDetail(host_id));
             cx.notify();
         }

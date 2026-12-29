@@ -51,6 +51,11 @@ import {
 } from '@shared/artifact-project-file'
 import { CONTENT_CAPABILITY } from '@shared/artifact-runtime/content'
 import { snippet, SNIPPET_CHARS, type PreviewStyle } from '@shared/artifact-runtime/page-messages'
+import {
+  diagramRefKey,
+  type DiagramRef,
+  type ResolvedEmbeddedDiagrams,
+} from '@shared/diagram-embed'
 import { parseDiagram } from '@shared/diagram/format'
 import { diagramCover, diagramPreview } from './live-artifact-diagram'
 import { CONTENT_ENTRIES, isArtifactTypeName } from '@shared/artifact-types'
@@ -4076,6 +4081,7 @@ export class ArtifactsService {
       files,
       readText,
       readDataUrl,
+      readDiagram: this.diagramReader(id, actualVersion),
       theme,
       locale,
     })
@@ -4091,6 +4097,22 @@ export class ArtifactsService {
       height: pageHeight,
       document,
     })
+  }
+
+  // Resolve only references authorized by the host for this exact document version.
+  private diagramReader(id: string, version: number) {
+    let pending: Promise<ResolvedEmbeddedDiagrams> | undefined
+    return async (ref: DiagramRef): Promise<string | null> => {
+      pending ??= this.ctx.port.request('artifacts.embeddedDiagrams', { id, version })
+      const resolved = await pending
+      const key = diagramRefKey(ref)
+      const item = resolved.svgs.find((svg) => svg.key === key && svg.id === ref.id)
+      if (!item || typeof item.svg !== 'string') return null
+      const bytes = Buffer.from(item.svg, 'utf8')
+      if (bytes.length > ARTIFACT_FRAME_MAX_INLINE_ASSET_BYTES)
+        throw new PreviewError('text_too_long')
+      return 'data:image/svg+xml;base64,' + bytes.toString('base64')
+    }
   }
 
   private async openArtifactFrame(
@@ -4267,6 +4289,7 @@ export class ArtifactsService {
       files,
       readText,
       readDataUrl,
+      readDiagram: this.diagramReader(id, actualVersion),
       strict: Boolean((content as { strict?: unknown }).strict),
       canEdit: isLatest && !summary.editing,
       canComment: summary.deletedAt === null,

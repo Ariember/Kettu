@@ -3,6 +3,7 @@
 // its call and its result. The same mapper reads a session's stored messages, for a history
 // Kettu does not have and for what a dropped event stream missed.
 
+import { crlfToLf } from '@shared/diff-hunks'
 import type {
   ContentRef,
   EntryChanges,
@@ -260,7 +261,13 @@ export function toolFacts(name: string, input: Record<string, unknown>, cwd: str
       )
       if (file && typeof input.content === 'string') {
         facts.content = [
-          { type: 'diff', path: absolute(cwd, file), oldText: null, newText: input.content },
+          {
+            type: 'diff',
+            path: absolute(cwd, file),
+            oldText: null,
+            newText: crlfToLf(input.content),
+            beforeUnknown: true,
+          },
         ]
       }
       return facts
@@ -929,9 +936,25 @@ export class SessionMapper {
             : []
     } else {
       const changed = changedFiles(metadata, this.cwd)
-      if (changed.length > 0) result = changed
-      else if (facts.content.length > 0) result = facts.content
-      else result = resultContent(call.name, content)
+      if (changed.length > 0) {
+        result = changed
+      } else if (facts.content.length > 0) {
+        const resultText = content
+          .flatMap((item) => (item.type === 'text' ? [item.text] : []))
+          .join('\n')
+          .trim()
+        const confirmedCreate = call.name === 'write' && /^Created file\b/i.test(resultText)
+        result = confirmedCreate
+          ? facts.content.map((item) => {
+              if (item.type !== 'diff') return item
+              const next = { ...item }
+              delete next.beforeUnknown
+              return next
+            })
+          : facts.content
+      } else {
+        result = resultContent(call.name, content)
+      }
     }
     const status: ToolEntry['status'] = failed
       ? ctx.cancelling && error?.type !== 'permission.rejected'

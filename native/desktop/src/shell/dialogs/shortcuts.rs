@@ -132,7 +132,9 @@ fn groups_for_platform(
     push(1, "nextSession", binding("nextSession"), true);
     push(1, "focusPane", "Mod+1-9", false);
     push(1, "answerPermission", "1-9", false);
-    push(1, "cancelTurn", "Esc", false);
+    if let Some(keys) = settings.shortcuts.stop_session_keys() {
+        push(1, "cancelTurn", keys, false);
+    }
     push(1, "findInSession", "Mod+F", false);
     push(1, "jumpToMessage", binding("jumpToMessage"), true);
     push(1, "toggleSwarm", binding("toggleSwarm"), true);
@@ -503,6 +505,27 @@ mod tests {
             .find(|s| s.title == label(zh, "wheelZoom"))
             .expect("wheelZoom in Chinese shortcut help");
         assert_eq!(wheel_zh.caps.last().map(String::as_str), Some("滚轮"));
+    }
+
+    #[test]
+    fn shortcut_help_tracks_double_escape_custom_stop_and_off() {
+        let mut settings = Settings::default();
+        let t = sample_theme(false);
+        for (value, expected) in [
+            ("double-esc", Some(vec!["Esc", "Esc"])),
+            ("F8", Some(vec!["F8"])),
+            ("off", None),
+        ] {
+            settings.shortcuts.set_stop_session(value);
+            let rows = groups(&settings, t, "", true);
+            let stop = rows[1]
+                .iter()
+                .find(|row| row.title == label(t, "cancelTurn"));
+            assert_eq!(
+                stop.map(|row| row.caps.iter().map(String::as_str).collect::<Vec<_>>()),
+                expected
+            );
+        }
     }
 
     #[test]

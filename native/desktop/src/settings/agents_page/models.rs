@@ -273,12 +273,15 @@ impl Workbench {
 }
 
 fn model_title(model: &LightModelChoice) -> String {
-    if model.provider
-        && let Some(group) = &model.group
-    {
-        return format!("{group} · {}", model.name);
-    }
-    model.name.clone()
+    [
+        model.group.as_deref().filter(|_| model.provider),
+        model.upstream.as_deref(),
+        Some(&model.name),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 struct PickerAgent<'a> {
@@ -335,7 +338,7 @@ pub(in crate::settings) fn trigger(
             .sources
             .as_ref()
             .and_then(|list| list.iter().find(|a| a.id == agent_id));
-        let found = source.and_then(|a| a.models.iter().find(|m| m.id == model));
+        let found = source.and_then(|a| a.models.iter().find(|m| m.matches(model)));
         let title = found
             .map(model_title)
             .or_else(|| {
@@ -418,6 +421,8 @@ fn sources<'a>(this: &'a Workbench, agents: &[PickerAgent<'_>]) -> Cow<'a, [Ligh
                         name: model.name.clone(),
                         group: None,
                         provider: false,
+                        upstream: None,
+                        aliases: Vec::new(),
                     })
                     .collect(),
             })
@@ -542,7 +547,9 @@ pub(in crate::settings) fn menu(
                 let initial = source
                     .models
                     .iter()
-                    .position(|m| current == Some((&id, &m.id)))
+                    .position(|m| {
+                        current.is_some_and(|(agent, value)| agent == id && m.matches(value))
+                    })
                     .unwrap_or(0);
                 items.push(
                     entry
@@ -708,7 +715,8 @@ fn model_panel(
             body = body.child(section(t, group));
         }
         previous = key;
-        let active = current == Some((&source.id, &model.id));
+        let active =
+            current.is_some_and(|(agent, value)| agent == source.id && model.matches(value));
         let pick = (source.id.clone(), model.id.clone());
         let title = menu_title(model, group.is_some());
         body = body.child(
@@ -720,6 +728,9 @@ fn model_panel(
                 .focus_visible(|s| s.bg(t.c("shell-hover")))
                 .child(tick(t, active))
                 .child(label(&title))
+                .when_some(model.upstream.as_deref(), |el, upstream| {
+                    el.child(hint(t, upstream).truncate())
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     target.choose(this, 0, Some(pick.clone()), window, cx)
                 })),
@@ -738,7 +749,10 @@ mod tests {
             name: "C-2".into(),
             group: Some("Relay".into()),
             provider: true,
+            upstream: None,
+            aliases: vec!["saved".into()],
         };
+        assert!(model.matches("saved"));
         assert_eq!(model_title(&model), "Relay · C-2");
         let grouped = LightModelChoice {
             name: "Family/M-3".into(),

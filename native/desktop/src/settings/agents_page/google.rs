@@ -11,6 +11,69 @@ fn hint(t: Theme, text: &str) -> Div {
         .child(text.to_owned())
 }
 
+pub(super) fn verification(
+    this: &Workbench,
+    agent: &AgentViewItem,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    let t = this.theme;
+    let page = &this.live_settings.agents_extra.controls.page;
+    let notice = page.models_for(&agent.id)?.verify_account.as_ref()?;
+    let google = agent.harness_id == "antigravity";
+    let title = t.setting(if google {
+        "agents.verifyAccount.antigravityTitle"
+    } else {
+        "agents.verifyAccount.title"
+    });
+    let body = t.setting(if !google {
+        "agents.verifyAccount.body"
+    } else if notice.fallback {
+        "agents.verifyAccount.antigravityFallbackBody"
+    } else {
+        "agents.verifyAccount.antigravityBody"
+    });
+    let mut actions = row().gap(px(8.)).flex_wrap();
+    if page.opening_verification() {
+        actions = actions.child(hint(t, t.tr("Opening…", "正在打开…")));
+    } else {
+        if notice.verify {
+            let id = agent.id.clone();
+            actions = actions.child(primary_btn(
+                t,
+                "limit-verify",
+                t.setting("agents.verifyAccount.verify"),
+                Some("ArrowUpRight01Icon"),
+                cx,
+                move |this, _, cx| this.open_limit_verification(&id, "verify", cx),
+            ));
+        }
+        if notice.help {
+            let id = agent.id.clone();
+            actions = actions.child(ghost_btn(
+                t,
+                "limit-learn-more",
+                t.setting("agents.verifyAccount.learnMore"),
+                cx,
+                move |this, _, cx| this.open_limit_verification(&id, "help", cx),
+            ));
+        }
+    }
+    Some(
+        card(t, false)
+            .mt(px(8.))
+            .p(px(12.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("settings-warn-ink"))
+                    .child(title),
+            )
+            .child(hint(t, &body.replace('`', "")))
+            .child(actions),
+    )
+}
+
 fn guide(t: Theme, kicker: &str, title: &str) -> Div {
     col()
         .gap(px(3.))

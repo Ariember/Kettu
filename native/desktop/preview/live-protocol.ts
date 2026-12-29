@@ -14,6 +14,7 @@ import type { Platform } from '@shared/platform'
 import { expiryOf, knownExpiry } from '@shared/prompt-cache'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
+import { expandComputerMentions } from './live-host-mentions'
 import type { SideRequest } from './side'
 import {
   parseAttachments,
@@ -136,7 +137,9 @@ export type LiveRequest =
   | PanelRequest
   | { op: 'visibility'; id: number; visible: boolean }
   | Extract<AdapterRequest, { op: SessionOp }>
-  | (Extract<AdapterRequest, { op: 'prompt' | 'queue' }> & LiveMessage)
+  | (Extract<AdapterRequest, { op: 'prompt' }> & LiveMessage & { unarchive?: true })
+  | (Extract<AdapterRequest, { op: 'queue' }> &
+      LiveMessage & { unarchive?: true; quickReply?: true })
   | { op: 'addproject'; id: number; path: string }
   | {
       op: 'checkagent'
@@ -626,7 +629,11 @@ function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
     data.pluginMentions === undefined ? undefined : parsePluginMentions(data.pluginMentions)
   const terminalRefs =
     data.terminalRefs === undefined ? undefined : parseTerminalRefs(data.terminalRefs)
-  if ((attachments || pluginMentions || terminalRefs) && data.text === '') {
+  if (
+    data.hostMentions === undefined &&
+    (attachments || pluginMentions || terminalRefs) &&
+    data.text === ''
+  ) {
     return {
       text: '',
       ...(attachments && { attachments }),
@@ -634,7 +641,11 @@ function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
       ...(terminalRefs && { terminalRefs }),
     }
   }
-  const prompt = parseAdapterObject({ v: 1, id, op: 'prompt', text: data.text })
+  const text =
+    data.hostMentions !== undefined && typeof data.text === 'string'
+      ? expandComputerMentions(data.text, data.hostMentions)
+      : data.text
+  const prompt = parseAdapterObject({ v: 1, id, op: 'prompt', text })
   if (!prompt.ok) throw new PreviewError(prompt.error)
   if (prompt.request.op !== 'prompt' || /[\ud800-\udfff]/u.test(prompt.request.text))
     throw new PreviewError('invalid_request')
@@ -731,6 +742,7 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
         'attachments',
         'pluginMentions',
         'terminalRefs',
+        'hostMentions',
       )
       const project = optionalProjectPath(data.project, hostPlatform)
       const worktree =
@@ -749,13 +761,45 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
       }
     }
     case 'prompt':
-      fields('text', 'attachments', 'pluginMentions', 'terminalRefs')
-      return { v, op, id, ...liveMessage(id, data) }
+      if (data.unarchive !== undefined && data.unarchive !== true)
+        throw new PreviewError('invalid_request')
+      fields('unarchive', 'text', 'attachments', 'pluginMentions', 'terminalRefs', 'hostMentions')
+      return {
+        v,
+        op,
+        id,
+        ...(data.unarchive === true && { unarchive: true as const }),
+        ...liveMessage(id, data),
+      }
     case 'queue': {
-      fields('text', 'now', 'token', 'attachments', 'pluginMentions', 'terminalRefs')
+      fields(
+        'unarchive',
+        'quickReply',
+        'text',
+        'now',
+        'token',
+        'attachments',
+        'pluginMentions',
+        'terminalRefs',
+        'hostMentions',
+      )
       const token = numberKey(data.token)
       if (typeof data.now !== 'boolean') throw new PreviewError('invalid_now')
-      return { v, op, id, token, now: data.now, ...liveMessage(id, data) }
+      if (data.unarchive !== undefined && data.unarchive !== true)
+        throw new PreviewError('invalid_request')
+      if (data.quickReply !== undefined && (data.quickReply !== true || !data.now)) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        v,
+        op,
+        id,
+        token,
+        now: data.now,
+        ...(data.quickReply === true && { quickReply: true as const }),
+        ...(data.unarchive === true && { unarchive: true as const }),
+        ...liveMessage(id, data),
+      }
     }
     default: {
       const parsed = parseAdapterObject(data, op === 'choose' || op === 'sideask')

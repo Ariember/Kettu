@@ -21,6 +21,24 @@ pub(crate) struct AgentProxyEditor {
     _watch: Vec<Subscription>,
     attempted: bool,
     committed: bool,
+    edit: u64,
+}
+
+// Url::parse normalizes away e.g. "/a/..". Inspect the original suffix as well.
+fn has_proxy_suffix(address: &str) -> bool {
+    let Some((_, rest)) = address.split_once("://") else {
+        return false;
+    };
+    rest.find(['/', '?', '#', '\\'])
+        .is_some_and(|start| &rest[start..] != "/")
+}
+
+fn refuses_socks(harness: &str, address: &str) -> bool {
+    matches!(harness, "claude-code" | "cursor")
+        && address
+            .trim_start()
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("socks"))
 }
 
 fn proxy_change(
@@ -34,10 +52,12 @@ fn proxy_change(
         ProxyMode::Direct => return Ok((Proxy::Direct, json!({"mode":"direct"}))),
         ProxyMode::Custom => {}
     }
+    let address = address.trim();
     let parsed = endpoint(address)?;
-    if !valid_bypass(no_proxy) {
+    if parsed.port() == Some(0) || has_proxy_suffix(address) || !valid_bypass(no_proxy) {
         return Err(NetworkIssue::Invalid);
     }
+    let address = address.strip_suffix('/').unwrap_or(address);
     let (before, _, protected) = saved.values();
     let preserve = protected && before == address;
     let mut data = json!({"mode":"custom","url":address,"noProxy":no_proxy});
@@ -102,8 +122,12 @@ impl AgentProxyEditor {
             .saved
             .as_ref()
             .map_or("", Proxy::endpoint);
-        let problem = self.draft(cx).err().filter(|issue| {
+        let draft = self.url.read(cx).value();
+        let suffix = self.mode == ProxyMode::Custom && has_proxy_suffix(draft.trim());
+        let parsed = self.draft(cx);
+        let problem = parsed.as_ref().err().copied().filter(|issue| {
             *issue == NetworkIssue::SocksCredentials
+                || suffix
                 || self.attempted
                 || (add && !self.url.read(cx).value().trim().is_empty())
         });
@@ -131,16 +155,16 @@ impl AgentProxyEditor {
             if let Some(agent_id) = &self.agent_id
                 && this.live.is_some()
             {
-                let draft_url = self.url.read(cx).value().trim().to_owned();
+                let display = parsed.as_ref().map_or("", |(p, _)| p.endpoint());
                 let slot_key = format!("agent:{agent_id}");
-                let reset_key = format!("agent:{agent_id}:{draft_url}");
+                let reset_key = format!("{slot_key}:{:?}:{}", self.url.entity_id(), self.edit);
                 let test_state = this
                     .live_settings
                     .agents_extra
                     .controls
                     .proxy_test_for(&slot_key, &reset_key);
                 let testing = matches!(test_state, Some(LiveProxyTestOutcome::Testing));
-                let can_test = !draft_url.is_empty() && problem.is_none() && !disabled && !testing;
+                let can_test = parsed.is_ok() && !disabled && !testing;
                 let (status_color, status_text): (Hsla, String) = match test_state {
                     Some(LiveProxyTestOutcome::Testing) => (
                         t.c("shell-muted"),
@@ -149,7 +173,7 @@ impl AgentProxyEditor {
                     Some(LiveProxyTestOutcome::Error(msg)) => (t.c("danger"), msg.clone()),
                     Some(LiveProxyTestOutcome::Result(res)) => match res.status.as_str() {
                         "reachable" => {
-                            let ep = res.proxy_url.as_deref().unwrap_or(&draft_url);
+                            let ep = res.proxy_url.as_deref().unwrap_or(display);
                             let ms = res.latency_ms.unwrap_or(0);
                             (
                                 t.c("success"),
@@ -161,7 +185,7 @@ impl AgentProxyEditor {
                             )
                         }
                         "unreachable" => {
-                            let ep = res.proxy_url.as_deref().unwrap_or(&draft_url);
+                            let ep = res.proxy_url.as_deref().unwrap_or(display);
                             let reason = proxy_error_reason(res.error_code.as_deref(), t);
                             (
                                 t.c("danger"),
@@ -182,10 +206,10 @@ impl AgentProxyEditor {
                         ),
                         "invalid" => (
                             t.c("danger"),
-                            t.setting(if res.issue.as_deref() == Some("socks-credentials") {
-                                "agents.proxy.socksCredentials"
-                            } else {
-                                "agents.proxy.invalid"
+                            t.setting(match res.issue.as_deref() {
+                                Some("socks-credentials") => "agents.proxy.socksCredentials",
+                                Some("path-query-fragment") => "agents.proxy.pathQueryFragment",
+                                _ => "agents.proxy.invalid",
                             })
                             .to_owned(),
                         ),
@@ -202,7 +226,11 @@ impl AgentProxyEditor {
                     ),
                 };
                 let aid_test = agent_id.clone();
-                let url_test = draft_url.clone();
+                let url_test = parsed.as_ref().ok().and_then(|(_, data)| {
+                    (data["keepUrl"] != true)
+                        .then(|| data["url"].as_str().map(str::to_owned))
+                        .flatten()
+                });
                 body = body.child(
                     row()
                         .gap(px(8.))
@@ -233,7 +261,7 @@ impl AgentProxyEditor {
                                             slot_key.clone(),
                                             reset_key.clone(),
                                             Some(&aid_test),
-                                            Some(&url_test),
+                                            url_test.as_deref(),
                                             cx,
                                         );
                                     }
@@ -294,6 +322,7 @@ impl AgentProxyEditor {
             (ProxyMode::Custom, _) if problem == Some(NetworkIssue::SocksCredentials) => {
                 "agents.proxy.socksCredentials"
             }
+            (ProxyMode::Custom, _) if suffix => "agents.proxy.pathQueryFragment",
             (ProxyMode::Custom, _) if problem.is_some() => "agents.proxy.invalid",
             (ProxyMode::Custom, true) => "agents.proxy.addCustomHint",
             (ProxyMode::Custom, false) if self.saved.mode() == ProxyMode::Custom => {
@@ -301,7 +330,32 @@ impl AgentProxyEditor {
             }
             (ProxyMode::Custom, false) => "agents.proxy.draftNote",
         };
-        let text = t.setting(key).replace("{{url}}", url);
+        let mut text = t.setting(key).replace("{{url}}", url);
+        if let Some(agent) = this.live_settings.agents_overview.as_ref().and_then(|all| {
+            all.agents
+                .iter()
+                .find(|a| Some(&a.id) == self.agent_id.as_ref())
+        }) {
+            let active = match self.mode {
+                ProxyMode::System => url,
+                ProxyMode::Custom if parsed.is_ok() => draft.as_ref(),
+                _ => "",
+            };
+            if refuses_socks(&agent.harness_id, active) {
+                let warning = t
+                    .setting("agents.proxy.socksRefused")
+                    .replace("{{agent}}", &agent.harness_name);
+                body = body.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("danger"))
+                        .child(warning),
+                );
+                if self.mode == ProxyMode::Custom {
+                    text.clear();
+                }
+            }
+        }
         let note = div()
             .text_color(t.c(if problem.is_some() {
                 "danger"
@@ -432,6 +486,9 @@ impl Workbench {
                             }
                             if let Some(editor) = &mut this.settings.agent_proxy {
                                 editor.attempted = false;
+                                if url {
+                                    editor.edit = editor.edit.wrapping_add(1);
+                                }
                             }
                             cx.notify();
                         }
@@ -458,6 +515,7 @@ impl Workbench {
             _watch: watch,
             attempted: false,
             committed: false,
+            edit: 0,
         });
     }
 
@@ -489,6 +547,12 @@ impl Workbench {
         if next == editor.saved
             && (editor.mode != ProxyMode::Custom || !editor.url.read(cx).value().contains('@'))
         {
+            if editor.mode == ProxyMode::Custom
+                && editor.url.read(cx).value().as_ref() != editor.saved.endpoint()
+            {
+                editor.committed = true;
+                cx.notify();
+            }
             return;
         }
         if self.live.is_none() {
@@ -556,6 +620,21 @@ mod tests {
         }
     }
     #[test]
+    fn normalize_only_a_single_trailing_slash_and_warn_for_incompatible_harnesses() {
+        let (_, wire) = proxy_change(
+            &Proxy::Follow,
+            ProxyMode::Custom,
+            " https://proxy.invalid:8080/ ",
+            "",
+        )
+        .unwrap();
+        assert_eq!(wire["url"], "https://proxy.invalid:8080");
+        assert!(refuses_socks("claude-code", "SOCKS5://localhost"));
+        assert!(refuses_socks("cursor", "socks://localhost"));
+        assert!(!refuses_socks("codex", "socks5://localhost"));
+        assert!(!refuses_socks("cursor", "https://localhost"));
+    }
+    #[test]
     fn an_invalid_agent_proxy_never_becomes_a_setting() {
         assert_eq!(
             proxy_change(&Proxy::Follow, ProxyMode::Custom, "socks5://user:p@a", "").unwrap_err(),
@@ -564,6 +643,10 @@ mod tests {
         for (url, bypass) in [
             ("", ""),
             ("http://proxy.invalid/route", ""),
+            ("http://proxy.invalid:0", ""),
+            ("http://proxy.invalid/route/..", ""),
+            ("http://proxy.invalid?", ""),
+            ("https://proxy.invalid/#", ""),
             ("https://proxy.invalid", "bad@x"),
         ] {
             assert_eq!(

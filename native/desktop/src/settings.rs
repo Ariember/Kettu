@@ -1,6 +1,7 @@
 mod access;
 mod agents_page;
 mod appearance;
+mod blocked_apps;
 mod bots;
 mod catalog;
 mod client_pages;
@@ -21,13 +22,14 @@ mod shortcuts_page;
 pub(crate) mod sounds;
 pub(crate) mod update_preferences;
 pub(crate) mod usage;
+pub(crate) use usage::TurnUsageDisplay;
 pub(crate) mod workflows;
 
 use gpui::{
     AnyElement, BoxShadow, Context, Div, Entity, FocusHandle, Focusable, FontWeight, ScrollHandle,
     Subscription, Window, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 use crate::{
@@ -41,10 +43,9 @@ pub(crate) use appearance::{
     effort_glow, setting_row_label,
 };
 pub(crate) use bots::BotPolicy;
-use catalog::{
-    ALL_SECTIONS, APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, search_catalog,
-};
-pub(crate) use catalog::{SectionId, SubPage};
+pub(crate) use catalog::{ALL_SECTIONS, SectionId, SubPage};
+use catalog::{APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, search_catalog};
+pub(crate) use client_pages::model_line::{ModelLine, ModelLinePart, ModelLineSource};
 use controls::RowState;
 pub(crate) use host_picker::ComputerName;
 pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
@@ -310,20 +311,6 @@ pub(crate) fn normalize_title_constraints(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-pub(crate) fn parse_started_limit(raw: &str) -> Result<Option<u16>, ()> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
-        return Err(());
-    }
-    match trimmed.parse::<u16>() {
-        Ok(v) if (1..=100).contains(&v) => Ok(Some(v)),
-        _ => Err(()),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InputCommit {
     pub(crate) changed: bool,
@@ -372,48 +359,6 @@ fn apply_title_rule_edit(
     )
 }
 
-fn apply_started_limit_edit(
-    current: &mut Option<u16>,
-    invalid: &mut bool,
-    raw: &str,
-    composing: bool,
-) -> (Option<String>, InputCommit) {
-    if composing {
-        return (None, InputCommit::uncommitted());
-    }
-    match parse_started_limit(raw) {
-        Ok(parsed) => {
-            let invalid_cleared = std::mem::replace(invalid, false);
-            let changed = *current != parsed;
-            if changed {
-                *current = parsed;
-            }
-            let shown = parsed.map(|v| v.to_string()).unwrap_or_default();
-            let display = (raw != shown).then_some(shown);
-            let normalized = display.is_some() || invalid_cleared;
-            (
-                display,
-                InputCommit {
-                    changed,
-                    normalized,
-                    uncommitted: false,
-                },
-            )
-        }
-        Err(()) => {
-            let marked_invalid = !std::mem::replace(invalid, true);
-            (
-                None,
-                InputCommit {
-                    changed: false,
-                    normalized: marked_invalid,
-                    uncommitted: true,
-                },
-            )
-        }
-    }
-}
-
 pub(crate) struct Settings {
     pub(crate) section: SectionId,
     pub(crate) subpage: Option<SubPage>,
@@ -439,18 +384,14 @@ pub(crate) struct Settings {
     host_picker_focus: Option<FocusHandle>,
     pub(crate) title_rule_input: Option<Entity<InputState>>,
     _title_rule_sub: Option<Subscription>,
-    pub(crate) started_working_input: Option<Entity<InputState>>,
-    _started_working_sub: Option<Subscription>,
-    pub(crate) started_reports_input: Option<Entity<InputState>>,
-    _started_reports_sub: Option<Subscription>,
-    pub(crate) started_unarchived_input: Option<Entity<InputState>>,
-    _started_unarchived_sub: Option<Subscription>,
-    pub(crate) started_invalid: [bool; 3],
+    number_fields: controls::number::Editors,
+    blocked_editor: Option<blocked_apps::Editor>,
     pub(crate) agent_name_input: Option<Entity<InputState>>,
     pub(crate) add_agent_open: bool,
     pub(crate) agent_dialog: Option<agents_page::AddDialog>,
     pub(crate) agent_key: Option<agents_page::KeyDialog>,
     pub(crate) agent_proxy: Option<agents_page::AgentProxyEditor>,
+    compact_picker: Option<agents_page::CompactPicker>,
     pub(crate) add_agent_color: &'static str,
     pub(crate) add_agent_error: Option<String>,
     pub(crate) rename_agent_open: bool,
@@ -465,6 +406,8 @@ pub(crate) struct Settings {
     pub(crate) theme_mix: serde_json::Value,
     pub(crate) last_theme_dark: Option<bool>,
     pub(crate) last_theme_zh: Option<bool>,
+    pub(crate) power_saving: bool,
+    pub(crate) new_session_glow: bool,
     pub(crate) always_reduce_motion: bool,
     pub(crate) background_motion: bool,
     pub(crate) trust_in_kettu_look: bool,
@@ -480,6 +423,7 @@ pub(crate) struct Settings {
     pub(crate) effort_preview: EffortLevel,
     pub(crate) effort_ambient_glow: bool,
     pub(crate) effort_translated: bool,
+    pub(crate) model_line: ModelLine,
     pub(crate) app_icon_style: AppIcon,
     pub(crate) mac_sync_app_bundle_icon: bool,
     pub(crate) tray_icon_visible: bool,
@@ -508,6 +452,7 @@ pub(crate) struct Settings {
 
     pub(crate) send_with_enter: bool,
     pub(crate) queue_while_running: bool,
+    pub(crate) quick_reply_while_running: bool,
     pub(crate) restore_cancelled_prompt: bool,
     pub(crate) restore_cancelled_attachments: bool,
     pub(crate) new_session_list: usize,
@@ -544,6 +489,7 @@ pub(crate) struct Settings {
     pub(crate) notify_sound: bool,
     pub(crate) notify_sound_always: bool,
     pub(crate) notify_sounds: sounds::Sounds,
+    pub(crate) toast_duration: sounds::ToastDuration,
     pub(crate) dock_badge: bool,
     pub(crate) notification_island: bool,
 
@@ -572,6 +518,10 @@ pub(crate) struct Settings {
     pub(crate) session_title_constraints: String,
     pub(crate) thinking_translation_model: ThinkingModelPref,
     pub(crate) plan_limit_fallback: bool,
+    pub(crate) at_limit: Option<crate::settings_live::AtLimitSettings>,
+    pub(crate) tool_loop_abort_cap: Option<u8>,
+    pub(crate) antigravity_auto_compact: Option<u8>,
+    pub(crate) idle_compact_policy: crate::settings_live::IdleCompactPolicy,
     pub(crate) pi_permission_modes: bool,
     pub(crate) auto_switch_account_on_limit: bool,
     pub(crate) auto_archive_finished_sessions: bool,
@@ -587,14 +537,10 @@ pub(crate) struct Settings {
     pub(crate) workflow: workflows::Policy,
     workflow_editor: workflows::Editor,
     pub(crate) bot_policy: BotPolicy,
-    bot_limit: bots::LimitInput,
     pub(crate) bot_auto_archive: bool,
     pub(crate) git_background_fetch: bool,
     pub(crate) new_session_workspace: usize,
     pub(crate) autofix_max_failures: u8,
-    autofix_input: Option<Entity<InputState>>,
-    _autofix_subscription: Option<Subscription>,
-    autofix_invalid: bool,
     pub(crate) terminal_font_family: Option<String>,
     pub(crate) terminal_font_size: u8,
     pub(crate) terminal_ctrl_c_copy: bool,
@@ -613,6 +559,7 @@ pub(crate) struct Settings {
     pub(crate) usage_show_left: bool,
     pub(crate) usage_composer_pills: [bool; 5],
     pub(crate) usage_token_unit: TokenUnit,
+    pub(crate) usage_turn_display: TurnUsageDisplay,
     preview_cleared_logs: std::collections::HashSet<String>,
     confirmation: Option<confirm::Confirmation>,
     pub(crate) release: update_preferences::Release,
@@ -647,18 +594,14 @@ impl Default for Settings {
             host_picker_focus: None,
             title_rule_input: None,
             _title_rule_sub: None,
-            started_working_input: None,
-            _started_working_sub: None,
-            started_reports_input: None,
-            _started_reports_sub: None,
-            started_unarchived_input: None,
-            _started_unarchived_sub: None,
-            started_invalid: [false; 3],
+            number_fields: Default::default(),
+            blocked_editor: None,
             agent_name_input: None,
             add_agent_open: false,
             agent_dialog: None,
             agent_key: None,
             agent_proxy: None,
+            compact_picker: None,
             add_agent_color: "teal",
             add_agent_error: None,
             rename_agent_open: false,
@@ -673,6 +616,8 @@ impl Default for Settings {
             theme_mix: serde_json::json!({}),
             last_theme_dark: None,
             last_theme_zh: None,
+            power_saving: false,
+            new_session_glow: true,
             always_reduce_motion: false,
             background_motion: false,
             trust_in_kettu_look: false,
@@ -688,6 +633,7 @@ impl Default for Settings {
             effort_preview: EffortLevel::Max,
             effort_ambient_glow: false,
             effort_translated: false,
+            model_line: ModelLine::default(),
             app_icon_style: AppIcon::Kettu,
             mac_sync_app_bundle_icon: false,
             tray_icon_visible: true,
@@ -716,6 +662,7 @@ impl Default for Settings {
 
             send_with_enter: true,
             queue_while_running: true,
+            quick_reply_while_running: false,
             restore_cancelled_prompt: false,
             restore_cancelled_attachments: false,
             new_session_list: 0,
@@ -752,6 +699,7 @@ impl Default for Settings {
             notify_sound: false,
             notify_sound_always: false,
             notify_sounds: sounds::Sounds::default(),
+            toast_duration: sounds::ToastDuration::default(),
             dock_badge: true,
             notification_island: true,
 
@@ -837,7 +785,15 @@ impl Default for Settings {
             localize_upstream_titles: true,
             session_title_constraints: String::new(),
             thinking_translation_model: ThinkingModelPref::Follow,
-            plan_limit_fallback: false,
+            plan_limit_fallback: true,
+            at_limit: Some(Default::default()),
+            tool_loop_abort_cap: None,
+            antigravity_auto_compact: Some(85),
+            idle_compact_policy: crate::settings_live::IdleCompactPolicy {
+                compact_min_percent: Some(50),
+                compact_lead_minutes: Some(5),
+                compact_short_cache: Some(false),
+            },
             pi_permission_modes: false,
             auto_switch_account_on_limit: false,
             auto_archive_finished_sessions: true,
@@ -853,14 +809,10 @@ impl Default for Settings {
             workflow: Default::default(),
             workflow_editor: Default::default(),
             bot_policy: Default::default(),
-            bot_limit: Default::default(),
             bot_auto_archive: false,
             git_background_fetch: false,
             new_session_workspace: 0,
             autofix_max_failures: 3,
-            autofix_input: None,
-            _autofix_subscription: None,
-            autofix_invalid: false,
             terminal_font_family: None,
             terminal_font_size: 13,
             terminal_ctrl_c_copy: false,
@@ -879,6 +831,7 @@ impl Default for Settings {
             usage_show_left: false,
             usage_composer_pills: [true, true, false, false, false],
             usage_token_unit: TokenUnit::Compact,
+            usage_turn_display: TurnUsageDisplay::Cost,
             preview_cleared_logs: std::collections::HashSet::new(),
             confirmation: None,
             release: Default::default(),
@@ -899,28 +852,29 @@ enum SettingsEscape {
 
 impl Settings {
     pub(crate) fn is_composing(&self, window: &Window, cx: &gpui::App) -> bool {
+        if self.number_fields.is_composing(window, cx) || self.client_edit_composing(window, cx) {
+            return true;
+        }
         [
             &self.search_input,
             &self.title_rule_input,
-            &self.started_working_input,
-            &self.started_reports_input,
-            &self.started_unarchived_input,
             &self.agent_name_input,
+            &self.harness.filter,
             &self.proxy_editors[0].url,
             &self.proxy_editors[0].bypass,
             &self.proxy_editors[1].url,
             &self.proxy_editors[1].bypass,
-            &self.autofix_input,
-            &self.bot_limit.input,
             &self.workflow_editor.model,
             &self.workflow_editor.pin_model,
             &self.workflow_editor.effort,
         ]
         .into_iter()
         .flatten()
+        .chain(self.blocked_editor.iter().flat_map(|e| [&e.id, &e.name]))
         .chain(self.publishing_token.iter().map(|field| &field.input))
         .chain(self.agent_dialog.iter().map(|form| form.key_input()))
         .chain(self.agent_key.iter().map(|dialog| &dialog.field.input))
+        .chain(self.compact_picker.iter().map(|picker| &picker.input))
         .chain(
             self.agent_proxy
                 .iter()
@@ -962,19 +916,11 @@ impl Settings {
     }
 
     pub(crate) fn consume_escape(&mut self, window: &mut Window, cx: &mut gpui::App) -> bool {
-        if self.close_confirmation(window, cx) {
+        if self.close_confirmation(window, cx) || self.cancel_client_edit(window, cx) {
             return true;
         }
-        if self.cancel_bot_limit(window, cx) {
-            return true;
-        }
-        if let Some(input) = &self.autofix_input
-            && input.read(cx).focus_handle(cx).is_focused(window)
-        {
-            let saved = self.autofix_max_failures.to_string();
-            self.autofix_invalid = false;
-            input.update(cx, |state, cx| state.set_value(saved, window, cx));
-            window.blur(cx);
+        if let Some(field) = self.number_fields.focused(window, cx) {
+            field.cancel(self, window, cx);
             return true;
         }
         let focused = self
@@ -1016,6 +962,7 @@ impl Settings {
             return SettingsEscape::FocusHostPicker;
         }
         if self.open_menu.take().is_some() {
+            self.compact_picker = None;
             return SettingsEscape::Consumed;
         }
         if self.harness.cancel() {
@@ -1071,9 +1018,11 @@ impl Settings {
             self.search_input = None;
         }
         self.harness.clear_detail();
+        self.compact_picker = None;
         self.section = section;
         self.nav_scroll.scroll_to_item(nav_index(section));
         self.subpage = None;
+        self.blocked_editor = None;
         self.open_menu = None;
         self.host_picker_open = false;
         self.add_agent_open = false;
@@ -1176,7 +1125,7 @@ impl Settings {
     }
 }
 
-// The renderer reserves a stable gutter beside the page and the navigation list.
+// The navigation scrollbar occupies the right inset, outside the row highlight.
 const NAV_LIST_PADDING: f32 = 4.;
 const HOST_PICKER_INDEX: usize = CLIENT_SECTIONS.len();
 
@@ -1329,6 +1278,9 @@ impl Workbench {
             self.sync_live_settings(cx);
         }
         let (search_input, title_input) = self.ensure_settings_inputs(window, cx);
+        self.settings
+            .harness
+            .mount_filter(self.settings.section, self.theme, window, cx);
         if self.settings.subpage != Some(SubPage::ProblemReport) {
             self.clear_report_editor(cx);
         }
@@ -1571,6 +1523,17 @@ impl Workbench {
             .track_focus(&dialog_focus)
             .role(gpui::Role::Dialog)
             .aria_label(t.tr("Settings", "设置"))
+            .when_some(search_navigation.clone(), |el, down| {
+                let up = down.clone();
+                el.capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
+                    up.navigate_from_search("up", this, window, cx);
+                }))
+                .capture_action(cx.listener(
+                    move |this, _: &MoveDown, window, cx| {
+                        down.navigate_from_search("down", this, window, cx);
+                    },
+                ))
+            })
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
                     let key = &ev.keystroke;
@@ -1823,72 +1786,6 @@ impl Workbench {
             self.settings.title_rule_input = Some(input);
             self.settings._title_rule_sub = Some(sub);
         }
-        let unlimited_ph = t.tr("Unlimited", "无限制");
-        let make_started_input = |slot: &mut Option<Entity<InputState>>,
-                                  sub_slot: &mut Option<Subscription>,
-                                  initial: Option<u16>,
-                                  idx: usize,
-                                  window: &mut Window,
-                                  cx: &mut Context<Self>| {
-            if slot.is_none() {
-                let val = initial.map(|v| v.to_string()).unwrap_or_default();
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(unlimited_ph)
-                        .default_value(val)
-                });
-                let sub = cx.subscribe_in(
-                    &input,
-                    window,
-                    move |this, inp, ev: &InputEvent, window, cx| match ev {
-                        InputEvent::Change => {
-                            if inp.read(cx).is_composing() {
-                                return;
-                            }
-                            let raw = inp.read(cx).value().to_string();
-                            let invalid = parse_started_limit(&raw).is_err();
-                            if this.settings.started_invalid[idx] != invalid {
-                                this.settings.started_invalid[idx] = invalid;
-                                cx.notify();
-                            }
-                        }
-                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                            this.commit_started_limit_input(idx, inp, true, window, cx);
-                        }
-                        _ => {}
-                    },
-                );
-                *slot = Some(input);
-                *sub_slot = Some(sub);
-            }
-        };
-        let working_val = self.settings.started_working;
-        let reports_val = self.settings.started_reports;
-        let unarchived_val = self.settings.started_unarchived;
-        make_started_input(
-            &mut self.settings.started_working_input,
-            &mut self.settings._started_working_sub,
-            working_val,
-            0,
-            window,
-            cx,
-        );
-        make_started_input(
-            &mut self.settings.started_reports_input,
-            &mut self.settings._started_reports_sub,
-            reports_val,
-            1,
-            window,
-            cx,
-        );
-        make_started_input(
-            &mut self.settings.started_unarchived_input,
-            &mut self.settings._started_unarchived_sub,
-            unarchived_val,
-            2,
-            window,
-            cx,
-        );
         let name_ph = t.setting("agents.add.namePlaceholder");
         if self.settings.agent_name_input.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(name_ph));
@@ -1902,18 +1799,6 @@ impl Workbench {
             }
             if let Some(inp) = &self.settings.title_rule_input {
                 inp.update(cx, |state, cx| state.set_placeholder(title_ph, window, cx));
-            }
-            for inp in [
-                &self.settings.started_working_input,
-                &self.settings.started_reports_input,
-                &self.settings.started_unarchived_input,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                inp.update(cx, |state, cx| {
-                    state.set_placeholder(unlimited_ph, window, cx)
-                });
             }
             if let Some(inp) = &self.settings.agent_name_input {
                 inp.update(cx, |state, cx| state.set_placeholder(name_ph, window, cx));
@@ -1954,43 +1839,6 @@ impl Workbench {
         outcome
     }
 
-    fn commit_started_limit_input(
-        &mut self,
-        idx: usize,
-        inp: &Entity<InputState>,
-        sync: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> InputCommit {
-        let (raw, composing) = {
-            let state = inp.read(cx);
-            (state.value().to_string(), state.is_composing())
-        };
-        let slot = match idx {
-            0 => &mut self.settings.started_working,
-            1 => &mut self.settings.started_reports,
-            _ => &mut self.settings.started_unarchived,
-        };
-        let (display, outcome) = apply_started_limit_edit(
-            slot,
-            &mut self.settings.started_invalid[idx],
-            &raw,
-            composing,
-        );
-        if let Some(val) = display {
-            inp.update(cx, |state, cx| state.set_value(val, window, cx));
-        }
-        if outcome.changed {
-            if sync && self.live.is_some() {
-                self.sync_live_settings(cx);
-            }
-            cx.notify();
-        } else if outcome.normalized {
-            cx.notify();
-        }
-        outcome
-    }
-
     pub(crate) fn commit_live_settings_inputs(
         &mut self,
         window: &mut Window,
@@ -2002,15 +1850,8 @@ impl Workbench {
         if let Some(inp) = self.settings.title_rule_input.clone() {
             total.merge(self.commit_title_rule_input(&inp, false, window, cx));
         }
-        let started = [
-            self.settings.started_working_input.clone(),
-            self.settings.started_reports_input.clone(),
-            self.settings.started_unarchived_input.clone(),
-        ];
-        for (idx, inp) in started.into_iter().enumerate() {
-            if let Some(inp) = inp {
-                total.merge(self.commit_started_limit_input(idx, &inp, false, window, cx));
-            }
+        if let Some(field) = self.settings.number_fields.focused(window, cx) {
+            total.merge(field.flush(self, window, cx));
         }
         total
     }
@@ -2121,7 +1962,7 @@ impl Workbench {
                                 .rounded(px(99.))
                                 .bg(t.c("shell-chip"))
                                 .group_hover("settings-clear", |s| s.bg(t.c("shell-chip-hover")))
-                                .child(icon("Cancel01Icon", 11., t.c("shell-muted"))),
+                                .child(icon("Cancel01Icon", 10., t.c("shell-muted"))),
                         ),
                 )
             });
@@ -2136,7 +1977,7 @@ impl Workbench {
             .overflow_y_scroll()
             .track_scroll(&self.settings.nav_scroll)
             .pl(px(NAV_LIST_PADDING))
-            .pr(px(NAV_LIST_PADDING + SCROLLBAR_WIDTH));
+            .pr(px(nav_pr));
         let item = |&section: &SectionId| self.render_nav_item(section, &search, cx);
         nav_list = nav_list.children(CLIENT_SECTIONS.iter().map(item));
         nav_list = nav_list.child(host_picker);
@@ -2186,7 +2027,6 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .ml(px(nav_pl - NAV_LIST_PADDING))
-                    .mr(px(nav_pr - NAV_LIST_PADDING))
                     .child(search.hover.fill.layer(crate::ui::motion::Fill::Sidebar, t))
                     .child(nav_list)
                     .child(scrollbar(
@@ -2223,8 +2063,9 @@ impl Workbench {
         let fg = t.c(if active || hovered {
             "shell-ink"
         } else {
-            "shell-row"
+            "shell-text"
         });
+        let glyph = t.c(if active { "shell-ink" } else { "shell-muted" });
 
         row()
             .id(("settings-nav-sec", sec.index()))
@@ -2281,7 +2122,7 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .gap(px(8.))
-                    .child(icon(sec.icon(), 15., fg))
+                    .child(icon(sec.icon(), 15., glyph))
                     .child(
                         div()
                             .text_size(px(t.ui))
@@ -2327,6 +2168,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.settings.section == SectionId::Permissions
+            && self.settings.subpage == Some(SubPage::BlockedApps)
+        {
+            self.ensure_desktop_permissions(cx);
+            return self.render_blocked_apps(window, cx);
+        }
         if self.live.is_some()
             && let Some(page) = local::section(self, title_input, window, cx)
         {
@@ -2355,6 +2202,7 @@ impl Workbench {
             SectionId::Providers => self.render_live_providers_settings(window, cx),
             SectionId::Memory => self.render_live_memory_settings(window, cx),
             SectionId::Workflows => workflows::render(self, window, cx),
+            SectionId::Bots => bots::render(self, window, cx),
             SectionId::Devtools => local::devtools::render(self, window, cx),
             SectionId::Artifacts => host_pages::render_artifacts_page(self, cx),
             SectionId::Remote => self.render_live_access_settings(window, cx),
@@ -2468,7 +2316,8 @@ mod tests {
             .chain([None])
             .chain(HOST_SECTIONS.iter().chain(APP_SECTIONS).copied().map(Some))
             .collect();
-        for &section in ALL_SECTIONS {
+        for (index, &section) in ALL_SECTIONS.iter().enumerate() {
+            assert_eq!(section.index(), index);
             assert_eq!(items[nav_index(section)], Some(section));
         }
     }
@@ -2544,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn title_rule_and_started_limit_commits_preserve_ime_and_invalid_drafts() {
+    fn title_rule_commits_preserve_ime_and_normalize_whitespace() {
         let mut rule = "Keep short".to_owned();
         let (display, outcome) = apply_title_rule_edit(&mut rule, "Keep short zhong", true);
         assert_eq!(display, None);
@@ -2560,31 +2409,5 @@ mod tests {
         let (display, outcome) = apply_title_rule_edit(&mut rule, "  Use   English now ", false);
         assert_eq!(display.as_deref(), Some("Use English now"));
         assert!(!outcome.changed && outcome.normalized && !outcome.uncommitted);
-
-        let mut limit = Some(4u16);
-        let mut invalid = false;
-        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, "12", true);
-        assert_eq!(display, None);
-        assert_eq!(limit, Some(4));
-        assert!(!invalid);
-        assert!(!outcome.changed && outcome.uncommitted);
-
-        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, "0", false);
-        assert_eq!(display, None);
-        assert_eq!(limit, Some(4));
-        assert!(invalid);
-        assert!(!outcome.changed && outcome.normalized && outcome.uncommitted);
-
-        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, " 8 ", false);
-        assert_eq!(display.as_deref(), Some("8"));
-        assert_eq!(limit, Some(8));
-        assert!(!invalid);
-        assert!(outcome.changed && outcome.normalized && !outcome.uncommitted);
-
-        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, "   ", false);
-        assert_eq!(display.as_deref(), Some(""));
-        assert_eq!(limit, None);
-        assert!(!invalid);
-        assert!(outcome.changed && !outcome.uncommitted);
     }
 }

@@ -251,6 +251,12 @@ export class UsageManager {
     await this.deps.store?.close()
   }
 
+  /** Release SQLite pages without starting an idle worker. */
+  async shrinkMemory(): Promise<void> {
+    if (this.stopped || this.closed) return
+    await this.deps.store?.shrinkMemory()
+  }
+
   stop(): void {
     this.stopped = true
     this.agySubagents.stop()

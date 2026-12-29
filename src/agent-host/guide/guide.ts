@@ -224,6 +224,8 @@ export interface GuidePromptOptions {
   hasGatewayTools?: boolean
   /** 当前会话暴露了 `list_skills` 工具。 */
   hasSkillsTool?: boolean
+  /** What to say of the cards an agent can draw in a reply; empty or absent while they are off. */
+  replyCards?: string
 }
 
 /**
@@ -239,10 +241,10 @@ export function guidePrompt(
   listing: ToolListing = 'all',
   options: GuidePromptOptions = {},
 ): string {
-  const cards = flags.replyCards ? replyCardsPrompt(flags.replyCards) : ''
-  if (options.hasTools === false) {
-    return cards ? `${DIAGRAM_HINT}\n\n${cards}` : DIAGRAM_HINT
-  }
+  const guidance =
+    options.replyCards ?? (flags.replyCards ? replyCardsPrompt(flags.replyCards) : '')
+  const cards = guidance ? `\n\n${guidance}` : ''
+  if (options.hasTools === false) return `${DIAGRAM_HINT}${cards}`
   const hasGatewayTools = options.hasGatewayTools !== false
   const hasSkillsTool = options.hasSkillsTool !== false
   const disabledTools = flags.disabledTools?.length ? new Set(flags.disabledTools) : null
@@ -272,7 +274,7 @@ export function guidePrompt(
   const surfacePairs: [string, GuideTopic][] = [
     ["Kettu's browser", 'browser'],
     ['a phone device', 'devices'],
-    ['a terminal', 'terminals'],
+    ['a visible terminal tab in Kettu', 'terminals'],
     ["the user's desktop apps", 'computer'],
   ]
   const activeSurfaces = surfacePairs.filter(([, topic]) => topicVisible(topic))
@@ -320,6 +322,10 @@ export function guidePrompt(
         'AGENTS.md) and user preferences always take precedence when they specify a different ' +
         'verification workflow.'
       : ''
+  const terminalNote = topicVisible('terminals')
+    ? 'Use your own shell for ordinary one-shot commands (such as git log or rg); they do not ' +
+      `need ${skills ? `the ${skillName('terminals')} skill` : `the terminals topic of ${GUIDE_TOOL}`}.`
+    : ''
   const diagrams =
     'Kettu draws mermaid and svg code blocks in replies as diagrams: draw a flowchart or any other ' +
     'diagram with one of them, never as ASCII art or box-drawing characters.'
@@ -348,8 +354,7 @@ export function guidePrompt(
     : list
       ? `${intro}, and its ${GUIDE_TOOL} tool says when and how to use them. Read the matching topic with it before you ${list}.${skillsHint}`
       : `${intro}.${skillsHint}`
-  const body = [head, reach, check, diagrams].filter(Boolean).join(' ')
-  return cards ? `${body}\n\n${cards}` : body
+  return `${[head, terminalNote, reach, check, diagrams].filter(Boolean).join(' ')}${cards}`
 }
 
 /** 分级列表折叠在网关后面的能力组清单（仅包含当前有效启用的分组）。 */
@@ -482,7 +487,7 @@ export function serviceInstructions(
     }
     const extras: string[] = []
     if (hasTool('request_decision')) extras.push('request_decision compares 2-4 visual previews')
-    if (hasTool('post_inbox')) extras.push('post_inbox posts non-blocking review items to Overview')
+    if (hasTool('post_inbox')) extras.push('post_inbox posts non-blocking messages to Inbox')
     if (extras.length > 0) parts.push(`${extras.join('; ')}.`)
     const body =
       parts.length > 0
@@ -495,9 +500,9 @@ export function serviceInstructions(
     const tabsOn = hasTool('browser_tabs')
     const tail =
       navOn && tabsOn
-        ? ' Reuse your active tab with browser_navigate, keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
+        ? ' Reuse your active tab; external temporary tabs close at turn end unless keep_open is true (or browser_tabs (action: "close")).'
         : navOn
-          ? ' Reuse your active tab with browser_navigate and keep user-facing tabs open.'
+          ? ' Reuse your active tab; external temporary tabs close at turn end unless keep_open is true.'
           : tabsOn
             ? ' Keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
             : ''
@@ -547,8 +552,9 @@ export function serviceInstructions(
       : []),
     ...(isGuideGroupEnabled('genui', flags)
       ? [
-          'In-session GenUI: render_ui renders interactive configurators, calculators, tables, charts or ' +
-            `forms inline in the thread (passive or blocking until submit).${topicSuffix('genui')}`,
+          'In-session GenUI: use render_ui sparingly for blocking or live-updating interactive ' +
+            'configurators, calculators, or forms when plain Markdown and ui blocks are not ' +
+            `enough.${topicSuffix('genui')}`,
         ]
       : []),
     ...(sessionsOn ? [sessionsLine()] : []),
@@ -656,7 +662,7 @@ const GUIDE_TOPIC_DESC: ReadonlyArray<readonly [GuideTopic, string]> = [
   ['routines', 'routines (scheduled prompts)'],
   ['mcp', 'mcp (MCP servers)'],
   ['bots', 'bots (long-lived coordinators)'],
-  ['genui', 'genui (inline UI)'],
+  ['genui', 'genui (inline UI, cards of your own)'],
   ['ssh', 'ssh (managed SSH servers)'],
 ]
 

@@ -1,7 +1,8 @@
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
-import { parseWorkbook, workbookText, type Workbook } from '@shared/artifact-sheet'
+import { parseWorkbook, SHEET_LIMITS, workbookText, type Workbook } from '@shared/artifact-sheet'
+import { sheetCsv } from '@shared/sheet-csv'
 import { workbookXlsx, xlsxWorkbook } from './xlsx'
 
 /** The workbook as Excel would hold it, read back from the exported file. */
@@ -417,5 +418,174 @@ describe('what xlsxWorkbook says it left out', () => {
       ],
     })
     expect((await xlsxWorkbook(written)).lost).toEqual([])
+  })
+
+  it('preserves native Excel error values distinct from same-text strings across round-trip', async () => {
+    const errors = ['#N/A', '#DIV/0!', '#REF!', '#VALUE!', '#NAME?', '#NUM!', '#NULL!'] as const
+    const source = new ExcelJS.Workbook()
+    const sheet = source.addWorksheet('Data')
+    errors.forEach((code, index) => {
+      sheet.getCell(`A${index + 1}`).value = { error: code }
+    })
+    // Same display text as A1, but stored as a plain string cell.
+    sheet.getCell('A8').value = '#N/A'
+    sheet.getCell('B1').value = { formula: 'ISERROR(A1)', result: true }
+    sheet.getCell('B2').value = { formula: '1/0', result: { error: '#DIV/0!' } }
+    sheet.getCell('B3').value = { formula: '"#DIV/0!"', result: '#DIV/0!' }
+
+    const initialBytes = new Uint8Array(await source.xlsx.writeBuffer())
+    const imported = await xlsxWorkbook(initialBytes)
+    expect(imported.lost).toEqual([])
+    expect(parseWorkbook(workbookText(imported.book))).toHaveProperty('book')
+    expect(imported.book.sheets[0]!.cells.A1).toEqual({ v: '#N/A', error: true })
+    expect(imported.book.sheets[0]!.cells.A8).toBe('#N/A')
+    expect(imported.book.sheets[0]!.cells.B2).toEqual({
+      v: '#DIV/0!',
+      f: '=1/0',
+      error: true,
+    })
+    expect(imported.book.sheets[0]!.cells.B3).toEqual({
+      v: '#DIV/0!',
+      f: '="#DIV/0!"',
+    })
+
+    // Edit an unrelated cell and export back to .xlsx.
+    const edited: Workbook = structuredClone(imported.book)
+    edited.sheets[0]!.cells.C1 = 'note'
+    const written = await workbookXlsx('Test', edited)
+
+    const reloaded = new ExcelJS.Workbook()
+    await reloaded.xlsx.load(written as unknown as ArrayBuffer)
+    const outSheet = reloaded.worksheets[0]!
+    errors.forEach((code, index) => {
+      const cell = outSheet.getCell(`A${index + 1}`)
+      expect(cell.type).toBe(ExcelJS.ValueType.Error)
+      expect(cell.value).toEqual({ error: code })
+    })
+    expect(outSheet.getCell('A8').type).toBe(ExcelJS.ValueType.String)
+    expect(outSheet.getCell('A8').value).toBe('#N/A')
+    expect(outSheet.getCell('B1').formula).toBe('ISERROR(A1)')
+    expect(outSheet.getCell('B1').result).toBe(true)
+    expect(outSheet.getCell('B2').formula).toBe('1/0')
+    expect(outSheet.getCell('B2').result).toEqual({ error: '#DIV/0!' })
+    expect(outSheet.getCell('B3').formula).toBe('"#DIV/0!"')
+    expect(outSheet.getCell('B3').result).toBe('#DIV/0!')
+    expect(outSheet.getCell('C1').value).toBe('note')
+
+    const xml = await (
+      await JSZip.loadAsync(written)
+    )
+      .file('xl/worksheets/sheet1.xml')!
+      .async('string')
+    expect(xml).toContain('<c r="A1" t="e"><v>#N/A</v></c>')
+    expect(xml).toMatch(/<c r="A8" t="s">/)
+    expect(xml).toContain('<c r="B2" t="e"><f>1/0</f><v>#DIV/0!</v></c>')
+    expect(xml).toContain('<c r="B3" t="str"><f>&quot;#DIV/0!&quot;</f><v>#DIV/0!</v></c>')
+  })
+
+  it('preserves 256-char multi-select filter values across CSV export and XLSX write-back (#13405)', async () => {
+    const long256 = 'a'.repeat(256)
+    const read = await made(
+      (_, sheet) => {
+        sheet.getCell('A1').value = 'Code'
+        sheet.getCell('A2').value = long256
+        sheet.getCell('A3').value = '12'
+        sheet.getCell('A4').value = 'other'
+        sheet.getRow(4).hidden = true
+      },
+      {
+        'xl/worksheets/sheet1.xml': (xml) =>
+          xml.replace(
+            '</sheetData>',
+            `</sheetData><autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="12"/><filter val="${long256}"/></filters></filterColumn></autoFilter>`,
+          ),
+      },
+    )
+    expect(read.lost).toEqual([])
+    expect(read.book.sheets[0]!.filter).toEqual({
+      range: 'A1:A4',
+      columns: { A: { values: ['12', long256] } },
+    })
+    expect(parseWorkbook(workbookText(read.book))).toHaveProperty('book')
+
+    const edited: Workbook = structuredClone(read.book)
+    edited.sheets[0]!.cells.D1 = 'edit'
+    expect(sheetCsv(edited, edited.sheets[0]!)).toBe(`Code,,,edit\r\n${long256},,,\r\n12,,,\r\n`)
+
+    const written = await workbookXlsx('Test', edited)
+    const xml = await (
+      await JSZip.loadAsync(written)
+    )
+      .file('xl/worksheets/sheet1.xml')!
+      .async('string')
+    expect(xml).toContain(
+      `<autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="12"/><filter val="${long256}"/></filters></filterColumn></autoFilter>`,
+    )
+    expect(xml).not.toMatch(/<row r="2"[^>]*hidden="1"/)
+    expect(xml).not.toMatch(/<row r="3"[^>]*hidden="1"/)
+    expect(xml).toMatch(/<row r="4"[^>]*hidden="1"/)
+  })
+
+  it('reports filter loss and avoids re-hiding visible rows when filter criteria exceed supported limits (#13405)', async () => {
+    const overLimit = 'a'.repeat(SHEET_LIMITS.filterValue + 1)
+    const overLong = await made(
+      (_, sheet) => {
+        sheet.getCell('A1').value = 'Code'
+        sheet.getCell('A2').value = 'matched-long'
+        sheet.getCell('A3').value = '12'
+        sheet.getCell('A4').value = 'hidden-row'
+        sheet.getRow(4).hidden = true
+      },
+      {
+        'xl/worksheets/sheet1.xml': (xml) =>
+          xml.replace(
+            '</sheetData>',
+            `</sheetData><autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="12"/><filter val="${overLimit}"/></filters></filterColumn></autoFilter>`,
+          ),
+      },
+    )
+    expect(overLong.lost).toEqual([{ kind: 'filters', count: 1 }])
+    expect(overLong.book.sheets[0]!.filter).toEqual({ range: 'A1:A4' })
+    expect(sheetCsv(overLong.book, overLong.book.sheets[0]!)).toBe('Code\r\nmatched-long\r\n12\r\n')
+    const overLongXml = await (
+      await JSZip.loadAsync(await workbookXlsx('Test', overLong.book))
+    )
+      .file('xl/worksheets/sheet1.xml')!
+      .async('string')
+    expect(overLongXml).not.toMatch(/<row r="2"[^>]*hidden="1"/)
+    expect(overLongXml).not.toMatch(/<row r="3"[^>]*hidden="1"/)
+    expect(overLongXml).toMatch(/<row r="4"[^>]*hidden="1"/)
+
+    // Excess filter count (> filterValues), mixed dateGroupItem, and partially over-limit customFilters
+    // must each report filter loss and drop that column criterion whole instead of truncating it.
+    const manyFilters = Array.from(
+      { length: SHEET_LIMITS.filterValues + 1 },
+      (_, i) => `<filter val="v${i}"/>`,
+    ).join('')
+    for (const columnXml of [
+      `<filters>${manyFilters}</filters>`,
+      '<filters><filter val="12"/><dateGroupItem year="2026" dateTimeGrouping="year"/></filters>',
+      `<customFilters><customFilter operator="equal" val="12"/><customFilter operator="equal" val="${overLimit}"/></customFilters>`,
+    ]) {
+      const read = await made(
+        (_, sheet) => {
+          sheet.getCell('A1').value = 'Code'
+          sheet.getCell('A2').value = 'kept-row'
+          sheet.getCell('A3').value = '12'
+        },
+        {
+          'xl/worksheets/sheet1.xml': (xml) =>
+            xml.replace(
+              '</sheetData>',
+              `</sheetData><autoFilter ref="A1:A3"><filterColumn colId="0">${columnXml}</filterColumn></autoFilter>`,
+            ),
+        },
+      )
+      expect(read.lost, columnXml.slice(0, 60)).toEqual([{ kind: 'filters', count: 1 }])
+      expect(read.book.sheets[0]!.filter, columnXml.slice(0, 60)).toEqual({ range: 'A1:A3' })
+      expect(sheetCsv(read.book, read.book.sheets[0]!), columnXml.slice(0, 60)).toBe(
+        'Code\r\nkept-row\r\n12\r\n',
+      )
+    }
   })
 })

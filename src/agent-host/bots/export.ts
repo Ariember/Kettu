@@ -18,8 +18,10 @@ export interface BotExportChat {
 export interface BotExportInput {
   bot: Bot
   roleMarkdown: string
-  /** The uploaded avatar image, when the Bot has one. */
+  /** The uploaded or primary pack avatar image, when the Bot has one. */
   avatar: BotMoveFile | null
+  /** Every file the Bot's avatar uses (state images, motion rig JSON and rig assets). */
+  avatars?: BotMoveFile[]
   chats: BotExportChat[]
   memory: BotMoveFile[]
   space: BotMoveFile[]
@@ -66,8 +68,11 @@ export async function botExportZip(input: BotExportInput): Promise<Uint8Array> {
     { path: 'bot.json', data: `${JSON.stringify(definitionOf(input.bot), null, 2)}\n` },
     { path: 'ROLE.md', data: input.roleMarkdown },
   ]
-  if (input.avatar) {
-    entries.push({ path: input.avatar.path, data: Buffer.from(input.avatar.data, 'base64') })
+  const avatars = new Map<string, BotMoveFile>()
+  if (input.avatar) avatars.set(input.avatar.path, input.avatar)
+  for (const file of input.avatars ?? []) avatars.set(file.path, file)
+  for (const file of avatars.values()) {
+    entries.push({ path: file.path, data: Buffer.from(file.data, 'base64') })
   }
   input.chats.forEach((chat, index) => {
     // The number keeps chats of the same title apart.
@@ -77,12 +82,24 @@ export async function botExportZip(input: BotExportInput): Promise<Uint8Array> {
       data: chatMarkdown(chat, input.agentName),
     })
   })
-  for (const file of input.memory) {
-    entries.push({ path: `memory/${file.path}`, data: Buffer.from(file.data, 'base64') })
+  const addMoveFiles = (prefix: string, files: readonly BotMoveFile[]): void => {
+    for (const file of files) {
+      const path = `${prefix}/${file.path}`
+      if (file.kind === 'dir') {
+        entries.push({ path, kind: 'directory', data: '' })
+      } else if (file.kind === 'symlink') {
+        entries.push({ path, kind: 'symlink', data: file.linkTarget ?? '' })
+      } else {
+        entries.push({
+          path,
+          data: Buffer.from(file.data, 'base64'),
+          ...(file.mode !== undefined && { mode: 0o100000 | (file.mode & 0o777) }),
+        })
+      }
+    }
   }
-  for (const file of input.space) {
-    entries.push({ path: `space/${file.path}`, data: Buffer.from(file.data, 'base64') })
-  }
+  addMoveFiles('memory', input.memory)
+  addMoveFiles('space', input.space)
   const zip = await writeZipBuffer(entries, { compression: 'deflate' })
   return new Uint8Array(zip.buffer, zip.byteOffset, zip.byteLength)
 }

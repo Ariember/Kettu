@@ -256,6 +256,8 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'appearance.effortGlow',
   'appearance.effortStyle',
   'appearance.effortTranslated',
+  'appearance.modelLine',
+  'appearance.newSessionGlow',
   'appearance.reduceMotion',
   'thread.restorePromptOnCancel',
   'thread.restoreAttachmentsOnCancel',
@@ -279,6 +281,7 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'notifications.pluginKinds',
   'notifications.sound',
   'notifications.soundTiming',
+  'notifications.toastDuration',
   'notifications.sounds',
   'notifications.badge',
 ] as const

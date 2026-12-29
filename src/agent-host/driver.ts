@@ -53,6 +53,8 @@ export interface DriverContext {
   platform?: Platform
   /** 启动该智能体主进程时的 PID 与启动时间戳，用于定向终止其后台子进程。 */
   process?: ProcessId
+  /** Opt-in hard abort cap for consecutive identical tool-call loops, or null when off. */
+  toolLoopAbortCap?: () => number | null
 }
 
 export interface StoredConfig {
@@ -112,6 +114,8 @@ export interface HostedContext extends DriverContext {
   claudeSettingsDir?: string
   /** Kettu's folder for the files a session on a model provider reads, one folder per run. */
   providerRuns?: string
+  /** Waits (bounded) for post-ready leftover provider-run recovery before creating a new run. */
+  waitForProviderRunsReady?(): Promise<void>
   /** The environment that turns a folder's own config off, for an `acp-folders` agent. */
   folderConfigOff?: Readonly<Record<string, string>>
   /** The launch arguments that turn it off along with `folderConfigOff`. */

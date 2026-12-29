@@ -1,17 +1,12 @@
-use gpui::{
-    ClipboardItem, Context, Div, Entity, Focusable, MouseButton, Window, div, prelude::*, px,
-};
-use gpui_component::{
-    input::{Input, InputEvent, InputState},
-    tooltip::Tooltip,
-};
+use gpui::{ClipboardItem, Context, Div, Window, div, prelude::*, px};
+use gpui_component::tooltip::Tooltip;
 
 use super::controls::{GITHUB_CLI_URL, open_public_url};
 use crate::{
     Workbench,
     settings::controls::{
-        PillTone, card, first_group_head, ghost_btn, group_head, inline_select_menu, page_header,
-        secondary_btn, select_trigger, setting_row, status_pill, switch_btn,
+        NumberField, PillTone, card, first_group_head, ghost_btn, group_head, inline_select_menu,
+        page_header, secondary_btn, select_trigger, setting_row, status_pill, switch_btn,
     },
     settings_live::developer::{CliState, GitTools, PathKind},
     ui::{col, row},
@@ -54,44 +49,20 @@ pub(in crate::settings) fn render(
 
 fn git_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
-    let input = autofix_input(this, window, cx);
     let state = this.settings.row_state();
-    let invalid = this.settings.autofix_invalid;
-    let autofix = row()
-        .gap(px(8.))
-        .when(invalid, |el| {
-            el.child(
-                crate::ui::test_target(div(), "developer-autofix-invalid")
-                    .max_w(px(160.))
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("danger"))
-                    .child(
-                        t.setting("git.autoFixMaxFailures.invalid")
-                            .replace("{{min}}", "1")
-                            .replace("{{max}}", "20"),
-                    ),
-            )
-        })
-        .child(
-            crate::ui::test_target(row(), "developer-autofix-input")
-                .w(px(90.))
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c(if invalid { "danger" } else { "border-default" }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Input::new(&input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .px_0()
-                        .py_0()
-                        .w_full(),
-                ),
-        );
+    let autofix = NumberField::AutofixFailures.render(
+        this,
+        t.setting("git.autoFixMaxFailures.name"),
+        Some(u16::from(this.settings.autofix_max_failures)),
+        window,
+        cx,
+        |this, value, _, cx| {
+            if let Some(limit) = value {
+                this.settings.autofix_max_failures = limit as u8;
+                this.sync_live_settings(cx);
+            }
+        },
+    );
     let dev = &this.live_settings.developer;
     let pending = |id, cx: &mut Context<Workbench>| {
         if this.live.is_none() {
@@ -380,78 +351,6 @@ fn path_picker(this: &Workbench, kind: PathKind, cx: &mut Context<Workbench>) ->
         })
 }
 
-fn parse_limit(raw: &str) -> Result<Option<u8>, ()> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
-    }
-    text.parse::<u8>()
-        .ok()
-        .filter(|n| (1..=20).contains(n))
-        .map(Some)
-        .ok_or(())
-}
-
-fn autofix_input(
-    this: &mut Workbench,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) -> Entity<InputState> {
-    let saved = this.settings.autofix_max_failures.to_string();
-    if let Some(input) = this.settings.autofix_input.clone() {
-        let state = input.read(cx);
-        if !this.settings.autofix_invalid
-            && !state.is_composing()
-            && !state.focus_handle(cx).is_focused(window)
-            && state.value().as_ref() != saved
-        {
-            input.update(cx, |state, cx| state.set_value(saved, window, cx));
-        }
-        return input;
-    }
-    let input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .default_value(saved)
-            .validate(|value, _| value.chars().count() <= 2)
-    });
-    let sub = cx.subscribe_in(
-        &input,
-        window,
-        |this, input, event: &InputEvent, window, cx| {
-            if input.read(cx).is_composing() {
-                return;
-            }
-            let raw = input.read(cx).value().to_string();
-            let parsed = parse_limit(&raw);
-            this.settings.autofix_invalid = parsed.is_err();
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                if let Ok(value) = parsed {
-                    if let Some(limit) = value
-                        && limit != this.settings.autofix_max_failures
-                    {
-                        this.settings.autofix_max_failures = limit;
-                        this.sync_live_settings(cx);
-                    }
-                    let saved = this.settings.autofix_max_failures.to_string();
-                    if saved != raw {
-                        input.update(cx, |state, cx| state.set_value(saved, window, cx));
-                    }
-                }
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.settings.focus_active_nav(window, cx);
-                }
-            }
-            cx.notify();
-        },
-    );
-    this.settings._autofix_subscription = Some(sub);
-    this.settings.autofix_input = Some(input.clone());
-    input
-}
-
 fn worktree_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let state = this.settings.row_state();
@@ -472,6 +371,34 @@ fn worktree_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             Some(t.setting("git.newSessionWorkspace.rememberHint")),
         ),
     ];
+    let project = this
+        .sessions
+        .get(this.active)
+        .and_then(|session| this.live.as_ref()?.project(&session.project))
+        .filter(|project| project.git && !project.missing && project.handle().is_some());
+    let bots = if let Some(project) = project {
+        let path = project.path.clone();
+        secondary_btn(
+            t,
+            "devtools-open-project-worktrees",
+            &t.setting("git.botsOnCurrentBranch.openProject")
+                .replace("{{name}}", &project.name),
+            None,
+            cx,
+            move |this, window, cx| {
+                this.close_settings(window, cx);
+                this.open_project_worktree_settings(path.clone(), window, cx);
+            },
+        )
+        .max_w(px(234. * t.ui_scale()))
+        .into_any_element()
+    } else {
+        div()
+            .text_size(px(t.ui))
+            .text_color(t.c("shell-muted"))
+            .child(t.setting("git.botsOnCurrentBranch.value"))
+            .into_any_element()
+    };
     let current = this.settings.new_session_workspace;
     let menu = "select-devtools-workspace";
     card(t, false)
@@ -512,6 +439,15 @@ fn worktree_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             t.setting("git.worktreeRoot.name"),
             Some(t.setting("git.worktreeRoot.description")),
             path_picker(this, PathKind::Worktree, cx),
+        ))
+        .child(setting_row(
+            t,
+            "devtools-bots-on-current-branch",
+            state,
+            false,
+            t.setting("git.botsOnCurrentBranch.name"),
+            Some(t.setting("git.botsOnCurrentBranch.description")),
+            bots,
         ))
 }
 
@@ -568,20 +504,4 @@ fn terminal_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 ),
             )))
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn autofix_commit_rejects_fractional_signed_and_out_of_range_counts() {
-        for invalid in ["0", "21", "-1", "+1", "1.1", "a", "３"] {
-            assert_eq!(parse_limit(invalid), Err(()), "{invalid}");
-        }
-        assert_eq!(parse_limit("  "), Ok(None));
-        assert_eq!(parse_limit("1"), Ok(Some(1)));
-        assert_eq!(parse_limit("03"), Ok(Some(3)));
-        assert_eq!(parse_limit("20"), Ok(Some(20)));
-    }
 }

@@ -1,4 +1,4 @@
-//! In-app branding uses vector artwork. The OS taskbar and tray use the packaged PNGs.
+//! The taskbar and tray share the packaged PNGs. In-app icons use vectors where available.
 mod tray;
 #[cfg(windows)]
 mod windows;
@@ -20,44 +20,66 @@ pub(crate) fn render_icon(bytes: &[u8], side: i32) -> Arc<RenderImage> {
 }
 
 macro_rules! app_icons {
-    ($($(#[$attr:meta])* $variant:ident => $name:literal),+ $(,)?) => {
+    (vector: [$($(#[$attr:meta])* $variant:ident => $name:literal),+ $(,)?],
+     raster: [$($raster:ident => $png:literal),+ $(,)?]) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "kebab-case")]
-        pub(crate) enum AppIcon { $($(#[$attr])* $variant),+ }
+        pub(crate) enum AppIcon { $($(#[$attr])* $variant),+, $($raster),+ }
 
         impl AppIcon {
-            const ALL: &'static [Self] = &[$(Self::$variant),+];
+            const ALL: &'static [Self] = &[$(Self::$variant),+, $(Self::$raster),+];
 
             fn png(self) -> &'static [u8] {
-                match self { $(Self::$variant => include_bytes!(concat!("../../../../../resources/app-icons/", $name, ".png"))),+ }
+                match self {
+                    $(Self::$variant => include_bytes!(concat!("../../../../../resources/app-icons/", $name, ".png")),)+
+                    $(Self::$raster => include_bytes!(concat!("../../../../../resources/app-icons/", $png, ".png")),)+
+                }
             }
 
-            fn svg(self) -> &'static [u8] {
-                match self { $(Self::$variant => include_bytes!(concat!("../../../assets/app-icons/", $name, ".svg"))),+ }
+            fn svg(self) -> Option<&'static [u8]> {
+                match self {
+                    $(Self::$variant => Some(include_bytes!(concat!("../../../assets/app-icons/", $name, ".svg"))),)+
+                    $(Self::$raster => None,)+
+                }
             }
 
             fn label(self, t: Theme) -> &'static str {
-                match self { $(Self::$variant => t.setting(concat!("appearance.appIcon.options.", $name))),+ }
+                match self {
+                    $(Self::$variant => t.setting(concat!("appearance.appIcon.options.", $name)),)+
+                    $(Self::$raster => t.setting(concat!("appearance.appIcon.options.", $png)),)+
+                }
             }
 
-            pub(crate) fn image(self) -> Arc<RenderImage> {
-                // UI glyphs never exceed 56 logical pixels. Cache a ready-to-paint
-                // 2× frame so opening a page never waits on a 1024px async decode.
-                match self { $(Self::$variant => {
-                    static IMAGE: OnceLock<Arc<RenderImage>> = OnceLock::new();
-                    IMAGE.get_or_init(|| render_icon(self.svg(), 112)).clone()
-                }),+ }
+            pub(crate) fn image(self) -> gpui::ImageSource {
+                // The curled SVGs embed WebP bitmaps. Let GPUI decode the packaged PNG
+                // asynchronously and keep the existing 2x cache for true vectors.
+                match self {
+                    $(Self::$variant => {
+                        static CACHE: OnceLock<Arc<RenderImage>> = OnceLock::new();
+                        CACHE.get_or_init(|| render_icon(self.svg().unwrap(), 112)).clone().into()
+                    },)+
+                    $(Self::$raster => {
+                        static CACHE: OnceLock<Arc<Image>> = OnceLock::new();
+                        CACHE.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, self.png().to_vec()))).clone().into()
+                    },)+
+                }
             }
         }
     };
 }
 
 app_icons!(
-    #[default] Kettu => "kettu", Ink => "ink", Paper => "paper", OrangeFlat => "orange-flat",
-    InkSheets => "ink-sheets", PaperSheets => "paper-sheets",
-    OrigamiKettu => "origami-kettu", OrigamiWarm => "origami-warm", OrigamiOrange => "origami-orange",
-    OrigamiInk => "origami-ink", OrigamiPaper => "origami-paper", OrigamiNight => "origami-night",
-    OrigamiSage => "origami-sage", OrigamiIndigo => "origami-indigo", OrigamiRose => "origami-rose",
+    vector: [
+        #[default] Kettu => "kettu", Ink => "ink", Paper => "paper", OrangeFlat => "orange-flat",
+        InkSheets => "ink-sheets", PaperSheets => "paper-sheets",
+        OrigamiKettu => "origami-kettu", OrigamiWarm => "origami-warm", OrigamiOrange => "origami-orange",
+        OrigamiInk => "origami-ink", OrigamiPaper => "origami-paper", OrigamiNight => "origami-night",
+        OrigamiSage => "origami-sage", OrigamiIndigo => "origami-indigo", OrigamiRose => "origami-rose",
+    ],
+    raster: [
+        CurledWarm => "curled-warm", CurledNight => "curled-night",
+        CurledSnow => "curled-snow", CurledInk => "curled-ink",
+    ]
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,7 +252,11 @@ pub(super) fn icon_groups(
         ),
         (
             t.setting("appearance.appIcon.groups.origami"),
-            &AppIcon::ALL[6..],
+            &AppIcon::ALL[6..15],
+        ),
+        (
+            t.setting("appearance.appIcon.groups.curled"),
+            &AppIcon::ALL[15..],
         ),
     ] {
         let grid = tile_grid(variants, columns, |app| {
@@ -310,21 +336,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn icon_sets_keep_their_distinct_localized_names() {
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        for &app in AppIcon::ALL {
+            assert!(!app.label(en).is_empty());
+            assert!(!app.label(zh).is_empty());
+        }
+        assert_eq!(AppIcon::ALL[6], AppIcon::OrigamiKettu);
+        assert_eq!(AppIcon::ALL[14], AppIcon::OrigamiRose);
+        for (app, english, chinese) in [
+            (AppIcon::CurledWarm, "Curled Warm", "卷尾暖橙"),
+            (AppIcon::CurledNight, "Curled Night", "卷尾夜橙"),
+            (AppIcon::CurledSnow, "Curled Snow", "卷尾白狐"),
+            (AppIcon::CurledInk, "Curled Ink", "卷尾墨狐"),
+        ] {
+            assert_eq!(app.label(en), english);
+            assert_eq!(app.label(zh), chinese);
+        }
+    }
+
+    #[test]
     fn each_app_icon_has_a_stable_image_and_wire_name() {
-        assert_eq!(AppIcon::ALL.len(), 15);
+        assert_eq!(AppIcon::ALL.len(), 19);
         for &app in AppIcon::ALL {
             let value = serde_json::to_value(app).unwrap();
-            assert_eq!(serde_json::from_value::<AppIcon>(value).unwrap(), app);
-            assert!(Arc::ptr_eq(&app.image(), &app.image()));
-            let image = app.image();
+            assert_eq!(
+                serde_json::from_value::<AppIcon>(value.clone()).unwrap(),
+                app
+            );
+            assert!(app.png().starts_with(b"\x89PNG"));
+            let image = match (app.image(), app.image()) {
+                (gpui::ImageSource::Render(first), gpui::ImageSource::Render(next)) => {
+                    assert!(Arc::ptr_eq(&first, &next));
+                    assert!(
+                        std::str::from_utf8(app.svg().unwrap())
+                            .unwrap()
+                            .contains("<svg")
+                    );
+                    first
+                }
+                (gpui::ImageSource::Image(first), gpui::ImageSource::Image(next)) => {
+                    assert!(Arc::ptr_eq(&first, &next));
+                    assert!(value.as_str().unwrap().starts_with("curled-"));
+                    assert!(app.svg().is_none());
+                    let pixels = decode(app.png()).unwrap();
+                    assert!(pixels.width() >= 112 && pixels.width() == pixels.height());
+                    assert!(pixels.pixels().any(|pixel| pixel[3] == 255));
+                    continue;
+                }
+                _ => panic!("Unexpected image source for {app:?}"),
+            };
             let pixels = image.as_bytes(0).unwrap();
             assert_eq!(pixels.len(), 112 * 112 * 4, "{app:?}");
             assert!(
                 pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255),
                 "{app:?}"
             );
-            assert!(std::str::from_utf8(app.svg()).unwrap().contains("<svg"));
-            assert!(app.png().starts_with(b"\x89PNG"));
         }
     }
 

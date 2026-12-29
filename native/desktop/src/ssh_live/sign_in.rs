@@ -485,7 +485,13 @@ impl Workbench {
     }
 
     pub(crate) fn render_ssh_sign_in_modal(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let current = self.live_ssh.sign_in.current()?;
+        crate::settings::themes::secure_dialog(|| self.ssh_dialog(cx))
+    }
+
+    fn ssh_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Some(current) = self.live_ssh.sign_in.current() else {
+            return self.ssh_settings_modal(cx);
+        };
         let panel = self.render_ssh_sign_in_panel(self.theme, cx)?;
         Some(
             div()

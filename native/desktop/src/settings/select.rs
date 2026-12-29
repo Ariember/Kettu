@@ -143,7 +143,10 @@ pub(super) fn trigger_keyed(
             }
         }))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            if !open && matches!(event.keystroke.key.as_str(), "up" | "down") {
+            if !open
+                && menu_navigation(event)
+                && matches!(event.keystroke.key.as_str(), "up" | "down")
+            {
                 show(this, id, item, for_key.get(), window, cx);
                 window.prevent_default();
                 cx.stop_propagation();
@@ -219,6 +222,15 @@ struct SelectOverlay {
     enabled: Vec<bool>,
     panel: Option<Div>,
     view: WeakEntity<Workbench>,
+}
+
+fn menu_navigation(event: &KeyDownEvent) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    !modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && !modifiers.shift
+        && !crate::keys::is_ime_preedit(&event.keystroke)
 }
 
 fn step_enabled(key: &str, current: usize, enabled: &[bool]) -> Option<usize> {
@@ -308,10 +320,10 @@ impl RenderOnce for SelectOverlay {
         let view = owner.downgrade();
         let key_scroll = scroll.clone();
         let min_width = match id {
-            "settings-host-options" => 224.,
+            "settings-host-options" => 168.,
             "wf-default-opt" => 272.,
             "agent-light-model-opt" | "agent-thinking-model-opt" => MODEL_MENU_WIDTH,
-            _ => 168.,
+            _ => 210.,
         } * t.ui_scale();
         let width = window.viewport_size().width - px(16.);
         let replace = panel.is_some()
@@ -346,13 +358,16 @@ impl RenderOnce for SelectOverlay {
             .overflow_y_scroll()
             .track_scroll(&scroll)
             .w(bounds.size.width.max(px(min_width)).min(width))
-            .max_h(available.clamp(px(80.), px(360. * t.ui_scale())))
+            .max_h(available.max(px(80.)))
             .p(px(4.))
             .gap(px(1.))
             .rounded(px(12.))
-            .bg(t.c("popover"))
-            .shadow(crate::ui::elevated_card_shadow(t, t.c("shell-line-strong")))
+            .bg(t.c("shell-card"))
+            .shadow(super::controls::menu_shadows(t))
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if !menu_navigation(event) {
+                    return;
+                }
                 let current = focus
                     .iter()
                     .position(|h| h.is_focused(window))
@@ -369,9 +384,14 @@ impl RenderOnce for SelectOverlay {
                 el.flex_shrink_0().when(enabled, |el| {
                     el.track_focus(handle)
                         .tab_stop(false)
-                        .focus_visible(|s| s.bg(t.c("shell-hover")))
+                        .focus_visible(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
                 })
             }));
+        let list = div().relative().child(list).child(crate::ui::scrollbar(
+            (gpui::ElementId::from(id), "scrollbar"),
+            &scroll,
+            t,
+        ));
         // Keep an attached submenu inside the same dismissal boundary. At
         // small widths its Back action leads to the original list.
         let list = crate::ui::row()

@@ -4,8 +4,7 @@
     "board": "看板",
     "files": "文件",
     "closePane": "关闭窗格",
-    "leaveSession": "离开会话",
-    "sideChatNews": "有新回答"
+    "leaveSession": "离开会话"
   },
   "hostBanner": {
     "restarting": "正在重启智能体后台进程，会话会自动恢复。",
@@ -16,6 +15,23 @@
     "reloadWindow": "重新加载窗口",
     "restart": "重启",
     "reportProblem": "报告问题"
+  },
+  "hostNotice": {
+    "silent": "后台没有响应",
+    "silentNote": "会话暂时不更新",
+    "silentNoteFor": "已 {{time}}，会话暂时不更新",
+    "silentIdleNote": "没有会话在运行",
+    "silentIdleNoteFor": "已 {{time}}，没有会话在运行",
+    "interrupts_other": "重启会中断 {{count}} 个会话",
+    "interruptsNote": "已写的内容会保留，重启后点“继续执行”接着做。",
+    "more_other": "另外 {{count}} 个",
+    "restartNow": "重启后台",
+    "wait": "再等等",
+    "restarting": "正在重启后台…",
+    "stopped": "后台已停止",
+    "stoppedNote": "自动重启没有成功",
+    "revoked": "窗口已断开连接",
+    "revokedNote": "后台的任务不受影响，重新加载就能恢复。"
   },
   "unreadable": {
     "sessions": {
@@ -34,8 +50,14 @@
       "entries_other": "有 {{count}} 条 Bot 记录没能读出来",
       "whole": "Bot 的对话和工作请求没能读出来"
     },
+    "providers": {
+      "entries_other": "有 {{count}} 个模型服务商没能读出来",
+      "whole": "模型服务商列表没能读出来"
+    },
     "copy": "原文件保留在 {{path}}",
     "copyName": "原文件保留为 {{name}}",
+    "untouched": "{{path}} 没有改动，在能够读取它之前不会保存更改",
+    "untouchedName": "{{name}} 没有改动，在能够读取它之前不会保存更改",
     "show": "在文件夹中显示"
   },
   "unread": {
@@ -73,6 +95,9 @@
     "wheelZoom": "在对话上缩放",
     "wheel": "滚轮",
     "showShortcuts": "本列表",
+    "filesSearch": "在工作区中查找文件",
+    "newBrowserTab": "新建浏览器标签页",
+    "devTools": "切换浏览器开发者工具",
     "close": "关闭标签或离开会话",
     "quit": "退出 Kettu",
     "previousSession": "上一个会话",
@@ -91,7 +116,7 @@
     "addFiles": "添加文件或照片",
     "addMenu": "打开 + 菜单",
     "captureArea": "截取区域到输入框",
-    "stashPrompt": "暂存草稿或展开暂存列表",
+    "stashPrompt": "暂存草稿或打开暂存箱",
     "toggleTerminal": "显示或隐藏终端",
     "newTerminal": "新建终端",
     "askSelection": "询问选中的内容",
@@ -106,7 +131,7 @@
       "terminal": "终端",
       "git": "Git"
     },
-    "sideChat": "打开、聚焦或收起侧聊"
+    "sideChat": "打开或收起侧聊"
   },
   "topBar": {
     "showSidebar": "显示侧边栏",
@@ -190,6 +215,15 @@
       "title": "在侧边面板里打开",
       "text": "会话旁边打开的东西都排在一排标签里，智能体打开的也在这里。"
     },
+    "cards": {
+      "noChanges": "没有改动",
+      "off": {
+        "noProject": "未选项目",
+        "firstMessage": "先发消息",
+        "noDevices": "缺 SDK",
+        "otherHost": "仅限这台电脑"
+      }
+    },
     "unavailable": {
       "noProjectTitle": "尚未选择项目",
       "noProjectText": "在新建会话页选择一个项目后，即可使用此面板。",
@@ -204,7 +238,6 @@
       "git": "Git",
       "board": "看板",
       "swarm": "Swarm",
-      "sideChat": "侧聊",
       "requests": "请求",
       "computer": "电脑",
       "artifact": "产物",
@@ -236,6 +269,7 @@
   },
   "turnNotice": {
     "open": "打开",
+    "dismissAll": "全部关闭",
     "finished_other": "{{count}} 个会话已结束",
     "waiting_other": "{{count}} 个会话需要你看一下",
     "andMore_other": "{{names}} 等另外 {{count}} 个会话"

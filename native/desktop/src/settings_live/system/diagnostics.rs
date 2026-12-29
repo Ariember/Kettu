@@ -492,6 +492,66 @@ impl Workbench {
         .detach();
     }
 
+    pub(crate) fn request_settings_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &self.live_settings.system.diagnostics;
+        if self.live.is_none()
+            || self.is_remote_workspace()
+            || !self.services_ready()
+            || state.pending.is_some()
+            || state.restarting
+            || self.live_settings.close_prompt
+        {
+            return;
+        }
+        let t = self.theme;
+        if state
+            .status
+            .as_ref()
+            .is_some_and(|s| s.recording_until != 0)
+        {
+            self.notice(
+                t.tr("Stop recording before restarting.", "重启前请先停止录制。"),
+                cx,
+            );
+            return;
+        }
+        // The exit guard checks this workbench's drafts and writes. Other windows
+        // have independent editors, so their loss needs its own confirmation.
+        if cx.windows().len() <= 1 {
+            self.restart_with_exit_guard(false, window, cx);
+            return;
+        }
+        let choice = window.prompt(
+            PromptLevel::Warning,
+            t.tr("Restart Kettu?", "重启 Kettu？"),
+            Some(t.tr(
+                "Restarting closes all windows. Unsaved changes in other windows will be lost.",
+                "重启会关闭所有窗口，其他窗口中未保存的修改将丢失。",
+            )),
+            &[
+                PromptButton::cancel(t.tr("Cancel", "取消")),
+                PromptButton::new(t.setting("advanced.restart.button")),
+            ],
+            cx,
+        );
+        self.live_settings.close_prompt = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = matches!(choice.await, Ok(1));
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    this.live_settings.close_prompt = false;
+                    if confirmed
+                        && this.overlay == Some(Overlay::Settings)
+                        && this.settings.section == SectionId::Advanced
+                    {
+                        this.restart_with_exit_guard(false, window, cx);
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn confirm_debug_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.live.is_none() || self.is_remote_workspace() {
             self.notice(

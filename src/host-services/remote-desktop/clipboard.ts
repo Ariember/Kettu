@@ -53,7 +53,7 @@ export interface ClipboardPeer {
 export interface CameText {
   text: string
   paste: boolean
-  /** Aborted once a newer one came. One to be pasted has none: that is not to be left out. */
+  /** A newer text supersedes a copy. Losing control also cancels pending pastes. */
   signal?: AbortSignal
 }
 
@@ -62,12 +62,13 @@ export class ClipboardShare {
   private peer: ClipboardPeer | null = null
   private assembler = new ClipboardAssembler()
   /** What the clipboard held when last looked at, which is not sent again. */
-  private known: ClipboardText = { kind: 'none' }
+  private known: ClipboardText | null = null
   private looks: NodeJS.Timeout[] = []
   private nextId = 0
   private writes = 0
   /** Ends the writing of the text that came last, unless it is to be pasted. */
   private newest: AbortController | null = null
+  private control = new AbortController()
   private reads = 0
   /** The latest look that has an answer. */
   private answered = 0
@@ -82,6 +83,11 @@ export class ClipboardShare {
   /** Goes on with another device, or with none. What was copied before that stays here. */
   follow(peer: ClipboardPeer | null): void {
     if (peer?.viewerId === this.peer?.viewerId) return
+    this.control.abort()
+    this.newest?.abort()
+    this.control = new AbortController()
+    this.newest = null
+    this.known = null
     this.peer = peer
     this.assembler = new ClipboardAssembler()
     this.stopLooking()
@@ -108,7 +114,7 @@ export class ClipboardShare {
     if (text === null) return null
     this.newest?.abort()
     this.newest = part.paste ? null : new AbortController()
-    return { text, paste: part.paste === true, signal: this.newest?.signal }
+    return { text, paste: part.paste === true, signal: this.newest?.signal ?? this.control.signal }
   }
 
   /** Puts a text that came on the clipboard, one at a time, and says whether it is there now. */
@@ -158,10 +164,12 @@ export class ClipboardShare {
     let turn: number
     try {
       await this.free()
+      if (this.peer !== peer) return
       writes = this.writes
       turn = ++this.reads
-      now = await this.clipboard.read()
+      now = await this.clipboard.read(this.control.signal)
     } catch (error) {
+      if (this.peer !== peer) return
       this.warn(`Could not read the clipboard: ${(error as Error).message}`)
       return
     }
@@ -172,7 +180,7 @@ export class ClipboardShare {
     this.answered = turn
     const before = this.known
     this.known = now
-    if (!send || (now.kind === before.kind && textOf(now) === textOf(before))) return
+    if (!send || !before || (now.kind === before.kind && textOf(now) === textOf(before))) return
     if (now.kind === 'long') peer.send({ type: 'clipboard.long' })
     if (now.kind !== 'text') return
     for (const part of clipboardParts(this.nextId++, now.text)) peer.send(part)

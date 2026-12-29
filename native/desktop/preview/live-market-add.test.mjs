@@ -46,6 +46,7 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
   const localThemeDir = path.join(localRoot, 'solar-theme')
   const localWorkflowFile = path.join(localRoot, 'review.yaml')
   const localAvatarDir = path.join(localRoot, 'fox-avatars')
+  const extractedAvatarDir = path.join(localRoot, 'extracted-avatars')
   const localServerJsonDir = path.join(localRoot, 'local-server')
   await mkdir(localServerJsonDir, { recursive: true })
   await writeFile(
@@ -228,6 +229,14 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
                 valid: true,
               },
               {
+                key: 'avatar-pack:extracted-avatars',
+                kind: 'avatar-pack',
+                name: 'Extracted Pack',
+                localPath: extractedAvatarDir,
+                unpackedFrom: path.join(localRoot, 'avatars.zip'),
+                valid: true,
+              },
+              {
                 key: 'avatar-pack:fox-avatars',
                 kind: 'avatar-pack',
                 name: 'Fox Pack',
@@ -251,6 +260,17 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
                 valid: true,
               },
             ],
+          }
+        case 'avatarPacks.installFolder':
+          assert.equal(params.path, localAvatarDir)
+          return {
+            ok: true,
+            pack: {
+              id: 'fox-pack',
+              name: 'Fox Pack',
+              version: '1.0.0',
+              source: { path: localAvatarDir },
+            },
           }
         case 'market.releaseLocal':
           return undefined
@@ -417,9 +437,9 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
     })
     assert.equal(ghBlob.items.length, 5)
 
-    // Local discovery excludes appearance packages, including their install handles.
+    // Local discovery accepts avatar folders. Themes keep their own installer.
     const local = await svc.handle(0, 3, { action: 'add.inspectLocal', path: localRoot })
-    assert.equal(local.items.length, 5)
+    assert.equal(local.items.length, 6)
     const mcpb = local.items.find((i) => i.kind === 'mcp-server' && i.isMcpb)
     assert.equal(mcpb.isMcpb, true)
     const localSrv = local.items.find((i) => i.kind === 'mcp-server' && !i.isMcpb)
@@ -429,7 +449,20 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
     })
     assert.equal(preparedSrv.pasteText, 'https://mcp.local-srv.example/sse')
 
-    assert.ok(!local.items.some((item) => ['theme', 'avatar-pack'].includes(item.kind)))
+    assert.ok(!local.items.some((item) => item.kind === 'theme'))
+    const pack = local.items.find((item) => item.kind === 'avatar-pack')
+    assert.equal(pack.localPath, localAvatarDir)
+    assert.equal(pack.valid, true)
+    const install = (path) => svc.handle(0, 303, { action: 'avatars.installFolder', path })
+    assert.ok(!local.items.some((item) => item.localPath === extractedAvatarDir))
+    await assert.rejects(install(extractedAvatarDir), { code: 'operation_restricted' })
+    await assert.rejects(install(localPluginDir), { code: 'operation_restricted' })
+    await assert.rejects(install('../pack'), { code: 'invalid_request' })
+    assert.deepEqual(await install(pack.localPath), {
+      action: 'avatars.installFolder',
+      ok: true,
+      pack: { id: 'fox-pack', name: 'Fox Pack', version: '1.0.0' },
+    })
     for (const action of ['add.installTheme', 'add.replaceTheme', 'add.installAvatarPack']) {
       await assert.rejects(svc.handle(0, 302, { action }), { code: 'invalid_request' })
     }
@@ -444,6 +477,7 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
 
     // Release unpacked .zip copy cleanly.
     await svc.handle(0, 6, { action: 'add.releaseLocal' })
+    await assert.rejects(install(localAvatarDir), { code: 'operation_restricted' })
     assert.ok(
       rpcCalls.some(([m, p]) => m === 'market.releaseLocal' && p.path === localSkillDir),
       'releaseLocal cleans up unpacked zip copy',

@@ -10,7 +10,6 @@ mod workflows;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
-use market::rail::RailMode;
 
 use crate::catalog::data::{
     MarketItem, MarketKind, RoutineItem, WorkflowDoc, initial_market_items, initial_routines,
@@ -491,8 +490,8 @@ impl Workbench {
         self.catalog.add_menu_open = false;
         self.catalog.sort_menu_open = false;
         self.live_market.sort_menu_open = false;
-        self.catalog.rail_overlay_open =
-            RailMode::for_width(f32::from(window.viewport_size().width)) != RailMode::Wide;
+        // The header knows its room after the sidebar and caption buttons.
+        self.catalog.rail_overlay_open = true;
         if let Some(inp) = self.catalog.inputs.market_search.clone() {
             inp.update(cx, |state, cx| {
                 state.focus(window, cx);

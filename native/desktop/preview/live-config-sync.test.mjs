@@ -383,6 +383,10 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
       'terminal.ctrlCopyPaste',
       'appearance.fonts',
       'appearance.thisComputerName',
+      'appearance.powerSaving',
+      'appearance.backgroundMotion',
+      'appearance.uiSize',
+      'usage.turnDisplay',
       'git.backgroundFetch',
       'shortcuts.overrides',
     ]) {
@@ -792,7 +796,20 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
         deviceId: 'electron-peer',
       },
     })
+    const peerModelLine = {
+      order: ['source', 'model', 'effort'],
+      hidden: ['effort'],
+      source: 'full',
+    }
+    const peerPreference = (value) => ({
+      value,
+      lamport: 5,
+      updatedAt: 1_700_000_100_000,
+      deviceId: 'electron-peer',
+    })
     seedSettingsGroup('appearance', {
+      'appearance.modelLine': peerPreference(peerModelLine),
+      'appearance.newSessionGlow': peerPreference(false),
       'appearance.theme': {
         value: 'dark',
         lamport: 5,
@@ -837,6 +854,9 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
         updatedAt: 1_700_000_100_000,
         deviceId: 'electron-peer',
       },
+    })
+    seedSettingsGroup('notifications', {
+      'notifications.toastDuration': peerPreference('manual'),
     })
     seedSettingsGroup('terminal', {
       'terminal.fontSize': {
@@ -922,6 +942,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
       cur.thread.webLinkPreviews = false
       cur.terminal.fontSize = 13
       cur.notifications.badge = false
+      cur.appearance.powerSaving = true
       return cur
     })
 
@@ -947,6 +968,9 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(afterSync.general.sendKey, 'mod-enter')
     assert.equal(afterSync.appearance.theme, 'dark')
     assert.equal(afterSync.appearance.zoom, 1.1)
+    assert.deepEqual(afterSync.appearance.modelLine, peerModelLine)
+    assert.equal(afterSync.appearance.newSessionGlow, false)
+    assert.equal(afterSync.notifications.toastDuration, 'manual')
     assert.equal(afterSync.thread.guidedQuestions, false)
     // High-risk & local-only fields must NEVER be overwritten by remote.
     assert.equal(afterSync.general.restoreLastSession, false)
@@ -956,6 +980,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(afterSync.thread.confirmLinks, true)
     assert.equal(afterSync.thread.webLinkPreviews, false)
     assert.equal(afterSync.terminal.fontSize, 13)
+    assert.equal(afterSync.appearance.powerSaving, true)
     assert.equal(afterSync.cloud.enabled, true)
 
     // Verify Electron-only & forbidden remote fields were preserved in cloud!
@@ -986,6 +1011,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(remoteAppearance.fields['appearance.colorTheme'].value, 'catppuccin')
     assert.deepEqual(remoteAppearance.fields['appearance.fonts'].value, { ui: 'CustomSans' })
     assert.equal(remoteAppearance.fields['appearance.appIcon'], undefined)
+    assert.equal(remoteAppearance.fields['appearance.powerSaving'], undefined)
 
     const remoteNotifications = decryptSyncJson({
       masterKey: masterKeyB,
@@ -1068,7 +1094,11 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     settings.set((cur) => {
       cur.appearance.appIcon = 'ink'
       cur.appearance.sidebarArrangement = 'groups'
+      cur.appearance.modelLine = { ...peerModelLine, hidden: ['source'], source: 'nearest' }
+      cur.appearance.newSessionGlow = true
+      cur.notifications.toastDuration = '30s'
       cur.usage.limits = 'left'
+      cur.usage.turnDisplay = 'both'
       cur.usage.indicators = ['context']
       cur.usage.fromComputer = true
       cur.terminal.fontSize = 14
@@ -1096,6 +1126,13 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
       }).fields
     assert.equal(readGroup('appearance')['appearance.appIcon'].value, 'ink')
     assert.equal(readGroup('appearance')['appearance.sidebarArrangement'].value, 'groups')
+    assert.deepEqual(
+      readGroup('appearance')['appearance.modelLine'].value,
+      settings.snapshot().appearance.modelLine,
+    )
+    assert.equal(readGroup('appearance')['appearance.newSessionGlow'].value, true)
+    assert.equal(readGroup('notifications')['notifications.toastDuration'].value, '30s')
+    assert.equal(readGroup('usage')['usage.turnDisplay'].value, 'both')
     assert.equal(readGroup('usage')['usage.limits'].value, 'left')
     assert.deepEqual(readGroup('usage')['usage.indicators'].value, ['context'])
     assert.equal(readGroup('usage')['usage.fromComputer'], undefined)
@@ -1104,6 +1141,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     settings.set((cur) => {
       cur.appearance.appIcon = 'paper'
       cur.usage.limits = 'used'
+      cur.usage.turnDisplay = 'tokens'
       cur.terminal.fontSize = 13
       return cur
     })
@@ -1118,6 +1156,8 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(defaultAgain.state, 'ready')
     assert.equal(readGroup('appearance')['appearance.appIcon'].value, 'ink')
     assert.equal(readGroup('usage')['usage.limits'].value, 'left')
+    assert.equal(readGroup('usage')['usage.turnDisplay'].value, 'both')
+    assert.equal(settings.snapshot().usage.turnDisplay, 'tokens')
     assert.equal(settings.snapshot().appearance.appIcon, 'paper')
     assert.equal(settings.snapshot().usage.limits, 'used')
     assert.equal(readGroup('terminal')['terminal.fontSize'].value, 14)

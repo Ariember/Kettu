@@ -807,6 +807,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         if let Some(crate::settings::SubPage::HostDetail(id)) = self.settings.subpage.clone() {
+            if self.services_ready() {
+                self.load_live_hosts(cx);
+            }
             return self.render_computer_detail(&id, cx);
         }
         let t = self.theme;
@@ -860,6 +863,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        // Older navigation targets may still open a computer from Remote access.
+        if let Some(crate::settings::SubPage::HostDetail(id)) = self.settings.subpage.clone() {
+            self.settings
+                .open_section(crate::settings::SectionId::Hosts);
+            self.settings.subpage = Some(crate::settings::SubPage::HostDetail(id));
+            cx.notify();
+            return self.render_live_hosts_settings(window, cx);
+        }
         if let Some(crate::settings::SubPage::DeviceDetail(id)) = self.settings.subpage.clone() {
             return self.render_device_detail(&id, cx);
         }

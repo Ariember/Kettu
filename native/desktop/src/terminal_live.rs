@@ -435,6 +435,16 @@ impl Panel {
         inputs
     }
 
+    pub(crate) fn revisit_bot_chat(&mut self) {
+        if self.pending.is_empty() && (self.remote || self.error == Some(Action::List)) {
+            self.loaded = false;
+            self.restricted = false;
+            self.error = None;
+            self.new_requested = false;
+            self.focus_requested = false;
+        }
+    }
+
     fn begin_restricted_retry(&mut self, session: Option<&str>) -> bool {
         if !self.remote || !self.restricted || !self.pending.is_empty() {
             return false;
@@ -1215,7 +1225,14 @@ impl Workbench {
             .get(active)
             .and_then(|s| s.workspace_folder())
             .map(str::to_owned);
-        let visible = id == active && self.terminal_visible();
+        let visible = self.terminal_row() == Some(id) && self.terminal_visible();
+        let activity = token == 0
+            && result.as_ref().is_ok_and(|event| {
+                matches!(
+                    event.get("action").and_then(Value::as_str),
+                    Some("opened" | "screen")
+                )
+            });
         let Some(row) = self.sessions.get(id) else {
             let _ = self.live_terminal.reply.receive_response(
                 id,
@@ -1267,6 +1284,25 @@ impl Workbench {
             );
             return;
         }
+        if remote
+            && token == 0
+            && panel.loaded
+            && !panel.restricted
+            && result.as_ref().is_ok_and(|value| {
+                value.get("action").and_then(Value::as_str) == Some("botTerminalRefresh")
+                    && value.get("session").and_then(Value::as_str) == session
+                    && value.get("project").and_then(Value::as_str) == workspace
+            })
+        {
+            let listing = panel
+                .pending
+                .values()
+                .any(|request| request.op == RequestOp::Public(Action::List));
+            if !listing && self.page == crate::Page::Bots && self.terminal_row() == Some(id) {
+                self.terminal_request(Action::List, None, json!({}), cx);
+            }
+            return;
+        }
         let mut dropped_inputs = Vec::new();
         let mut reply_outcome = None;
         let Some(action) =
@@ -1304,7 +1340,8 @@ impl Workbench {
         for input in dropped_inputs {
             input.update(cx, |state, _| state.marked.clear());
         }
-        if restricted && id == active {
+        self.update_bot_terminal(id, activity, cx);
+        if restricted && self.terminal_row() == Some(id) {
             self.clear_terminal_selection(cx);
         }
         if let Some(outcome) = reply_outcome {
@@ -1336,7 +1373,7 @@ impl Workbench {
         {
             panel.home_sign_in = false;
         }
-        if should_close {
+        if should_close && self.page != crate::Page::Bots {
             if self.terminal_bottom_open() {
                 self.hide_bottom_terminal(window, cx);
             } else if self.pane == Some(Pane::Terminal) {
@@ -1356,7 +1393,9 @@ impl Workbench {
     }
 
     pub(crate) fn load_terminals(&mut self, cx: &mut Context<Self>) {
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let row = &self.sessions[id];
         if self
             .live_terminal
@@ -1399,7 +1438,9 @@ impl Workbench {
     }
 
     pub(crate) fn retry_restricted_terminals(&mut self, cx: &mut Context<Self>) {
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let Some(row) = self.sessions.get(id) else {
             return;
         };
@@ -1450,7 +1491,7 @@ impl Workbench {
         mut data: Value,
         cx: &mut Context<Self>,
     ) -> Option<u32> {
-        let id = self.active;
+        let id = self.terminal_row()?;
         let row = self.sessions.get(id)?;
         let workspace = row.workspace_folder();
         let draft = row.live.is_draft();
@@ -1623,7 +1664,9 @@ impl Workbench {
         to_id: usize,
         cx: &mut Context<Self>,
     ) {
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let saved = self.live_terminal.panels.get_mut(&id).and_then(|panel| {
             panel.move_tab(from_id, to_id).then(|| {
                 (
@@ -1654,7 +1697,9 @@ impl Workbench {
             return;
         }
         self.load_terminals(cx);
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
             return;
         };
@@ -1684,7 +1729,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.load_terminals(cx);
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return;
+        };
         let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
             return;
         };
@@ -1752,7 +1799,9 @@ impl Workbench {
         force_if_busy: bool,
         cx: &mut Context<Self>,
     ) -> CloseAllOutcome {
-        let id = self.active;
+        let Some(id) = self.terminal_row() else {
+            return CloseAllOutcome::NothingToClose;
+        };
         let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
             return CloseAllOutcome::NothingToClose;
         };
@@ -1802,9 +1851,7 @@ impl Workbench {
 
     pub(crate) fn confirm_close_all_live_terminals(&mut self, cx: &mut Context<Self>) {
         let pending = self
-            .live_terminal
-            .panels
-            .get_mut(&self.active)
+            .current_terminal_panel_mut()
             .and_then(|panel| panel.confirm_close_all.take());
         if let Some(confirm) = pending {
             let _ =
@@ -1813,7 +1860,7 @@ impl Workbench {
     }
 
     pub(crate) fn cancel_close_all_live_terminals(&mut self, cx: &mut Context<Self>) {
-        if let Some(panel) = self.live_terminal.panels.get_mut(&self.active)
+        if let Some(panel) = self.current_terminal_panel_mut()
             && panel.confirm_close_all.take().is_some()
         {
             cx.notify();

@@ -3,18 +3,20 @@
 // back only what the user did, which main checks against what it sent before acting on it.
 
 import type { LimitLevel } from '@shared/plan-limits'
-import type { IslandStyle, ReduceMotion } from '@shared/settings'
+import type { IslandDisplay, IslandStyle, ReduceMotion } from '@shared/settings'
 import type { ToolKind } from '@shared/thread'
 
 /** Raised whenever either side's messages change in a way the other must know. */
 export const ISLAND_PROTOCOL = 4
 
 /**
- * What a helper may say in its `ready` that it can do. `wholeText`: it draws a request's whole text
- * however long, and takes an answer that allows it only once all of the text was on screen. A
- * helper that does not say so, as every one before this, is sent only what its card has room for.
+ * What a helper may say in its `ready` that it can do.
+ * - `wholeText`: draws a request's whole text however long, and takes an answer that allows it only
+ *   once all of the text was on screen.
+ * - `display`: supports `display` preference updates and `windowDisplay` focus hints.
  */
 export const WHOLE_TEXT_FEATURE = 'wholeText'
+export const DISPLAY_FEATURE = 'display'
 
 /** The longest line either side sends, in bytes of UTF-8, the newline excluded. */
 export const MAX_LINE_BYTES = 1024 * 1024
@@ -174,6 +176,8 @@ export type MainToIsland =
       colorMode: ColorMode
       /** Cutout style preference; omitted on older main processes (helper defaults to `'auto'`). */
       style?: IslandStyle
+      /** Target display preference; omitted on older main processes (helper defaults to `follow`). */
+      display?: IslandDisplay
       /** Reduced-motion preference; omitted on older main processes (helper defaults to `'system'`). */
       reduceMotion?: ReduceMotion
       stuckAfterMs: number
@@ -212,6 +216,8 @@ export type MainToIsland =
   | { type: 'strings'; locale: string; strings: Record<string, string> }
   | { type: 'appearance'; colorMode: ColorMode; reduceMotion?: ReduceMotion }
   | { type: 'style'; style: IslandStyle }
+  | { type: 'display'; display: IslandDisplay }
+  | { type: 'windowDisplay'; displayId: number }
   | { type: 'quit' }
 
 export type IslandToMain =

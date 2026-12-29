@@ -722,7 +722,13 @@ function parseSlotSubject(value: unknown): PluginSlotSubject {
     }
     case 'text':
     case 'draft': {
-      assertAllowedKeys(value, new Set(['kind', 'text', 'cut']))
+      const draft = value.kind === 'draft'
+      assertAllowedKeys(
+        value,
+        new Set(draft ? ['kind', 'text', 'cut', 'projectPath'] : ['kind', 'text', 'cut']),
+      )
+      const projectPath = draft ? parseOptionalProjectPath(value.projectPath) : undefined
+      const project = projectPath ? { projectPath } : {}
       if (
         typeof value.text !== 'string' ||
         (value.cut !== undefined && typeof value.cut !== 'boolean')
@@ -733,9 +739,9 @@ function parseSlotSubject(value: unknown): PluginSlotSubject {
       if (value.text.length > limit) {
         // Match upstream wholeText: never split a UTF-16 surrogate pair when truncating.
         const end = /[\ud800-\udbff]/.test(value.text[limit - 1] ?? '') ? limit - 1 : limit
-        return { kind: value.kind, text: value.text.slice(0, end), cut: true }
+        return { kind: value.kind, text: value.text.slice(0, end), cut: true, ...project }
       }
-      return { kind: value.kind, text: value.text, ...(value.cut ? { cut: true } : {}) }
+      return { kind: value.kind, text: value.text, ...(value.cut ? { cut: true } : {}), ...project }
     }
     default:
       throw new PreviewError('invalid_request')
@@ -1645,6 +1651,10 @@ export class MarketViews {
           explicitSession !== undefined
             ? this.verifyListedSession(explicitSession)
             : this.resolvePlace(rowId).sessionId
+        if (subject.kind === 'draft' && subject.projectPath !== undefined) {
+          if (sessionId) throw new PreviewError('invalid_request')
+          subject.projectPath = this.verifyProjectPath(subject.projectPath)
+        }
         let result: PluginSlotRunResult
         try {
           result = await this.ctx.port.request('plugins.slotRun', {

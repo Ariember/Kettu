@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
 import type { AutoFixContext } from '@shared/autofix'
 import {
+  estimateFileDiffBytes,
   GITHUB_PULL_REQUEST_URL,
   gitlabHostKey,
   pullRequestTargetOf,
@@ -131,6 +132,7 @@ import {
   hasObservedRefsChange,
   lruGet,
   lruSet,
+  lruSetWithByteBudget,
   sameJson,
   sameStatus,
   summaryPartFromStatus,
@@ -217,6 +219,7 @@ export function watcherCooldownMs(lastStatusDurationMs: number): number {
 /** 不可变提交详情与历史文件 diff 的有界 LRU 缓存上限。 */
 const COMMIT_CACHE_SIZE = 64
 const FILE_DIFF_CACHE_SIZE = 64
+const FILE_DIFF_CACHE_MAX_BYTES = 16 * 1024 * 1024
 const GRAPH_CACHE_SIZE = 32
 const HEX_40_RE = /^[0-9a-f]{40}$/i
 const NOT_A_REPOSITORY_RE = /not a git repository|must be run in a work tree/i
@@ -2835,7 +2838,14 @@ export function createGitService(
             baseRef,
           )
           if (immutable || active.watcher?.alive === true) {
-            lruSet(active.fileDiffCache, cacheKey, diff, FILE_DIFF_CACHE_SIZE)
+            lruSetWithByteBudget(
+              active.fileDiffCache,
+              cacheKey,
+              diff,
+              FILE_DIFF_CACHE_SIZE,
+              FILE_DIFF_CACHE_MAX_BYTES,
+              estimateFileDiffBytes,
+            )
           }
           return diff
         })

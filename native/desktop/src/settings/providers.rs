@@ -6,6 +6,7 @@ mod bridge;
 mod catalog;
 pub(super) use catalog::mark as provider_mark;
 mod forms;
+mod gateway;
 
 use gpui::{BoxShadow, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 
@@ -29,10 +30,11 @@ use crate::{
 
 const MAX_VISIBLE_MODELS: usize = 40;
 const MAX_VISIBLE_SYNC_ROWS: usize = 24;
-const CONTEXT_WINDOW_PRESETS: [u64; 5] = [128_000, 200_000, 256_000, 500_000, 1_000_000];
+const CONTEXT_WINDOW_PRESETS: [u64; 6] = [64_000, 128_000, 200_000, 256_000, 400_000, 1_000_000];
 
 #[derive(Clone, Copy)]
 struct ViewCtx {
+    open_menu: Option<&'static str>,
     t: Theme,
     narrow: bool,
     busy: bool,
@@ -42,14 +44,21 @@ struct ViewCtx {
 #[derive(Clone, Copy)]
 struct LibraryUi<'a> {
     filter: ModelFilter,
+    visible: usize,
     catalog: Option<&'a Catalog>,
     sync_selection: Option<&'a SyncSelection>,
+    sync_pages: Option<&'a (String, [usize; 2])>,
     dismissed_sync_token: Option<&'a str>,
 }
 
 fn format_context_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
-        format!("{}M", tokens / 1_000_000)
+    if tokens >= 1_000_000 {
+        let tenths = (tokens + 50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}M", tenths as f64 / 10.)
+        }
     } else if tokens >= 1_000 {
         format!("{}K", (tokens + 500) / 1_000)
     } else {
@@ -83,17 +92,32 @@ fn format_balance(t: Theme, balance: &ProviderBalance) -> String {
 }
 
 fn provider_status_badge(t: Theme, provider: &ProviderItem) -> Div {
+    if provider.error_kind == Some(ErrorKind::RegionBlocked) {
+        return status_pill(
+            t,
+            PillTone::Warning,
+            t.setting("providers.problem.regionBlocked"),
+        );
+    }
     let (tone, label) = match provider.status {
-        ConnectionState::Connected => (PillTone::Success, "providers.list.statusConnected"),
+        ConnectionState::Connected => (
+            PillTone::Success,
+            t.setting("providers.list.statusConnected"),
+        ),
         ConnectionState::Unreachable if provider.is_local => {
-            (PillTone::Warning, "providers.list.statusLocalDown")
+            (PillTone::Warning, t.setting("providers.problem.notRunning"))
         }
-        ConnectionState::Unreachable => (PillTone::Warning, "providers.list.statusUnreachable"),
-        ConnectionState::AuthError => (PillTone::Warning, "providers.list.statusAuthError"),
-        ConnectionState::Error => (PillTone::Warning, "providers.list.statusError"),
-        ConnectionState::Unknown => (PillTone::Neutral, "providers.list.statusUntested"),
+        ConnectionState::Unreachable => (
+            PillTone::Warning,
+            t.setting("providers.problem.unreachable"),
+        ),
+        ConnectionState::AuthError => {
+            (PillTone::Warning, t.setting("providers.problem.keyInvalid"))
+        }
+        ConnectionState::Error => (PillTone::Warning, t.setting("providers.problem.failed")),
+        ConnectionState::Unknown => (PillTone::Neutral, t.tr("Not tested", "尚未测试")),
     };
-    status_pill(t, tone, t.setting(label))
+    status_pill(t, tone, label)
 }
 
 fn provider_kind_label(t: Theme, kind: ProviderKind) -> &'static str {
@@ -115,6 +139,7 @@ fn auth_kind_label(t: Theme, auth: AuthKind) -> &'static str {
 
 fn error_kind_hint(t: Theme, kind: ErrorKind) -> &'static str {
     match kind {
+        ErrorKind::RegionBlocked => t.setting("providers.errors.regionBlockedTitle"),
         ErrorKind::AuthInvalid => t.tr(
             "Authentication was rejected by the upstream endpoint.",
             "上游接口拒绝了当前认证凭据。",
@@ -632,14 +657,75 @@ fn render_model_row(view: ViewCtx, row_ctx: ModelRowCtx<'_>, cx: &mut Context<Wo
     }
 }
 
+fn sync_page_controls(
+    t: Theme,
+    preview: &ModelSyncPreview,
+    slot: usize,
+    offset: usize,
+    len: usize,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let end = (offset + MAX_VISIBLE_SYNC_ROWS).min(len);
+    let go = |start: usize| {
+        let token = preview.sync_token.clone();
+        move |this: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>| {
+            let pages = &mut this.live_settings.agents_extra.controls.page.sync_pages;
+            let mut offsets = pages
+                .as_ref()
+                .filter(|(id, _)| *id == token)
+                .map_or([0; 2], |(_, p)| *p);
+            offsets[slot] = start;
+            *pages = Some((token.clone(), offsets));
+            cx.notify();
+        }
+    };
+    row()
+        .justify_center()
+        .gap(px(10.))
+        .text_size(px(t.ui - 1.))
+        .text_color(t.c("shell-muted"))
+        .when(offset > 0, |el| {
+            el.child(ghost_btn(
+                t,
+                if slot == 0 {
+                    "sync-add-prev"
+                } else {
+                    "sync-remove-prev"
+                },
+                t.tr("Previous", "上一页"),
+                cx,
+                go(offset.saturating_sub(MAX_VISIBLE_SYNC_ROWS)),
+            ))
+        })
+        .child(format!("{}–{end} / {len}", offset + 1))
+        .when(end < len, |el| {
+            el.child(ghost_btn(
+                t,
+                if slot == 0 {
+                    "sync-add-next"
+                } else {
+                    "sync-remove-next"
+                },
+                t.tr("Next", "下一页"),
+                cx,
+                go(end),
+            ))
+        })
+}
+
 fn render_sync_preview_panel(
     view: ViewCtx,
     provider: &ProviderItem,
     preview: &ModelSyncPreview,
-    selection: Option<&SyncSelection>,
+    ui: LibraryUi<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = view.t;
+    let selection = ui.sync_selection;
+    let [add_offset, remove_offset] = ui
+        .sync_pages
+        .filter(|(token, _)| *token == preview.sync_token)
+        .map_or([0; 2], |(_, offsets)| *offsets);
     let selected_add = selection
         .filter(|s| s.sync_token == preview.sync_token)
         .map_or(&[][..], |s| s.add_ids.as_slice());
@@ -711,7 +797,13 @@ fn render_sync_preview_panel(
             .border_1()
             .border_color(t.c("border-subtle"))
             .overflow_hidden();
-        for (idx, item) in preview.added.iter().take(MAX_VISIBLE_SYNC_ROWS).enumerate() {
+        for (idx, item) in preview
+            .added
+            .iter()
+            .enumerate()
+            .skip(add_offset)
+            .take(MAX_VISIBLE_SYNC_ROWS)
+        {
             let compatible = item.protocols.is_empty()
                 || item
                     .protocols
@@ -824,6 +916,16 @@ fn render_sync_preview_panel(
             }
         }
         panel = panel.child(list);
+        if preview.added.len() > MAX_VISIBLE_SYNC_ROWS {
+            panel = panel.child(sync_page_controls(
+                t,
+                preview,
+                0,
+                add_offset,
+                preview.added.len(),
+                cx,
+            ));
+        }
     }
 
     if !preview.missing.is_empty() {
@@ -835,8 +937,9 @@ fn render_sync_preview_panel(
         for (idx, item) in preview
             .missing
             .iter()
-            .take(MAX_VISIBLE_SYNC_ROWS)
             .enumerate()
+            .skip(remove_offset)
+            .take(MAX_VISIBLE_SYNC_ROWS)
         {
             let protected = !item.protected_by.is_empty();
             let checked = !protected && selected_remove.iter().any(|id| id == &item.id);
@@ -939,6 +1042,16 @@ fn render_sync_preview_panel(
             }
         }
         panel = panel.child(list);
+        if preview.missing.len() > MAX_VISIBLE_SYNC_ROWS {
+            panel = panel.child(sync_page_controls(
+                t,
+                preview,
+                1,
+                remove_offset,
+                preview.missing.len(),
+                cx,
+            ));
+        }
     }
 
     if preview.unchanged_count > 0 {
@@ -1645,7 +1758,10 @@ fn render_provider_detail(
             if !provider.is_read_only()
                 && matches!(
                     err_kind,
-                    ErrorKind::InvalidAddress | ErrorKind::NotRunning | ErrorKind::Timeout
+                    ErrorKind::InvalidAddress
+                        | ErrorKind::NotRunning
+                        | ErrorKind::Timeout
+                        | ErrorKind::RegionBlocked
                 )
             {
                 let edit_id = provider.id.clone();
@@ -1681,7 +1797,13 @@ fn render_provider_detail(
                                 .min_w_0()
                                 .text_size(px(t.ui - 1.))
                                 .text_color(t.c("settings-warn-ink"))
-                                .child(error_kind_hint(t, err_kind)),
+                                .child(if err_kind == ErrorKind::RegionBlocked {
+                                    t.setting("providers.errors.regionBlockedDetail")
+                                        .replace("{{status}}", "403")
+                                        .replace("{{name}}", &provider.name)
+                                } else {
+                                    error_kind_hint(t, err_kind).to_owned()
+                                }),
                         ),
                 )
                 .child(err_actions),
@@ -1692,13 +1814,7 @@ fn render_provider_detail(
         && preview.provider_id == provider.id
         && ui.dismissed_sync_token != Some(preview.sync_token.as_str())
     {
-        detail = detail.child(render_sync_preview_panel(
-            view,
-            provider,
-            preview,
-            ui.sync_selection,
-            cx,
-        ));
+        detail = detail.child(render_sync_preview_panel(view, provider, preview, ui, cx));
     }
 
     if !provider.protocol_statuses.is_empty() {
@@ -1844,7 +1960,7 @@ fn render_provider_detail(
             .border_1()
             .border_color(t.c("border-subtle"))
             .overflow_hidden();
-        for (idx, model) in filtered.iter().take(MAX_VISIBLE_MODELS).enumerate() {
+        for (idx, model) in filtered.iter().take(ui.visible).enumerate() {
             let protected_by = snapshot.model_protected_by(&provider.id, &model.id);
             list = list.child(render_model_row(
                 view,
@@ -1858,22 +1974,38 @@ fn render_provider_detail(
                 cx,
             ));
         }
-        if filtered.len() > MAX_VISIBLE_MODELS {
-            let rest = filtered.len() - MAX_VISIBLE_MODELS;
-            let more_text = if t.zh {
-                format!("其余 {rest} 个模型已折叠")
+        if filtered.len() > ui.visible || ui.visible > MAX_VISIBLE_MODELS {
+            let rest = filtered.len().saturating_sub(ui.visible);
+            let key = if rest == 0 {
+                "providers.models.fewer"
+            } else if rest == 1 {
+                "providers.models.moreModels_one"
             } else {
-                format!("{rest} more models omitted")
+                "providers.models.moreModels_other"
+            };
+            let label = t.setting(key).replace("{{count}}", &rest.to_string());
+            let id = provider.id.clone();
+            let next = if rest > 0 {
+                ui.visible + MAX_VISIBLE_MODELS
+            } else {
+                MAX_VISIBLE_MODELS
             };
             list = list.child(
-                div()
+                row()
+                    .justify_center()
                     .px(px(12.))
                     .py(px(8.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .text_size(px(t.ui - 1.5))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(more_text)),
+                    .child(ghost_btn(
+                        t,
+                        "provider-models-more",
+                        &label,
+                        cx,
+                        move |this, _, cx| {
+                            this.live_settings.agents_extra.controls.page.provider_limit =
+                                Some((id.clone(), filter, next));
+                            cx.notify();
+                        },
+                    )),
             );
         }
         detail = detail.child(list);
@@ -1943,49 +2075,25 @@ fn render_provider_detail(
         );
     }
 
-    // NewModelsRow: upstream policy selector for newly discovered upstream models.
-    if !provider.models.is_empty() && !view.busy {
-        detail = detail.child(
-            row()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .bg(t.c("shell-card"))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .text_color(t.c("shell-ink"))
-                        .child(t.tr("When new models appear", "出现新模型时")),
-                )
-                .child(segmented(
-                    t,
-                    "live-provider-new-models",
-                    provider.new_models,
-                    &[
-                        (NewModelsPolicy::Series, NewModelsPolicy::Series.label(t)),
-                        (NewModelsPolicy::All, NewModelsPolicy::All.label(t)),
-                        (NewModelsPolicy::None, NewModelsPolicy::None.label(t)),
-                    ],
-                    cx,
-                    |this, next, window, cx| {
-                        if let Some(pid) = this.live_providers.selected_provider_id.clone() {
-                            this.execute_provider_mutation(
-                                Mutation::SetNewModels {
-                                    provider_id: pid,
-                                    policy: next,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
+    if !provider.models.is_empty() && !provider.is_read_only() {
+        let id = provider.id.clone();
+        detail = detail.child(gateway::new_models(
+            t,
+            view.open_menu,
+            provider.new_models,
+            view.busy,
+            cx,
+            move |this, policy, window, cx| {
+                this.execute_provider_mutation(
+                    Mutation::SetNewModels {
+                        provider_id: id.clone(),
+                        policy,
                     },
-                )),
-        );
+                    window,
+                    cx,
+                );
+            },
+        ));
     }
 
     if !provider.is_read_only() && !view.busy {
@@ -2194,7 +2302,7 @@ fn render_providers_library(
             } else if is_auth {
                 t.setting("providers.list.actionChangeKey")
             } else {
-                t.setting("providers.list.actionRetry")
+                t.setting("providers.errors.actionRetry")
             };
             div().w(px(balance_width)).child(secondary_btn(
                 t,
@@ -2405,12 +2513,44 @@ fn render_discovered_section(
 }
 
 fn official_row(
-    t: Theme,
+    this: &Workbench,
     agent: &crate::providers_live::AgentProviders,
     busy: bool,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let native = matches!(agent.harness_id.as_str(), "opencode" | "pi");
+    let t = this.theme;
+    let panel = this
+        .live_settings
+        .agents_extra
+        .controls
+        .panels
+        .get(&agent.agent_id);
+    let native = panel.map_or_else(
+        || matches!(agent.harness_id.as_str(), "opencode" | "pi"),
+        |p| p.model_providers.is_some(),
+    );
+    let status = this
+        .live_settings
+        .agents_overview
+        .as_ref()
+        .and_then(|all| all.agents.iter().find(|a| a.id == agent.agent_id));
+    let signed_out = !native
+        && status.is_some_and(|s| {
+            s.state == "sign_in" && s.account_label.is_none() && s.account_email.is_none()
+        });
+    let summary = status
+        .map(|a| {
+            [
+                a.account_label.as_deref(),
+                a.account_tier.as_deref(),
+                a.account_email.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+        })
+        .unwrap_or_default();
     let title = if native {
         t.setting("agents.modelProviders.officialRow.nativeTitle")
     } else {
@@ -2420,7 +2560,11 @@ fn official_row(
         (true, true) => t.setting("agents.modelProviders.officialRow.disabledNativeSubtitle"),
         (true, false) => t.setting("agents.modelProviders.officialRow.disabledSubtitle"),
         (false, true) => t.setting("agents.modelProviders.officialRow.nativeActiveSubtitle"),
-        (false, false) => t.tr("Show official models", "展示官方原生模型"),
+        (false, false) if signed_out => {
+            t.setting("agents.modelProviders.officialRow.signedOutSubtitle")
+        }
+        (false, false) if !summary.is_empty() => &summary,
+        (false, false) => t.setting("agents.modelProviders.officialRow.signedInSubtitle"),
     };
     let id = agent.agent_id.clone();
     let disabled = !agent.official_disabled;
@@ -2446,9 +2590,16 @@ fn official_row(
                     div()
                         .text_size(px(t.ui - 1.))
                         .text_color(t.c("shell-muted"))
-                        .child(subtitle),
+                        .child(subtitle.to_owned()),
                 ),
         )
+        .when(signed_out && !agent.official_disabled, |el| {
+            el.child(status_pill(
+                t,
+                PillTone::Warning,
+                t.setting("agents.modelProviders.officialRow.notSignedInPill"),
+            ))
+        })
         .child(switch_btn(
             t,
             "agent-official-enabled",
@@ -2468,50 +2619,9 @@ fn official_row(
         ))
 }
 
-fn binding_choice_chip(
-    t: Theme,
-    id: (&'static str, usize),
-    label: &str,
-    active: bool,
-    disabled: bool,
-    cx: &mut Context<Workbench>,
-    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> Div {
-    let mut chip = div()
-        .id(id)
-        .role(gpui::Role::Button)
-        .px(px(8.))
-        .py(px(3.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if active {
-            t.c("control-on")
-        } else {
-            t.c("border-default")
-        })
-        .bg(if active {
-            t.c("shell-accent-soft")
-        } else {
-            t.c("bg-surface")
-        })
-        .text_size(px(t.ui - 1.5))
-        .text_color(if active {
-            t.c("control-on")
-        } else {
-            t.c("shell-muted")
-        });
-    if !active && !disabled {
-        chip = chip
-            .cursor_pointer()
-            .hover(|s| s.border_color(t.c("border-strong")))
-            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
-    }
-    div().child(chip.child(SharedString::from(label.to_owned())))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_agent_binding_settings(
-    t: Theme,
+    this: &Workbench,
     busy: bool,
     action_key: usize,
     agent: &crate::providers_live::AgentProviders,
@@ -2520,6 +2630,8 @@ fn render_agent_binding_settings(
     needs_conversion_toggle: bool,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let t = this.theme;
+    let open = this.settings.open_menu;
     let mut panel = col()
         .px(px(16.))
         .py(px(10.))
@@ -2528,177 +2640,184 @@ fn render_agent_binding_settings(
         .border_t_1()
         .border_color(t.c("border-subtle"));
 
-    let offered: Vec<&ProviderModel> = provider
+    let models = this
+        .live_settings
+        .agents_extra
+        .controls
+        .page
+        .models_for(&agent.agent_id);
+    let upstream: std::collections::HashMap<_, _> = models
+        .into_iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.source_id == provider.id && !row.upstream.is_empty())
+        .map(|row| (row.model_id.as_str(), &row.upstream))
+        .collect();
+    let implicit = !provider
         .models
         .iter()
-        .filter(|m| m.enabled && !m.missing_upstream)
-        .take(10)
-        .collect();
-
-    let model_picker = |label: &str,
-                        prefix: &'static str,
-                        chosen: Option<&str>,
-                        is_fast: bool,
-                        cx: &mut Context<Workbench>| {
-        let mut chips = row().gap(px(4.)).flex_wrap();
-        let aid = agent.agent_id.clone();
-        let pid = provider.id.clone();
-        chips = chips.child(binding_choice_chip(
-            t,
-            (prefix, action_key * 32),
-            t.tr("Follow session", "跟随会话模型"),
-            chosen.is_none(),
-            busy,
-            cx,
-            move |this, window, cx| {
-                let mut m = UpdateBindingMutation {
-                    agent_id: aid.clone(),
-                    provider_id: pid.clone(),
-                    fast_model: None,
-                    subagent_model: None,
-                    context_window: None,
-                    convert: None,
-                    terminal_enabled: None,
-                };
-                if is_fast {
-                    m.fast_model = Some(None);
-                } else {
-                    m.subagent_model = Some(None);
-                }
-                this.execute_provider_mutation(Mutation::UpdateBinding(Box::new(m)), window, cx);
-            },
+        .any(|m| m.enabled && !m.missing_upstream)
+        && models.is_some_and(|table| table.implicit_models.contains(&provider.id));
+    let offered = provider
+        .models
+        .iter()
+        .filter(|m| !provider.disabled && (m.enabled || implicit) && !m.missing_upstream);
+    let mut choices = vec![(
+        String::new(),
+        t.setting("agents.modelProviders.followSessionModel")
+            .to_owned(),
+        None,
+    )];
+    for model in offered {
+        let hint = upstream.get(model.id.as_str()).copied().cloned();
+        choices.push((
+            model.id.clone(),
+            model.name.clone().unwrap_or_else(|| model.id.clone()),
+            hint,
         ));
-        for (m_idx, model) in offered.iter().enumerate() {
+    }
+    for (menu, label, chosen, fast) in [
+        (
+            "live-bind-fast",
+            "agents.modelProviders.fastModel",
+            bound.fast_model.as_deref(),
+            true,
+        ),
+        (
+            "live-bind-sub",
+            "agents.modelProviders.subagentModel",
+            bound.subagent_model.as_deref(),
+            false,
+        ),
+    ] {
+        if fast && agent.harness_id != "claude-code" {
+            continue;
+        }
+        let value = chosen.unwrap_or_default();
+        let active = choices.iter().position(|(id, _, _)| id == value);
+        let current = active.map_or_else(
+            || value.to_owned(),
+            |index| {
+                let (_, name, from) = &choices[index];
+                from.as_ref()
+                    .map_or_else(|| name.clone(), |source| format!("{name} · {source}"))
+            },
+        );
+        let trigger = if busy {
+            status_pill(t, PillTone::Neutral, &current).into_any_element()
+        } else {
+            super::controls::select_trigger(t, menu, open, None, &current, cx).into_any_element()
+        };
+        panel = panel.child(
+            row()
+                .gap(px(12.))
+                .justify_between()
+                .child(super::controls::row_label(t, t.setting(label), None))
+                .child(trigger),
+        );
+        if open == Some(menu) && !busy {
+            let mut options = choices.clone();
+            if active.is_none() {
+                options.insert(1, (value.to_owned(), value.to_owned(), None));
+            }
+            let refs: Vec<_> = options
+                .iter()
+                .enumerate()
+                .map(|(i, (_, name, hint))| (i, name.as_str(), hint.as_deref()))
+                .collect();
+            let ids: Vec<_> = options
+                .iter()
+                .map(|(id, _, _)| (!id.is_empty()).then(|| id.clone()))
+                .collect();
             let aid = agent.agent_id.clone();
             let pid = provider.id.clone();
-            let mid = model.id.clone();
-            let mlabel = model.name.as_deref().unwrap_or(&model.id);
-            chips = chips.child(binding_choice_chip(
+            panel = panel.child(super::controls::inline_select_menu(
                 t,
-                (prefix, action_key * 32 + 1 + m_idx),
-                mlabel,
-                chosen == Some(model.id.as_str()),
-                busy,
+                menu,
+                active.unwrap_or(1),
+                &refs,
                 cx,
-                move |this, window, cx| {
-                    let mut m = UpdateBindingMutation {
+                move |this, i, window, cx| {
+                    let change = UpdateBindingMutation {
                         agent_id: aid.clone(),
                         provider_id: pid.clone(),
-                        fast_model: None,
-                        subagent_model: None,
+                        fast_model: fast.then(|| ids[i].clone()),
+                        subagent_model: (!fast).then(|| ids[i].clone()),
                         context_window: None,
                         convert: None,
                         terminal_enabled: None,
                     };
-                    if is_fast {
-                        m.fast_model = Some(Some(mid.clone()));
-                    } else {
-                        m.subagent_model = Some(Some(mid.clone()));
-                    }
                     this.execute_provider_mutation(
-                        Mutation::UpdateBinding(Box::new(m)),
+                        Mutation::UpdateBinding(Box::new(change)),
                         window,
                         cx,
                     );
                 },
             ));
         }
-        col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(t.ui - 1.5))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(label.to_owned())),
-            )
-            .child(chips)
+    }
+    let context = bound.context_window;
+    let title = t.setting("agents.modelProviders.contextAuto");
+    let text = context
+        .map(format_context_tokens)
+        .unwrap_or_else(|| title.to_owned());
+    let trigger = if busy {
+        status_pill(t, PillTone::Neutral, &text).into_any_element()
+    } else {
+        super::controls::select_trigger(t, "live-bind-ctx", open, None, &text, cx)
+            .into_any_element()
     };
-
-    if agent.harness_id == "claude-code" {
-        panel = panel.child(model_picker(
-            t.tr("Fast model", "快速模型"),
-            "live-bind-fast",
-            bound.fast_model.as_deref(),
-            true,
-            cx,
-        ));
-    }
-    panel = panel.child(model_picker(
-        t.tr("Subagent model", "子智能体模型"),
-        "live-bind-sub",
-        bound.subagent_model.as_deref(),
-        false,
-        cx,
-    ));
-
-    // Context length override presets (matching upstream CONTEXT_WINDOW_PRESETS).
-    let mut ctx_chips = row().gap(px(4.)).flex_wrap();
-    {
-        let aid = agent.agent_id.clone();
-        let pid = provider.id.clone();
-        ctx_chips = ctx_chips.child(binding_choice_chip(
-            t,
-            ("live-bind-ctx", action_key * 16),
-            t.tr("Auto", "自动"),
-            bound.context_window.is_none(),
-            busy,
-            cx,
-            move |this, window, cx| {
-                this.execute_provider_mutation(
-                    Mutation::UpdateBinding(Box::new(UpdateBindingMutation {
-                        agent_id: aid.clone(),
-                        provider_id: pid.clone(),
-                        fast_model: None,
-                        subagent_model: None,
-                        context_window: Some(None),
-                        convert: None,
-                        terminal_enabled: None,
-                    })),
-                    window,
-                    cx,
-                );
-            },
-        ));
-    }
-    for (c_idx, size) in CONTEXT_WINDOW_PRESETS.into_iter().enumerate() {
-        let aid = agent.agent_id.clone();
-        let pid = provider.id.clone();
-        let label = format_context_tokens(size);
-        ctx_chips = ctx_chips.child(binding_choice_chip(
-            t,
-            ("live-bind-ctx", action_key * 16 + 1 + c_idx),
-            &label,
-            bound.context_window == Some(size),
-            busy,
-            cx,
-            move |this, window, cx| {
-                this.execute_provider_mutation(
-                    Mutation::UpdateBinding(Box::new(UpdateBindingMutation {
-                        agent_id: aid.clone(),
-                        provider_id: pid.clone(),
-                        fast_model: None,
-                        subagent_model: None,
-                        context_window: Some(Some(size)),
-                        convert: None,
-                        terminal_enabled: None,
-                    })),
-                    window,
-                    cx,
-                );
-            },
-        ));
-    }
     panel = panel.child(
-        col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(t.ui - 1.5))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr("Context length", "上下文长度")),
-            )
-            .child(ctx_chips),
+        row()
+            .gap(px(12.))
+            .justify_between()
+            .child(super::controls::row_label(
+                t,
+                t.setting("agents.modelProviders.contextLength"),
+                None,
+            ))
+            .child(trigger),
     );
+    if open == Some("live-bind-ctx") && !busy {
+        let mut sizes = CONTEXT_WINDOW_PRESETS.to_vec();
+        if let Some(n) = context
+            && !sizes.contains(&n)
+        {
+            sizes.push(n);
+            sizes.sort_unstable();
+        }
+        let labels: Vec<_> = sizes.iter().copied().map(format_context_tokens).collect();
+        let mut choices = vec![(None, title, None)];
+        choices.extend(
+            sizes
+                .into_iter()
+                .zip(&labels)
+                .map(|(v, label)| (Some(v), label.as_str(), None)),
+        );
+        let aid = agent.agent_id.clone();
+        let pid = provider.id.clone();
+        panel = panel.child(super::controls::inline_select_menu(
+            t,
+            "live-bind-ctx-item",
+            context,
+            &choices,
+            cx,
+            move |this, value, window, cx| {
+                this.execute_provider_mutation(
+                    Mutation::UpdateBinding(Box::new(UpdateBindingMutation {
+                        agent_id: aid.clone(),
+                        provider_id: pid.clone(),
+                        fast_model: None,
+                        subagent_model: None,
+                        context_window: Some(value),
+                        convert: None,
+                        terminal_enabled: None,
+                    })),
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
 
     if needs_conversion_toggle {
         let aid = agent.agent_id.clone();
@@ -2792,7 +2911,7 @@ fn render_agent_binding_settings(
 }
 
 fn render_agent_card(
-    t: Theme,
+    this: &Workbench,
     narrow: bool,
     busy: bool,
     agent_idx: usize,
@@ -2800,6 +2919,7 @@ fn render_agent_card(
     expanded_binding: Option<&(String, String)>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let t = this.theme;
     let agent = &snapshot.agents[agent_idx];
     let default_label = match &agent.default_selection {
         Some(DefaultSelection::Official) => t.tr("Official account", "官方账号").to_owned(),
@@ -2914,7 +3034,7 @@ fn render_agent_card(
 
     let mut box_card = card(t, false)
         .child(head)
-        .child(official_row(t, agent, busy, cx));
+        .child(gateway::source(this, agent, busy, cx));
 
     if agent.compatible_providers.is_empty() {
         return box_card.child(
@@ -3010,6 +3130,7 @@ fn render_agent_card(
                         },
                         cx,
                         move |this, _, cx| {
+                            this.live_settings.agents_extra.controls.page.gateway_closed = true;
                             this.toggle_agent_binding_expanded(aid.clone(), pid.clone(), cx);
                         },
                     ));
@@ -3155,7 +3276,7 @@ fn render_agent_card(
         box_card = box_card.child(binding_row);
         if is_expanded && let Some(bound) = binding {
             box_card = box_card.child(render_agent_binding_settings(
-                t,
+                this,
                 busy,
                 action_key,
                 agent,
@@ -3177,12 +3298,6 @@ pub(super) fn agent_section(
     harness: &str,
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
-    if !matches!(
-        harness,
-        "claude-code" | "codex" | "opencode" | "pi" | "deepseek" | "gemini"
-    ) {
-        return None;
-    }
     this.load_live_providers(cx);
     if this.live.is_none() {
         this.live_providers
@@ -3190,6 +3305,21 @@ pub(super) fn agent_section(
     }
     let t = this.theme;
     let state = &this.live_providers;
+    // The host derives this list from the harness protocol catalog.
+    if state
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| !s.agents.iter().any(|a| a.agent_id == agent_id))
+    {
+        return None;
+    }
+    let gateway = this
+        .live_settings
+        .agents_extra
+        .controls
+        .panels
+        .get(agent_id)
+        .and_then(|p| p.gateway.as_ref());
     let busy = state.is_busy();
     let narrow = this.settings.narrow_page;
     let banner = state
@@ -3234,7 +3364,7 @@ pub(super) fn agent_section(
         let agent_discovered: Vec<_> = snapshot
             .discovered
             .iter()
-            .filter(|d| d.agent_id == agent_id)
+            .filter(|d| d.agent_id == agent_id && gateway.is_none_or(|g| g.address != d.host_label))
             .cloned()
             .collect();
         if !agent_discovered.is_empty() && !busy {
@@ -3300,7 +3430,7 @@ pub(super) fn agent_section(
                     .as_ref()
                     .is_some_and(|s| s.state == BridgePhase::Failed);
             group = group.child(render_agent_card(
-                t,
+                this,
                 narrow,
                 busy,
                 index,
@@ -3318,7 +3448,7 @@ pub(super) fn agent_section(
                 card(t, false)
                     .when_some(
                         snapshot.agents.iter().find(|a| a.agent_id == agent_id),
-                        |c, agent| c.child(official_row(t, agent, busy, cx)),
+                        |c, agent| c.child(gateway::source(this, agent, busy, cx)),
                     )
                     .child(
                         col()
@@ -3384,6 +3514,7 @@ impl Workbench {
         let ready = preview || self.services_ready();
         let busy = self.live_providers.is_busy();
         let view = ViewCtx {
+            open_menu: self.settings.open_menu,
             t,
             narrow,
             busy,
@@ -3411,7 +3542,7 @@ impl Workbench {
                     "provider-catalog-back",
                     title,
                     t.setting("providers.add.title"),
-                    t.setting("providers.add.catalogDesc"),
+                    t.setting("providers.list.emptySubtitle"),
                     cx,
                     |this, window, cx| this.close_provider_editor(window, cx),
                 ));
@@ -3420,16 +3551,32 @@ impl Workbench {
             {
                 let provider = &snapshot.providers[index];
                 let id = provider.id.clone();
+                let return_to_role = self
+                    .live_settings
+                    .agents_extra
+                    .controls
+                    .page
+                    .role_provider
+                    .as_ref()
+                    == Some(&id);
                 page = page.child(subpage_header(
                     t,
                     "provider-detail-back",
-                    title,
+                    if return_to_role {
+                        t.setting("sections.roles")
+                    } else {
+                        title
+                    },
                     &provider.name,
                     provider.host_label.as_deref().unwrap_or_default(),
                     cx,
                     move |this, window, cx| {
                         this.cancel_provider_mutation(window, cx);
                         this.select_live_provider(id.clone(), cx);
+                        if return_to_role {
+                            this.settings.open_section(super::SectionId::Roles);
+                            cx.notify();
+                        }
                     },
                 ));
             } else {
@@ -3596,18 +3743,38 @@ impl Workbench {
         if let Some(index) = selected
             && !browsing
         {
-            return page.child(card(t, false).mt(px(14.)).child(render_provider_detail(
-                view,
-                index,
-                &snapshot,
-                LibraryUi {
-                    filter: model_filter,
-                    catalog: catalog.as_ref(),
-                    sync_selection: sync_selection.as_ref(),
-                    dismissed_sync_token: dismissed_sync_token.as_deref(),
-                },
-                cx,
-            )));
+            return page.child(
+                card(t, false).mt(px(14.)).child(render_provider_detail(
+                    view,
+                    index,
+                    &snapshot,
+                    LibraryUi {
+                        filter: model_filter,
+                        visible: self
+                            .live_settings
+                            .agents_extra
+                            .controls
+                            .page
+                            .provider_limit
+                            .as_ref()
+                            .filter(|(id, filter, _)| {
+                                *id == snapshot.providers[index].id && *filter == model_filter
+                            })
+                            .map_or(MAX_VISIBLE_MODELS, |(_, _, n)| *n),
+                        catalog: catalog.as_ref(),
+                        sync_selection: sync_selection.as_ref(),
+                        sync_pages: self
+                            .live_settings
+                            .agents_extra
+                            .controls
+                            .page
+                            .sync_pages
+                            .as_ref(),
+                        dismissed_sync_token: dismissed_sync_token.as_deref(),
+                    },
+                    cx,
+                )),
+            );
         }
 
         let mut body = self.settings.row_state().apply(

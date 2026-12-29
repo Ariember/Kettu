@@ -143,31 +143,19 @@ impl Workbench {
         let row_state = self.settings.row_state();
         let title = t.setting("sync.status.masterName");
         let revision = snap.revision;
-        let pro = matches!(self.live_account.account(), Some(Account::SignedIn(p))
-            if p.plan.as_deref().is_some_and(|plan| plan.eq_ignore_ascii_case("pro")));
         let heading = col()
             .min_w_0()
             .when(row_state.narrow, |h| h.w_full())
             .when(!row_state.narrow, |h| h.flex_1())
             .child(
-                row()
-                    .gap(px(6.))
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_size(px(t.ui))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("shell-strong"))
-                            .child(title),
-                    )
-                    .when(pro, |r| {
-                        r.child(status_pill(
-                            t,
-                            PillTone::Accent,
-                            t.setting("sync.badges.pro"),
-                        ))
-                    }),
+                row().gap(px(6.)).flex_wrap().child(
+                    div()
+                        .text_size(px(t.ui))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-strong"))
+                        .child(title),
+                ),
             )
             .child(
                 row()

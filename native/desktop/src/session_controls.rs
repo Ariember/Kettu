@@ -4,6 +4,7 @@
 mod first_send;
 mod lifecycle;
 mod lifecycle_view;
+mod limit;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,6 +184,8 @@ pub(crate) struct SessionRowControls {
     pub(crate) provider: Option<SessionProvider>,
     pub(crate) pending_provider: Option<PendingProvider>,
     pub(crate) continue_at: Option<i64>,
+    pub(crate) limit_notice: Option<limit::Notice>,
+    limit_managed: bool,
     pub(crate) pending_hooks: Vec<PendingHooks>,
     pub(crate) notices: Vec<DismissibleNotice>,
     pub(crate) references: Vec<ReferenceItem>,
@@ -260,6 +263,11 @@ enum PendingOp {
         handle: String,
         url: String,
     },
+    LimitAction {
+        id: usize,
+        handle: String,
+        choice: &'static str,
+    },
     CancelContinue {
         id: usize,
         handle: String,
@@ -308,6 +316,7 @@ enum PendingOp {
 #[derive(Default)]
 pub(crate) struct State {
     pub(super) rows: BTreeMap<usize, SessionRowControls>,
+    muted_limits: BTreeMap<(String, String), Option<i64>>,
     pending: BTreeMap<u32, PendingOp>,
     pub(super) busy_sessions: BTreeSet<usize>,
     pub(super) restart_prompt: Option<RestartPrompt>,
@@ -319,6 +328,7 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn disconnect(&mut self) {
         self.rows.clear();
+        self.muted_limits.clear();
         self.pending.clear();
         self.busy_sessions.clear();
         self.restart_prompt = None;
@@ -412,6 +422,7 @@ impl PendingOp {
             | Self::AllowProjectConfig { id, .. }
             | Self::TrustGeminiFolder { id, .. }
             | Self::DismissReference { id, .. }
+            | Self::LimitAction { id, .. }
             | Self::CancelContinue { id, .. }
             | Self::DismissNotice { id, .. }
             | Self::InspectClose { id, .. }
@@ -454,6 +465,8 @@ struct WireControlSnapshot {
     pending_provider: Option<PendingProvider>,
     #[serde(default)]
     continue_at: Option<i64>,
+    #[serde(default)]
+    limit_notice: Option<limit::Notice>,
     #[serde(default)]
     pending_hooks: Vec<PendingHooks>,
     #[serde(default)]
@@ -568,6 +581,13 @@ fn apply_control_patch(row: &mut SessionRowControls, data: &Value) {
     if let Some(val) = obj.get("pendingProvider") {
         row.pending_provider = serde_json::from_value(val.clone()).ok().flatten();
     }
+    if let Some(val) = obj.get("limitNotice") {
+        row.limit_managed = true;
+        match serde_json::from_value(val.clone()) {
+            Ok(notice) => row.limit_notice = notice,
+            Err(_) => row.stale = true,
+        }
+    }
     if let Some(val) = obj.get("continueAt") {
         row.continue_at = val.as_i64().filter(|&v| v > 0);
     }
@@ -592,6 +612,7 @@ fn apply_snapshot(row: &mut SessionRowControls, snap: WireControlSnapshot) {
     row.provider = snap.provider;
     row.pending_provider = snap.pending_provider;
     row.continue_at = snap.continue_at;
+    row.limit_notice = snap.limit_notice;
     row.pending_hooks = snap.pending_hooks;
     row.notices = snap.notices;
     row.references = snap.references;
@@ -1240,6 +1261,8 @@ impl Workbench {
                 {
                     let row = self.session_controls.entry_mut(id, &handle);
                     apply_snapshot(row, reply.state);
+                    // An explicit null suppresses legacy schedule banners, e.g. on a custom provider.
+                    row.limit_managed = value["state"].get("limitNotice").is_some();
                 }
             }
             PendingOp::InspectRestart { id, handle } => {
@@ -1418,6 +1441,17 @@ impl Workbench {
             PendingOp::DismissReference { id, handle, url } => {
                 let row = self.session_controls.entry_mut(id, &handle);
                 row.references.retain(|item| item.url != url);
+            }
+            PendingOp::LimitAction { id, handle, choice } => {
+                if value["action"] != "limitAction"
+                    || value["handle"] != handle
+                    || value["choice"] != choice
+                {
+                    self.notice(live::label("request_failed", t), cx);
+                }
+                if self.active_session_handle(id).as_ref() == Some(&handle) {
+                    self.load_session_control_state(id, cx);
+                }
             }
             PendingOp::CancelContinue { id, handle } => {
                 let row = self.session_controls.entry_mut(id, &handle);

@@ -95,6 +95,7 @@ export interface BotChatTitleRollback {
   chatId: string
   sessionId: string | null
   previousTitle: string
+  previousPlaceholder: boolean
   appliedTitle: string
   token: symbol
 }
@@ -118,6 +119,7 @@ export interface BotRequestReworkSnapshot {
   updatedAt: BotRequest['updatedAt']
   delivery: BotRequest['delivery']
   cutAt: BotRequest['cutAt']
+  continuesAt: BotRequest['continuesAt']
   reconnectedAt: BotRequest['reconnectedAt']
   releasedAt: BotRequest['releasedAt']
   waitingUserSince: BotRequest['waitingUserSince']

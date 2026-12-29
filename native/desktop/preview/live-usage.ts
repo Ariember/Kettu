@@ -8,6 +8,7 @@ import type { AgentStatus, HostEvent, PlanLimit } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
 import {
   reconcileExternalQuotas,
+  selectDenoisedExternalCards,
   type ExternalQuotaCard,
   type ExternalQuotaSnapshot,
   type ExternalQuotaSourceKind,
@@ -137,6 +138,7 @@ export interface WireTokenParts {
   cacheRead: number
   cacheWrite: number
   requests: number
+  unknownRequests?: number
   turns: number
   cost: number | null
   unpricedTokens: number
@@ -260,6 +262,7 @@ export interface WireExternalQuotaSource {
 
 export interface WireExternalQuotaCard {
   key: string
+  skipInRing?: true
   id: string
   sourceKey: string
   sourceKind: ExternalQuotaSourceKind
@@ -372,6 +375,7 @@ function sanitizeParts(parts: TokenParts): WireTokenParts {
     cacheRead: nonNegNum(parts.cacheRead),
     cacheWrite: nonNegNum(parts.cacheWrite),
     requests: nonNegInt(parts.requests),
+    ...(parts.unknownRequests && { unknownRequests: nonNegInt(parts.unknownRequests) }),
     turns: nonNegInt(parts.turns),
     cost:
       typeof parts.cost === 'number' && Number.isFinite(parts.cost) && parts.cost >= 0
@@ -1048,9 +1052,10 @@ function buildReconciledQuotas(
     const source = sanitizeExternalSource(group.source)
     if (!source || source.state === 'disabled') continue
     const cards: WireExternalQuotaCard[] = []
+    const inRing = new Set(selectDenoisedExternalCards(group.cards.map(({ card }) => card)))
     for (const entry of group.cards) {
       const wire = sanitizeExternalCard(entry.card, entry.provenance)
-      if (wire) cards.push(wire)
+      if (wire) cards.push(inRing.has(entry.card) ? wire : { ...wire, skipInRing: true })
     }
     groups.push({
       source,

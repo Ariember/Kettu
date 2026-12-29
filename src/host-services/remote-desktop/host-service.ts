@@ -12,7 +12,6 @@ import type {
   ComputerAct,
   ComputerHold,
   ComputerScreenToolName,
-  ComputerToolErrorCode,
   ComputerUseSettings,
   RemoteComputerCallResult,
   RemoteComputerCaller,
@@ -66,7 +65,6 @@ import {
   type RemoteDesktopPointerEvent,
   type RemoteDesktopQuality,
   type RemoteDesktopSettings,
-  type RemoteDesktopTransportHint,
   type RemoteDesktopVideoPacket,
 } from '@shared/remote-desktop'
 import { typedText, type RemoteDesktopOwnClipboard } from '@shared/remote-desktop-clipboard'
@@ -91,6 +89,19 @@ import {
 } from './display-wake'
 import { lockHostScreen, type ScreenLocker } from './screen-lock'
 import { ScreenLockNotices } from './screen-lock-notices'
+import {
+  agentFailure,
+  agentSessionKey,
+  agentStoppedFailure,
+  asRecord,
+  EMPTY_U8,
+  NO_PROGRAM_MESSAGE,
+  requireViewerId,
+  SILENT_LOG,
+  sleep,
+  toPortError,
+  transportHintFromVia,
+} from './host-helpers'
 import { RemoteDrag } from './window-drag'
 
 /** Identity attached to every incoming local, remote, or automated Agent Remote Desktop stream. */
@@ -278,87 +289,6 @@ interface MacDisplayWakeResult {
   displayState: MacDisplayPowerState
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
-  })
-}
-
-function agentSessionKey(deviceId: string, sourceSessionId: string): string {
-  return `${deviceId}:${sourceSessionId}`
-}
-
-function agentFailure(
-  code: ComputerToolErrorCode,
-  message: string,
-  hold: RemoteComputerHoldSnapshot | null = null,
-): RemoteComputerCallResult {
-  return {
-    content: [{ type: 'text', text: message }],
-    structuredContent: { code, message },
-    isError: true,
-    hold,
-  }
-}
-
-function agentStoppedFailure(): RemoteComputerCallResult {
-  return agentFailure(
-    'stopped',
-    'The user stopped computer use for this turn. Wait for their next message before using the ' +
-      'computer again.',
-  )
-}
-
-const EMPTY_U8 = new Uint8Array(0)
-
-const NO_PROGRAM_MESSAGE = 'This build of Kettu cannot share this computer’s screen'
-
-const SILENT_LOG: NativePluginLogger = {
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-}
-
-function asRecord(params: unknown): Record<string, unknown> {
-  if (params === undefined || params === null) return {}
-  if (typeof params !== 'object' || Array.isArray(params)) {
-    throw new PortRequestError({ code: 'invalid_params', message: 'params must be an object' })
-  }
-  return params as Record<string, unknown>
-}
-
-function requireViewerId(record: Record<string, unknown>): string {
-  const id = record.viewerId
-  if (typeof id !== 'string' || id.trim().length === 0 || id.length > 128) {
-    throw new PortRequestError({
-      code: 'invalid_params',
-      message: 'viewerId must be a non-empty string',
-    })
-  }
-  return id
-}
-
-function transportHintFromVia(via: RemoteDesktopCaller['via']): RemoteDesktopTransportHint {
-  if (via === 'p2p') return 'p2p'
-  if (via === 'relay') return 'relay'
-  return 'direct'
-}
-
-function toPortError(error: unknown): PortError {
-  if (error instanceof PortRequestError) {
-    return {
-      code: error.code,
-      message: error.message,
-      ...(error.data !== undefined ? { data: error.data } : {}),
-    }
-  }
-  return {
-    code: 'internal',
-    message: error instanceof Error && error.message ? error.message : String(error),
-  }
-}
-
 export class RemoteDesktopHostService {
   private readonly platform: NodeJS.Platform
   private readonly log: NativePluginLogger
@@ -376,6 +306,8 @@ export class RemoteDesktopHostService {
   private readonly agentByViewerId = new Map<string, AgentVisionSession>()
   private readonly agentOpenInFlight = new Map<string, InFlightAgentOpen>()
   private readonly stoppedAgentKeys = new Set<string>()
+  private readonly stoppedAgentTurns = new Map<string, string | null>()
+  private readonly agentLastTurnId = new Map<string, string>()
   private readonly agentControls: SurfaceControls
 
   private activeControllerId: string | null = null
@@ -392,6 +324,8 @@ export class RemoteDesktopHostService {
   private displaySleepBlockerId: number | null = null
   private probeEpoch = 0
   private openingViewers = 0
+  private bridgeOps = 0
+  private idleStopInFlight: Promise<void> | null = null
   private lastIndicatorJson: string | null = null
   private unsubBridgeState: (() => void) | null = null
   private unsubBridgeRunState: (() => void) | null = null
@@ -641,20 +575,32 @@ export class RemoteDesktopHostService {
     const hostLabel = this.deps.getHostName?.().trim() || 'this computer'
     const isCrossHost = deviceId !== 'local'
     const key = agentSessionKey(deviceId, caller.sourceSessionId)
+    const turnId = caller.turnId?.trim() || undefined
+    if (turnId) {
+      if (this.stoppedAgentKeys.has(key) && this.stoppedAgentTurns.get(key) !== turnId) {
+        this.stoppedAgentKeys.delete(key)
+        this.stoppedAgentTurns.delete(key)
+      }
+      this.agentLastTurnId.set(key, turnId)
+    }
 
     if (this.stoppedAgentKeys.has(key)) {
-      return agentStoppedFailure()
+      return agentStoppedFailure(isCrossHost ? hostLabel : undefined)
     }
     if (this.deps.getComputerUseEnabled?.() === false) {
       return agentFailure(
         'unavailable',
         `Computer use is turned off on “${hostLabel}”. Turn on Computer use on “${hostLabel}” in Settings › Permissions › Computer use first.`,
+        null,
+        'host_disabled',
       )
     }
     if (isCrossHost && this.deps.getAllowRemoteAgentAutomation?.() !== true) {
       return agentFailure(
         'unavailable',
-        `Remote Agent automation is turned off on “${hostLabel}”. Turn on “Allow paired computers’ Agents to automate this computer” locally on “${hostLabel}” in Settings › Permissions › Computer use or Remote Desktop.`,
+        `Pairing permission limit: Remote Agent automation is turned off on “${hostLabel}”. Turn on “Allow paired computers’ Agents to automate this computer” locally on “${hostLabel}” in Settings › Permissions › Computer use or Remote Desktop.`,
+        null,
+        'pairing_permission',
       )
     }
 
@@ -686,10 +632,12 @@ export class RemoteDesktopHostService {
 
     const wasAlreadyRunning = this.bridge.runState.state === 'running'
     let pluginState: RemoteDesktopPluginState
+    this.bridgeOps++
     try {
       pluginState = await this.ensurePluginStarted(program)
       this.pluginState = pluginState
     } catch (error) {
+      this.bridgeOps--
       const disallowed = this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
       if (disallowed) return disallowed
       return agentFailure(
@@ -699,6 +647,7 @@ export class RemoteDesktopHostService {
         }`,
       )
     }
+    this.bridgeOps--
 
     const postStartDisallowed = this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
     if (postStartDisallowed) return postStartDisallowed
@@ -1001,6 +950,8 @@ export class RemoteDesktopHostService {
 
     if (action === 'release') {
       this.stoppedAgentKeys.delete(key)
+      this.stoppedAgentTurns.delete(key)
+      this.agentLastTurnId.delete(key)
       this.agentControls.forget(key)
       const inFlight = this.agentOpenInFlight.get(key)
       if (inFlight) {
@@ -1017,6 +968,7 @@ export class RemoteDesktopHostService {
 
     if (action === 'stop') {
       this.stoppedAgentKeys.add(key)
+      this.stoppedAgentTurns.set(key, this.agentLastTurnId.get(key) ?? null)
       this.agentControls.turnEnded(key)
       const inFlight = this.agentOpenInFlight.get(key)
       if (inFlight) {
@@ -1083,6 +1035,13 @@ export class RemoteDesktopHostService {
     }
     for (const target of targets.values()) {
       this.handleAgentControl(target.deviceId, target.sourceSessionId, 'release')
+    }
+    const prefix = `${deviceId}:`
+    for (const key of [...this.stoppedAgentKeys]) {
+      if (key.startsWith(prefix)) this.stoppedAgentKeys.delete(key)
+    }
+    for (const map of [this.stoppedAgentTurns, this.agentLastTurnId]) {
+      for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key)
     }
   }
 
@@ -1217,10 +1176,19 @@ export class RemoteDesktopHostService {
       },
       () => handshakeAckSent,
     ).then(
-      () => {
+      (attached) => {
         if (!closed) {
           handshakeAckSent = true
           port.send({ type: 'lane.ack', ok: true })
+          attached.onAccepted()
+        } else if (
+          attached.created &&
+          attached.viewer.portEntry === null &&
+          !attached.viewer.closing
+        ) {
+          void this.closeViewer(attached.viewer, 'host_disconnected', false, {
+            allowAutoLock: false,
+          })
         }
       },
       (error) => {
@@ -1254,12 +1222,9 @@ export class RemoteDesktopHostService {
       await controller.pluginStreams
         .sendControl({ type: 'session.setMode', mode: 'view' })
         .catch(() => {})
-      this.emitToViewer(controller, {
-        type: 'remoteDesktop.modeChanged',
-        viewerId: controller.viewerId,
-        mode: 'view',
-        activeController: null,
-      })
+    }
+    if (this.activeControllerId === null) {
+      this.notifyControllerChanged()
     }
     this.syncIndicator()
     this.broadcastStatus()
@@ -1282,6 +1247,7 @@ export class RemoteDesktopHostService {
       if (isUserStop) {
         entry.aborted = 'stopped'
         this.stoppedAgentKeys.add(entry.key)
+        this.stoppedAgentTurns.set(entry.key, this.agentLastTurnId.get(entry.key) ?? null)
         this.agentControls.turnEnded(entry.key)
       } else {
         entry.aborted = reason === 'disabled' ? 'disabled' : 'disconnected'
@@ -1292,6 +1258,7 @@ export class RemoteDesktopHostService {
     for (const session of [...this.agentSessions.values()]) {
       if (isUserStop) {
         this.stoppedAgentKeys.add(session.key)
+        this.stoppedAgentTurns.set(session.key, this.agentLastTurnId.get(session.key) ?? null)
         this.agentControls.turnEnded(session.key)
       } else {
         this.agentControls.forget(session.key)
@@ -1668,7 +1635,7 @@ export class RemoteDesktopHostService {
     let acceptedStream: MuxStream | null = null
     let closed = false
     let handshakeComplete = false
-    let attached: { viewer: ViewerRecord; created: boolean } | null = null
+    let attached: { viewer: ViewerRecord; created: boolean; onAccepted: () => void } | null = null
     const dataListeners = new Set<(chunk: Uint8Array) => void>()
     const closeListeners = new Set<() => void>()
 
@@ -1754,6 +1721,7 @@ export class RemoteDesktopHostService {
       acceptedStream.onClose(() => {
         notifyClosed()
       })
+      attached.onAccepted()
     } catch (error) {
       closed = true
       dataListeners.clear()
@@ -1771,7 +1739,7 @@ export class RemoteDesktopHostService {
     onData: (listener: (chunk: Uint8Array) => void) => void,
     onClose: (listener: () => void) => void,
     isHandshakeComplete?: () => boolean,
-  ): Promise<{ viewer: ViewerRecord; created: boolean }> {
+  ): Promise<{ viewer: ViewerRecord; created: boolean; onAccepted: () => void }> {
     this.assertAuthorizedCaller(caller)
     this.assertHostReadyForStreaming()
 
@@ -1802,26 +1770,26 @@ export class RemoteDesktopHostService {
         })
       }
       const viewer = this.requireOwnedViewer(caller, requestedViewerId)
-      viewer.dataLaneVideo?.close()
-      viewer.dataLaneVideo = sink
-      viewer.dataLanePacketRemaining = 0
-      viewer.dataLaneSkippingPacket = false
-      viewer.dataLaneHeaderPending = EMPTY_U8
-      viewer.dataLaneWaitingForKeyframe = false
       onLaneClosed = () => {
         if (viewer.dataLaneVideo === sink) {
           viewer.dataLaneVideo = null
         }
       }
-      // Replay cached avcC config (if available) and request a fresh keyframe once accepted.
-      queueMicrotask(() => {
-        if (laneClosed || viewer.closing || viewer.dataLaneVideo !== sink) return
+      // Attach the video sink only once accepted so cached avcC always precedes live frames.
+      const onAccepted = (): void => {
+        if (laneClosed || viewer.closing) return
+        viewer.dataLaneVideo?.close()
+        viewer.dataLaneVideo = sink
+        viewer.dataLanePacketRemaining = 0
+        viewer.dataLaneSkippingPacket = false
+        viewer.dataLaneHeaderPending = EMPTY_U8
+        viewer.dataLaneWaitingForKeyframe = false
         if (viewer.lastConfigPacket !== null) {
           void sink.write(encodeRemoteDesktopVideoFrame(viewer.lastConfigPacket)).catch(() => {})
         }
         void viewer.pluginStreams.sendControl({ type: 'video.requestKeyframe' }).catch(() => {})
-      })
-      return { viewer, created: false }
+      }
+      return { viewer, created: false, onAccepted }
     }
 
     // `rd/control`: attach to an existing viewer if owned, or open a fresh standalone viewer session.
@@ -1875,14 +1843,16 @@ export class RemoteDesktopHostService {
       }
     }
 
-    viewer.dataLaneControl = sink
     const controlDecoder = new RemoteDesktopControlDecoder()
     const targetViewer = viewer
+    let accepted = false
 
-    // Emit initial session metadata on `rd/control` right after `lane.ack` so standalone Data Lane
-    // viewers immediately learn their `viewerId`, mode, displays, and controller state.
-    queueMicrotask(() => {
-      if (laneClosed || targetViewer.closing || targetViewer.dataLaneControl !== sink) return
+    // Attach the control sink and emit initial `session.ready` once the stream is accepted so
+    // `session.ready` is never dropped or overtaken by earlier control events.
+    const onAccepted = (): void => {
+      if (laneClosed || targetViewer.closing) return
+      accepted = true
+      targetViewer.dataLaneControl = sink
       const displays =
         this.pluginState.displays.length > 0
           ? structuredClone(this.pluginState.displays)
@@ -1912,7 +1882,7 @@ export class RemoteDesktopHostService {
         clipboard: targetViewer.clipboard && this.sharesClipboard(),
       })
       this.syncClipboard()
-    })
+    }
 
     onData((chunk) => {
       if (laneClosed || targetViewer.closing) return
@@ -1930,18 +1900,24 @@ export class RemoteDesktopHostService {
     })
 
     onLaneClosed = () => {
-      if (targetViewer.dataLaneControl === sink) {
+      const wasActiveSink = targetViewer.dataLaneControl === sink
+      if (wasActiveSink) {
         targetViewer.dataLaneControl = null
-        // Standalone Data Lane viewers close when their control lane drops.
-        if (targetViewer.portEntry === null && !targetViewer.closing) {
-          void this.closeViewer(targetViewer, 'host_disconnected', false, {
-            allowAutoLock: isHandshakeComplete ? isHandshakeComplete() : true,
-          })
-        }
+      }
+      // Standalone Data Lane viewers close when their control lane drops.
+      if (
+        (wasActiveSink || (!accepted && created)) &&
+        targetViewer.dataLaneControl === null &&
+        targetViewer.portEntry === null &&
+        !targetViewer.closing
+      ) {
+        void this.closeViewer(targetViewer, 'host_disconnected', false, {
+          allowAutoLock: isHandshakeComplete ? isHandshakeComplete() : true,
+        })
       }
     }
 
-    return { viewer: targetViewer, created }
+    return { viewer: targetViewer, created, onAccepted }
   }
 
   private async handleDataLaneControlMessage(
@@ -1953,7 +1929,7 @@ export class RemoteDesktopHostService {
 
     switch (parsed.type) {
       case 'clipboard': {
-        if (viewer.mode !== 'control' || !viewer.clipboard) return
+        if (!this.canUseClipboard(viewer)) return
         this.syncClipboard()
         const came = this.clipboard?.receive(parsed)
         if (!came) return
@@ -2064,19 +2040,27 @@ export class RemoteDesktopHostService {
     if (!this.deps.supported) return this.getStatus()
     const { program } = this.deps
     if (!program || !this.isTurnedOn()) return this.getStatus()
+    this.bridgeOps++
     try {
       await this.ensurePluginStarted(program)
       this.pluginState = await this.bridge.probe()
+      this.hasProbedState = true
+      if (this.platform === 'darwin') {
+        const perms = this.effectivePermissions()
+        if (
+          perms.screenRecording &&
+          perms.accessibility &&
+          this.pluginState.displays.length === 0
+        ) {
+          await this.ensureMacDisplaysAwake({ forceProbe: false })
+        }
+      }
     } catch (error) {
       if (!this.isTurnedOn()) return this.getStatus()
       throw error
-    }
-    this.hasProbedState = true
-    if (this.platform === 'darwin') {
-      const perms = this.effectivePermissions()
-      if (perms.screenRecording && perms.accessibility && this.pluginState.displays.length === 0) {
-        await this.ensureMacDisplaysAwake({ forceProbe: false })
-      }
+    } finally {
+      this.bridgeOps--
+      await this.stopBridgeIfIdle()
     }
     this.broadcastStatus()
     return this.getStatus()
@@ -2092,12 +2076,19 @@ export class RemoteDesktopHostService {
       })
     }
     const { program } = this.deps
-    if (!program) {
-      throw new PortRequestError({ code: 'unavailable', message: NO_PROGRAM_MESSAGE })
+    if (!program) throw new PortRequestError({ code: 'unavailable', message: NO_PROGRAM_MESSAGE })
+    this.assertTurnedOn()
+    this.bridgeOps++
+    let touchedBridge = false
+    try {
+      await this.ensurePluginStarted(program)
+      touchedBridge = true
+      this.pluginState = await this.bridge.requestPermission(permission)
+      this.hasProbedState = true
+    } finally {
+      this.bridgeOps--
+      if (touchedBridge) await this.stopBridgeIfIdle()
     }
-    await this.ensurePluginStarted(program)
-    this.pluginState = await this.bridge.requestPermission(permission)
-    this.hasProbedState = true
     this.broadcastStatus()
     return this.getStatus()
   }
@@ -2123,86 +2114,98 @@ export class RemoteDesktopHostService {
     const settings = this.deps.getSettings()
     const wasAlreadyRunning = this.bridge.runState.state === 'running'
 
-    const pluginState = await this.ensurePluginStarted(program).catch((error: unknown) => {
-      // Turned off meanwhile answers as when it was off from the start.
-      this.assertHostReadyForStreaming()
-      throw error
-    })
-    this.pluginState = pluginState
-    abortIfClosed()
-
-    const perms = this.effectivePermissions()
-    if (this.platform === 'darwin' && (!perms.screenRecording || !perms.accessibility)) {
-      throw new PortRequestError({
-        code: 'forbidden',
-        message:
-          'Remote Desktop permissions (Screen Recording and Accessibility) are not granted on this computer',
+    this.bridgeOps++
+    let pluginStreams: RemoteDesktopPluginViewerStreams
+    let viewerId: string
+    let requestedMode: RemoteDesktopMode
+    let quality: RemoteDesktopQuality
+    let codec: RemoteDesktopCodec
+    let mapPrimaryModifier: boolean
+    let localCursor: boolean
+    let displays: RemoteDesktopDisplay[]
+    let activeDisplay: RemoteDesktopDisplay
+    try {
+      const pluginState = await this.ensurePluginStarted(program).catch((error: unknown) => {
+        // Turned off meanwhile answers as when it was off from the start.
+        this.assertHostReadyForStreaming()
+        throw error
       })
-    }
-
-    if (this.platform === 'darwin') {
-      await this.ensureMacDisplaysAwake({
-        forceProbe: wasAlreadyRunning && this.viewers.size === 0,
-      })
+      this.pluginState = pluginState
       abortIfClosed()
-      const freshPerms = this.effectivePermissions()
-      if (!freshPerms.screenRecording || !freshPerms.accessibility) {
+
+      const perms = this.effectivePermissions()
+      if (this.platform === 'darwin' && (!perms.screenRecording || !perms.accessibility)) {
         throw new PortRequestError({
           code: 'forbidden',
           message:
             'Remote Desktop permissions (Screen Recording and Accessibility) are not granted on this computer',
         })
       }
-    }
 
-    const requestedMode: RemoteDesktopMode = isRemoteDesktopMode(params.mode)
-      ? params.mode
-      : 'control'
-    const quality: RemoteDesktopQuality = isRemoteDesktopQuality(params.quality)
-      ? params.quality
-      : settings.defaultQuality
-    const codec: RemoteDesktopCodec = isRemoteDesktopCodec(params.codec) ? params.codec : 'h264'
-    const mapPrimaryModifier =
-      typeof params.mapPrimaryModifier === 'boolean'
-        ? params.mapPrimaryModifier
-        : settings.smartModifierMap
-    const localCursor = typeof params.localCursor === 'boolean' ? params.localCursor : true
-
-    const displays = this.pluginState.displays
-    const requestedDisplay =
-      typeof params.displayIndex === 'number' &&
-      Number.isInteger(params.displayIndex) &&
-      params.displayIndex >= 0
-        ? params.displayIndex
-        : 0
-    const activeDisplay = displays.find((d) => d.index === requestedDisplay) ??
-      displays.find((d) => d.primary) ??
-      displays[0] ?? {
-        id: 0,
-        index: 0,
-        name: 'Primary Display',
-        width: 1920,
-        height: 1080,
-        scaleFactor: 1,
-        primary: true,
+      if (this.platform === 'darwin') {
+        await this.ensureMacDisplaysAwake({
+          forceProbe: wasAlreadyRunning && this.viewers.size === 0,
+        })
+        abortIfClosed()
+        const freshPerms = this.effectivePermissions()
+        if (!freshPerms.screenRecording || !freshPerms.accessibility) {
+          throw new PortRequestError({
+            code: 'forbidden',
+            message:
+              'Remote Desktop permissions (Screen Recording and Accessibility) are not granted on this computer',
+          })
+        }
       }
 
-    const viewerId = forcedViewerId ?? `rd_${randomUUID().replaceAll('-', '').slice(0, 16)}`
-    if (this.viewers.has(viewerId)) {
-      throw new PortRequestError({ code: 'conflict', message: `Viewer ${viewerId} already exists` })
-    }
+      requestedMode = isRemoteDesktopMode(params.mode) ? params.mode : 'control'
+      quality = isRemoteDesktopQuality(params.quality) ? params.quality : settings.defaultQuality
+      codec = isRemoteDesktopCodec(params.codec) ? params.codec : 'h264'
+      mapPrimaryModifier =
+        typeof params.mapPrimaryModifier === 'boolean'
+          ? params.mapPrimaryModifier
+          : settings.smartModifierMap
+      localCursor = typeof params.localCursor === 'boolean' ? params.localCursor : true
 
-    this.openingViewers++
-    let pluginStreams: RemoteDesktopPluginViewerStreams
-    try {
-      pluginStreams = await this.bridge.openViewerStreams({
-        viewerId,
-        peerDeviceId: caller.deviceId,
-        peerDeviceName: caller.deviceName,
-        via: caller.via === 'p2p' ? 'direct' : caller.via,
-      })
+      displays = this.pluginState.displays
+      const requestedDisplay =
+        typeof params.displayIndex === 'number' &&
+        Number.isInteger(params.displayIndex) &&
+        params.displayIndex >= 0
+          ? params.displayIndex
+          : 0
+      activeDisplay = displays.find((d) => d.index === requestedDisplay) ??
+        displays.find((d) => d.primary) ??
+        displays[0] ?? {
+          id: 0,
+          index: 0,
+          name: 'Primary Display',
+          width: 1920,
+          height: 1080,
+          scaleFactor: 1,
+          primary: true,
+        }
+
+      viewerId = forcedViewerId ?? `rd_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+      if (this.viewers.has(viewerId)) {
+        throw new PortRequestError({
+          code: 'conflict',
+          message: `Viewer ${viewerId} already exists`,
+        })
+      }
+
+      this.openingViewers++
+      try {
+        pluginStreams = await this.bridge.openViewerStreams({
+          viewerId,
+          peerDeviceId: caller.deviceId,
+          peerDeviceName: caller.deviceName,
+          via: caller.via === 'p2p' ? 'direct' : caller.via,
+        })
+      } finally {
+        this.openingViewers--
+      }
     } finally {
-      this.openingViewers--
+      this.bridgeOps--
     }
 
     if (this.disposed || isAborted?.()) {
@@ -2283,12 +2286,6 @@ export class RemoteDesktopHostService {
       await demotedPrevious.pluginStreams
         .sendControl({ type: 'session.setMode', mode: 'view' })
         .catch(() => {})
-      this.emitToViewer(demotedPrevious, {
-        type: 'remoteDesktop.modeChanged',
-        viewerId: demotedPrevious.viewerId,
-        mode: 'view',
-        activeController: this.activeControllerInfo(),
-      })
     }
 
     if (grantedMode === 'control') {
@@ -2326,6 +2323,9 @@ export class RemoteDesktopHostService {
       })
     }
 
+    if (grantedMode === 'control' && this.activeControllerId === viewerId) {
+      this.notifyControllerChanged(viewerId)
+    }
     this.syncNoActiveDisplayNotice()
     this.syncIndicator()
     this.broadcastStatus()
@@ -2345,14 +2345,19 @@ export class RemoteDesktopHostService {
 
   private async promoteToController(
     viewer: ViewerRecord,
-  ): Promise<{ mode: 'control'; activeController: RemoteDesktopControllerInfo }> {
+  ): Promise<{ mode: RemoteDesktopMode; activeController: RemoteDesktopControllerInfo | null }> {
+    const stillController = (): boolean =>
+      !viewer.closing &&
+      this.viewers.get(viewer.viewerId) === viewer &&
+      this.activeControllerId === viewer.viewerId
+    const result = () => ({ mode: viewer.mode, activeController: this.activeControllerInfo() })
+    if (viewer.closing || this.viewers.get(viewer.viewerId) !== viewer) return result()
     const previousId = this.activeControllerId
     if (previousId !== viewer.viewerId) {
       const previous = previousId ? this.viewers.get(previousId) : undefined
       this.activeControllerId = viewer.viewerId
       viewer.mode = 'control'
 
-      const nextController = this.activeControllerInfo()!
       if (previous) {
         previous.mode = 'view'
         const previousAgent = this.agentByViewerId.get(previous.viewerId)
@@ -2360,58 +2365,69 @@ export class RemoteDesktopHostService {
           this.agentControls.takeOver(previousAgent.key)
         }
         await this.releaseLegacyTrackedKeys(previous)
-        await previous.pluginStreams
-          .sendControl({ type: 'session.setMode', mode: 'view' })
-          .catch(() => {})
-        this.emitToViewer(previous, {
-          type: 'remoteDesktop.modeChanged',
-          viewerId: previous.viewerId,
-          mode: 'view',
-          activeController: nextController,
-        })
+        if (
+          !previous.closing &&
+          this.viewers.get(previous.viewerId) === previous &&
+          this.activeControllerId !== previous.viewerId
+        ) {
+          await previous.pluginStreams
+            .sendControl({ type: 'session.setMode', mode: 'view' })
+            .catch(() => {})
+        }
       }
 
+      if (!stillController()) return result()
       await viewer.pluginStreams
         .sendControl({ type: 'session.setMode', mode: 'control' })
         .catch(() => {})
-      this.emitToViewer(viewer, {
-        type: 'remoteDesktop.modeChanged',
-        viewerId: viewer.viewerId,
-        mode: 'control',
-        activeController: nextController,
-      })
+      if (!stillController()) return result()
+      this.notifyControllerChanged()
 
       await this.pauseAgentComputerUseIfNeeded()
+      if (!stillController()) return result()
       this.syncIndicator()
       this.broadcastStatus()
     }
 
-    return {
-      mode: 'control',
-      activeController: this.activeControllerInfo()!,
-    }
+    return result()
   }
 
   private async handleSetMode(
     viewer: ViewerRecord,
     mode: RemoteDesktopMode,
   ): Promise<{ mode: RemoteDesktopMode; activeController: RemoteDesktopControllerInfo | null }> {
+    if (viewer.closing || this.viewers.get(viewer.viewerId) !== viewer) {
+      return { mode: viewer.mode, activeController: this.activeControllerInfo() }
+    }
     if (mode === 'view') {
-      if (this.activeControllerId === viewer.viewerId) {
+      const wasController = this.activeControllerId === viewer.viewerId
+      if (wasController) {
         this.activeControllerId = null
       }
       if (viewer.mode !== 'view') {
         viewer.mode = 'view'
         await this.releaseLegacyTrackedKeys(viewer)
-        await viewer.pluginStreams
-          .sendControl({ type: 'session.setMode', mode: 'view' })
-          .catch(() => {})
-        this.emitToViewer(viewer, {
-          type: 'remoteDesktop.modeChanged',
-          viewerId: viewer.viewerId,
-          mode: 'view',
-          activeController: this.activeControllerInfo(),
-        })
+        if (
+          !viewer.closing &&
+          this.viewers.get(viewer.viewerId) === viewer &&
+          viewer.mode === 'view'
+        ) {
+          await viewer.pluginStreams
+            .sendControl({ type: 'session.setMode', mode: 'view' })
+            .catch(() => {})
+        }
+        if (wasController) {
+          if (this.activeControllerId === null) {
+            this.notifyControllerChanged()
+          }
+        } else if (!viewer.closing) {
+          this.emitToViewer(viewer, {
+            type: 'remoteDesktop.modeChanged',
+            viewerId: viewer.viewerId,
+            mode: 'view',
+            activeController: this.activeControllerInfo(),
+          })
+        }
         this.syncIndicator()
         this.broadcastStatus()
       }
@@ -2806,10 +2822,9 @@ export class RemoteDesktopHostService {
     if (viewer.closing) return
     viewer.closing = true
 
+    const wasController = this.activeControllerId === viewer.viewerId
     const wasRemoteController =
-      this.activeControllerId === viewer.viewerId &&
-      viewer.caller.via !== 'local' &&
-      viewer.caller.kind !== 'agent'
+      wasController && viewer.caller.via !== 'local' && viewer.caller.kind !== 'agent'
 
     this.viewers.delete(viewer.viewerId)
     this.screenLock.left()
@@ -2818,7 +2833,7 @@ export class RemoteDesktopHostService {
       this.cleanupAgentSession(agentSession, `Remote Desktop viewer closed: ${reason}`)
     }
     viewer.portEntry?.viewerIds.delete(viewer.viewerId)
-    if (this.activeControllerId === viewer.viewerId) {
+    if (wasController) {
       this.activeControllerId = null
     }
 
@@ -2839,6 +2854,9 @@ export class RemoteDesktopHostService {
       await this.bridge.disconnectAll().catch(() => {})
     }
 
+    if (wasController && this.activeControllerId === null) {
+      this.notifyControllerChanged()
+    }
     this.syncDisplaySleepBlocker()
     this.syncIndicator()
     this.broadcastStatus()
@@ -2928,14 +2946,34 @@ export class RemoteDesktopHostService {
         )
         return false
       } finally {
-        if (this.probeEpoch === epoch) {
-          this.initialProbeInFlight = null
-        }
+        if (this.probeEpoch === epoch) this.initialProbeInFlight = null
+        await this.stopBridgeIfIdle()
       }
     })()
-
     this.initialProbeInFlight = run
     return run
+  }
+
+  /** Stops the helper after probing when no viewer or agent session needs it. */
+  private async stopBridgeIfIdle(): Promise<void> {
+    if (
+      this.disposed ||
+      this.viewers.size > 0 ||
+      this.openingViewers > 0 ||
+      this.bridgeOps > 0 ||
+      this.agentSessions.size > 0 ||
+      this.agentOpenInFlight.size > 0 ||
+      this.displayWakeInFlight !== null ||
+      this.bridge.runState.state === 'off'
+    )
+      return
+    const stop = this.bridge.stop().catch(() => {})
+    this.idleStopInFlight = stop
+    try {
+      await stop
+    } finally {
+      if (this.idleStopInFlight === stop) this.idleStopInFlight = null
+    }
   }
 
   private isTurnedOn(): boolean {
@@ -2952,6 +2990,7 @@ export class RemoteDesktopHostService {
 
   /** The only way to the program: it starts, and is used, only while Remote Desktop is on. */
   private async ensurePluginStarted(program: string): Promise<RemoteDesktopPluginState> {
+    if (this.idleStopInFlight) await this.idleStopInFlight.catch(() => {})
     const epoch = this.probeEpoch
     const assertTurnedOn = (): void => this.assertTurnedOn()
     assertTurnedOn()
@@ -3376,6 +3415,9 @@ export class RemoteDesktopHostService {
       }
     }
 
+    if (initialMode === 'control' && this.activeControllerId === viewerId) {
+      this.notifyControllerChanged(viewerId)
+    }
     this.syncIndicator()
     this.broadcastStatus()
     return { ok: true, session, viewer }
@@ -3445,7 +3487,8 @@ export class RemoteDesktopHostService {
   }
 
   private async demoteAgentViewerToView(viewer: ViewerRecord): Promise<void> {
-    if (this.activeControllerId === viewer.viewerId) {
+    const wasController = this.activeControllerId === viewer.viewerId
+    if (wasController) {
       this.activeControllerId = null
     }
     if (viewer.mode !== 'view') {
@@ -3454,6 +3497,9 @@ export class RemoteDesktopHostService {
         .sendControl({ type: 'session.setMode', mode: 'view' })
         .catch(() => {})
     }
+    if (wasController && this.activeControllerId === null) {
+      this.notifyControllerChanged()
+    }
     this.syncIndicator()
     this.broadcastStatus()
   }
@@ -3461,12 +3507,16 @@ export class RemoteDesktopHostService {
   private async reacquireAgentControlIfFree(viewer: ViewerRecord): Promise<void> {
     if (viewer.closing) return
     if (this.activeControllerId === null || this.activeControllerId === viewer.viewerId) {
+      const changed = this.activeControllerId !== viewer.viewerId
       this.activeControllerId = viewer.viewerId
       if (viewer.mode !== 'control') {
         viewer.mode = 'control'
         await viewer.pluginStreams
           .sendControl({ type: 'session.setMode', mode: 'control' })
           .catch(() => {})
+      }
+      if (changed && this.activeControllerId === viewer.viewerId) {
+        this.notifyControllerChanged()
       }
       this.syncIndicator()
       this.broadcastStatus()
@@ -3878,6 +3928,23 @@ export class RemoteDesktopHostService {
     void viewer.dataLaneControl.write(encodeRemoteDesktopControlMessage(message)).catch(() => {})
   }
 
+  /**
+   * Notifies every connected, non-closing viewer across all transports of its own current `mode`
+   * and the host's current `activeController` whenever the active controller changes.
+   */
+  private notifyControllerChanged(excludeViewerId?: string): void {
+    const activeController = this.activeControllerInfo()
+    for (const viewer of this.viewers.values()) {
+      if (viewer.closing || viewer.viewerId === excludeViewerId) continue
+      this.emitToViewer(viewer, {
+        type: 'remoteDesktop.modeChanged',
+        viewerId: viewer.viewerId,
+        mode: viewer.mode,
+        activeController,
+      })
+    }
+  }
+
   private emitToViewer(viewer: ViewerRecord, event: RemoteDesktopEvent): void {
     if (viewer.portEntry && this.ports.has(viewer.portEntry)) {
       viewer.portEntry.port.send({ type: 'event', event })
@@ -3929,15 +3996,28 @@ export class RemoteDesktopHostService {
     )
   }
 
+  private canUseClipboard(viewer: ViewerRecord): boolean {
+    return (
+      viewer.mode === 'control' &&
+      viewer.clipboard &&
+      !viewer.paused &&
+      this.activeControllerId === viewer.viewerId &&
+      this.viewers.get(viewer.viewerId) === viewer &&
+      !this.disposed &&
+      this.deps.getSettings().enabled
+    )
+  }
+
   private async handleClipboardText(viewer: ViewerRecord, came: CameText): Promise<void> {
-    if (viewer.mode !== 'control' || !this.clipboard) return
+    if (!this.canUseClipboard(viewer) || !this.clipboard || came.signal?.aborted) return
     const kept = this.sharesClipboard() && (await this.clipboard.keep(came))
-    if (!came.paste || viewer.mode !== 'control') return
+    if (!came.paste || !this.canUseClipboard(viewer) || came.signal?.aborted) return
     await this.pauseAgentComputerUseIfNeeded()
     const input: RemoteDesktopInputEvent[] = kept
       ? [{ kind: 'key', code: 'KeyV', action: 'press', modifiers: [this.pasteModifier] }]
       : typedText(came.text)
     for (const event of input) {
+      if (!this.canUseClipboard(viewer) || came.signal?.aborted) return
       await viewer.pluginStreams.sendControl({ type: 'input', event }).catch(() => {})
     }
     // An app may take a moment to act on the shortcut, and would take an Enter that follows first.

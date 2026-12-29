@@ -1227,10 +1227,35 @@ pub(crate) struct WireChangedView {
     pub(crate) params: Option<BTreeMap<String, String>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ComposeProject {
+    #[default]
+    Current,
+    Scratch,
+    Folder(String),
+}
+
+impl<'de> Deserialize<'de> for ComposeProject {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Option::<String>::deserialize(de)?.map_or(Self::Scratch, Self::Folder))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ComposeRequest {
+    #[serde(default)]
+    pub project_path: ComposeProject,
+    pub workflow_id: Option<String>,
+    pub text: Option<String>,
+    pub focus: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[allow(dead_code)]
 pub(crate) enum PluginUiRequest {
+    Compose(ComposeRequest),
     Toast {
         text: String,
         #[serde(default)]

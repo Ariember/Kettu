@@ -6,10 +6,10 @@ use crate::{
     settings::{
         controls::{
             card, css_shadow, group_head, inline_select_menu, page_header, secondary_btn,
-            select_button, setting_block_row, setting_row, switch_btn,
+            select_button, select_trigger, setting_block_row, setting_row, switch_btn,
         },
         select,
-        sounds::{Preset, Scenario},
+        sounds::{Preset, Scenario, ToastDuration},
     },
     ui::{col, icon, row, test_target},
 };
@@ -475,15 +475,261 @@ fn island_row(this: &Workbench, cx: &mut Context<Workbench>) -> Stateful<Div> {
     )
 }
 
+const KIND_WHEN: &str = "menu-plugin-notice-when";
+const KIND_SOUND: &str = "menu-plugin-notice-sound";
+
+fn save_kind(
+    this: &mut Workbench,
+    key: &str,
+    sound: Option<Option<Preset>>,
+    background: Option<bool>,
+    cx: &mut Context<Workbench>,
+) {
+    if !this.live_settings.plugin_notice_support
+        || !this.settings.notify_plugins
+        || !this.services_ready()
+        || this.is_remote_workspace()
+        || !this
+            .plugin_notice_entries()
+            .any(|e| e.key == key && e.shown)
+    {
+        return;
+    }
+    let choices = &mut this.settings.notify_plugin_kinds;
+    let mut entry = choices.get(key).cloned().unwrap_or_default();
+    if let Some(preset) = sound {
+        entry.sound = preset;
+    }
+    if let Some(background) = background {
+        entry.when = background.then(|| "background".to_owned());
+    }
+    if entry.when.is_none() && entry.sound.is_none() {
+        choices.remove(key);
+    } else {
+        choices.insert(key.to_owned(), entry);
+    }
+    this.sync_live_settings(cx);
+    if let Some(preset) = sound
+        && this.settings.notify_sound
+    {
+        this.preview_plugin_notice_sound(
+            preset.unwrap_or(this.settings.notify_sounds[Scenario::TurnEnded]),
+            cx,
+        );
+    }
+    cx.notify();
+}
+
+fn plugin_notice_kinds(this: &Workbench, cx: &mut Context<Workbench>) -> Option<Div> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let settings = &this.settings;
+    if !settings.notify_plugins
+        || !this.system_notifications_available()
+        || this.is_remote_workspace()
+    {
+        return None;
+    }
+    let t = this.theme;
+    let mut entries = this.plugin_notice_entries().peekable();
+    entries.peek()?;
+    if !this.live_settings.plugin_notice_support {
+        return Some(
+            div()
+                .pt(px(10.))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr(
+                    "Plugin notifications are unavailable on this desktop.",
+                    "当前桌面不支持插件系统通知。",
+                )),
+        );
+    }
+    let pending = this.plugin_notice_pending() || !this.services_ready();
+    let times = [
+        (
+            false,
+            t.setting("notifications.pluginKinds.when.always"),
+            Some(t.setting("notifications.pluginKinds.when.alwaysHint")),
+        ),
+        (
+            true,
+            t.setting("notifications.pluginKinds.when.background"),
+            Some(t.setting("notifications.pluginKinds.when.backgroundHint")),
+        ),
+    ];
+    let fallback = t.setting("notifications.pluginKinds.sameSound");
+    let tones = std::iter::once((None, fallback, None))
+        .chain(Preset::ALL.into_iter().map(|p| (Some(p), p.label(t), None)))
+        .collect::<Vec<_>>();
+    let mut body = col();
+    while let Some(first) = entries.peek().copied() {
+        let plugin = &first.plugin_id;
+        let badge = div()
+            .rounded(px(5.))
+            .px(px(6.))
+            .bg(t.c("bg-subtle"))
+            .text_size(px(t.ui - 2.))
+            .text_color(t.c("text-secondary"))
+            .child(t.setting("notifications.pluginKinds.badge"));
+        body = body.child(group_head(
+            t,
+            &first.plugin_name,
+            None,
+            Some(badge.into_any_element()),
+            None,
+        ));
+        let mut section = card(t, false);
+        let mut divider = false;
+        while entries
+            .peek()
+            .is_some_and(|entry| &entry.plugin_id == plugin)
+        {
+            let Some(entry) = entries.next() else { break };
+            // A refresh can reorder plugins while a menu is open. Bind the anchor to the slot.
+            let mut hash = DefaultHasher::new();
+            entry.key.hash(&mut hash);
+            let anchor = hash.finish() as usize;
+            let key = entry.key.clone();
+            let choice = settings
+                .notify_plugin_kinds
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            let background = choice.when.as_deref() == Some("background");
+            let shown = entry.shown;
+            let enabled = shown && !pending;
+            let open = |id| {
+                enabled && settings.open_menu == Some(id) && settings.select_anchor.item == anchor
+            };
+            let label = t
+                .setting("notifications.pluginKinds.how")
+                .replace("{{kind}}", &entry.title);
+            let name = col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .text_size(px(t.ui))
+                .text_color(t.c("text-primary"))
+                .child(entry.title.clone())
+                .when_some(entry.description.clone(), |node, d| {
+                    node.child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("text-secondary"))
+                            .child(d),
+                    )
+                });
+            let mut controls = row().gap(px(8.)).flex_wrap().items_center();
+            for (menu, value) in [
+                (KIND_WHEN, times[background as usize].1),
+                (
+                    KIND_SOUND,
+                    choice.sound.map(|p| p.label(t)).unwrap_or(fallback),
+                ),
+            ] {
+                if menu == KIND_SOUND && !settings.notify_sound {
+                    continue;
+                }
+                let aria = if menu == KIND_WHEN {
+                    label.clone()
+                } else {
+                    format!(
+                        "{} · {}",
+                        entry.title,
+                        t.setting("notifications.pluginKinds.sound")
+                    )
+                };
+                let button = select_button(
+                    t,
+                    SharedString::from(format!("{menu}-{}", entry.key)),
+                    &aria,
+                    open(menu),
+                )
+                .px(px(9.))
+                .h(px(27.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .bg(t.c("bg-surface"))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("text-primary"))
+                .child(value)
+                .child(icon("ArrowDown01Icon", 12., t.c("icon-default")));
+                controls = controls.child(if enabled {
+                    select::trigger_keyed(button, menu, anchor, open(menu), cx)
+                } else {
+                    button.opacity(0.45).cursor_default()
+                });
+            }
+            let toggle = key.clone();
+            controls = controls.child(switch_btn(
+                t,
+                SharedString::from(format!("notify-kind-{}", entry.key)),
+                shown,
+                pending,
+                cx,
+                move |this, _, cx| this.show_plugin_notice_kind(&toggle, !shown, cx),
+            ));
+            let line = if settings.row_state().narrow {
+                col()
+            } else {
+                row().justify_between()
+            };
+            section = section.child(
+                line.px(px(16.))
+                    .py(px(13.))
+                    .gap(px(10.))
+                    .when(divider, |el| {
+                        el.border_t_1().border_color(t.c("border-subtle"))
+                    })
+                    .child(name)
+                    .child(controls),
+            );
+            divider = true;
+            if open(KIND_WHEN) {
+                section = section.child(inline_select_menu(
+                    t,
+                    "plugin-notice-when-option",
+                    background,
+                    &times,
+                    cx,
+                    move |this, v, _, cx| save_kind(this, &key, None, Some(v), cx),
+                ));
+            } else if settings.notify_sound && open(KIND_SOUND) {
+                section = section.child(inline_select_menu(
+                    t,
+                    "plugin-notice-sound-option",
+                    choice.sound,
+                    &tones,
+                    cx,
+                    move |this, v, _, cx| save_kind(this, &key, Some(v), None, cx),
+                ));
+            }
+        }
+        body = body.child(section);
+    }
+    Some(body)
+}
+
 pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     this.load_notification_channels(cx);
+    if this.settings.notify_plugins
+        && this.system_notifications_available()
+        && !this.is_remote_workspace()
+    {
+        this.ensure_workbench_slots(cx);
+    }
     let t = this.theme;
     let flashed = this.settings.row_state();
+    let duration = this.settings.toast_duration;
+    let duration_menu = "menu-notify-toast-duration";
     let sound_controls = sound_controls(this, cx);
     let sound = if this.settings.notify_sound {
         setting_block_row(
             t,
-            ("notify-sound", flashed, true),
+            ("notify-sound", flashed, false),
             (
                 t.setting("notifications.sound.name"),
                 Some(t.setting("notifications.sound.description")),
@@ -496,7 +742,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
             t,
             "notify-sound",
             flashed,
-            true,
+            false,
             t.setting("notifications.sound.name"),
             Some(t.setting("notifications.sound.description")),
             sound_controls,
@@ -699,6 +945,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                     ),
                 )),
         )
+        .children(plugin_notice_kinds(this, cx))
         .child(group_head(
             t,
             t.setting("notifications.groups.inSession"),
@@ -760,6 +1007,36 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
         ))
         .child(
             card(t, false)
+                .child(setting_row(
+                    t,
+                    "notify-toast-duration",
+                    flashed,
+                    true,
+                    t.setting("notifications.toastDuration.name"),
+                    Some(t.setting("notifications.toastDuration.description")),
+                    select_trigger(
+                        t,
+                        duration_menu,
+                        this.settings.open_menu,
+                        None,
+                        duration.label(t),
+                        cx,
+                    ),
+                ))
+                .when(this.settings.open_menu == Some(duration_menu), |card| {
+                    card.child(inline_select_menu(
+                        t,
+                        "menu-notify-toast-duration-opt",
+                        duration,
+                        &ToastDuration::ALL.map(|d| (d, d.label(t), None)),
+                        cx,
+                        |this, choice, _, cx| {
+                            this.settings.toast_duration = choice;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ))
+                })
                 .child(sound)
                 .child(island_row(this, cx))
                 .when(!cfg!(target_os = "linux"), |card| {

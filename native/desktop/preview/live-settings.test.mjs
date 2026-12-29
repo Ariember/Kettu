@@ -602,6 +602,85 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       await reopened.load()
       assert.equal(reopened.host().promptSuggestions, false)
     }
+    // Limit rules and desktop-editable agent options must survive a restart.
+    {
+      const dir = join(profile, 'at-limit')
+      await mkdir(dir)
+      const prefs = new LiveSettings(dir, 'en')
+      await prefs.load()
+      await prefs.bind(async () => {})
+      const edit = (patch) => prefs.handle(0, 1, { action: 'patch', patch })
+      const rule = { mode: 'swap', to: [{ agent: 'claude-code', model: 'sonnet' }] }
+      const changed = await edit({
+        atLimit: { codex: rule },
+        general: { toolLoopAbortCap: 12 },
+        agents: { antigravity: { autoCompactThreshold: 75 } },
+        idleSessions: { compactMinPercent: 60, compactLeadMinutes: 10, compactShortCache: true },
+        usage: { turnDisplay: 'both' },
+        notifications: { toastDuration: 'manual' },
+        appearance: { powerSaving: true, newSessionGlow: false },
+      })
+      assert.deepEqual(changed.atLimit.codex, rule)
+      assert.deepEqual(changed.agents, { antigravity: { autoCompactThreshold: 75 } })
+      assert.deepEqual(prefs.host().atLimit.codex, rule)
+      assert.equal(prefs.host().toolLoopAbortCap, 12)
+      await assert.rejects(edit({ agents: { antigravity: { binaryPath: canary } } }), {
+        code: 'unexpected_field',
+      })
+      await assert.rejects(
+        edit({ atLimit: { codex: { mode: 'swap', to: [{ agent: 'codex' }] } } }),
+        { code: 'invalid_request' },
+      )
+      const reopened = new LiveSettings(dir, 'en')
+      await reopened.load()
+      const snapshot = reopened.snapshot()
+      assert.deepEqual(snapshot.atLimit.codex, rule)
+      assert.equal(snapshot.agents.antigravity.autoCompactThreshold, 75)
+      assert.equal(snapshot.idleSessions.compactLeadMinutes, 10)
+      assert.equal(snapshot.usage.turnDisplay, 'both')
+      assert.equal(snapshot.notifications.toastDuration, 'manual')
+      assert.equal(snapshot.appearance.powerSaving, true)
+      assert.equal(snapshot.appearance.newSessionGlow, false)
+      await reopened.bind(async () => {})
+      await reopened.handle(0, 2, { action: 'patch', patch: { atLimit: { codex: null } } })
+      const cleared = new LiveSettings(dir, 'en')
+      await cleared.load()
+      assert.deepEqual(cleared.snapshot().atLimit, {})
+      assert.equal(cleared.snapshot().agents.antigravity.autoCompactThreshold, 75)
+    }
+    // User preferences round-trip independently of the local sharing permission.
+    {
+      const dir = join(profile, 'remote-desktop-preferences')
+      await mkdir(dir)
+      const prefs = new LiveSettings(dir, 'en')
+      await prefs.load()
+      await prefs.bind(async () => {})
+      const edit = (remoteDesktop) =>
+        prefs.handle(0, 1, { action: 'patch', patch: { remoteDesktop } })
+      const changedKeys = []
+      const unsubscribe = prefs.onRemoteDesktopChange(() => {
+        changedKeys.push(prefs.snapshot().remoteDesktop.shareClipboard)
+      })
+      const values = {
+        defaultQuality: 'crisp',
+        autoLockOnDisconnect: true,
+        shareClipboard: false,
+        smartModifierMap: false,
+      }
+      for (const [key, value] of Object.entries(values)) {
+        const changed = await edit({ [key]: value })
+        assert.equal(changed.remoteDesktop[key], value)
+        assert.equal(prefs.snapshot().remoteDesktop[key], value)
+      }
+      await assert.rejects(edit({ enabled: true }), { code: 'unexpected_field' })
+      await assert.rejects(edit({ defaultQuality: 'invalid' }), { code: 'invalid_request' })
+      assert.deepEqual(changedKeys, [true, true, false, false])
+      unsubscribe()
+      const reopened = new LiveSettings(dir, 'en')
+      await reopened.load()
+      assert.deepEqual((await reopened.handle(0, 2, { action: 'get' })).remoteDesktop, values)
+      assert.equal(reopened.snapshot().remoteDesktop.enabled, false)
+    }
     // Only next-message suggestions start enabled. Explicit changes must reach
     // the running host and survive the next launch.
     {
@@ -1786,6 +1865,9 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       release: 'custom',
       outOfView: 15,
       compact: true,
+      compactMinPercent: 50,
+      compactLeadMinutes: 5,
+      compactShortCache: false,
       inView: 60,
       limit: 3,
     })
@@ -1956,6 +2038,17 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         pinned: ['claude-sonnet-4-6'],
       },
     ]
+
+    const roleQuery = { action: 'agentPage', op: 'roleModels', roles: [] }
+    assert.equal((await invoke({ ...roleQuery, path: canary })).error, 'unexpected_field')
+    assert.equal(
+      (await invoke({ action: 'agentPage', op: 'dsh', agentId: 'codex' })).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (await invoke({ action: 'agentRemove', agentId: 'codex', permanent: true })).error,
+      'invalid_request',
+    )
 
     // Re-detect single agent and all agents, reload environment, and check updates (never install/upgrade).
     const checkedOne = await invoke({ action: 'agentCheck', agentId: 'claude-code' })
@@ -3464,12 +3557,14 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       { thread: { alwaysOpenIn: { 'example.com': 'ask' } } },
       { browser: { defaultEngine: 'unsafe' } },
       { browser: { idleDetach: 'unknown' } },
+      { browser: { autoCloseTabs: 'yes' } },
     ]) {
       assert.equal((await invoke({ action: 'patch', patch: bad })).error, 'invalid_request')
     }
     const browserPrefs = {
       defaultEngine: 'extension',
       isolateTabs: false,
+      autoCloseTabs: false,
       idleDetach: '5m',
       autoTakeOverOnInteract: true,
     }

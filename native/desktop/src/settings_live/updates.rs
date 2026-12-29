@@ -6,6 +6,73 @@ use serde_json::{Map, Value};
 
 use super::{Snapshot, State, capture, delta};
 
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentRules {
+    at_limit: Option<super::AtLimitSettings>,
+    #[serde(default)]
+    agents: HarnessRules,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct HarnessRules {
+    #[serde(default)]
+    antigravity: AntigravityRules,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityRules {
+    auto_compact_threshold: Option<CompactThreshold>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CompactThreshold {
+    Percent(u8),
+    Enabled(bool),
+}
+
+impl AgentRules {
+    pub(super) fn install(
+        &self,
+        s: &mut Settings,
+        cap: Option<u8>,
+        idle: super::IdleCompactPolicy,
+    ) {
+        s.at_limit.clone_from(&self.at_limit);
+        s.tool_loop_abort_cap = cap;
+        s.idle_compact_policy = idle;
+        s.antigravity_auto_compact = match self.agents.antigravity.auto_compact_threshold {
+            Some(CompactThreshold::Enabled(false)) => None,
+            Some(CompactThreshold::Percent(value @ 10..=100)) => Some(value),
+            _ => Some(85),
+        };
+    }
+}
+
+pub(super) fn capture_agent_settings(s: &Settings, root: &mut Map<String, Value>) {
+    if let Some(general) = root.get_mut("general") {
+        general["toolLoopAbortCap"] = serde_json::json!(s.tool_loop_abort_cap);
+    }
+    if let (Some(idle), Value::Object(policy)) = (
+        root.get_mut("idleSessions").and_then(Value::as_object_mut),
+        serde_json::json!(s.idle_compact_policy),
+    ) {
+        idle.extend(policy);
+    }
+    if let Some(rules) = &s.at_limit {
+        root.insert("atLimit".into(), serde_json::json!(rules));
+    }
+    let threshold = s
+        .antigravity_auto_compact
+        .map_or(Value::Bool(false), Value::from);
+    let agents = root
+        .entry("agents")
+        .or_insert_with(|| serde_json::json!({}));
+    agents["antigravity"]["autoCompactThreshold"] = threshold;
+}
+
 fn is_stale_external(confirmed: Option<u64>, incoming: Option<u64>) -> bool {
     matches!((confirmed, incoming), (Some(current), Some(rev)) if rev <= current)
 }
@@ -18,6 +85,21 @@ pub(super) fn canonical_snapshot(saved: &Snapshot) -> Value {
     let mut tmp = Settings::default();
     saved.install(&mut tmp);
     capture(&tmp)
+}
+
+// A missing agent in an authoritative rules map drops that rule. Carry removals
+// through the field-level merge so pending edits for other agents stay intact.
+fn server_delta(previous: &Value, current: &Value) -> Option<Value> {
+    let mut changes = delta(previous, current);
+    if let (Some(before), Some(after)) = (
+        previous["atLimit"].as_object(),
+        current["atLimit"].as_object(),
+    ) {
+        for key in before.keys().filter(|key| !after.contains_key(*key)) {
+            changes.get_or_insert_with(|| serde_json::json!({}))["atLimit"][key] = Value::Null;
+        }
+    }
+    changes
 }
 
 fn overlay_patch(base: &Value, patch: &Value) -> Value {
@@ -36,6 +118,10 @@ fn overlay_patch(base: &Value, patch: &Value) -> Value {
             continue;
         };
         for (key, value) in field_map {
+            if section == "atLimit" && value.is_null() {
+                section_map.remove(key);
+                continue;
+            }
             if section == "notifications"
                 && key == "sounds"
                 && let (Some(sounds), Some(changes)) = (
@@ -131,8 +217,8 @@ pub(super) fn apply_external_update(
     let current = capture(settings);
     let local_edits = delta(&old_baseline, &current);
     let mut remote_diff = state.server_baseline.as_ref().map_or_else(
-        || delta(&old_baseline, &incoming_server),
-        |prev| delta(prev, &incoming_server),
+        || server_delta(&old_baseline, &incoming_server),
+        |prev| server_delta(prev, &incoming_server),
     );
 
     // Choosing "system" via SettingsTools can end a CLI override without
@@ -200,8 +286,8 @@ pub(super) fn apply_patch_ack(
     let post_send_edits = delta(sent, &current);
     let old_baseline = state.baseline.clone().unwrap_or_else(|| sent.clone());
     let remote_diff = state.server_baseline.as_ref().map_or_else(
-        || delta(&old_baseline, &incoming_server),
-        |prev| delta(prev, &incoming_server),
+        || server_delta(&old_baseline, &incoming_server),
+        |prev| server_delta(prev, &incoming_server),
     );
 
     if patch_contains(remote_diff.as_ref(), "general", "language")
@@ -258,6 +344,66 @@ mod tests {
         settings
     }
 
+    #[test]
+    fn agent_policies_round_trip_without_replacing_other_harness_settings() {
+        let mut settings = Settings::default();
+        let raw = json!({
+            "atLimit": { "codex": { "mode": "stop", "to": [
+                {"agent": "claude-code", "model": "sonnet", "effort": "high"}
+            ] } },
+            "agents": {"antigravity": {"autoCompactThreshold": false}},
+            "idleSessions": {"compactMinPercent": 70, "compactLeadMinutes": 2, "compactShortCache": true},
+        });
+        let policy = serde_json::from_value::<AgentRules>(raw.clone()).unwrap();
+        policy.install(
+            &mut settings,
+            Some(12),
+            serde_json::from_value(raw["idleSessions"].clone()).unwrap(),
+        );
+        assert_eq!(settings.antigravity_auto_compact, None);
+        let mut captured = json!({
+            "general": {"unrelated": true}, "agents": {"antigravity": {"kept": true}},
+            "idleSessions": {"compact": true},
+        });
+        capture_agent_settings(&settings, captured.as_object_mut().unwrap());
+        assert_eq!(captured["atLimit"], raw["atLimit"]);
+        assert_eq!(
+            captured["agents"]["antigravity"],
+            json!({"autoCompactThreshold": false, "kept": true})
+        );
+        assert_eq!(
+            captured["general"],
+            json!({"unrelated": true, "toolLoopAbortCap": 12})
+        );
+        assert_eq!(
+            captured["idleSessions"],
+            json!({
+                "compact": true, "compactMinPercent": 70, "compactLeadMinutes": 2, "compactShortCache": true
+            })
+        );
+        AgentRules::default().install(&mut settings, None, Default::default());
+        let mut legacy = json!({"general":{}, "idleSessions":{}});
+        capture_agent_settings(&settings, legacy.as_object_mut().unwrap());
+        assert!(legacy.get("atLimit").is_none());
+        assert_eq!(legacy["idleSessions"], json!({}));
+        assert_eq!(legacy["agents"]["antigravity"]["autoCompactThreshold"], 85);
+        assert!(legacy["general"]["toolLoopAbortCap"].is_null());
+    }
+
+    #[test]
+    fn remote_rule_removal_does_not_erase_pending_edits_for_another_agent() {
+        let baseline =
+            json!({"atLimit": {"a": {"mode":"stop","to":[]}, "b": {"mode":"wait","to":[]}}});
+        let incoming = json!({"atLimit": {"b": {"mode":"wait","to":[]}}});
+        let edited =
+            json!({"atLimit": {"a": {"mode":"stop","to":[]}, "b": {"mode":"stop","to":[]}}});
+        let patch = server_delta(&baseline, &incoming).unwrap();
+        assert_eq!(
+            overlay_patch(&edited, &patch),
+            json!({"atLimit":{"b":{"mode":"stop","to":[]}}})
+        );
+    }
+
     fn snapshot_from(settings: &Settings, revision: Option<u64>) -> Snapshot {
         let mut payload = capture(settings);
         if let Some(rev) = revision {
@@ -274,6 +420,86 @@ mod tests {
             confirmed_revision: Some(revision),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn legacy_snapshots_and_running_send_modes_round_trip() {
+        let mut settings = Settings::default();
+        let mut saved = capture(&settings);
+        for (section, key) in [
+            ("appearance", "modelLine"),
+            ("appearance", "newSessionGlow"),
+            ("appearance", "powerSaving"),
+            ("notifications", "toastDuration"),
+            ("shortcuts", "stopSession"),
+        ] {
+            saved[section].as_object_mut().unwrap().remove(key);
+        }
+        for (mode, queue, quick) in [
+            ("quickReply", false, true),
+            ("steer", false, false),
+            ("queue", true, false),
+        ] {
+            saved["general"]["runningSend"] = json!(mode);
+            serde_json::from_value::<Snapshot>(saved.clone())
+                .unwrap()
+                .install(&mut settings);
+            assert_eq!(settings.queue_while_running, queue);
+            assert_eq!(settings.quick_reply_while_running, quick);
+            assert_eq!(capture(&settings)["general"]["runningSend"], mode);
+        }
+        assert_eq!(capture(&settings), capture(&Settings::default()));
+    }
+
+    #[test]
+    fn pending_quick_reply_and_model_line_preserve_concurrent_preferences() {
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+        let original = capture(&settings);
+        let patch = json!({
+            "general":{"runningSend":"quickReply"},
+            "appearance":{"modelLine":{
+                "order":["source","model","effort"],"hidden":["effort"],"source":"full"
+            }}
+        });
+        let sent = overlay_patch(&original, &patch);
+        assert!(install_captured(&mut settings, &sent));
+        assert_eq!(delta(&original, &capture(&settings)), Some(patch.clone()));
+        state.pending = Some(Pending {
+            token: 7,
+            patch: Some(patch.clone()),
+            sent: Some(sent),
+        });
+        let remote = overlay_patch(
+            &original,
+            &json!({
+                "general":{"runningSend":"steer"},
+                "appearance":{"powerSaving":true, "newSessionGlow":false},
+                "notifications":{"toastDuration":"manual"},
+                "shortcuts":{"stopSession":"double-esc"}
+            }),
+        );
+        let event = json!({"event":"updated","revision":2,"settings":remote});
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert!(settings.quick_reply_while_running && !settings.queue_while_running);
+        assert!(settings.power_saving && !settings.new_session_glow);
+        assert_eq!(settings.toast_duration.timeout(), None);
+        assert_eq!(settings.shortcuts.stop_session(), "double-esc");
+        let mut saved = overlay_patch(&remote, &patch);
+        assert_eq!(capture(&settings), saved);
+        saved["revision"] = json!(3);
+        let pending = state.pending.take().unwrap();
+        apply_patch_ack(
+            &mut state,
+            &mut settings,
+            pending.sent.as_ref().unwrap(),
+            pending.patch.as_ref(),
+            &serde_json::from_value(saved).unwrap(),
+        );
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
+        );
     }
 
     #[test]

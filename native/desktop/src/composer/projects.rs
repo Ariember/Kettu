@@ -1,5 +1,57 @@
-use super::ProjectChoice;
+use super::{ProjectChoice, Theme};
+use gpui::{Div, ParentElement, Styled, div, px};
 use std::collections::HashMap;
+
+pub(super) fn missing_label(t: Theme) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(11.5 * t.ui_scale()))
+        .text_color(t.c("danger"))
+        .child(t.tr("Missing", "目录不存在"))
+}
+
+pub(super) fn matches_no_project(query: &str, label: &str) -> bool {
+    let label = label.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| label.contains(&word.to_lowercase()))
+}
+
+// Keep indices in the displayed list so the virtualized scroll target includes disabled rows.
+pub(super) fn step(
+    projects: &[ProjectChoice],
+    highlighted: Option<&str>,
+    searching: bool,
+    down: bool,
+) -> Option<usize> {
+    let current = highlighted
+        .and_then(|key| {
+            projects
+                .iter()
+                .position(|project| !project.missing && project.key == key)
+        })
+        .or_else(|| {
+            searching
+                .then(|| projects.iter().position(|p| !p.missing))
+                .flatten()
+        });
+    let start = current.unwrap_or_else(|| {
+        if down {
+            projects.len().saturating_sub(1)
+        } else {
+            0
+        }
+    });
+    (1..=projects.len())
+        .map(|offset| {
+            if down {
+                (start + offset) % projects.len()
+            } else {
+                (start + projects.len() - offset) % projects.len()
+            }
+        })
+        .find(|&index| !projects[index].missing)
+}
 
 /// Keep the host's recency order outside the pinned section, including while searching.
 pub(super) fn order(projects: &mut [ProjectChoice], pinned_order: &[String]) {
@@ -81,8 +133,23 @@ mod tests {
             key: path.into(),
             label: path.rsplit(['/', '\\']).next().unwrap().to_owned(),
             git: true,
+            missing: false,
             pinned_at,
         }
+    }
+
+    #[test]
+    fn project_picker_skips_missing_folders_in_both_directions() {
+        let mut items = [choice("a", Some(1)), choice("b", None), choice("c", None)];
+        items[0].missing = true;
+        assert_eq!(step(&items, None, false, true), Some(1));
+        assert_eq!(step(&items, None, true, true), Some(2));
+        assert_eq!(step(&items, Some("b"), false, false), Some(2));
+        assert_eq!(step(&items, Some("c"), false, true), Some(1));
+        assert_eq!(step(&items[..1], None, true, true), None);
+        assert_eq!(step(&[], None, false, true), None);
+        assert!(matches_no_project("no pro", "No project"));
+        assert!(!matches_no_project("kettu", "No project"));
     }
 
     #[test]

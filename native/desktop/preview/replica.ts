@@ -47,6 +47,7 @@ import {
 import { validateMarketBrowserUrl } from './authorization-url'
 import { isCollaborationOption, modeLabel, modeLook } from './live-agents'
 import { projectInterruption } from './live-recovery'
+import { LivePlanPanel, type PlanSessions } from './live-plan-panel'
 import { hasReplyCommandInMarkdown } from './live-terminal-binding'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
 import { promptPrefix } from './requests'
@@ -74,6 +75,7 @@ export interface ReplicaManagerOptions {
   computerGeneration?: (sessionId: string) => number | undefined
   reviewCapabilities?: import('./protocol').ReviewCapabilities
   isChild?: (parentId: string, childId: string) => boolean
+  planSessions?: PlanSessions
   working?: WorkingProject
   emit: (response: AdapterResponse) => void
   batchWindowMs?: number
@@ -180,6 +182,7 @@ interface SessionSlot {
   seq: number
   older: number | null
   earlierPlan: PlanEntry | null
+  planPanel: LivePlanPanel | undefined
   pendingBeforeSnapshot: PatchBatch[]
   pendingOverflowed: boolean
   incomingLive: PatchBatch[]
@@ -202,6 +205,7 @@ export class ReplicaManager {
   private readonly live: boolean
   private readonly openAuthorization: ((url: string) => Promise<boolean>) | undefined
   private readonly mapper: MessageMapper
+  private readonly planSessions: PlanSessions | undefined
   private readonly working: WorkingProject | undefined
   private readonly plans = new Map<string, PreviewPlan>()
   private readonly emit: (response: AdapterResponse) => void
@@ -221,6 +225,7 @@ export class ReplicaManager {
       this.live && typeof options.openAuthorization === 'function'
         ? options.openAuthorization
         : undefined
+    this.planSessions = this.live ? options.planSessions : undefined
     this.mapper = new MessageMapper(
       options.projectPath,
       this.live,
@@ -268,6 +273,12 @@ export class ReplicaManager {
 
   sessionIdOf(id: number): string | undefined {
     return this.slotsById.get(id)?.sessionId
+  }
+
+  refreshPlanTime(sessionId: string): void {
+    const slot = this.slotsBySessionId.get(sessionId)
+    // The exact turn timestamp may arrive in a summary after the idle patch.
+    if (slot?.state && slot.lastSent?.info.taskPlan?.current) this.scheduleFlush(slot)
   }
 
   refreshChildLinks(parentId: string): void {
@@ -803,6 +814,7 @@ export class ReplicaManager {
       seq: 0,
       older: null,
       earlierPlan: null,
+      planPanel: this.planSessions ? new LivePlanPanel(this.planSessions) : undefined,
       pendingBeforeSnapshot: [],
       pendingOverflowed: false,
       incomingLive: [],
@@ -1625,13 +1637,24 @@ export class ReplicaManager {
       messages:
         tail && slot.lastSent
           ? slot.lastSent.messages
-          : this.mapper.mapThread(slot.state, info, slot.earlierPlan),
+          : this.mapper.mapThread(slot.state, info, slot.earlierPlan, slot.planPanel),
       info,
       running: isRunningStatus(slot.state.session.status),
       more: slot.older !== null,
       queue: mapSessionQueue(slot.state.session.queue, this.live),
       paused: slot.state.session.queuePaused,
       ...(pendingInterSession.length > 0 ? { pendingInterSession } : {}),
+    }
+    if (info.taskPlan?.current && slot.planPanel) {
+      const stoppedAt = nextSnapshot.running
+        ? undefined
+        : slot.planPanel.stoppedAt(slot.state, info.taskPlan.updatedAt)
+      if (stoppedAt !== info.taskPlan.stoppedAt) {
+        // Reusable tails share the previous snapshot, so never mutate its metadata.
+        info.taskPlan = { ...info.taskPlan }
+        if (stoppedAt === undefined) delete info.taskPlan.stoppedAt
+        else info.taskPlan.stoppedAt = stoppedAt
+      }
     }
     if (this.live) {
       for (const [request, id] of slot.permissionReplies) {
@@ -1644,11 +1667,12 @@ export class ReplicaManager {
       if (collaboration) nextSnapshot.info.collaboration = collaboration.value
       const mode = config.find((option) => option.category === 'mode' && option.type === 'select')
       nextSnapshot.info.status = status
-      nextSnapshot.info.fullAccess = typeof mode?.value === 'string' && isFullAccessMode(mode.value)
+      nextSnapshot.info.fullAccess =
+        typeof mode?.value === 'string' && isFullAccessMode(mode.value, agentId)
       if (mode && typeof mode.value === 'string') {
         nextSnapshot.info.mode =
           modeLabel(slot.state.session.agentId, mode, mode.value) ?? nextSnapshot.info.mode
-        nextSnapshot.info.modeLook = modeLook(mode.value)
+        nextSnapshot.info.modeLook = modeLook(mode.value, agentId)
       }
     }
     slot.forceFullEmit = false

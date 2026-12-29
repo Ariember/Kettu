@@ -20,6 +20,7 @@ import {
   applyPatches,
   threadEntries,
   threadFromSnapshot,
+  type BackgroundTaskView,
   type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
@@ -1962,6 +1963,7 @@ function flaggedAgy(
   flag: string | null,
   refusesFlag = false,
   defaults: { model?: string; thought_level?: string; mode?: string } = {},
+  extraHooks: Partial<AcpHooks> = {},
 ) {
   const logs: { level: string; message: string; data?: Record<string, unknown> }[] = []
   let cancelHandler: ((sessionId: string) => void) | null = null
@@ -2077,6 +2079,7 @@ function flaggedAgy(
     log: (level, message, data) => logs.push({ level, message, ...(data ? { data } : {}) }),
     agentId: 'antigravity',
     name: 'Google Antigravity',
+    ...extraHooks,
   })
   const hold = () => {
     let release!: () => void
@@ -3567,12 +3570,12 @@ describe("agy's commands that outlive their turn", () => {
     connection.close()
   })
 
-  it('clears a pending full-access switch when a cancelled turn still leaves a daemon running', async () => {
+  it('clears a pending full-access switch when a cancelled turn still leaves a daemon running, warning in thread and logs (#11706)', async () => {
     const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
-    const { connection } = agy
+    const { connection, logs } = agy
     await connection.initialize('1.0.0')
     const { sessionId } = await connection.newSession('/repo')
-    const { target } = threadTarget()
+    const { target, entries } = threadTarget()
     let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
     target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
     connection.register(sessionId, target)
@@ -3595,11 +3598,198 @@ describe("agy's commands that outlive their turn", () => {
 
     release()
     await turn
-    const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
-    expect(mode.value).toBe('auto')
-    expect(mode.pending).toBeUndefined()
+    await vi.waitFor(() => {
+      const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
+      expect(mode.value).toBe('auto')
+      expect(mode.pending).toBeUndefined()
+    })
     expect(agy.methods()).not.toContain('resume')
+
+    const notices = entries().filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> => entry.kind === 'notice',
+    )
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'warning',
+    })
+    expect(notices[0]!.title).toContain('Full access')
+    expect(notices[0]!.description).toContain('Auto')
+    expect(notices[0]!.description).toMatch(/switch again/i)
+    expect(
+      logs.some(
+        (entry) =>
+          entry.level === 'warn' &&
+          entry.message.includes(sessionId) &&
+          entry.message.includes(FULL),
+      ),
+    ).toBe(true)
     connection.close()
+  })
+
+  it('warns in thread and logs when a cancelled turn clears pending Full access while a subagent is still running (#11706)', async () => {
+    const agy = flaggedAgy(
+      '1.5.18',
+      '--dangerously-skip-permissions',
+      false,
+      {},
+      {
+        agyStore: async (parents) =>
+          parents.includes('s-1')
+            ? [
+                {
+                  id: 'child-1',
+                  parentId: 's-1',
+                  status: 'CASCADE_RUN_STATUS_RUNNING',
+                  killed: false,
+                  agent: 'worker',
+                  title: 'Swarm worker',
+                },
+              ]
+            : [],
+      },
+    )
+    const { connection, logs } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const { target, entries, effects } = recording()
+    let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+    target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+    connection.register(sessionId, target)
+    agy.setStopReason('cancelled')
+    let client!: AgentContext
+    agy.send(async (agent, id) => {
+      client = agent
+      await agent.notify(
+        methods.client.session.update,
+        update(id, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'sub-run-1',
+          name: 'invoke_subagent',
+          kind: 'other',
+          status: 'completed',
+          title: 'Invoke subagent',
+          rawInput: { role: 'Worker', prompt: 'Keep running' },
+        }),
+      )
+    })
+
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, text('spawn worker'))
+    await vi.waitFor(() => expect(client).toBeDefined())
+    await vi.waitFor(() =>
+      expect(
+        effects.some(
+          (effect) =>
+            effect.kind === 'subagent' &&
+            effect.sessionId === 'child-1' &&
+            effect.state?.kind === 'running',
+        ),
+      ).toBe(true),
+    )
+
+    config = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(config.find((option) => option.id === 'mode')?.pending).toEqual({
+      value: FULL,
+      wait: 'turn',
+    })
+
+    release()
+    await turn
+    await vi.waitFor(() => {
+      const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
+      expect(mode.value).toBe('auto')
+      expect(mode.pending).toBeUndefined()
+    })
+    const notices = entries().filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> => entry.kind === 'notice',
+    )
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ kind: 'notice', severity: 'warning' })
+    expect(notices[0]!.title).toContain('Full access')
+    expect(notices[0]!.description).toContain('Auto')
+    expect(
+      logs.some(
+        (entry) =>
+          entry.level === 'warn' &&
+          entry.message.includes(sessionId) &&
+          entry.message.includes(FULL),
+      ),
+    ).toBe(true)
+    connection.close()
+  })
+
+  it('localizes the cancelled pending-switch notice in zh-CN and stays silent on user cancel or successful switch (#11706)', async () => {
+    setLocale('zh-CN')
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection, logs } = agy
+    try {
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const { target, entries } = threadTarget()
+      let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+      target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+      connection.register(sessionId, target)
+      agy.sent.length = 0
+
+      // 1. User cancels pending switch themselves -> no notice, no warning log.
+      let release = agy.hold()
+      let turn = connection.prompt(sessionId, text('work 1'))
+      await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt']))
+      await connection.setConfigOption(sessionId, 'mode', FULL)
+      await connection.setConfigOption(sessionId, 'mode', 'auto')
+      release()
+      await turn
+      expect(entries().filter((e) => e.kind === 'notice')).toEqual([])
+      expect(logs.filter((l) => l.level === 'warn')).toEqual([])
+
+      // 2. Pending switch succeeds at turn end -> no notice, no warning log.
+      release = agy.hold()
+      turn = connection.prompt(sessionId, text('work 2'))
+      await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt', 'prompt']))
+      await connection.setConfigOption(sessionId, 'mode', FULL)
+      release()
+      await turn
+      await vi.waitFor(() => {
+        expect(valueOf(target.context().thread.session.config, 'mode')).toBe(FULL)
+      })
+      expect(entries().filter((e) => e.kind === 'notice')).toEqual([])
+      expect(logs.filter((l) => l.level === 'warn')).toEqual([])
+
+      // 3. Leaving Full access while a daemon runs and turn is cancelled -> zh-CN notice & warn log.
+      agy.setStopReason('cancelled')
+      let client!: AgentContext
+      agy.send(async (agent, id) => {
+        client = agent
+        await agent.notify(methods.client.session.update, update(id, daemon('in_progress')))
+      })
+      release = agy.hold()
+      turn = connection.prompt(sessionId, text('serve it'))
+      await vi.waitFor(() => expect(client).toBeDefined())
+      config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+      expect(config.find((option) => option.id === 'mode')?.pending).toEqual({
+        value: 'auto',
+        wait: 'turn',
+      })
+      release()
+      await turn
+
+      await vi.waitFor(() => {
+        const notices = entries().filter(
+          (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> => entry.kind === 'notice',
+        )
+        expect(notices).toHaveLength(1)
+        expect(notices[0]!.severity).toBe('warning')
+        expect(notices[0]!.title).toContain('自动')
+        expect(notices[0]!.description).toContain('完全访问')
+      })
+      expect(logs.some((entry) => entry.level === 'warn' && entry.message.includes('auto'))).toBe(
+        true,
+      )
+    } finally {
+      setLocale('en')
+      connection.close()
+    }
   })
 
   it('clears prompting and pending switch on unregister so a reopened session is unaffected by a late old prompt exit', async () => {
@@ -4097,6 +4287,88 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     await turn
     connection.close()
   })
+
+  it('preserves open thoughts and scope claims when an auto-allowed permission plugin preflight allows', async () => {
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+
+    let now = 1_000
+    const base = threadTarget()
+    const pluginChecks: string[] = []
+    const target: SessionTarget = {
+      ...base.target,
+      context: () => ({ ...base.target.context(), now }),
+      hasPermissionPlugins: () => true,
+      checkPermissionPlugin: async (req) => {
+        pluginChecks.push(req.toolCallId)
+        return null
+      },
+    }
+    connection.register(sessionId, target)
+    await connection.setConfigOption(sessionId, 'mode', 'auto')
+
+    let client!: AgentContext
+    agy.send(async (agent) => {
+      client = agent
+    })
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, [{ type: 'text', text: 'think then auto-allow' }])
+    await vi.waitFor(() => expect(client).toBeDefined())
+
+    // Start a streaming thought.
+    await client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Considering safe read' },
+      }),
+    )
+    await vi.waitFor(() => expect(base.target.context().scope.thoughts.size).toBe(1))
+    const [thoughtId] = [...base.target.context().scope.thoughts.keys()]
+    expect(thoughtId).toBeDefined()
+
+    // Auto-allowed tool runs checkPermissionPlugin, which returns null (allow).
+    now = 1_400
+    const autoAnswer = await client.request(methods.client.session.requestPermission, {
+      sessionId,
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-auto-read',
+        name: 'view_file',
+        kind: 'read',
+        status: 'pending',
+        title: 'Read README.md',
+        rawInput: { AbsolutePath: '/repo/README.md' },
+      },
+      options: OPTIONS,
+    } as never)
+    expect(autoAnswer).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    expect(pluginChecks).toEqual(['tc-auto-read'])
+    // The discarded preview must not have stripped the thought or claimed the tool ID on live scope.
+    expect(base.target.context().scope.thoughts.get(thoughtId!)).toBe(1_000)
+    expect(base.target.context().scope.tools.has('tc-auto-read')).toBe(false)
+    expect(base.target.context().scope.claimed.has('t:tc-auto-read')).toBe(false)
+
+    // The next visible update settles the thought with its real elapsed duration.
+    now = 1_900
+    await client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Done' },
+      }),
+    )
+    await vi.waitFor(() => {
+      const entry = base.target.context().thread.byId[thoughtId!]
+      expect(entry).toMatchObject({ kind: 'thought', streaming: false, durationMs: 900 })
+    })
+
+    release()
+    await turn
+    connection.close()
+  })
 })
 
 describe("agy's waiting-on-background detection", () => {
@@ -4114,6 +4386,9 @@ describe("agy's waiting-on-background detection", () => {
       settleMs?: number
       fallbackMs?: number
       retryDelaysMs?: readonly number[]
+      process?: Parameters<typeof AcpConnection.connect>[1]['process']
+      agyCommandReconcileMs?: number
+      processControl?: Parameters<typeof AcpConnection.connect>[1]['processControl']
     } = {},
   ) {
     const prompts: string[] = []
@@ -4154,6 +4429,11 @@ describe("agy's waiting-on-background detection", () => {
       agyWaitSettleMs: waitOptions.settleMs ?? 15,
       agyWaitFallbackMs: waitOptions.fallbackMs ?? 2_000,
       agyWaitRetryDelaysMs: waitOptions.retryDelaysMs,
+      ...(waitOptions.process ? { process: waitOptions.process } : {}),
+      ...(waitOptions.agyCommandReconcileMs !== undefined
+        ? { agyCommandReconcileMs: waitOptions.agyCommandReconcileMs }
+        : {}),
+      ...(waitOptions.processControl ? { processControl: waitOptions.processControl } : {}),
     })
 
     return {
@@ -4706,6 +4986,165 @@ describe("agy's waiting-on-background detection", () => {
 
     agy.end()
     await turn
+    agy.connection.close()
+  })
+
+  it('clears non-daemon schedules on turn end, reconciles empty vs timed-out manage_task list, and clears schedules when session process exits', async () => {
+    let listShouldFail = false
+    let rootAlive = true
+    const rootProc = { pid: 42420, startedAt: 1_700_000_000_000 }
+    const agy = waitingAgy('1.5.18', {
+      settleMs: 25,
+      process: rootProc,
+      agyCommandReconcileMs: 25,
+      processControl: {
+        platform: 'darwin',
+        list: async () => [],
+        listWithCommand: async () => {
+          if (listShouldFail) throw new Error('ps timed out')
+          return rootAlive
+            ? [
+                {
+                  pid: rootProc.pid,
+                  ppid: 1,
+                  pgid: rootProc.pid,
+                  startedAt: rootProc.startedAt,
+                  command: 'agy --acp',
+                },
+              ]
+            : [{ pid: 99999, ppid: 1, pgid: 99999, startedAt: 1_700_000_000_000, command: 'other' }]
+        },
+        kill: () => {},
+        taskkill: async () => {},
+        delay: async () => {},
+      },
+    })
+    await agy.connection.initialize('1.0.0')
+    const { sessionId } = await agy.connection.newSession('/repo')
+    const base = threadTarget()
+    const scheduledCounts: number[] = []
+    let latestTasks: BackgroundTaskView[] = []
+    agy.connection.register(sessionId, {
+      ...base.target,
+      apply: (output) => {
+        base.target.apply(output)
+        for (const effect of output.effects) {
+          if (effect.kind === 'scheduled') scheduledCounts.push(effect.jobs)
+          if (effect.kind === 'tasks') latestTasks = effect.tasks
+        }
+      },
+    })
+
+    // 1. Arm a non-daemon timer and end the turn before waitingBackground: must clear to 0.
+    const turn1 = agy.connection.prompt(sessionId, text('arm one-shot'))
+    await vi.waitFor(() => expect(agy.prompts).toEqual(['arm one-shot']))
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'timer-1',
+      name: 'schedule',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run schedule',
+      rawInput: { DurationSeconds: 600, Prompt: 'Check build in 10m' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'Scheduled timer (running as a background task).' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(1))
+    expect(latestTasks).toMatchObject([{ id: 'timer-1', status: 'running' }])
+    agy.end()
+    await turn1
+    expect(scheduledCounts.at(-1)).toBe(0)
+    expect(latestTasks.filter((t) => t.status === 'running')).toEqual([])
+
+    // 2. Arm a daemon cron, keep it across a timed-out manage_task(list), then clear on empty list.
+    const turn2 = agy.connection.prompt(sessionId, text('arm daemon cron'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(2))
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cron-d1',
+      name: 'schedule',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run schedule',
+      rawInput: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'Poll status' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'Cron is running as a background task.' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(1))
+    // Transient process-list timeout must NOT clear the active cron.
+    listShouldFail = true
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(scheduledCounts.at(-1)).toBe(1)
+    listShouldFail = false
+
+    // Failed/timed-out manage_task(list) must NOT clear the active cron.
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'list-err',
+      name: 'manage_task',
+      kind: 'other',
+      status: 'failed',
+      title: 'Run manage_task',
+      rawInput: { Action: 'list' },
+      content: [{ type: 'content', content: { type: 'text', text: 'Timed out' } }],
+    })
+    expect(scheduledCounts.at(-1)).toBe(1)
+
+    // Authoritative empty manage_task(list) clears it.
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'list-ok',
+      name: 'manage_task',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run manage_task',
+      rawInput: { Action: 'list' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'No background tasks are currently running.' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(0))
+    agy.end()
+    await turn2
+
+    // 3. Arm a daemon cron and simulate per-session process exit -> reconciler clears it.
+    const turn3 = agy.connection.prompt(sessionId, text('arm daemon cron 2'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(3))
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cron-d2',
+      name: 'schedule',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run schedule',
+      rawInput: { CronExpression: '0 * * * *', IsDaemon: true, Prompt: 'Hourly check' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'Cron is running as a background task.' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(1))
+    agy.end()
+    await turn3
+    expect(scheduledCounts.at(-1)).toBe(1)
+
+    rootAlive = false
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(0))
+    expect(latestTasks.filter((t) => t.status === 'running')).toEqual([])
+
     agy.connection.close()
   })
 })
@@ -5416,6 +5855,93 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
       expect(agentMarkdowns(replay)).toEqual([expected])
       run.connection.close()
     }
+  })
+
+  it('stays quiet for small stripped turns, emits one warning notice when empty or > 4 KB, and skips notices on replay (#11690)', async () => {
+    const settingsBlock = [
+      '<USER_SETTINGS_CHANGE>',
+      'The user changed setting `Model Selection` from None to Gemini.',
+      '</USER_SETTINGS_CHANGE>',
+    ].join('\n')
+    const bigFlood = `${settingsBlock}\n`.repeat(60)
+    expect(Buffer.byteLength(bigFlood, 'utf8')).toBeGreaterThan(4096)
+
+    const run = markerAgy({
+      onLoad: async (sessionId, client) => {
+        await client.notify(methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `History reply.\n${bigFlood}` },
+          },
+        })
+      },
+    })
+    await run.connection.initialize('1.0.0')
+    const { sessionId } = await run.connection.newSession('/repo')
+    const live = threadTarget()
+    run.connection.register(sessionId, live.target)
+
+    const warningNotices = (t: ReturnType<typeof threadTarget>) =>
+      t
+        .entries()
+        .filter(
+          (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> =>
+            entry.kind === 'notice' && entry.severity === 'warning',
+        )
+
+    // 1. Small strip alongside real reply stays quiet.
+    let turn = run.connection.prompt(sessionId, text('turn 1'))
+    await vi.waitFor(() => expect(run.prompts).toHaveLength(1))
+    await run.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-1',
+      content: { type: 'text', text: `Normal reply.\n${settingsBlock}\n` },
+    })
+    run.end()
+    await turn
+    expect(agentMarkdowns(live)).toEqual(['Normal reply.'])
+    expect(warningNotices(live)).toHaveLength(0)
+
+    // 2. Turn where stripping leaves nothing emits one warning notice suggesting /compact or new session.
+    turn = run.connection.prompt(sessionId, text('turn 2'))
+    await vi.waitFor(() => expect(run.prompts).toHaveLength(2))
+    await run.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-2',
+      content: { type: 'text', text: `${settingsBlock}\n` },
+    })
+    run.end()
+    await turn
+    expect(agentMarkdowns(live)).toEqual(['Normal reply.'])
+    expect(warningNotices(live)).toHaveLength(1)
+    expect(warningNotices(live)[0]!.description).toContain('/compact')
+
+    // 3. Large (> 4 KB) flood alongside real reply emits one notice, even when cancelled mid-flood.
+    turn = run.connection.prompt(sessionId, text('turn 3'))
+    await vi.waitFor(() => expect(run.prompts).toHaveLength(3))
+    await run.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-3',
+      content: { type: 'text', text: `Partial reply.\n${bigFlood}` },
+    })
+    await run.connection.cancel(sessionId)
+    await turn
+    expect(agentMarkdowns(live)).toEqual(['Normal reply.', 'Partial reply.'])
+    expect(warningNotices(live)).toHaveLength(2)
+    expect(warningNotices(live)[1]!.description).toContain('/compact')
+
+    // 4. Replay strips <USER_SETTINGS_CHANGE> without synthesizing a new notice.
+    const replay = threadTarget()
+    run.connection.register('s-replay-settings', {
+      ...replay.target,
+      context: () => ({ ...replay.target.context(), replaying: true }),
+    })
+    await run.connection.loadSession('s-replay-settings', '/repo')
+    expect(agentMarkdowns(replay)).toEqual(['History reply.'])
+    expect(warningNotices(replay)).toHaveLength(0)
+
+    run.connection.close()
   })
 })
 
@@ -9897,6 +10423,240 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
       }
     } finally {
       await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('forces clean session/resume with fresh mcpServers before next turn after an unexpected agy server restart (#11321)', async () => {
+    const RESTART_TEXT =
+      '[Notice] All your subagents and background tasks have been stopped due to server restart.'
+    const kettuServer = {
+      type: 'http' as const,
+      name: 'kettu',
+      url: 'http://127.0.0.1:43123/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer kettu-live-token' }],
+    }
+    const resumeCalls: Array<{ sessionId: string; mcpServers: unknown }> = []
+    const events: string[] = []
+    let promptCount = 0
+
+    const fakeAgy = agent({ name: 'agy-restart-v1' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.6.3' },
+        agentCapabilities: {
+          loadSession: true,
+          mcpCapabilities: { http: true },
+          sessionCapabilities: { close: {}, resume: {}, load: {} },
+        },
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: 'agy-restart-s1',
+        configOptions: [
+          agyModes('default'),
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'gemini-4-neon',
+            options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }],
+          },
+        ],
+      }))
+      .onRequest(methods.agent.session.resume, (ctx) => {
+        events.push('resume')
+        resumeCalls.push({ sessionId: ctx.params.sessionId, mcpServers: ctx.params.mcpServers })
+        return {
+          configOptions: [
+            agyModes('default'),
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }],
+            },
+          ],
+        }
+      })
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        promptCount++
+        events.push(`prompt-${promptCount}`)
+        if (promptCount === 1) {
+          // Unexpected mid-turn server restart drops dynamically injected kettu MCP.
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: {
+              sessionUpdate: 'session_message',
+              messageId: 'sys-restart-unexpected',
+              content: [{ type: 'text', text: RESTART_TEXT }],
+            },
+          })
+        } else if (promptCount === 2) {
+          // Spurious restart notice from the freshly re-attached process must be suppressed
+          // and must not trigger another re-attach loop before turn 3.
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: {
+              sessionUpdate: 'notice',
+              severity: 'warning',
+              title: RESTART_TEXT,
+            },
+          })
+        }
+        return { stopReason: 'end_turn' as const }
+      })
+      .onRequest(methods.agent.session.close, () => ({}))
+
+    const connection = AcpConnection.connect(inProcessTransport(fakeAgy), {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+      agyTailReader: null,
+      agyCleaner: async () => {},
+    })
+    try {
+      await connection.initialize('1.0.0')
+      const opened = await connection.newSession('/repo', { mcpServers: [kettuServer] })
+      const base = threadTarget()
+      connection.register(opened.sessionId, base.target)
+
+      await connection.prompt(opened.sessionId, text('turn 1'))
+      expect(resumeCalls).toHaveLength(0)
+
+      await connection.prompt(opened.sessionId, text('turn 2'))
+      expect(resumeCalls).toHaveLength(1)
+      expect(resumeCalls[0]).toEqual({
+        sessionId: 'agy-restart-s1',
+        mcpServers: [
+          {
+            type: 'http',
+            name: 'kettu',
+            url: 'http://127.0.0.1:43123/mcp',
+            headers: [{ name: 'Authorization', value: 'Bearer kettu-live-token' }],
+          },
+        ],
+      })
+      expect(events).toEqual(['prompt-1', 'resume', 'prompt-2'])
+
+      // Turn 3 must NOT re-attach again because turn 2's spurious restart notice was suppressed.
+      await connection.prompt(opened.sessionId, text('turn 3'))
+      expect(resumeCalls).toHaveLength(1)
+      expect(events).toEqual(['prompt-1', 'resume', 'prompt-2', 'prompt-3'])
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('falls back to muted session/load with fresh mcpServers during v1 restart re-attach (#11321)', async () => {
+    const RESTART_TEXT =
+      'All your subagents and background tasks have been stopped due to server restart.'
+    const kettuServer = {
+      type: 'http' as const,
+      name: 'kettu',
+      url: 'http://127.0.0.1:43124/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer kettu-fallback-token' }],
+    }
+    const loadCalls: Array<{ sessionId: string; mcpServers: unknown }> = []
+    let promptCount = 0
+
+    const fakeAgy = agent({ name: 'agy-restart-load-v1' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.6.3' },
+        agentCapabilities: {
+          loadSession: true,
+          mcpCapabilities: { http: true },
+          sessionCapabilities: { close: {}, resume: {}, load: {} },
+        },
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 'agy-load-s1' }))
+      .onRequest(methods.agent.session.resume, (ctx) => {
+        throw new RequestError(
+          -32603,
+          `Failed to read session ${ctx.params.sessionId}; retry, or load it with session/load`,
+        )
+      })
+      .onRequest(methods.agent.session.load, async (ctx) => {
+        loadCalls.push({ sessionId: ctx.params.sessionId, mcpServers: ctx.params.mcpServers })
+        // Emit replayed text during muted load; must not duplicate into the live thread.
+        await ctx.client.notify(methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Replayed old reply' },
+          },
+        })
+        return {}
+      })
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        promptCount++
+        if (promptCount === 1) {
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `\n⚠ [Notice] ${RESTART_TEXT}\n` },
+            },
+          })
+          return { stopReason: 'end_turn' as const }
+        }
+        await ctx.client.notify(methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Fresh reply after load' },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      })
+      .onRequest(methods.agent.session.close, () => ({}))
+
+    const connection = AcpConnection.connect(inProcessTransport(fakeAgy), {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+      agyTailReader: null,
+      agyCleaner: async () => {},
+    })
+    try {
+      await connection.initialize('1.0.0')
+      const opened = await connection.newSession('/repo', { mcpServers: [kettuServer] })
+      const base = threadTarget()
+      connection.register(opened.sessionId, base.target)
+
+      await expect(connection.prompt(opened.sessionId, text('turn 1'))).rejects.toThrow(
+        RESTART_TEXT,
+      )
+      await connection.prompt(opened.sessionId, text('turn 2'))
+
+      expect(loadCalls).toHaveLength(1)
+      expect(loadCalls[0]).toEqual({
+        sessionId: 'agy-load-s1',
+        mcpServers: [
+          {
+            type: 'http',
+            name: 'kettu',
+            url: 'http://127.0.0.1:43124/mcp',
+            headers: [{ name: 'Authorization', value: 'Bearer kettu-fallback-token' }],
+          },
+        ],
+      })
+      expect(
+        base
+          .entries()
+          .filter((e): e is Extract<ThreadEntry, { kind: 'agent' }> => e.kind === 'agent')
+          .map((e) => e.markdown),
+      ).toEqual(['Fresh reply after load'])
+    } finally {
+      connection.close()
     }
   })
 })

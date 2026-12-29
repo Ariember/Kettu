@@ -19,6 +19,7 @@ pub(crate) mod glide;
 pub(crate) mod greeting;
 pub(crate) mod header;
 pub(crate) mod narrow;
+mod start_glow;
 mod start_list;
 mod startup;
 pub(crate) mod tabs;
@@ -142,6 +143,10 @@ impl Render for Workbench {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
         self.theme.reduce_motion = !self.settings.allows_motion(window.is_window_active());
+        self.sync_stop_shortcut();
+        if !self.settings.power_saving || self.host.is_none() {
+            self.stream_paint = Default::default();
+        }
         if let Some(screen) = self.render_startup(window, cx) {
             return screen;
         }
@@ -1489,7 +1494,20 @@ impl Workbench {
             .items_center()
             .pr(px(crate::thread::SCROLLBAR_GUTTER));
         let mut start_list_el = None;
+        let mut glow_switch = None;
+        let mut glow_composer = None;
         if empty {
+            stage = stage.relative();
+            if let Some(picture) = self.settings.theme_background("thread", t, 0.) {
+                stage = stage.child(picture);
+            } else if self.settings.theme_background("window", t, 0.).is_none()
+                && !self.is_workflow_text_only(index)
+            {
+                let glow = self.start_glow(index, window, cx);
+                stage = stage.child(glow.underlay);
+                glow_switch = Some(glow.switch);
+                glow_composer = Some(glow.composer);
+            }
             let top = (window.viewport_size().height.as_f32() * 0.22 - 8.)
                 .max(56.)
                 .min((height - 238.).max(0.));
@@ -1506,7 +1524,14 @@ impl Workbench {
             available_height -= top + title_height + 30.;
             if focused {
                 let extra = title_height - 34. * t.ui_scale();
-                start_list_el = self.render_start_list(column, height - extra, top, window, cx);
+                start_list_el = self.render_start_list(
+                    column,
+                    height - extra,
+                    top,
+                    glow_switch.is_some() && self.settings.new_session_glow,
+                    window,
+                    cx,
+                );
             }
             if let Some(fl) = float_layout.filter(|fl| fl.overlay) {
                 let headroom = top + title_height + 30.;
@@ -1728,22 +1753,30 @@ impl Workbench {
             .when_some(computer_banner, |el, banner| {
                 el.child(div().w(px(column)).flex_shrink_0().pb(px(6.)).child(banner))
             })
-            .child(col().w(px(column)).flex_shrink_0().child(
-                if self.sessions[index].subagent_read_only() {
-                    self.subagent_bar(index, cx).into_any_element()
-                } else if focused {
-                    self.render_composer(column, available_height.max(1.), window, cx)
-                        .into_any_element()
-                } else {
-                    self.render_secondary_composer(
-                        index,
-                        column,
-                        available_height.max(1.),
-                        window,
-                        cx,
-                    )
-                },
-            ))
+            .child(
+                col()
+                    .w(px(column))
+                    .flex_shrink_0()
+                    .when_some(glow_composer, |el, measured| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            measured.set(children.first().copied());
+                        })
+                    })
+                    .child(if self.sessions[index].subagent_read_only() {
+                        self.subagent_bar(index, cx).into_any_element()
+                    } else if focused {
+                        self.render_composer(column, available_height.max(1.), window, cx)
+                            .into_any_element()
+                    } else {
+                        self.render_secondary_composer(
+                            index,
+                            column,
+                            available_height.max(1.),
+                            window,
+                            cx,
+                        )
+                    }),
+            )
             .when_some(start_list_el, |el, list| el.child(list))
             .when_some(star_line_el, |el, line| {
                 el.child(
@@ -1755,7 +1788,8 @@ impl Workbench {
                         .justify_center()
                         .child(line),
                 )
-            });
+            })
+            .children(glow_switch);
         if let Some(fl) = float_layout.filter(|fl| !fl.overlay) {
             let card_h = (height - 24.).max(120.);
             let closed_room = (width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);

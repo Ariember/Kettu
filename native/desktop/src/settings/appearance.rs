@@ -13,11 +13,10 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use super::{
-    CODE_SIZE_MAX, CODE_SIZE_MIN, ColorMode, DEFAULT_CODE_SIZE, DEFAULT_TEXT_SIZE, DEFAULT_UI_SIZE,
-    Settings, SettingsLayout, TEXT_SIZE_MAX, TEXT_SIZE_MIN, UI_SIZE_MAX, UI_SIZE_MIN,
+    ColorMode, Settings, SettingsLayout,
     controls::{
         card, card_shadows, first_group_head, group_head, page_header, segmented,
-        setting_block_row, setting_row, switch_btn,
+        segmented_enabled, setting_block_row, setting_row, switch_btn,
     },
 };
 use crate::{
@@ -47,8 +46,12 @@ impl Settings {
         self.appearance.system_motion = reduced;
     }
 
+    fn shown_reduce_motion(&self) -> bool {
+        self.power_saving || self.always_reduce_motion
+    }
+
     pub(crate) fn reduce_motion(&self) -> bool {
-        self.always_reduce_motion || self.appearance.system_motion || self.theme_reduces_motion()
+        self.shown_reduce_motion() || self.appearance.system_motion || self.theme_reduces_motion()
     }
 
     pub(crate) fn allows_motion(&self, window_active: bool) -> bool {
@@ -220,6 +223,14 @@ pub(crate) fn render_appearance_page(
         .child(theme)
         .child(group_head(
             t,
+            t.setting("appearance.groups.motion"),
+            None,
+            None,
+            None,
+        ))
+        .child(motion_card(this, cx))
+        .child(group_head(
+            t,
             t.setting("appearance.groups.text"),
             None,
             None,
@@ -263,7 +274,7 @@ pub(crate) fn render_layout_page(
             t.setting("appearance.groups.toolbar"),
             None,
             None,
-            Some(t.setting("appearance.toolbar.description")),
+            Some(t.setting("appearance.toolbar.descriptionBand")),
         ))
         .child(ordering::toolbar(this, cx))
         .children(this.plugin_slot_preferences("topbar.action", cx))
@@ -281,11 +292,7 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     } else {
         t.setting("appearance.theme.manageLocal").to_owned()
     };
-    let motion_desc = if cfg!(target_os = "macos") {
-        t.setting("appearance.reduceMotion.description")
-    } else {
-        t.setting("appearance.reduceMotion.descriptionOther")
-    };
+
     let theme = setting_row(
         t,
         key,
@@ -365,50 +372,6 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         ))
         .child(setting_row(
             t,
-            "appearance-reduce-motion",
-            state,
-            false,
-            t.setting("appearance.reduceMotion.name"),
-            Some(motion_desc),
-            segmented(
-                t,
-                "seg-reduce-motion",
-                this.settings.always_reduce_motion,
-                &[
-                    (false, t.setting("appearance.reduceMotion.system")),
-                    (true, t.setting("appearance.reduceMotion.always")),
-                ],
-                cx,
-                |this, always, window, cx| {
-                    this.settings.always_reduce_motion = always;
-                    this.theme.reduce_motion = this.settings.reduce_motion();
-                    this.apply_theme(window, cx);
-                    this.sync_live_settings(cx);
-                },
-            ),
-        ))
-        .child(setting_row(
-            t,
-            "appearance-background-motion",
-            state,
-            false,
-            t.setting("appearance.backgroundMotion.name"),
-            Some(t.setting("appearance.backgroundMotion.description")),
-            switch_btn(
-                t,
-                "sw-background-motion",
-                this.settings.background_motion,
-                this.settings.always_reduce_motion,
-                cx,
-                |this, window, cx| {
-                    this.settings.background_motion = !this.settings.background_motion;
-                    this.apply_theme(window, cx);
-                    this.sync_live_settings(cx);
-                },
-            ),
-        ))
-        .child(setting_row(
-            t,
             "appearance-trust-in-kettu-look",
             state,
             false,
@@ -430,192 +393,110 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         ))
 }
 
+fn motion_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let state = this.settings.row_state();
+    let saving = this.settings.power_saving;
+    let motion_desc = if cfg!(target_os = "macos") {
+        t.setting("appearance.reduceMotion.description")
+    } else {
+        t.setting("appearance.reduceMotion.descriptionOther")
+    };
+    card(t, false)
+        .child(setting_row(
+            t,
+            "appearance-power-saving",
+            state,
+            true,
+            t.setting("appearance.powerSaving.name"),
+            Some(t.setting("appearance.powerSaving.description")),
+            switch_btn(
+                t,
+                "sw-power-saving",
+                saving,
+                false,
+                cx,
+                |this, window, cx| {
+                    this.settings.power_saving = !this.settings.power_saving;
+                    this.theme.reduce_motion = this.settings.reduce_motion();
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-reduce-motion",
+            state,
+            false,
+            t.setting("appearance.reduceMotion.name"),
+            Some(motion_desc),
+            segmented_enabled(
+                t,
+                "seg-reduce-motion",
+                this.settings.shown_reduce_motion(),
+                &[
+                    (false, t.setting("appearance.reduceMotion.system")),
+                    (true, t.setting("appearance.reduceMotion.always")),
+                ],
+                !saving,
+                cx,
+                |this, always, window, cx| {
+                    this.settings.always_reduce_motion = always;
+                    this.theme.reduce_motion = this.settings.reduce_motion();
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-background-motion",
+            state,
+            false,
+            t.setting("appearance.backgroundMotion.name"),
+            Some(t.setting("appearance.backgroundMotion.description")),
+            switch_btn(
+                t,
+                "sw-background-motion",
+                this.settings.background_motion && !saving,
+                this.settings.shown_reduce_motion(),
+                cx,
+                |this, window, cx| {
+                    this.settings.background_motion = !this.settings.background_motion;
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-new-session-glow",
+            state,
+            false,
+            t.setting("appearance.newSessionGlow.name"),
+            Some(t.setting("appearance.newSessionGlow.description")),
+            switch_btn(
+                t,
+                "sw-new-session-glow",
+                this.settings.new_session_glow,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.new_session_glow = !this.settings.new_session_glow;
+                    this.sync_live_settings(cx);
+                    cx.notify();
+                },
+            ),
+        ))
+}
+
 fn zoom_shortcut(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("⌘{key}")
     } else {
         format!("Ctrl+{key}")
     }
-}
-
-fn zoom_controls(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let pct = this.settings.zoom_pct;
-    let step = |up: bool| {
-        let (name, glyph, key, disabled) = if up {
-            (
-                t.setting("appearance.zoom.zoomIn"),
-                "PlusSignIcon",
-                "=",
-                pct >= 200,
-            )
-        } else {
-            (
-                t.setting("appearance.zoom.zoomOut"),
-                "MinusSignIcon",
-                "-",
-                pct <= 50,
-            )
-        };
-        let tip = format!("{name}  {}", zoom_shortcut(key));
-        row()
-            .id(if up { "btn-zoom-inc" } else { "btn-zoom-dec" })
-            .role(Role::Button)
-            .aria_label(name)
-            .size(px(30.))
-            .justify_center()
-            .rounded(px(7.))
-            .bg(t.c("bg-surface"))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .when(disabled, |el| el.opacity(0.45))
-            .when(!disabled, |el| {
-                el.cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.settings.zoom_pct =
-                            crate::settings_live::step_zoom(this.settings.zoom_pct, up);
-                        this.settings.sync_typography_to_theme(&mut this.theme);
-                        this.apply_theme(window, cx);
-                        this.sync_live_settings(cx);
-                    }))
-            })
-            .child(icon(glyph, 14., t.c("shell-ink")))
-    };
-    row()
-        .gap(px(6.))
-        .child(step(false))
-        .child(
-            row()
-                .w(px(44.))
-                .justify_center()
-                .text_size(px(12.5))
-                .child(format!("{pct}%")),
-        )
-        .child(step(true))
-        .child(
-            row()
-                .id("btn-zoom-reset")
-                .role(Role::Button)
-                .aria_label(t.setting("appearance.zoom.reset"))
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(7.))
-                .text_size(px(12.5))
-                .text_color(t.c("shell-muted"))
-                .when(pct == 100, |el| el.opacity(0.45))
-                .when(pct != 100, |el| {
-                    el.cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.zoom_pct = 100;
-                            this.settings.sync_typography_to_theme(&mut this.theme);
-                            this.apply_theme(window, cx);
-                            this.sync_live_settings(cx);
-                        }))
-                })
-                .child(t.setting("appearance.zoom.reset")),
-        )
-}
-
-#[derive(Clone, Copy)]
-struct SizeStepper {
-    id_prefix: &'static str,
-    label: &'static str,
-    value: u8,
-    min: u8,
-    max: u8,
-    default: u8,
-}
-
-fn px_stepper(
-    t: Theme,
-    spec: SizeStepper,
-    cx: &mut Context<Workbench>,
-    on_change: impl Fn(&mut Workbench, u8, &mut Window, &mut Context<Workbench>) + Copy + 'static,
-) -> Div {
-    let value = spec.value.clamp(spec.min, spec.max);
-    let step = |up: bool| {
-        let (glyph, disabled, next) = if up {
-            (
-                "PlusSignIcon",
-                value >= spec.max,
-                value.saturating_add(1).min(spec.max),
-            )
-        } else {
-            (
-                "MinusSignIcon",
-                value <= spec.min,
-                value.saturating_sub(1).max(spec.min),
-            )
-        };
-        let aria = format!("{} {}", spec.label, if up { "+" } else { "-" });
-        row()
-            .id((spec.id_prefix, usize::from(up)))
-            .role(Role::Button)
-            .aria_label(aria)
-            .size(px(30.))
-            .justify_center()
-            .rounded(px(7.))
-            .bg(t.c("bg-surface"))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .when(disabled, |el| el.opacity(0.45))
-            .when(!disabled, |el| {
-                el.cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_change(this, next, window, cx);
-                    }))
-            })
-            .child(icon(glyph, 14., t.c("shell-ink")))
-    };
-    let at_default = value == spec.default;
-    row()
-        .gap(px(6.))
-        .child(step(false))
-        .child(
-            row()
-                .w(px(44.))
-                .justify_center()
-                .text_size(px(12.5))
-                .text_color(t.c("shell-ink"))
-                .child(format!("{value}px")),
-        )
-        .child(step(true))
-        .child(
-            row()
-                .id((spec.id_prefix, 2usize))
-                .role(Role::Button)
-                .aria_label(t.setting("appearance.zoom.reset"))
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(7.))
-                .text_size(px(12.5))
-                .text_color(t.c("shell-muted"))
-                .when(at_default, |el| el.opacity(0.45))
-                .when(!at_default, |el| {
-                    el.cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_change(this, spec.default, window, cx);
-                        }))
-                })
-                .child(t.setting("appearance.zoom.reset")),
-        )
 }
 
 #[cfg(test)]
@@ -694,6 +575,25 @@ mod tests {
             (theme.ui, theme.prose, settings.code_px()),
             (22.5, 22.5, 21.)
         );
+    }
+
+    #[test]
+    fn power_saving_overrides_motion_without_overwriting_preferences() {
+        let mut settings = Settings::default();
+        assert!(settings.new_session_glow);
+        assert!(!settings.power_saving);
+        settings.background_motion = true;
+        settings.power_saving = true;
+        assert!(settings.shown_reduce_motion());
+        assert!(!settings.allows_motion(true));
+        assert!(!settings.allows_motion(false));
+        assert!(settings.background_motion);
+        assert!(!settings.always_reduce_motion);
+        settings.power_saving = false;
+        assert!(settings.allows_motion(false));
+        settings.always_reduce_motion = true;
+        assert!(settings.shown_reduce_motion());
+        assert!(!settings.allows_motion(true));
     }
 
     #[test]

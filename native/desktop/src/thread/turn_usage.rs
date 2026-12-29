@@ -15,7 +15,7 @@ use crate::{
     Workbench,
     composer::usage::token_count,
     host::{MessageTurnMeta, TurnEnd, TurnModelUsage, TurnUsage},
-    settings::TokenUnit,
+    settings::{TokenUnit, TurnUsageDisplay},
     settings_live::LiveAgentsOverview,
     ui::{Theme, col, icon, row, test_target},
 };
@@ -424,6 +424,7 @@ pub(super) fn turn_cost_summary(
     subscription: bool,
     zh: bool,
     unit: TokenUnit,
+    display: TurnUsageDisplay,
 ) -> Option<TurnCostSummary> {
     if usage.models.is_empty() {
         return None;
@@ -432,13 +433,16 @@ pub(super) fn turn_cost_summary(
     if totals.total_tokens == 0 {
         return None;
     }
-    let Some(cost) = usage.cost_usd else {
+    let token_text = || {
         let short = token_count(totals.total_tokens, zh, unit);
-        let text = if zh {
+        if zh {
             format!("{short} token")
         } else {
             format!("{short} tokens")
-        };
+        }
+    };
+    let Some(cost) = usage.cost_usd else {
+        let text = token_text();
         let title = format!(
             "{} · {}",
             format_exact_count(totals.total_tokens),
@@ -458,7 +462,17 @@ pub(super) fn turn_cost_summary(
     } else {
         exact
     };
-    Some(TurnCostSummary { text, title })
+    Some(match display {
+        TurnUsageDisplay::Cost => TurnCostSummary { text, title },
+        TurnUsageDisplay::Tokens | TurnUsageDisplay::Both => TurnCostSummary {
+            text: if display == TurnUsageDisplay::Both {
+                format!("{} · {text}", token_text())
+            } else {
+                token_text()
+            },
+            title: format!("{} · {title}", format_exact_count(totals.total_tokens)),
+        },
+    })
 }
 
 /// Abnormal turn ending tag ("Cancelled", "Stopped at the token limit · 12s", "Declined").
@@ -577,6 +591,7 @@ pub(super) fn render_footer_tail(
     popover_open: bool,
     subscription: bool,
     unit: TokenUnit,
+    display: TurnUsageDisplay,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
@@ -599,7 +614,7 @@ pub(super) fn render_footer_tail(
         .as_ref()
         .and_then(|end| end.usage.as_ref())
         .filter(|u| !u.models.is_empty());
-    let cost = usage.and_then(|u| turn_cost_summary(u, subscription, t.zh, unit));
+    let cost = usage.and_then(|u| turn_cost_summary(u, subscription, t.zh, unit, display));
 
     if came.is_none() && completed.is_none() && cost.is_none() {
         return None;
@@ -1250,10 +1265,38 @@ mod tests {
             "89.1%"
         );
 
-        let summary = turn_cost_summary(&usage, true, false, TokenUnit::Compact).expect("summary");
+        let summary = turn_cost_summary(
+            &usage,
+            true,
+            false,
+            TokenUnit::Compact,
+            TurnUsageDisplay::Cost,
+        )
+        .expect("summary");
         assert_eq!(summary.text, "~$0.042");
         assert!(summary.title.contains("~$0.042"));
         assert!(summary.title.contains("subscription"));
+
+        let tokens = turn_cost_summary(
+            &usage,
+            true,
+            false,
+            TokenUnit::Kmb,
+            TurnUsageDisplay::Tokens,
+        )
+        .unwrap();
+        assert_eq!(tokens.text, "11.8K tokens");
+        assert_eq!(tokens.title, format!("11,800 · {}", summary.title));
+        let both = turn_cost_summary(
+            &usage,
+            false,
+            true,
+            TokenUnit::Compact,
+            TurnUsageDisplay::Both,
+        )
+        .unwrap();
+        assert_eq!(both.text, "1.2万 token · $0.042");
+        assert_eq!(both.title, "11,800 · $0.042");
 
         let unpriced = TurnUsage {
             models: vec![sample_model("local-model", 1200, 300, None, 0, 0, None)],
@@ -1261,8 +1304,14 @@ mod tests {
             partial_cost: false,
             subscription: Some(false),
         };
-        let unpriced_summary =
-            turn_cost_summary(&unpriced, false, false, TokenUnit::Kmb).expect("unpriced summary");
+        let unpriced_summary = turn_cost_summary(
+            &unpriced,
+            false,
+            false,
+            TokenUnit::Kmb,
+            TurnUsageDisplay::Both,
+        )
+        .expect("unpriced summary");
         assert_eq!(unpriced_summary.text, "1.5K tokens");
         assert!(unpriced_summary.title.contains("1,500"));
         assert!(unpriced_summary.title.contains("No price"));

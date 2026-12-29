@@ -12,7 +12,7 @@ use super::drafts::{ActiveInputs, DraftStore, resolve_active_inputs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum TaskStatus {
+pub(crate) enum TaskStatus {
     Running,
     Done,
     Dropped,
@@ -21,7 +21,7 @@ pub(super) enum TaskStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum StepState {
+pub(crate) enum StepState {
     NotReached,
     Waiting,
     Running,
@@ -58,7 +58,7 @@ pub(super) enum StuckReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum StepMode {
+pub(crate) enum StepMode {
     Auto,
     Input,
     Collab,
@@ -90,57 +90,85 @@ pub(super) struct StepPick {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TaskStepSummary {
-    pub(super) id: String,
-    pub(super) name: String,
-    #[serde(default)]
-    pub(super) prefix: Option<String>,
-    #[serde(default)]
-    pub(super) mode: Option<StepMode>,
-    pub(super) state: StepState,
-    #[serde(default)]
-    pub(super) question: Option<String>,
-    pub(super) rounds: usize,
+pub(crate) struct SummaryEdge {
+    pub(crate) from: String,
+    pub(crate) outcome: String,
+    pub(crate) label: Option<String>,
+    pub(crate) to: Vec<String>,
+    pub(crate) end: Option<String>,
+    pub(crate) back: Option<bool>,
+    pub(crate) taken: Option<usize>,
+    pub(crate) limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct StepActivity {
+    pub(crate) display_name: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) round_session_ids: Vec<String>,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) round_started_at: Option<i64>,
+    pub(crate) started_at: Option<i64>,
+    pub(crate) ended_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct TaskSummary {
-    pub(super) id: String,
+pub(crate) struct TaskStepSummary {
+    #[serde(flatten)]
+    pub(crate) activity: StepActivity,
+    pub(crate) id: String,
+    pub(crate) name: String,
     #[serde(default)]
-    pub(super) project_path: Option<String>,
+    pub(crate) prefix: Option<String>,
     #[serde(default)]
-    pub(super) project_name: String,
-    pub(super) title: String,
-    pub(super) workflow_name: String,
+    pub(crate) mode: Option<StepMode>,
+    pub(crate) state: StepState,
     #[serde(default)]
-    pub(super) workflow_short_name: Option<String>,
-    pub(super) status: TaskStatus,
-    pub(super) step_total: usize,
-    pub(super) step_done: usize,
-    pub(super) needs_you: bool,
+    pub(crate) question: Option<String>,
+    pub(crate) rounds: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskSummary {
+    pub(crate) edges: Option<Vec<SummaryEdge>>,
+    pub(crate) send_back_limit: Option<usize>,
+    pub(crate) id: String,
     #[serde(default)]
-    pub(super) need_kinds: Vec<String>,
-    pub(super) error: bool,
+    pub(crate) project_path: Option<String>,
     #[serde(default)]
-    pub(super) running: bool,
+    pub(crate) project_name: String,
+    pub(crate) title: String,
+    pub(crate) workflow_name: String,
     #[serde(default)]
-    pub(super) branch: Option<String>,
-    pub(super) pinned: bool,
-    pub(super) archived: bool,
+    pub(crate) workflow_short_name: Option<String>,
+    pub(crate) status: TaskStatus,
+    pub(crate) step_total: usize,
+    pub(crate) step_done: usize,
+    pub(crate) needs_you: bool,
     #[serde(default)]
-    pub(super) archived_at: Option<i64>,
-    pub(super) unread: bool,
+    pub(crate) need_kinds: Vec<String>,
+    pub(crate) error: bool,
     #[serde(default)]
-    pub(super) manual_unread: bool,
+    pub(crate) running: bool,
     #[serde(default)]
-    pub(super) from_session_id: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) pinned: bool,
+    pub(crate) archived: bool,
     #[serde(default)]
-    pub(super) created_at: i64,
-    pub(super) updated_at: i64,
+    pub(crate) archived_at: Option<i64>,
+    pub(crate) unread: bool,
     #[serde(default)]
-    pub(super) steps: Vec<TaskStepSummary>,
+    pub(crate) manual_unread: bool,
+    #[serde(default)]
+    pub(crate) from_session_id: Option<String>,
+    #[serde(default)]
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+    #[serde(default)]
+    pub(crate) steps: Vec<TaskStepSummary>,
 }
 
 impl TaskSummary {
@@ -885,6 +913,7 @@ pub(crate) struct State {
     pub(super) pending_detail: Option<PendingDetail>,
     pub(super) pending_sessions: Option<PendingSessions>,
     pub(super) pending_action: Option<PendingAction>,
+    pub(super) overview_batch: std::collections::VecDeque<(String, ActionKind)>,
     pub(super) archive_undo: TaskArchiveUndoState,
     pub(super) pending_archive_undo: Option<(String, String)>,
     pub(super) last_restored_project: Option<String>,
@@ -1040,7 +1069,18 @@ impl State {
             .count()
     }
 
-    fn summary_by_id(&self, id: &str) -> Option<&TaskSummary> {
+    pub(crate) fn overview_tasks(&self) -> impl Iterator<Item = &TaskSummary> {
+        self.tasks.iter().filter(|t| !t.archived)
+    }
+
+    pub(crate) fn archived_task_ids(&self) -> impl Iterator<Item = &str> {
+        self.tasks
+            .iter()
+            .filter(|t| t.archived)
+            .map(|t| t.id.as_str())
+    }
+
+    pub(crate) fn summary_by_id(&self, id: &str) -> Option<&TaskSummary> {
         self.tasks.iter().find(|task| task.id == id)
     }
 
@@ -2652,6 +2692,8 @@ mod tests {
         let make_task =
             |id: &str, status: TaskStatus, needs_you: bool, error: bool, archived: bool| {
                 TaskSummary {
+                    edges: None,
+                    send_back_limit: None,
                     id: id.into(),
                     project_path: None,
                     project_name: "Orbit".into(),
@@ -2676,6 +2718,7 @@ mod tests {
                     updated_at: 100,
                     steps: vec![
                         TaskStepSummary {
+                            activity: Default::default(),
                             id: "s1".into(),
                             name: "Build".into(),
                             prefix: None,
@@ -2685,6 +2728,7 @@ mod tests {
                             rounds: 1,
                         },
                         TaskStepSummary {
+                            activity: Default::default(),
                             id: "s2".into(),
                             name: "Review".into(),
                             prefix: None,

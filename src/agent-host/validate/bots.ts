@@ -166,7 +166,13 @@ export function botGrants(value: unknown): BotGrant[] {
 export function botChatStart(value: unknown): BotChatStart {
   const o = fields(value)
   for (const key of Object.keys(o)) {
-    if (key !== 'agentId' && key !== 'model' && key !== 'effort' && key !== 'mode') {
+    if (
+      key !== 'agentId' &&
+      key !== 'model' &&
+      key !== 'effort' &&
+      key !== 'serviceTier' &&
+      key !== 'mode'
+    ) {
       throw invalidParams(`Unknown chat start option "${key}"`)
     }
   }
@@ -178,6 +184,9 @@ export function botChatStart(value: unknown): BotChatStart {
     ...(o.effort === undefined
       ? {}
       : { effort: o.effort === null ? null : string(o, 'effort', 200) }),
+    ...(o.serviceTier === undefined
+      ? {}
+      : { serviceTier: o.serviceTier === null ? null : string(o, 'serviceTier', 200) }),
     ...(o.mode === undefined ? {} : { mode: o.mode === null ? null : string(o, 'mode', 200) }),
   }
 }
@@ -498,8 +507,51 @@ export function botMoveBundle(params: unknown): BotMoveBundle {
     if (!Array.isArray(list) || list.length > 100_000) throw invalidParams(`${key} must be a list`)
     return list.map((item) => {
       const f = fields(item)
-      return { path: string(f, 'path', 1024), data: string(f, 'data', 32 * 1024 * 1024) }
+      const pathValue = string(f, 'path', 1024)
+      const dataValue = boundedText(f, 'data', 32 * 1024 * 1024)
+      let kind: BotMoveFile['kind']
+      if (f.kind !== undefined) {
+        if (f.kind !== 'file' && f.kind !== 'symlink' && f.kind !== 'dir') {
+          throw invalidParams(`${key}.kind must be file, symlink or dir`)
+        }
+        kind = f.kind
+      }
+      let mode: number | undefined
+      if (f.mode !== undefined) {
+        if (
+          typeof f.mode !== 'number' ||
+          !Number.isInteger(f.mode) ||
+          f.mode < 0 ||
+          f.mode > 0o777
+        ) {
+          throw invalidParams(`${key}.mode must be an integer between 0 and 0o777`)
+        }
+        mode = f.mode
+      }
+      let linkTarget: string | undefined
+      if (kind === 'symlink') {
+        linkTarget = string(f, 'linkTarget', 4096)
+        if (linkTarget.includes('\0')) {
+          throw invalidParams(`${key}.linkTarget must not contain NUL bytes`)
+        }
+      } else if (f.linkTarget !== undefined) {
+        throw invalidParams(`${key}.linkTarget is only allowed for symlinks`)
+      }
+      return {
+        path: pathValue,
+        data: dataValue,
+        ...(kind !== undefined ? { kind } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(linkTarget !== undefined ? { linkTarget } : {}),
+      }
     })
+  }
+  const avatarEntry = (raw: unknown): { fileName: string; data: string } => {
+    const a = fields(raw)
+    return {
+      fileName: string(a, 'fileName', 64),
+      data: string(a, 'data', 256_000),
+    }
   }
   const bot = o.bot
   if (typeof bot !== 'object' || bot === null || Array.isArray(bot)) {
@@ -511,14 +563,21 @@ export function botMoveBundle(params: unknown): BotMoveBundle {
   const groupName = validateProjectGroupName(o.groupName)
   let avatar: BotMoveBundle['avatar'] = null
   if (o.avatar !== null && o.avatar !== undefined) {
-    const a = fields(o.avatar)
-    avatar = { fileName: string(a, 'fileName', 64), data: string(a, 'data', 200_000) }
+    avatar = avatarEntry(o.avatar)
+  }
+  let avatarFiles: BotMoveBundle['avatarFiles']
+  if (o.avatarFiles !== undefined) {
+    if (!Array.isArray(o.avatarFiles) || o.avatarFiles.length > 32) {
+      throw invalidParams('avatarFiles must be a list of at most 32 files')
+    }
+    avatarFiles = o.avatarFiles.map((item) => avatarEntry(item))
   }
   return {
     toHostId: string(o, 'toHostId', ID_CHARS),
     bot: bot as BotMoveBundle['bot'],
     roleMarkdown: typeof o.roleMarkdown === 'string' ? o.roleMarkdown : '',
     avatar,
+    ...(avatarFiles !== undefined ? { avatarFiles } : {}),
     memory: files('memory'),
     workspace: files('workspace'),
     requests: o.requests as BotMoveBundle['requests'],

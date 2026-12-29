@@ -2,8 +2,10 @@
 
 import {
   isBackArrow,
+  outcomeName,
   stepIndex,
   stepModeOf,
+  stepName,
   stepPrefixOf,
   workflowShortName,
   type ArrowView,
@@ -14,6 +16,7 @@ import {
   type TaskNeed,
   type TaskStepSummary,
   type TaskSummary,
+  type TaskSummaryEdge,
   type TaskView,
   type WaitingView,
 } from '@shared/workflow'
@@ -106,6 +109,10 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
       stepId: focusStepId,
       reason: tripped.kind,
       rounds: tripped.rounds,
+      ...(tripped.effectiveRounds !== undefined
+        ? { effectiveRounds: tripped.effectiveRounds }
+        : {}),
+      ...(tripped.stoppedRounds !== undefined ? { stoppedRounds: tripped.stoppedRounds } : {}),
       elapsedMs: tripped.elapsedMs,
       limit: tripped.limit,
       maxRounds: task.circuitBreaker.maxRounds,
@@ -185,9 +192,11 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     const effectiveProjectPath =
       last?.projectPath !== undefined ? last.projectPath : latestWithSession?.projectPath
     const generatedTitle = last?.generatedTitle ?? latestWithSession?.generatedTitle ?? null
+    const localizedName = stepName(task.workflow, step.id, locale)
     return {
       id: step.id,
       name: step.name,
+      ...(localizedName !== step.name ? { displayName: localizedName } : {}),
       prefix: stepPrefixOf(task.workflow, step.id, locale),
       mode: stepModeOf(step),
       ...(generatedTitle ? { generatedTitle } : {}),
@@ -201,9 +210,28 @@ export function summaryOf(task: TaskRecord): TaskSummary {
       ...(effectiveHostName ? { hostName: effectiveHostName } : {}),
       ...(effectiveProjectPath !== undefined ? { projectPath: effectiveProjectPath } : {}),
       startedAt: rounds[0]?.startedAt ?? null,
+      ...(rounds.length > 1 ? { roundStartedAt: last?.startedAt ?? null } : {}),
       endedAt: last?.endedAt ?? null,
     }
   })
+  const edges: TaskSummaryEdge[] = []
+  for (const step of task.workflow.steps) {
+    for (const outcome of step.outcomes) {
+      const taken = task.arrows[arrowKey(step.id, outcome.name)] ?? 0
+      const back = isBackArrow(task.workflow, step.id, outcome)
+      const label = outcomeName(task.workflow, step.id, outcome.name, locale)
+      edges.push({
+        from: step.id,
+        outcome: outcome.name,
+        ...(label !== outcome.name ? { label } : {}),
+        to: [...outcome.to],
+        ...(outcome.end ? { end: outcome.end } : {}),
+        back,
+        taken,
+        ...(back ? { limit: outcome.limit ?? task.workflow.sendBackLimit } : {}),
+      })
+    }
+  }
   const started = task.rounds.map((round) => stepIndex(task.workflow, round.stepId))
   const needs = needsOf(task)
   const agents: AgentId[] = []
@@ -222,6 +250,8 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     status: task.status,
     end: task.end,
     steps,
+    edges,
+    sendBackLimit: task.workflow.sendBackLimit,
     at: started.length > 0 ? Math.max(...started) + 1 : null,
     needsYou: needs.length > 0,
     needKinds: [...new Set(needs.map((need) => ('question' in need ? 'question' : need.kind)))],
@@ -290,6 +320,7 @@ function roundView(task: TaskRecord, round: RoundRecord): RoundView {
     ...(round.userInput ? { userInput: structuredClone(round.userInput) } : {}),
     ...(round.generatedTitle !== undefined ? { generatedTitle: round.generatedTitle } : {}),
     ...(round.titleLocked ? { titleLocked: true } : {}),
+    ...(round.missingTools?.length ? { missingTools: [...round.missingTools] } : {}),
     merge: round.merge
       ? {
           branches: round.merge.lanes.map((id) => laneOf(task, id)?.worktree?.branch ?? id),
@@ -418,6 +449,9 @@ export function viewOf(task: TaskRecord, pullRequests: readonly string[] = []): 
       : {}),
     deliverables: deliverablesOf(task, pullRequests),
     ...(kept.length > 0 ? { keptWorktrees: kept } : {}),
+    ...(task.pendingRemoteStops?.length
+      ? { pendingRemoteStops: task.pendingRemoteStops.map((s) => ({ ...s })) }
+      : {}),
   }
 }
 

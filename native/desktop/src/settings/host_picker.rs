@@ -84,47 +84,46 @@ fn host_option(
     selected: bool,
     enabled: bool,
 ) -> Stateful<Div> {
-    row()
+    let item = row()
         .id(("settings-host", index))
-        .role(gpui::Role::MenuItem)
         .aria_label(label.clone())
-        .when(!hint.is_empty(), |el| el.aria_description(hint.to_owned()))
-        .aria_selected(selected)
-        .gap(px(8.))
-        .min_h(px(36.))
-        .py(px(6.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .when(enabled, |el| {
-            el.cursor_pointer().hover(|s| s.bg(t.c("shell-hover")))
+        .when(!hint.is_empty(), |el| el.aria_description(hint.to_owned()));
+    controls::menu_item(item, t, selected, enabled, !hint.is_empty())
+        .when_some(mark, |el, mark| {
+            el.child(row().size(px(16.)).flex_none().justify_center().child(icon(
+                mark,
+                14.,
+                t.c("shell-muted"),
+            )))
         })
-        .when(!enabled, |el| el.opacity(0.45))
-        .when_some(mark, |el, mark| el.child(icon(mark, 16., t.c("shell-row"))))
         .child(
             col()
                 .flex_1()
                 .min_w_0()
+                .gap(px(1.))
                 .child(
                     div()
                         .text_size(px(t.ui))
-                        .line_height(px(18. * t.ui_scale()))
-                        .text_color(t.c("shell-ink"))
+                        .line_height(px(20. * t.ui_scale()))
+                        .when(selected, |el| {
+                            el.font_weight(crate::ui::text_medium(&label))
+                        })
                         .truncate()
                         .child(label),
                 )
                 .when(!hint.is_empty(), |el| {
                     el.child(
                         div()
-                            .text_size(px(t.ui - 1.))
+                            .text_size(px(12. * t.ui_scale()))
                             .line_height(px(16. * t.ui_scale()))
-                            .text_color(t.c("shell-muted"))
+                            .text_color(t.c("shell-faint"))
                             .truncate()
                             .child(hint.to_string()),
                     )
                 }),
         )
         .when(selected, |el| {
-            el.child(icon("Tick02Icon", 14., t.c("control-on")))
+            el.child(icon("Tick02Icon", 14., t.c("shell-ink")))
         })
 }
 
@@ -324,7 +323,7 @@ impl Workbench {
                 .track_focus(focus)
                 .w_full()
                 .min_w_0()
-                .shadow(controls::card_shadows(t, open)),
+                .aria_description(label.clone()),
             select::HOST_PICKER,
             open,
             cx,
@@ -367,9 +366,8 @@ impl Workbench {
             .child(
                 div()
                     .px(px(6.))
-                    .text_size(px(t.ui - 1.))
+                    .text_size(px(12.5 * t.ui_scale()))
                     .line_height(px(16. * t.ui_scale()))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-faint"))
                     .child(t.setting("hostPicker.label")),
             )

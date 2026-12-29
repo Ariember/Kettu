@@ -51,7 +51,8 @@ export interface AgentHostSyncBridgeDeps {
   bots: Pick<BotManager, 'exportPersonasForSync' | 'syncUpsertPersona' | 'syncDeletePersona'> &
     Partial<Pick<BotManager, 'hasSyncableBot'>>
   routines: Pick<RoutinesManager, 'listRawForSync' | 'syncUpsertTemplate' | 'syncDeleteTemplate'>
-  providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'>
+  providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'> &
+    Partial<Pick<ProviderLibrary, 'isUnread' | 'listComplete'>>
   /** 可选：工作流库（提供插件工作流过滤列表，并在同步写入/删除工作流后刷新广播）。 */
   workflows?: Pick<WorkflowLibrary, 'pluginWorkflowIds' | 'syncRefresh'>
   /** Optional memory service: builtin layers sync under `memory`; routing config syncs under `settings`. */
@@ -207,9 +208,14 @@ export class AgentHostSyncBridge {
       // What a plugin added comes and goes with it, on the computer it is installed on.
       !enabled('optional.modelProviders')
         ? null
-        : parts.read('optional.modelProviders', 'model providers', async () =>
-            this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null),
-          ),
+        : this.deps.providers.isUnread || this.deps.providers.listComplete === false
+          ? (() => {
+              parts.skip('optional.modelProviders')
+              return Promise.resolve(null)
+            })()
+          : parts.read('optional.modelProviders', 'model providers', async () =>
+              this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null),
+            ),
       readMemory('global', () => this.readMemories({ layer: 'global' }, { layer: 'global' })),
       readMemory('project', async (signal) => {
         const identities = await getProjectIdentities()

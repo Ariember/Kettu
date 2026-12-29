@@ -1,15 +1,9 @@
-use gpui::{
-    App, Context, Div, Entity, Focusable, FontWeight, Subscription, Window, div, prelude::*, px,
-};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Settings,
-    controls::{
-        card, ghost_btn, group_head, page_header, primary_btn, secondary_btn, setting_block_row,
-        setting_content, setting_row, switch_btn,
-    },
+use super::controls::{
+    NumberField, card, ghost_btn, group_head, page_header, primary_btn, secondary_btn,
+    setting_block_row, setting_content, setting_row, switch_btn,
 };
 use crate::{
     Page, Workbench,
@@ -30,55 +24,6 @@ impl Default for BotPolicy {
             max_concurrent: None,
             allow_agent_handoff: true,
         }
-    }
-}
-
-impl BotPolicy {
-    fn limit(self) -> String {
-        self.max_concurrent
-            .map(|n| n.to_string())
-            .unwrap_or_default()
-    }
-}
-
-#[derive(Default)]
-pub(super) struct LimitInput {
-    pub(super) input: Option<Entity<InputState>>,
-    events: Option<Subscription>,
-    invalid: bool,
-    last: Option<(Option<u8>, bool)>,
-}
-
-fn parse_limit(raw: &str) -> Result<Option<u8>, ()> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    if text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
-    }
-    match text.parse::<u8>() {
-        Ok(n @ 1..=50) => Ok(Some(n)),
-        _ => Err(()),
-    }
-}
-
-impl Settings {
-    pub(super) fn cancel_bot_limit(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        let Some(input) = &self.bot_limit.input else {
-            return false;
-        };
-        if !input.read(cx).focus_handle(cx).is_focused(window) {
-            return false;
-        }
-        self.bot_limit.invalid = false;
-        input.update(cx, |field, cx| {
-            field.set_value(self.bot_policy.limit(), window, cx)
-        });
-        if let Some(nav) = &self.active_nav_focus {
-            nav.focus(window, cx);
-        }
-        true
     }
 }
 
@@ -105,74 +50,6 @@ impl Workbench {
             self.request_live_market_search(String::new(), MarketKindFilter::Plugins, cx);
         }
         cx.notify();
-    }
-
-    fn bot_limit_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let t = self.theme;
-        let policy = self.settings.bot_policy;
-        let last = (policy.max_concurrent, t.zh);
-        let slot = &mut self.settings.bot_limit;
-        if let Some(input) = &slot.input {
-            if slot.last != Some(last) {
-                input.update(cx, |state, cx| {
-                    state.set_placeholder(t.setting("agents.bots.unlimited"), window, cx);
-                    if !state.is_composing() && !state.focus_handle(cx).is_focused(window) {
-                        state.set_value(policy.limit(), window, cx);
-                        slot.invalid = false;
-                        slot.last = Some(last);
-                    }
-                });
-            }
-            return input.clone();
-        }
-        let field = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t.setting("agents.bots.unlimited"))
-                .default_value(policy.limit())
-                .validate(|value, _| value.chars().count() <= 2)
-        });
-        slot.events = Some(cx.subscribe_in(
-            &field,
-            window,
-            |this, input, event: &InputEvent, window, cx| {
-                if input.read(cx).is_composing() {
-                    return;
-                }
-                let parsed = parse_limit(&input.read(cx).value());
-                let invalid = parsed.is_err();
-                if this.settings.bot_limit.invalid != invalid {
-                    this.settings.bot_limit.invalid = invalid;
-                    cx.notify();
-                }
-                if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    return;
-                }
-                if let Ok(value) = parsed {
-                    let changed = this.settings.bot_policy.max_concurrent != value;
-                    this.settings.bot_policy.max_concurrent = value;
-                    let canonical = this.settings.bot_policy.limit();
-                    if input.read(cx).value().as_ref() != canonical.as_str() {
-                        input.update(cx, |state, cx| state.set_value(canonical, window, cx));
-                    }
-                    if changed {
-                        this.sync_live_settings(cx);
-                        cx.notify();
-                    }
-                }
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(focus) = &this.settings.active_nav_focus
-                {
-                    focus.focus(window, cx);
-                }
-            },
-        ));
-        slot.input = Some(field.clone());
-        slot.last = Some(last);
-        field
     }
 
     pub(crate) fn render_bot_mcp_tools_group(&mut self, cx: &mut Context<Self>) -> Div {
@@ -269,7 +146,7 @@ impl Workbench {
     }
 }
 
-pub(super) fn render_bots_group(
+pub(super) fn render(
     this: &mut Workbench,
     window: &mut Window,
     cx: &mut Context<Workbench>,
@@ -278,16 +155,14 @@ pub(super) fn render_bots_group(
     if this.live.is_some() {
         this.ensure_live_bots_list(cx);
     }
-    let input = this.bot_limit_input(window, cx);
     let state = this.settings.row_state();
-    let invalid = this.settings.bot_limit.invalid;
     let manage = row()
         .gap(px(8.))
         .flex_wrap()
         .child(secondary_btn(
             t,
             "settings-bot-plugins",
-            t.tr("Plugins", "渠道插件"),
+            t.tr("Channel plugins", "渠道插件"),
             Some("PlugSocketIcon"),
             cx,
             |this, window, cx| this.open_channel_plugins(window, cx),
@@ -312,7 +187,6 @@ pub(super) fn render_bots_group(
             .border_color(t.c("control-on").opacity(0.17)),
         );
     let sorted = this.live_bots.sorted_bots();
-    let total_bots = sorted.len();
     let mut quick = row().flex_wrap().gap(px(6.));
     for (i, bot) in sorted.into_iter().take(3).enumerate() {
         let id = bot.id.clone();
@@ -331,28 +205,11 @@ pub(super) fn render_bots_group(
                 },
             )
             .aria_label(bot.name.clone())
-            .gap(px(5.))
+            .max_w(px(220. * t.ui_scale()))
+            .gap(px(6.))
             .child(avatar)
-            .child(bot.name.clone()),
+            .child(div().min_w_0().truncate().child(bot.name.clone())),
         );
-    }
-    if total_bots > 3 {
-        let all_label = if t.zh {
-            format!("查看全部 ({total_bots})")
-        } else {
-            format!("All Bots ({total_bots})")
-        };
-        quick = quick.child(secondary_btn(
-            t,
-            "settings-bot-all",
-            &all_label,
-            None,
-            cx,
-            |this, window, cx| {
-                this.close_settings(window, cx);
-                this.navigate(Page::Bots, window, cx);
-            },
-        ));
     }
     let name = t.setting("agents.bots.manage.name");
     let description = t.setting("agents.bots.manage.description");
@@ -366,7 +223,6 @@ pub(super) fn render_bots_group(
             Some(description),
             manage,
         )
-        .when(state.narrow, |el| el.px(px(16.)).py(px(10.)))
     } else {
         setting_block_row(
             t,
@@ -376,65 +232,39 @@ pub(super) fn render_bots_group(
             quick,
         )
     };
-    let limit = col()
-        .gap(px(4.))
-        .items_end()
-        .child(
-            row()
-                .w(px(88.))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .bg(t.c("shell-card"))
-                .border(px(0.5))
-                .border_color(t.c(if invalid {
-                    "danger"
-                } else {
-                    "shell-line-strong"
-                }))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Input::new(&input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .px_0()
-                        .py_0()
-                        .w_full()
-                        .text_size(px(t.ui))
-                        .text_color(t.c("shell-ink")),
-                ),
-        )
-        .when(invalid, |el| {
-            el.child(
-                div()
-                    .max_w(px(200.))
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("danger"))
-                    .child(
-                        t.setting("agents.bots.invalid")
-                            .replace("{{min}}", "1")
-                            .replace("{{max}}", "50"),
-                    ),
-            )
-        });
+    let limit = NumberField::BotConcurrent.render(
+        this,
+        t.setting("agents.bots.maxConcurrent.name"),
+        this.settings.bot_policy.max_concurrent.map(u16::from),
+        window,
+        cx,
+        |this, value, _, cx| {
+            this.settings.bot_policy.max_concurrent = value.map(|n| n as u8);
+            this.sync_live_settings(cx);
+        },
+    );
 
     col()
+        .child(page_header(
+            t,
+            t.setting("sections.bots"),
+            t.setting("pages.bots"),
+        ))
+        .child(card(t, true).child(manage_row))
         .child(group_head(
             t,
-            t.setting("agents.bots.group"),
+            t.setting("bots.groups.work"),
             None,
             None,
             None,
         ))
         .child(
             card(t, false)
-                .child(manage_row)
                 .child(setting_row(
                     t,
                     "bots-autonomy",
                     state,
-                    false,
+                    true,
                     t.setting("agents.bots.maxConcurrent.name"),
                     Some(t.setting("agents.bots.maxConcurrent.description")),
                     limit,
@@ -492,36 +322,11 @@ pub(super) fn render_bots_group(
         )
 }
 
-#[allow(dead_code)]
-pub(super) fn render(
-    this: &mut Workbench,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let t = this.theme;
-    col()
-        .child(page_header(
-            t,
-            t.setting("sections.bots"),
-            t.setting("pages.bots"),
-        ))
-        .child(render_bots_group(this, window, cx))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
     use serde_json::json;
-
-    #[test]
-    fn unlimited_is_distinct_from_invalid_or_finite_caps() {
-        assert_eq!(parse_limit("  "), Ok(None));
-        assert_eq!(parse_limit("01"), Ok(Some(1)));
-        assert_eq!(parse_limit("50"), Ok(Some(50)));
-        for bad in ["-1", "+1", "0", "51", "1.5", "12x", "001"] {
-            assert!(parse_limit(bad).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn handoff_is_a_positive_permission_and_cap_can_be_cleared() {

@@ -8,7 +8,7 @@ use gpui::Context;
 fn profile_row(id: &str, cloud: bool, profile: Option<&Profile>) -> bool {
     match id {
         "account" => cloud,
-        "plan" => cloud && profile.is_some_and(|p| p.plan.is_some()),
+        "plan" => false,
         "devices" => cloud && profile.is_some_and(|p| p.plan.is_some() && p.devices.is_some()),
         "points" => cloud && profile.is_some_and(|p| p.points.is_some()),
         "subscription" => cloud && profile.is_some_and(|p| p.subscription != "none"),
@@ -109,6 +109,7 @@ mod tests {
         assert!(!profile_row("storage", true, Some(&profile)));
         assert!(!profile_row("subscription", true, Some(&profile)));
         profile.plan = Some("free".to_owned());
+        assert!(!profile_row("plan", true, Some(&profile)));
         assert!(profile_row("devices", true, Some(&profile)));
         assert!(profile_row("storage", true, Some(&profile)));
         assert!(!profile_row("storage", false, Some(&profile)));

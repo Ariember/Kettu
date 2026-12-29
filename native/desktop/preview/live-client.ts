@@ -10,12 +10,13 @@ import type {
 } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import type { MarketKeysPatch, MarketKeyState } from '@shared/marketplace'
+import { SESSION_CREATE_SCOPE } from '@shared/pending-send'
 import type { Platform } from '@shared/platform'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { HostSettingsPart } from '@shared/remote/host-admin'
 import type { SettingsPatch } from '@shared/settings'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
-import { sendLiveMessage, type SendLiveMessageOptions } from './live-attachments'
+import { LiveSends } from './live-send'
 import { readThreadMedia } from './live-thread-media'
 import { ProjectDirectory, sameProjectPath } from './live-projects'
 import {
@@ -134,6 +135,7 @@ export class LiveClient {
   private readonly unsubAgentOrder: Array<() => void> = []
   private lastAgentOrder?: readonly AgentId[]
   private readonly options = new Map<AgentId, AgentOptions>()
+  private limitContextChanged?: () => void
   private readonly watchAgentOptions?: DesktopRuntime['watchAgentOptions']
   private readonly drafts = new Map<number, Draft>()
   private readonly activeDraftChecks = new Map<number, AgentCheck>()
@@ -145,7 +147,7 @@ export class LiveClient {
   private readonly services: LiveServices
   private readonly mediaGrants?: DesktopRuntime['mediaGrants']
   private readonly projects: ProjectDirectory
-  private readonly attachmentOptions: SendLiveMessageOptions
+  private readonly sends: LiveSends
   private readonly sessions = new SessionDirectory(
     (id) => {
       if (
@@ -167,6 +169,7 @@ export class LiveClient {
     },
     (agentId) => this.accountKinds.get(agentId) ?? null,
     (parentId) => this.replicas.refreshChildLinks(parentId),
+    (id) => this.replicas.refreshPlanTime(id),
   )
   private readonly beforeCatalog = new Map<string, SessionSummary | null>()
   private readonly bindings = new Map<number, string>()
@@ -190,9 +193,10 @@ export class LiveClient {
     avatarSource?: { targetHostId: string; localPort: import('./live-bot-avatar').BotAvatarPort },
   ) {
     this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
-    this.attachmentOptions = this.remote
-      ? { remote: true }
-      : { grantUploadPath: runtime?.grantUploadPath }
+    this.sends = new LiveSends(
+      this.port,
+      this.remote ? { remote: true } : { grantUploadPath: runtime?.grantUploadPath },
+    )
     this.mediaGrants = this.remote ? undefined : runtime?.mediaGrants
     if (!this.remote && runtime?.settings) {
       this.settingsRef = runtime.settings
@@ -201,6 +205,7 @@ export class LiveClient {
       this.syncAgentOrder(runtime.settings.snapshot().agentOrder)
       const unsubExternal = runtime.settings.onExternalChange?.(() => {
         this.syncAgentOrder(runtime.settings.snapshot().agentOrder)
+        this.limitContextChanged?.()
       })
       if (unsubExternal) this.unsubAgentOrder.push(unsubExternal)
       const orderSub = (
@@ -224,6 +229,7 @@ export class LiveClient {
         !('error' in frame)
       ) {
         this.syncAgentOrder(this.settingsRef?.snapshot().agentOrder)
+        this.limitContextChanged?.()
       }
     }
     this.services = new LiveServices(
@@ -231,6 +237,17 @@ export class LiveClient {
         port,
         ...(this.remote && avatarSource ? { avatarSource } : {}),
         sessionDirectory: this.sessions,
+        onLimitContextChange: (listener) => {
+          this.limitContextChanged = listener
+          return () => {
+            if (this.limitContextChanged === listener) this.limitContextChanged = undefined
+          }
+        },
+        limitContext: () => ({
+          loaded: this.agentCatalog.isCalibrated,
+          candidates: this.agentCatalog.limitCandidates(this.options),
+          settings: this.settingsRef?.snapshot(),
+        }),
         projectDirectory: this.projects,
         projectBusy: (path) => {
           if (this.closing) return true
@@ -280,18 +297,8 @@ export class LiveClient {
           if (typeof path !== 'string') throw new PreviewError('invalid_path')
           return this.project(path)
         },
-        workspace: (id, path) =>
-          resolveWorkspacePath(
-            {
-              boundKey: (rowId) => this.bindings.get(rowId) ?? this.sessions.rowKey(rowId),
-              session: (key) => this.sessions.get(key),
-              hasActiveSession: (key) => this.sessions.has(key),
-              project: (projectPath) => this.project(projectPath),
-            },
-            id,
-            path,
-            this.hostPlatform,
-          ),
+        workspace: (id, path) => this.workspaceForRow(id, path),
+        terminalWorkspace: (id, path) => this.workspaceForRow(id, path, this.boundSession(id)),
         session: (id) => {
           const key = this.bindings.get(id)
           if (!key || !this.sessions.has(key)) throw new PreviewError('session_not_started')
@@ -371,6 +378,7 @@ export class LiveClient {
       ...(computer ? { computerGeneration: (id: string) => computer.generation(id) } : {}),
       reviewCapabilities: this.services.reviewCapabilities(),
       isChild: (parentId, childId) => this.sessions.get(childId)?.parentId === parentId,
+      planSessions: this.sessions,
       emit: (frame) => {
         if (this.closing || (frame.op !== 'thread' && frame.op !== 'side' && frame.op !== 'error'))
           return
@@ -379,7 +387,7 @@ export class LiveClient {
         const epoch = this.epochs.get(id)
         const key = this.bindings.get(id)
         const summary = key && this.sessions.get(key)
-        if (epoch === undefined || !summary || summary.archivedAt != null) return
+        if (epoch === undefined || !summary || !this.sessions.canReadThread(summary.id)) return
         if (frame.op === 'side') {
           this.emit({ ...frame, epoch })
         } else if (frame.op === 'thread') {
@@ -409,6 +417,21 @@ export class LiveClient {
     this.lastAgentOrder = order ? [...order] : undefined
     catalog.setOrder(this.lastAgentOrder)
     this.emitAgents()
+  }
+
+  private workspaceForRow(id: number, path: unknown, terminalSession?: string): string {
+    return resolveWorkspacePath(
+      {
+        boundKey: (rowId) => this.bindings.get(rowId) ?? this.sessions.rowKey(rowId),
+        session: (key) => this.sessions.get(key),
+        hasActiveSession: (key) => this.sessions.has(key),
+        project: (projectPath) => this.project(projectPath),
+      },
+      id,
+      path,
+      this.hostPlatform,
+      terminalSession,
+    )
   }
 
   private boundSession(id: number): string | undefined {
@@ -454,6 +477,7 @@ export class LiveClient {
       this.syncAgentOrder(this.settingsRef.snapshot().agentOrder)
     }
     this.emitAgents()
+    this.services.announceNoticeSupport()
     this.services.resumeSync()
     this.services.resumeHosting()
   }
@@ -497,7 +521,10 @@ export class LiveClient {
       }
     }
     // Always emit one calibrated snapshot without discovering when agents.list finishes.
-    if (agents && !this.closing) this.emitAgentsFrame({ agents })
+    if (agents && !this.closing) {
+      this.emitAgentsFrame({ agents })
+      this.limitContextChanged?.()
+    }
   }
 
   async loadAgentOptions(): Promise<void> {
@@ -692,8 +719,12 @@ export class LiveClient {
     }
     // Switching agents on a draft must supersede a slow earlier check immediately.
     if (req.op === 'checkagent') {
+      if (!req.preview) this.sends.stopWatching(req.id)
       this.startCheckAgent(req)
       return
+    }
+    if (req.op === 'open' || (req.op === 'detach' && this.epochs.get(req.id) === req.epoch)) {
+      this.sends.stopWatching(req.id)
     }
     // Waiting for a model list or a snapshot must not block another row's Stop.
     const prior = this.pending.get(req.id)
@@ -815,7 +846,8 @@ export class LiveClient {
   }
 
   private async open(id: number, epoch: number, session: string): Promise<void> {
-    if (!this.sessions.has(session)) throw new PreviewError('not_found')
+    if (!this.sessions.canReadThread(session)) throw new PreviewError('not_found')
+    this.sends.stopWatching(id)
     this.sessions.bind(id, session)
     // Task and routine parents arrive via openLinked, after their children were listed.
     // The open request confirms that the desktop has accepted the parent row.
@@ -901,7 +933,8 @@ export class LiveClient {
   private async dispatch(req: Exclude<Command, { op: 'checkagent' }>): Promise<void> {
     if (this.closing) return
     const { id } = req
-    this.sessions.checkRow(id, req.op)
+    const unarchive = (req.op === 'prompt' || req.op === 'queue') && req.unarchive === true
+    this.sessions.checkRow(id, req.op, unarchive)
     const checkSubagent = () => {
       const key = this.bindings.get(id)
       if (
@@ -941,10 +974,16 @@ export class LiveClient {
         }
         let claimedPreparedId: string | null = null
         let finishCreation: (() => void) | undefined
-        const creation = sendLiveMessage(
-          this.port,
+        const creation = this.sends.send(
+          'sessions.create',
           req,
           () => this.project(req.project),
+          SESSION_CREATE_SCOPE,
+          [options, req.worktree],
+          () =>
+            !this.closing &&
+            this.drafts.get(id)?.draft === draft &&
+            !this.activeDraftChecks.has(id),
           async (prompt) => {
             await draft.validateModelSource(req.agent, project, req.model)
             if (this.closing) throw new PreviewError('session_closed')
@@ -956,19 +995,15 @@ export class LiveClient {
               this.sessions.preparedSource(),
               preparedTarget,
             )
-            return this.port.request(
-              'sessions.create',
-              attachPreparedId(
-                {
-                  ...options,
-                  prompt,
-                  ...(req.worktree ? { worktree: req.worktree } : {}),
-                },
-                claimedPreparedId,
-              ),
+            return attachPreparedId(
+              {
+                ...options,
+                prompt,
+                ...(req.worktree ? { worktree: req.worktree } : {}),
+              },
+              claimedPreparedId,
             )
           },
-          this.attachmentOptions,
         )
         let session: SessionSummary
         try {
@@ -1030,6 +1065,7 @@ export class LiveClient {
         return this.port.request('sessions.retry', { sessionId: this.bindings.get(id)! })
       case 'detach':
         if (this.epochs.get(id) === req.epoch) {
+          this.sends.stopWatching(id)
           this.requestPages.delete(id)
           this.epochs.delete(id)
           await this.replicas.detach(id)
@@ -1040,24 +1076,44 @@ export class LiveClient {
     const sessionId = this.replicas.sessionIdOf(id)
     if (!sessionId || !this.epochs.has(id)) throw new PreviewError('session_not_started')
     if (req.op !== 'choose' && req.op !== 'page') checkSubagent()
-    const attachmentProject = () => {
+    const sendEpoch = this.epochs.get(id)
+    const currentSend = () =>
+      !this.closing && this.epochs.get(id) === sendEpoch && this.bindings.get(id) === sessionId
+    const checkSendTarget = () => {
+      checkSubagent()
+      if (!currentSend()) {
+        throw new PreviewError('session_closed')
+      }
+      this.sessions.checkRow(id, req.op, unarchive)
       const session = this.sessions.get(sessionId)
-      if (!session || !this.sessions.has(sessionId)) throw new PreviewError('session_closed')
-      return this.project(session.projectPath)
+      if (!session || (session.archivedAt != null && !unarchive))
+        throw new PreviewError('session_closed')
+      return session
     }
+    const attachmentProject = () => {
+      return this.project(checkSendTarget().projectPath)
+    }
+    const restore =
+      unarchive && this.sessions.get(sessionId)?.archivedAt != null
+        ? async (current: () => boolean) => {
+            await this.services.restoreForSend(id, sessionId, current)
+            if (checkSendTarget().archivedAt != null) throw new PreviewError('session_closed')
+          }
+        : undefined
     switch (req.op) {
       case 'prompt':
-        await sendLiveMessage(
-          this.port,
+        await this.sends.send(
+          'sessions.prompt',
           req,
           attachmentProject,
+          sessionId,
+          {},
+          currentSend,
           (content) => {
-            checkSubagent()
-            if (this.closing || !this.sessions.has(sessionId))
-              throw new PreviewError('session_closed')
-            return this.port.request('sessions.prompt', { sessionId, content })
+            checkSendTarget()
+            return { sessionId, content, ...(unarchive && { unarchive }) }
           },
-          this.attachmentOptions,
+          restore,
         )
         this.emit({ v: 1, op: 'accepted', id })
         return
@@ -1082,17 +1138,18 @@ export class LiveClient {
       case 'page':
         return this.replicas.loadOlderPage(id)
       case 'queue': {
-        const { itemId } = await sendLiveMessage(
-          this.port,
+        const { itemId } = await this.sends.send(
+          'sessions.queue',
           req,
           attachmentProject,
+          sessionId,
+          { now: req.now, quickReply: req.quickReply },
+          currentSend,
           (content) => {
-            checkSubagent()
-            if (this.closing || !this.sessions.has(sessionId))
-              throw new PreviewError('session_closed')
-            return this.port.request('sessions.queue', { sessionId, content })
+            checkSendTarget()
+            return { sessionId, content, ...(unarchive && { unarchive }) }
           },
-          this.attachmentOptions,
+          restore,
         )
         this.emit({
           v: 1,
@@ -1115,7 +1172,11 @@ export class LiveClient {
               throw new PreviewError('sendnow_failed')
             }
             // A composer shortcut may steer, but only the explicit queue action may stop a turn.
-            await this.port.request('sessions.steer', { sessionId, itemId })
+            await this.port.request('sessions.steer', {
+              sessionId,
+              itemId,
+              ...(req.quickReply && { quickReply: true as const }),
+            })
           } catch (error) {
             this.emit({
               v: 1,
@@ -1156,6 +1217,7 @@ export class LiveClient {
 
   async close(): Promise<void> {
     this.closing = true
+    this.sends.close()
     this.subagents.close()
     for (const unsub of this.unsubAgentOrder.splice(0)) {
       try {

@@ -21,6 +21,7 @@ pub(super) enum PickerHint {
     Ultracode,
     Thinking,
     Context,
+    Preset(bool),
 }
 
 pub(super) fn hover_index(
@@ -466,12 +467,16 @@ impl Workbench {
         if words.is_empty() {
             return true;
         }
-        let key = self.sessions[self.active]
+        let draft = self.sessions[self.active]
             .live
             .picker_agent()
-            .and_then(|agent| agent.models.get(index))
-            .map_or("", |m| m.id.as_str());
-        let haystack = format!("{name} {key}").to_lowercase();
+            .and_then(|agent| agent.models.get(index));
+        let key = draft.map_or("", |m| m.id.as_str());
+        let origin = draft
+            .and_then(|m| m.origin.as_ref())
+            .or_else(|| self.session_models()?.1.choices.get(index)?.origin.as_ref());
+        let haystack =
+            format!("{} {key}", super::model_line::whole(name, None, origin)).to_lowercase();
         words.iter().all(|word| haystack.contains(word))
     }
 

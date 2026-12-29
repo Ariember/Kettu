@@ -9,9 +9,9 @@ use super::{Agent, Change, Choices, FirstRead, ModelError, StepAgent};
 use crate::{
     Workbench,
     settings::controls::{
-        card, first_group_head, ghost_btn, group_head, inline_select_menu, page_header,
-        secondary_btn, select_trigger, select_trigger_lead, setting_block_row, setting_row,
-        switch_btn,
+        NumberField, card, first_group_head, ghost_btn, group_head, inline_select_menu,
+        page_header, secondary_btn, select_trigger, select_trigger_lead, setting_block_row,
+        setting_row, switch_btn,
     },
     ui::{Theme, col, row},
 };
@@ -180,6 +180,7 @@ impl Workbench {
         &self,
         agents: &[Agent],
         choices: Option<&Choices>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -251,34 +252,20 @@ impl Workbench {
                 false,
                 t.setting("agents.workflow.steps.name"),
                 Some(t.setting("agents.workflow.steps.description")),
-                select_trigger(
-                    t,
-                    "wf-steps",
-                    s.open_menu,
-                    None,
-                    &policy.max_working_steps.to_string(),
+                NumberField::WorkflowSteps.render(
+                    self,
+                    t.setting("agents.workflow.steps.name"),
+                    Some(u16::from(policy.max_working_steps)),
+                    window,
                     cx,
+                    |this, value, _, cx| {
+                        if let Some(value) = value {
+                            this.settings.workflow.max_working_steps = value as u8;
+                            this.sync_live_settings(cx);
+                        }
+                    },
                 ),
             ));
-        if s.open_menu == Some("wf-steps") {
-            let labels: Vec<_> = (1..=12).map(|n| n.to_string()).collect();
-            let options: Vec<_> = labels
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (i as u8 + 1, v.as_str(), None))
-                .collect();
-            group = group.child(inline_select_menu(
-                t,
-                "wf-steps-opt",
-                policy.max_working_steps,
-                &options,
-                cx,
-                |this, value, _, cx| {
-                    this.settings.workflow.max_working_steps = value;
-                    this.sync_live_settings(cx);
-                },
-            ));
-        }
         let selected = match &policy.default_step_agent {
             StepAgent::Session => t
                 .setting("agents.workflow.defaultStepAgent.session")
@@ -450,7 +437,7 @@ pub(in crate::settings) fn render(
             .into_any_element()
         });
         page = page
-            .child(this.render_workflow_defaults(&agents, choices, cx))
+            .child(this.render_workflow_defaults(&agents, choices, window, cx))
             .child(group_head(
                 t,
                 t.setting("agents.workflow.auto.group"),
@@ -462,7 +449,7 @@ pub(in crate::settings) fn render(
             .child(message(t, t.setting("agents.workflow.auto.note").into(), false).mt(px(8.)))
             .child(message(t, t.setting("agents.workflow.auto.apiKeys").into(), false).mt(px(4.)));
     } else {
-        page = page.child(this.render_workflow_defaults(&[], None, cx));
+        page = page.child(this.render_workflow_defaults(&[], None, window, cx));
     }
-    page.child(super::super::bots::render_bots_group(this, window, cx))
+    page
 }

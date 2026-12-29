@@ -24,7 +24,11 @@ import {
 import type { PreparedCreateSource } from './live-sessions-create-adapter'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 
-type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boolean }
+type Summary = ReturnType<typeof liveSummary> & {
+  handle: string
+  unread?: boolean
+  autoArchived?: true
+}
 type CacheSource = Parameters<typeof projectLiveSummaryCache>[0]
 
 interface Entry {
@@ -45,7 +49,9 @@ function projectSummary(
 ): Summary {
   const base = liveSummary(s, parentId, accountKind) as ReturnType<typeof liveSummary> & {
     unread?: boolean
+    autoArchived?: true
   }
+  if (s.archivedAt != null && s.autoArchived != null) base.autoArchived = true
   if (s.origin === 'subagent' && (typeof base.title !== 'string' || !base.title.trim())) {
     base.title = sanitizeLabel(s.description) || null
   }
@@ -184,6 +190,7 @@ export class SessionDirectory {
     private readonly publish?: (summary: Summary) => void,
     private readonly accountKindOf?: (agentId: AgentId) => AgentAccount['kind'] | null,
     private readonly refreshChildLinks?: (parentId: string) => void,
+    private readonly refreshPlanTime?: (id: string) => void,
   ) {}
 
   refreshAgentCache(agentId: AgentId): void {
@@ -329,6 +336,17 @@ export class SessionDirectory {
 
   get(key: string): Summary | undefined {
     return this.entries.get(key)?.summary
+  }
+
+  planChildren(parentId: string): Record<string, SessionSummary> {
+    const children: Record<string, SessionSummary> = Object.create(null)
+    for (const child of this.byRawParent.get(parentId) ?? []) {
+      // Use vetted directory links. An agent's proposed step ids grant no session access.
+      if (child.summary.parentId === parentId && !child.rawSummary.prepared) {
+        children[child.summary.id] = child.rawSummary
+      }
+    }
+    return children
   }
 
   rawSummary(key: string): SessionSummary | undefined {
@@ -609,8 +627,10 @@ export class SessionDirectory {
         },
         rawParentId,
       )
+      const endedAt = known.rawSummary.lastTurn?.endedAt
       known.cacheSource = cacheSourceOf(s)
       known.rawSummary = s
+      if (endedAt !== s.lastTurn?.endedAt) this.refreshPlanTime?.(s.id)
       const previous = known.summary
       known.summary = projectSummary(s, known.summary.handle, parentId, accountKind)
       if (previous.parentId !== parentId) {
@@ -681,11 +701,22 @@ export class SessionDirectory {
     this.rows.set(id, entry)
   }
 
-  checkRow(id: number, op: string): void {
+  canReadThread(key: string): boolean {
+    const entry = this.entries.get(key)
+    return !!entry && (entry.summary.archivedAt == null || userSession(entry.rawSummary))
+  }
+
+  checkRow(id: number, op: string, unarchive = false): void {
     const entry = this.rows.get(id)
     if (!entry || op === 'detach' || op === 'addproject') return
     if (op === 'create' || op === 'checkagent') throw new PreviewError('invalid_session_id')
-    if (!this.has(entry.summary.id)) throw new PreviewError('session_closed')
+    if (!this.has(entry.summary.id)) {
+      const reading = op === 'open' || op === 'page'
+      const replying = unarchive && (op === 'prompt' || op === 'queue')
+      if ((!reading && !replying) || !this.canReadThread(entry.summary.id)) {
+        throw new PreviewError('session_closed')
+      }
+    }
     if (entry.archiving && op !== 'cancel') throw new PreviewError('session_busy')
   }
 
@@ -708,7 +739,7 @@ export class SessionDirectory {
     }
     if (entry.archiving) throw new PreviewError('session_busy')
     if (id !== 0 || action !== 'delete') this.bind(id, entry.summary.id)
-    entry.archiving = action === 'archive' || action === 'delete'
+    entry.archiving = action === 'archive' || action === 'delete' || action === 'restore'
     return entry
   }
 }
@@ -1378,7 +1409,51 @@ export class SessionsService {
     return { action: 'fork', session }
   }
 
-  private async change(id: number, entry: Entry, req: Change) {
+  // A composer owns a pending send on its bound row. An inbox reply is authorized by
+  // its originating message instead and must never bind the currently focused row.
+  async restoreForSend(
+    id: number | null,
+    sessionId: string,
+    current: () => boolean,
+  ): Promise<void> {
+    const directory = this.ctx.sessionDirectory
+    if (id === null && !directory.get(sessionId)) {
+      // The active catalog omits archived sessions, including those behind auto summaries.
+      if (!current() || !parseEntryId(sessionId)) throw new PreviewError('invalid_session_id')
+      const { summary } = await this.ctx.port.request('sessions.summary', { sessionId })
+      if (!current() || directory.get(sessionId)) throw new PreviewError('session_closed')
+      if (
+        !summary ||
+        summary.id !== sessionId ||
+        summary.archivedAt == null ||
+        !userSession(summary)
+      )
+        throw new PreviewError('operation_restricted')
+      validateRecord(summary)
+      directory.track(summary, 'link')
+    }
+    const handle = directory.handleOf(sessionId)
+    const entry = handle ? directory.entryByHandle(handle) : undefined
+    if (!handle || !entry || !userSession(entry.rawSummary) || entry.summary.archivedAt == null)
+      throw new PreviewError('operation_restricted')
+    const row = entry.row
+    const bound = () =>
+      current() &&
+      (id === null ? entry.row === row : directory.rowKey(id) === sessionId) &&
+      directory.entryByHandle(handle) === entry
+    if (!bound()) throw new PreviewError('session_closed')
+    if (entry.archiving) throw new PreviewError('session_busy')
+    if (id === null && row !== undefined) await directory.manage(row, handle, 'restore')
+    else entry.archiving = true
+    try {
+      await this.change(id ?? row ?? 0, entry, { action: 'restore', handle }, bound)
+      if (!bound() || entry.summary.archivedAt != null) throw new PreviewError('session_closed')
+    } finally {
+      entry.archiving = false
+    }
+  }
+
+  private async change(id: number, entry: Entry, req: Change, restoringSend?: () => boolean) {
     if (req.action === 'delete') return this.deleteSession(entry, req.removeWorktree)
     const before = await this.read(entry)
     if ((before.archivedAt != null) !== (req.action === 'restore'))
@@ -1427,6 +1502,9 @@ export class SessionsService {
         await this.archive(entry, req.subSessions ?? false)
         break
       case 'restore':
+        if (restoringSend && (!restoringSend() || entry.summary.archivedAt == null)) {
+          throw new PreviewError('session_closed')
+        }
         await this.ctx.port.request('sessions.unarchive', { sessionId })
         break
     }
@@ -1449,7 +1527,14 @@ export class SessionsService {
           (req.unread ? after.attention === 'none' : after.attention === 'unread')))
     )
       throw new PreviewError('conflict')
-    const session = this.ctx.sessionDirectory.track(after)
+    // A legacy send has no separate restore reply frame. Publish the verified summary if
+    // the old host did not push it before acknowledging sessions.unarchive.
+    if (restoringSend && entry.summary.archivedAt != null) {
+      if (!this.ctx.sessionDirectory.receiveSummary(after)) throw new PreviewError('conflict')
+    } else {
+      this.ctx.sessionDirectory.track(after)
+    }
+    const session = entry.summary
     if (req.action !== 'restore') return { action: req.action, session }
     if (session.scratch) return { action: req.action, session, projectFailed: false }
     // The session is already restored even if refreshing its project fails.
@@ -1478,7 +1563,8 @@ export class SessionsService {
       const directory = this.ctx.sessionDirectory
       const before = directory.get(sessionId)
       const { summary } = await this.ctx.port.request('sessions.summary', { sessionId })
-      if (!summary || summary.archivedAt != null) throw new PreviewError('not_found')
+      if (!summary || (summary.archivedAt != null && !userSession(summary)))
+        throw new PreviewError('not_found')
       if (summary.id !== sessionId || !linkableSession(summary))
         throw new PreviewError('invalid_session_id')
       validateRecord(summary)

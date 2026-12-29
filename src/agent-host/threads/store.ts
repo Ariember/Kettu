@@ -46,6 +46,7 @@ import type {
   ThreadReply,
   ThreadRequest,
   ThreadWorkerData,
+  ThreadWorkerStorageOptions,
 } from './protocol'
 
 /** What the store needs of a worker, so tests can run the service in their own thread. */
@@ -102,6 +103,8 @@ export interface ThreadStoreOptions {
   closeTimeoutMs?: number
   /** Defer initial search index reconcile until `setSearchExcludedSessions` provides exclusions. */
   deferSearchIndex?: boolean
+  /** Optional storage format settings (default keeps legacy writes for upgrade compatibility). */
+  storage?: ThreadWorkerStorageOptions
 }
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -213,6 +216,8 @@ interface Slot {
   ready: Promise<ThreadDbStatus>
   /** Replaced or stopped by the store, so its exit is no failure. */
   retired: boolean
+  /** Whether a reader slot currently has its search index handle suspended. */
+  searchSuspended: boolean
 }
 
 /**
@@ -231,6 +236,8 @@ export class ThreadStore {
   private readonly readerNormalQueue: QueuedRead[] = []
   /** Active `rebuildSearchIndex` calls; while > 0, queued search-DB reads wait until rebuild finishes. */
   private searchRebuildDepth = 0
+  /** Whether the writer requested the reader to keep its search index handle closed during rebuild. */
+  private searchReaderSuspended = false
   /** Remembered search exclusion set so writer restarts preserve archived bot_work exclusions. */
   private searchExcluded: Set<string> | null = null
   /** Counts the reader's starts, so only the latest becomes the reader. */
@@ -257,21 +264,36 @@ export class ThreadStore {
     const ready = new Promise<ThreadDbStatus>((resolve) => {
       settleReady = resolve
     })
-    const { file, contentDir, deferSearchIndex } = this.options
+    const { file, contentDir, deferSearchIndex, storage } = this.options
     const worker = this.options.createWorker(
       kind === 'writer'
         ? {
             file,
             contentDir: contentDir ?? null,
+            ...(storage ? { storage } : {}),
+            coordinateSearchReader: true,
             ...(this.searchExcluded !== null
               ? { excludedSearchSessions: [...this.searchExcluded] }
               : deferSearchIndex
                 ? { deferSearchIndex: true }
                 : {}),
           }
-        : { file, contentDir: null, reader: true },
+        : {
+            file,
+            contentDir: null,
+            reader: true,
+            ...(storage ? { storage } : {}),
+            ...(this.searchReaderSuspended ? { suspendSearchReader: true } : {}),
+          },
     )
-    const slot: Slot = { kind, worker, pending: new Map(), ready, retired: false }
+    const slot: Slot = {
+      kind,
+      worker,
+      pending: new Map(),
+      ready,
+      retired: false,
+      searchSuspended: kind === 'reader' && this.searchReaderSuspended,
+    }
     worker.onMessage((reply) => {
       switch (reply.type) {
         case 'ready':
@@ -280,6 +302,9 @@ export class ThreadStore {
         case 'recovered':
           // The reader still has the damaged file open.
           this.restartReader()
+          break
+        case 'searchReader':
+          void this.handleSearchReaderControl(slot, reply.action, reply.token)
           break
         case 'log':
           this.options.log(reply.level, `Thread database: ${reply.message}`)
@@ -330,8 +355,48 @@ export class ThreadStore {
       this.retire(slot)
       return
     }
+    while (slot.searchSuspended !== this.searchReaderSuspended) {
+      const suspending = this.searchReaderSuspended
+      await this.send<null>(
+        slot,
+        suspending ? { op: 'closeSearchReader', suspend: true } : { op: 'resumeSearchReader' },
+      ).catch(() => undefined)
+      if (this.closing || this.stopped || slot.retired || start !== this.readerStarts) {
+        this.retire(slot)
+        return
+      }
+      slot.searchSuspended = suspending
+    }
     this.reader = slot
     this.drainReaderQueue()
+  }
+
+  private async handleSearchReaderControl(
+    writer: Slot,
+    action: 'suspend' | 'resume',
+    token: number,
+  ): Promise<void> {
+    if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
+    const suspending = action === 'suspend'
+    this.searchReaderSuspended = suspending
+    const reader = this.reader
+    if (reader && !reader.retired) {
+      if (suspending) {
+        await this.sendReader<null>({ op: 'closeSearchReader', suspend: true })
+          .then(() => {
+            if (this.searchReaderSuspended) reader.searchSuspended = true
+          })
+          .catch(() => undefined)
+      } else {
+        await this.sendReader<null>({ op: 'resumeSearchReader' })
+          .then(() => {
+            if (!this.searchReaderSuspended) reader.searchSuspended = false
+          })
+          .catch(() => undefined)
+      }
+    }
+    if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
+    writer.worker.postMessage({ id: 0, op: 'searchReaderAck', token })
   }
 
   private restartReader(): void {
@@ -368,6 +433,15 @@ export class ThreadStore {
     this.restarts[slot.kind] = [...recent, now]
     this.options.log('warn', `Starting the thread ${slot.kind} again`)
     if (slot.kind === 'writer') {
+      this.searchReaderSuspended = false
+      if (this.reader?.searchSuspended) {
+        const reader = this.reader
+        void this.sendReader<null>({ op: 'resumeSearchReader' })
+          .then(() => {
+            if (!this.searchReaderSuspended) reader.searchSuspended = false
+          })
+          .catch(() => undefined)
+      }
       this.writer = this.spawn('writer')
       if (!this.reader) void this.startReader()
     } else {
@@ -430,7 +504,11 @@ export class ThreadStore {
       return this.send<T>(reader, request)
     }
     const queue =
-      request.op === 'page' || request.op === 'pageWindow' || request.op === 'tail'
+      request.op === 'page' ||
+      request.op === 'pageWindow' ||
+      request.op === 'tail' ||
+      request.op === 'closeSearchReader' ||
+      request.op === 'resumeSearchReader'
         ? this.readerHighQueue
         : this.readerNormalQueue
     return new Promise<T>((resolve, reject) => {
@@ -877,6 +955,20 @@ export class ThreadStore {
       this.searchRebuildDepth--
       if (this.searchRebuildDepth === 0) this.drainReaderQueue()
     }
+  }
+
+  /** Releases unused SQLite page caches on open writer and reader workers while idle. */
+  async shrinkMemory(): Promise<void> {
+    if (this.stopped || this.closing) return
+    const tasks: Promise<unknown>[] = []
+    if (!this.writer.retired) {
+      tasks.push(this.send<null>(this.writer, { op: 'shrinkMemory' }).catch(() => undefined))
+    }
+    const reader = this.reader
+    if (reader && !reader.retired) {
+      tasks.push(this.send<null>(reader, { op: 'shrinkMemory' }).catch(() => undefined))
+    }
+    if (tasks.length > 0) await Promise.all(tasks)
   }
 
   /** Waits for the requests in flight, folds the WAL into the file and stops the workers. */

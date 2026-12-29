@@ -408,7 +408,13 @@ impl Workbench {
                 .map(|s| s.draft.clone())
                 .unwrap_or_default()
         };
-        let subject = draft_subject(&draft);
+        let mut subject = draft_subject(&draft);
+        if let Some(session) = self.sessions.get(index)
+            && session.is_draft()
+            && !session.project.is_empty()
+        {
+            subject["projectPath"] = Value::String(session.project.clone());
+        }
         self.invoke_plugin_slot(entry, subject, window, cx);
         cx.notify();
     }

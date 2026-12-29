@@ -6,6 +6,8 @@ import type { AgentId } from '@shared/thread'
 import type { Env } from './find-command'
 import { HostNetwork, type HostNetworkDeps } from './network'
 import {
+  isMacScutilPacProxy,
+  isWindowsPacProxy,
   matchesNoProxy,
   parseWindowsRegQueryOutput,
   proxyBypassOf,
@@ -286,4 +288,215 @@ it.each([
   ['a*b.test', null],
 ])('writes the exception %s as %s', (entry, written) => {
   expect(noProxyEntry(entry)).toBe(written)
+})
+
+describe('macOS system PAC proxy handling (#11272)', () => {
+  it('distinguishes macOS PAC/WPAD system proxies from static manual proxies in scutil output', () => {
+    const pacOnly = `<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+  }
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://pac.corp.test/proxy.pac
+}`
+    const wpadOnly = `<dictionary> {
+  ProxyAutoDiscoveryEnable : 1
+  HTTPEnable : 0
+  HTTPSEnable : 0
+}`
+    const manualWithIdleWpad = `<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 7890
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7890
+  ProxyAutoConfigEnable : 0
+  ProxyAutoDiscoveryEnable : 1
+}`
+    const manualOnly = `<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 7890
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7890
+  ProxyAutoConfigEnable : 0
+}`
+    expect(isMacScutilPacProxy(pacOnly)).toBe(true)
+    expect(isMacScutilPacProxy(wpadOnly)).toBe(true)
+    expect(isMacScutilPacProxy(manualWithIdleWpad)).toBe(false)
+    expect(isMacScutilPacProxy(manualOnly)).toBe(false)
+    expect(isMacScutilPacProxy(null)).toBe(false)
+  })
+
+  it('does not flatten macOS system PAC into static agent proxy env vars while preserving explicit manual proxies and per-URL host routing', async () => {
+    const pacResolver: SystemProxyResolver = async (url) =>
+      url.includes('googleapis.com') ? 'DIRECT' : 'PROXY corp-pac.test:8080; DIRECT'
+    const env = new EnvironmentService({
+      platform: 'darwin',
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: {},
+      resolve: async () => ({
+        env: {},
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
+    })
+    const net = new HostNetwork({
+      env,
+      platform: 'darwin',
+      resolveSystemProxy: pacResolver,
+      systemIsPac: async () => true,
+    })
+    await env.ready()
+
+    // Agent CLIs (such as Antigravity) receive no flattened global proxy env vars under macOS PAC.
+    expect(proxies(env.agentEnv())).toEqual({})
+    expect(proxies(env.agentEnv('antigravity'))).toEqual({})
+    expect(proxies(env.toolEnv('antigravity'))).toEqual({})
+
+    // HostNetwork's own per-URL proxy resolution still obeys PAC per domain.
+    expect(await net.proxyFor(new URL('https://api.anthropic.com/'))).toEqual({
+      url: 'http://corp-pac.test:8080',
+      source: 'system',
+    })
+    expect(await net.proxyFor(new URL('https://cloudcode-pa.googleapis.com/'))).toEqual({
+      url: null,
+      source: 'direct',
+    })
+
+    // Explicit global custom proxy and per-agent custom proxy remain intact under macOS PAC.
+    env.setProxy({ mode: 'custom', url: 'http://manual.test:7890', noProxy: 'corp.local' })
+    expect(env.agentEnv('antigravity')).toMatchObject({
+      HTTP_PROXY: 'http://manual.test:7890',
+      HTTPS_PROXY: 'http://manual.test:7890',
+      NO_PROXY: 'corp.local,localhost,127.0.0.1,::1',
+    })
+    env.setProxy({ mode: 'environment' })
+    env.setAgentProxies({
+      antigravity: { mode: 'custom', url: 'http://agy-own.test:7891', noProxy: '' },
+    })
+    expect(env.agentEnv('antigravity')).toMatchObject({
+      HTTP_PROXY: 'http://agy-own.test:7891',
+      HTTPS_PROXY: 'http://agy-own.test:7891',
+    })
+    expect(proxies(env.agentEnv('codex'))).toEqual({})
+  })
+
+  it('refuses to flatten split-horizon macOS PAC probes even without scutil metadata, while keeping static manual macOS proxies with exceptions', async () => {
+    const splitDirect = new SystemProxyEnv({
+      platform: 'darwin',
+      resolve: async (url) => (url.includes('github.com') ? 'DIRECT' : 'PROXY corp-pac.test:8080'),
+      env: () => ({}),
+      now: () => 0,
+    })
+    await splitDirect.refresh()
+    expect(proxies(splitDirect.apply({}, { socks: true }))).toEqual({})
+
+    const multiProxy = new SystemProxyEnv({
+      platform: 'darwin',
+      resolve: async (url) =>
+        url.includes('github.com') ? 'PROXY alt.test:8081' : 'PROXY corp-pac.test:8080',
+      env: () => ({}),
+      now: () => 0,
+    })
+    await multiProxy.refresh()
+    expect(proxies(multiProxy.apply({}, { socks: true }))).toEqual({})
+
+    // Static manual macOS system proxy where github.com is listed in ExceptionsList still applies.
+    const manualWithException = new SystemProxyEnv({
+      platform: 'darwin',
+      resolve: async (url) => (url.includes('github.com') ? 'DIRECT' : 'PROXY 127.0.0.1:7890'),
+      bypass: async () => ['github.com', '*.local'],
+      isPac: async () => false,
+      env: () => ({}),
+      now: () => 0,
+    })
+    await manualWithException.refresh()
+    const applied = manualWithException.apply({}, { socks: true })
+    expect(applied.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
+    expect(applied.NO_PROXY!.split(',')).toEqual(expect.arrayContaining(['github.com', '.local']))
+  })
+})
+
+describe('Windows system PAC/WPAD proxy handling and forced refresh (#13473)', () => {
+  it('distinguishes Windows PAC/WPAD settings from static manual proxy settings in registry output', () => {
+    const openVpnPac = `
+      ProxyEnable    REG_DWORD    0x0
+      AutoConfigURL    REG_SZ    http://10.8.0.1:8080/proxy.pac
+    `
+    const wpadOnly = `
+      ProxyEnable    REG_DWORD    0x0
+      AutoDetect    REG_DWORD    0x1
+    `
+    const manualWithIdleWpad = `
+      ProxyEnable    REG_DWORD    0x1
+      ProxyServer    REG_SZ    127.0.0.1:7890
+      AutoDetect    REG_DWORD    0x1
+    `
+    const manualOnly = `
+      ProxyEnable    REG_DWORD    0x1
+      ProxyServer    REG_SZ    127.0.0.1:7890
+    `
+    expect(isWindowsPacProxy(parseWindowsRegQueryOutput(openVpnPac))).toBe(true)
+    expect(isWindowsPacProxy(parseWindowsRegQueryOutput(wpadOnly))).toBe(true)
+    expect(isWindowsPacProxy(parseWindowsRegQueryOutput(manualWithIdleWpad))).toBe(false)
+    expect(isWindowsPacProxy(parseWindowsRegQueryOutput(manualOnly))).toBe(false)
+    expect(isWindowsPacProxy(null)).toBe(false)
+  })
+
+  it('refuses to flatten Windows OpenVPN PAC or split-horizon proxies into child CLI env vars while keeping manual proxies and forced refresh', async () => {
+    let pacActive = true
+    let resolvedProxy = 'PROXY vpn-pac.corp:8080; DIRECT'
+    const env = new EnvironmentService({
+      platform: 'win32',
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: {},
+      resolve: async () => ({
+        env: {},
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
+    })
+    new HostNetwork({
+      env,
+      platform: 'win32',
+      resolveSystemProxy: async () => resolvedProxy,
+      systemIsPac: async () => pacActive,
+    })
+    await env.ready()
+    // Under Windows OpenVPN PAC, Codex must not receive flattened static HTTP_PROXY/HTTPS_PROXY.
+    expect(proxies(env.agentEnv('codex'))).toEqual({})
+
+    // Split-horizon probes on Windows are also refused even without registry PAC metadata.
+    const splitWin = new SystemProxyEnv({
+      platform: 'win32',
+      resolve: async (url) => (url.includes('chatgpt.com') ? 'DIRECT' : 'PROXY vpn.corp:8080'),
+      env: () => ({}),
+      now: () => 0,
+    })
+    await splitWin.refresh()
+    expect(proxies(splitWin.apply({}, { socks: true }))).toEqual({})
+
+    // Switching from PAC to a static manual proxy (or disconnecting) is picked up immediately by force refresh.
+    pacActive = false
+    resolvedProxy = 'PROXY 127.0.0.1:7890'
+    expect(await env.refreshSystemProxy({ force: true })).toBe(true)
+    expect(env.agentEnv('codex')).toMatchObject({
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+    })
+
+    // Disconnecting proxy clears env vars on next force refresh.
+    resolvedProxy = 'DIRECT'
+    expect(await env.refreshSystemProxy({ force: true })).toBe(true)
+    expect(proxies(env.agentEnv('codex'))).toEqual({})
+  })
 })

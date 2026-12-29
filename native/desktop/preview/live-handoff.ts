@@ -630,7 +630,7 @@ function projectDelegateTargets(agents: readonly DelegateTargetAgent[]): WireDel
       typeof agent.inheritedMode.name === 'string'
         ? {
             name: sanitizeDisplay(agent.inheritedMode.name, MAX_NAME_CHARS),
-            fullAccess: isFullAccessMode(agent.inheritedMode.id),
+            fullAccess: isFullAccessMode(agent.inheritedMode.id, agent.id),
           }
         : null
     projected.push({

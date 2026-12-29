@@ -227,6 +227,36 @@ impl State {
 }
 
 impl Workbench {
+    pub(crate) fn plugin_notice_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.live_market
+            .slots
+            .entries
+            .iter()
+            .filter(|e| e.slot == "notice.kind")
+    }
+
+    pub(crate) fn plugin_notice_pending(&self) -> bool {
+        self.live_market.slots.pending.is_some()
+    }
+
+    pub(crate) fn show_plugin_notice_kind(
+        &mut self,
+        key: &str,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.services_ready()
+            && !self.is_remote_workspace()
+            && self.live_settings.plugin_notice_support
+            && self
+                .plugin_notice_entries()
+                .any(|e| e.key == key && e.shown != shown)
+        {
+            self.request_slots(json!({"action":"slots.show","key":key,"shown":shown}), cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn plugin_slots<'a>(&'a self, slot: &'a str) -> impl Iterator<Item = &'a Entry> {
         self.live_market.slots.visible(slot)
     }

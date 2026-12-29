@@ -29,6 +29,7 @@ import {
   type SlideElement,
 } from '@shared/artifact-slides'
 import { markSources, sourceMark } from '@shared/artifact-source'
+import { diagramRefUrl, parseDiagramRef, type DiagramRef } from '@shared/diagram-embed'
 import { dirOf, inlineHtml, toDataUrl } from '@shared/inline-html'
 import { safeInlineJson } from '@shared/sandbox-html-inject'
 import { framePalettes } from './live-theme-colors'
@@ -78,6 +79,7 @@ export interface BuildArtifactFrameInput {
   files: ReadonlySet<string>
   readText: (filePath: string) => Promise<string | null>
   readDataUrl: (filePath: string) => Promise<string | null>
+  readDiagram?: (ref: DiagramRef) => Promise<string | null>
   /** True when the artifact declares capabilities that require strict offline CSP. */
   strict: boolean
   canEdit: boolean
@@ -222,10 +224,12 @@ async function renderDocumentHtml(
   theme: ArtifactFrameThemeMode,
   files: ReadonlySet<string>,
   readDataUrl: (filePath: string) => Promise<string | null>,
+  readDiagram?: (ref: DiagramRef) => Promise<string | null>,
 ): Promise<string> {
   // Count both characters of CRLF. Host anchors use offsets into the untouched Markdown.
   const lines = markdown.replace(/\r(?!\n)/g, '\n').split('\n')
   const parts: string[] = []
+  let imageChars = 0
   let offset = 0
   let i = 0
 
@@ -238,9 +242,16 @@ async function renderDocumentHtml(
       out += formatInlineSpans(raw.slice(cursor, m.index))
       const alt = escapeHtml(m[1] ?? '')
       const rawPath = (m[2] ?? '').replace(/^\.\//, '').split(/[?#]/)[0] ?? ''
-      const dataUrl = files.has(rawPath) ? await readDataUrl(rawPath) : null
+      const ref = parseDiagramRef(m[2] ?? '')
+      const dataUrl = ref
+        ? await readDiagram?.(ref)
+        : files.has(rawPath)
+          ? await readDataUrl(rawPath)
+          : null
+      imageChars += dataUrl?.length ?? 0
+      if (imageChars > ARTIFACT_FRAME_WINDOW_MAX_BYTES) throw new PreviewError('text_too_long')
       if (dataUrl) {
-        out += `<img class="kd-img" src="${dataUrl}" alt="${alt}" />`
+        out += `<img class="kd-img" src="${escapeHtml(dataUrl)}" alt="${alt}" />`
       } else {
         out += `<span class="kd-img-missing">[${alt || escapeHtml(rawPath)}]</span>`
       }
@@ -420,6 +431,7 @@ async function renderSlidesHtml(
   locale: ArtifactFrameLocale,
   files: ReadonlySet<string>,
   readDataUrl: (filePath: string) => Promise<string | null>,
+  readDiagram?: (ref: DiagramRef) => Promise<string | null>,
 ): Promise<string> {
   const parsed = parseDeck(rawJson)
   if ('problems' in parsed) throw new PreviewError('invalid_entry')
@@ -433,7 +445,11 @@ async function renderSlidesHtml(
   const imageUrls = new Map<string, string | null>()
   let imageChars = 0
   const image = async (path: string, alt: string) => {
-    if (files.has(path) && !imageUrls.has(path)) imageUrls.set(path, await readDataUrl(path))
+    if (!imageUrls.has(path)) {
+      const ref = parseDiagramRef(path)
+      if (ref && readDiagram) imageUrls.set(path, await readDiagram(ref))
+      else if (files.has(path)) imageUrls.set(path, await readDataUrl(path))
+    }
     const url = imageUrls.get(path)
     // Repeated images are read once, but each placement consumes space in the final HTML.
     imageChars += url?.length ?? 0
@@ -465,6 +481,8 @@ async function renderSlidesHtml(
     let html: string
     if (el.type === 'image') {
       html = await image(el.image, el.alt ?? '')
+    } else if (el.type === 'diagram') {
+      html = await image(diagramRefUrl({ id: el.diagram, page: el.page }), el.alt ?? '')
     } else if (el.type === 'table') {
       style += `font-size:${units(el.size ?? ELEMENT_TABLE_SIZE)}`
       html = table(el.rows)
@@ -519,7 +537,12 @@ async function renderSlidesHtml(
       parts.push(part('stats', `<div class="ks-columns">${cells.join(' ')}</div>`))
     }
     if ('image' in s && s.image) parts.push(part('image', await image(s.image, s.alt ?? '')))
-    if (s.layout === 'image' && s.caption)
+    if ('diagram' in s && s.diagram) {
+      parts.push(
+        part('diagram', await image(diagramRefUrl({ id: s.diagram, page: s.page }), s.alt ?? '')),
+      )
+    }
+    if ((s.layout === 'image' || s.layout === 'diagram') && s.caption)
       parts.push(part('caption', `<div class="ks-sub">${escapeHtml(s.caption)}</div>`))
     for (const el of s.elements ?? []) parts.push(await renderElement(el))
     slideCards.push(
@@ -1138,6 +1161,7 @@ export async function buildArtifactFrameWindow(
       input.theme,
       input.files,
       input.readDataUrl,
+      input.readDiagram,
     )
   } else if (input.kind === 'slides') {
     innerRawHtml = await renderSlidesHtml(
@@ -1147,6 +1171,7 @@ export async function buildArtifactFrameWindow(
       input.locale,
       input.files,
       input.readDataUrl,
+      input.readDiagram,
     )
   } else {
     innerRawHtml = renderSheetHtml(input.sourceText, input.title, input.theme, input.locale)
@@ -1879,6 +1904,7 @@ export interface BuildArtifactCaptureInput {
   files: ReadonlySet<string>
   readText: (filePath: string) => Promise<string | null>
   readDataUrl: (filePath: string) => Promise<string | null>
+  readDiagram?: (ref: DiagramRef) => Promise<string | null>
   theme: ArtifactFrameThemeMode
   locale: ArtifactFrameLocale
 }
@@ -1919,6 +1945,7 @@ export async function buildArtifactCaptureDocument(
       input.theme,
       input.files,
       input.readDataUrl,
+      input.readDiagram,
     )
   } else if (input.kind === 'slides') {
     rawHtml = await renderSlidesHtml(
@@ -1928,6 +1955,7 @@ export async function buildArtifactCaptureDocument(
       input.locale,
       input.files,
       input.readDataUrl,
+      input.readDiagram,
     )
   } else {
     rawHtml = renderSheetHtml(input.sourceText, input.title, input.theme, input.locale)

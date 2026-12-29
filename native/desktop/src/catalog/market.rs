@@ -331,7 +331,8 @@ impl Workbench {
             .aria_label(label)
             .flex_none()
             .h(px(28. * t.ui_scale()))
-            .px(px(if compact { 7. } else { 9. }))
+            .pl(px(if compact { 7. } else { 8. }))
+            .pr(px(if compact { 7. } else { 10. }))
             .gap(px(5.))
             .justify_center()
             .rounded(px(8.))
@@ -1636,8 +1637,22 @@ mod tests {
     #[test]
     fn market_navigation_and_column_use_the_available_sheet_width() {
         use rail::RailMode;
-        assert_eq!(RailMode::for_width(861.), RailMode::Wide);
-        assert_eq!(RailMode::for_width(860.), RailMode::Compact);
+        for (zh, threshold) in [(false, 940.), (true, 900.)] {
+            assert_eq!(RailMode::for_width(threshold + 1., zh), RailMode::Wide);
+            assert_eq!(RailMode::for_width(threshold, zh), RailMode::Compact);
+        }
+        assert!(RailNavTarget::Discover.icon_only(740., false));
+        assert!(!RailNavTarget::Discover.icon_only(740., true));
+        assert!(RailNavTarget::Installed.icon_only(1080., false));
+        assert!(!RailNavTarget::Installed.icon_only(1081., false));
+        assert!(RailNavTarget::Publish.icon_only(620., true));
+        assert!(!RailNavTarget::Publish.icon_only(621., true));
+        assert!(!RailNavTarget::Mcp.icon_only(360., false));
+        assert!(!RailNavTarget::Discover.is_selected(
+            MarketSpace::Discover,
+            MarketKindFilter::All,
+            true
+        ));
         let wide = MarketLayout::new(1400., 13.);
         assert_eq!(wide.pane, 1400.);
         assert_eq!(wide.width(false), 880.);

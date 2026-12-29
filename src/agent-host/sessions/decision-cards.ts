@@ -1,3 +1,4 @@
+import { sameAgentInboxSender, type AgentInboxSender } from '@shared/agent-inbox'
 import { ALREADY_ANSWERED } from '@shared/agent-host'
 import {
   buildDecisionFallbackMarkdown,
@@ -34,10 +35,10 @@ import {
   type UserContent,
 } from '@shared/thread'
 import { agentEntryBefore } from '../artifacts/entries'
-import { shouldSuppressBotWorkAttention } from '../attention'
 import {
+  autoInboxPolicy,
   buildAutoTurnFailure,
-  isUnattendedInboxSession,
+  senderOfSessionRecord,
   type InboxSessionMeta,
 } from '../inbox/auto-report'
 import { HostError, invalidParams, notFound } from '../errors'
@@ -63,6 +64,13 @@ export interface DecisionCardsHost {
   readonly timings: SessionTimings
   readonly now: () => number
   recordOf(sessionId: string): SessionRecord
+  isArchived(record: SessionRecord): boolean
+  sendWithOptionalUnarchive<T>(
+    sessionId: string,
+    unarchive: boolean | undefined,
+    deliver: () => Promise<T>,
+    options?: { skipAgentEnabledCheck?: boolean },
+  ): Promise<T>
   title(sessionId: string): string | null | undefined
   syncRecordWaitingDecision(record: SessionRecord): void
   syncSessionBusy(sessionId: string, now?: number): void
@@ -258,8 +266,32 @@ export class DecisionCards {
       harness: harnessOf(record.agentId),
       ...(record.bot?.botId ? { botId: record.bot.botId } : {}),
       ...(record.routine?.routineId ? { routineId: record.routine.routineId } : {}),
+      sender: senderOfSessionRecord(record),
       taskTitle,
       ...(turnId !== undefined ? { turnId } : {}),
+    }
+  }
+
+  /** Records that the active turn explicitly posted a `failed` Inbox message via `post_inbox`. */
+  noteTurnPostedFailedInbox(sessionId: string): void {
+    const live = this.host.live.get(sessionId)
+    if (live?.turn && !live.turn.ended) {
+      live.turn.postedFailedInbox = true
+    }
+  }
+
+  /** Resolves the canonical Inbox sender for `sessionId`, or null when the session does not exist. */
+  senderOf(sessionId: string): AgentInboxSender | null {
+    const record = this.host.live.get(sessionId)?.record ?? this.host.records.get(sessionId)
+    return record ? senderOfSessionRecord(record) : null
+  }
+
+  /** Broadcasts updated summaries for every session belonging to `sender` (e.g. on mute toggle). */
+  touchSenderSessions(sender: AgentInboxSender): void {
+    for (const record of this.host.records.values()) {
+      if (sameAgentInboxSender(senderOfSessionRecord(record), sender)) {
+        this.host.touch(record.id)
+      }
     }
   }
 
@@ -275,7 +307,8 @@ export class DecisionCards {
 
   /**
    * Injects a Kettu follow-up turn into `sessionId` for an answered inbox item (queued if a turn
-   * is currently running). Returns false without throwing if the session is gone or archived.
+   * is currently running). When `options.unarchive` is true and the session is archived, atomically
+   * restores the session first and rolls back on failure.
    */
   async deliverInboxAnswer(
     sessionId: string,
@@ -283,21 +316,26 @@ export class DecisionCards {
     event: FromKettuEvent,
     portId?: string,
     device?: FromDevice,
+    options?: { unarchive?: boolean },
   ): Promise<boolean> {
     const record = this.host.records.get(sessionId)
-    if (!record || record.archivedAt !== undefined || record.origin === 'subagent') return false
+    if (!record || record.origin === 'subagent') return false
+    const isArchived = record.archivedAt !== undefined || this.host.isArchived(record)
+    if (isArchived && options?.unarchive !== true) return false
+    const send = () =>
+      this.host.queue(sessionId, [{ type: 'text', text: prompt }], portId, device, undefined, {
+        kettu: true,
+        from: { sessionId: '', title: '', report: false, event },
+      })
+    if (isArchived && options?.unarchive === true) {
+      await this.host.sendWithOptionalUnarchive(sessionId, true, send)
+      return true
+    }
+    // A reply is the user's own, so it calls off an archive due at the end of the running turn.
+    const turn = this.host.live.get(sessionId)?.turn
+    if (turn && !turn.ended) turn.userInterrupted = true
     try {
-      await this.host.queue(
-        sessionId,
-        [{ type: 'text', text: prompt }],
-        portId,
-        device,
-        undefined,
-        {
-          kettu: true,
-          from: { sessionId: '', title: '', report: false, event },
-        },
-      )
+      await send()
       return true
     } catch (error) {
       this.host.deps.diagnostics.log(
@@ -311,12 +349,61 @@ export class DecisionCards {
   maybeEmitAutoTurnEndInbox(live: Live, turn: Turn, stopReason: StopReason): void {
     const inbox = this.host.deps.agentInbox
     if (!inbox) return
-    if (stopReason !== 'end_turn') return
+    if (stopReason !== 'end_turn' || turn.cancelRequested) return
     if (turn.autoCompact !== undefined) return
-    if (live.closing || live.removing || live.record.archivedAt !== undefined) return
-    if (live.record.origin === 'subagent' || live.record.startedBy !== undefined) return
-    // Normal turn completions no longer auto-post `report` cards into Overview; clear any
-    // lingering auto-generated `failed` item once the session recovers with a clean turn.
+    if (
+      live.closing ||
+      live.removing ||
+      live.prepared !== null ||
+      live.record.archivedAt !== undefined
+    ) {
+      return
+    }
+    if (
+      live.record.origin === 'subagent' ||
+      live.record.startedBy !== undefined ||
+      live.record.remoteStartedBy !== undefined ||
+      live.record.side != null
+    ) {
+      return
+    }
+    // A turn that posted a `failed` item itself did not succeed; never auto-close that failure.
+    if (turn.postedFailedInbox === true || inbox.hasTurnItem(live.id, turn.turnId, ['failed'])) {
+      return
+    }
+    if (turn.byAgent && !turn.hadOutput) return
+
+    const policy = autoInboxPolicy({
+      origin: live.record.origin,
+      startedBy: live.record.startedBy ?? null,
+      remoteStartedBy: live.record.remoteStartedBy,
+      side: live.record.side,
+      prepared: live.prepared !== null,
+      routine: live.record.routine ?? null,
+      task: live.record.task ?? null,
+      bot: live.record.bot ?? null,
+    })
+    const routineId = live.record.routine?.routineId
+    const botId =
+      routineId === undefined && live.record.origin === 'bot_main'
+        ? live.record.bot?.botId
+        : undefined
+    if (policy === 'failed-only' && (routineId || botId)) {
+      inbox.resolveOpenFailuresForScope?.(
+        {
+          ...(routineId ? { routineId } : { botId }),
+          ...(live.record.projectPath ? { projectPath: live.record.projectPath } : {}),
+        },
+        {
+          excludeSessionTurn: { sessionId: live.id, turnId: turn.turnId },
+          label: 'Resolved',
+          outcome: 'Resolved by a later run',
+        },
+      )
+      return
+    }
+
+    // Clear any lingering auto-generated `failed` item on this session once it recovers cleanly.
     inbox.resolveOpenForSessions?.([live.id], {
       kinds: ['failed'],
       autoGeneratedOnly: true,
@@ -334,28 +421,42 @@ export class DecisionCards {
     const inbox = this.host.deps.agentInbox
     if (!inbox) return
     if (turn.cancelRequested) return
-    if (live.closing || live.removing || live.record.archivedAt !== undefined) return
-    if (!isUnattendedInboxSession(live.record)) return
-    const isBotWork = live.record.origin === 'bot_work' || live.record.bot?.role === 'work'
     if (
-      shouldSuppressBotWorkAttention(
-        'error',
-        isBotWork,
-        this.host.deps.settings().botWorkNotifications === true,
-      )
+      live.closing ||
+      live.removing ||
+      live.prepared !== null ||
+      live.record.archivedAt !== undefined
     ) {
       return
     }
+    const policy = autoInboxPolicy({
+      origin: live.record.origin,
+      startedBy: live.record.startedBy ?? null,
+      remoteStartedBy: live.record.remoteStartedBy,
+      side: live.record.side,
+      prepared: live.prepared !== null,
+      routine: live.record.routine ?? null,
+      task: live.record.task ?? null,
+      bot: live.record.bot ?? null,
+    })
+    if (policy === 'never') return
     if (inbox.hasTurnItem(live.id, turn.turnId, ['failed'])) return
     const meta = this.inboxSessionMeta(live.id)
     if (!meta) return
-    inbox.resolveOpenForSessions?.([live.id], {
-      kinds: ['report', 'failed'],
-      autoGeneratedOnly: true,
-      excludeTurnId: turn.turnId,
-      label: 'Superseded',
-      outcome: 'Superseded by a newer turn',
-    })
+    const mergesByScope =
+      live.record.origin === 'routine' ||
+      Boolean(live.record.routine?.routineId) ||
+      live.record.origin === 'bot_main'
+    if (!mergesByScope) {
+      inbox.resolveOpenForSessions?.([live.id], {
+        kinds: ['failed'],
+        autoGeneratedOnly: true,
+        excludeTurnId: turn.turnId,
+        label: 'Superseded',
+        outcome: 'Superseded by a newer turn',
+      })
+    }
+    const shown = this.host.showing(live.id).length > 0
     inbox.add(
       buildAutoTurnFailure({
         meta: { ...meta, turnId: turn.turnId },
@@ -364,9 +465,49 @@ export class DecisionCards {
         error: info.error,
         retryable: info.retryable,
         branch: live.record.branch,
-        unread: this.host.showing(live.id).length === 0,
+        unread: !shown,
       }),
     )
+  }
+
+  /**
+   * Resolves prior `failed` items (explicit and automatic), explicit `report` items, and any
+   * residual bot_work auto cards when the user continues or rewinds a session, leaving automatic
+   * completion `report` messages untouched. Routine runs and Bot chats keep open `failed` items
+   * across turn starts when `keepOpenFailures` is set so consecutive routine/automatic-Bot
+   * failures merge cleanly and explicit Bot `post_inbox` failures stay open until the user
+   * handles them.
+   */
+  resolveInboxOnContinuation(
+    sessionId: string,
+    options: {
+      excludeTurnId?: string
+      outcome: string
+      includeBotWork?: boolean
+      keepOpenFailures?: boolean
+    },
+  ): void {
+    const record = this.host.live.get(sessionId)?.record ?? this.host.records.get(sessionId)
+    const isRoutineOrBot =
+      record?.origin === 'routine' ||
+      Boolean(record?.routine?.routineId) ||
+      record?.origin === 'bot_main'
+    const kinds: readonly ('report' | 'failed')[] =
+      isRoutineOrBot && options.keepOpenFailures === true ? ['report'] : ['report', 'failed']
+    this.host.deps.agentInbox?.resolveOpenForSessions?.([sessionId], {
+      kinds,
+      excludeAutoReports: true,
+      excludeUnansweredItems: true,
+      ...(options.excludeTurnId !== undefined ? { excludeTurnId: options.excludeTurnId } : {}),
+      label: 'Handled in session',
+      outcome: options.outcome,
+    })
+    if (options.includeBotWork !== false) {
+      this.resolveBotWorkAutoInboxForContinuation(sessionId, {
+        label: 'Handled in session',
+        outcome: options.outcome,
+      })
+    }
   }
 
   /**

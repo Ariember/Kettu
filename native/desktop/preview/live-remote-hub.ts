@@ -499,6 +499,7 @@ interface PendingRpc {
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
   terminal: boolean
+  send: boolean
 }
 
 interface QueuedFrame {
@@ -522,7 +523,7 @@ interface RemoteHostPortHooks {
  * Single-generation PortChannel handed to HostClient.openMainPort and exposed to callers solely
  * through narrow HostRequester / RemoteTerminalPort facades. Never reused across reconnects or hosts.
  */
-class RemoteHostPort implements PortChannel, HostRequester {
+export class RemoteHostPort implements PortChannel, HostRequester {
   private listener: ((data: unknown) => void) | null = null
   private closeListener: (() => void) | null = null
   private readonly preListenerQueue: QueuedFrame[] = []
@@ -540,7 +541,7 @@ class RemoteHostPort implements PortChannel, HostRequester {
     readonly generation: number,
     private readonly maxInFlight: number,
     private readonly maxPreListenerQueue: number,
-    private readonly requestTimeoutMs: number,
+    private readonly requestTimeoutMs: number | (() => number),
     private readonly hooks: RemoteHostPortHooks,
   ) {
     // Avoid reading hooks.isActive() before openMainPort registers `port` in `this.ports`.
@@ -769,19 +770,31 @@ class RemoteHostPort implements PortChannel, HostRequester {
     } catch {
       return Promise.reject(new PreviewError('invalid_request'))
     }
+    const send =
+      method === 'sessions.create' || method === 'sessions.prompt' || method === 'sessions.queue'
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const entry = this.pending.get(id)
-        if (!entry) return
-        this.pending.delete(id)
-        this.dropPreListenerQueued(id)
-        entry.reject(new PreviewError('request_failed'))
-      }, this.requestTimeoutMs)
+      const timer = setTimeout(
+        () => {
+          const entry = this.pending.get(id)
+          if (!entry) return
+          this.pending.delete(id)
+          this.dropPreListenerQueued(id)
+          entry.reject(
+            send
+              ? new PortRequestError({ code: 'timeout', message: 'Remote send timed out.' })
+              : new PreviewError('request_failed'),
+          )
+        },
+        typeof this.requestTimeoutMs === 'function'
+          ? this.requestTimeoutMs()
+          : this.requestTimeoutMs,
+      )
       this.pending.set(id, {
         resolve,
         reject,
         timer,
         terminal,
+        send,
       })
       if (this.listener) {
         this.deliverToHost(this.listener, id, frame)
@@ -903,7 +916,14 @@ class RemoteHostPort implements PortChannel, HostRequester {
     this.pending.clear()
     for (const entry of pending) {
       clearTimeout(entry.timer)
-      entry.reject(new PreviewError('session_closed'))
+      entry.reject(
+        entry.send
+          ? new PortRequestError({
+              code: 'host_offline',
+              message: 'Remote send lost its connection.',
+            })
+          : new PreviewError('session_closed'),
+      )
     }
     const wasAllowed = this.lastAllowed
     this.lastAllowed = false

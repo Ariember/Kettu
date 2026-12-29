@@ -132,8 +132,9 @@ impl Workbench {
     }
 
     pub(crate) fn terminal_visible(&self) -> bool {
-        self.page == Page::Chat
-            && (self.pane == Some(Pane::Terminal) || self.terminal_bottom_open())
+        self.bot_terminal_open()
+            || (self.page == Page::Chat
+                && (self.pane == Some(Pane::Terminal) || self.terminal_bottom_open()))
     }
 
     pub(crate) fn bottom_terminal_has_focus(&self, window: &Window, cx: &Context<Self>) -> bool {

@@ -1161,6 +1161,7 @@ impl Workbench {
             self.shutdown.track(&connection);
         }
         let events = connection.events.clone();
+        self.stream_paint = Default::default();
         self.host = Some(Host {
             connection,
             sessions: HashMap::new(),
@@ -1209,6 +1210,7 @@ impl Workbench {
                                 .and_then(|response| this.apply_update(response.update, window, cx))
                             {
                                 closed = true;
+                                this.stream_paint = Default::default();
                                 if let Some(host) = &mut this.host {
                                     host.ready = false;
                                     host.connection.close();
@@ -1318,6 +1320,8 @@ impl Workbench {
                     _ => None,
                 };
                 let check_summary = matches!(&update, Update::Summary { .. });
+                let streaming = self.settings.power_saving
+                    && matches!(&update, Update::Summary { session } if session.is_streaming(self));
                 let is_catalog = matches!(&update, Update::Catalog { .. });
                 self.apply_live_update(update, window, cx)?;
                 if is_catalog {
@@ -1328,6 +1332,12 @@ impl Workbench {
                     Some(Some(id)) => self.seed_live_notification_session(id),
                     None if check_summary => self.check_live_summary_notifications(window, cx),
                     None => {}
+                }
+                if streaming {
+                    if window.is_visible() {
+                        self.redraw_stream(true, cx);
+                    }
+                    return Ok(());
                 }
             }
             Update::WorkingDiff { id, token, result } => {
@@ -1466,14 +1476,19 @@ impl Workbench {
                     .ok_or("Unwatched test host session")?;
                 let was_in_turn = session.running || session.waiting;
                 let finished = session.running && !running;
-                let text_only = append.is_some()
-                    && messages.is_empty()
-                    && from == session.messages.len()
-                    && running
+                let streaming = running
                     && session.running
                     && !session.waiting
                     && state.permissions.is_empty()
                     && (self.live.is_none() || was_synced)
+                    && info.as_ref().is_none_or(|i| {
+                        i.status
+                            .is_none_or(|status| status == live::Status::Running)
+                    });
+                let text_only = streaming
+                    && append.is_some()
+                    && messages.is_empty()
+                    && from == session.messages.len()
                     && info
                         .as_ref()
                         .is_none_or(|info| session.same_sidebar_info(info));
@@ -1553,12 +1568,24 @@ impl Workbench {
                 {
                     self.sync_live_sessions(cx);
                 }
+                if streaming
+                    && self.settings.power_saving
+                    && change.prepended == 0
+                    && !self.sessions[id].waiting
+                    && self.sessions[id].live.permissions == 0
+                {
+                    if window.is_visible() {
+                        self.redraw_stream(!text_only, cx);
+                    }
+                    return Ok(());
+                }
                 if text_only {
                     self.redraw_chat(cx);
                     return Ok(());
                 }
             }
         }
+        self.stream_paint.clear_pending();
         cx.notify();
         Ok(())
     }

@@ -1,10 +1,15 @@
+mod rows;
+mod view;
+
 use crate::{board::PlanProgress, session::Session};
+pub(super) use rows::{Expansion, Rows};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) struct Plan {
     pub progress: Arc<PlanProgress>,
     pub current: bool,
+    pub waiting: bool,
 }
 
 impl Plan {
@@ -15,6 +20,7 @@ impl Plan {
         (current || progress.done != progress.total).then(|| Self {
             progress: progress.clone(),
             current,
+            waiting: current && session.waiting && progress.done < progress.total,
         })
     }
 

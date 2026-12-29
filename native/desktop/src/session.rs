@@ -47,11 +47,22 @@ pub(crate) struct HostInfo {
     pub(crate) background_digest: Option<String>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PlanStepDetails {
+    pub(crate) started_at: Option<i64>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) children: Vec<String>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TaskPlan {
     pub(crate) current: bool,
     pub(crate) updated_at: Option<i64>,
+    pub(crate) stopped_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) steps: Vec<PlanStepDetails>,
     body: String,
     #[serde(skip)]
     pub(crate) progress: Option<std::sync::Arc<crate::board::PlanProgress>>,
@@ -827,6 +838,8 @@ impl Session {
         self.host_info.task_plan = Some(TaskPlan {
             current: true,
             updated_at: None,
+            stopped_at: None,
+            steps: Vec::new(),
             body: body.into(),
             progress: crate::board::PlanProgress::parse(body).map(std::sync::Arc::new),
         });

@@ -617,14 +617,144 @@ function text(out: Awaited<ReturnType<SessionTools['call']>>): string {
   return out.content.map((block) => (block.type === 'text' ? block.text : '')).join('')
 }
 
+const validSelfSummary = {
+  title: 'Login flicker fixed and merged',
+  done: 'Loaded the theme before first paint and verified light and dark modes.',
+  outputs: [{ label: 'Changed 3 files', value: '+24 -9' }],
+  not_done: 'Hero image jitter is out of scope.',
+  suggestions: ['Fix hero image jitter too'],
+}
+
 describe('archive_session', () => {
   it('archives the caller once its turn ends when only the turn runs', async () => {
     const { tools: t, archiveAfterTurn } = archiving({
       starter: [work('starter', { turn: true, waiting: 1 })],
     })
-    const out = await t.call(caller, 'archive_session', {})
+    const out = await t.call(caller, 'archive_session', { summary: validSelfSummary })
     expect(out.isError).toBeUndefined()
     expect(archiveAfterTurn).toHaveBeenCalledWith('starter', 'Claude Code')
+  })
+
+  it('requires a 3-part summary for top-level user self-archive and refuses to archive when summary persistence fails', async () => {
+    const sessions: ToolSession[] = [
+      { ...session('starter', null), status: 'running', origin: 'user' },
+      { ...session('child', 'starter'), status: 'running', origin: 'user', startedBy: 'starter' },
+    ]
+    const archiveAfterTurn = vi.fn<SessionToolsDeps['archiveAfterTurn']>()
+    const postAutoArchiveSummary = vi.fn<NonNullable<SessionToolsDeps['postAutoArchiveSummary']>>()
+    const t = new SessionTools({
+      info: (id: string) => sessions.find((item) => item.id === id) ?? null,
+      agentName: () => 'Claude Code',
+      work: () => [],
+      archiveAfterTurn,
+      archiveNow: async () => {},
+      postAutoArchiveSummary,
+    } as unknown as SessionToolsDeps)
+
+    // Missing summary -> error, does not post or arm archiveAfterTurn.
+    const missing = await t.call(caller, 'archive_session', {})
+    expect(missing.isError).toBe(true)
+    expect(text(missing)).toContain('summary')
+    expect(postAutoArchiveSummary).not.toHaveBeenCalled()
+    expect(archiveAfterTurn).not.toHaveBeenCalled()
+
+    // Summary write fails -> returns reason and does NOT arm archiveAfterTurn.
+    postAutoArchiveSummary.mockRejectedValueOnce(new Error('disk full'))
+    const failedWrite = await t.call(caller, 'archive_session', { summary: validSelfSummary })
+    expect(failedWrite.isError).toBe(true)
+    expect(text(failedWrite)).toContain('disk full')
+    expect(archiveAfterTurn).not.toHaveBeenCalled()
+
+    // Summary write succeeds -> arms archiveAfterTurn with inboxItemId.
+    postAutoArchiveSummary.mockResolvedValueOnce({ id: 'ibx-sum-1' })
+    const ok = await t.call(caller, 'archive_session', { summary: validSelfSummary })
+    expect(ok.isError).toBeUndefined()
+    expect(ok.structuredContent).toEqual({
+      id: 'starter',
+      archived: 'after_turn',
+      inboxItemId: 'ibx-sum-1',
+    })
+    expect(archiveAfterTurn).toHaveBeenCalledWith('starter', 'Claude Code', {
+      inboxItemId: 'ibx-sum-1',
+    })
+
+    // Sub-session self-archive NEVER posts to user Inbox (summary stays with parent).
+    postAutoArchiveSummary.mockClear()
+    archiveAfterTurn.mockClear()
+    const childCaller: Caller = { sessionId: 'child', project: '/repo' }
+    const childSelf = await t.call(childCaller, 'archive_session', { summary: validSelfSummary })
+    expect(childSelf.isError).toBeUndefined()
+    expect(postAutoArchiveSummary).not.toHaveBeenCalled()
+    expect(archiveAfterTurn).toHaveBeenCalledWith('child', 'Claude Code')
+
+    // Outputs without labels/values never inject hardcoded English ("Outputs", "Output", "Done"),
+    // and 2nd+ URL outputs keep a clickable `url` field without middle dots.
+    postAutoArchiveSummary.mockResolvedValueOnce({ id: 'ibx-sum-2' })
+    const multiOut = await t.call(caller, 'archive_session', {
+      summary: {
+        title: '退款文档补齐了',
+        done: '补了两处说明。',
+        outputs: [
+          '补齐了退款文档',
+          { label: '改了 3 个文件' },
+          { label: '文档预览', url: 'https://preview.example.com/docs', value: 'preview' },
+          { label: '发布说明', url: 'https://release.example.com/v2', value: 'v2' },
+        ],
+        not_done: '',
+      },
+    })
+    expect(multiOut.isError).toBeUndefined()
+    const postedSummary = postAutoArchiveSummary.mock.calls[0]?.[1]
+    expect(postedSummary?.link).toEqual({
+      label: '文档预览',
+      url: 'https://preview.example.com/docs',
+      subtitle: 'preview',
+    })
+    expect(postedSummary?.facts).toEqual([
+      { label: '补齐了退款文档', value: '' },
+      { label: '改了 3 个文件', value: '' },
+      { label: '发布说明', value: 'v2', url: 'https://release.example.com/v2' },
+    ])
+
+    // Bare URL strings and "Label: https://..." strings also become clickable link / fact.url rows.
+    postAutoArchiveSummary.mockClear()
+    postAutoArchiveSummary.mockResolvedValueOnce({ id: 'ibx-sum-3' })
+    const stringUrls = await t.call(caller, 'archive_session', {
+      summary: {
+        title: '链接产出测试',
+        done: '已提交。',
+        outputs: [
+          'https://github.com/demo/shop-web/pull/218',
+          '预览文档：https://docs.example.com/theme-fix',
+        ],
+        not_done: '',
+      },
+    })
+    expect(stringUrls.isError).toBeUndefined()
+    const postedStrUrls = postAutoArchiveSummary.mock.calls[0]?.[1]
+    expect(postedStrUrls?.link).toEqual({
+      label: 'github.com',
+      url: 'https://github.com/demo/shop-web/pull/218',
+    })
+    expect(postedStrUrls?.facts).toEqual([
+      { label: '预览文档', value: '', url: 'https://docs.example.com/theme-fix' },
+    ])
+
+    // Sentinel empty not_done phrases ("无", "没有", "None", "N/A") are omitted instead of showing "没做的 无".
+    for (const emptyNotDone of ['无', '没有。', 'None', 'N/A']) {
+      postAutoArchiveSummary.mockClear()
+      postAutoArchiveSummary.mockResolvedValueOnce({ id: `ibx-empty-${emptyNotDone}` })
+      const res = await t.call(caller, 'archive_session', {
+        summary: {
+          title: '全部完成',
+          done: '改动已验证。',
+          outputs: ['a.ts'],
+          not_done: emptyNotDone,
+        },
+      })
+      expect(res.isError).toBeUndefined()
+      expect(postAutoArchiveSummary.mock.calls[0]?.[1]?.notDone).toBeUndefined()
+    }
   })
 
   it('refuses to archive the caller while its background work runs, and names it', async () => {
@@ -737,9 +867,9 @@ describe('archive_session', () => {
     const stillBlocked = await t.call(caller, 'archive_session', {})
     expect(stillBlocked.isError).toBe(true)
 
-    // Turn on finishedSessions -> top-level user self-archive succeeds
+    // Turn on finishedSessions -> top-level user self-archive succeeds with summary
     finishedSessions = true
-    const selfAllowed = await t.call(caller, 'archive_session', {})
+    const selfAllowed = await t.call(caller, 'archive_session', { summary: validSelfSummary })
     expect(selfAllowed.isError).toBeUndefined()
     expect(archiveAfterTurn).toHaveBeenCalledWith('starter', 'Claude Code')
   })
@@ -4614,6 +4744,74 @@ describe('SESSION_TOOLS outputSchema validation', () => {
     expectValidOutput('list_agents', out)
   })
 
+  it('exposes per-model service_tiers in list_agents when default model lacks Fast (#12284)', async () => {
+    const codexMixedSpeedOptions: AgentOptions = {
+      agentId: 'codex',
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'gpt-6.3-astra',
+          choices: [
+            { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+            { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+          ],
+        },
+      ],
+      levels: {},
+      speeds: {
+        'gpt-6.2-sol': {
+          id: 'fast-mode',
+          name: 'Fast',
+          description: '2x speed, increased usage',
+          category: 'model_config',
+          type: 'boolean',
+          value: false,
+        },
+      },
+      noSpeeds: ['gpt-6.3-astra'],
+      remembered: {},
+      observedAt: 1,
+    }
+    const { tools: t } = starting({
+      cached: codexMixedSpeedOptions,
+      starterRank: 4,
+      inheritanceScope: 'same-scope',
+    })
+
+    const listed = await t.call(caller, 'list_agents', {})
+    expect(listed.isError).toBeUndefined()
+    expectValidOutput('list_agents', listed)
+    expect(listed.structuredContent).toMatchObject({
+      agents: [
+        {
+          id: 'codex',
+          service_tiers: [
+            { id: 'standard', name: 'Standard' },
+            { id: 'fast', name: 'Fast', description: '2x speed, increased usage' },
+          ],
+          models: [
+            { id: 'gpt-6.3-astra', name: '6.3 Astra', efforts: null },
+            {
+              id: 'gpt-6.2-sol',
+              name: '6.2 Sol',
+              efforts: null,
+              service_tiers: [
+                { id: 'standard', name: 'Standard' },
+                { id: 'fast', name: 'Fast', description: '2x speed, increased usage' },
+              ],
+            },
+          ],
+        },
+      ],
+    })
+    const outputText = text(listed)
+    expect(outputText).toContain('gpt-6.2-sol [tiers: standard, fast]')
+    expect(outputText).not.toContain('gpt-6.3-astra [tiers:')
+  })
+
   it('validates remaining SESSION_TOOLS structured outputs against their declared outputSchemas', async () => {
     const startedChild: ToolSession = { ...session('child-1', 'starter'), status: 'ready' }
     const archivedChild: ToolSession = {
@@ -5821,6 +6019,26 @@ describe('get_session and send_message failure reason surfacing (#4623)', () => 
     expect(inPlaceRes.structuredContent).not.toHaveProperty('worktree_forced')
     expect(validateStart(inPlaceRes.structuredContent).valid).toBe(true)
 
+    // 3b. Project allows current-branch work (worktree: false with a non-empty current branch name)
+    // must NOT falsely report worktree_forced (#12668).
+    nextOutcome = {
+      ...nextOutcome,
+      requestId: 'req-wt-3b',
+      sessionId: 'work-wt-3b',
+      status: 'running',
+      branch: 'main',
+      worktree: false,
+    }
+    const currentBranchRes = await tools.call(botCaller, 'start_session', {
+      prompt: 'Merge locally on main',
+      project: 'agent',
+      worktree: false,
+    })
+    expect(currentBranchRes.isError).toBeUndefined()
+    expect(text(currentBranchRes)).not.toContain('worktree: false was overridden')
+    expect(currentBranchRes.structuredContent).not.toHaveProperty('worktree_forced')
+    expect(validateStart(currentBranchRes.structuredContent).valid).toBe(true)
+
     // 4. 调用方未显式传 worktree: false 时不附加覆盖提示。
     nextOutcome = {
       ...nextOutcome,
@@ -6538,7 +6756,10 @@ describe('acpSessionId fallback resolution (#5232)', () => {
     expect(archived.structuredContent).toEqual({ id: 'peer-1', archived: 'now' })
     expect(fx.archiveNow).toHaveBeenCalledWith('peer-1', 'Codex')
 
-    const archivedSelf = await fx.tools.call(caller, 'archive_session', { id: 'acp-starter' })
+    const archivedSelf = await fx.tools.call(caller, 'archive_session', {
+      id: 'acp-starter',
+      summary: validSelfSummary,
+    })
     expect(archivedSelf.isError).toBeUndefined()
     expect(archivedSelf.structuredContent).toEqual({ id: 'starter', archived: 'after_turn' })
     expect(fx.archiveAfterTurn).toHaveBeenCalledWith('starter', 'Codex')
@@ -10533,6 +10754,12 @@ describe('custom provider readiness and model discovery for Bot and session tool
       now: () => now,
     })
 
+    const schemaValidator = new AjvJsonSchemaValidator()
+    const getSchema = SESSION_TOOLS.find((t) => t.name === 'get_session')?.outputSchema
+    const listSchema = SESSION_TOOLS.find((t) => t.name === 'list_sessions')?.outputSchema
+    const validateGet = schemaValidator.getValidator(getSchema as Record<string, unknown>)
+    const validateList = schemaValidator.getValidator(listSchema as Record<string, unknown>)
+
     const out = await tools.call(caller, 'get_session', { id: 'child-agy' })
     expect(out.isError).toBeUndefined()
     const text = (out.content[0] as { type: 'text'; text: string }).text
@@ -10546,6 +10773,137 @@ describe('custom provider readiness and model discovery for Bot and session tool
         attempt: 2,
         error: 'request failed: stream idle timeout (5m0s): context deadline exceeded',
       },
+    })
+    expect(validateGet(out.structuredContent).valid).toBe(true)
+
+    const listedDefault = await tools.call(caller, 'list_sessions', {})
+    expect(listedDefault.isError).toBeUndefined()
+    expect(validateList(listedDefault.structuredContent).valid).toBe(true)
+  })
+
+  it('passes MCP output schema validation for multi-session list_sessions and get_session with full modelWait fields (#12661)', async () => {
+    const now = 1_700_000_900_000
+    const starterSession: ToolSession = {
+      ...session('starter', null),
+      status: 'running',
+      title: 'Inspection routine',
+      updatedAt: now,
+    }
+    const retryingSession: ToolSession = {
+      ...session('worker-retry', 'starter'),
+      agentId: 'antigravity',
+      status: 'running',
+      title: 'Retrying worker',
+      updatedAt: now - 10_000,
+      modelWait: {
+        since: now - 125_000,
+        attempt: 3,
+        maxAttempts: 5,
+        error: 'rate limited: retrying',
+        nextRetryAt: now + 15_000,
+      },
+      waitingRequests: 1,
+      stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+      worktreePath: '/repo-wt',
+      worktreeBranch: 'fix/12661',
+      pinned: true,
+    }
+    const quietWaitSession: ToolSession = {
+      ...session('worker-quiet', 'starter'),
+      agentId: 'codex',
+      status: 'running',
+      title: 'Quiet waiting worker',
+      updatedAt: now - 20_000,
+      modelWait: {
+        since: now - 45_000,
+      },
+    }
+    const tools = new SessionTools({
+      agents: () => [],
+      agentOptions: () => null,
+      readOptions: async () => {},
+      info: (id) =>
+        [starterSession, retryingSession, quietWaitSession].find((item) => item.id === id) ?? null,
+      list: () => [starterSession, retryingSession, quietWaitSession],
+      listAll: () => [starterSession, retryingSession, quietWaitSession],
+      lastReply: async () => 'Partial reply',
+      rename: () => {},
+      work: () => [],
+      archiveAfterTurn: async () => {},
+      archiveNow: async () => {},
+      unarchive: async () => {},
+      markRead: () => ({ cleared: false, attention: 'none', when: 'now' }),
+      start: async () => retryingSession.id,
+      carried: () => ({}),
+      choices: async () => ({
+        model: { id: 'gemini-4', name: 'Gemini 4' },
+        effort: { id: 'high', name: 'High' },
+      }),
+      held: () => false,
+      send: async () => ({ delivered: 'sent' }),
+      stop: async () => ({
+        stoppedTurn: false,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: true,
+      }),
+      started: () => [retryingSession, quietWaitSession],
+      limits: () => DEFAULT_STARTED_LIMITS,
+      name: () => 'Starter',
+      agentName: () => 'Google Antigravity',
+      agentLabel: () => 'Google Antigravity',
+      roles: async () => [],
+      role: async () => null,
+      history: async () => ({ turns: [], hasMore: false, total: 0 }),
+      mode: async () => ({ id: 'read-only', name: 'Read-only' }),
+      starterRank: () => 2,
+      startMode: () => undefined,
+      now: () => now,
+    })
+
+    const schemaValidator = new AjvJsonSchemaValidator()
+    const listSchema = SESSION_TOOLS.find((t) => t.name === 'list_sessions')?.outputSchema
+    const getSchema = SESSION_TOOLS.find((t) => t.name === 'get_session')?.outputSchema
+    const validateList = schemaValidator.getValidator(listSchema as Record<string, unknown>)
+    const validateGet = schemaValidator.getValidator(getSchema as Record<string, unknown>)
+
+    // Default params (returns all 3 sessions, index 1 and 2 carry model_wait)
+    const defaultList = await tools.call(caller, 'list_sessions', {})
+    expect(defaultList.isError).toBeUndefined()
+    expect(validateList(defaultList.structuredContent)).toMatchObject({
+      valid: true,
+      errorMessage: undefined,
+    })
+    expect((defaultList.structuredContent as { sessions: unknown[] }).sessions).toHaveLength(3)
+    expect(
+      (defaultList.structuredContent as { sessions: Array<Record<string, unknown>> }).sessions[1]
+        ?.model_wait,
+    ).toEqual({
+      since: new Date(now - 125_000).toISOString(),
+      idle_ms: 125_000,
+      attempt: 3,
+      max_attempts: 5,
+      error: 'rate limited: retrying',
+      next_retry_at: new Date(now + 15_000).toISOString(),
+    })
+
+    // Explicit limit > 1 also passes full schema validation
+    const pagedList = await tools.call(caller, 'list_sessions', { limit: 2 })
+    expect(pagedList.isError).toBeUndefined()
+    expect(validateList(pagedList.structuredContent)).toMatchObject({
+      valid: true,
+      errorMessage: undefined,
+    })
+    expect((pagedList.structuredContent as { sessions: unknown[] }).sessions).toHaveLength(2)
+
+    // get_session with full model_wait fields passes schema validation too
+    const inspected = await tools.call(caller, 'get_session', { id: 'worker-retry' })
+    expect(inspected.isError).toBeUndefined()
+    expect(validateGet(inspected.structuredContent)).toMatchObject({
+      valid: true,
+      errorMessage: undefined,
     })
   })
 })
@@ -13306,5 +13664,130 @@ describe('pending waiting requests and active work visibility (#8042)', () => {
     expect(reportText('Codex', 'child-1', 'end_turn', 1, null, { pendingWork: null })).toBe(
       'Kettu: the turn (round 1) you asked the Codex session child-1 for has ended. Read its reply with get_session.',
     )
+  })
+
+  it('allows an owner-direct Bot with an existing full grant to elevate a read-only work order via switch_session_agent (#12653)', async () => {
+    const botMain: ToolSession = {
+      ...session('bot-main', null),
+      origin: 'bot_main',
+      botId: 'bot-1',
+    }
+    const botWork: ToolSession = {
+      ...session('bot-work', 'bot-main'),
+      agentId: 'codex',
+      origin: 'bot_work',
+      botId: 'bot-1',
+      status: 'ready',
+      projectPath: '/repo',
+    }
+    const switchedCalls: { id: string; mode?: string; maxRank?: number }[] = []
+    const elevatedCalls: { sessionId: string; mode: string; agentId: AgentId }[] = []
+    let canElevate = true
+
+    const t = new SessionTools({
+      info: (sid: string) => (sid === 'bot-main' ? botMain : sid === 'bot-work' ? botWork : null),
+      list: () => [botMain, botWork],
+      lastReply: async () => null,
+      history: async () => ({ turns: [], total: 0 }),
+      rename: () => {},
+      work: () => [],
+      archiveAfterTurn: () => {},
+      archiveNow: async () => {},
+      unarchive: async () => {},
+      markRead: () => ({ cleared: false, attention: 'none' }),
+      start: async () => 'new',
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      send: async () => ({ delivered: 'sent' }),
+      switchAgent: async (sid: string, params: ToolSwitchAgentParams) => {
+        switchedCalls.push({ id: sid, mode: params.mode, maxRank: params.maxRank })
+        return {
+          summary: {
+            id: sid,
+            agentId: params.agentId,
+            title: 'Work',
+            projectPath: '/repo',
+            status: 'ready',
+            createdAt: 1,
+            updatedAt: 2,
+            archivedAt: null,
+            origin: 'bot_work',
+            bot: { botId: 'bot-1', role: 'work' },
+          } as unknown as SessionSummary,
+          previousAgentId: 'codex',
+          switched: true,
+          mode: { id: params.mode ?? 'agent-full-access', name: 'Full access' },
+          choices: { model: null, effort: null },
+        }
+      },
+      stop: async () => ({
+        stoppedTurn: false,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: true,
+      }),
+      started: () => [botWork],
+      limits: () => ({ maxWorking: 8, maxUnarchived: 24 }),
+      name: () => 'Bot',
+      agentName: () => 'Codex',
+      agentLabel: () => 'Codex',
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      roles: async () => [],
+      role: async () => null,
+      mode: async () => ({ id: 'read-only', name: 'Read-only' }),
+      // Bot main chat runs at workspace `commands` rank (3), while the project grant is `full`.
+      starterRank: (sid: string) => (sid === 'bot-main' ? 3 : 1),
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      botIdOfSession: () => 'bot-1',
+      isOwnerDirectBot: (sid: string) => sid === 'bot-main',
+      botUserSessionLevel: () => (canElevate ? 'full' : 'commands'),
+      botCanElevateWork: () => canElevate,
+      elevateBotWorkPermission: async (
+        params: Parameters<NonNullable<SessionToolsDeps['elevateBotWorkPermission']>>[0],
+      ) => {
+        elevatedCalls.push({
+          sessionId: params.sessionId,
+          mode: params.mode,
+          agentId: params.agentId,
+        })
+        return true
+      },
+    } as unknown as SessionToolsDeps)
+
+    const botCaller = { sessionId: 'bot-main', project: '/repo' }
+    const ok = await t.call(botCaller, 'switch_session_agent', {
+      id: 'bot-work',
+      mode: 'full-access',
+    })
+    expect(ok.isError).toBeUndefined()
+    expect(switchedCalls).toEqual([{ id: 'bot-work', mode: 'agent-full-access', maxRank: 4 }])
+    expect(elevatedCalls).toEqual([
+      { sessionId: 'bot-work', mode: 'agent-full-access', agentId: 'codex' },
+    ])
+
+    // Without an existing full grant, elevating to full-access stays refused fail-closed.
+    canElevate = false
+    const denied = await t.call(botCaller, 'switch_session_agent', {
+      id: 'bot-work',
+      mode: 'full-access',
+    })
+    expect(denied.isError).toBe(true)
+    expect(denied.structuredContent).toMatchObject({ code: 'not_allowed' })
   })
 })

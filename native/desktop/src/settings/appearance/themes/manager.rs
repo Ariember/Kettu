@@ -1194,7 +1194,7 @@ fn theme_row(
                 .text_color(t.c("shell-muted"))
                 .text_size(px(12.))
                 .child(icon("Tick02Icon", 14., t.c("shell-muted")))
-                .child(t.setting("marketplace:themes.inUse")),
+                .child(t.setting("marketplace:themes.inUseHere")),
         );
     } else {
         let id = entry.id.clone();
@@ -1203,7 +1203,7 @@ fn theme_row(
             action(
                 t,
                 ("theme-use", index),
-                t.setting("marketplace:themes.use"),
+                t.setting("marketplace:themes.useHere"),
                 locked,
                 cx,
                 move |this, cx| this.send_theme_action(json!({"action":"themeChoose","id":id}), cx),

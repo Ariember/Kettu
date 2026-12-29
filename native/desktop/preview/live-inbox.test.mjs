@@ -81,6 +81,8 @@ function makePortError(PortRequestError, error) {
 }
 
 export async function verifyLiveInbox(InboxService, PortRequestError) {
+  await verifyOverviewInbox(InboxService)
+  await verifyArchivedInboxNote(InboxService, PortRequestError)
   const calls = []
   const emitted = []
   let failList = false
@@ -147,7 +149,7 @@ export async function verifyLiveInbox(InboxService, PortRequestError) {
             const items = [...store.values()].filter((item) =>
               params.status === 'all' ? true : item.status === params.status,
             )
-            return { items: items.slice(0, params.limit ?? 200) }
+            return { items: items.slice(0, params.page ?? params.limit ?? 200) }
           }
           case 'agentInbox.answer': {
             if (hostAlreadyAnswered) {
@@ -489,6 +491,199 @@ export async function verifyLiveInbox(InboxService, PortRequestError) {
     name: 'PreviewError',
     code: 'request_failed',
   })
+}
+
+async function verifyArchivedInboxNote(InboxService, PortRequestError) {
+  const item = makeItem({
+    status: 'done',
+    sessionArchived: true,
+    autoArchiveSummary: true,
+    done: { answer: 'approve', at: 1_700_000_010_000 },
+  })
+  const sent = []
+  let code = 'invalid_params'
+  let restores = 0
+  let listed = false
+  let removeWhileRestoring = false
+  const service = new InboxService(
+    {
+      listed: (id) => listed && id === item.sessionId,
+      sessionDirectory: { rawSummary: () => undefined },
+      emit: () => {},
+      port: {
+        async request(method, params) {
+          if (method === 'agentInbox.list') return { items: [item] }
+          if (method === 'sessions.steer') return
+          assert.equal(method, 'sessions.queue')
+          sent.push(params)
+          if (params.unarchive)
+            throw makePortError(PortRequestError, { code, message: 'Unknown field "unarchive"' })
+          return { itemId: 'queued' }
+        },
+      },
+    },
+    async (sessionId, current) => {
+      assert.equal(sessionId, item.sessionId)
+      assert.equal(current(), true)
+      restores++
+      if (removeWhileRestoring) {
+        service.receive({ type: 'agentInbox.changed', removedId: item.id })
+        assert.equal(current(), false)
+      }
+      listed = true
+    },
+  )
+  const request = (data) => service.handle(0, 1, data)
+  const send = (text) => request({ action: 'note', id: item.id, text, unarchive: true })
+  await request({ action: 'list', status: 'all' })
+  await assert.rejects(
+    () => request({ action: 'note', id: item.id, text: 'No restore', unarchive: false }),
+    { code: 'not_found' },
+  )
+  assert.equal(sent.length, 0)
+  code = 'timeout'
+  await assert.rejects(() => send('Unconfirmed'))
+  code = 'invalid_params'
+  await assert.rejects(() => send('Unconfirmed'), { code: 'invalid_request' })
+  assert.equal(sent.length, 2)
+  assert.equal(sent[0].requestId, sent[1].requestId)
+  assert.equal(restores, 0)
+  assert.equal((await send('Restore and send')).queued, false)
+  assert.equal(restores, 1)
+  assert.equal(sent.length, 4)
+  assert.ok(sent[3].requestId)
+  assert.deepEqual(sent[2], { ...sent[3], unarchive: true })
+  assert.equal('unarchive' in sent[3], false)
+  listed = false
+  removeWhileRestoring = true
+  await assert.rejects(() => send('Do not send after removal'), { code: 'conflict' })
+  assert.equal(restores, 2)
+  assert.equal(sent.length, 5)
+  await service.close()
+}
+
+async function verifyOverviewInbox(InboxService) {
+  const sender = { kind: 'routine', id: 'routine-1' }
+  const first = makeItem({
+    id: 'first',
+    routineId: sender.id,
+    kind: 'report',
+    renderKind: 'report',
+    options: undefined,
+    intro: 'Review the choices.',
+    items: [
+      {
+        id: 'language',
+        title: 'Language',
+        choices: [{ id: 'en', title: 'English', recommended: true, token: SECRET }],
+        answered: { choiceId: 'en', label: 'English', at: 23, secret: SECRET },
+      },
+      { id: 'style', title: 'Style', choices: [{ id: 'a', title: 'Short' }] },
+    ],
+    times: 3,
+    autoArchiveSummary: true,
+    sessionArchived: false,
+    wasArchived: true,
+    notDone: 'Add examples',
+    facts: [{ label: 'Open', value: 'Docs', url: 'https://example.com/docs' }],
+    finished: {
+      steps: 4,
+      durationMs: 3123,
+      pullRequests: [
+        { repo: 'org/app', number: 13, url: 'https://example.com/13', state: 'merged' },
+        { repo: 'org/app', number: 14, url: 'https://user:pass@example.com/14' },
+      ],
+    },
+  })
+  const other = makeItem({ id: 'other', sessionId: 'second' })
+  const calls = []
+  const pushed = []
+  const ctx = {
+    sessionDirectory: { rawSummary: () => undefined, entryByHandle: () => undefined },
+    listed: (id) => id === first.sessionId,
+    emit: (_row, data) => pushed.push(data),
+    port: {
+      async request(method, params) {
+        calls.push([method, params])
+        switch (method) {
+          case 'agentInbox.list':
+            assert.equal(params.finished, true)
+            assert.equal(params.page, 200)
+            return params.cursor
+              ? { items: [other], muted: [] }
+              : { items: [first], nextCursor: 'page2', muted: [] }
+          case 'agentInbox.answer':
+            return {
+              item: {
+                ...first,
+                status: 'done',
+                done: { answer: params.answer, at: first.updatedAt + 1 },
+                updatedAt: first.updatedAt + 1,
+              },
+            }
+          case 'sessions.queue':
+            assert.equal(params.sessionId, first.sessionId)
+            assert.ok(params.requestId)
+            return { itemId: 'entry1' }
+          case 'sessions.steer':
+            throw new Error('Agent does not support steering')
+          case 'agentInbox.mute':
+            return { muted: [params.sender] }
+          case 'agentInbox.removeSender':
+            return { removedIds: [first.id], undoUntil: Date.now() + 8000 }
+          case 'agentInbox.restoreSender':
+            return { items: [first] }
+          default:
+            throw new Error(`Unexpected host call: ${method}`)
+        }
+      },
+    },
+  }
+  const service = new InboxService(ctx)
+  const request = (data) => service.handle(0, 1, data)
+  const page = await request({ action: 'list' })
+  const projected = page.items[0]
+  assert.deepEqual(projected.sender, sender)
+  assert.equal(projected.routineId, sender.id)
+  assert.equal(projected.items[0].answered.label, 'English')
+  assert.equal(projected.items[1].answered, undefined)
+  assert.equal(projected.finished.pullRequests.length, 1)
+  assert.equal(projected.facts[0].url, 'https://example.com/docs')
+  assert.equal(projected.notDone, first.notDone)
+  assert.equal(projected.times, 3)
+  assert.equal(projected.wasArchived, true)
+  assert.ok(!JSON.stringify(projected).includes(SECRET))
+  service.receive({ type: 'agentInbox.changed', muted: [sender] })
+  service.receive({ type: 'agentInbox.changed', removedId: other.id })
+  assert.deepEqual(pushed[0].muted, [sender])
+  const next = await request({ action: 'list', cursor: page.nextCursor })
+  assert.deepEqual(next.items, [])
+  assert.deepEqual(next.muted, [sender])
+  const before = calls.length
+  await assert.rejects(() => request({ action: 'list', cursor: page.nextCursor }), {
+    code: 'conflict',
+  })
+  const submit = (itemId, choiceId) =>
+    request({ action: 'answer', id: first.id, answer: { items: [{ itemId, choiceId }] } })
+  await assert.rejects(() => submit('language', 'en'), { code: 'permission_already_answered' })
+  await assert.rejects(() => submit('style', 'missing'), { code: 'permission_option_missing' })
+  await assert.rejects(() => request({ action: 'restoreSender', sender }), { code: 'not_found' })
+  await assert.rejects(() => request({ action: 'sessionNote', handle: 'unknown', text: 'Hi' }), {
+    code: 'not_found',
+  })
+  assert.equal(calls.length, before)
+  const result = await submit('style', 'a')
+  assert.deepEqual(result.item.done.answer.items, [{ itemId: 'style', choiceId: 'a' }])
+  const note = { action: 'note', id: first.id, text: 'Continue', unarchive: false }
+  await assert.rejects(() => request({ ...note, sessionId: 'injected' }), {
+    code: 'unexpected_field',
+  })
+  assert.equal((await request(note)).queued, true)
+  assert.deepEqual((await request({ action: 'mute', sender, muted: true })).muted, [sender])
+  await request({ action: 'removeSender', sender })
+  await assert.rejects(() => request(note), { code: 'not_found' })
+  assert.equal((await request({ action: 'restoreSender', sender })).items[0].id, first.id)
+  await service.close()
 }
 
 if (import.meta.main) {

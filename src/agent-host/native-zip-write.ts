@@ -4,7 +4,7 @@
 
 import { hostKernel } from './native-kernel'
 
-export type NativeZipWriteKind = 'file' | 'directory'
+export type NativeZipWriteKind = 'file' | 'directory' | 'symlink'
 export type NativeZipWriteCompression = 'deflate' | 'store'
 
 export interface NativeZipWriteEntryInput {

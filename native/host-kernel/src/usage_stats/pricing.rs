@@ -547,6 +547,7 @@ pub struct NativeRowCostEstimate {
 #[napi(object, use_nullable = true)]
 #[derive(Debug, Clone)]
 pub struct NativeTokenTotalsInput {
+    pub total: Option<f64>,
     pub input: f64,
     pub output: f64,
     pub thought: Option<f64>,
@@ -675,7 +676,8 @@ pub fn usage_record_rows(turn: NativeRecordedTurn) -> Vec<NativeUsageRow> {
         Vec::new()
     };
 
-    let apart = REASONING_APART.contains(&harness_of(&turn.agent_id));
+    let harness = harness_of(&turn.agent_id);
+    let apart = REASONING_APART.contains(&harness);
     let mut rows: Vec<NativeUsageRow> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
@@ -709,8 +711,16 @@ pub fn usage_record_rows(turn: NativeRecordedTurn) -> Vec<NativeUsageRow> {
         };
         row.input += entry.tokens.input;
         row.output += entry.tokens.output;
-        if let Some(ref mut r) = row.reasoning {
-            *r += entry.tokens.thought.unwrap_or(0.0);
+        let thought = entry.tokens.thought.unwrap_or(0.0);
+        let base = entry.tokens.input
+            + entry.tokens.output
+            + entry.tokens.cache_read.unwrap_or(0.0)
+            + entry.tokens.cache_write.unwrap_or(0.0);
+        // Qwen providers disagree on whether output already includes reasoning.
+        if thought > 0.0
+            && (apart || (harness == "qwen" && entry.tokens.total == Some(base + thought)))
+        {
+            *row.reasoning.get_or_insert(0.0) += thought;
         }
         row.cache_read += entry.tokens.cache_read.unwrap_or(0.0);
         row.cache_write += entry.tokens.cache_write.unwrap_or(0.0);

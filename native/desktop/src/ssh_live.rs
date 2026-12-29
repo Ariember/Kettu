@@ -1,6 +1,7 @@
 //! Live Managed SSH Servers settings state and host service bridge for GPUI `--live` mode.
 //! Bound strictly to the local host `ssh` service; never auto-probes, auto-connects, reads
 //! arbitrary private keys, or falls back to plaintext secret storage.
+mod address;
 mod batch;
 mod credentials;
 mod inline_login;
@@ -64,6 +65,13 @@ struct TrustedKey {
     source: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SyncCredentialIssue {
+    WaitingCredential,
+    SourceConflict,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SshServer {
@@ -92,6 +100,8 @@ pub(crate) struct SshServer {
     #[serde(default)]
     pub(crate) credential_name: Option<String>,
     #[serde(default)]
+    sync_credential_issue: Option<SyncCredentialIssue>,
+    #[serde(default)]
     pub(crate) has_host_key: bool,
     #[serde(default)]
     key_review: Option<KeyReview>,
@@ -118,6 +128,14 @@ pub(crate) struct SshServer {
 }
 
 impl SshServer {
+    fn login_issue(&self) -> Option<SyncCredentialIssue> {
+        if self.sign_in == SshSignIn::Credential && self.credential_id.is_none() {
+            self.sync_credential_issue
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn display_name(&self) -> &str {
         self.name
             .as_deref()
@@ -203,13 +221,25 @@ pub(crate) enum DraftProbePhase {
         algorithm: Option<String>,
     },
     Problem {
+        unreachable: bool,
         auth_failed: bool,
         message: String,
     },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DraftTarget {
+    host: String,
+    port: u16,
+    username: String,
+    jump_server_id: Option<String>,
+    credential_id: Option<String>,
+    mode: inline_login::InlineLoginMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DraftProbeState {
+    target: DraftTarget,
     pub(crate) request_id: String,
     pub(crate) token: Option<u32>,
     pub(crate) phase: DraftProbePhase,
@@ -240,6 +270,10 @@ pub(crate) struct SshCredential {
     pub(crate) auth_type: SshAuthType,
     #[serde(default)]
     pub(crate) key_algorithm: Option<String>,
+    #[serde(default)]
+    key_fingerprint: Option<String>,
+    #[serde(default)]
+    key_file_name: Option<String>,
     #[serde(default)]
     pub(crate) agent_provider: Option<SshAgentProvider>,
     #[serde(default)]
@@ -362,7 +396,11 @@ pub(crate) struct State {
     pub(crate) inline_login: Option<inline_login::InlineLoginDraft>,
     pub(crate) quick_password: Option<inline_login::QuickPasswordDraft>,
     pub(crate) split_note: Option<String>,
-    pub(crate) trusted_draft_key: Option<(String, String, String)>,
+    host_length: usize,
+    host_touched: bool,
+    more_open: bool,
+    key_files_error: bool,
+    trusted_draft_key: Option<(DraftTarget, String, String)>,
     pub(crate) select_mode: bool,
     pub(crate) selected_ids: BTreeSet<String>,
     pub(crate) bulk_group_input: Option<Entity<InputState>>,
@@ -400,6 +438,54 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn form_composing(&self, cx: &Context<Workbench>) -> bool {
+        [
+            &self.name_input,
+            &self.alias_input,
+            &self.host_input,
+            &self.user_input,
+            &self.port_input,
+            &self.note_input,
+            &self.group_input,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|ent| ent.read(cx).is_composing())
+            || self
+                .inline_login
+                .as_ref()
+                .is_some_and(|login| login.composing(cx))
+    }
+
+    fn probe_target(&self, cx: &Context<Workbench>) -> Result<DraftTarget, &'static str> {
+        let draft = self.server_draft.as_ref().ok_or("invalid_request")?;
+        let login = self.inline_login.as_ref().ok_or("invalid_request")?;
+        if draft.mode != ServerFormMode::Add || draft.sign_in != SshSignIn::Credential {
+            return Err("invalid_request");
+        }
+        let field = |input: &Option<Entity<InputState>>| {
+            input
+                .as_ref()
+                .map(|e| e.read(cx).value().trim().to_owned())
+                .unwrap_or_default()
+        };
+        let alias = field(&self.alias_input);
+        let (_, host, port, username) = validate_server_fields(
+            if alias.is_empty() { "server" } else { &alias },
+            &field(&self.host_input),
+            &field(&self.port_input),
+            &field(&self.user_input),
+        )?;
+        Ok(DraftTarget {
+            host,
+            port,
+            username,
+            jump_server_id: draft.jump_server_id.clone(),
+            credential_id: draft.credential_id.clone(),
+            mode: login.mode,
+        })
+    }
+
     pub(crate) fn close_page(&mut self) {
         self.clear_transient();
         if matches!(
@@ -453,6 +539,13 @@ impl State {
     }
 
     fn apply_snapshot(&mut self, next: Snapshot) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|prev| next.revision < prev.revision)
+        {
+            return;
+        }
         let rev_changed = self
             .snapshot
             .as_ref()
@@ -471,6 +564,23 @@ impl State {
             }
         }
         let valid_ids: BTreeSet<&str> = next.servers.iter().map(|s| s.id.as_str()).collect();
+        if self
+            .server_draft
+            .as_ref()
+            .and_then(ServerDraft::editing_id)
+            .is_some_and(|id| !valid_ids.contains(id))
+        {
+            self.close_add();
+            self.notice = Some((false, "not_found".into()));
+        }
+        if self
+            .quick_password
+            .as_ref()
+            .is_some_and(|qp| !valid_ids.contains(qp.server_id.as_str()))
+        {
+            self.quick_password = None;
+            self.notice = Some((false, "not_found".into()));
+        }
         self.selected_ids
             .retain(|id| valid_ids.contains(id.as_str()));
         if self.selected_ids.is_empty() && rev_changed {
@@ -482,10 +592,7 @@ impl State {
 }
 
 fn valid_group(group: &str) -> bool {
-    group.len() <= 48
-        && group
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    address::valid_label(group, true)
 }
 
 pub(crate) fn validate_server_fields(
@@ -505,33 +612,20 @@ pub(crate) fn validate_server_fields(
         return Err("invalid_alias");
     }
     let host = host.trim();
-    if host.is_empty()
-        || host.len() > 253
-        || host.starts_with('-')
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    {
+    if address::has_scheme(host) {
+        return Err("scheme_address");
+    }
+    if !address::valid_host(host) {
         return Err("invalid_host");
     }
     let port_trim = port_raw.trim();
     let port = if port_trim.is_empty() {
-        22u16
+        22
     } else {
-        let parsed = port_trim.parse::<u16>().map_err(|_| "invalid_port")?;
-        if parsed == 0 {
-            return Err("invalid_port");
-        }
-        parsed
+        address::parse_port(port_trim).ok_or("invalid_port")?
     };
     let username = username.trim();
-    if username.is_empty()
-        || username.len() > 64
-        || username.starts_with('-')
-        || username
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\'))
-    {
+    if !address::valid_label(username, false) {
         return Err("invalid_username");
     }
     Ok((alias.to_owned(), host.to_owned(), port, username.to_owned()))
@@ -559,6 +653,7 @@ pub(crate) fn safe_error_text(code: &str, t: Theme) -> &'static str {
             "Alias must start with ASCII letter/digit (a-z, 0-9, ., _, -).",
             "别名须以 ASCII 字母或数字开头，仅允许字母、数字、.、_、-。",
         ),
+        "scheme_address" => t.setting("sshServers.addDialog.schemeAddress"),
         "invalid_host" => t.tr(
             "Enter a valid hostname or IP address.",
             "请输入有效的主机名或 IP。",
@@ -571,7 +666,7 @@ pub(crate) fn safe_error_text(code: &str, t: Theme) -> &'static str {
         "invalid_cred_name" => t.tr("Enter a credential name.", "请输入凭据名称。"),
         "invalid_group" => t.tr(
             "Use up to 48 letters, numbers, dots, underscores or hyphens in a group name.",
-            "分组名仅支持英文字母、数字、点、下划线或连字符，最多 48 个字符。",
+            "分组名仅支持文字、数字、点、下划线或连字符，最多 48 个字符。",
         ),
         "invalid_key" => t.tr(
             "Choose a valid local OpenSSH or PEM private key (up to 64 KB) and check the passphrase.",
@@ -606,8 +701,8 @@ impl Workbench {
             self.answer_ssh_sign_in(true, window, cx);
             return true;
         }
-        use crate::settings::{SectionId, SubPage};
-        if self.settings.section != SectionId::Devtools
+        use crate::settings::SectionId;
+        if self.settings.section != SectionId::SshServers
             || self.settings.open_menu.is_some()
             || self.settings.host_picker_open
         {
@@ -656,25 +751,21 @@ impl Workbench {
             cx.notify();
             return true;
         }
+        if ssh.add_tab().is_some() || ssh.server_draft.is_some() || ssh.cred_draft.is_some() {
+            if !ssh.busy() {
+                ssh.close_add();
+                ssh.close_credential_form();
+                cx.notify();
+            }
+            return true;
+        }
         if ssh.select_mode || !ssh.selected_ids.is_empty() {
             ssh.select_mode = false;
             ssh.selected_ids.clear();
             cx.notify();
             return true;
         }
-        if !matches!(
-            self.settings.subpage,
-            Some(SubPage::SshServers | SubPage::SshCredentials | SubPage::SshAudit)
-        ) {
-            return false;
-        }
-        let had_form =
-            ssh.add_tab().is_some() || ssh.server_draft.is_some() || ssh.cred_draft.is_some();
-        ssh.close_page();
-        if had_form {
-            cx.notify();
-        }
-        had_form
+        false
     }
 
     fn local_ssh_available(&self) -> bool {
@@ -703,12 +794,19 @@ impl Workbench {
         } else {
             "get"
         };
-        if let Some(tok) = self.send_service("ssh", 0, json!({ "action": action }), cx) {
+        if let Some(tok) = self.send_service(
+            "ssh",
+            0,
+            json!({ "action": action, "loginDetails": true }),
+            cx,
+        ) {
             self.live_ssh.loading = true;
             self.live_ssh.load_error = None;
             self.live_ssh.pending_token = Some((tok, PendingKind::Load));
-            cx.notify();
+        } else {
+            self.live_ssh.load_error = Some("request_failed".into());
         }
+        cx.notify();
     }
 
     fn open_saved_ssh_config(&mut self, id: &str, revision: u64, cx: &mut Context<Self>) {
@@ -756,8 +854,10 @@ impl Workbench {
         self.live_ssh.notice = None;
         if let Some(tok) = self.send_service("ssh", 0, json!({ "action": "discoverConfig" }), cx) {
             self.live_ssh.pending_token = Some((tok, PendingKind::Discover));
-            cx.notify();
+        } else {
+            self.live_ssh.notice = Some((false, "request_failed".into()));
         }
+        cx.notify();
     }
 
     pub(crate) fn toggle_ssh_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -879,6 +979,7 @@ impl Workbench {
             0,
             json!({
                 "action": "probeServers",
+                "loginDetails": true,
                 "serverIds": ids,
                 "signIn": sign_in,
             }),
@@ -916,63 +1017,56 @@ impl Workbench {
         if draft.mode != ServerFormMode::Add || draft.sign_in != SshSignIn::Credential {
             return;
         }
-        let probe_login = if let Some(login) = &self.live_ssh.inline_login {
-            match login.build_probe_login(&draft, cx) {
-                Ok(val) => val,
-                Err(code) => {
-                    self.live_ssh.form_error = Some(code.to_owned());
-                    cx.notify();
+        match self.live_ssh.draft_probe.as_ref().map(|p| &p.phase) {
+            Some(DraftProbePhase::Connecting | DraftProbePhase::Mismatch { .. }) => return,
+            Some(DraftProbePhase::HostKey {
+                algorithm,
+                fingerprint,
+            }) => {
+                if !trusted_key
+                    .as_ref()
+                    .is_some_and(|(a, fp)| a == algorithm && fp == fingerprint)
+                {
                     return;
                 }
             }
-        } else if let Some(cred_id) = draft.credential_id.as_deref() {
-            json!({ "kind": "saved", "credentialId": cred_id })
-        } else {
-            self.live_ssh.form_error = Some("invalid_request".to_owned());
-            cx.notify();
+            _ if trusted_key.is_some() => return,
+            _ => {}
+        }
+        let Some(login) = self.live_ssh.inline_login.as_ref() else {
             return;
         };
-        let alias_raw = self
-            .live_ssh
-            .alias_input
-            .as_ref()
-            .map_or_else(String::new, |e| e.read(cx).value().to_string());
-        let host_raw = self
-            .live_ssh
-            .host_input
-            .as_ref()
-            .map_or_else(String::new, |e| e.read(cx).value().to_string());
-        let port_raw = self
-            .live_ssh
-            .port_input
-            .as_ref()
-            .map_or_else(String::new, |e| e.read(cx).value().to_string());
-        let user_raw = self
-            .live_ssh
-            .user_input
-            .as_ref()
-            .map_or_else(String::new, |e| e.read(cx).value().to_string());
-        let (_, host, port, username) = match validate_server_fields(
-            if alias_raw.trim().is_empty() {
-                "server"
-            } else {
-                &alias_raw
-            },
-            &host_raw,
-            &port_raw,
-            &user_raw,
-        ) {
-            Ok(valid) => valid,
+        if self.live_ssh.form_composing(cx) || !login.can_probe(&draft, cx) {
+            return;
+        }
+        let target = match self.live_ssh.probe_target(cx) {
+            Ok(target) => target,
             Err(code) => {
                 self.live_ssh.form_error = Some(code.to_owned());
                 cx.notify();
                 return;
             }
         };
-        let target = format!(
-            "{host}:{port}:{}",
-            draft.jump_server_id.as_deref().unwrap_or("")
-        );
+        if self
+            .live_ssh
+            .draft_probe
+            .as_ref()
+            .is_some_and(|p| p.target != target)
+        {
+            self.cancel_ssh_draft_probe(cx);
+            return;
+        }
+        let probe_login = match login.build_probe_login(&draft, cx) {
+            Ok(val) => val,
+            Err(code) => {
+                self.live_ssh.form_error = Some(code.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        if !self.ssh_server_available(&draft, &target.host, target.port, &target.username, cx) {
+            return;
+        }
         if let Some((ref algo, ref fp)) = trusted_key {
             self.live_ssh.trusted_draft_key = Some((target.clone(), algo.clone(), fp.clone()));
         }
@@ -983,24 +1077,15 @@ impl Workbench {
                 .filter(|(t, _, _)| t == &target)
                 .map(|(_, algo, fp)| (algo.clone(), fp.clone()))
         });
-        if let Some(prev) = self.live_ssh.draft_probe.take()
-            && prev.phase == DraftProbePhase::Connecting
-        {
-            let _ = self.send_service(
-                "ssh",
-                0,
-                json!({ "action": "cancelDraftProbe", "requestId": prev.request_id }),
-                cx,
-            );
-        }
+        self.live_ssh.draft_probe = None;
         self.live_ssh.draft_probe_seq = self.live_ssh.draft_probe_seq.wrapping_add(1);
         let request_id = format!("gpui-draft-{}", self.live_ssh.draft_probe_seq);
         let mut payload = json!({
             "action": "probeDraft",
             "requestId": request_id,
-            "host": host,
-            "port": port,
-            "username": username,
+            "host": target.host,
+            "port": target.port,
+            "username": target.username,
             "login": probe_login,
             "signIn": true,
         });
@@ -1016,6 +1101,7 @@ impl Workbench {
             self.live_ssh.draft_probe = Some(DraftProbeState {
                 request_id,
                 token,
+                target,
                 phase: DraftProbePhase::Connecting,
                 trusted_key: effective_trust,
             });
@@ -1063,8 +1149,11 @@ impl Workbench {
         if let Some(tok) = self.send_service("ssh", 0, json!({ "action": "listKeyFiles" }), cx) {
             self.live_ssh.key_files_loading = true;
             self.live_ssh.key_files_token = Some(tok);
-            cx.notify();
+            self.live_ssh.key_files_error = false;
+        } else {
+            self.live_ssh.key_files_error = true;
         }
+        cx.notify();
     }
 
     pub(crate) fn list_ssh_agent_keys(
@@ -1081,7 +1170,8 @@ impl Workbench {
             SshAgentProvider::OnePassword => "1password",
             SshAgentProvider::Custom => "custom",
         };
-        let socket = socket_path.filter(|s| !s.trim().is_empty());
+        let socket =
+            socket_path.filter(|s| provider != SshAgentProvider::System && !s.trim().is_empty());
         if provider == SshAgentProvider::Custom && socket.is_none() {
             self.live_ssh.agent_keys = None;
             self.live_ssh.agent_keys_token = None;
@@ -1098,8 +1188,12 @@ impl Workbench {
         if let Some(tok) = self.send_service("ssh", 0, payload, cx) {
             self.live_ssh.agent_keys = Some(AgentKeysState::Loading);
             self.live_ssh.agent_keys_token = Some(tok);
-            cx.notify();
+        } else {
+            self.live_ssh.agent_keys_token = None;
+            self.live_ssh.agent_keys =
+                Some(AgentKeysState::Unavailable("request_failed".to_owned()));
         }
+        cx.notify();
     }
 
     pub(crate) fn confirm_delete_ssh_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
@@ -1140,6 +1234,7 @@ impl Workbench {
             return;
         }
         self.ensure_ssh_inputs(window, cx);
+        self.live_ssh.notice = None;
         let group = editing
             .and_then(|s| s.groups.first())
             .cloned()
@@ -1156,6 +1251,13 @@ impl Workbench {
         self.live_ssh.trusted_draft_key = None;
         self.live_ssh.quick_password = None;
         self.live_ssh.close_add();
+        self.settings.open_menu = None;
+        self.live_ssh.more_open = jump_server_id.is_some()
+            || editing.is_some_and(|s| {
+                !s.groups.is_empty() || s.tier == Some(SshTier::Production) || !s.note.is_empty()
+            });
+        self.live_ssh.host_touched = editing.is_some();
+        self.live_ssh.host_length = editing.map_or(0, |s| s.host.chars().count());
         self.init_ssh_inline_login(editing, window, cx);
         let (mode, name, alias, host, port, user, note, tier, sign_in, cred_id) = match editing {
             Some(s) => (
@@ -1209,11 +1311,65 @@ impl Workbench {
             sign_in,
             credential_id: cred_id,
         });
+        let initial = if editing.is_some() {
+            &self.live_ssh.name_input
+        } else {
+            &self.live_ssh.host_input
+        };
+        if let Some(input) = initial {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.notify();
     }
 
+    fn ssh_server_available(
+        &mut self,
+        draft: &ServerDraft,
+        host: &str,
+        port: u16,
+        user: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(snap) = self.live_ssh.snapshot.as_ref() else {
+            return false;
+        };
+        let name = self
+            .live_ssh
+            .name_input
+            .as_ref()
+            .map(|input| input.read(cx).value())
+            .unwrap_or_default();
+        if draft.duplicate(snap, host, port, user).is_some()
+            || draft.name_conflict(snap, &name).is_some()
+        {
+            self.live_ssh.host_touched = true;
+            cx.notify();
+            return false;
+        }
+        if self
+            .live_ssh
+            .group_input
+            .as_ref()
+            .is_some_and(|field| !valid_group(field.read(cx).value().trim()))
+        {
+            self.live_ssh.form_error = Some("invalid_group".into());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn submit_ssh_server_form(&mut self, cx: &mut Context<Self>) {
-        self.submit_ssh_server_form_with_trust(None, cx);
+        if self
+            .live_ssh
+            .server_draft
+            .as_ref()
+            .is_some_and(|s| s.mode == ServerFormMode::Add)
+        {
+            self.probe_ssh_draft(None, cx);
+        } else {
+            self.submit_ssh_server_form_with_trust(None, cx);
+        }
     }
 
     pub(crate) fn submit_ssh_server_form_with_trust(
@@ -1230,18 +1386,10 @@ impl Workbench {
         };
         if !self.local_ssh_available()
             || self.live_ssh.busy()
-            || [
-                &self.live_ssh.name_input,
-                &self.live_ssh.alias_input,
-                &self.live_ssh.host_input,
-                &self.live_ssh.user_input,
-                &self.live_ssh.port_input,
-                &self.live_ssh.note_input,
-                &self.live_ssh.group_input,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|ent| ent.read(cx).is_composing())
+            || self.live_ssh.form_composing(cx)
+            || self.live_ssh.draft_probe.as_ref().is_some_and(|probe| {
+                self.live_ssh.probe_target(cx).as_ref().ok() != Some(&probe.target)
+            })
         {
             return;
         }
@@ -1301,6 +1449,11 @@ impl Workbench {
                 }
             };
 
+        if (draft.mode != ServerFormMode::Add && port_raw.trim().is_empty())
+            || !self.ssh_server_available(&draft, &host, port, &username, cx)
+        {
+            return;
+        }
         let existing_cred = match &draft.mode {
             ServerFormMode::Edit(id) => snap
                 .servers
@@ -1321,6 +1474,9 @@ impl Workbench {
             match login.build_inline_login(
                 display_name,
                 existing_cred,
+                existing_cred.is_none()
+                    && draft.mode != ServerFormMode::Add
+                    && !login.forking_shared,
                 snap.encrypted_secrets,
                 self.theme,
                 cx,
@@ -1370,23 +1526,29 @@ impl Workbench {
         if let Some(login_val) = inline_login {
             payload["inlineLogin"] = login_val;
         }
-        self.live_ssh.draft_probe = None;
-        self.live_ssh.inline_login = None;
-        self.live_ssh.split_note = None;
-        self.live_ssh.trusted_draft_key = None;
         self.dispatch_ssh_mutation(payload, cx);
+        if self.live_ssh.pending_token.is_some() {
+            self.live_ssh.draft_probe = None;
+            self.live_ssh.inline_login = None;
+            self.live_ssh.split_note = None;
+            self.live_ssh.trusted_draft_key = None;
+            self.settings.open_menu = None;
+        }
     }
 
-    fn dispatch_ssh_mutation(&mut self, payload: Value, cx: &mut Context<Self>) {
+    fn dispatch_ssh_mutation(&mut self, mut payload: Value, cx: &mut Context<Self>) {
         if self.live_ssh.busy() || !self.local_ssh_available() {
             return;
         }
         self.live_ssh.form_error = None;
         self.live_ssh.notice = None;
+        payload["loginDetails"] = json!(true);
         if let Some(tok) = self.send_service("ssh", 0, payload, cx) {
             self.live_ssh.pending_token = Some((tok, PendingKind::Mutate));
-            cx.notify();
+        } else {
+            self.live_ssh.notice = Some((false, "request_failed".to_owned()));
         }
+        cx.notify();
     }
 
     fn ensure_ssh_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1399,11 +1561,7 @@ impl Workbench {
             let sub = cx.subscribe_in(&input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.live_ssh.form_error = None;
-                    if let Some(probe) = &this.live_ssh.draft_probe
-                        && probe.phase != DraftProbePhase::Connecting
-                    {
-                        this.live_ssh.draft_probe = None;
-                    }
+                    this.cancel_ssh_draft_probe(cx);
                     cx.notify();
                 } else if matches!(event, InputEvent::PressEnter { .. })
                     && !state.read(cx).is_composing()
@@ -1414,7 +1572,7 @@ impl Workbench {
             self.live_ssh.subscriptions.push(sub);
             input
         };
-        self.live_ssh.name_input = Some(make(t.tr("Display name (optional)", "显示名称（可选）")));
+        self.live_ssh.name_input = Some(make(t.setting("sshServers.addDialog.namePlaceholder")));
         self.live_ssh.alias_input = Some(make("prod-api"));
         self.live_ssh.user_input = Some(make("deploy"));
         self.live_ssh.port_input = Some(make("22"));
@@ -1430,41 +1588,59 @@ impl Workbench {
             &host_input,
             window,
             |this, state, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
+                let changed = matches!(event, InputEvent::Change);
+                let enter = matches!(event, InputEvent::PressEnter { .. });
+                if changed {
                     this.live_ssh.form_error = None;
-                    let is_add = this
-                        .live_ssh
-                        .server_draft
-                        .as_ref()
-                        .is_some_and(|d| d.mode == ServerFormMode::Add);
-                    if is_add {
-                        let raw = state.read(cx).value().to_string();
-                        if let Some((user, host, port)) = inline_login::parse_ssh_address(&raw) {
-                            this.live_ssh.split_note = Some(raw.trim().to_owned());
-                            state.update(cx, |s, cx| s.set_value(host, window, cx));
-                            if let Some(u) = user
-                                && let Some(ent) = &this.live_ssh.user_input
-                            {
-                                ent.update(cx, |s, cx| s.set_value(u, window, cx));
-                            }
-                            if let Some(p) = port
-                                && let Some(ent) = &this.live_ssh.port_input
-                            {
-                                ent.update(cx, |s, cx| s.set_value(p.to_string(), window, cx));
-                            }
-                        }
-                    }
-                    if let Some(probe) = &this.live_ssh.draft_probe
-                        && probe.phase != DraftProbePhase::Connecting
-                    {
-                        this.live_ssh.draft_probe = None;
-                    }
-                    cx.notify();
-                } else if matches!(event, InputEvent::PressEnter { .. })
-                    && !state.read(cx).is_composing()
+                    this.cancel_ssh_draft_probe(cx);
+                }
+                if (!changed && !enter && !matches!(event, InputEvent::Blur))
+                    || state.read(cx).is_composing()
                 {
+                    return;
+                }
+                let Some(draft) = this.live_ssh.server_draft.as_ref() else {
+                    return;
+                };
+                let is_add = draft.mode == ServerFormMode::Add;
+                let raw = state.read(cx).value().to_string();
+                let length = raw.chars().count();
+                let pasted = length > this.live_ssh.host_length + 1;
+                this.live_ssh.host_length = length;
+                this.live_ssh.host_touched |= !changed || pasted;
+                if changed
+                    && !this.live_ssh.split_note.as_deref().is_some_and(|src| {
+                        address::split_address(src).is_some_and(|(_, host, _)| host == raw)
+                    })
+                {
+                    this.live_ssh.split_note = None;
+                }
+                // Wait for blur on a typed address so a partial host or port is never split.
+                if is_add
+                    && (pasted || !changed)
+                    && let Some((user, host, port)) = address::split_address(&raw)
+                {
+                    this.live_ssh.split_note =
+                        (user.is_some() || port.is_some()).then(|| raw.trim().to_owned());
+                    this.live_ssh.host_length = host.chars().count();
+                    state.update(cx, |s, cx| s.set_value(host, window, cx));
+                    if let Some(u) = user
+                        && let Some(ent) = &this.live_ssh.user_input
+                    {
+                        ent.update(cx, |s, cx| s.set_value(u, window, cx));
+                    }
+                    if let Some(p) = port
+                        && let Some(ent) = &this.live_ssh.port_input
+                    {
+                        ent.update(cx, |s, cx| s.set_value(p.to_string(), window, cx));
+                    }
+                    if enter && let Some(login) = &this.live_ssh.inline_login {
+                        login.password.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                } else if enter {
                     this.submit_ssh_server_form(cx);
                 }
+                cx.notify();
             },
         );
         self.live_ssh.subscriptions.push(host_sub);
@@ -1541,63 +1717,119 @@ impl Workbench {
             .as_ref()
             .is_some_and(|probe| probe.token == Some(token))
         {
-            let (prev_request_id, prev_trusted_key) = self
-                .live_ssh
-                .draft_probe
-                .take()
-                .map_or((String::new(), None), |p| (p.request_id, p.trusted_key));
+            let Some(mut probe) = self.live_ssh.draft_probe.take() else {
+                return;
+            };
+            if self.live_ssh.form_composing(cx)
+                || self.live_ssh.probe_target(cx).as_ref().ok() != Some(&probe.target)
+            {
+                cx.notify();
+                return;
+            }
+            probe.token = None;
             match result {
                 Ok(val) => match serde_json::from_value::<DraftProbeResponse>(val) {
                     Ok(resp) => match resp.status.as_str() {
                         "verified" => {
-                            let trust = resp.algorithm.zip(resp.fingerprint).or(prev_trusted_key);
-                            self.submit_ssh_server_form_with_trust(trust, cx);
+                            let received = resp.algorithm.zip(resp.fingerprint);
+                            if let (Some((_, expected)), Some((algorithm, fingerprint))) =
+                                (&probe.trusted_key, &received)
+                                && probe.trusted_key != received
+                            {
+                                probe.phase = DraftProbePhase::Mismatch {
+                                    expected: Some(expected.clone()),
+                                    received: Some(fingerprint.clone()),
+                                    algorithm: Some(algorithm.clone()),
+                                };
+                                self.live_ssh.draft_probe = Some(probe);
+                                self.live_ssh.trusted_draft_key = None;
+                                cx.notify();
+                                return;
+                            }
+                            self.submit_ssh_server_form_with_trust(
+                                received.or(probe.trusted_key),
+                                cx,
+                            );
                             return;
                         }
                         "new_fingerprint" => {
                             if let (Some(algorithm), Some(fingerprint)) =
                                 (resp.algorithm, resp.fingerprint)
                             {
-                                self.live_ssh.draft_probe = Some(DraftProbeState {
-                                    request_id: prev_request_id,
-                                    token: None,
-                                    phase: DraftProbePhase::HostKey {
-                                        algorithm,
-                                        fingerprint,
-                                    },
-                                    trusted_key: None,
-                                });
+                                probe.phase = DraftProbePhase::HostKey {
+                                    algorithm,
+                                    fingerprint,
+                                };
+                                probe.trusted_key = None;
+                                self.live_ssh.trusted_draft_key = None;
+                                self.live_ssh.draft_probe = Some(probe);
                             } else {
                                 self.live_ssh.form_error = Some("request_failed".to_owned());
                             }
                         }
                         "mismatch" => {
-                            self.live_ssh.draft_probe = Some(DraftProbeState {
-                                request_id: prev_request_id,
-                                token: None,
-                                phase: DraftProbePhase::Mismatch {
-                                    expected: resp.expected_fingerprint,
-                                    received: resp.fingerprint,
-                                    algorithm: resp.algorithm,
-                                },
-                                trusted_key: None,
-                            });
+                            probe.phase = DraftProbePhase::Mismatch {
+                                expected: resp.expected_fingerprint,
+                                received: resp.fingerprint,
+                                algorithm: resp.algorithm,
+                            };
+                            probe.trusted_key = None;
+                            self.live_ssh.trusted_draft_key = None;
+                            self.live_ssh.draft_probe = Some(probe);
                         }
                         status => {
                             let auth_failed = status == "auth_failed";
-                            let message = resp
-                                .error
-                                .or(resp.error_code)
-                                .unwrap_or_else(|| status.to_owned());
-                            self.live_ssh.draft_probe = Some(DraftProbeState {
-                                request_id: prev_request_id,
-                                token: None,
-                                phase: DraftProbePhase::Problem {
-                                    auth_failed,
-                                    message,
-                                },
-                                trusted_key: prev_trusted_key,
-                            });
+                            let t = self.theme;
+                            let unreachable = matches!(status, "unreachable" | "error");
+                            let password =
+                                self.live_ssh.inline_login.as_ref().is_some_and(|l| {
+                                    l.mode == inline_login::InlineLoginMode::Password
+                                });
+                            let field = |input: &Option<Entity<InputState>>| {
+                                input
+                                    .as_ref()
+                                    .map(|e| e.read(cx).value().trim().to_owned())
+                                    .unwrap_or_default()
+                            };
+                            let message = if status == "git_only" {
+                                t.setting("sshServers.addDialog.gitOnly").to_owned()
+                            } else if auth_failed
+                                && password
+                                && matches!(
+                                    resp.error_code.as_deref(),
+                                    None | Some(
+                                        "auth_failed" | "password_required" | "too_many_failures"
+                                    )
+                                )
+                            {
+                                t.setting("sshServers.addDialog.wrongPassword")
+                                    .replace("{{user}}", &field(&self.live_ssh.user_input))
+                            } else if unreachable {
+                                let port = field(&self.live_ssh.port_input);
+                                let title = t
+                                    .setting("sshServers.addDialog.unreachableTitle")
+                                    .replace("{{host}}", &field(&self.live_ssh.host_input))
+                                    .replace(
+                                        "{{port}}",
+                                        if port.is_empty() { "22" } else { &port },
+                                    );
+                                match resp.error.filter(|s| !s.trim().is_empty()) {
+                                    Some(detail) => format!("{title} · {detail}"),
+                                    None => title,
+                                }
+                            } else {
+                                resp.error
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        safe_error_text("request_failed", t).to_owned()
+                                    })
+                            };
+                            probe.phase = DraftProbePhase::Problem {
+                                unreachable,
+                                auth_failed,
+                                message,
+                            };
+                            self.live_ssh.draft_probe = Some(probe);
                         }
                     },
                     Err(_) => {
@@ -1614,16 +1846,10 @@ impl Workbench {
         if self.live_ssh.key_files_token == Some(token) {
             self.live_ssh.key_files_token = None;
             self.live_ssh.key_files_loading = false;
-            match result {
-                Ok(val) => {
-                    let files = serde_json::from_value::<Vec<LocalKeyFile>>(val["files"].clone())
-                        .unwrap_or_default();
-                    self.live_ssh.key_files = Some(files);
-                }
-                Err(_) => {
-                    self.live_ssh.key_files = Some(Vec::new());
-                }
-            }
+            self.live_ssh.key_files = result.ok().and_then(|val| {
+                serde_json::from_value::<Vec<LocalKeyFile>>(val["files"].clone()).ok()
+            });
+            self.live_ssh.key_files_error = self.live_ssh.key_files.is_none();
             cx.notify();
             return;
         }
@@ -1631,9 +1857,12 @@ impl Workbench {
             self.live_ssh.agent_keys_token = None;
             match result {
                 Ok(val) if val["state"].as_str() == Some("ok") => {
-                    let keys = serde_json::from_value::<Vec<AgentKeyInfo>>(val["keys"].clone())
-                        .unwrap_or_default();
-                    self.live_ssh.agent_keys = Some(AgentKeysState::Ok(keys));
+                    self.live_ssh.agent_keys = Some(
+                        match serde_json::from_value::<Vec<AgentKeyInfo>>(val["keys"].clone()) {
+                            Ok(keys) => AgentKeysState::Ok(keys),
+                            Err(_) => AgentKeysState::Unavailable("invalid_response".into()),
+                        },
+                    );
                 }
                 Ok(val) => {
                     let reason = val["reason"].as_str().unwrap_or("unavailable").to_owned();
@@ -1753,6 +1982,15 @@ impl Workbench {
             }
             (PendingKind::Mutate, Err(code)) => {
                 self.live_ssh.reprobe_after_mutate = None;
+                if let Some(draft) = self.live_ssh.server_draft.as_ref() {
+                    let editing = self.live_ssh.snapshot.as_ref().and_then(|snap| snap.servers.iter()
+                        .find(|s| Some(s.id.as_str()) == draft.editing_id())).cloned();
+                    self.init_ssh_inline_login(editing.as_ref(), window, cx);
+                    if let Some(draft) = &mut self.live_ssh.server_draft {
+                        draft.credential_id = editing.as_ref().and_then(|s| s.credential_id.clone());
+                        draft.sign_in = editing.as_ref().map_or(SshSignIn::Credential, |s| s.sign_in);
+                    }
+                }
                 self.live_ssh.confirm = None;
                 self.live_ssh.notice = Some((false, code));
             }

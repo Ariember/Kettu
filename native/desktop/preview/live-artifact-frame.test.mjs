@@ -575,6 +575,39 @@ async function verifyBuilder(frameMod, webHtml) {
     locale: 'en',
     threads: [],
   }
+  const embedded = { id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3', page: 'map' }
+  const deckWithDiagram = JSON.parse(slidesInput.sourceText)
+  deckWithDiagram.slides = [
+    { layout: 'diagram', diagram: embedded.id, page: embedded.page, caption: 'Figure 1' },
+    {
+      layout: 'blank',
+      elements: [
+        {
+          type: 'diagram',
+          x: 20,
+          y: 20,
+          w: 400,
+          h: 220,
+          diagram: embedded.id,
+          page: embedded.page,
+        },
+      ],
+    },
+  ]
+  let diagramReads = 0
+  const diagramBuilt = await buildArtifactFrameWindow({
+    ...slidesInput,
+    sourceText: JSON.stringify(deckWithDiagram),
+    readDiagram: async (ref) => {
+      assert.deepEqual(ref, embedded)
+      diagramReads++
+      return 'data:image/svg+xml;base64,PHN2Zy8+'
+    },
+  })
+  assert.equal(diagramReads, 1)
+  assert.ok(diagramBuilt.document.includes('Figure 1'))
+  assert.ok(diagramBuilt.document.includes('data:image/svg+xml;base64,PHN2Zy8+'))
+
   const slidesBuilt = await buildArtifactFrameWindow(slidesInput)
   assert.ok(slidesBuilt.document.includes('Shipped v2'))
   assert.ok(slidesBuilt.document.includes('Keep brief'))
