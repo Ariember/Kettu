@@ -26,6 +26,32 @@ const VERSION: u8 = 1;
 pub(crate) const MAX_PROMPT_UNITS: usize = 256 * 1024;
 const AUTO_PAGE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(350);
 
+fn live_target(launch_zh: Option<bool>) -> transport::Target {
+    let system_zh = crate::Theme::system_zh();
+    match launch_zh {
+        Some(launch_zh) => transport::Target::LiveWithLanguage {
+            system_zh,
+            launch_zh,
+        },
+        None => transport::Target::Live { zh: system_zh },
+    }
+}
+
+pub(crate) struct StartupHost(transport::Connection);
+
+impl StartupHost {
+    fn target(options: &crate::Options) -> Option<transport::Target> {
+        (options.scene == crate::Scene::Live).then(|| live_target(options.zh))
+    }
+
+    pub(crate) fn launch(options: &crate::Options, shutdown: &Shutdown) -> Option<Self> {
+        let connection = transport::connect(Self::target(options)?);
+        // Even a failed font or window initialization must release the profile.
+        shutdown.track(&connection);
+        Some(Self(connection))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OlderPageState {
     pub(crate) has_more: bool,
@@ -1071,6 +1097,15 @@ impl Workbench {
     }
 
     pub(crate) fn connect_host(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.connect_host_with(None, window, cx);
+    }
+
+    pub(crate) fn connect_host_with(
+        &mut self,
+        startup: Option<StartupHost>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_remote_workspace() {
             self.reconnect_remote_workspace(window, cx);
             return;
@@ -1096,15 +1131,12 @@ impl Workbench {
             self.sessions[self.active].agent = crate::session::FAKE_AGENT;
         }
         let allow_notifications = self.live.is_some() && !self.demo && cfg!(not(test));
+        if let Some(StartupHost(connection)) = startup {
+            self.bind_host_inner(connection, allow_notifications, false, window, cx);
+            return;
+        }
         let target = if self.live.is_some() {
-            let system_zh = crate::ui::Theme::system(cx).zh;
-            match self.live_settings.launch_language() {
-                Some(launch_zh) => transport::Target::LiveWithLanguage {
-                    system_zh,
-                    launch_zh,
-                },
-                None => transport::Target::Live { zh: system_zh },
-            }
+            live_target(self.live_settings.launch_language())
         } else {
             transport::Target::Test
         };
@@ -1812,6 +1844,37 @@ mod tests {
     use super::*;
     use crate::thread_insights::{SessionInsights, model::detect_newly_finished_thought};
     use gpui::{ListOffset, px};
+
+    #[test]
+    fn startup_host_requires_a_live_launch_and_keeps_the_language_override() {
+        let target = |args: &str| {
+            let options =
+                crate::Options::parse(args.split_whitespace().map(str::to_owned)).unwrap();
+            StartupHost::target(&options)
+        };
+        for args in [
+            "--local",
+            "--demo",
+            "--welcome",
+            "--empty",
+            "--history",
+            "--permissions",
+        ] {
+            assert!(target(args).is_none(), "{args}");
+        }
+        #[cfg(not(feature = "bundled-host"))]
+        assert!(target("--test-host").is_none());
+        assert!(matches!(
+            target("--live"),
+            Some(transport::Target::Live { .. })
+        ));
+        for (args, zh) in [("--live --zh", true), ("--live --en", false)] {
+            assert!(matches!(
+                target(args),
+                Some(transport::Target::LiveWithLanguage { launch_zh, .. }) if launch_zh == zh
+            ));
+        }
+    }
 
     fn thread() -> (RemoteSession, Session) {
         (

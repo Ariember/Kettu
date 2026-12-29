@@ -47,13 +47,25 @@ test(
       const chunks = new Map(
         bundle.output.filter((file) => file.type === 'chunk').map((file) => [file.fileName, file]),
       )
-      const startup = new Set([host])
-      for (const chunk of startup) {
-        for (const name of chunk.imports) {
-          assert.notEqual(name, 'node:sqlite')
-          const dependency = chunks.get(name)
-          if (dependency) startup.add(dependency)
+      function staticChunks(entry) {
+        const loaded = new Set([entry])
+        for (const chunk of loaded) {
+          for (const name of chunk.imports) {
+            const dependency = chunks.get(name)
+            if (dependency) loaded.add(dependency)
+          }
         }
+        return loaded
+      }
+      const startup = staticChunks(host)
+      for (const chunk of startup) assert.ok(!chunk.imports.includes('node:sqlite'))
+      // Every eager file costs a synchronous CommonJS lookup and read on launch.
+      assert.ok(startup.size <= 50, `Host startup loads ${startup.size} files`)
+      const shared = [...startup].find((chunk) => chunk.name === 'host-startup')
+      assert.ok(shared)
+      for (const entry of chunks.values()) {
+        if (!entry.isEntry || entry === host) continue
+        assert.ok(!staticChunks(entry).has(shared), entry.fileName)
       }
       const loaded = [...startup].flatMap((chunk) => Object.keys(chunk.modules))
       const deferred = [

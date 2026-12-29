@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { defineConfig, runnerImport } from 'vite'
+import { defineConfig, normalizePath, runnerImport } from 'vite'
 import { csstreeInlineData } from '../../../tools/build/csstree-inline-data.ts'
 import { pageRuntime } from '../../../tools/build/page-runtime.ts'
 import { pluginEngine } from '../../../tools/build/plugin-engine.ts'
@@ -27,6 +27,8 @@ const { module: colors } = await runnerImport<typeof import('./live-theme-colors
 export default defineConfig(({ mode }) => {
   const packaged = mode === 'desktop'
   const entry = mode === 'service-check' ? 'live-service' : 'live-host'
+  const hostEntry = normalizePath(resolve(root, 'native/desktop/preview', entry + '.ts'))
+  const otherEntryModules = new Set<string>()
   return {
     root,
     envDir: false,
@@ -62,6 +64,17 @@ export default defineConfig(({ mode }) => {
             this.error('Unsupported live module')
           }
         },
+        // Keep the bootstrap and workers independent of the host's startup chunk.
+        // Only follow static imports: desktop.ts loads the host after enabling the cache.
+        buildEnd() {
+          otherEntryModules.clear()
+          for (const id of this.getModuleIds()) {
+            if (id !== hostEntry && this.getModuleInfo(id)?.isEntry) otherEntryModules.add(id)
+          }
+          for (const id of otherEntryModules) {
+            for (const dep of this.getModuleInfo(id)?.importedIds ?? []) otherEntryModules.add(dep)
+          }
+        },
       },
       ssh2PureJs(),
       csstreeInlineData(),
@@ -90,7 +103,7 @@ export default defineConfig(({ mode }) => {
       minify: false,
       rolldownOptions: {
         input: {
-          [entry]: resolve(root, 'native/desktop/preview', entry + '.ts'),
+          [entry]: hostEntry,
           ...(packaged ? { desktop: resolve(root, 'native/desktop/preview/desktop.ts') } : {}),
           'thread-worker': source('threads/worker.ts'),
           'usage-worker': source('usage/worker.ts'),
@@ -104,6 +117,19 @@ export default defineConfig(({ mode }) => {
         external: [/^node:/, /^node-datachannel(\/|$)/],
         output: {
           format: 'cjs',
+          // Avoid opening a separate CommonJS file for each combination of lazy consumers.
+          codeSplitting: {
+            groups: [
+              {
+                name: 'host-startup',
+                tags: ['$initial'],
+                minShareCount: 2,
+                includeDependenciesRecursively: false,
+                test: (id) =>
+                  !otherEntryModules.has(id) && !id.endsWith('/preview/live-service.ts'),
+              },
+            ],
+          },
           // One non-Latin-1 character makes V8 retain the whole host script as two-byte text.
           charset: 'ascii',
           comments: { jsdoc: false },

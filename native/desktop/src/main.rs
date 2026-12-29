@@ -670,12 +670,6 @@ impl Workbench {
                 .unwrap_or(true)
             });
         }
-        if matches!(options.scene, Scene::Host | Scene::Live) {
-            app.connect_host(window, cx);
-        }
-        if options.opened_at_login {
-            window.minimize_window();
-        }
         app
     }
 
@@ -841,6 +835,8 @@ fn main() -> ExitCode {
     let exit = result.clone();
     let shutdown = host::Shutdown::default();
     let hosts = shutdown.clone();
+    // Overlap the host module load with GPUI, font and window initialization.
+    let startup_host = host::StartupHost::launch(&options, &shutdown);
     let app = gpui_platform::application().with_assets(ui::Assets);
     if let Some(tx) = open_url_tx {
         app.on_open_urls(move |urls| {
@@ -919,6 +915,12 @@ fn main() -> ExitCode {
         let opening = cx.open_window(window_options, move |window, cx| {
             let view = cx.new(|cx| {
                 let mut view = Workbench::new(&options, theme, hosts, window, cx);
+                if startup_host.is_some() || options.scene == Scene::Host {
+                    view.connect_host_with(startup_host, window, cx);
+                }
+                if options.opened_at_login {
+                    window.minimize_window();
+                }
                 if let Some(tracker) = tracker {
                     view.window_bounds = tracker;
                     cx.observe_window_bounds(window, |this, window, cx| {

@@ -246,13 +246,17 @@ impl Theme {
         self.ui / f32::from(crate::settings::DEFAULT_UI_SIZE)
     }
 
+    pub(crate) fn system_zh() -> bool {
+        sys_locale::get_locale().is_some_and(|s| s.to_ascii_lowercase().starts_with("zh"))
+    }
+
     pub(crate) fn system(cx: &App) -> Self {
         Self {
             dark: matches!(
                 cx.window_appearance(),
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
-            zh: sys_locale::get_locale().is_some_and(|s| s.to_ascii_lowercase().starts_with("zh")),
+            zh: Self::system_zh(),
             ui: 13.,
             prose: 14.,
             reduce_motion: cx.reduce_motion(),
