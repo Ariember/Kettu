@@ -288,12 +288,7 @@ async fn session_details(
                 "[x] Check the report\n[>] Compare monthly totals\n[ ] Export the slides",
                 "[x] 检查报告\n[>] 对比每月统计数据\n[ ] 导出幻灯片",
             );
-            s.append([crate::Message::Tool {
-                title: "Plan".into(),
-                body: body.into(),
-                info: None,
-                expanded: false,
-            }]);
+            s.set_fixture_plan(body);
             cx.notify();
             (owner, app.layout.board_last_open)
         })
@@ -318,9 +313,7 @@ async fn session_details(
     cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             let s = &mut app.sessions[owner];
-            s.invalidate_message_history();
-            s.messages.pop();
-            s.list.splice(s.messages.len()..s.messages.len() + 1, 0);
+            s.host_info.task_plan = None;
             app.layout.board_last_open = previous_board;
             cx.notify();
         })

@@ -52,7 +52,9 @@ pub(crate) struct HostInfo {
 pub(crate) struct TaskPlan {
     pub(crate) current: bool,
     pub(crate) updated_at: Option<i64>,
-    pub(crate) earlier_body: Option<String>,
+    body: String,
+    #[serde(skip)]
+    pub(crate) progress: Option<std::sync::Arc<crate::board::PlanProgress>>,
 }
 
 impl HostInfo {
@@ -809,8 +811,25 @@ impl Session {
                 Err(error) => eprintln!("Ignoring invalid host creation time: {error}"),
             }
         }
+        // Streaming frames repeat the latest plan. Share the parsed steps between the header and board.
+        if let Some(plan) = &mut info.task_plan {
+            plan.progress = match self.host_info.task_plan.as_mut() {
+                Some(old) if old.body == plan.body => old.progress.take(),
+                _ => crate::board::PlanProgress::parse(&plan.body).map(std::sync::Arc::new),
+            };
+        }
         self.context_percent = info.context_percent;
         self.host_info = info;
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn set_fixture_plan(&mut self, body: &str) {
+        self.host_info.task_plan = Some(TaskPlan {
+            current: true,
+            updated_at: None,
+            body: body.into(),
+            progress: crate::board::PlanProgress::parse(body).map(std::sync::Arc::new),
+        });
     }
 
     pub(crate) fn blank(project: String, t: Theme) -> Self {

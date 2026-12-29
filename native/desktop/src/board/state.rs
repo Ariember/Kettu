@@ -162,7 +162,7 @@ pub(crate) struct BoardState {
     pub(super) live_project: Option<super::live::LiveProjectView>,
     pub(super) git_query_key: Option<(usize, String)>,
     pub(super) demo: Vec<DemoArtifact>,
-    pub(super) plan: Option<PlanProgress>,
+    pub(super) plan: Option<Arc<PlanProgress>>,
     pub(super) expanded: Option<usize>,
     pub(crate) expanded_bg: Option<String>,
     pub(super) revision: Option<Revision>,
@@ -439,8 +439,32 @@ impl BoardState {
         }
     }
 
+    fn sync_plan(&mut self, session: &Session) {
+        let plan = session
+            .host_info
+            .task_plan
+            .as_ref()
+            .filter(|plan| plan.current)
+            .and_then(|plan| plan.progress.as_ref());
+        if self.plan.as_ref().filter(|p| !p.steps.is_empty()) != plan {
+            self.plan = plan.cloned();
+            // A step can wrap to a different height without changing the row count.
+            let end = self
+                .rows
+                .iter()
+                .take_while(|row| matches!(row, Row::Plan | Row::Step(_)))
+                .count();
+            if end > 0 {
+                self.list.remeasure_items(0..end);
+            }
+            self.prepared = None;
+        }
+    }
+
     pub(super) fn sync(&mut self, id: usize, s: &Session, cx: &mut Context<Workbench>) {
         self.select_session(id);
+        // Plan-only frames leave the message revision unchanged.
+        self.sync_plan(s);
         let stamp = Revision::new(id, s);
         if self.revision == Some(stamp)
             || self
@@ -578,8 +602,6 @@ impl BoardState {
         self.groups = Default::default();
         let mut refs = BTreeSet::new();
         let mut artifacts = BTreeSet::new();
-        self.plan = None;
-        let mut current_turn = true;
         for (ix, entry) in self.items.iter().enumerate().rev() {
             match &entry.item {
                 Entry::Agent(agent) => self.groups[Section::Agents.index()].insert(ix, agent.state),
@@ -594,10 +616,6 @@ impl BoardState {
                 {
                     self.groups[Section::Artifacts.index()].insert_limited(ix)
                 }
-                Entry::Plan(plan) if current_turn && self.plan.is_none() => {
-                    self.plan = Some(plan.clone())
-                }
-                Entry::LastPrompt => current_turn = false,
                 _ => {}
             }
         }
@@ -699,14 +717,16 @@ impl BoardState {
             return;
         }
         self.prepared = Some(inputs);
-        if self.plan.as_ref().is_none_or(|plan| plan.msg_ix.is_none()) {
+        if self.plan.as_ref().is_none_or(|plan| plan.steps.is_empty()) {
             self.plan = progress
                 .filter(|&(_, total)| total > 0)
-                .map(|(done, total)| PlanProgress {
-                    done: done.min(total),
-                    total,
-                    msg_ix: None,
-                    steps: Vec::new(),
+                .map(|(done, total)| {
+                    Arc::new(PlanProgress {
+                        done: done.min(total),
+                        total,
+                        step: None,
+                        steps: Vec::new(),
+                    })
                 });
         }
         let mut rows = Vec::new();
@@ -839,13 +859,25 @@ mod tests {
 
     #[test]
     fn latest_plan_is_scoped_to_the_current_turn_and_falls_back_to_summary() {
-        let mut board = snapshot(&[
-            Message::User("request".into()),
-            tool("Plan", "[ ] Old"),
-            tool("Plan", "[x] Read\n[>] 复查\n[ ] Test"),
-        ]);
+        let mut board = snapshot(&[tool("Plan", "[ ] unrelated tool")]);
+        assert!(board.rows.is_empty());
+        let mut session = Session::new(String::new(), "plan", "Codex", Vec::new());
+        let update = |board: &mut BoardState, session: &mut Session, body: &str, current: bool| {
+            session.apply_host_info(
+                serde_json::from_value(serde_json::json!({
+                    "taskPlan": { "current": current, "body": body }
+                }))
+                .unwrap(),
+            );
+            board.sync_plan(session);
+            board.prepare_rows(None);
+        };
+        update(&mut board, &mut session, "[ ] Old", true);
+        assert_eq!(board.rows, [Row::Plan, Row::Step(0)]);
+        let body = "[x] Read\n[>] 复查\n[ ] Test";
+        update(&mut board, &mut session, body, true);
         let plan = board.plan.as_ref().unwrap();
-        assert_eq!((plan.done, plan.total, plan.msg_ix), (1, 3, Some(2)));
+        assert_eq!((plan.done, plan.total, plan.step), (1, 3, Some(1)));
         assert_eq!(
             board.rows,
             [Row::Plan, Row::Step(0), Row::Step(1), Row::Step(2)]
@@ -853,15 +885,11 @@ mod tests {
         board.toggle_plan();
         board.prepare_rows(None);
         assert_eq!(board.rows, [Row::Plan]);
-        board
-            .items
-            .extend(index_messages(3, &[Message::User("next".into())], true));
-        board.rebuild_groups();
-        board.prepare_rows(None);
+        update(&mut board, &mut session, body, false);
         assert!(board.rows.is_empty());
         board.prepare_rows(Some((5, 6)));
         let plan = board.plan.as_ref().unwrap();
-        assert_eq!((plan.done, plan.total, plan.msg_ix), (5, 6, None));
+        assert_eq!((plan.done, plan.total, plan.step), (5, 6, None));
         assert_eq!(board.rows, [Row::Plan]);
         board.prepare_rows(Some((0, 0)));
         assert!(board.rows.is_empty());
@@ -1005,7 +1033,10 @@ mod tests {
 
     #[test]
     fn animation_frames_reuse_rows_until_the_board_changes() {
-        let mut board = snapshot(&[tool("Plan", "[>] Inspect\n[ ] Verify")]);
+        let mut board = BoardState {
+            plan: PlanProgress::parse("[>] Inspect\n[ ] Verify").map(Arc::new),
+            ..Default::default()
+        };
         board.prepare_rows(None);
         let prepared = board.prepared;
         assert!(prepared.is_some());

@@ -21,7 +21,7 @@ use genui::{
     GenUiDraft, GenUiValue, collect_preview_state_map, collect_state_map, is_scope_active,
     is_submit_action_disabled,
 };
-pub(crate) use view::{RenderOpts, error_text, render_card};
+pub(crate) use view::{RenderOpts, error_text, preview_excerpt, render_card};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -618,6 +618,22 @@ pub(crate) struct Review {
     pub market_publish: Option<MarketPublishConfig>,
     #[serde(default)]
     pub project_mcp: Option<ProjectMcpConfig>,
+    pub memory: Option<Box<MemoryConfig>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct MemoryConfig {
+    pub layer: String,
+    pub title: String,
+    pub step: bool,
+}
+
+impl Review {
+    pub(crate) fn is_memory_step(&self) -> bool {
+        self.kind == ReviewKind::Memory
+            && matches!(self.status, ReviewStatus::Applied | ReviewStatus::Undone)
+            && self.memory.as_ref().is_some_and(|m| m.step)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1415,7 +1431,7 @@ impl State {
             .filter(|s| !s.is_empty())
     }
 
-    pub(super) fn preview_expanded(&self, row_id: usize, anchor: &str) -> bool {
+    pub(crate) fn preview_expanded(&self, row_id: usize, anchor: &str) -> bool {
         self.expanded_previews
             .contains(&(row_id, anchor.to_owned()))
     }

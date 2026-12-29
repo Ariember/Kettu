@@ -603,7 +603,6 @@ impl Workbench {
                         .child(self.locate_button(msg, cx)),
                 );
             }
-            _ => {}
         }
         body
     }

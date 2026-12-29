@@ -84,6 +84,21 @@ writeFileSync(
   join(output, 'tool_labels.rs'),
   'match tool {\n' + toolLabels.join('\n') + '\n_ => None,\n}\n',
 )
+const memoryProposals = ['proposal', 'botProposal'].flatMap((scope) =>
+  Object.entries(sessionEn.memory[scope]).map(([op, words]) => {
+    const zh = sessionZh.memory[scope][op]
+    const fields = Object.entries(words).map(([key, en]) => {
+      if (!zh[key])
+        throw new Error('Missing memory translation for ' + scope + '.' + op + '.' + key)
+      return `${key}: t.tr(${JSON.stringify(en)}, ${JSON.stringify(zh[key])})`
+    })
+    return `(${scope === 'botProposal'}, ${JSON.stringify(op)}) => ProposalWords { ${fields.join(', ')} },`
+  }),
+)
+writeFileSync(
+  join(output, 'memory_proposals.rs'),
+  'match (bot, op) {\n' + memoryProposals.join('\n') + '\n_ => return None,\n}\n',
+)
 // Use the same time-of-day and returning-user phrases as NewSessionView.
 const greetingEn = sessionEn.newSession.greeting
 const greetingZh = sessionZh.newSession.greeting

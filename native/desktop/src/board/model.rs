@@ -175,14 +175,14 @@ pub(crate) struct PlanStepItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlanProgress {
-    pub(crate) msg_ix: Option<usize>,
+    pub(crate) step: Option<usize>,
     pub(crate) done: usize,
     pub(crate) total: usize,
     pub(crate) steps: Vec<PlanStepItem>,
 }
 
 impl PlanProgress {
-    pub(crate) fn parse(msg_ix: Option<usize>, body: &str) -> Option<Self> {
+    pub(crate) fn parse(body: &str) -> Option<Self> {
         let steps: Vec<_> = body
             .lines()
             .filter_map(|line| {
@@ -200,8 +200,10 @@ impl PlanProgress {
                 })
             })
             .collect();
+        let position = |state| steps.iter().position(|step| step.state == state);
+        let step = position(PlanStepState::InProgress).or_else(|| position(PlanStepState::Pending));
         (!steps.is_empty()).then(|| Self {
-            msg_ix,
+            step,
             done: steps
                 .iter()
                 .filter(|s| s.state == PlanStepState::Completed)
@@ -604,8 +606,6 @@ fn infer_artifact_kind(title: &str) -> BoardArtifactKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
-    LastPrompt,
-    Plan(PlanProgress),
     Agent(Agent),
     Command(Command),
     Reference(GitHubReference),
@@ -664,17 +664,9 @@ pub(super) fn index_messages(
         let tail = offset + 1 == messages.len();
         let mut push = |item| entries.push(IndexedEntry { msg_ix, item });
         let text = match message {
-            Message::User(text) => {
-                push(Entry::LastPrompt);
-                text
-            }
-            Message::Assistant(text) => text,
+            Message::User(text) | Message::Assistant(text) => text,
             Message::Tool { title, body, .. } => {
-                if title.eq_ignore_ascii_case("plan") || title == "计划" {
-                    if let Some(plan) = PlanProgress::parse(Some(msg_ix), body) {
-                        push(Entry::Plan(plan));
-                    }
-                } else if let Some(name) = subagent(title) {
+                if let Some(name) = subagent(title) {
                     push(Entry::Agent(Agent {
                         title: name.into(),
                         subtitle: last_line(body).unwrap_or_default(),

@@ -1010,6 +1010,54 @@ fn scroll_anchor_helpers_preserve_position_on_append_and_turn_collapse() {
 }
 
 #[test]
+fn memory_steps_share_tool_runs_but_never_expand_raw_review_details() {
+    use crate::session::ToolInfo;
+    let step = |op: &str, status: &str| {
+        let info = serde_json::from_value::<ToolInfo>(serde_json::json!({
+            "kind":"other", "status":"completed", "path":null, "changes":[],
+            "review":{
+                "kind":"memory", "status":status, "op":op, "digest":"a".repeat(64),
+                "memory":{"step":true, "layer":"project", "title":"Files / Windows"}
+            }
+        }))
+        .unwrap();
+        Message::Tool {
+            title: "Memory".into(),
+            body: "Layer: Project".into(),
+            info: Some(Arc::new(info)),
+            expanded: false,
+        }
+    };
+    let messages = [step("update", "applied"), step("forget", "undone")];
+    let mut t = test_theme();
+    for (i, msg) in messages.iter().enumerate() {
+        assert!(is_groupable_tool(msg));
+        let Message::Tool {
+            title,
+            body,
+            info: Some(info),
+            ..
+        } = msg
+        else {
+            unreachable!()
+        };
+        assert!(!tool_has_expandable_body(title, body, Some(info), false));
+        let meta = described_tool(title, body, info, t);
+        assert_eq!(meta.verb.as_ref(), ["Updated memory", "Forgot"][i]);
+        assert_eq!(meta.target.as_deref(), Some("Files / Windows"));
+        assert_eq!(
+            meta.status,
+            [ToolStatus::Completed, ToolStatus::Cancelled][i]
+        );
+    }
+    let summary = summarize_tool_group(&messages, 0, 1, false, t);
+    assert_eq!(summary.glyphs, ["Notebook01Icon"]);
+    assert_eq!(summary.label(t), "Updated memory 2 times");
+    t.zh = true;
+    assert_eq!(summary.label(t), "更新了 2 次记忆");
+}
+
+#[test]
 fn review_cards_stay_standalone_and_split_tool_runs() {
     use crate::review_live::{Review, ReviewKind, ReviewRisk, ReviewStatus};
     use crate::session::ToolInfo;
@@ -1058,6 +1106,7 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
                 file_access: None,
                 market_publish: None,
                 project_mcp: None,
+                memory: None,
             }),
             ..Default::default()
         })),

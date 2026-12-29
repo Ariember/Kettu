@@ -516,7 +516,7 @@ fn format_handoff_bytes(bytes: u64) -> String {
     }
 }
 
-fn preview_excerpt(preview: &str, expanded: bool) -> (String, bool) {
+pub(crate) fn preview_excerpt(preview: &str, expanded: bool) -> (String, bool) {
     let lines: Vec<&str> = preview.lines().collect();
     if expanded || (lines.len() <= 6 && preview.chars().count() <= 360) {
         return (

@@ -37,7 +37,8 @@ pub(super) struct PendingCard {
     pub title: StyledText,
     pub glyph: &'static str,
     pub target: String,
-    pub reason: String,
+    pub badge: Option<&'static str>,
+    pub reason: Option<gpui::AnyElement>,
     pub preview_title: String,
     pub preview: Vec<PreviewItem>,
     pub deny_label: &'static str,
@@ -48,7 +49,7 @@ pub(super) struct PendingCard {
     pub disabled: bool,
     pub digest: String,
     pub anchor: Option<String>,
-    pub can_allow: bool,
+    pub allow: Option<ReviewDecision>,
     pub can_always: bool,
     pub can_deny: bool,
 }
@@ -164,6 +165,20 @@ fn action_button(props: ActionButtonProps, t: Theme) -> gpui::Stateful<Div> {
                     .child(key),
             )
         })
+}
+
+pub(super) fn request_title(agent: &str, action: &str, t: Theme) -> StyledText {
+    let connector = t.tr(" wants to ", " 想要");
+    let text = format!("{agent}{connector}{action}");
+    let action_start = agent.len() + connector.len();
+    styled_with_bold(
+        text,
+        &[
+            (0, agent.len()),
+            (action_start, action_start + action.len()),
+        ],
+        t,
+    )
 }
 
 pub(super) fn styled_with_bold(
@@ -351,7 +366,7 @@ pub(super) fn render_pending(
 
     let key_anchor = spec.anchor.clone();
     let key_digest = spec.digest.clone();
-    let key_allow = enabled && spec.can_allow && !spec.incomplete_scope;
+    let allow = spec.allow.filter(|_| !spec.incomplete_scope);
     let key_deny = enabled && spec.can_deny;
 
     let avatar = div()
@@ -380,7 +395,20 @@ pub(super) fn render_pending(
                 .text_size(px(t.ui))
                 .line_height(px(20.))
                 .text_color(t.c("thread-prose"))
-                .child(spec.title),
+                .child(spec.title)
+                .when_some(spec.badge, |d, label| {
+                    d.flex().flex_wrap().items_center().gap(px(6.)).child(
+                        div()
+                            .flex_none()
+                            .rounded(px(4.))
+                            .bg(t.c("bg-subtle"))
+                            .px(px(6.))
+                            .text_size(px(11. * t.ui_scale()))
+                            .line_height(px(18. * t.ui_scale()))
+                            .text_color(t.c("text-tertiary"))
+                            .child(label),
+                    )
+                }),
         )
         .when(!spec.target.is_empty(), |d| {
             d.child(
@@ -424,13 +452,19 @@ pub(super) fn render_pending(
         .child(avatar)
         .child(heading);
 
+    // A focused child handles Enter on key-up. Keep the card shortcut from firing first.
+    let child_key = |event: &gpui::KeyDownEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
+        if event.keystroke.key == "enter" {
+            cx.stop_propagation();
+        }
+    };
     let has_preview = !spec.preview.is_empty();
     let mut body = col()
         .w_full()
         .min_w_0()
         .when(!has_preview && !spec.incomplete_scope, |d| d.pb(px(14.)))
         .child(head)
-        .when(!spec.reason.is_empty(), |d| {
+        .when_some(spec.reason, |d, reason| {
             d.child(
                 div()
                     .min_w_0()
@@ -444,7 +478,8 @@ pub(super) fn render_pending(
                     .line_height(px(18.))
                     .text_color(t.c("thread-prose"))
                     .whitespace_normal()
-                    .child(spec.reason),
+                    .on_key_down(child_key)
+                    .child(reason),
             )
         });
 
@@ -597,6 +632,7 @@ pub(super) fn render_pending(
     }
 
     let mut buttons = row()
+        .on_key_down(child_key)
         .w_full()
         .min_w_0()
         .flex_wrap()
@@ -655,7 +691,7 @@ pub(super) fn render_pending(
         buttons = buttons.child(deny_btn);
     }
 
-    if spec.can_allow && !spec.incomplete_scope {
+    if let Some(decision) = allow {
         let anchor = spec.anchor.clone();
         let digest = spec.digest.clone();
         let allow_btn = action_button(
@@ -685,7 +721,7 @@ pub(super) fn render_pending(
                             msg_ix,
                             anchor,
                             digest: digest.clone(),
-                            decision: ReviewDecision::Use,
+                            decision,
                             option_id: None,
                             note: None,
                             action_id: None,
@@ -749,7 +785,7 @@ pub(super) fn render_pending(
     }
 
     let has_any_button = spec.can_deny
-        || (spec.can_allow && !spec.incomplete_scope)
+        || allow.is_some()
         || (spec.always_label.is_some() && spec.can_always && !spec.incomplete_scope);
 
     let radius = crate::settings::themes::radius("radius-card", 12.);
@@ -771,9 +807,9 @@ pub(super) fn render_pending(
                 {
                     return;
                 }
-                let decision = match ev.keystroke.key.as_str() {
-                    "enter" if key_allow => ReviewDecision::Use,
-                    "escape" if key_deny => ReviewDecision::Skip,
+                let decision = match (ev.keystroke.key.as_str(), allow) {
+                    ("enter", Some(decision)) if enabled => decision,
+                    ("escape", _) if key_deny => ReviewDecision::Skip,
                     _ => return,
                 };
                 cx.stop_propagation();

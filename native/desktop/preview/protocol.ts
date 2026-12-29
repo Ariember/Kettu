@@ -1570,13 +1570,7 @@ function mapEntryUncached(
         ? { kind: 'tool', title: 'Thinking', body: entry.markdown }
         : null
     case 'plan':
-      return entry.items.length > 0
-        ? {
-            kind: 'tool',
-            title: 'Plan',
-            body: planBody(entry),
-          }
-        : null
+      return null
     case 'notice': {
       if (entry.dismissed) return null
       if (entry.restarted || entry.backgroundEnded || entry.runsOn) {
@@ -1936,13 +1930,13 @@ export class MessageMapper {
         earlierPlan: earlierPlan ?? null,
       })
     }
-    // Keep the step text in one place. Loaded plans already have a message and a jump target.
+    // Plans belong to the header and board, even when their entries are on the loaded page.
     if (info && plan) {
       const at = plan.updatedAt
       info.taskPlan = {
         current,
         ...(typeof at === 'number' && Number.isSafeInteger(at) && at > 0 ? { updatedAt: at } : {}),
-        ...(plan === earlierPlan || !plan.items.length ? { earlierBody: planBody(plan) } : {}),
+        body: planBody(plan),
       }
     }
     return messages
@@ -2853,7 +2847,7 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
-  taskPlan?: { current: boolean; updatedAt?: number; earlierBody?: string }
+  taskPlan?: { current: boolean; updatedAt?: number; body: string }
   cacheExpiry?: ReturnType<typeof displayCacheExpiry>
   cacheDrop?: DisplayCacheDrop | null
   interruption?: WireInterruption | null

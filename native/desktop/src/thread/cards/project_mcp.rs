@@ -1,7 +1,7 @@
 //! Project config and project MCP approval card aligned with upstream ProjectMcpEntry.
 use std::borrow::Cow;
 
-use gpui::{Context, Div, StyledText};
+use gpui::{Context, Div, IntoElement as _, StyledText};
 
 use super::{
     CardContext,
@@ -207,30 +207,8 @@ fn build_title(mode: ProjectMcpMode, agent: &str, action: &str, t: Theme) -> Sty
             let start = prefix.len();
             access::styled_with_bold(text, &[(start, start + agent.len())], t)
         }
-    } else if t.zh {
-        let connector = " 想要";
-        let text = format!("{agent}{connector}{action}");
-        let action_start = agent.len() + connector.len();
-        access::styled_with_bold(
-            text,
-            &[
-                (0, agent.len()),
-                (action_start, action_start + action.len()),
-            ],
-            t,
-        )
     } else {
-        let connector = " wants to ";
-        let text = format!("{agent}{connector}{action}");
-        let action_start = agent.len() + connector.len();
-        access::styled_with_bold(
-            text,
-            &[
-                (0, agent.len()),
-                (action_start, action_start + action.len()),
-            ],
-            t,
-        )
+        access::request_title(agent, action, t)
     }
 }
 
@@ -444,7 +422,8 @@ pub(super) fn render(
             title: build_title(cfg.mode, session.agent_name, action, t),
             glyph,
             target,
-            reason: build_reason(&cfg, session.agent_name, &named, t),
+            badge: None,
+            reason: Some(build_reason(&cfg, session.agent_name, &named, t).into_any_element()),
             preview_title,
             preview,
             deny_label,
@@ -455,7 +434,7 @@ pub(super) fn render(
             disabled: !live_ready || in_flight || awaiting.is_some(),
             digest: review.digest.clone(),
             anchor: anchor.map(str::to_owned),
-            can_allow,
+            allow: can_allow.then_some(ReviewDecision::Use),
             can_always,
             can_deny,
         },

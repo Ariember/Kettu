@@ -29,6 +29,7 @@ mod clamp;
 mod edit;
 mod git;
 pub(crate) mod hook_failure;
+mod memory;
 mod permissions;
 pub(crate) mod plugin_slot;
 mod project_mcp;
@@ -49,6 +50,9 @@ pub(super) struct CardContext<'a> {
     pub actions_opacity: f32,
     pub actions_focus: Option<&'a gpui::FocusHandle>,
     pub review: Option<crate::host::review::Card<'a>>,
+    pub live_review: &'a crate::review_live::State,
+    pub review_anchor: Option<&'a str>,
+    pub review_ready: bool,
     pub session_ix: usize,
     pub focused: bool,
     pub msg_ix: usize,
@@ -1006,6 +1010,9 @@ pub(super) fn tool_has_expandable_body(
     info: Option<&crate::session::ToolInfo>,
     is_running_step: bool,
 ) -> bool {
+    if info.is_some_and(|i| i.review.is_some()) {
+        return false;
+    }
     if is_thought_title(title) {
         return tool_has_real_body(body);
     }
@@ -1363,6 +1370,7 @@ enum ToolPart {
     Search,
     Fetch,
     Thought,
+    Memory,
     Other,
 }
 
@@ -1464,6 +1472,9 @@ impl ToolPartCount {
         let n = self.count;
         match self.kind {
             ToolPart::Thought => t.tr("Thought", "思考").to_owned(),
+            ToolPart::Memory if t.zh => format!("更新了 {n} 次记忆"),
+            ToolPart::Memory if n == 1 => "Updated memory".into(),
+            ToolPart::Memory => format!("Updated memory {n} times"),
             ToolPart::Execute if t.zh => format!("运行了 {n} 条命令"),
             ToolPart::Execute if n == 1 => "Ran a command".into(),
             ToolPart::Execute => format!("Ran {n} commands"),
@@ -1596,6 +1607,9 @@ fn current_call(run: &[Message], latest: bool, t: Theme) -> Option<String> {
             else {
                 return None;
             };
+            if info.review.is_some() {
+                return None;
+            }
             let (priority, at) = match info.status.as_str() {
                 "in_progress" => (2, info.started_at),
                 "pending" => (1, info.started_at),
@@ -1766,7 +1780,12 @@ pub(super) fn summarize_tool_group<'a>(
             summary.tool_count += 1;
             summary.pictures.extend_from_slice(&info.images);
             summary.completed_count += usize::from(info.status == "completed");
-            let kind = ToolPart::of(info.display_kind());
+            let memory = info.review.as_ref().filter(|r| r.is_memory_step());
+            let kind = if memory.is_some() {
+                ToolPart::Memory
+            } else {
+                ToolPart::of(info.display_kind())
+            };
             let file_kind = |path: &str| {
                 if kind == ToolPart::Edit && created.contains(path) {
                     ToolPart::Create
@@ -1789,7 +1808,11 @@ pub(super) fn summarize_tool_group<'a>(
             } else {
                 add(kind, None);
             }
-            (tool_glyph(info.display_kind()), tool_status(&info.status))
+            if let Some(review) = memory {
+                (memory::GLYPH, memory::status(review))
+            } else {
+                (tool_glyph(info.display_kind()), tool_status(&info.status))
+            }
         } else {
             let meta = inspect_tool(title, body, false, t);
             let kind = if meta.kind == ToolKind::Thought {
@@ -2229,6 +2252,9 @@ pub(super) fn described_tool(
     info: &crate::session::ToolInfo,
     t: Theme,
 ) -> ToolMeta {
+    if let Some(review) = info.review.as_ref().filter(|r| r.is_memory_step()) {
+        return memory::step_meta(review, t);
+    }
     let status = tool_status(&info.status);
     let base_real_body = tool_has_real_body(body);
     if let Some(hook) = hook_failure::parse_hook_failure_message(title, body) {
@@ -2424,6 +2450,16 @@ pub(super) fn render_tool_message(
             )
             .child(el)
     };
+
+    if let Some(review) = opts
+        .info
+        .and_then(|i| i.review.as_ref())
+        .filter(|r| r.is_memory_step())
+    {
+        return wrap_rail(crate::settings::themes::protected(|| {
+            memory::render_step(review, &meta, opts.on_rail, row_height, card, cx)
+        }));
+    }
 
     if !opts.expanded || (!meta.has_real_body && matched_slot.is_none()) {
         let can_open = meta.has_real_body || matched_slot.is_some();
@@ -3510,16 +3546,22 @@ fn permission_button(
 pub(super) fn render_review_message(
     title: &str,
     review: &crate::review_live::Review,
-    state: &crate::review_live::State,
-    live: (Option<&str>, bool),
     session: (&'static str, Option<&str>, &str),
     card: CardContext<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let state = card.live_review;
+    let live = (card.review_anchor, card.review_ready);
     if review.kind == crate::review_live::ReviewKind::Git
         && let Some(marker) = git::render(review, card, cx)
     {
         return marker;
+    }
+    if review.kind == crate::review_live::ReviewKind::Memory
+        && let Some(config) = review.memory.as_deref()
+        && let Some(proposal) = memory::proposal(review, config, session.0, session.1, card, cx)
+    {
+        return proposal;
     }
     if review.kind == crate::review_live::ReviewKind::ProjectMcp {
         let (agent_mark, resolved_name, folder) = session;

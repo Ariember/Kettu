@@ -297,20 +297,16 @@ fn narrow_session_details_keep_the_floating_board_operable() {
 
 #[test]
 fn narrow_board_scrolls_over_plan_rows_without_scrolling_the_thread() {
-    let mut messages: Vec<_> = (0..60)
+    let messages: Vec<_> = (0..60)
         .map(|i| Message::User(format!("Message {i}")))
         .collect();
-    messages.push(Message::Tool {
-        title: "Plan".into(),
-        body: (0..120)
-            .map(|i| format!("[ ] Step {i}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        info: None,
-        expanded: false,
-    });
+    let steps = (0..120)
+        .map(|i| format!("[ ] Step {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut h = Harness::new(false, true, 680., 640., messages);
     h.update(|app, window, cx| {
+        app.sessions[0].set_fixture_plan(&steps);
         app.settings.board_placement_floating = true;
         app.toggle_board(Some(true), window, cx);
     });

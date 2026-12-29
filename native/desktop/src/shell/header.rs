@@ -22,14 +22,13 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use plan::Plan;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     f32::consts::{FRAC_PI_2, TAU},
     time::Duration,
 };
 
 #[derive(Default)]
 pub(crate) struct SessionHeader {
-    plan: RefCell<plan::Lookup>,
     tier: Cell<Tier>,
 }
 
@@ -205,7 +204,7 @@ impl Workbench {
                 s.live.source.origin.as_deref(),
                 Some("subagent" | "bot_work")
             )
-            && let Some(plan) = s.header.plan.borrow_mut().get(s)
+            && let Some(plan) = Plan::get(s)
         {
             let step = plan.label();
             let widths = if step.is_some() {
@@ -571,7 +570,7 @@ impl Workbench {
                 {
                     button = button.child(motion::enter(
                         div().min_w_0().truncate().child(step.to_owned()),
-                        ("plan-step", plan.step.unwrap_or_default()),
+                        ("plan-step", plan.progress.step.unwrap_or_default()),
                         (0., 4.),
                         180,
                         t,

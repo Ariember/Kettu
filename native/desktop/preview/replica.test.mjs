@@ -507,7 +507,7 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
     const latest = () => emitted.at(-1)
     assert.deepEqual(latest().info.taskPlan, {
       current: true,
-      earlierBody: '[>] Read',
+      body: '[>] Read',
       updatedAt: 101,
     })
     assert.equal(latest().messages.length, 1)
@@ -520,11 +520,18 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
       seq: 2,
       patches: [{ op: 'entry.update', id: 'p1', changes: { items, updatedAt: 202 } }],
     })
-    assert.equal(latest().info.taskPlan.earlierBody, '[x] Read\n[>] Check')
+    assert.equal(latest().info.taskPlan.body, '[x] Read\n[>] Check')
     assert.deepEqual(latest().messages, [])
     await manager.loadOlderPage(0)
-    assert.equal(latest().messages[0].body, '[x] Read\n[>] Check')
-    assert.deepEqual(latest().info.taskPlan, { current: true, updatedAt: 202 })
+    assert.deepEqual(
+      latest().messages.map((m) => m.kind),
+      ['assistant'],
+    )
+    assert.deepEqual(latest().info.taskPlan, {
+      current: true,
+      updatedAt: 202,
+      body: '[x] Read\n[>] Check',
+    })
     const entry = { kind: 'user', id: 'u2', content: [{ type: 'text', text: 'Also test' }] }
     manager.receivePatchBatch({
       sessionId: session.id,
@@ -538,7 +545,25 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
       patches: [{ op: 'entry.add', entry: { ...entry, id: 'u3' } }],
     })
     assert.equal(latest().info.taskPlan.current, false)
-    manager.receivePatchBatch({ sessionId: session.id, seq: 5, patches: [{ op: 'thread.reset' }] })
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 5,
+      patches: [{ op: 'entry.add', entry: { ...plan, id: 'p2', items, updatedAt: 303 } }],
+    })
+    assert.deepEqual(latest().info.taskPlan, {
+      current: true,
+      updatedAt: 303,
+      body: '[x] Read\n[>] Check',
+    })
+    assert.deepEqual(latest().messages, [])
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 6,
+      patches: [{ op: 'entry.update', id: 'p2', changes: { items: [] } }],
+    })
+    assert.equal(latest().info.taskPlan.body, '')
+    assert.deepEqual(latest().messages, [])
+    manager.receivePatchBatch({ sessionId: session.id, seq: 7, patches: [{ op: 'thread.reset' }] })
     assert.equal(latest().info.taskPlan, undefined)
     await manager.close()
   }

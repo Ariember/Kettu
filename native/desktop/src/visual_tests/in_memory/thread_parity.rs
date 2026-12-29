@@ -234,6 +234,125 @@ fn background_ended_marker_renders_as_centered_separator_divider() {
     }
 }
 
+fn memory_row(id: &str, status: &str, step: bool) -> serde_json::Value {
+    let mut review = json!({
+        "kind":"memory", "digest":id.repeat(64), "status":status, "op":"update",
+        "memory":{"layer":if step { "project" } else { "global" }, "step":step,
+            "title":"GPUI / Windows 离线交互卡、内嵌视图与 Servo ".repeat(6)}
+    });
+    if status == "applied" {
+        review["botLinks"] =
+            json!([{"key":"open_memory", "kind":"memory", "label":"GPUI", "clickable":true}]);
+        if step {
+            review["actions"] = json!([{"id":"undo", "style":"secondary"}]);
+        }
+    } else if status == "pending" {
+        review["preview"] = json!("A short proposal.");
+        review["actions"] =
+            json!([{"id":"skip", "style":"secondary"}, {"id":"remember", "style":"primary"}]);
+    }
+    json!({
+        "kind":"tool", "anchor":id.repeat(64), "title":"Memory", "body":"Layer: Project",
+        "info":{"kind":"other", "status":"completed", "path":null, "changes":[], "review":review}
+    })
+}
+
+#[test]
+fn memory_step_keeps_the_title_and_undo_separate_at_both_widths() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (requests, _) = connect(&mut h, json!([memory_row("a", "applied", true)]));
+        let head = bounds("memory-step-0").unwrap();
+        let undo = bounds("memory-undo-0").unwrap();
+        assert!(head.size.height <= px(34.) && head.size.width > px(80.));
+        assert!(head.right() <= undo.left() && undo.right() <= px(width));
+        assert!((head.center().y - undo.center().y).abs() <= px(1.));
+        for target in [head, undo, undo] {
+            h.window.simulate_click(target.center(), MouseButton::Left);
+            h.draw();
+        }
+        let requests: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter_map(|line| match line.request {
+                Request::Service {
+                    service: "review",
+                    data,
+                    ..
+                } => Some(data),
+                _ => None,
+            })
+            .collect();
+        let key = "a".repeat(64);
+        assert_eq!(
+            requests,
+            [
+                json!({"action":"botLink","anchor":key,"digest":key,"target":"open_memory"}),
+                json!({"action":"decide","anchor":key,"digest":key,"decision":"undo"}),
+            ]
+        );
+    }
+}
+
+#[test]
+fn memory_proposals_stay_outside_folded_writes_and_send_the_selected_decision() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (requests, _) = connect(
+            &mut h,
+            json!([
+                memory_row("a", "applied", true),
+                memory_row("b", "undone", true),
+                memory_row("c", "applied", false),
+                memory_row("d", "pending", false)
+            ]),
+        );
+        let summary = bounds("tool-group-summary").unwrap();
+        assert!(bounds("memory-step-0").is_err());
+        assert!(bounds("access-settled-2").is_ok());
+        assert!(bounds("access-card-3").is_ok());
+        h.window.simulate_click(summary.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("tool-group-open").is_ok());
+        assert!(bounds("memory-undo-0").is_ok());
+        assert!(bounds("memory-step-1").is_ok());
+        assert!(bounds("memory-undo-1").is_err());
+        let (button, decision) = if dark {
+            ("access-deny-3", "skip")
+        } else {
+            ("access-allow-3", "remember")
+        };
+        if dark && width > 1000. {
+            let card = bounds("access-card-3").unwrap();
+            h.window.simulate_click(
+                card.origin + gpui::point(px(20.), px(20.)),
+                MouseButton::Left,
+            );
+            h.draw();
+            h.update(|_, window, cx| window.focus_next(cx));
+            h.draw();
+            h.activate();
+        } else {
+            h.window
+                .simulate_click(bounds(button).unwrap().center(), MouseButton::Left);
+        }
+        h.draw();
+        let decisions: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter_map(|line| match line.request {
+                Request::Service {
+                    service: "review",
+                    data,
+                    ..
+                } => Some(data),
+                _ => None,
+            })
+            .collect();
+        let key = "d".repeat(64);
+        assert_eq!(
+            decisions,
+            [json!({"action":"decide","anchor":key,"digest":key,"decision":decision})]
+        );
+    }
+}
+
 #[test]
 fn project_mcp_renders_upstream_settled_and_pending_access_cards() {
     for (zh, dark, width, height) in [(true, false, 960., 760.), (false, true, 960., 760.)] {

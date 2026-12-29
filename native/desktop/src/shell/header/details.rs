@@ -179,7 +179,6 @@ impl Workbench {
                 );
             }
             Detail::Plan(plan) => {
-                let msg_ix = plan.progress.msg_ix;
                 let i = item - 1;
                 if let Some(step) = plan.progress.steps.get(i) {
                     let running = step.state == PlanStepState::InProgress && plan.current;
@@ -192,24 +191,16 @@ impl Workbench {
                     let accent = t.c("thread-trail");
                     let mark = step_indicator(step.state, running, t);
                     let label = format!("{status} · {}", step.text);
-                    let step_row = if let Some(ix) = msg_ix {
-                        line("plan-line", i, label).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.close_header_popup(cx);
-                                this.focus_split(index, window, cx);
-                                this.sessions[index].reveal(ix);
-                                cx.notify();
-                            },
-                        ))
-                    } else {
-                        row()
-                            .id(("plan-line", i))
-                            .role(Role::Group)
-                            .aria_label(label)
-                            .w_full()
-                            .px(px(7. * scale))
-                            .gap(px(8.))
-                    };
+                    let step_row = row();
+                    #[cfg(feature = "visual-tests")]
+                    let step_row = ui::test_target(step_row, &format!("plan-line-{i}"));
+                    let step_row = step_row
+                        .id(("plan-line", i))
+                        .role(Role::Group)
+                        .aria_label(label)
+                        .w_full()
+                        .px(px(7. * scale))
+                        .gap(px(8.));
                     body = body
                         .pb(px(0.))
                         .relative()

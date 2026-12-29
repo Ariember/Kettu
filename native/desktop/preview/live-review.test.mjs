@@ -281,6 +281,12 @@ export async function verifyLiveReview(
     after: null,
   })
 
+  assert.deepEqual(validMemory.projected.review.memory, {
+    layer: 'global',
+    title: 'Use pnpm',
+    step: false,
+  })
+
   const memoryUndoable = register({
     kind: 'memory',
     id: 'entry-mem-2',
@@ -294,6 +300,14 @@ export async function verifyLiveReview(
     after: null,
   })
   assert.ok(!JSON.stringify(memoryUndoable.projected).includes('undo-token-secret'))
+  assert.deepEqual(memoryUndoable.projected.review.memory, {
+    layer: 'project',
+    title: 'Project rule',
+    step: true,
+  })
+  const withoutUndo = projectReviewEntry({ ...entries.get(memoryUndoable.anchor), undo: null })
+  assert.equal(withoutUndo.review.memory.step, true)
+  assert.deepEqual(withoutUndo.review.actions, [])
   assert.deepEqual(
     memoryUndoable.projected.review.actions.map((a) => a.id),
     ['undo'],
@@ -654,6 +668,7 @@ export async function verifyLiveReview(
     draft: null,
     after: null,
   })
+  assert.equal(memGlobalAccepted.projected.review.memory.step, false)
   assert.equal(memGlobalAccepted.projected.review.botLinks?.[0]?.key, 'open_memory')
   const memBotWritten = register({
     kind: 'memory',
@@ -692,6 +707,7 @@ export async function verifyLiveReview(
     draft: null,
     after: null,
   })
+  assert.equal(memForgetUndone.projected.review.memory.step, true)
   assert.equal(memForgetUndone.projected.review.botLinks?.[0]?.key, 'open_memory')
 
   const memLinkEntries = new Map([

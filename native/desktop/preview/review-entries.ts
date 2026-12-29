@@ -21,6 +21,7 @@ import type { McpSwitchTarget } from '@shared/mcp-switch'
 import type { Schedule } from '@shared/routines'
 import {
   FROM_HANDOFF_MAX_FILES,
+  isMemoryStep,
   sessionReportFrom,
   type ArtifactEntry,
   type BotChangeEntry,
@@ -389,6 +390,7 @@ export interface WireReview {
   fileAccess?: WireFileAccessConfig
   marketPublish?: WireMarketPublishConfig
   projectMcp?: WireProjectMcpConfig
+  memory?: { layer: MemoryWriteEntry['layer']; title: string; step: boolean }
   preview?: string
   warning?: string
   actions: WireReviewAction[]
@@ -858,6 +860,7 @@ function projectMemory(entry: MemoryWriteEntry): ProjectedReviewEntry {
         : 'caution'
       : 'info',
     op: entry.action,
+    memory: { layer: entry.layer, title: itemTitle, step: isMemoryStep(entry) },
     summary: `${layerLabel} memory · ${itemTitle || entry.action}`,
     rows,
     ...(bodyRes.text ? { preview: bodyRes.text } : {}),

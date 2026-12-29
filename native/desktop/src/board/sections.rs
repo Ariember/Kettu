@@ -401,7 +401,7 @@ impl Workbench {
             .gap(px(3.))
             .child(heading)
             .child(bar);
-        let mut plan_row = row()
+        let plan_row = row()
             .w_full()
             .min_w_0()
             .px(px(14.))
@@ -410,7 +410,7 @@ impl Workbench {
                 d.pb(px(6.))
             })
             .gap(px(4.));
-        plan_row = if plan.steps.is_empty() {
+        if plan.steps.is_empty() {
             plan_row.child(body)
         } else {
             plan_row.child(
@@ -425,10 +425,7 @@ impl Workbench {
                         cx.notify();
                     })),
             )
-        };
-        plan_row.when_some(plan.msg_ix, |d, index| {
-            d.child(self.locate_button(index, cx))
-        })
+        }
     }
 
     pub(super) fn board_step(&self, index: usize) -> Div {

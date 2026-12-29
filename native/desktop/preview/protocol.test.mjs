@@ -194,6 +194,32 @@ export function verifyStreamAppendProtocol({
   assert.equal(toolDiff.from, 0)
   assert.equal('append' in toolDiff, false)
 
+  // A progress update has no thread row, but a tool named Plan keeps its status and anchor.
+  {
+    const mapper = new MessageMapper(null, true)
+    const plan = { kind: 'plan', id: 'p', items: [{ content: 'Review', status: 'in_progress' }] }
+    const tool = {
+      kind: 'tool',
+      id: 't',
+      title: 'Plan',
+      toolKind: 'other',
+      status: 'failed',
+      permission: null,
+      permissionResult: null,
+      content: [],
+      locations: [],
+    }
+    const info = baseInfo()
+    const messages = mapper.mapThread(
+      { session: { id: 'session' }, order: ['p', 't'], byId: { p: plan, t: tool } },
+      info,
+    )
+    assert.equal(mapper.entry(plan, 'session'), null)
+    assert.deepEqual(info.taskPlan, { current: true, body: '[>] Review' })
+    assert.deepEqual(messages, [mapper.entry(tool, 'session')])
+    assert.equal(messages[0].info.status, 'failed')
+  }
+
   // User messages and permission cards never emit append.
   const userBefore = snap([{ kind: 'user', anchor: u1, text: 'hi' }])
   const userAfter = snap([{ kind: 'user', anchor: u1, text: 'hi there' }])

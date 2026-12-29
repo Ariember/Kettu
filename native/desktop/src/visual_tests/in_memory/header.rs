@@ -182,15 +182,6 @@ fn subagent_family_opens_from_header_and_uses_real_member_handles() {
     assert!(bounds("sidebar-subagents-popup").is_ok());
 }
 
-fn plan(body: &str) -> Message {
-    Message::Tool {
-        title: "Plan".into(),
-        body: body.into(),
-        info: None,
-        expanded: false,
-    }
-}
-
 #[test]
 fn opening_a_child_from_a_hovered_split_keeps_the_other_pane_and_its_draft() {
     let mut h = Harness::new(
@@ -247,12 +238,10 @@ fn floating_plan_folds_as_one_card_without_activating_the_thread_behind_it() {
             dark,
             width,
             height,
-            vec![
-                Message::User("Review".into()),
-                plan("[x] Explore\n[>] Verify\n[ ] Export"),
-            ],
+            vec![Message::User("Review".into())],
         );
         h.update(|app, window, cx| {
+            app.sessions[0].set_fixture_plan("[x] Explore\n[>] Verify\n[ ] Export");
             app.settings.board_placement_floating = true;
             app.sessions[0].project = "habit-tracker".into();
             app.toggle_board(Some(true), window, cx);
@@ -275,13 +264,7 @@ fn floating_plan_folds_as_one_card_without_activating_the_thread_behind_it() {
         h.read(|app, _| {
             assert!(app.board_is_open(0));
             assert_eq!(app.sessions[0].list.logical_scroll_top(), anchor);
-            assert!(matches!(
-                app.sessions[0].messages[1],
-                Message::Tool {
-                    expanded: false,
-                    ..
-                }
-            ));
+            assert_eq!(app.sessions[0].messages.len(), 1);
         });
     }
 }
@@ -303,7 +286,7 @@ fn hovering_a_paged_plan_tracks_the_current_step_and_closes_on_leave() {
                 s.running = true;
                 s.apply_host_info(
                     serde_json::from_value(serde_json::json!({
-                        "taskPlan": { "current": true, "earlierBody": body, "updatedAt": 1000 }
+                        "taskPlan": { "current": true, "body": body, "updatedAt": 1000 }
                     }))
                     .unwrap(),
                 );
@@ -348,9 +331,10 @@ fn long_plans_render_the_visible_rows_and_scroll_without_moving_the_thread() {
         true,
         1120.,
         740.,
-        vec![Message::User("Review".into()), plan(&items)],
+        vec![Message::User("Review".into())],
     );
     h.update(|app, _, cx| {
+        app.sessions[0].set_fixture_plan(&items);
         app.sessions[0].running = true;
         cx.notify();
     });
@@ -372,6 +356,10 @@ fn long_plans_render_the_visible_rows_and_scroll_without_moving_the_thread() {
     h.window
         .simulate_click(bounds("plan-line-12").unwrap().center(), MouseButton::Left);
     h.draw();
+    assert!(bounds("header-popup").is_ok());
+    h.read(|app, _| assert_eq!(before, app.sessions[0].list.logical_scroll_top()));
+    h.window.simulate_keystroke("escape");
+    h.draw();
     assert!(bounds("header-popup").is_err());
 }
 
@@ -383,12 +371,12 @@ fn title_bar_plan_opens_without_covering_controls_and_dismisses_before_escape_st
             dark,
             width,
             height,
-            vec![
-                Message::User("Review".into()),
-                plan("[x] Read\n[>] Check a long task name in both languages 检查任务\n[ ] Save"),
-            ],
+            vec![Message::User("Review".into())],
         );
         h.update(|app, _, cx| {
+            app.sessions[0].set_fixture_plan(
+                "[x] Read\n[>] Check a long task name in both languages 检查任务\n[ ] Save",
+            );
             app.sessions[0].running = true;
             cx.notify();
         });
@@ -408,8 +396,7 @@ fn title_bar_plan_opens_without_covering_controls_and_dismisses_before_escape_st
         h.update(|app, _, cx| {
             let s = &mut app.sessions[0];
             s.running = false;
-            s.invalidate_messages(1);
-            s.messages[1] = plan("[x] Read\n[x] Checked\n[x] Saved");
+            s.set_fixture_plan("[x] Read\n[x] Checked\n[x] Saved");
             cx.notify();
         });
         h.draw();

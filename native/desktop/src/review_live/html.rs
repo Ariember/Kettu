@@ -902,6 +902,7 @@ mod tests {
             file_access: None,
             market_publish: None,
             project_mcp: None,
+            memory: None,
         };
         (review, card)
     }

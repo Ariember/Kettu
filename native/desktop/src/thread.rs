@@ -1056,7 +1056,7 @@ fn is_review_tool(msg: &Message) -> bool {
         Message::Tool {
             info: Some(info),
             ..
-        } if info.review.is_some()
+        } if info.review.as_ref().is_some_and(|review| !review.is_memory_step())
     )
 }
 
@@ -1065,11 +1065,11 @@ fn is_groupable_tool(msg: &Message) -> bool {
         Message::Tool {
             info: Some(info), ..
         } => {
-            info.review.is_none()
+            !is_review_tool(msg)
                 && info.drawing_placeholder().is_none()
                 && (!info.generated_images || info.images.is_empty())
         }
-        // The adapter projects plans and history dividers as untyped tool cards.
+        // The adapter projects history dividers as untyped tool cards.
         Message::Tool { title, .. } => title != "Plan" && !title.starts_with("Compaction ("),
         _ => false,
     }
@@ -2249,6 +2249,9 @@ impl Workbench {
 
         let card = cards::CardContext {
             images: thread.images.get(&session_ix),
+            live_review: &self.live_review,
+            review_anchor,
+            review_ready,
             entrance,
             actions_opacity,
             actions_focus: actions.as_ref().map(|a| &a.focus),
@@ -2465,7 +2468,9 @@ impl Workbench {
                 if let Some(slot) = docs.get_mut(msg_ix) {
                     *slot = None;
                 }
-                if let Some(review) = info.as_deref().and_then(|i| i.review.as_ref()) {
+                if let Some(review) = info.as_deref().and_then(|i| i.review.as_ref())
+                    && !review.is_memory_step()
+                {
                     let resolved_agent = session
                         .live
                         .checked
@@ -2499,8 +2504,6 @@ impl Workbench {
                         render_review_message(
                             title,
                             review,
-                            &self.live_review,
-                            (review_anchor, review_ready),
                             (agent_mark, resolved_agent, folder),
                             card,
                             cx,

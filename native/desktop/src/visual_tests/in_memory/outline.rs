@@ -3,16 +3,12 @@ use crate::{Message, Session, actions::Overlay, search::Mode};
 use gpui::{EntityInputHandler, KeyDownEvent, Keystroke, MouseButton, point, px};
 use std::time::Duration;
 
-fn open_plan() -> Message {
-    Message::Tool {
-        title: "Plan".into(),
-        body: "[>] Review".into(),
-        info: None,
-        expanded: false,
-    }
-}
-
 fn show_plan_popup(h: &mut Harness, pinned: bool) {
+    h.update(|app, _, cx| {
+        app.sessions[0].set_fixture_plan("[>] Review");
+        cx.notify();
+    });
+    h.draw();
     let trigger = bounds("header-plan").unwrap().center();
     h.window.simulate_mouse_move(trigger);
     h.draw();
@@ -41,7 +37,7 @@ fn held_escape_after_header_dismissal_does_not_stop_the_running_conversation() {
         true,
         1120.,
         820.,
-        vec![Message::User("Review".into()), open_plan()],
+        vec![Message::User("Review".into())],
     );
     h.update(|app, window, cx| {
         app.sessions[0].running = true;
@@ -81,7 +77,7 @@ fn escape_finishes_preedit_then_dismisses_the_header_before_conversation_find() 
             pinned,
             1120.,
             820.,
-            vec![Message::User("查找".into()), open_plan()],
+            vec![Message::User("查找".into())],
         );
         h.update(|app, _, cx| {
             app.sessions[0].running = true;
@@ -137,7 +133,7 @@ fn waiting_review() -> Harness {
         860.,
         vec![
             Message::User("Review".into()),
-            open_plan(),
+            Message::Assistant("Checking".into()),
             Message::Permission {
                 title: "Edit".into(),
                 detail: "example.rs".into(),
