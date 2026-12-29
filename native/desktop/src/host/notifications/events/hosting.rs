@@ -8,9 +8,8 @@ use gpui::SystemNotificationAction;
 impl Targets {
     fn update_hosting(&mut self, snapshot: &Snapshot, now: i64) -> (Vec<String>, Option<u64>) {
         let request = snapshot
-            .discovery
-            .as_ref()
-            .filter(|q| snapshot.enabled && !q.approved && q.request_id != 0 && q.expires_at > now)
+            .discovery_request(now)
+            .filter(|q| !q.approved)
             .map(|q| q.request_id);
         let mut dismissed = Vec::new();
         self.posted.retain(|(tag, target)| {

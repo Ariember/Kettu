@@ -1449,8 +1449,8 @@ async function verifyInboundRelay(deps, root, cleanups) {
   await waitFor(() => listed().length === 0, { label: 'unpublish host profile' })
   await configure('discoverable', true)
   await waitFor(() => listed().length === 1, { label: 'republish host profile' })
-  const createPhone = async (kind) => {
-    const folder = path.join(root, 'phone-' + kind)
+  const createPhone = async (kind, id = kind) => {
+    const folder = path.join(root, 'phone-' + id)
     await mkdir(folder)
     const hosts = await HostStore.load(folder, () => {})
     const events = []
@@ -1562,10 +1562,86 @@ async function verifyInboundRelay(deps, root, cleanups) {
   })
   assert.equal((await status()).devices.length, 2)
   assert.equal((await status()).discovery, undefined)
+  const confirmed = emitted.find(
+    ({ data }) => data.discovery?.requestId === ask.requestId && data.discovery.deviceConfirmed,
+  )
+  assert.equal(confirmed?.data.discovery.approved, true, 'phone confirmation preserves approval')
   const added = emitted.filter(({ data }) => data.event === 'deviceJoined')
   assert.equal(added.length, 2)
   assert.equal(new Set(added.map(({ data }) => data.deviceId)).size, 2)
   assert.deepEqual(await (await second.port()).call('projects.list'), FAKE_PROJECTS)
+
+  // Connect from the account list without minting an invitation. Only the approver can
+  // withdraw while waiting for the joining phone to compare the six digits.
+  const ios = await createPhone('ios', 'new-iphone')
+  const available = await ios.client.discover(null)
+  assert.equal(available.state, 'ok')
+  const connect = async (id) => {
+    const first = emitted.length
+    ios.events.length = 0
+    ios.client.pairDiscovered(id, available.hosts[0].relayId, null, 'iPhone 16')
+    const device = await waitFor(() => ios.events.find((e) => e.state === 'compare'))
+    const prompt = await waitFor(() => emitted.slice(first).find(({ data }) => data.discovery))
+    const request = prompt.data.discovery
+    assert.equal(request.kind, 'ios')
+    assert.match(request.code, /^\d{6}$/)
+    assert.equal(request.code, device.code)
+    assert.equal(request.approved, false)
+    const pending = await (await port()).call('remote.pendingDiscovery')
+    assert.equal(pending.request.code, device.code)
+    const { requestId } = request
+    const desktop = (accept) => send('discovery', { requestId, accept })
+    const other = async (peer, add) =>
+      (await peer()).call('remote.answerDiscovery', {
+        requestId: pending.requestId,
+        add,
+        name: 'New phone',
+      })
+    return { desktop, other, requestId }
+  }
+  const rejected = async () => {
+    await waitFor(() => ios.events.at(-1)?.state === 'failed')
+    assert.equal(ios.events.at(-1).reason, 'rejected')
+    assert.equal(ios.hosts.list().length, 0)
+    assert.equal((await status()).devices.length, 2)
+  }
+  const localApproval = await connect(1)
+  assert.equal((await localApproval.desktop(true)).discovery.approved, true)
+  await assert.rejects(() => localApproval.desktop(true), { code: 'conflict' })
+  assert.equal(await localApproval.other(port, false), 'gone')
+  assert.equal((await localApproval.desktop(false)).discovery, undefined)
+  await rejected()
+
+  const remoteApproval = await connect(2)
+  assert.equal(await remoteApproval.other(port, true), null)
+  assert.equal((await status()).discovery, undefined)
+  await assert.rejects(() => remoteApproval.desktop(false), { code: 'conflict' })
+  assert.equal(await remoteApproval.other(second.port, false), 'gone')
+  assert.equal(await remoteApproval.other(port, false), null)
+  await rejected()
+
+  const phoneFirst = await connect(3)
+  await assert.rejects(() => localApproval.desktop(true), { code: 'conflict' })
+  ios.client.matchPairing(3, true)
+  await waitFor(() =>
+    emitted.some(
+      ({ data }) =>
+        data.discovery?.requestId === phoneFirst.requestId && data.discovery.deviceConfirmed,
+    ),
+  )
+  assert.equal((await status()).devices.length, 2)
+  await phoneFirst.desktop(true)
+  assert.deepEqual(await (await ios.port()).call('projects.list'), FAKE_PROJECTS)
+  const joined = await status()
+  assert.equal(joined.discovery, undefined)
+  assert.equal(joined.devices.length, 3)
+  assert.equal(minted.length, 2)
+  await send('revoke', {
+    deviceId: joined.devices.find((device) => device.model === 'iPhone 16').id,
+    confirmed: true,
+    revision: joined.revision,
+  })
+  await ios.client.stop()
 
   // HarmonyOS tablets use the same mobile link, verification and session protocol.
   const tablet = await createPhone('harmonyos')

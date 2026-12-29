@@ -989,7 +989,8 @@ export class HostingService {
   private revision = 0
   private nextCodeId = 0
   private nextRequestId = 0
-  private discovery?: WireHostingSnapshot['discovery']
+  // The server restarts its sequence on each launch. Keep the UI id unique across restarts.
+  private discovery?: { serverId: number; shown: NonNullable<WireHostingSnapshot['discovery']> }
   private unsubscribeCloud?: () => void
   private lastPort: number | null = null
   private plainTextKey = false
@@ -1171,7 +1172,7 @@ export class HostingService {
       relay: active
         ? { ...active.relays.snapshot(), webhookRelayId: remote.webhookRelayId ?? null }
         : idleRelay(remote),
-      ...(active && this.discovery ? { discovery: { ...this.discovery } } : {}),
+      ...(active && this.discovery ? { discovery: { ...this.discovery.shown } } : {}),
       state: direct?.state ?? 'off',
       ...(direct && direct.state !== 'off' ? { port: direct.port } : {}),
       ...(direct?.state === 'failed' ? { reason: direct.reason } : {}),
@@ -1207,19 +1208,25 @@ export class HostingService {
 
   private applyDiscovery(generation: number, event: DiscoveryRequestEvent): void {
     if (this.closed || this.active?.generation !== generation) return
-    const { request } = event
-    if (request.state === 'closed') {
+    const { request, requestId: serverId } = event
+    const previous = this.discovery?.serverId === serverId ? this.discovery.shown : undefined
+    // An approval on another device belongs to that device. Do not reopen its prompt here
+    // when the joining phone confirms the match.
+    if (request.state === 'closed' || (request.approved && !previous?.approved)) {
       this.discovery = undefined
     } else {
       this.discovery = {
-        requestId: this.discovery?.requestId ?? ++this.nextRequestId,
-        name: sanitizeText(request.device.name, MAX_LABEL_CHARS) ?? 'Device',
-        platform: sanitizeText(request.device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
-        kind: sanitizeText(request.device.kind, MAX_PLATFORM_CHARS) ?? 'unknown',
-        deviceConfirmed: request.deviceConfirmed,
-        expiresAt: request.expiresAt,
-        approved: false,
-        code: request.code,
+        serverId,
+        shown: {
+          requestId: previous?.requestId ?? ++this.nextRequestId,
+          name: sanitizeText(request.device.name, MAX_LABEL_CHARS) ?? 'Device',
+          platform: sanitizeText(request.device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
+          kind: sanitizeText(request.device.kind, MAX_PLATFORM_CHARS) ?? 'unknown',
+          deviceConfirmed: request.deviceConfirmed,
+          expiresAt: request.expiresAt,
+          approved: request.approved === true,
+          code: request.code,
+        },
       }
     }
     this.active?.notifications?.discoveryChanged(event)
@@ -1229,25 +1236,24 @@ export class HostingService {
 
   private answerDiscovery(requestId: number, accept: boolean): WireHostingSnapshot {
     const active = this.active
-    const pending = active?.discovery.pending()
-    const shown = this.discovery
+    const discovery = this.discovery
     if (
       !active ||
-      !pending ||
-      !shown ||
-      shown.requestId !== requestId ||
-      shown.expiresAt <= this.now() ||
-      pending.request.state !== 'confirm' ||
-      pending.request.code !== shown.code ||
-      !active.discovery.answer(
-        pending.requestId,
-        accept,
-        normalizeDeviceName(shown.name) ?? 'Device',
-      )
+      !discovery ||
+      discovery.shown.requestId !== requestId ||
+      discovery.shown.expiresAt <= this.now()
     ) {
       throw new PreviewError('conflict')
     }
-    if (accept && this.discovery) this.discovery.approved = true
+    const { serverId, shown } = discovery
+    if (accept && (shown.approved || !/^\d{6}$/.test(shown.code))) {
+      throw new PreviewError('conflict')
+    }
+    // pending() excludes answered requests, but the owner may still withdraw a yes.
+    if (!active.discovery.answer(serverId, accept, normalizeDeviceName(shown.name) ?? 'Device')) {
+      throw new PreviewError('conflict')
+    }
+    if (accept) shown.approved = true
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
@@ -1923,9 +1929,12 @@ export class HostingService {
           }
         },
         pendingDiscovery: () => current.discovery.pending(),
-        answerDiscovery: async (requestId, add, name) => {
-          const ok = current.discovery.answer(requestId, add, name)
-          if (ok) this.emitIfChanged()
+        answerDiscovery: async (requestId, add, name, by) => {
+          const ok = current.discovery.answer(requestId, add, name, by)
+          if (ok && add && current === this.active && this.discovery?.serverId === requestId) {
+            this.discovery = undefined
+            this.emitIfChanged()
+          }
           return ok
         },
         renameDevice: async (id, name) => {

@@ -74,6 +74,7 @@ pub(crate) enum Suite {
     Browser,
     Panel,
     Remote,
+    Pairing,
     CheckServices,
 }
 
@@ -254,6 +255,7 @@ async fn run(
         Suite::Panel => return panel::capture_tools(path, &view, cx).await,
         Suite::Services => return services::exercise(path, &view, cx).await,
         Suite::Remote => return remote::exercise(path, &view, cx).await,
+        Suite::Pairing => return remote::pairing::exercise(path, &view, cx).await,
         Suite::CheckServices => return workspace::exercise(&view, cx).await,
         Suite::Full => {}
     }

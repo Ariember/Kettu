@@ -2,6 +2,7 @@
 //! editing with fixed, purely in-memory fixture responses. No subprocess,
 //! network socket, real host or credential store is touched.
 mod files;
+pub(super) mod pairing;
 mod scope;
 
 use super::{frame, host::wait_for};

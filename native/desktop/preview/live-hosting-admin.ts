@@ -16,7 +16,7 @@ import {
   normalizeDeviceName,
   type PairedDevice,
 } from '@shared/remote/device'
-import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
+import type { DiscoveryApprover, DiscoveryRequestEvent } from '@shared/remote/discovery'
 import {
   assertRemoteSettingsPatchAllowed,
   hostSettingsPart,
@@ -100,7 +100,12 @@ export interface HostingAdminRemote {
   closePairing(codeId: number): void
   answerPairing(codeId: number, add: boolean, name: string, attempt: string): void
   pendingDiscovery(): DiscoveryRequestEvent | null
-  answerDiscovery(requestId: number, add: boolean, name: string, by: string): Promise<boolean>
+  answerDiscovery(
+    requestId: number,
+    add: boolean,
+    name: string,
+    by: DiscoveryApprover,
+  ): Promise<boolean>
   renameDevice(id: string, name: string): Promise<boolean>
   removeDevice(id: string): Promise<boolean>
   activity(id: string): DeviceActivity[]
@@ -389,7 +394,7 @@ export class HostingAdminBridge {
           pairingCode(requestId),
           add,
           add ? deviceName(name) : '',
-          this.deviceNamed(deviceId),
+          { id: deviceId, name: this.deviceNamed(deviceId) },
         )
         return counted ? null : 'gone'
       }

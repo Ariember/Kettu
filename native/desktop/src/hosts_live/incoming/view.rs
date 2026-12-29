@@ -698,7 +698,9 @@ fn render_devices(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) ->
         true,
         t.setting("remote.devices.group"),
     ));
-    if s.enabled && !s.can_invite() {
+    if let Some(hint) = s.account_pairing_hint(t) {
+        block = block.child(description(t, hint).mb(px(10.)));
+    } else if s.enabled && !s.can_invite() {
         let hint = t.tr(
             "Connect a relay or enable direct access with a working LAN or VPN address to add a device.",
             "配对需要可用的连接。请连接中继，或开启直连并检查局域网或 VPN 地址。",

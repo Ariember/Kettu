@@ -3,8 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, Role, SharedString, Task, Window, canvas, div,
-    fill, point, prelude::*, px, rgb, size,
+    AnyElement, Bounds, Context, Div, FocusHandle, FontWeight, Role, SharedString, Task, Window,
+    canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use qrcode::{Color, EcLevel, QrCode};
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use crate::{
         SectionId,
         controls::{inline_select_menu, segmented_enabled, select_trigger},
     },
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 struct Matrix {
@@ -167,12 +167,19 @@ impl BrowserTarget {
     }
 }
 
+// A discovery request can arrive while a separate QR invitation is open.
+pub(super) struct DiscoveryDialog {
+    request_id: u64,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    _tick: Task<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) open: bool,
     pub(super) awaiting_route: bool,
     closing: bool,
-    review: Option<u64>,
     rendering: Option<u64>,
     matrix: Option<Arc<Matrix>>,
     render_failed: bool,
@@ -235,9 +242,6 @@ impl Panel {
     }
 
     pub(super) fn sync(&mut self, snapshot: &Snapshot) {
-        if self.review != snapshot.discovery.as_ref().map(|q| q.request_id) {
-            self.review = None;
-        }
         if !snapshot.cloud {
             self.short = None;
             self.requesting = None;
@@ -266,7 +270,7 @@ impl Workbench {
         self.hosting_qr_ready() && self.live_hosts.incoming.pair.browser
     }
 
-    pub(crate) fn close_pair_address_menu(&mut self, cx: &mut Context<Self>) -> bool {
+    fn close_pair_address_menu(&mut self, cx: &mut Context<Self>) -> bool {
         if self.settings.open_menu != Some(ADDRESS_MENU) {
             return false;
         }
@@ -478,11 +482,25 @@ impl Workbench {
     }
 
     pub(crate) fn hosting_dialog_open(&self) -> bool {
-        let panel = &self.live_hosts.incoming.pair;
-        (panel.open
-            && self.overlay == Some(Overlay::Settings)
-            && self.settings.section == SectionId::Remote)
-            || panel.review.is_some()
+        let state = &self.live_hosts.incoming;
+        self.services_ready()
+            && !self.is_remote_workspace()
+            && ((state.pair.open
+                && self.overlay == Some(Overlay::Settings)
+                && self.settings.section == SectionId::Remote)
+                || state
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.discovery_request(now_unix_ms()))
+                    .is_some())
+    }
+
+    pub(crate) fn close_hosting_prompt(&mut self, escape: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = &self.live_hosts.incoming.discovery_dialog {
+            self.answer_account_device(dialog.request_id, false, cx);
+        } else if !(escape && self.close_pair_address_menu(cx)) {
+            self.dismiss_hosting_pair(cx);
+        }
     }
 
     pub(crate) fn dismiss_hosting_pair(&mut self, cx: &mut Context<Self>) -> bool {
@@ -491,10 +509,6 @@ impl Workbench {
         }
         let state = &mut self.live_hosts.incoming;
         state.invite_after_start = false;
-        if state.pair.review.take().is_some() {
-            cx.notify();
-            return true;
-        }
         if !state.pair.open {
             return false;
         }
@@ -519,10 +533,8 @@ impl Workbench {
             .incoming
             .snapshot
             .as_ref()
-            .and_then(|s| s.discovery.as_ref())
-            .is_some_and(|q| {
-                q.request_id == request_id && !q.approved && q.expires_at > now_unix_ms()
-            })
+            .and_then(|s| s.discovery_request(now_unix_ms()))
+            .is_some_and(|q| q.request_id == request_id && (!accept || q.can_approve()))
         {
             return;
         }
@@ -578,59 +590,76 @@ fn question(t: Theme, name: &str, platform: &str, code: &str) -> Div {
 }
 
 impl Workbench {
-    fn render_account_question(&self, request: &Discovery, cx: &mut Context<Self>) -> Div {
+    fn render_account_question(
+        &self,
+        request: &Discovery,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let id = request.request_id;
+        let valid = super::valid_verification_code(&request.code);
         let mut body = col().w_full().items_center().gap(px(14.)).child(question(
             t,
             &request.name,
             &request.platform,
-            &request.code,
+            if valid { &request.code } else { "—" },
         ));
-        if request.approved {
-            return body.child(hint(
-                t,
-                t.tr(
-                    "Waiting for confirmation on the device…",
-                    "等待对方设备确认…",
-                ),
-            ));
+        let status = if !valid {
+            t.tr(
+                "Verification code unavailable. Reject this request and try again.",
+                "未收到有效的验证码，请拒绝本次请求后重试。",
+            )
+        } else if request.approved && request.device_confirmed {
+            t.tr("Finishing pairing…", "正在完成配对…")
+        } else if request.approved {
+            t.tr(
+                "Waiting for confirmation on the device…",
+                "等待对方设备确认…",
+            )
+        } else if request.device_confirmed {
+            t.tr("The other device has confirmed.", "对方设备已确认。")
+        } else {
+            ""
+        };
+        if !status.is_empty() {
+            body = body.child(hint(t, status));
         }
-        if !super::valid_verification_code(&request.code) {
-            return body.child(hint(
-                t,
-                t.tr(
-                    "Verification code unavailable. Close this request.",
-                    "没有收到有效的验证码，请关闭本次请求。",
-                ),
-            ));
+        body = body.child(hint(
+            t,
+            format_invite_expiry(t, Some(request.expires_at), now),
+        ));
+        if self.live_hosts.incoming.is_busy() {
+            return body.child(hint(t, t.tr("Updating…", "更新中…")));
         }
-        if request.device_confirmed {
-            body = body.child(hint(
+        let reject = if request.approved {
+            t.tr("Withdraw approval", "撤回同意")
+        } else {
+            t.tr("Reject", "拒绝")
+        };
+        let mut actions = row().gap(px(8.)).flex_wrap().justify_center().child(
+            test_target(row(), "reject-account-device").child(danger_btn(
                 t,
-                t.tr("The other device has confirmed.", "对方设备已确认。"),
-            ));
-        }
-        body.child(
-            row()
-                .gap(px(8.))
-                .child(danger_btn(
-                    t,
-                    "reject-account-device",
-                    t.tr("Reject", "拒绝"),
-                    false,
-                    cx,
-                    move |app, _, cx| app.answer_account_device(id, false, cx),
-                ))
-                .child(primary_btn(
+                "reject-account-device",
+                reject,
+                false,
+                cx,
+                move |app, _, cx| app.answer_account_device(id, false, cx),
+            )),
+        );
+        if request.can_approve() {
+            actions = actions.child(test_target(row(), "approve-account-device").child(
+                primary_btn(
                     t,
                     "approve-account-device",
-                    t.tr("Allow device", "允许接入"),
+                    t.tr("Codes match, allow", "验证码一致，允许接入"),
                     None,
                     cx,
                     move |app, _, cx| app.answer_account_device(id, true, cx),
-                )),
-        )
+                ),
+            ));
+        }
+        body.child(actions)
     }
 
     fn render_pair_connection_help(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
@@ -848,6 +877,9 @@ impl Workbench {
                             t.setting("remote.pair.otherComputer")
                         ),
                     ));
+                    if let Some(account) = snap.account_pairing_hint(t) {
+                        body = body.child(hint(t, account));
+                    }
                 }
                 let mut actions = row().gap(px(8.)).flex_wrap().justify_center();
                 if snap.cloud && !panel.browser {
@@ -1045,6 +1077,45 @@ impl Workbench {
         }
     }
 
+    fn sync_discovery_dialog(&mut self, now: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.live_hosts.incoming;
+        let request = state
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.discovery_request(now));
+        if state.discovery_dialog.as_ref().map(|d| d.request_id) == request.map(|q| q.request_id) {
+            return;
+        }
+        if let Some(dialog) = state.discovery_dialog.take()
+            && dialog.focus.contains_focused(window, cx)
+            && let Some(previous) = dialog.previous
+        {
+            previous.focus(window, cx);
+        }
+        let Some(q) = request else { return };
+        let previous = window.focused(cx);
+        // Start on the dialog itself. Enter in the interrupted editor must never approve.
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let expires = q.expires_at;
+        state.discovery_dialog = Some(DiscoveryDialog {
+            request_id: q.request_id,
+            focus,
+            previous,
+            _tick: cx.spawn(async move |this, cx| {
+                loop {
+                    let left = expires.saturating_sub(now_unix_ms());
+                    cx.background_executor()
+                        .timer(Duration::from_millis(left.clamp(0, 1000) as u64))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() || now_unix_ms() >= expires {
+                        break;
+                    }
+                }
+            }),
+        });
+    }
+
     pub(crate) fn render_hosting_prompt(
         &mut self,
         width: f32,
@@ -1068,6 +1139,8 @@ impl Workbench {
         if !self.services_ready() || self.is_remote_workspace() {
             return None;
         }
+        let now = now_unix_ms();
+        self.sync_discovery_dialog(now, window, cx);
         let state = &self.live_hosts.incoming;
         let snap = state.snapshot.as_ref()?;
         let t = self.theme;
@@ -1081,88 +1154,42 @@ impl Workbench {
             .matrix
             .as_ref()
             .map_or(278., |m| m.edge(max_edge, window.scale_factor()));
-        let (title, mut body) = if state.pair.open && in_page {
+        let (title, mut body) = if let Some(request) = snap.discovery_request(now) {
+            (
+                t.tr("Confirm device pairing", "确认设备配对"),
+                self.render_account_question(request, now, cx),
+            )
+        } else if state.pair.open && in_page {
             (
                 t.setting("remote.pair.title"),
                 self.render_pair_body(snap, edge, cx),
             )
         } else {
-            let Some(q) = snap.discovery.as_ref() else {
-                return self.incoming_file_prompt(width, cx);
-            };
-            if state.pair.review != Some(q.request_id) {
-                let id = q.request_id;
-                return Some(
-                    row()
-                        .id("hosting-account-prompt")
-                        .occlude()
-                        .absolute()
-                        .right(px(18.))
-                        .bottom(px(24.))
-                        .max_w(px((width - 36.).max(220.)))
-                        .rounded(px(12.))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .shadow_lg()
-                        .p(px(14.))
-                        .gap(px(12.))
-                        .flex_wrap()
-                        .child(icon("SmartPhone01Icon", 20., t.c("shell-muted")))
-                        .child(
-                            col()
-                                .min_w_0()
-                                .gap(px(3.))
-                                .child(t.tr("Device pairing request", "收到设备配对请求"))
-                                .child(
-                                    div()
-                                        .text_size(px(t.ui - 1.))
-                                        .text_color(t.c("shell-muted"))
-                                        .truncate()
-                                        .child(SharedString::new(&q.name)),
-                                ),
-                        )
-                        .child(primary_btn(
-                            t,
-                            "hosting-review",
-                            t.tr("Review", "核对"),
-                            None,
-                            cx,
-                            move |app, _, cx| {
-                                app.live_hosts.incoming.pair.review = Some(id);
-                                cx.notify();
-                            },
-                        ))
-                        .into_any_element(),
-                );
-            }
-            (
-                t.tr("Confirm device", "确认设备配对"),
-                self.render_account_question(q, cx),
-            )
+            return self.incoming_file_prompt(width, cx);
         };
         if let Some(err) = state.last_error.as_deref() {
             body = body.child(hint(t, safe_error_message(t, err)).text_color(t.c("danger")));
         }
         // A focused target tab or address selector disappears when a device
         // requests approval. Give each new step its own keyboard focus.
-        let focus_id = if state.pair.review.is_some() {
-            "hosting-account-focus"
+        let account = state.discovery_dialog.is_some();
+        let focus = if let Some(dialog) = &state.discovery_dialog {
+            dialog.focus.clone()
         } else {
-            match snap.pairing.as_ref().map(|p| p.state) {
+            let focus_id = match snap.pairing.as_ref().map(|p| p.state) {
                 Some(InviteState::Waiting) => "hosting-qr-focus",
                 Some(InviteState::Confirm) => "hosting-confirm-focus",
                 _ => "hosting-modal-focus",
-            }
+            };
+            window
+                .use_keyed_state(focus_id, cx, |window, cx| {
+                    let focus = cx.focus_handle();
+                    focus.focus(window, cx);
+                    focus
+                })
+                .read(cx)
+                .clone()
         };
-        let focus = window
-            .use_keyed_state(focus_id, cx, |window, cx| {
-                let focus = cx.focus_handle();
-                focus.focus(window, cx);
-                focus
-            })
-            .read(cx)
-            .clone();
         let close = ghost_btn(
             t,
             "hosting-dialog-close",
@@ -1214,7 +1241,7 @@ impl Workbench {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(close),
+                    .when(!account, |el| el.child(close)),
             )
             .child(
                 div()
@@ -1234,8 +1261,10 @@ impl Workbench {
                 .bg(t.c("scrim"))
                 .id("hosting-pair-shade")
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.dismiss_hosting_pair(cx);
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if !account {
+                        app.dismiss_hosting_pair(cx);
+                    }
                     cx.stop_propagation();
                 }))
                 .child(dialog)

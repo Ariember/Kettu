@@ -419,8 +419,7 @@ impl Workbench {
             }
             Target::Marketplace => self.navigate(Page::Marketplace, window, cx),
             Target::Pairing(_) => {
-                // The account request already owns a Review prompt. Activation
-                // reveals that prompt, without approving the request.
+                // Activation reveals the dialog without answering the request.
                 cx.notify();
             }
             Target::Joined { id, added_at } => {

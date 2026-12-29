@@ -448,11 +448,8 @@ impl Workbench {
             if matches_binding(&event.keystroke, "Esc")
                 || matches_binding(&event.keystroke, "Mod+W")
             {
-                if !event.is_held
-                    && !(matches_binding(&event.keystroke, "Esc")
-                        && self.close_pair_address_menu(cx))
-                {
-                    self.dismiss_hosting_pair(cx);
+                if !event.is_held {
+                    self.close_hosting_prompt(matches_binding(&event.keystroke, "Esc"), cx);
                 }
                 window.prevent_default();
                 cx.stop_propagation();

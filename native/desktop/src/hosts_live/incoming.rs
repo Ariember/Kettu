@@ -198,6 +198,12 @@ pub(crate) struct Discovery {
     pub expires_at: i64,
 }
 
+impl Discovery {
+    fn can_approve(&self) -> bool {
+        !self.approved && valid_verification_code(&self.code)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct RelayNode {
     pub name: String,
@@ -302,6 +308,21 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn discovery_request(&self, now: i64) -> Option<&Discovery> {
+        self.discovery
+            .as_ref()
+            .filter(|q| self.enabled && q.request_id != 0 && q.expires_at > now)
+    }
+
+    fn account_pairing_hint(&self, t: Theme) -> Option<&'static str> {
+        (self.enabled && self.cloud && self.relay.discoverable && self.relay.listed).then(|| {
+            t.tr(
+                "On your phone, select this computer in Add Computer using the same Kettu account. Match the six digits on both screens.",
+                "手机登录同一 Kettu 账号后，在「添加电脑」中选择这台电脑，核对 6 位验证码并在两端确认。",
+            )
+        })
+    }
+
     pub(crate) fn has_setting_row(&self, id: &str) -> bool {
         match id {
             "remote-devices" | "remote-topology" => self.enabled || !self.devices.is_empty(),
@@ -473,6 +494,7 @@ pub(crate) struct State {
     power: power::Inhibitor,
     power_task: Option<gpui::Task<()>>,
     pair: pair::Panel,
+    discovery_dialog: Option<pair::DiscoveryDialog>,
     inputs_locale_zh: Option<bool>,
     subscriptions: Vec<Subscription>,
     pub(crate) tunnels: ClientTunnelsState,
@@ -1466,6 +1488,32 @@ mod tests {
             ],
             "pairing": null
         })
+    }
+
+    #[test]
+    fn account_discovery_only_approves_a_live_request_with_six_digits() {
+        let mut data = sample_snapshot(1, "off");
+        data["enabled"] = json!(true);
+        data["discovery"] = json!({
+            "requestId": 18, "name": "Phone", "kind": "ios", "platform": "iOS",
+            "code": "012345", "expiresAt": 500, "approved": false, "deviceConfirmed": false
+        });
+        let mut snap: Snapshot = serde_json::from_value(data).unwrap();
+        assert!(snap.discovery_request(499).unwrap().can_approve());
+        assert!(snap.discovery_request(500).is_none());
+        let request = snap.discovery.as_mut().unwrap();
+        request.device_confirmed = true;
+        assert!(request.can_approve());
+        request.approved = true;
+        assert!(!request.can_approve());
+        request.approved = false;
+        request.code = "12X345".into();
+        assert!(!request.can_approve());
+        request.request_id = 0;
+        assert!(snap.discovery_request(499).is_none());
+        snap.discovery.as_mut().unwrap().request_id = 19;
+        snap.enabled = false;
+        assert!(snap.discovery_request(499).is_none());
     }
 
     #[test]
