@@ -1,7 +1,182 @@
 // Run alone with `node native/desktop/preview/live-market-views-frame.test.mjs`.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import console from 'node:console'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import vm from 'node:vm'
+
+function checkHostBridge({ document: html, bridgeToken }) {
+  const posted = []
+  const sent = []
+  let now = 100
+  let receiveHost, receiveFrame, reload
+  const bridge = {
+    addEventListener(type, fn) {
+      assert.equal(type, 'message')
+      receiveHost = fn
+    },
+    postMessage(raw) {
+      posted.push(JSON.parse(raw))
+    },
+  }
+  const port = { postMessage: (data) => sent.push(data), close() {} }
+  const childPort = {}
+  const frame = {
+    contentWindow: {
+      postMessage(data, origin, ports) {
+        assert.equal(data.t, 'kettu-plugin-frame-port')
+        assert.equal(origin, '*')
+        assert.equal(ports[0], childPort)
+      },
+    },
+  }
+  const banner = {}
+  const button = {
+    addEventListener(type, fn) {
+      if (type === 'click') reload = fn
+    },
+  }
+  const elements = { 'kpf-frame': frame, 'kpf-reload': button, 'kpf-banner': banner }
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
+    window: {
+      kettuHost: bridge,
+      addEventListener(type, fn) {
+        if (type === 'message') receiveFrame = fn
+      },
+    },
+    document: { activeElement: frame, getElementById: (id) => elements[id] },
+    MessageChannel: class {
+      port1 = port
+      port2 = childPort
+    },
+    navigator: { userActivation: { isActive: true } },
+    performance: { now: () => now },
+    clearTimeout() {},
+    clearInterval() {},
+    setTimeout() {},
+    setInterval() {},
+  })
+  assert.ok(html.includes('sandbox="allow-scripts"'))
+  assert.ok(frame.srcdoc.includes("connect-src 'none'"))
+  assert.ok(!frame.srcdoc.includes(bridgeToken))
+  assert.ok(!frame.srcdoc.includes('kettuHost'))
+  const ready = {
+    source: frame.contentWindow,
+    origin: 'null',
+    data: { t: 'kettu-plugin-frame-ready' },
+  }
+  receiveFrame({ ...ready, source: {} })
+  receiveFrame({ ...ready, origin: 'https://other.invalid' })
+  assert.deepEqual(posted, [])
+  receiveFrame(ready)
+  receiveFrame(ready)
+  assert.deepEqual(posted, [{ token: bridgeToken, data: { t: 'live' } }])
+
+  const message = { t: 'message', json: '{"answer":42}' }
+  const envelope = { token: bridgeToken, data: message }
+  receiveFrame({ ...ready, data: envelope })
+  receiveHost({ data: { ...envelope, token: 'wrong' } })
+  receiveHost({ data: JSON.stringify(envelope) })
+  assert.deepEqual(sent, [])
+  receiveHost({ data: envelope })
+  assert.deepEqual(sent, [message])
+
+  port.onmessage({ data: { t: 'message', json: 'x'.repeat(1024 * 1024) } })
+  assert.equal(posted.length, 1)
+  port.onmessage({ data: message })
+  assert.deepEqual(posted.at(-1), { token: bridgeToken, data: { ...message, clicked: false } })
+  port.onmessage({ data: { t: 'pressed' } })
+  port.onmessage({ data: message })
+  assert.deepEqual(posted.at(-1), { token: bridgeToken, data: { ...message, clicked: true } })
+  now += 5000
+  port.onmessage({ data: message })
+  assert.deepEqual(posted.at(-1), { token: bridgeToken, data: { ...message, clicked: false } })
+
+  reload()
+  assert.deepEqual(posted.at(-1), { token: bridgeToken, data: { t: 'reload' } })
+  receiveHost({ data: { token: bridgeToken, data: { t: 'reloadFailed', text: 'Retry' } } })
+  assert.equal(button.disabled, false)
+  assert.equal(banner.textContent, 'Retry')
+  bridge.postMessage = () => {
+    throw new Error('private failure')
+  }
+  reload()
+  assert.equal(frame.srcdoc, '')
+  assert.equal(button.disabled, true)
+  assert.match(banner.textContent, /Could not reach Kettu/)
+}
+
+// The file viewer uses the same native frame window, requesting one byte range per live event.
+async function checkViewerBridge() {
+  const viewerPath = path.join(import.meta.dirname, '../src/files_live/viewer.html')
+  const html = await readFile(viewerPath, 'utf8')
+  const token = 'a'.repeat(64)
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('{{token}}', token)
+  function openViewer() {
+    const posted = []
+    const blobs = []
+    const status = {}
+    let receive
+    const kettuHost = {
+      addEventListener(type, fn) {
+        assert.equal(type, 'message')
+        receive = fn
+      },
+      postMessage(raw) {
+        posted.push(JSON.parse(raw))
+      },
+    }
+    vm.runInNewContext(script + '\nstartViewer()', {
+      window: { kettuHost, addEventListener() {} },
+      document: {
+        documentElement: { lang: 'en' },
+        getElementById: () => status,
+        querySelector: () => ({ replaceChildren() {} }),
+        createElement: () => ({ setAttribute() {}, addEventListener() {} }),
+      },
+      Blob: globalThis.Blob,
+      URL: {
+        createObjectURL(blob) {
+          blobs.push(blob)
+          return 'blob:local'
+        },
+      },
+      atob: globalThis.atob,
+      clearTimeout() {},
+      setTimeout() {},
+    })
+    assert.deepEqual(posted, [{ token, data: { t: 'live' } }])
+    return { receive, posted, blobs, status }
+  }
+
+  const end = 512 * 1024
+  const size = end + 1
+  const mime = 'audio/wav'
+  const first = { mime, size, offset: 0, end, data: Buffer.alloc(end).toString('base64') }
+  const last = { mime, size, offset: end, end: size, data: 'QQ==' }
+  const viewer = openViewer()
+  await viewer.receive({ data: { token: 'wrong', data: first } })
+  assert.equal(viewer.posted.length, 1)
+  await viewer.receive({ data: { token, data: first } })
+  assert.deepEqual(viewer.posted.slice(1), [{ token, data: { t: 'live' } }])
+  assert.equal(viewer.blobs.length, 0)
+  await viewer.receive({ data: { token, data: last } })
+  await viewer.receive({ data: { token, data: last } })
+  assert.equal(viewer.blobs.length, 1)
+  assert.equal(viewer.blobs[0].size, size)
+  assert.equal(viewer.blobs[0].type, mime)
+  assert.equal(await viewer.blobs[0].slice(end).text(), 'A')
+
+  const invalidParts = [last, { ...first, size: 128 * 1024 * 1024 + 1 }, { ...first, data: 'QQ==' }]
+  for (const data of invalidParts) {
+    const invalid = openViewer()
+    await invalid.receive({ data: { token, data } })
+    assert.match(invalid.status.textContent, /Unable to display/)
+    assert.equal(invalid.posted.length, 1)
+    assert.equal(invalid.blobs.length, 0)
+  }
+}
 
 async function run() {
   const { runnerImport } = await import('vite')
@@ -39,6 +214,8 @@ async function run() {
   assert.ok(builtEn.document.includes("told.t==='reloadFailed'"))
   assert.ok(builtEn.document.includes("told.t==='trouble'"))
   assert.ok(builtEn.document.includes('Click Reload to try again.'))
+  checkHostBridge(builtEn)
+  await checkViewerBridge()
 
   const builtZh = buildPluginFrameWindow({
     html: '<p>你好</p>',
@@ -57,8 +234,7 @@ async function run() {
   assert.ok(builtZh.document.includes('--bg-selected:rgb(255 255 255 / 8%)'))
   assert.ok(builtZh.document.includes('ResizeObserver'))
 
-  // 2. Large >= 3.5 MiB plugin HTML builds cleanly without hitting the old 2 MiB NavigateToString limit,
-  //    while > 8 MiB raw plugin HTML is still rejected per PLUGIN_FRAME_LIMITS.html.
+  // 2. A large document fits, while raw HTML over PLUGIN_FRAME_LIMITS.html is rejected.
   const largeHtml = `<div>${'A'.repeat(3_500_000)}</div>`
   const builtLarge = buildPluginFrameWindow({
     html: largeHtml,

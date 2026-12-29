@@ -1,5 +1,5 @@
 //! Single-page PNG export (`artifact:png`) and page screenshot capture (`artifact:page-image`)
-//! backed by isolated Windows offscreen WebView2 rendering (`frame_window::capture_png`).
+//! backed by offscreen Servo rendering (`frame_window::capture_png`).
 use std::{
     io,
     path::{Component, Path, PathBuf},
@@ -211,8 +211,8 @@ impl Workbench {
             self.live_artifacts.export_error = Some(
                 self.theme
                     .tr(
-                        "Offscreen PNG capture requires the Windows WebView2 runtime and is not yet available on macOS/Linux.",
-                        "离线 PNG 截图导出依赖 Windows WebView2，当前 macOS/Linux 平台暂不支持。",
+                        "Offscreen PNG capture is unavailable on this platform.",
+                        "当前平台不支持离屏 PNG 截图。",
                     )
                     .to_owned(),
             );

@@ -1248,7 +1248,6 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 ),
         );
         if let Some(viewer) = active_viewer {
-            #[cfg(windows)]
             if let Some(guard) = viewer.guard.as_ref() {
                 return stage
                     .child(

@@ -48,14 +48,6 @@ writeFileSync(join(output, 'shortcuts.rs'), '[\n' + shortcuts.join(',\n') + '\n]
 // Cargo's target can differ from the Node process running this build script.
 const target = process.env.CARGO_CFG_TARGET_OS
 const platform = target === 'macos' ? 'darwin' : target === 'windows' ? 'win32' : target
-if (
-  !process.env.CARGO_FEATURE_BUNDLED_HOST &&
-  platform === process.platform &&
-  (platform === 'darwin' || platform === 'linux')
-) {
-  const { buildWebSurface } = await import('./web-surface/build.mjs')
-  buildWebSurface(output, platform)
-}
 const reserved = builtinReservedShortcuts(platform ?? process.platform, true).map(
   ({ id, keys }) => '(' + JSON.stringify(id) + ', ' + JSON.stringify(keys) + ')',
 )

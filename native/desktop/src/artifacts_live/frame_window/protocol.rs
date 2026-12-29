@@ -1,16 +1,11 @@
 //! Pure protocol validation and policy checks for the isolated artifact interactive HTML window.
-//!
-//! Kept platform-independent so every security boundary and message schema can be unit-tested
-//! on all targets without requiring a Win32 message loop or WebView2 runtime.
-
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use serde_json::{Value, json};
 
 pub(crate) const BRIDGE_TOKEN_LEN: usize = 64;
-pub(crate) const SHELL_URL: &str = "https://kettu-artifact.invalid/shell";
-pub(crate) const MAX_DOCUMENT_BYTES: usize = 12 * 1024 * 1024;
-pub(crate) const MAX_WEB_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const SHELL_URL: &str = crate::servo_protocol::Shell::Artifact.url();
+pub(crate) const MAX_DOCUMENT_BYTES: usize = crate::servo_protocol::MAX_DOCUMENT;
+pub(crate) const MAX_WEB_MESSAGE_BYTES: usize = crate::servo_protocol::MAX_MESSAGE;
 pub(crate) const MAX_LOG_CHARS: usize = 1_000;
 pub(crate) const MAX_COMMENT_CHARS: usize = 4_000;
 pub(crate) const MAX_EDIT_TEXT_CHARS: usize = 10_000;
@@ -29,18 +24,6 @@ pub(crate) struct CapturedPng {
 
 pub(crate) const ERR_REQUEST_FAILED: &str = "request_failed";
 pub(crate) const ERR_OPERATION_RESTRICTED: &str = "operation_restricted";
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const ERR_AGENT_UNAVAILABLE: &str = "agent_unavailable";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) enum WebResourceKind {
-    Document,
-    Image,
-    Font,
-    Media,
-    Other,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FramePosition {
@@ -137,47 +120,6 @@ pub(crate) fn is_allowed_top_level_source(source: &str) -> bool {
     source == SHELL_URL
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_allowed_initial_top_navigation(
-    uri: &str,
-    initial_pending: bool,
-    is_user_initiated: bool,
-    is_redirected: bool,
-) -> bool {
-    if !initial_pending || is_user_initiated || is_redirected {
-        return false;
-    }
-    uri == SHELL_URL
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_allowed_subframe_navigation(uri: &str, is_redirected: bool) -> bool {
-    if is_redirected {
-        return false;
-    }
-    uri.eq_ignore_ascii_case("about:srcdoc") || uri.eq_ignore_ascii_case("about:blank")
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_allowed_web_resource(uri: &str, kind: WebResourceKind) -> bool {
-    match kind {
-        WebResourceKind::Document => {
-            uri.eq_ignore_ascii_case("about:blank") || uri.eq_ignore_ascii_case("about:srcdoc")
-        }
-        WebResourceKind::Image => {
-            has_ascii_prefix_ignore_case(uri, "data:image/")
-                || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-        WebResourceKind::Font => has_ascii_prefix_ignore_case(uri, "data:"),
-        WebResourceKind::Media => {
-            has_ascii_prefix_ignore_case(uri, "data:") || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-        WebResourceKind::Other => {
-            has_ascii_prefix_ignore_case(uri, "data:") || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-    }
-}
-
 fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty()
         || path.len() > MAX_PATH_CHARS
@@ -192,30 +134,15 @@ fn is_safe_relative_path(path: &str) -> bool {
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
-/// Validates a top-level `WebMessageReceived` envelope from the trusted artifact parent shell.
+/// Validates a top-level bridge envelope from the trusted artifact parent shell.
 pub(crate) fn parse_frame_web_message(
     message_source: &str,
-    webview_source: &str,
+    current_source: &str,
     raw_message: &str,
     expected_token: &str,
 ) -> Result<ArtifactFrameEvent, &'static str> {
-    if !is_allowed_top_level_source(message_source) || !is_allowed_top_level_source(webview_source)
+    if !is_allowed_top_level_source(message_source) || !is_allowed_top_level_source(current_source)
     {
-        return Err(ERR_OPERATION_RESTRICTED);
-    }
-    parse_envelope(raw_message, expected_token)
-}
-
-// The isolated WebKit helper pins its top-level document to about:blank.
-// Keep that origin separate from the WebView2 shell's navigation policy.
-#[cfg(any(not(windows), test))]
-pub(super) fn parse_webkit_message(
-    message_source: &str,
-    webview_source: &str,
-    raw_message: &str,
-    expected_token: &str,
-) -> Result<ArtifactFrameEvent, &'static str> {
-    if message_source != "about:blank" || webview_source != "about:blank" {
         return Err(ERR_OPERATION_RESTRICTED);
     }
     parse_envelope(raw_message, expected_token)
@@ -440,7 +367,7 @@ fn parse_envelope(
     }
 }
 
-/// Encodes an authenticated host-to-shell message for `PostWebMessageAsJson`.
+/// Encodes an authenticated host-to-shell message.
 pub(crate) fn encode_host_tell(bridge_token: &str, data: &Value) -> Result<String, &'static str> {
     if !is_valid_bridge_token(bridge_token) {
         return Err(ERR_OPERATION_RESTRICTED);
@@ -490,30 +417,18 @@ pub(crate) fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-/// Decodes and validates a CDP `Page.captureScreenshot` JSON response (`{"data":"<base64>"}`).
-pub(crate) fn parse_cdp_screenshot_png(
-    result_json: &str,
-    max_bytes: usize,
+pub(crate) fn validate_capture_png(
+    png_bytes: Vec<u8>,
+    size: (u32, u32),
 ) -> Result<CapturedPng, &'static str> {
-    let parsed: Value = serde_json::from_str(result_json).map_err(|_| ERR_REQUEST_FAILED)?;
-    let b64 = parsed["data"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(ERR_REQUEST_FAILED)?;
-    let png_bytes = crate::base64::decode_base64(b64, max_bytes).ok_or(ERR_REQUEST_FAILED)?;
-    let (width, height) = parse_png_dimensions(&png_bytes).ok_or(ERR_REQUEST_FAILED)?;
+    if png_bytes.len() > MAX_CAPTURE_PNG_BYTES || parse_png_dimensions(&png_bytes) != Some(size) {
+        return Err(ERR_REQUEST_FAILED);
+    }
     Ok(CapturedPng {
         png_bytes,
-        width,
-        height,
+        width: size.0,
+        height: size.1,
     })
-}
-
-fn has_ascii_prefix_ignore_case(value: &str, prefix: &str) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 #[cfg(test)]
@@ -523,25 +438,19 @@ mod tests {
     const TOK: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn webkit_requires_its_own_top_level_document_and_bound_token() {
+    fn servo_requires_its_own_top_level_document_and_bound_token() {
         let wire = json!({"token":TOK, "data":{"t":"live"}}).to_string();
-        let parse = |source, current, token| parse_webkit_message(source, current, &wire, token);
+        let parse = |source, current, token| parse_frame_web_message(source, current, &wire, token);
         assert_eq!(
-            parse("about:blank", "about:blank", TOK),
+            parse(SHELL_URL, SHELL_URL, TOK),
             Ok(ArtifactFrameEvent::Live)
         );
-        for origin in [SHELL_URL, "about:srcdoc", "https://example.org"] {
-            assert_eq!(
-                parse(origin, "about:blank", TOK),
-                Err(ERR_OPERATION_RESTRICTED)
-            );
-            assert_eq!(
-                parse("about:blank", origin, TOK),
-                Err(ERR_OPERATION_RESTRICTED)
-            );
+        for origin in ["about:blank", "about:srcdoc", "https://example.org"] {
+            assert_eq!(parse(origin, SHELL_URL, TOK), Err(ERR_OPERATION_RESTRICTED));
+            assert_eq!(parse(SHELL_URL, origin, TOK), Err(ERR_OPERATION_RESTRICTED));
         }
         assert_eq!(
-            parse("about:blank", "about:blank", &"0".repeat(64)),
+            parse(SHELL_URL, SHELL_URL, &"0".repeat(64)),
             Err(ERR_OPERATION_RESTRICTED)
         );
     }
@@ -582,15 +491,6 @@ mod tests {
             validate_open_inputs("<html></html>", "short"),
             Err(ERR_REQUEST_FAILED)
         );
-        assert!(is_allowed_web_resource(
-            "about:srcdoc",
-            WebResourceKind::Document
-        ));
-        assert!(!is_allowed_web_resource(
-            "https://evil.example/a.js",
-            WebResourceKind::Other
-        ));
-
         // Reject wrong source origin and wrong token.
         let bad_origin = parse_frame_web_message(
             "https://evil.example/",
@@ -639,22 +539,6 @@ mod tests {
 
     #[test]
     fn only_the_initial_in_memory_shell_can_publish_drafts() {
-        assert!(is_allowed_initial_top_navigation(
-            SHELL_URL, true, false, false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            SHELL_URL, false, false, false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            SHELL_URL, true, true, false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            SHELL_URL, true, false, true
-        ));
-        assert!(!is_allowed_web_resource(
-            SHELL_URL,
-            WebResourceKind::Document
-        ));
         let draft =
             |dirty| json!({ "token": TOK, "data": { "t": "draft", "dirty": dirty } }).to_string();
         for uri in [
@@ -663,7 +547,6 @@ mod tests {
             "data:text/html,hi",
             "https://kettu-artifact.invalid/shell?replay",
         ] {
-            assert!(!is_allowed_initial_top_navigation(uri, true, false, false));
             assert_eq!(
                 parse_frame_web_message(uri, SHELL_URL, &draft(json!(true)), TOK),
                 Err(ERR_OPERATION_RESTRICTED)
@@ -680,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_validates_cdp_screenshot_png_and_dimensions() {
+    fn validates_capture_png_and_dimensions() {
         assert_eq!(clamp_capture_dimensions(50, 5000), (120, 2400));
         assert_eq!(clamp_capture_dimensions(720, 480), (720, 480));
         assert!(validate_capture_document("<!doctype html><html></html>").is_ok());
@@ -692,29 +575,27 @@ mod tests {
 
         // Minimal 1x1 transparent PNG.
         let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-        let ok = parse_cdp_screenshot_png(
-            &json!({ "data": tiny_png_b64 }).to_string(),
-            MAX_CAPTURE_PNG_BYTES,
-        )
-        .expect("valid PNG screenshot");
-        assert_eq!(ok.width, 1);
-        assert_eq!(ok.height, 1);
-        assert!(!ok.png_bytes.is_empty());
+        let png = crate::base64::decode_base64(tiny_png_b64, MAX_CAPTURE_PNG_BYTES).unwrap();
+        let ok = validate_capture_png(png.clone(), (1, 1)).unwrap();
+        assert_eq!((ok.width, ok.height), (1, 1));
+        assert_eq!(ok.png_bytes, png);
 
-        // Rejects non-PNG payloads, missing data, and oversized captures.
         assert_eq!(
-            parse_cdp_screenshot_png(
-                &json!({ "data": "SGVsbG8=" }).to_string(),
-                MAX_CAPTURE_PNG_BYTES,
-            ),
+            validate_capture_png(b"invalid".to_vec(), (1, 1)),
             Err(ERR_REQUEST_FAILED)
         );
         assert_eq!(
-            parse_cdp_screenshot_png("{}", MAX_CAPTURE_PNG_BYTES),
+            validate_capture_png(vec![], (1, 1)),
             Err(ERR_REQUEST_FAILED)
         );
         assert_eq!(
-            parse_cdp_screenshot_png(&json!({ "data": tiny_png_b64 }).to_string(), 16),
+            validate_capture_png(png.clone(), (2, 1)),
+            Err(ERR_REQUEST_FAILED)
+        );
+        let mut padded = png;
+        padded.resize(MAX_CAPTURE_PNG_BYTES + 1, 0);
+        assert_eq!(
+            validate_capture_png(padded, (1, 1)),
             Err(ERR_REQUEST_FAILED)
         );
     }

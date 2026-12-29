@@ -73,7 +73,6 @@ fn main() -> io::Result<()> {
         "Cargo.lock",
         "../../package.json",
         "assets.mjs",
-        "web-surface",
         "badge-image.mjs",
         "settings-assets.mjs",
         "settings-rows.mjs",

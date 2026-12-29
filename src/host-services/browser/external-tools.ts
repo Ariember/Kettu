@@ -1,4 +1,4 @@
-// Session browser routing for GPUI. Only the local desktop attaches a WebView2 bridge.
+// Session browser routing for GPUI. Only the local desktop attaches a Servo bridge.
 
 import { randomUUID } from 'node:crypto'
 import {
@@ -40,7 +40,7 @@ const UPLOAD_APPROVAL_TTL_MS = SURFACE_ACCESS_WAIT_MS + 60_000
 const MAX_PENDING_UPLOADS = 128
 
 const BUILTIN_BROWSER_UNAVAILABLE =
-  'The embedded side browser is unavailable in this desktop build. Call browser_targets and browser_select_target to use a connected Chrome/Edge extension profile or Chrome remote debugging, or share a tab from your browser.'
+  'The built-in browser is unavailable in this session. Call browser_targets and browser_select_target to use a connected Chrome/Edge extension profile or Chrome remote debugging, or share a tab from your browser.'
 
 interface PendingUploadApproval {
   id: string
@@ -133,6 +133,8 @@ export class ExternalBrowserTools {
   readonly cdp: BrowserCdp
   readonly external: ExternalBrowserManager
   builtin?: BuiltinBrowser
+  // A replaced bridge may still have replies in flight for the same host row.
+  private builtinGeneration = 0
 
   attachBuiltin(bridge: BrowserBridge): void {
     this.builtin?.shutdown()
@@ -142,6 +144,7 @@ export class ExternalBrowserTools {
       this.deps.origins,
       (session) => this.external.engineOf(session) === 'builtin',
       this.deps.log,
+      () => ++this.builtinGeneration,
     )
   }
 
@@ -434,10 +437,7 @@ export class ExternalBrowserTools {
     }
 
     if (isolated) {
-      return toolError(
-        'not_allowed',
-        'Isolated Bot sessions cannot control your desktop browser, and the embedded side browser is unavailable in this desktop build.',
-      )
+      return toolError('not_allowed', 'Isolated Bot sessions cannot control your desktop browsers.')
     }
 
     // Auto-claim tabs staged from the browser extension popup before the session ran its first call.

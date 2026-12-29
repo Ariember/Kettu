@@ -26,6 +26,7 @@ export type DecisionRenderTarget =
 
 export interface DecisionRenderDocumentRequest {
   callId: number
+  /** Untrusted capture content. Servo must load it without injecting the host bridge. */
   document: string
   width: number
   height: number
@@ -41,7 +42,7 @@ export interface LiveDecisionRenderBridgeOptions {
   /** Optional host RPC requester used to resolve `{ kind: 'artifact' }` canvas frame targets. */
   port?: HostRequester
   /**
-   * Direct document renderer (e.g., native Windows WebView2 bridge or test mock).
+   * Direct document renderer (e.g., Servo capture or a test mock).
    * When omitted, `emitRequest` + `answerRender` coordinates asynchronously with GPUI Rust.
    */
   renderDocument?: (req: DecisionRenderDocumentRequest) => Promise<DecisionRenderPngAnswer | null>
@@ -87,7 +88,7 @@ export function wrapDecisionHtmlForCapture(html: string): string {
   const headInject =
     `<meta http-equiv="Content-Security-Policy" content="${GENUI_SANDBOX_CSP}">` +
     '<meta http-equiv="x-dns-prefetch-control" content="off">' +
-    '<style>html,body{margin:0;padding:0;background:#ffffff;color:#1f1f1f;font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif}*,*::before,*::after{box-sizing:border-box;scrollbar-width:none !important}::-webkit-scrollbar{display:none!important}</style>'
+    '<style>html,body{margin:0;padding:0;background:#ffffff;color:#1f1f1f;font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif}*,*::before,*::after{box-sizing:border-box;scrollbar-width:none !important}</style>'
   return injectSandboxedHtmlHead(html, headInject, {
     fragmentHeadPrefix: '<meta charset="utf-8">',
   })

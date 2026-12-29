@@ -9,9 +9,7 @@ use super::{
     form::FormRuntimeState,
     frame_window::protocol::{
         ERR_OPERATION_RESTRICTED, ERR_REQUEST_FAILED, FrameWindowEvent, SHELL_VIRTUAL_URL,
-        WebResourceKind, encode_host_tell, is_allowed_initial_top_navigation,
-        is_allowed_subframe_navigation, is_allowed_web_resource, is_valid_bridge_token,
-        parse_frame_web_message, validate_open_inputs,
+        encode_host_tell, is_valid_bridge_token, parse_frame_web_message, validate_open_inputs,
     },
     model::{
         FormProblem, FormValue, PluginChartSeries, PluginFormField, PluginPageBlock,
@@ -668,57 +666,15 @@ fn frame_window_protocol_validates_security_boundaries() {
         Err(ERR_REQUEST_FAILED)
     );
 
-    assert!(is_allowed_initial_top_navigation(
-        SHELL_VIRTUAL_URL,
-        true,
-        false,
-        false
-    ));
-    assert!(!is_allowed_initial_top_navigation(
-        "about:blank",
-        true,
-        false,
-        false
-    ));
-    assert!(!is_allowed_initial_top_navigation(
-        "https://evil.example",
-        true,
-        false,
-        false
-    ));
-    assert!(!is_allowed_initial_top_navigation(
-        SHELL_VIRTUAL_URL,
-        false,
-        false,
-        false
-    ));
-    assert!(is_allowed_subframe_navigation("about:srcdoc", false));
-    assert!(!is_allowed_subframe_navigation(
-        "https://evil.example",
-        false
-    ));
-
-    assert!(is_allowed_web_resource(
-        "about:srcdoc",
-        WebResourceKind::Document
-    ));
-    assert!(is_allowed_web_resource(
-        "data:image/png;base64,AA==",
-        WebResourceKind::Image
-    ));
-    assert!(is_allowed_web_resource(
-        "blob:null/123",
-        WebResourceKind::Media
-    ));
-    assert!(!is_allowed_web_resource(
-        "https://cdn.example/app.js",
-        WebResourceKind::Other
-    ));
-
     let msg_live = json!({ "token": token, "data": { "t": "live" } }).to_string();
     assert_eq!(
-        parse_frame_web_message("about:blank", "about:blank", &msg_live, token),
+        parse_frame_web_message(SHELL_VIRTUAL_URL, SHELL_VIRTUAL_URL, &msg_live, token),
         Ok(FrameWindowEvent::Live)
+    );
+
+    assert_eq!(
+        parse_frame_web_message("about:blank", SHELL_VIRTUAL_URL, &msg_live, token),
+        Err(ERR_OPERATION_RESTRICTED)
     );
 
     let msg_say = json!({
@@ -727,7 +683,7 @@ fn frame_window_protocol_validates_security_boundaries() {
     })
     .to_string();
     assert_eq!(
-        parse_frame_web_message("about:blank", "about:blank", &msg_say, token),
+        parse_frame_web_message(SHELL_VIRTUAL_URL, SHELL_VIRTUAL_URL, &msg_say, token),
         Ok(FrameWindowEvent::Say {
             json: "{\"ok\":true}".to_owned(),
             clicked: true
@@ -738,7 +694,7 @@ fn frame_window_protocol_validates_security_boundaries() {
     assert_eq!(
         parse_frame_web_message(
             "https://evil.example",
-            "about:blank",
+            SHELL_VIRTUAL_URL,
             &msg_bad_origin,
             token
         ),
@@ -747,14 +703,14 @@ fn frame_window_protocol_validates_security_boundaries() {
 
     let msg_bad_token = json!({ "token": wrong, "data": { "t": "live" } }).to_string();
     assert_eq!(
-        parse_frame_web_message("about:blank", "about:blank", &msg_bad_token, token),
+        parse_frame_web_message(SHELL_VIRTUAL_URL, SHELL_VIRTUAL_URL, &msg_bad_token, token),
         Err(ERR_OPERATION_RESTRICTED)
     );
 
     let msg_stopped =
         json!({ "token": token, "data": { "t": "stopped", "why": "flood" } }).to_string();
     assert_eq!(
-        parse_frame_web_message("about:blank", "about:blank", &msg_stopped, token),
+        parse_frame_web_message(SHELL_VIRTUAL_URL, SHELL_VIRTUAL_URL, &msg_stopped, token),
         Ok(FrameWindowEvent::Stopped {
             reason: "flood".to_owned()
         })

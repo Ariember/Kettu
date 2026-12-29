@@ -1,12 +1,11 @@
 //! Live interactive artifact frame controller bridging GPUI, `ArtifactsService`, and the
-//! isolated bidirectional WebView window (`frame_window`).
+//! isolated Servo surface (`frame_window`).
 use std::collections::HashMap;
 
 use gpui::{Context, Task, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[cfg(windows)]
 use crate::inline_surface::Surface;
 use crate::{
     Workbench,
@@ -40,7 +39,7 @@ impl InlineMode {
 
 impl ArtifactDetail {
     pub(crate) fn supports_inline_frame(&self) -> bool {
-        cfg!(windows) && self.supports_frame()
+        self.supports_frame()
     }
 
     pub(crate) fn supports_frame(&self) -> bool {
@@ -150,7 +149,6 @@ pub(crate) struct ArtifactFrameState {
     pub(crate) selected_summary: Option<String>,
     pub(crate) logs: Vec<String>,
     pub(crate) last_dark: bool,
-    #[cfg(windows)]
     surface: Option<Surface>,
     mode: InlineMode,
     zoom: u16,
@@ -241,17 +239,9 @@ impl super::State {
 
 impl ArtifactFrameState {
     fn is_inline(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.surface.is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.surface.is_some()
     }
 
-    #[cfg(windows)]
     pub(crate) fn inline_surface(&self) -> Option<Surface> {
         self.surface
             .clone()
@@ -280,7 +270,6 @@ impl ArtifactFrameState {
             if (force || self.mode != mode) && !self.tell(&mode.message()) {
                 return;
             }
-            #[cfg(windows)]
             if (force || self.zoom != zoom)
                 && !self
                     .guard
@@ -430,10 +419,7 @@ impl Workbench {
         frame.artifact_id = Some(art_id.clone());
         frame.version = version;
         frame.path = path_override.clone().unwrap_or_default();
-        #[cfg(windows)]
-        {
-            frame.surface = inline.then(Surface::default);
-        }
+        frame.surface = inline.then(Surface::default);
         frame.mode = mode;
         frame.zoom = zoom;
         frame.status = FrameStatus::Opening;
@@ -462,7 +448,7 @@ impl Workbench {
         req.insert("version".into(), json!(version));
         req.insert("theme".into(), json!(theme));
         req.insert("locale".into(), json!(locale));
-        if cfg!(windows) && inline {
+        if inline {
             req.insert("inline".into(), json!(true));
         }
         if let Some(p) = path_override.filter(|s| !s.is_empty()) {
@@ -663,16 +649,17 @@ impl Workbench {
                         && payload.version == self.live_artifacts.frame.version =>
                 {
                     self.live_artifacts.frame.path = payload.path.clone();
-                    let win_title = format!("{} · v{}", payload.title, payload.version);
+                    let surface = self.live_artifacts.frame.surface.clone();
                     match frame_window::open(
-                        win_title,
                         payload.document,
                         payload.bridge_token,
-                        self.theme.zh,
-                        #[cfg(windows)]
-                        self.live_artifacts.frame.surface.clone(),
+                        surface.clone().unwrap_or_default(),
                     ) {
                         Ok((guard, rx)) => {
+                            if surface.is_none() {
+                                let title = format!("{} · v{}", payload.title, payload.version);
+                                guard.show(title, self.theme, cx);
+                            }
                             let generation = pending.generation;
                             let task = cx.spawn_in(window, async move |view, cx| {
                                 while let Ok(event) = rx.recv().await {
@@ -1143,7 +1130,7 @@ mod tests {
             "fileCount":1, "totalBytes":120,
         }));
         assert!(web.supports_frame());
-        assert_eq!(web.supports_inline_frame(), cfg!(windows));
+        assert!(web.supports_inline_frame());
     }
 
     #[test]
@@ -1202,7 +1189,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn inline_pages_follow_restored_and_edited_selection_without_replaying_stale_scroll() {
         use FramePosition::{Sheet, Slide};
@@ -1306,7 +1292,6 @@ mod tests {
         assert!(cell(200_000).is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn inline_controls_wait_for_ready_and_closing_invalidates_the_draft() {
         let mut frame = ArtifactFrameState {

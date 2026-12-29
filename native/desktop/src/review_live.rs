@@ -1003,7 +1003,7 @@ pub(crate) struct State {
     media_in_flight: HashMap<u32, MediaKey>,
     decision_media: HashMap<MediaKey, media::MediaEntry>,
     decision_html_in_flight: HashMap<u32, DecisionHtmlInFlight>,
-    decision_html_guard: Option<(usize, html_window::WindowGuard)>,
+    decision_html_guard: Option<(usize, html_window::WindowGuard, gpui::Task<()>)>,
     file_access_in_flight: HashMap<u32, FileAccessOpInFlight>,
     bot_link_in_flight: HashMap<u32, BotLinkInFlight>,
     report_save_in_flight: HashMap<u32, ReportSaveInFlight>,
@@ -3516,7 +3516,7 @@ impl Workbench {
                 .live_review
                 .decision_html_guard
                 .as_ref()
-                .is_some_and(|(r, _)| *r == row_id);
+                .is_some_and(|(r, ..)| *r == row_id);
         if let Some(target) = self.live_review.html.cancel_active_for_row(row_id) {
             self.send_cancel_html(target, cx);
         }
@@ -3527,7 +3527,7 @@ impl Workbench {
             .live_review
             .decision_html_guard
             .as_ref()
-            .is_some_and(|(r, _)| *r == row_id)
+            .is_some_and(|(r, ..)| *r == row_id)
         {
             self.live_review.decision_html_guard = None;
         }
@@ -3733,17 +3733,14 @@ impl Workbench {
                             read_only,
                             ..
                         } = resp;
-                        match html_window::open_inline(document, bridge_token, self.theme.zh) {
+                        match html_window::open(document, bridge_token) {
                             Ok((guard, rx)) => {
                                 let generation = self
                                     .live_review
                                     .html
                                     .enter_window_open(target, handle, read_only, guard, None);
                                 let task = cx.spawn(async move |this, cx| {
-                                    let outcome = rx.recv().await;
-                                    #[cfg(windows)]
-                                    let mut outcome = outcome;
-                                    #[cfg(windows)]
+                                    let mut outcome = rx.recv().await;
                                     while let Ok(Ok(message)) = &outcome
                                         && let Some(height) = html_window::resize_height(message)
                                     {
@@ -4411,9 +4408,37 @@ impl Workbench {
                     {
                         let doc = value["document"].as_str().unwrap_or_default().to_owned();
                         let bridge = value["bridgeToken"].as_str().unwrap_or_default().to_owned();
-                        match html_window::open(doc, bridge, self.theme.zh) {
-                            Ok((guard, _rx)) => {
-                                self.live_review.decision_html_guard = Some((id, guard));
+                        let title = self
+                            .theme
+                            .tr("Kettu · Interactive card", "Kettu · 交互卡片");
+                        match html_window::open(doc, bridge) {
+                            Ok((guard, rx)) => {
+                                guard.show(title.into(), self.theme, cx);
+                                let task = cx.spawn(async move |view, cx| {
+                                    while let Ok(result) = rx.recv().await {
+                                        if let Ok(message) = &result
+                                            && html_window::resize_height(message).is_some()
+                                        {
+                                            continue;
+                                        }
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.live_review.decision_html_guard = None;
+                                            if let Err(code) = result {
+                                                this.live_review.errors.insert(
+                                                    (id, dec_html.anchor),
+                                                    CardError {
+                                                        digest: dec_html.digest,
+                                                        code: code.to_owned(),
+                                                        decision: ReviewDecision::Open,
+                                                    },
+                                                );
+                                            }
+                                            cx.notify();
+                                        });
+                                        break;
+                                    }
+                                });
+                                self.live_review.decision_html_guard = Some((id, guard, task));
                             }
                             Err(code) => {
                                 self.live_review.errors.insert(

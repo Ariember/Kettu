@@ -1,9 +1,8 @@
 //! The page is bound to the host row, never to the currently selected chat.
-mod webview;
+mod servo;
 
 use crate::{
     Page, Pane, Workbench,
-    inline_surface::Surface,
     ui::{col, icon, row},
 };
 use gpui::{AnyElement, Context, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px};
@@ -13,7 +12,6 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Browser {
-    worker: Option<webview::Worker>,
     rows: HashMap<usize, Tabs>,
     pending: HashMap<u32, (usize, u64)>,
 }
@@ -57,7 +55,7 @@ impl Tabs {
 #[derive(Default)]
 struct PageView {
     address: Option<(Entity<InputState>, Subscription)>,
-    surface: Option<Surface>,
+    tab: Option<servo::Tab>,
     generation: u64,
     url: String,
     title: String,
@@ -70,37 +68,22 @@ struct PageView {
 }
 
 impl Browser {
-    fn release_if_idle(&mut self) {
-        if self.worker.is_some()
-            && !self
-                .rows
-                .values()
-                .any(|tabs| tabs.pages.iter().any(|page| page.surface.is_some()))
-        {
-            // Disconnect the STA and its reply thread. Neither is joined on the UI thread.
-            self.worker = None;
-        }
-    }
-
     pub(super) fn drop_row(&mut self, id: usize) {
         self.pending.retain(|_, (row, _)| *row != id);
-        if let Some(tabs) = self.rows.remove(&id)
-            && let Some(worker) = &self.worker
-        {
-            for page in tabs.pages {
-                if page.surface.is_some() {
-                    worker.close(id, page.generation);
-                }
-            }
-        }
-        self.release_if_idle();
+        self.rows.remove(&id);
     }
 }
 
 impl Workbench {
     #[cfg(feature = "visual-tests")]
-    pub(crate) fn has_builtin_webview_worker(&self) -> bool {
-        self.session_browser.builtin.worker.is_some()
+    pub(crate) fn builtin_servo_pages(&self) -> usize {
+        self.session_browser
+            .builtin
+            .rows
+            .values()
+            .flat_map(|tabs| &tabs.pages)
+            .filter(|page| page.tab.is_some())
+            .count()
     }
 
     pub(crate) fn builtin_browser_available(&self, id: usize) -> bool {
@@ -220,7 +203,7 @@ impl Workbench {
         let tabs = browser.rows.entry(id).or_default();
         let existing = tabs.pages.iter().position(|p| p.generation == generation);
         let index = if let Some(index) = existing {
-            if op == "blank" || (op == "create" && tabs.pages[index].surface.is_some()) {
+            if op == "blank" || (op == "create" && tabs.pages[index].tab.is_some()) {
                 return true;
             }
             index
@@ -245,13 +228,7 @@ impl Workbench {
         }
         let page = &mut tabs.pages[index];
         if op == "close" {
-            if page.surface.is_some()
-                && let Some(worker) = &browser.worker
-            {
-                worker.close(id, generation);
-            }
             tabs.remove(index, msg["error"] == true);
-            browser.release_if_idle();
         } else if op == "state" {
             page.title = msg["title"].as_str().unwrap_or_default().to_owned();
             page.can_go_back = msg["canGoBack"] == true;
@@ -271,23 +248,13 @@ impl Workbench {
         } else if !matches!(op, "blank" | "select") {
             let Some(host) = &self.host else { return true };
             if op == "create" {
-                page.surface = Some(Surface::default());
-                page.loading = true;
-                browser
-                    .worker
-                    .get_or_insert_with(|| webview::Worker::start(host.browser_replies()));
-            }
-            if page.surface.is_none() {
-                return true;
-            }
-            if !browser.worker.as_ref().is_some_and(|worker| {
-                worker.send(id, generation, page.surface.clone(), msg.clone())
-            }) {
+                page.tab = servo::Tab::open(host.browser_replies(), id, generation, msg);
+                page.loading = page.tab.is_some();
+                page.error = !page.loading;
+            } else if !page.tab.as_ref().is_some_and(|tab| tab.send(msg.clone())) {
                 page.error = true;
                 page.loading = false;
-                browser.worker = None;
-            }
-            if op == "cdp" && browser.worker.is_some() {
+            } else if op == "cdp" {
                 return true;
             }
         }
@@ -405,7 +372,7 @@ impl Workbench {
             (field, sub)
         });
         let agent = page.control == "agent";
-        let enabled = !agent && !page.loading && page.surface.is_some();
+        let enabled = !agent && !page.loading && page.tab.is_some();
         let button = |action: &'static str,
                       label: &'static str,
                       glyph: Option<&'static str>,
@@ -518,7 +485,10 @@ impl Workbench {
                 t.tr("Stop sharing", "停止共享"),
             ),
         };
-        let body = div().flex_1().min_h_0().w_full().overflow_hidden();
+        let body = crate::ui::test_target(
+            div().flex_1().min_h_0().w_full().overflow_hidden(),
+            "builtin-page",
+        );
         let status = if page.loading {
             t.tr("Loading…", "加载中…")
         } else {
@@ -581,8 +551,8 @@ impl Workbench {
         .when(page.error, |p| {
             p.child(div().p(px(8.)).text_color(t.c("text-primary")).child(error))
         })
-        .child(if let Some(surface) = page.surface.clone() {
-            body.child(surface.element(t))
+        .child(if let Some(tab) = &page.tab {
+            body.child(tab.surface.clone().element(t))
         } else {
             body.flex()
                 .items_center()

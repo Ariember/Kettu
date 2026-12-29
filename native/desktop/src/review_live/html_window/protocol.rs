@@ -1,7 +1,4 @@
 //! Pure protocol validation and policy checks for the isolated GenUI HTML window.
-//!
-//! Kept platform-independent so every security boundary can be unit-tested on
-//! all targets without requiring a Win32 message loop or WebView2 runtime.
 
 use serde_json::Value;
 
@@ -12,15 +9,6 @@ pub(super) const CANCEL_JSON: &str = r#"{"kind":"cancel"}"#;
 
 pub(super) const ERR_REQUEST_FAILED: &str = "request_failed";
 pub(super) const ERR_OPERATION_RESTRICTED: &str = "operation_restricted";
-pub(super) const ERR_AGENT_UNAVAILABLE: &str = "agent_unavailable";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WebResourceKind {
-    Document,
-    Image,
-    Font,
-    Other,
-}
 
 /// Validates that a bridge token is exactly 64 lowercase ASCII hex characters.
 pub(super) fn is_valid_bridge_token(token: &str) -> bool {
@@ -56,62 +44,21 @@ pub(super) fn validate_open_inputs(document: &str, bridge_token: &str) -> Result
     Ok(())
 }
 
-/// Only `about:blank` (the origin assigned by `NavigateToString`) is accepted as
-/// the trusted top-level shell source.
-pub(super) fn is_allowed_top_level_source(source: &str) -> bool {
-    source.eq_ignore_ascii_case("about:blank")
+const SHELL: &str = crate::servo_protocol::Shell::Card.url();
+
+fn is_allowed_top_level_source(source: &str) -> bool {
+    source == SHELL
 }
 
-/// Allows only the single initial `NavigateToString` top-level load.
-///
-/// Edge WebView2 reports `about:blank` (or `data:text/html,...` on some builds)
-/// for the programmatic `NavigateToString` call; any user-initiated, redirected,
-/// or subsequent top-level navigation is rejected.
-pub(super) fn is_allowed_initial_top_navigation(
-    uri: &str,
-    initial_pending: bool,
-    is_user_initiated: bool,
-    is_redirected: bool,
-) -> bool {
-    if !initial_pending || is_user_initiated || is_redirected {
-        return false;
-    }
-    uri.eq_ignore_ascii_case("about:blank") || has_ascii_prefix_ignore_case(uri, "data:text/html")
-}
-
-/// Subframes may only load `about:srcdoc` or `about:blank` without redirection.
-pub(super) fn is_allowed_subframe_navigation(uri: &str, is_redirected: bool) -> bool {
-    if is_redirected {
-        return false;
-    }
-    uri.eq_ignore_ascii_case("about:srcdoc") || uri.eq_ignore_ascii_case("about:blank")
-}
-
-/// Offline resource policy mirroring `GENUI_SANDBOX_CSP`:
-/// no network, file, browser-internal, or external schemes are ever permitted.
-pub(super) fn is_allowed_web_resource(uri: &str, kind: WebResourceKind) -> bool {
-    match kind {
-        WebResourceKind::Document => {
-            uri.eq_ignore_ascii_case("about:blank") || uri.eq_ignore_ascii_case("about:srcdoc")
-        }
-        WebResourceKind::Image => {
-            has_ascii_prefix_ignore_case(uri, "data:image/")
-                || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-        WebResourceKind::Font => has_ascii_prefix_ignore_case(uri, "data:"),
-        WebResourceKind::Other => false,
-    }
-}
-
-/// Validates a top-level `WebMessageReceived` payload from the trusted parent shell
+/// Validates a top-level bridge payload from the trusted parent shell
 /// and returns the re-serialized JSON string of its `data` field.
 pub(super) fn parse_web_message(
     message_source: &str,
-    webview_source: &str,
+    current_source: &str,
     raw_message: &str,
     expected_token: &str,
 ) -> Result<String, &'static str> {
-    if !is_allowed_top_level_source(message_source) || !is_allowed_top_level_source(webview_source)
+    if !is_allowed_top_level_source(message_source) || !is_allowed_top_level_source(current_source)
     {
         return Err(ERR_OPERATION_RESTRICTED);
     }
@@ -151,12 +98,6 @@ pub(super) fn parse_web_message(
         return Err(ERR_REQUEST_FAILED);
     }
     Ok(serialized)
-}
-
-fn has_ascii_prefix_ignore_case(value: &str, prefix: &str) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 #[cfg(test)]
@@ -199,114 +140,38 @@ mod tests {
     }
 
     #[test]
-    fn navigation_and_resource_policies_are_strictly_offline() {
-        assert!(is_allowed_initial_top_navigation(
-            "about:blank",
-            true,
-            false,
-            false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            "about:blank",
-            false,
-            false,
-            false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            "about:blank",
-            true,
-            true,
-            false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            "about:blank",
-            true,
-            false,
-            true
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            "https://example.com",
-            true,
-            false,
-            false
-        ));
-
-        assert!(is_allowed_subframe_navigation("about:srcdoc", false));
-        assert!(is_allowed_subframe_navigation("about:blank", false));
-        assert!(!is_allowed_subframe_navigation("about:srcdoc", true));
-        assert!(!is_allowed_subframe_navigation(
-            "https://example.com",
-            false
-        ));
-        assert!(!is_allowed_subframe_navigation(
-            "file:///C:/Windows/win.ini",
-            false
-        ));
-        assert!(!is_allowed_subframe_navigation(
-            "data:text/html,<script>",
-            false
-        ));
-
-        assert!(is_allowed_web_resource(
-            "data:image/png;base64,AA==",
-            WebResourceKind::Image
-        ));
-        assert!(is_allowed_web_resource(
-            "blob:null/123",
-            WebResourceKind::Image
-        ));
-        assert!(is_allowed_web_resource(
-            "data:font/woff2;base64,AA==",
-            WebResourceKind::Font
-        ));
-        assert!(!is_allowed_web_resource(
-            "data:text/html,<script>1</script>",
-            WebResourceKind::Image
-        ));
-        assert!(!is_allowed_web_resource(
-            "https://example.com/a.png",
-            WebResourceKind::Image
-        ));
-        assert!(!is_allowed_web_resource(
-            "http://127.0.0.1:8080/api",
-            WebResourceKind::Other
-        ));
-        assert!(!is_allowed_web_resource(
-            "file:///C:/secret.txt",
-            WebResourceKind::Other
-        ));
-    }
-
-    #[test]
     fn parse_web_message_validates_source_token_shape_and_size() {
         let valid = format!(
             r#"{{"token":"{VALID_TOKEN}","data":{{"kind":"submit","action":"apply","state":{{"ok":true}}}}}}"#
         );
-        let parsed = parse_web_message("about:blank", "about:blank", &valid, VALID_TOKEN)
+        let parsed = parse_web_message(SHELL, SHELL, &valid, VALID_TOKEN)
             .expect("valid message should succeed");
         let parsed_val: Value = serde_json::from_str(&parsed).unwrap();
         assert_eq!(parsed_val["kind"], "submit");
         assert_eq!(parsed_val["action"], "apply");
         assert_eq!(parsed_val["state"]["ok"], true);
 
-        // Wrong source is rejected as operation_restricted.
         assert_eq!(
-            parse_web_message("https://evil.example", "about:blank", &valid, VALID_TOKEN),
+            parse_web_message("about:blank", SHELL, &valid, VALID_TOKEN),
             Err(ERR_OPERATION_RESTRICTED)
         );
         assert_eq!(
-            parse_web_message("about:srcdoc", "about:blank", &valid, VALID_TOKEN),
+            parse_web_message("https://evil.example", SHELL, &valid, VALID_TOKEN),
             Err(ERR_OPERATION_RESTRICTED)
         );
         assert_eq!(
-            parse_web_message("about:blank", "https://evil.example", &valid, VALID_TOKEN),
+            parse_web_message("about:srcdoc", SHELL, &valid, VALID_TOKEN),
+            Err(ERR_OPERATION_RESTRICTED)
+        );
+        assert_eq!(
+            parse_web_message(SHELL, "https://evil.example", &valid, VALID_TOKEN),
             Err(ERR_OPERATION_RESTRICTED)
         );
 
         // Wrong token is rejected as operation_restricted.
         let wrong_token = format!(r#"{{"token":"{OTHER_TOKEN}","data":{{"kind":"cancel"}}}}"#);
         assert_eq!(
-            parse_web_message("about:blank", "about:blank", &wrong_token, VALID_TOKEN),
+            parse_web_message(SHELL, SHELL, &wrong_token, VALID_TOKEN),
             Err(ERR_OPERATION_RESTRICTED)
         );
 
@@ -314,14 +179,14 @@ mod tests {
         let extra_key =
             format!(r#"{{"token":"{VALID_TOKEN}","data":{{"kind":"cancel"}},"extra":1}}"#);
         assert_eq!(
-            parse_web_message("about:blank", "about:blank", &extra_key, VALID_TOKEN),
+            parse_web_message(SHELL, SHELL, &extra_key, VALID_TOKEN),
             Err(ERR_REQUEST_FAILED)
         );
 
         // Non-object data is rejected.
         let non_object_data = format!(r#"{{"token":"{VALID_TOKEN}","data":"cancel"}}"#);
         assert_eq!(
-            parse_web_message("about:blank", "about:blank", &non_object_data, VALID_TOKEN),
+            parse_web_message(SHELL, SHELL, &non_object_data, VALID_TOKEN),
             Err(ERR_REQUEST_FAILED)
         );
 
@@ -332,7 +197,7 @@ mod tests {
         );
         assert!(oversize.len() > MAX_WEB_MESSAGE_BYTES);
         assert_eq!(
-            parse_web_message("about:blank", "about:blank", &oversize, VALID_TOKEN),
+            parse_web_message(SHELL, SHELL, &oversize, VALID_TOKEN),
             Err(ERR_REQUEST_FAILED)
         );
     }

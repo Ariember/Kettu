@@ -186,12 +186,7 @@ impl Workbench {
             getrandom::fill(&mut bytes).map_err(|_| "request_failed")?;
             let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             let html = document(kind, dark, zh, &token);
-            let title = if zh {
-                "Kettu · 文件预览"
-            } else {
-                "Kettu · File preview"
-            };
-            frame_window::open(title.into(), html, token, zh)
+            frame_window::open(html, token, Default::default())
         });
         let events = cx.spawn(async move |this, cx| {
             let Ok((guard, rx)) = opening.await else {
@@ -340,22 +335,51 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires Windows Evergreen WebView2 Runtime"]
-    fn hidden_webview2_renders_pdf_page_from_viewer_part() {
-        use std::time::{Duration, Instant};
-        fn recv(rx: &async_channel::Receiver<FrameWindowEvent>) -> FrameWindowEvent {
-            let deadline = Instant::now() + Duration::from_secs(25);
-            loop {
-                match rx.try_recv() {
-                    Ok(event) => return event,
-                    Err(async_channel::TryRecvError::Closed) => panic!("viewer closed"),
-                    _ => assert!(Instant::now() < deadline, "viewer timed out"),
-                }
-                std::thread::sleep(Duration::from_millis(20));
+    use std::time::{Duration, Instant};
+    fn recv(rx: &async_channel::Receiver<FrameWindowEvent>) -> FrameWindowEvent {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            match rx.try_recv() {
+                Ok(event) => return event,
+                Err(async_channel::TryRecvError::Closed) => panic!("viewer closed"),
+                _ => assert!(Instant::now() < deadline, "viewer timed out"),
             }
+            std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    #[ignore = "requires the Servo renderer with its media runtime"]
+    fn hidden_servo_plays_audio_from_viewer_part() {
+        let token = "b".repeat(64);
+        let html = document(Kind::Audio, true, true, &token).replace(
+            "player.src = url",
+            r#"
+            let advanced = false
+            player.muted = true
+            player.addEventListener('timeupdate', () => { advanced ||= player.currentTime > 0 })
+            player.addEventListener('ended', () => {
+                send(advanced && player.controls && player.duration === 1 ? 'closed' : 'reload')
+            })
+            player.addEventListener('error', () => send('reload'))
+            player.src = url
+            player.play().catch(() => send('reload'))"#,
+        );
+        let (guard, rx) = frame_window::open(html, token, Default::default()).unwrap();
+        assert_eq!(recv(&rx), FrameWindowEvent::Live);
+        // One second of mono silence at 8 kHz, 8-bit unsigned PCM.
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
+        wav.resize(44 + 8000, 128);
+        assert!(guard.tell(&json!({
+            "mime":"audio/wav","size":wav.len(),"offset":0,"end":wav.len(),
+            "data":crate::base64::encode_base64(&wav)
+        })));
+        assert_eq!(recv(&rx), FrameWindowEvent::Closed);
+    }
+
+    #[test]
+    #[ignore = "requires the Servo renderer"]
+    fn hidden_servo_renders_pdf_page_from_viewer_part() {
         let token = "a".repeat(64);
         let html = document(Kind::Pdf, false, false, &token).replace(
             "startViewer()</script>",
@@ -367,7 +391,7 @@ mod tests {
             }).observe(main, {childList:true,subtree:true})
             startViewer()</script>"#,
         );
-        let (guard, rx) = frame_window::open("test".into(), html, token, false).unwrap();
+        let (guard, rx) = frame_window::open(html, token, Default::default()).unwrap();
         assert_eq!(recv(&rx), FrameWindowEvent::Live);
         let mut pdf = String::from("%PDF-1.4\n");
         let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");

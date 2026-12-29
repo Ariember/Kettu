@@ -29,7 +29,6 @@ mod handoff_live;
 mod host;
 mod hosts_live;
 mod inbox_live;
-#[cfg(windows)]
 mod inline_surface;
 mod keys;
 mod layout;
@@ -41,8 +40,6 @@ mod migration_live;
 mod onboarding;
 mod pages;
 mod panes;
-#[cfg(windows)]
-mod preview_webview;
 mod providers_live;
 mod queue;
 mod queueundo_live;
@@ -55,6 +52,8 @@ mod rewind_live;
 mod roles_live;
 mod routines_live;
 mod search;
+use kettu_servo_protocol as servo_protocol;
+mod servo_surface;
 mod session;
 mod session_controls;
 mod settings;
@@ -76,8 +75,6 @@ mod ui;
 mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
-#[cfg(not(windows))]
-mod web_surface;
 mod window_bounds;
 mod workflows_live;
 mod worktrees_live;
@@ -515,7 +512,6 @@ impl Workbench {
             if visibility.is_visible() {
                 cx.notify();
             } else {
-                #[cfg(windows)]
                 inline_surface::publish(window, true);
             }
         })
@@ -885,9 +881,12 @@ fn main() -> ExitCode {
         };
         let window_options = WindowOptions {
             // Ordinary captures dispatch their own input. Avoid a foreground change
-            // and blur during shortcut recording. Host benchmarks need live presents.
+            // and blur during shortcut recording. Host benchmarks need live presents
+            // and the browser forwards user input only from an active window.
             #[cfg(all(windows, feature = "visual-tests"))]
-            focus: options.capture.is_none() || options.scene == Scene::Host,
+            focus: options.capture.is_none()
+                || options.scene == Scene::Host
+                || options.suite == visual_tests::Suite::Browser,
             display_id,
             window_bounds: Some(bounds),
             window_min_size: Some(size(px(640.), px(600.))),

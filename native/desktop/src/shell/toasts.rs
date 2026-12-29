@@ -864,7 +864,6 @@ fn card_surface(card: &Card, t: Theme, max_width: f32) -> Div {
                     )
                 }),
         );
-    #[cfg(windows)]
     let body = body.child(crate::inline_surface::notification_overlay(radius));
     body
 }

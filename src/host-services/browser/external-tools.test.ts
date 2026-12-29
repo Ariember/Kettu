@@ -407,6 +407,91 @@ async function connectMockExtension(
 }
 
 describe('ExternalBrowserTools (mocked CDP & mocked Extension)', () => {
+  it('retires Servo generations across bridge replacement and rejects unapproved location commits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kettu-builtin-'))
+    const origins = new BrowserOrigins(await BrowserOriginStore.load(root), {
+      asked: () => {},
+      settled: () => {},
+      changed: () => {},
+      strictPermissions: () => true,
+    })
+    const tools = new ExternalBrowserTools({
+      env: {
+        platform: 'linux',
+        home: root,
+        localAppData: null,
+        configHome: null,
+        programFiles: [],
+      },
+      origins,
+      settings: () => structuredClone(DEFAULT_SETTINGS),
+      log: () => {},
+    })
+    const frames: Record<string, unknown>[] = []
+    const attach = async () => {
+      tools.attachBuiltin({
+        rowForSession: (session) => (session === 'local' ? 7 : undefined),
+        emit(row, data) {
+          const frame = data as Record<string, unknown>
+          frames.push(frame)
+          if (frame.seq) {
+            queueMicrotask(() => {
+              tools.builtin?.receive(row, {
+                generation: frame.generation,
+                seq: frame.seq,
+                url: frame.url,
+              })
+            })
+          }
+        },
+      })
+      await tools.builtin!.user('local', {
+        op: 'navigate',
+        generation: 0,
+        url: 'http://localhost:5173/private',
+      })
+      return frames.findLast((frame) => frame.op === 'create')!.generation
+    }
+    try {
+      const old = await attach()
+      const current = await attach()
+      expect(current).not.toBe(old)
+      expect(frames.filter((frame) => frame.op === 'close')).toEqual([
+        expect.objectContaining({ generation: old }),
+      ])
+      const count = frames.length
+      tools.builtin!.receive(7, { generation: old, seq: 0, error: 'unavailable' })
+      tools.builtin!.receive(7, { generation: String(current), seq: 0, error: 'unavailable' })
+      tools.builtin!.receive(7, { generation: current, seq: 2, url: 'http://localhost:5173/stale' })
+      tools.builtin!.receive(8, { generation: current, url: 'https://unexpected.test/' })
+      expect(frames).toHaveLength(count)
+      tools.builtin!.receive(7, {
+        generation: current,
+        url: 'http://localhost:5173/next',
+        loading: true,
+      })
+      expect(frames.at(-1)).toMatchObject({ op: 'state', control: 'private', loading: true })
+      tools.builtin!.receive(7, {
+        generation: current,
+        url: 'http://localhost:5173/next',
+        loading: false,
+      })
+      expect(frames.at(-1)).toMatchObject({ op: 'state', control: 'private', loading: false })
+      tools.builtin!.receive(7, { generation: current, url: 'https://unexpected.test/' })
+      expect(frames.at(-1)).toMatchObject({ op: 'close', generation: current, error: true })
+      const withCredentials = await attach()
+      tools.builtin!.receive(7, {
+        generation: withCredentials,
+        url: 'http://user@localhost:5173/private',
+      })
+      expect(frames.at(-1)).toMatchObject({ op: 'close', generation: withCredentials, error: true })
+      expect(frames.some((frame) => frame.op === 'cdp')).toBe(false)
+    } finally {
+      await tools.shutdown()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('runs AutoConnect target approval, origin approval, snapshot, shareTab/revokeTab, upload approval, and Bot isolation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'kettu-ext-tools-cdp-'))
     const cdp = await startMockCdpServer([
@@ -484,7 +569,7 @@ describe('ExternalBrowserTools (mocked CDP & mocked Extension)', () => {
       expect(targetsVal.currentTarget.online).toBe(false)
       expect(targetsVal.targets.some((t) => t.id === 'autoconnect')).toBe(true)
 
-      // 2. Embedded side browser is explicitly refused (out of scope in GPUI).
+      // 2. A host without a local Servo bridge cannot select the built-in target.
       const builtinAns = await tools.call(2, 'sess-1', 'browser_select_target', {
         target: 'builtin',
       })

@@ -44,7 +44,7 @@
       const element = (id) => document.getElementById(id)
       const main = document.querySelector('main')
       const statusLine = element('status')
-      const bridge = window.chrome.webview
+      const bridge = window.kettuHost
       const send = (t) => bridge.postMessage(JSON.stringify({ token, data: { t } }))
       const loading = tr('Loading…', '加载中…')
       statusLine.textContent = loading
@@ -62,9 +62,9 @@
       function play(bytes, mime) {
         const player = document.createElement(mime.startsWith('audio/') ? 'audio' : 'video')
         player.controls = true
-        player.controlsList = 'nodownload noremoteplayback'
-        player.disablePictureInPicture = true
-        player.playsInline = true
+        player.setAttribute('controlslist', 'nodownload noremoteplayback')
+        player.setAttribute('disablepictureinpicture', '')
+        player.setAttribute('playsinline', '')
         player.addEventListener('error', failed, { once: true })
         const url = URL.createObjectURL(new Blob([bytes], { type: mime }))
         window.addEventListener('pagehide', () => URL.revokeObjectURL(url), { once: true })
@@ -173,26 +173,44 @@
       }
       function startViewer() {
         let bytes,
+          mime,
           offset = 0,
           done = false
+        function stop() {
+          done = true
+          bytes = undefined
+          failed()
+        }
         function request() {
-          timeout = setTimeout(failed, 30000)
+          timeout = setTimeout(stop, 30000)
           send('live')
         }
-        bridge.addEventListener('message', async (e) => {
+        async function receive(e) {
+          const message = e.data
+          if (done || !message || typeof message !== 'object' || message.token !== token) return
           try {
-            const message = typeof e.data === 'string' ? JSON.parse(e.data) : e.data
-            if (done || message.token !== token) return
             clearTimeout(timeout)
             const part = message.data
-            if (!bytes) bytes = new Uint8Array(part.size)
-            const raw = atob(part.data)
+            // Match viewer.rs before allocating a buffer or decoding the next part.
             if (
+              !part ||
+              typeof part.mime !== 'string' ||
+              !Number.isSafeInteger(part.size) ||
+              part.size <= 0 ||
+              part.size > (part.mime === 'application/pdf' ? 25_000_000 : 128 * 1024 * 1024) ||
               part.offset !== offset ||
-              part.size !== bytes.length ||
-              part.end !== offset + raw.length
+              part.end !== Math.min(offset + 512 * 1024, part.size) ||
+              typeof part.data !== 'string' ||
+              part.data.length !== Math.ceil((part.end - offset) / 3) * 4 ||
+              (bytes && (part.size !== bytes.length || part.mime !== mime))
             )
               throw Error()
+            const raw = atob(part.data)
+            if (raw.length !== part.end - offset) throw Error()
+            if (!bytes) {
+              bytes = new Uint8Array(part.size)
+              mime = part.mime
+            }
             for (let i = 0; i < raw.length; i++) bytes[offset++] = raw.charCodeAt(i)
             if (offset < part.size) {
               statusLine.textContent = loading + ' ' + Math.floor((offset * 100) / part.size) + '%'
@@ -201,15 +219,19 @@
             }
             done = true
             statusLine.textContent = loading
-            if (part.mime === 'application/pdf') await showPdf(bytes)
-            else play(bytes, part.mime)
+            if (mime === 'application/pdf') await showPdf(bytes)
+            else play(bytes, mime)
             bytes = undefined
           } catch {
-            done = true
-            failed()
+            stop()
           }
-        })
-        request()
+        }
+        try {
+          bridge.addEventListener('message', receive)
+          request()
+        } catch {
+          stop()
+        }
       }
     </script>
   </body>

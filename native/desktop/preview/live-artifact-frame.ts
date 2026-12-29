@@ -1,6 +1,6 @@
 // Trusted parent-shell + sandboxed inner document builder for real interactive artifact
-// rendering (HTML web apps, Canvas frames, Document, Slides, and Sheet) inside GPUI's
-// isolated Windows WebView2 window.
+// rendering (HTML web apps, Canvas frames, Document, Slides, and Sheet) in an isolated
+// Servo process.
 //
 // Security boundaries:
 // - Mirrors upstream `artifact-page.ts`, `sandbox-html.ts`, `live-market-views-frame.ts`,
@@ -214,7 +214,7 @@ export function extractHtmlParams(html: string): PageParam[] {
 
 /**
  * Renders a Markdown document into rich HTML with exact UTF-16 `data-kettu-src` offsets
- * on every block so clicking/commenting inside WebView2 anchors to the real Markdown offset.
+ * on every block so clicking/commenting in the preview anchors to the real Markdown offset.
  */
 async function renderDocumentHtml(
   markdown: string,
@@ -379,7 +379,7 @@ async function renderDocumentHtml(
     .join(';')
   return `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme};${escapeHtml(cssVars)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
 *{box-sizing:border-box}
-body{margin:0;padding:36px 24px 64px;background:var(--bg-app);color:var(--text-primary);font:15px/1.7 var(--font-sans);-webkit-font-smoothing:antialiased}
+body{margin:0;padding:36px 24px 64px;background:var(--bg-app);color:var(--text-primary);font:15px/1.7 var(--font-sans)}
 article{max-width:780px;margin:0 auto}
 h1,h2,h3,h4{color:var(--text-primary);line-height:1.3;margin:1.5em 0 .5em;font-weight:650}
 h1{font-size:2em;margin-top:0;border-bottom:1px solid var(--border-subtle);padding-bottom:.3em}
@@ -1092,7 +1092,7 @@ if((CFG.kind==='slides'||CFG.kind==='sheet')&&document.readyState==='loading'){
 
 /**
  * Builds the complete trusted parent-shell + sandboxed inner HTML document for running an
- * interactive artifact inside GPUI's isolated Windows WebView2 window.
+ * interactive artifact in an isolated Servo process.
  */
 export async function buildArtifactFrameWindow(
   input: BuildArtifactFrameInput,
@@ -1199,6 +1199,7 @@ export async function buildArtifactFrameWindow(
         threadsTitle: '讨论与图钉',
         noThreads: '暂无评论',
         savedOk: '已保存到宿主',
+        bridgeFailed: '无法连接 Kettu，请关闭预览后重试。',
         wholePage: '整个产物',
         discard: '放弃',
         finishDraft: '请先保存或放弃当前更改。',
@@ -1236,6 +1237,7 @@ export async function buildArtifactFrameWindow(
         threadsTitle: 'Comments & Pins',
         noThreads: 'No comments yet',
         savedOk: 'Saved to host',
+        bridgeFailed: 'Could not reach Kettu. Close the preview and try again.',
         wholePage: 'Entire artifact',
         discard: 'Discard',
         finishDraft: 'Save or discard your changes first.',
@@ -1265,6 +1267,7 @@ export async function buildArtifactFrameWindow(
   const shellScript = `(function(){
 'use strict';
 var CFG=${safeScriptJson(shellConfig)};
+var bridge=window.kettuHost;
 var frame=document.getElementById('kaf-frame');
 var statusEl=document.getElementById('kaf-status');
 var sideEl=document.getElementById('kaf-side');
@@ -1288,10 +1291,12 @@ var dirty=false,pending=false,threadsError='';
 
 function sendHost(data){
   try{
-    if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.postMessage==='function'){
-      window.chrome.webview.postMessage(JSON.stringify({token:CFG.bridgeToken,data:data}));
-    }
-  }catch(_){}
+    bridge.postMessage(JSON.stringify({token:CFG.bridgeToken,data:data}));
+    return true;
+  }catch(_){
+    setStatus(CFG.copy.bridgeFailed,true);
+    return false;
+  }
 }
 
 function setStatus(text,isErr){
@@ -1304,8 +1309,7 @@ function setDraft(next){
   if(dirty===next)return;
   dirty=next;
   if(port)port.postMessage({t:'lock',locked:dirty||pending});
-  sendHost({t:'draft',dirty:dirty});
-  if(!dirty)setStatus('',false);
+  if(sendHost({t:'draft',dirty:dirty})&&!dirty)setStatus('',false);
 }
 
 function canLeave(){
@@ -1320,7 +1324,11 @@ function mutate(data){
   sideEl.inert=true;
   if(port)port.postMessage({t:'lock',locked:true});
   setStatus(CFG.copy.saving,false);
-  sendHost(data);
+  if(!sendHost(data)){
+    pending=false;
+    sideEl.inert=false;
+    if(port)port.postMessage({t:'lock',locked:dirty});
+  }
 }
 
 function watchComment(input,submit){
@@ -1605,7 +1613,7 @@ function mountFrame(){
 }
 
 window.addEventListener('message',function(ev){
-  if(!frame||ev.source!==frame.contentWindow)return;
+  if(!frame||!frame.contentWindow||ev.source!==frame.contentWindow||ev.origin!=='null')return;
   var d=ev.data;
   if(!d||d.t!=='kettu-artifact-ready'||port)return;
   var ch=new MessageChannel();
@@ -1660,13 +1668,12 @@ window.addEventListener('message',function(ev){
   sendHost({t:'live'});
 });
 
-if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventListener==='function'){
-  window.chrome.webview.addEventListener('message',function(ev){
+if(bridge&&typeof bridge.postMessage==='function'&&typeof bridge.addEventListener==='function'){
+  bridge.addEventListener('message',function(ev){
     var env=ev.data;
-    if(typeof env==='string'){try{env=JSON.parse(env);}catch(_){return;}}
-    if(!env||typeof env!=='object'||env.token!==CFG.bridgeToken)return;
+    if(!env||typeof env!=='object'||Array.isArray(env)||env.token!==CFG.bridgeToken)return;
     var told=env.data;
-    if(!told||typeof told!=='object')return;
+    if(!told||typeof told!=='object'||Array.isArray(told))return;
     if(told.t==='position'&&port&&validPosition(told)){
       pageRevision=told.revision;
       port.postMessage(told);
@@ -1734,6 +1741,9 @@ if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventLi
       renderSide();
     }
   });
+}else{
+  setStatus(CFG.copy.bridgeFailed,true);
+  return;
 }
 
 modeBtns.forEach(function(btn){
@@ -1874,8 +1884,8 @@ export interface BuildArtifactCaptureInput {
 }
 
 /**
- * Builds a clean, chrome-free, offline-sandboxed HTML document for rendering one artifact page
- * or canvas frame to PNG (`artifact:png`, `artifact:page-image`, and `host:decision-render`).
+ * Builds an offline document for capturing one artifact page or canvas frame to PNG.
+ * This is untrusted content and must never receive the interactive host bridge.
  */
 export async function buildArtifactCaptureDocument(
   input: BuildArtifactCaptureInput,
@@ -1927,7 +1937,7 @@ export async function buildArtifactCaptureDocument(
   const captureHead =
     `<meta http-equiv="Content-Security-Policy" content="${INNER_FRAME_CSP}">` +
     '<meta http-equiv="x-dns-prefetch-control" content="off">' +
-    '<style>html,body{scrollbar-width:none!important}::-webkit-scrollbar{display:none!important}</style>'
+    '<style>html,body{scrollbar-width:none!important}</style>'
   const document = injectAfterDoctype(noSrcdoc, captureHead)
   if (UTF8_ENCODER.encode(document).length > ARTIFACT_FRAME_WINDOW_MAX_BYTES) {
     throw new PreviewError('text_too_long')

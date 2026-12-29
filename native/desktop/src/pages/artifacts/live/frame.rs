@@ -1,5 +1,4 @@
-//! GPUI controls and status banner for running an artifact in the real isolated interactive
-//! WebView2 window (Windows) or reporting explicit platform boundaries elsewhere.
+//! GPUI controls and status for isolated Servo previews.
 use gpui::{Div, FontWeight, div, prelude::*, px};
 
 use crate::{
@@ -15,7 +14,7 @@ use crate::{
 use super::notice_banner;
 
 impl Workbench {
-    /// One-click button to run the artifact's interactive view in an isolated WebView2 window.
+    /// Runs the interactive view in an isolated renderer.
     /// Never inserts extra confirmation prompts.
     pub(super) fn render_live_frame_launch_btn(
         &self,
@@ -45,7 +44,7 @@ impl Workbench {
         }))
     }
 
-    /// Shows the live WebView2 session status, recent page runtime error logs, or explicit
+    /// Shows the live Servo session status, recent page runtime error logs, or explicit
     /// non-Windows / runtime-unavailable diagnostics.
     pub(super) fn render_live_frame_banner(
         &self,
@@ -79,8 +78,8 @@ impl Workbench {
                                             .text_size(px(12.0))
                                             .text_color(t.c("text-secondary"))
                                             .child(t.tr(
-                                                "Launching isolated interactive WebView2 window…",
-                                                "正在启动隔离交互 WebView2 窗口…",
+                                                "Opening interactive preview…",
+                                                "正在打开交互预览…",
                                             )),
                                     ),
                             )
@@ -125,8 +124,8 @@ impl Workbench {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.c("text-primary"))
                                             .child(t.tr(
-                                                "Interactive WebView2 window active",
-                                                "交互 WebView2 窗口运行中",
+                                                "Interactive preview is open",
+                                                "交互预览已打开",
                                             )),
                                     )
                                     .child(pill_badge(
@@ -204,21 +203,18 @@ impl Workbench {
             FrameStatus::Error(code) => {
                 let (title, body) = if code == "unsupported_op" || !supports_native_frame_window() {
                     (
+                        t.tr("Interactive preview unavailable", "交互预览不可用"),
                         t.tr(
-                            "Interactive WebView2 window requires Windows",
-                            "实时交互 WebView2 窗口仅支持 Windows",
-                        ),
-                        t.tr(
-                            "This platform does not host an isolated WebView2 runtime. Native GPUI rendering, Tweaks, Element editing, Canvas ops, and comments remain fully available below.",
-                            "当前平台没有受支持的隔离 WebView2 运行时，因此无法直接执行交互 HTML；下方原生视图、参数调节、元素编辑、画布操作与评论均可正常使用。",
+                            "Interactive HTML is unavailable on this platform. You can still edit the native view below.",
+                            "当前平台无法运行交互式 HTML，仍可在下方的原生视图中编辑。",
                         ),
                     )
                 } else if code == "agent_unavailable" {
                     (
-                        t.tr("WebView2 runtime unavailable", "未检测到 WebView2 运行时"),
+                        t.tr("Servo could not start", "无法启动 Servo"),
                         t.tr(
-                            "Install Microsoft Edge WebView2 Runtime to run interactive HTML artifacts in an isolated window.",
-                            "请安装 Microsoft Edge WebView2 Runtime 后重试；当前仍可使用原生视图与编辑功能。",
+                            "Reinstall Kettu to restore the bundled renderer. You can still use the native editor.",
+                            "请重新安装 Kettu 以恢复内置渲染器。你仍可使用原生编辑器。",
                         ),
                     )
                 } else {

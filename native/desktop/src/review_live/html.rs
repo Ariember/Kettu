@@ -457,7 +457,6 @@ enum HtmlPhase<G> {
         target: HtmlTarget,
         handle: String,
         read_only: bool,
-        #[cfg(windows)]
         height: u16,
         _guard: G,
         _task: Option<Task<()>>,
@@ -476,7 +475,6 @@ pub(super) struct HtmlState<G = super::html_window::WindowGuard> {
     cancel_tokens: HashSet<u32>,
 }
 
-#[cfg(windows)]
 impl HtmlState {
     pub(super) fn resize(&mut self, generation: u64, value: u16) -> bool {
         if let Some(HtmlPhase::WindowOpen {
@@ -627,7 +625,6 @@ impl<G> HtmlState<G> {
             target,
             handle,
             read_only,
-            #[cfg(windows)]
             height: 412,
             _guard: guard,
             _task: task,

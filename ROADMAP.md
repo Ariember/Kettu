@@ -44,7 +44,7 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 - [x] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
 - [x] Connect [desktop services](./native/desktop/README.md#desktop-services) in `--live`. Check usage, save preferences, manage the Kettu account, run a terminal, edit project files and review or commit Git changes.
 - [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows.
-- [x] Browse multiple WebView2 tabs in local Windows chats with agent control and manual takeover.
+- [x] Browse multiple Servo tabs in local Windows chats with agent control and manual takeover.
 
 #### Desktop integration with [upstream 0519d4c9b](https://github.com/KettuAI/Kettu/commit/0519d4c9b)
 
@@ -60,7 +60,7 @@ The host includes session reminders, project folder changes, bot groups, workflo
 
 - [x] [Plugin system](native/desktop/preview/live-plugin-system.ts). Windows uses its native worker for global shortcuts and notification actions.
 - [x] [Files](native/desktop/src/files_live/viewer.rs). Project tabs can play and seek through supported audio and video up to 128 MiB. PDF.js renders individual pages, including scans, for PDFs up to 25 MB. The existing waveform, metadata and text previews remain available.
-- [ ] HTML surfaces. Windows embeds offline WebView2 interactive cards, custom plugin pages and file viewers in the conversation or panel. Verify keyboard focus, scrolling, resizing and overlays in live sessions.
+- [ ] HTML surfaces. GPUI composites offscreen Servo frames for offline interactive cards, custom plugin pages and file viewers. Verify keyboard focus, scrolling, resizing and overlays in live sessions.
 - [ ] Visual details. Bot chat tabs scroll horizontally and the Marketplace uses narrower list pages. Compare fonts, motion and focus in the Marketplace, Bot conversations, settings and the workbench in both languages, themes and window sizes on Windows.
 
 **Implemented paths that still need manual live confirmation**

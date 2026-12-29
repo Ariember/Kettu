@@ -1,5 +1,5 @@
-// The user and agent select tabs independently. The native side owns COM and
-// window layout. Only a session-bound, explicitly shared page is a CDP target.
+// The user and agent select tabs independently. Only an explicitly shared
+// Servo tab is a target for the host's browser tools.
 import { normalizeBrowserAddress } from '@shared/browser-address'
 import { MAX_SESSION_TABS, type BrowserCallResult, type BrowserToolName } from '@shared/browser'
 import { CONTROL_WAIT_MS, SurfaceControls, type SurfaceControl } from '@shared/control'
@@ -13,10 +13,27 @@ export interface BrowserBridge {
 }
 
 type Data = Record<string, unknown>
-type Pending = { resolve(value: unknown): void; reject(error: ToolFailure): void }
+type Pending = { op: string; resolve(value: unknown): void; reject(error: ToolFailure): void }
 const unavailable = () => new ToolFailure('unavailable', 'The built-in browser is unavailable.')
 const restricted = () =>
   new ToolFailure('not_allowed', 'The page is private or its origin was not approved.')
+
+function rendererFailure(code: unknown): ToolFailure {
+  switch (code) {
+    case 'navigation_failed':
+      return new ToolFailure('navigation_failed', 'Page navigation failed or was blocked.')
+    case 'not_allowed':
+      return restricted()
+    case 'stale_ref':
+      return new ToolFailure('stale_ref', 'The document or element changed. Take a new snapshot.')
+    case 'timeout':
+      return new ToolFailure('timeout', 'The built-in browser request timed out.')
+    case 'invalid':
+      return new ToolFailure('invalid', 'The page could not complete the browser command.')
+    default:
+      return unavailable()
+  }
+}
 
 function address(value: unknown): string {
   const url = typeof value === 'string' && value.length <= 8192 ? URL.parse(value) : null
@@ -30,8 +47,11 @@ class Page implements CdpTarget {
   closed = false
   created = false
   loading = false
+  documentLoading = false
+  allowedOrigin: string | null = null
   error = false
   watching = false
+  snapshotFailure?: ToolFailure
   openedByAgent: boolean
   canGoBack = false
   canGoForward = false
@@ -52,7 +72,7 @@ class Page implements CdpTarget {
   }
 
   get id() {
-    return 'webview-' + this.generation
+    return 'servo-' + this.generation
   }
   getURL() {
     return this.url
@@ -85,11 +105,12 @@ class Page implements CdpTarget {
       const timeout = setTimeout(
         () => {
           this.pending.delete(seq)
-          reject(new ToolFailure('timeout', 'The WebView2 request timed out.'))
+          reject(rendererFailure('timeout'))
         },
         op === 'cdp' ? 9_000 : 25_000,
       )
       this.pending.set(seq, {
+        op,
         resolve(value) {
           clearTimeout(timeout)
           resolve(value)
@@ -103,9 +124,32 @@ class Page implements CdpTarget {
     })
   }
 
-  sendCommand<T>(method: string, params: Data = {}): Promise<T> {
-    if (!this.shared || !this.watching) return Promise.reject(restricted())
-    return this.request('cdp', { method, params }) as Promise<T>
+  async sendCommand<T>(method: string, params: Data = {}): Promise<T> {
+    if (!this.shared || !this.watching) throw restricted()
+    try {
+      const value = await this.request('cdp', { method, params })
+      if (!this.shared || !this.watching || this.closed) throw restricted()
+      if (method === 'Accessibility.getFullAXTree') {
+        const nodes = (value as Data | null)?.nodes
+        if (!Array.isArray(nodes) || !nodes.length) throw rendererFailure('invalid')
+      }
+      return value as T
+    } catch (error) {
+      // BrowserCdp tolerates missing child frames on Chrome. This target has
+      // one combined tree, so a failed read cannot be an empty page.
+      if (method === 'Accessibility.getFullAXTree')
+        this.snapshotFailure = error instanceof ToolFailure ? error : unavailable()
+      throw error
+    }
+  }
+
+  stopWatching(): void {
+    this.watching = false
+    for (const [seq, pending] of this.pending) {
+      if (pending.op !== 'cdp') continue
+      this.pending.delete(seq)
+      pending.reject(restricted())
+    }
   }
 
   onMessage(fn: CdpMessageListener): () => void {
@@ -128,12 +172,7 @@ class Page implements CdpTarget {
     const pending = this.pending.get(seq)
     if (!pending) return
     this.pending.delete(seq)
-    if (data.error)
-      pending.reject(
-        data.error === 'navigation_failed'
-          ? new ToolFailure('navigation_failed', 'Page navigation failed or was blocked.')
-          : unavailable(),
-      )
+    if (data.error) pending.reject(rendererFailure(data.error))
     else pending.resolve(value)
   }
 }
@@ -144,7 +183,6 @@ export class BuiltinBrowser {
   private readonly pages = new Map<string, Page>()
   private readonly byId = new Map<string, Page>()
   private readonly busy = new Map<string, symbol>()
-  private generation = 0
   private readonly cdp: BrowserCdp
 
   constructor(
@@ -153,6 +191,7 @@ export class BuiltinBrowser {
     private readonly origins: BrowserOrigins,
     private readonly isBuiltin: (session: string) => boolean,
     log: (level: 'warn' | 'error', message: string) => void,
+    private readonly nextGeneration: () => number,
   ) {
     this.cdp = new BrowserCdp({
       controls,
@@ -267,7 +306,7 @@ export class BuiltinBrowser {
     const state = {
       title: page.title,
       url: page.url,
-      loading: page.loading,
+      loading: page.loading || page.documentLoading,
       error: page.error,
       canGoBack: page.canGoBack,
       canGoForward: page.canGoForward,
@@ -303,7 +342,7 @@ export class BuiltinBrowser {
 
   private unwatch(page: Page): void {
     if (!page.watching) return
-    page.watching = false
+    page.stopWatching()
     this.cdp.forget(page.id)
   }
 
@@ -324,7 +363,7 @@ export class BuiltinBrowser {
   private reserve(session: string, shared: boolean): Page {
     const row = this.bridge.rowForSession(session, !shared)
     if (row === undefined) throw unavailable()
-    const page = new Page(this.bridge, row, ++this.generation, session, shared)
+    const page = new Page(this.bridge, row, this.nextGeneration(), session, shared)
     const tabs = this.tabs.get(session) ?? []
     if (tabs.length >= MAX_SESSION_TABS)
       throw new ToolFailure('unavailable', 'Close a tab before opening another.')
@@ -356,11 +395,12 @@ export class BuiltinBrowser {
   }
 
   private async navigate(page: Page, op: string, url?: string): Promise<LoadOutcome> {
-    if (page.loading) throw unavailable()
+    if (page.loading || page.documentLoading) throw unavailable()
     if ((op === 'back' && !page.canGoBack) || (op === 'forward' && !page.canGoForward)) {
       throw new ToolFailure('navigation_failed', 'No history entry in that direction.')
     }
     page.loading = true
+    if (url) page.allowedOrigin = originOf(url)
     page.error = false
     this.state(page)
     try {
@@ -368,6 +408,7 @@ export class BuiltinBrowser {
       if (!originOf(page.url) || (url && originOf(url) !== originOf(page.url))) throw restricted()
       return { url: page.url, title: page.title }
     } catch (error) {
+      page.allowedOrigin = originOf(page.url)
       page.error = true
       if (error instanceof ToolFailure && error.code === 'timeout') this.remove(page, true)
       throw error
@@ -378,21 +419,41 @@ export class BuiltinBrowser {
   }
 
   receive(row: number, data: Data): void {
-    const page = this.byId.get('webview-' + String(data.generation))
+    if (!Number.isSafeInteger(data.generation)) return
+    const page = this.byId.get('servo-' + String(data.generation))
     if (!page || page.row !== row || this.bridge.rowForSession(page.session, !page.shared) !== row)
       return
     if (data.seq === 0 && data.error === 'unavailable') {
       this.remove(page, true)
       return
     }
-    if (typeof data.url === 'string' && originOf(data.url)) {
+    if (
+      data.seq !== undefined &&
+      data.seq !== 0 &&
+      (typeof data.seq !== 'number' || !page.pending.has(data.seq))
+    )
+      return
+    if (typeof data.url === 'string') {
+      const url = data.url.length <= 8192 ? URL.parse(data.url) : null
+      if (
+        !url ||
+        url.username ||
+        url.password ||
+        !page.allowedOrigin ||
+        originOf(url.href) !== page.allowedOrigin
+      ) {
+        this.remove(page, true)
+        return
+      }
       page.canGoBack = data.canGoBack === true
       page.canGoForward = data.canGoForward === true
-      page.url = data.url
+      page.url = url.href
+      page.documentLoading = data.loading === true
       page.title = typeof data.title === 'string' ? data.title.slice(0, 512) : ''
       this.state(page)
     }
     if (data.blocked || data.error === 'navigation_failed') {
+      page.documentLoading = false
       page.error = true
       this.state(page)
     }
@@ -403,7 +464,7 @@ export class BuiltinBrowser {
     if (this.bridge.rowForSession(session, true) === undefined) throw unavailable()
     const op = data.op
     if (op === 'new') {
-      // An unused address field needs neither a controller nor a browser process.
+      // An unused address field does not start a renderer.
       this.reserve(session, false).emit('blank', { reveal: true, private: true })
       return
     }
@@ -430,8 +491,13 @@ export class BuiltinBrowser {
       const page = this.page(session)
       page.ownership = 'agent'
       page.emit('ownership', { shared: true, agent: true })
-      await this.watch(page)
-      this.controls.answer(session, 'done')
+      try {
+        await this.watch(page)
+        this.controls.answer(session, 'done')
+      } catch (error) {
+        this.sync(page)
+        throw error
+      }
       return
     }
     if (op === 'share' && control.kind !== 'idle') throw restricted()
@@ -530,14 +596,22 @@ export class BuiltinBrowser {
       if (page && tool !== 'browser_tabs') {
         assertCurrent()
         const control = this.controls.state(session)
-        if (!page.shared || page.loading) throw restricted()
+        if (!page.shared) throw restricted()
+        if (page.loading || page.documentLoading)
+          throw new ToolFailure(
+            'unavailable',
+            'The page is still loading. Try again when it finishes.',
+          )
         if (control.kind !== 'asks') await this.watch(page)
       }
       assertCurrent()
-      return await this.cdp.call(session, tool, args, {
+      if (page) page.snapshotFailure = undefined
+      const result = await this.cdp.call(session, tool, args, {
         deadline: Date.now() + CONTROL_WAIT_MS,
         waiting,
       })
+      if (page?.snapshotFailure) throw page.snapshotFailure
+      return result
     } finally {
       if (this.busy.get(session) === call) this.busy.delete(session)
     }

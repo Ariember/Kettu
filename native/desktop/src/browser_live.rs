@@ -3,6 +3,8 @@
 
 #[cfg(windows)]
 mod builtin;
+#[cfg(all(windows, any(test, feature = "visual-tests")))]
+pub(crate) mod fixture;
 mod view;
 
 use crate::{Page, Workbench, actions::Overlay};

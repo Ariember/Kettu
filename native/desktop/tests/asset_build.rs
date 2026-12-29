@@ -92,15 +92,15 @@ fn cache_replays_imports_and_repairs_outputs_without_rewriting_other_files() -> 
 
 #[cfg(unix)]
 #[test]
-fn generated_web_surface_remains_executable() -> io::Result<()> {
+fn generated_asset_preserves_unix_permissions() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir()?;
-    let name = "kettu-web-surface";
-    generate(dir.path(), b"helper", &[], |stage, _| {
-        let helper = stage.join(name);
-        fs::write(&helper, b"fixture")?;
-        fs::set_permissions(helper, fs::Permissions::from_mode(0o755))?;
+    let name = "generated-asset";
+    generate(dir.path(), b"asset", &[], |stage, _| {
+        let asset = stage.join(name);
+        fs::write(&asset, b"fixture")?;
+        fs::set_permissions(asset, fs::Permissions::from_mode(0o755))?;
         Ok(BTreeSet::new())
     })?;
     let mode = fs::metadata(dir.path().join(name))?.permissions().mode();

@@ -246,7 +246,7 @@ async fn run(
         Suite::Browser => return browser::exercise(path, &view, cx).await,
         #[cfg(not(windows))]
         Suite::Browser => {
-            return Err(std::io::Error::other("Browser tests require WebView2").into());
+            return Err(std::io::Error::other("Browser tests require the Windows desktop").into());
         }
         Suite::Services => return services::exercise(path, &view, cx).await,
         Suite::Remote => return remote::exercise(path, &view, cx).await,

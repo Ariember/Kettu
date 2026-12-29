@@ -1,43 +1,17 @@
 //! Pure protocol validation and policy checks for the isolated custom plugin HTML frame window.
-//!
-//! Kept platform-independent so every security boundary can be unit-tested on all targets
-//! without requiring a Win32 message loop or WebView2 runtime.
-
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use serde_json::{Value, json};
 
 pub(crate) const BRIDGE_TOKEN_LEN: usize = 64;
-/// Matches `PLUGIN_FRAME_WINDOW_MAX_BYTES` (12 MiB) so 8 MiB raw plugin HTML fits after JSON
-/// escaping and streams via `WebResourceRequested` without hitting `NavigateToString`'s ~2 MiB cap.
-pub(crate) const MAX_DOCUMENT_BYTES: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = crate::servo_protocol::MAX_DOCUMENT;
 pub(crate) const MAX_PLUGIN_MESSAGE_BYTES: usize = 1024 * 1024 - 4096;
 pub(crate) const MAX_WEB_MESSAGE_BYTES: usize = 1024 * 1024 + 8192;
 pub(crate) const MAX_LOG_CHARS: usize = 1_000;
 
-/// Fixed RFC 2606 virtual URL served strictly from memory via `WebResourceRequested` `IStream`.
-pub(crate) const SHELL_VIRTUAL_URL: &str = "https://kettu-plugin.invalid/shell";
+pub(crate) const SHELL_VIRTUAL_URL: &str = crate::servo_protocol::Shell::Plugin.url();
 
 pub(crate) const ERR_REQUEST_FAILED: &str = "request_failed";
 pub(crate) const ERR_OPERATION_RESTRICTED: &str = "operation_restricted";
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const ERR_AGENT_UNAVAILABLE: &str = "agent_unavailable";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) enum WebResourceKind {
-    Document,
-    Stylesheet,
-    Script,
-    Image,
-    Font,
-    Media,
-    TextTrack,
-    Fetch,
-    XmlHttpRequest,
-    BlockedNetwork,
-    Other,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FrameWindowEvent {
@@ -83,72 +57,17 @@ pub(crate) fn validate_open_inputs(document: &str, bridge_token: &str) -> Result
 }
 
 pub(crate) fn is_allowed_top_level_source(source: &str) -> bool {
-    source.eq_ignore_ascii_case(SHELL_VIRTUAL_URL) || source.eq_ignore_ascii_case("about:blank")
+    source == SHELL_VIRTUAL_URL
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_shell_virtual_document_request(uri: &str, kind: WebResourceKind) -> bool {
-    kind == WebResourceKind::Document && uri.eq_ignore_ascii_case(SHELL_VIRTUAL_URL)
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_allowed_initial_top_navigation(
-    uri: &str,
-    initial_pending: bool,
-    is_user_initiated: bool,
-    is_redirected: bool,
-) -> bool {
-    if !initial_pending || is_user_initiated || is_redirected {
-        return false;
-    }
-    uri.eq_ignore_ascii_case(SHELL_VIRTUAL_URL)
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_allowed_subframe_navigation(uri: &str, is_redirected: bool) -> bool {
-    if is_redirected {
-        return false;
-    }
-    uri.eq_ignore_ascii_case("about:srcdoc") || uri.eq_ignore_ascii_case("about:blank")
-}
-
-/// Aligns the WebView2 resource firewall with upstream `PLUGIN_FRAME_CSP` and `mayGenUiRequest`:
-/// allows only the virtual shell document and offline same-page `data:`/`blob:` subresources while
-/// hard-blocking all external network, `file:`, and active network-transport contexts.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_allowed_web_resource(uri: &str, kind: WebResourceKind) -> bool {
-    match kind {
-        WebResourceKind::Document => {
-            uri.eq_ignore_ascii_case(SHELL_VIRTUAL_URL)
-                || uri.eq_ignore_ascii_case("about:blank")
-                || uri.eq_ignore_ascii_case("about:srcdoc")
-        }
-        WebResourceKind::Stylesheet => {
-            has_ascii_prefix_ignore_case(uri, "data:") || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-        WebResourceKind::Script => has_ascii_prefix_ignore_case(uri, "data:"),
-        WebResourceKind::Image => {
-            has_ascii_prefix_ignore_case(uri, "data:image/")
-                || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-        WebResourceKind::Font => has_ascii_prefix_ignore_case(uri, "data:"),
-        WebResourceKind::Media | WebResourceKind::TextTrack | WebResourceKind::Other => {
-            has_ascii_prefix_ignore_case(uri, "data:") || has_ascii_prefix_ignore_case(uri, "blob:")
-        }
-        WebResourceKind::Fetch
-        | WebResourceKind::XmlHttpRequest
-        | WebResourceKind::BlockedNetwork => false,
-    }
-}
-
-/// Validates a top-level `WebMessageReceived` envelope from the trusted parent shell.
+/// Validates a top-level bridge envelope from the trusted parent shell.
 pub(crate) fn parse_frame_web_message(
     message_source: &str,
-    webview_source: &str,
+    current_source: &str,
     raw_message: &str,
     expected_token: &str,
 ) -> Result<FrameWindowEvent, &'static str> {
-    if !is_allowed_top_level_source(message_source) || !is_allowed_top_level_source(webview_source)
+    if !is_allowed_top_level_source(message_source) || !is_allowed_top_level_source(current_source)
     {
         return Err(ERR_OPERATION_RESTRICTED);
     }
@@ -235,7 +154,7 @@ pub(crate) fn parse_frame_web_message(
     }
 }
 
-/// Encodes an authenticated host-to-shell message for `PostWebMessageAsJson`.
+/// Encodes an authenticated host-to-shell message.
 pub(crate) fn encode_host_tell(bridge_token: &str, data: &Value) -> Result<String, &'static str> {
     if !is_valid_bridge_token(bridge_token) {
         return Err(ERR_OPERATION_RESTRICTED);
@@ -251,12 +170,6 @@ pub(crate) fn encode_host_tell(bridge_token: &str, data: &Value) -> Result<Strin
     Ok(serialized)
 }
 
-fn has_ascii_prefix_ignore_case(value: &str, prefix: &str) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,137 +179,17 @@ mod tests {
     #[test]
     fn allows_virtual_shell_navigation_and_large_documents() {
         assert!(is_allowed_top_level_source(SHELL_VIRTUAL_URL));
-        assert!(is_allowed_top_level_source("about:blank"));
+        assert!(!is_allowed_top_level_source("about:blank"));
         assert!(!is_allowed_top_level_source(
             "https://kettu-plugin.invalid/other"
         ));
         assert!(!is_allowed_top_level_source("https://evil.example/shell"));
 
-        assert!(is_shell_virtual_document_request(
-            SHELL_VIRTUAL_URL,
-            WebResourceKind::Document
-        ));
-        assert!(!is_shell_virtual_document_request(
-            SHELL_VIRTUAL_URL,
-            WebResourceKind::Script
-        ));
-        assert!(!is_shell_virtual_document_request(
-            "https://kettu-plugin.invalid/other",
-            WebResourceKind::Document
-        ));
-
-        assert!(is_allowed_initial_top_navigation(
-            SHELL_VIRTUAL_URL,
-            true,
-            false,
-            false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            SHELL_VIRTUAL_URL,
-            false,
-            false,
-            false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            SHELL_VIRTUAL_URL,
-            true,
-            true,
-            false
-        ));
-        assert!(!is_allowed_initial_top_navigation(
-            SHELL_VIRTUAL_URL,
-            true,
-            false,
-            true
-        ));
-
-        for other in [
-            "about:blank",
-            "data:text/html,hello",
-            "https://kettu-plugin.invalid/other",
-        ] {
-            assert!(!is_allowed_initial_top_navigation(
-                other, true, false, false
-            ));
-        }
-
-        // 4 MiB document passes validation (exceeds old ~2 MiB NavigateToString IPC cap).
         let large_doc = format!(
             "<!doctype html><html><body>{}</body></html>",
             "a".repeat(4 * 1024 * 1024)
         );
         assert!(validate_open_inputs(&large_doc, TOKEN).is_ok());
-    }
-
-    #[test]
-    fn resource_firewall_aligns_with_plugin_frame_csp_and_blocks_network() {
-        assert!(is_allowed_web_resource(
-            SHELL_VIRTUAL_URL,
-            WebResourceKind::Document
-        ));
-        assert!(is_allowed_web_resource(
-            "data:text/css,body{color:red}",
-            WebResourceKind::Stylesheet
-        ));
-        assert!(is_allowed_web_resource(
-            "blob:null/style-1",
-            WebResourceKind::Stylesheet
-        ));
-        assert!(is_allowed_web_resource(
-            "data:text/javascript,console.log(1)",
-            WebResourceKind::Script
-        ));
-        assert!(!is_allowed_web_resource(
-            "blob:null/script-1",
-            WebResourceKind::Script
-        ));
-        assert!(is_allowed_web_resource(
-            "data:text/vtt,WEBVTT",
-            WebResourceKind::TextTrack
-        ));
-        assert!(is_allowed_web_resource(
-            "blob:null/asset-1",
-            WebResourceKind::Other
-        ));
-
-        // Network, file, and connect-src contexts remain hard-blocked.
-        for uri in [
-            "https://evil.example/a.css",
-            "http://127.0.0.1:8080/x",
-            "file:///C:/Windows/win.ini",
-            "ws://127.0.0.1:9000",
-        ] {
-            for kind in [
-                WebResourceKind::Document,
-                WebResourceKind::Stylesheet,
-                WebResourceKind::Script,
-                WebResourceKind::Image,
-                WebResourceKind::Font,
-                WebResourceKind::Media,
-                WebResourceKind::TextTrack,
-                WebResourceKind::Fetch,
-                WebResourceKind::XmlHttpRequest,
-                WebResourceKind::BlockedNetwork,
-                WebResourceKind::Other,
-            ] {
-                assert!(
-                    !is_allowed_web_resource(uri, kind),
-                    "expected {uri} ({kind:?}) to be blocked"
-                );
-            }
-        }
-        assert!(!is_allowed_web_resource(
-            "data:text/plain,hi",
-            WebResourceKind::Fetch
-        ));
-        assert!(!is_allowed_web_resource(
-            "blob:null/x",
-            WebResourceKind::XmlHttpRequest
-        ));
-        assert!(!is_allowed_web_resource(
-            "data:text/plain,hi",
-            WebResourceKind::BlockedNetwork
-        ));
     }
 
     #[test]

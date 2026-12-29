@@ -23,6 +23,7 @@ function toBuffer(text) {
 function checkThemeUpdates(built, palettes, followsTheme) {
   const frame = { contentWindow: { postMessage() {} } }
   const updates = []
+  const posted = []
   const root = { dataset: {}, style: { setProperty() {} } }
   let hostMessage, frameMessage
   const script = built.document.match(/<script>([\s\S]*?)<\/script>/)[1]
@@ -36,11 +37,13 @@ function checkThemeUpdates(built, palettes, followsTheme) {
       addEventListener: (_, fn) => {
         frameMessage = fn
       },
-      chrome: {
-        webview: {
-          addEventListener: (_, fn) => {
-            hostMessage = fn
-          },
+      kettuHost: {
+        addEventListener(type, fn) {
+          assert.equal(type, 'message')
+          hostMessage = fn
+        },
+        postMessage(raw) {
+          posted.push(JSON.parse(raw))
         },
       },
     },
@@ -52,13 +55,20 @@ function checkThemeUpdates(built, palettes, followsTheme) {
       }
     },
   })
+  assert.ok(!frame.srcdoc.includes(built.bridgeToken))
+  assert.ok(!frame.srcdoc.includes('kettuHost'))
   const switchTo = (mode) => {
     const data = { t: 'theme', mode, tokens: palettes[mode] }
     hostMessage({ data: { token: built.bridgeToken, data } })
     assert.equal(root.dataset.theme, mode)
   }
   switchTo('dark')
-  frameMessage({ source: frame.contentWindow, data: { t: 'kettu-artifact-ready' } })
+  const ready = { source: frame.contentWindow, origin: 'null', data: { t: 'kettu-artifact-ready' } }
+  frameMessage({ ...ready, source: {} })
+  frameMessage({ ...ready, origin: 'https://other.invalid' })
+  assert.deepEqual(posted, [])
+  frameMessage(ready)
+  assert.deepEqual(posted, [{ token: built.bridgeToken, data: { t: 'live' } }])
   switchTo('light')
   assert.deepEqual(
     updates.map((msg) => msg.mode),
@@ -99,6 +109,17 @@ function inlineFrame(built) {
   const sent = []
   const port = { postMessage: (message) => sent.push(message) }
   let hostMessage, frameMessage
+  const kettuHost = {
+    addEventListener(type, fn) {
+      assert.equal(type, 'message')
+      hostMessage = fn
+    },
+    postMessage(raw) {
+      const envelope = JSON.parse(raw)
+      assert.equal(envelope.token, built.bridgeToken)
+      posted.push(envelope.data)
+    },
+  }
   vm.runInNewContext(built.document.match(/<script>([\s\S]*?)<\/script>/)[1], {
     document: {
       getElementById: (id) => nodes[id],
@@ -109,14 +130,7 @@ function inlineFrame(built) {
       addEventListener: (_, fn) => {
         frameMessage = fn
       },
-      chrome: {
-        webview: {
-          addEventListener: (_, fn) => {
-            hostMessage = fn
-          },
-          postMessage: (message) => posted.push(JSON.parse(message).data),
-        },
-      },
+      kettuHost,
     },
     MessageChannel: class {
       port1 = port
@@ -160,9 +174,23 @@ function inlineFrame(built) {
     inner.onmessage({ data: { t: 'mode', mode } })
     events.click({ target: element, preventDefault() {}, stopPropagation() {} })
   }
-  frameMessage({ source: frame.contentWindow, data: { t: 'kettu-artifact-ready' } })
+  frameMessage({ source: frame.contentWindow, origin: 'null', data: { t: 'kettu-artifact-ready' } })
   assert.equal(posted.at(-1).t, 'live')
-  return { send, select, sent, posted, inner, side, page, status, events, window, document, paints }
+  return {
+    send,
+    select,
+    sent,
+    posted,
+    inner,
+    side,
+    page,
+    status,
+    events,
+    window,
+    document,
+    paints,
+    kettuHost,
+  }
 }
 
 function checkPageTracking(built) {
@@ -223,7 +251,7 @@ function checkPageTracking(built) {
 }
 
 function checkInlineControls(built, threadId, offset) {
-  const { send, select, sent, posted, inner, side, page, status } = inlineFrame(built)
+  const { send, select, sent, posted, inner, side, page, status, kettuHost } = inlineFrame(built)
   const forged = { t: 'position', kind: 'web', index: 1, revision: 1 }
   send(forged)
   inner.postMessage(forged)
@@ -260,6 +288,15 @@ function checkInlineControls(built, threadId, offset) {
   send({ t: 'threads', threads: [] })
   send({ t: 'mode', mode: null })
   assert.equal(side.hidden, false)
+  const post = kettuHost.postMessage
+  kettuHost.postMessage = () => {
+    throw new Error('private failure')
+  }
+  save.listeners.click()
+  assert.equal(side.inert, false)
+  assert.equal(status.className, 'kaf-status err')
+  assert.ok(!status.text.includes('private failure'))
+  kettuHost.postMessage = post
   save.listeners.click()
   assert.deepEqual(posted.at(-1), {
     t: 'editElement',
@@ -281,21 +318,35 @@ function checkInlineControls(built, threadId, offset) {
   assert.deepEqual(posted.at(-1), { t: 'navigate', path: 'next.html' })
 }
 
-// Only the hidden Windows integration test runs this driver. It exercises real DOM events,
+// Only the hidden Servo integration test runs this driver. It exercises real DOM events,
 // preview updates and retries while keeping all calls to the native bridge in the production code.
 function inlineBrowserFixture() {
   const sourceText = `<!doctype html><body><h1>Waiting</h1><button>Old heading</button>
     <script>
+    let hasHost = typeof window.kettuHost !== 'undefined'
+    try { hasHost ||= typeof parent.kettuHost !== 'undefined' } catch {}
+    if (hasHost) throw new Error('Host exposed to sandboxed content')
     const heading = document.querySelector('h1')
     const button = document.querySelector('button')
     button.addEventListener('click', () => { heading.textContent = button.textContent })
     button.click()
-    addEventListener('message', event => {
-      if (event.source !== parent || event.data !== 'pick-heading') return
-      const {left, top} = heading.getBoundingClientRect()
+    function pickHeading() {
+      const { left, top } = heading.getBoundingClientRect()
+      const clientX = left + 4, clientY = top + 4
+      if (document.elementFromPoint(clientX, clientY) !== heading) {
+        requestAnimationFrame(pickHeading)
+        return
+      }
       heading.dispatchEvent(new MouseEvent('click', {
-        clientX: left + 4, clientY: top + 4, bubbles: true, cancelable: true
+        clientX, clientY, bubbles: true, cancelable: true
       }))
+    }
+    addEventListener('message', event => {
+      if (event.source !== parent || event.data?.t !== 'kettu-artifact-port') return
+      // Click only after the inner page receives the mode and is hit-testable.
+      event.ports[0].addEventListener('message', ({ data }) => {
+        if (data.t === 'mode' && data.mode) requestAnimationFrame(pickHeading)
+      })
     })
     new MutationObserver(() => {
       if (heading.textContent === 'New heading') parent.postMessage('preview-applied', '*')
@@ -313,13 +364,11 @@ function inlineBrowserFixture() {
       field.dispatchEvent(new Event('input', {bubbles: true}))
     }).observe(document.querySelector('#kaf-side'), { childList: true })
     addEventListener('message', event => {
-      if (event.source === frame.contentWindow && event.data === 'preview-applied') save()
+      if (event.source !== frame.contentWindow || event.origin !== 'null') return
+      if (event.data === 'preview-applied') save()
     })
-    chrome.webview.addEventListener('message', event => {
+    window.kettuHost.addEventListener('message', event => {
       const command = event.data.data
-      if (command.t === 'mode' && command.mode) {
-        setTimeout(() => frame.contentWindow.postMessage('pick-heading', '*'), 80)
-      }
       if (command.t === 'result' && command.error) save()
     })
     </script>`

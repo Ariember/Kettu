@@ -427,11 +427,13 @@ async function run() {
       rowService.close()
     }
 
-    // The real host dispatcher drives a row-scoped fake of the private WebView2 pipe.
+    // The real host dispatcher drives a row-scoped fake of the private Servo pipe.
     const browserFrames = []
     const draftFrames = []
     let formReady = true
     let draftSaved = false
+    let nextTreeError
+    let heldEvaluation
     const local = new LiveSessionBrowserService(extHost, {
       rowKey(id) {
         if (id === 8 && draftSaved) return 'saved-draft'
@@ -463,6 +465,18 @@ async function run() {
         browserFrames.push(frame)
         if (!frame.seq) return
         const reply = { generation: frame.generation, seq: frame.seq }
+        if (frame.method === 'Accessibility.getFullAXTree' && nextTreeError) {
+          reply.error = nextTreeError
+          nextTreeError = undefined
+          queueMicrotask(() => local.receiveBuiltin(id, reply))
+          return
+        }
+        if (frame.method === 'Runtime.callFunctionOn' && frame.params.awaitPromise) {
+          assert.equal(frame.params.objectId, 'global:1')
+          heldEvaluation = (value) =>
+            local.receiveBuiltin(id, { ...reply, value: { result: { value } } })
+          return
+        }
         if (frame.method === 'Input.insertText' && frame.params.text === 'fetch') {
           formReady = false
           const event = (method) =>
@@ -497,9 +511,11 @@ async function run() {
                 ? { frameTree: { frame: { id: 'root' } } }
                 : frame.method === 'DOM.resolveNode'
                   ? { object: { objectId: 'field' } }
-                  : frame.method === 'Runtime.callFunctionOn'
-                    ? { result: { value: true } }
-                    : {}
+                  : frame.method === 'Runtime.evaluate' && frame.params.expression === 'globalThis'
+                    ? { result: { objectId: 'global:1' } }
+                    : frame.method === 'Runtime.callFunctionOn'
+                      ? { result: { value: true } }
+                      : {}
         }
         queueMicrotask(() => local.receiveBuiltin(id, reply))
       },
@@ -618,6 +634,44 @@ async function run() {
       local.receiveBuiltin(9, { generation, url: 'https://wrong.test/' })
       local.receiveBuiltin(7, { generation: generation + 1, url: 'https://stale.test/' })
       assert.equal((await invoke('browser_snapshot')).result.value.url, url)
+      for (const code of ['invalid', 'timeout', 'stale_ref', 'not_allowed']) {
+        nextTreeError = code
+        assert.equal((await invoke('browser_snapshot')).error.code, code)
+      }
+      assert.match((await invoke('browser_snapshot')).result.value.snapshot, /Save/)
+      const event = (method, value) => local.receiveBuiltin(7, { generation, method, value })
+      event('Runtime.consoleAPICalled', { type: 'warning', args: [{ value: 'Fixture warning' }] })
+      event('Network.requestWillBeSent', {
+        requestId: 'observed',
+        request: { method: 'POST', url: url + 'save' },
+      })
+      event('Network.loadingFinished', { requestId: 'observed' })
+      const requests = (await invoke('browser_network_requests')).result.value.requests
+      assert.deepEqual(requests.at(-1), {
+        method: 'POST',
+        url: url + 'save',
+        type: '',
+        status: null,
+        size: null,
+      })
+      event('Network.requestWillBeSent', {
+        requestId: 'download',
+        type: 'Image',
+        request: { method: 'GET', url: url + 'preview.png' },
+      })
+      event('Network.responseReceived', { requestId: 'download', response: { status: 200 } })
+      event('Network.loadingFinished', { requestId: 'download', encodedDataLength: 357 })
+      const downloads = (await invoke('browser_network_requests')).result.value.requests
+      assert.deepEqual(downloads.at(-1), {
+        method: 'GET',
+        url: url + 'preview.png',
+        type: 'Image',
+        status: 200,
+        size: 357,
+      })
+      const messages = (await invoke('browser_console_messages')).result.value.messages
+      assert.equal(messages.at(-1).text, 'Fixture warning')
+      assert.equal(messages.at(-1).level, 'warn')
       const tabs = async (action, index) => {
         const response = await invoke('browser_tabs', {
           action,
@@ -674,7 +728,13 @@ async function run() {
       assert.equal((await invoke('browser_snapshot')).result.value.url, url)
       await user('close', { generation: extra })
       await user('close', { generation: hidden })
+      const evaluating = invoke('browser_evaluate', { function: 'async () => document.title' })
+      for (let i = 0; i < 100 && !heldEvaluation; i++) await delay(10)
+      assert.ok(heldEvaluation)
       await user('takeOver', { generation })
+      assert.equal((await evaluating).error.code, 'no_page')
+      heldEvaluation('stale value')
+      event('Runtime.consoleAPICalled', { type: 'log', args: [{ value: 'Private message' }] })
       await user('new')
       const unopened = browserFrames.at(-1).generation
       await assert.rejects(user('share', { generation: unopened }), { code: 'not_allowed' })
@@ -685,6 +745,7 @@ async function run() {
       assert.equal(browserFrames.length, paused)
       await user('handBack', { generation })
       assert.match((await invoke('browser_snapshot')).result.value.snapshot, /Save/)
+      assert.deepEqual((await invoke('browser_console_messages')).result.value.messages, [])
       const asking = invoke('browser_ask_user', { reason: 'Confirm the form', step: 'other' })
       for (let i = 0; i < 100 && !browserFrames.some((f) => f.control === 'asks'); i++)
         await delay(10)

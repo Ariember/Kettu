@@ -1,5 +1,5 @@
 // Trusted parent-shell + sandboxed inner document builder for custom plugin HTML views
-// running inside GPUI's isolated Windows WebView2 window.
+// running in an isolated Servo process.
 //
 // Security boundaries:
 // - Mirrors upstream `plugin-frame/document.ts`, `plugin-frame/runtime.ts`, and
@@ -8,7 +8,7 @@
 //   `PLUGIN_FRAME_CSP` + Kettu's `window.kettu` runtime, encoded via `safeInlineJson`, and
 //   assigned to `<iframe sandbox="allow-scripts">` via `frame.srcdoc` at runtime.
 // - The parent shell renders Kettu's own attribution/control bar above the iframe, authenticates
-//   every message with the native WebView2 host using an independent 64-lowercase-hex
+//   every message with the offline host using an independent 64-lowercase-hex
 //   `bridgeToken` kept inside a private closure, enforces upstream rate limits (`Bucket`) and
 //   5s ping heartbeats, and passes `clicked` only when user activation is genuine.
 import { randomBytes } from 'node:crypto'
@@ -44,8 +44,8 @@ export interface BuiltPluginFrameWindow {
 }
 
 /**
- * Max parent+inner document UTF-8 bytes streamed to the isolated WebView2 window via
- * `WebResourceRequested`. Raw plugin HTML is still strictly capped at `PLUGIN_FRAME_LIMITS.html`
+ * Max UTF-8 bytes for the shell and its inner document sent to Servo.
+ * Raw plugin HTML is still strictly capped at `PLUGIN_FRAME_LIMITS.html`
  * (8 MiB); the extra headroom absorbs `safeInlineJson` escaping on large HTML pages.
  */
 export const PLUGIN_FRAME_WINDOW_MAX_BYTES = 12 * 1024 * 1024
@@ -340,6 +340,7 @@ export function buildPluginFrameWindow(input: BuildPluginFrameWindowInput): Buil
   const stoppedLabels: Record<string, string> = zh
     ? {
         failed: '此页面未能正常启动。点击“重新加载”重试。',
+        bridge: '无法连接 Kettu，请关闭预览后重试。',
         hung: '此页面长时间未响应，已暂停。点击“重新加载”重试。',
         flood: '此页面发送消息过于频繁，已暂停。点击“重新加载”重试。',
         focus: '此页面试图未经点击抢占焦点，已暂停。点击“重新加载”重试。',
@@ -347,6 +348,7 @@ export function buildPluginFrameWindow(input: BuildPluginFrameWindowInput): Buil
       }
     : {
         failed: 'This page did not start. Click Reload to try again.',
+        bridge: 'Could not reach Kettu. Close the preview and try again.',
         hung: 'This page stopped responding and was paused. Click Reload to try again.',
         flood: 'This page sent too many messages and was paused. Click Reload to try again.',
         focus:
@@ -362,6 +364,7 @@ export function buildPluginFrameWindow(input: BuildPluginFrameWindowInput): Buil
   const shellScript = `(function(){
 'use strict';
 var BRIDGE_TOKEN=${safeInlineJson(bridgeToken)};
+var bridge=window.kettuHost;
 var INNER_DOC=${safeInlineJson(innerDoc)};
 var FRAME_READY=${safeInlineJson(FRAME_READY)};
 var FRAME_PORT=${safeInlineJson(FRAME_PORT)};
@@ -393,10 +396,8 @@ function makeBucket(perSec,most){
 
 function sendHost(data){
   try{
-    if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.postMessage==='function'){
-      window.chrome.webview.postMessage(JSON.stringify({token:BRIDGE_TOKEN,data:data}));
-    }
-  }catch(_){}
+    bridge.postMessage(JSON.stringify({token:BRIDGE_TOKEN,data:data}));
+  }catch(_){stopFrame('bridge');}
 }
 
 var root=document.documentElement;
@@ -417,7 +418,7 @@ var btnReload=document.getElementById('kpf-reload');
 var btnClose=document.getElementById('kpf-close');
 var banner=document.getElementById('kpf-banner');
 
-var port=null,startTimer=0,pingTimer=0,handed=false,missed=0,pressedAt=0,stopped=false,reloading=false;
+var port=null,startTimer=0,pingTimer=0,handed=false,missed=0,pressedAt=null,stopped=false,reloading=false;
 var takeCount=makeBucket(PER_SEC,BURST);
 var takeChars=makeBucket(CHARS_PER_SEC,2*CHARS_PER_SEC);
 var takeLogs=makeBucket(LOG_LINES/LOG_WINDOW_SEC,LOG_LINES);
@@ -444,18 +445,18 @@ function stopFrame(why){
   if(stopped)return;
   stopped=true;
   reloading=false;
-  if(btnReload){btnReload.disabled=false;btnReload.textContent=RELOAD_TEXT;}
+  if(btnReload){btnReload.disabled=why==='bridge';btnReload.textContent=RELOAD_TEXT;}
   cleanupLink();
   if(frame)frame.srcdoc='';
   setBanner(STOPPED_LABELS[why]||STOPPED_LABELS.failed||why);
-  sendHost({t:'stopped',why:why});
+  if(why!=='bridge')sendHost({t:'stopped',why:why});
 }
 
 function mountFrame(){
   stopped=false;
   reloading=false;
   missed=0;
-  pressedAt=0;
+  pressedAt=null;
   takeCount=makeBucket(PER_SEC,BURST);
   takeChars=makeBucket(CHARS_PER_SEC,2*CHARS_PER_SEC);
   takeLogs=makeBucket(LOG_LINES/LOG_WINDOW_SEC,LOG_LINES);
@@ -467,7 +468,7 @@ function mountFrame(){
 }
 
 window.addEventListener('message',function(ev){
-  if(stopped||reloading||!frame||ev.source!==frame.contentWindow)return;
+  if(stopped||reloading||!frame||!frame.contentWindow||ev.source!==frame.contentWindow||ev.origin!=='null')return;
   if(!takeCount(1))return stopFrame('flood');
   var d=ev.data;
   if(!handed&&d&&typeof d==='object'&&d.t===FRAME_READY){
@@ -501,7 +502,7 @@ window.addEventListener('message',function(ev){
       if(said.t==='message'&&typeof said.json==='string'&&said.json.length<=MAX_MSG){
         if(!takeChars(said.json.length))return stopFrame('flood');
         var active=navigator.userActivation&&navigator.userActivation.isActive===true;
-        var recentPress=performance.now()-pressedAt<5000;
+        var recentPress=pressedAt!==null&&performance.now()-pressedAt<5000;
         var clicked=Boolean(active&&document.activeElement===frame&&recentPress);
         sendHost({t:'message',json:said.json,clicked:clicked});
       }
@@ -517,13 +518,12 @@ window.addEventListener('message',function(ev){
   }
 });
 
-if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventListener==='function'){
-  window.chrome.webview.addEventListener('message',function(ev){
+if(bridge&&typeof bridge.postMessage==='function'&&typeof bridge.addEventListener==='function'){
+  bridge.addEventListener('message',function(ev){
     var env=ev.data;
-    if(typeof env==='string'){try{env=JSON.parse(env);}catch(_){return;}}
-    if(!env||typeof env!=='object'||env.token!==BRIDGE_TOKEN)return;
+    if(!env||typeof env!=='object'||Array.isArray(env)||env.token!==BRIDGE_TOKEN)return;
     var told=env.data;
-    if(!told||typeof told!=='object')return;
+    if(!told||typeof told!=='object'||Array.isArray(told))return;
     if(told.t==='theme')applyShellTheme(told.theme);
     if(told.t==='locale'&&typeof told.locale==='string')root.lang=told.locale;
     if(told.t==='trouble'){
@@ -540,6 +540,10 @@ if(window.chrome&&window.chrome.webview&&typeof window.chrome.webview.addEventLi
       try{port.postMessage(told);}catch(_){}
     }
   });
+}else{
+  stopFrame('bridge');
+  if(btnClose)btnClose.disabled=true;
+  return;
 }
 
 if(btnReload)btnReload.addEventListener('click',function(){

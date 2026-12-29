@@ -111,7 +111,7 @@ impl Target {
     }
 }
 
-fn bundled_runtime_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn bundled_runtime_dir(root: &Path) -> Option<PathBuf> {
     let node_name = if cfg!(windows) { "node.exe" } else { "node" };
     let valid = |dir: PathBuf| {
         (dir.join(node_name).is_file() && dir.join("desktop.cjs").is_file()).then_some(dir)

@@ -9,6 +9,8 @@ mod stream;
 mod transport;
 
 pub(crate) use transport::Shutdown;
+#[cfg(feature = "bundled-host")]
+pub(crate) use transport::bundled_runtime_dir;
 
 use gpui::{Context, Window};
 use review::{Review, ReviewState};

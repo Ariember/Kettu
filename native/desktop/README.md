@@ -8,9 +8,9 @@ Use `pnpm dev --zh` for a [local agent session](../../docs/gpui-desktop.md#local
 
 Use the repository's Node.js and pnpm environment and install [rustup](https://rustup.rs/). The crate pins Rust in [rust-toolchain.toml](./rust-toolchain.toml).
 
-- **Windows** — Use MSVC with the Visual Studio C++ build tools and Windows SDK.
-- **macOS** — Install Xcode with the Metal toolchain. The WebKit helper uses the system frameworks.
-- **Linux** — Install a C/C++ toolchain and the X11, Wayland and WebKitGTK development packages listed in [gpui-linux-deps.sh](../../tools/workflow/gpui-linux-deps.sh). The release workflow runs this script on hosted Ubuntu runners.
+- **Windows** — Install the Visual Studio C++ build tools (MSVC), Windows SDK, CMake and LLVM with `libclang` and `llvm-readobj`. The Servo build prepares GStreamer automatically on x64. For ARM64, install the matching [GStreamer MSVC runtime and development files](https://gstreamer.freedesktop.org/download/) and set `GSTREAMER_1_0_ROOT_MSVC_ARM64` to the SDK directory that contains `bin` and `lib`.
+- **macOS** — Install Xcode with the Metal toolchain and the GStreamer development files. With Homebrew, run `brew install gstreamer pkgconf`.
+- **Linux** — Install a C/C++ toolchain and the X11, Wayland and GStreamer development packages listed in [gpui-linux-deps.sh](../../tools/workflow/gpui-linux-deps.sh). The release workflow runs this script on hosted Ubuntu runners.
 
 Run from the repository root.
 
@@ -20,6 +20,8 @@ pnpm dev --zh
 ```
 
 `pnpm dev` launches the client in `--live` with Cargo's incremental dev profile. The first build compiles dependencies. Later edits reuse the same build cache as `pnpm dev:gpui`, which defaults to `--demo` for isolated scenes. Use `pnpm preview` or `pnpm desktop` to run `--live` with release optimizations. The packaged client defaults to `--local`.
+
+`pnpm dev` and `pnpm dev:gpui` build `kettu-servo` (`.exe` on Windows) and its runtime libraries in `native/servo/target/debug/`. `pnpm desktop`, `pnpm preview`, `pnpm build:gpui` and `pnpm test:gpui:visual` use `native/servo/target/release/`. Each browser tab or offline document runs in its own Servo process. GPUI composites the frames and forwards input.
 
 | Flag            | Starting state                                               |
 | --------------- | ------------------------------------------------------------ |
@@ -47,6 +49,8 @@ GPUI maps supported CSS variables, colors, text sizes and corner radii to native
 ## Package the desktop
 
 Run `pnpm package:gpui` on the target computer. The first build creates `dist/Kettu-GPUI-<platform>-<arch>/` with `Kettu.exe` on Windows or `Kettu` on macOS and Linux. The command prints the actual path and uses a fresh name if that directory already exists. Copy the entire directory, including `runtime` and the license notices.
+
+Packaging copies the release build of `kettu-servo` into `runtime/servo/` and lists its Rust dependencies in `rust-notices.txt`. Windows packages include the ANGLE and GStreamer libraries, plugins and notices. On macOS and Linux, install GStreamer on the destination machine. The Debian package declares its runtime dependencies.
 
 Open **Kettu**, choose the language and select **Connect to this computer** or press Enter. The packaged client defaults to `--local`. It opens the welcome page without starting a service on first launch. Confirming the connection completes onboarding. Future launches reconnect to the configured profile automatically.
 
@@ -80,7 +84,7 @@ Install and sign in to the agent's CLI first. From the repository root run `pnpm
    - Declarative GenUI cards render fields, tabs, tables and charts inline and update `visibleWhen` conditions as you edit the draft.
    - Under **Settings > Conversation > Reply cards**, choose **Auto**, **When asked** or **Off**. The desktop reads fenced `ui <kind>` blocks in assistant Markdown, including saved replies. Choose **Off** to read their tables or text. Interactive answers go to the same session as ordinary messages and leave the composer draft in place.
    - GPUI draws `chart`, `stats`, `usage`, `points`, `compare`, `checks`, `steps`, `facts`, `table`, `links`, `files`, `gallery`, `code`, `timeline`, `choice`, `ask`, `form`, `todo` and `draft`. HTML in a `ui app` fence never runs.
-   - Open an HTML GenUI card manually in a local live session. Windows embeds the offline WebView2 surface in the conversation. Save, submit and done go directly to the pending request. If the view cannot open, use the text fallback and dismiss button.
+   - Open an HTML GenUI card manually in a local live session. GPUI embeds the offline Servo view in the conversation. Save, submit and done go directly to the pending request. If the view cannot open, use the text fallback and dismiss button.
 5. Click workspace links in Markdown (`path`, `path:line` or `file://` links inside the session workspace) to open that file and line. For links in agent replies, choose the system browser or **Ask** under **Settings › Browser**. You can require confirmation on first visits, remember a site in the prompt or remove its saved choice later. The local profile keeps up to 200 first-visit markers as host and site digests. **Clear browsing data** removes those markers after confirmation, keeping your saved choices and system browser data intact. Fetching a text summary from the prompt contacts the site. Expand turn change rows to inspect patches or open live working diffs in the **Diff** or **Git** panel.
 6. Use `Ctrl+J` or `/btw` for a side question on supported agents and **Requests** for recent model and token summaries. You can quote or fork a reply, rewind to an earlier prompt, preview and undo a turn's file edits, hand off a session, or edit and undo queued prompts.
 7. Page back through long conversations, use `Ctrl+F` to search loaded messages and older history, read the loaded message outline (`Ctrl+Shift+J`), or press `Ctrl+K` to search saved conversations and connected workbench resources. Split panes keep their ratios and focus, and `Ctrl+W` closes within the active panel or bottom terminal area first before closing a parent tab.
@@ -110,8 +114,8 @@ Start `pnpm dev` from the repository root. Open **Overview**, **Artifacts**, **R
 - **MCP** accepts server URLs, commands and pasted configuration. You can import an existing client configuration, switch a server on or off directly, inspect its running instances and tools, sign in and review tool changes. Servers may run local programs or contact remote endpoints.
 - **Bots** manages roles, agents, permissions, chats and work requests. Installed channel plugins add their own connections. Configure them from the Bot, and choose which system notices to forward under Notifications.
 - **Workflows** opens the workflow library to edit YAML and review workflow drafts before running.
-- **File previews** keep the quick waveform, video details and extracted PDF text. Use **Open player** for playback and seeking in supported project audio and video files up to 128 MiB. **View PDF pages** renders the original layout and scans up to 25 MB, one page at a time. The viewer receives verified file bytes from the host and runs offline. It uses WebView2 inside the Files pane on Windows. Codec support depends on the system runtime. Press Enter on a focused embedded view to enter it and F6 to return to the workbench.
-- **Artifacts** opens a searchable gallery with previews, filters, sorting, multi-select and import. Choose a card to view, comment on or edit the artifact. The title menu switches between artifacts in the same project. The back arrow returns to the gallery. On Windows, interactive previews use WebView2. For web pages, the bottom controls change the viewport and zoom. Press F6 to return focus to the workbench. The **More** menu also offers the native reader and a separate preview window for supported artifacts.
+- **File previews** keep the quick waveform, video details and extracted PDF text. Use **Open player** for playback and seeking in supported project audio and video files up to 128 MiB. **View PDF pages** renders the original layout and scans up to 25 MB, one page at a time. The viewer receives verified file bytes from the host and runs offline. Servo renders it inside the Files pane. Codec support depends on the available GStreamer plugins. Press Enter on a focused embedded view to enter it and F6 to return to the workbench.
+- **Artifacts** opens a searchable gallery with previews, filters, sorting, multi-select and import. Choose a card to view, comment on or edit the artifact. The title menu switches between artifacts in the same project. The back arrow returns to the gallery. Servo renders interactive previews offscreen. For web pages, the bottom controls change the viewport and zoom. Press F6 to return focus to the workbench. The **More** menu also offers the native reader and a separate preview window for supported artifacts.
 - The native reader opens raster images (`images/*.png|jpg|jpeg|gif`, static frames up to 4 MiB) in a lightbox. You can review open and resolved comments, present slides or preview them in the local **Deck** side panel. Artifacts also supports single-file export (`docx`, `md`, `pptx`, `xlsx`, `csv`, plus `svg` and `mmd` for diagrams, up to 6 MiB per file) and detaching sync without deleting local files.
 - **Files** searches, creates, renames and edits text files up to 1 MiB across multiple tabs with version-checked saves (`Ctrl+S`), conflict confirmation that keeps your draft and Markdown preview. On local workspaces it supports confirmed move-to-system-trash (failures never escalate to permanent deletion), separate confirmed permanent deletion and revealing paths in the system file manager, while remote workspaces restrict trash and file-manager reveal.
 - **Git and Diff** show working-tree diffs (in **Git** or the **Diff** side panel), commits, local branches, read-only views of authorized sub-repositories and session worktree setup logs (with retry or skip). Git also reviews and creates GitHub pull requests through local `gh` on an already-pushed, synced GitHub branch, re-verifying the confirmed target on the host without auto-pushing.
@@ -189,6 +193,10 @@ The sample and test-host scenes leave saved sessions, credentials and the live p
 ## Verify
 
 From the repository root, run `pnpm test:gpui` for Rust tests, the isolated test host and the live adapter contract against a simulated host port. This requires no agent credentials.
+
+From `native/desktop`, `cargo test --locked` runs the regular Rust tests without building Servo. Run `node ../servo/build.mjs --test` to prepare the debug renderer and test its IPC, input and resource policy. Use `--release` for the release profile. On Windows, the development desktop runs a content-addressed copy so Cargo can relink while a page is open.
+
+With the renderer prepared, run `cargo test --locked --bin kettu-desktop -- hidden_servo_ servo_large_3mb_page_roundtrip builtin_browser_servo_ --ignored --test-threads=1` to check actual offline pages and [the local browser](../../docs/gpui-desktop.md#local-browser-panel). These fixtures use the loopback interface and do not start an agent.
 
 The desktop and standalone daemon bundle [the Rust host kernel](../host-kernel) as `kettu-host.node` for the Node host and its workers. Vitest and the isolated test host build the same module with Cargo. The first run can take longer while Cargo compiles dependencies.
 

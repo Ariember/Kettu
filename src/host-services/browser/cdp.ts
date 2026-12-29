@@ -1426,7 +1426,9 @@ export class BrowserCdp {
         const id = String(params.requestId ?? '')
         page.inFlight.delete(id)
         const entry = this.lastRequest(page, id)
-        if (entry) entry.size = Number(params.encodedDataLength ?? 0)
+        if (entry && typeof params.encodedDataLength === 'number') {
+          entry.size = params.encodedDataLength
+        }
         break
       }
       case 'Network.loadingFailed': {

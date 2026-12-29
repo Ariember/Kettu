@@ -38,6 +38,7 @@ In this fork, the entire desktop UI in [`native/desktop`](./native/desktop) is r
 | Layer                       | Technology  | Responsibility                                                                                                            |
 | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------------ |
 | **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus     |
+| **Offscreen rendering**     | Servo       | Each browser tab or offline document runs in a separate process. GPUI composites the frames into the desktop.             |
 | **Bundled Local Runtime**   | Node.js     | Packaged alongside the executable (`runtime/`) so installed and unpacked builds run without a global Node.js installation |
 | **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), QuickJS plugins (`plugin-host`), devices, and remote     |
 
@@ -53,12 +54,12 @@ Compared with the upstream Electron desktop on the same Windows 11 x64 machine (
 | Open 1,002-entry conversation (ms)       |             599.8 |        44.0 | -92.7% |
 | Running processes                        |                 6 |           3 | -50.0% |
 
-_Benchmarks measure local UI and service startup only (excluding model inference, network latency, GPU memory, and the embedded side browser)._
+_These measurements predate the bundled Servo runtime. Benchmarks measure local UI and service startup only (excluding model inference, network latency, GPU memory, and the embedded side browser)._
 
 ## Highlights & Scope
 
 - **Multi-agent workbench**: Run local coding agents side by side across split panes with automatic Git worktrees, context hand-offs, forks, rewind/undo, side questions (`/btw`), and mid-turn steering.
-- **Inline approvals & structured cards**: Review syntax-highlighted diffs, tool actions, multi-step questions, URL authorization cards, and declarative GenUI inline (with opt-in isolated WebView2 preview for HTML GenUI cards on local Windows `--live` sessions).
+- **Inline approvals & structured cards**: Review syntax-highlighted diffs, tool actions, multi-step questions, URL authorization cards, and declarative GenUI inline. In local `--live` sessions, open HTML GenUI cards on demand in an isolated, offline Servo view.
 - **Integrated project & session panels**: Multi-tab **Files** editor, **Git** status/diffs/PR creation, per-session **Terminal** (side panel or bottom dock), **Overview**, **Tasks**, **Board**, **Swarm**, **Artifacts** & **Deck**, **Routines**, **Workflows**, **Marketplace** (plugins, skills, MCP servers), **Bots**, local **Devices**, **Usage**, **Themes**, and **Settings**.
 - **Local-first & explicit remote access**: Everything on your own machine and LAN works without an account. Outbound remote hosts, file browsing, Remote Desktop viewer/sharing, and inbound mobile pairing remain off until explicitly enabled and confirmed.
 
@@ -77,8 +78,8 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 Check [**Releases**](https://github.com/Ariember/Kettu/releases) for the installers included in each release. Choose the file for your system and processor.
 
 - **Windows** — Run `Kettu-<version>-<arch>-setup.exe` for x64 or ARM64.
-- **macOS** — Open `Kettu-<version>-<arch>.dmg` and drag Kettu to Applications. Use `arm64` for Apple silicon or `x64` for Intel.
-- **Linux** — Install `Kettu-<version>-<arch>.deb` on a compatible Debian-based system. Use `amd64` for x64 or `arm64` for ARM64.
+- **macOS** — Open `Kettu-<version>-<arch>.dmg` and drag Kettu to Applications. Use `arm64` for Apple silicon or `x64` for Intel. Install [GStreamer](https://formulae.brew.sh/formula/gstreamer) for Servo with `brew install gstreamer`.
+- **Linux** — Install `Kettu-<version>-<arch>.deb` on a compatible Debian-based system. Use `amd64` for x64 or `arm64` for ARM64. Install with `apt` to include the required GStreamer libraries and plugins.
 
 Launch Kettu, choose your language, and confirm **Connect to this computer**. Install Git, a shell, and your preferred coding agent CLIs and sign in to the agents.
 

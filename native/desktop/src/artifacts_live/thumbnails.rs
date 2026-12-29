@@ -196,7 +196,7 @@ impl Workbench {
                     if let Some(entry) = cached {
                         entry.visible_at.set(cx.background_executor().now());
                     } else {
-                        // WebView2 serializes captures. Let the next paint choose the next
+                        // Captures run serially. Let the next paint choose the next
                         // visible card instead of building up work for rows scrolled away.
                         cx.defer(move |cx| {
                             let _ = view.update(cx, |app, cx| app.request_thumbnail(key, cx));
@@ -387,10 +387,9 @@ mod tests {
         assert!(thumbnail(b"not PNG").is_err());
     }
 
-    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the installed WebView2 runtime"]
-    fn hidden_webview2_gallery_thumbnail_preserves_page_content() {
+    #[ignore = "requires the Servo renderer"]
+    fn hidden_servo_gallery_thumbnail_preserves_page_content() {
         let page = "<!doctype html><style>body{background:#1139c9}</style>";
         let png = frame_window::capture_png(page.into(), VIEWPORT.0, VIEWPORT.1, true).unwrap();
         let card = thumbnail(&png.png_bytes).unwrap();

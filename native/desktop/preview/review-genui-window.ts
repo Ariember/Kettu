@@ -1,5 +1,4 @@
-// Pure constructor and strict result validator for the isolated Windows WebView2
-// Tier-2 GenUI HTML/SVG/Canvas card window.
+// Pure constructor and strict result validator for Tier-2 GenUI cards rendered by Servo.
 //
 // Security boundaries:
 // - Untrusted HTML is never interpolated into the parent HTML markup; it is assembled with
@@ -66,7 +65,7 @@ export interface BuiltGenUiWindow {
   bridgeToken: string
 }
 
-/** Maximum UTF-8 byte size for the WebView2 window bridge envelope JSON. */
+/** Maximum UTF-8 byte size for the offline host bridge envelope JSON. */
 export const GENUI_WINDOW_MAX_MESSAGE_BYTES = 128 * 1024
 
 const UTF8_ENCODER = new TextEncoder()
@@ -428,9 +427,8 @@ function buildParentScript(config: {
 
   function getNativeBridge() {
     try {
-      var ch = window.chrome;
-      var wv = ch && ch.webview;
-      if (wv && typeof wv.postMessage === 'function') return wv;
+      var bridge = window.kettuHost;
+      if (bridge && typeof bridge.postMessage === 'function') return bridge;
     } catch (_) {}
     return null;
   }
@@ -465,10 +463,6 @@ function buildParentScript(config: {
   }
 
   var latestDraft = validateState(CFG.initialState) || {};
-
-  if (frame) {
-    frame.srcdoc = CFG.srcDoc;
-  }
 
   if (!getNativeBridge()) {
     setStatus(CFG.copy.bridgeUnavailable, 'error');
@@ -586,6 +580,10 @@ function buildParentScript(config: {
       postResult(result);
     }
   });
+
+  if (frame) {
+    frame.srcdoc = CFG.srcDoc;
+  }
 })();`
 }
 
@@ -629,7 +627,6 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Microsoft YaHei UI", "PingFang SC", sans-serif;
   font-size: 13px;
   line-height: 1.45;
-  -webkit-font-smoothing: antialiased;
 }
 .shell {
   display: flex;
@@ -767,7 +764,7 @@ ${parentScript}
 
 /**
  * Builds a self-contained offline parent shell document and independent 64-hex bridge token
- * for displaying a Tier-2 GenUI HTML/SVG/Canvas card in an isolated Windows WebView2 window.
+ * for displaying a Tier-2 GenUI HTML/SVG/Canvas card in an isolated Servo process.
  */
 export function buildGenUiWindow(input: BuildGenUiWindowInput): BuiltGenUiWindow {
   if (!isPlainObject(input)) {
@@ -908,7 +905,7 @@ export function buildDecisionPreviewWindow(
 
 /**
  * Strictly validates and normalizes an untrusted result object returned by the isolated
- * GenUI WebView2 window before AgentHost dispatch.
+ * GenUI window before AgentHost dispatch.
  * Never throws; returns `null` for any malformed, oversized, or dangerous payload.
  */
 export function parseGenUiWindowResult(raw: unknown): GenUiWindowResult | null {

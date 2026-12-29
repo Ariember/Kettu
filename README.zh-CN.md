@@ -38,6 +38,7 @@ Kettu 是面向终端编码 Agent 的桌面工作台——它本身不实现任�
 | 层级                 | 技术栈      | 职责                                                                                                   |
 | :------------------- | :---------- | :----------------------------------------------------------------------------------------------------- |
 | **原生桌面界面**     | Rust + GPUI | 窗口渲染、侧边栏、分屏、输入框、流式 Markdown、工具与审批卡片、文件编辑、Git 视图、内置终端与菜单      |
+| **离屏渲染**         | Servo       | 每个浏览器标签页或离线文档在独立进程中渲染，由 GPUI 将画面合成到桌面界面。                             |
 | **内置本地运行时**   | Node.js     | 随安装包和独立构建一起打包于可执行文件旁的 `runtime/` 目录，无需目标机器预装全局 Node.js               |
 | **复用的宿主服务层** | TypeScript  | Agent 协议驱动（`agent-host`）、PTY 终端（`terminal-host`）、QuickJS 插件（`plugin-host`）、设备与远程 |
 
@@ -53,12 +54,12 @@ Kettu 是面向终端编码 Agent 的桌面工作台——它本身不实现任�
 | 打开 1,002 条历史消息耗时（ms） |         599.8 |        44.0 | -92.7% |
 | 运行进程数                      |             6 |           3 | -50.0% |
 
-_说明：上述数据仅衡量本地界面与服务启动表现，不包含模型推理、网络延迟、显存占用及内置侧边浏览器。_
+_这些数据测于打包 Servo 运行时之前，仅衡量本地界面与服务启动表现，不包含模型推理、网络延迟、显存占用及内置侧边浏览器。_
 
 ## 核心特性与范围
 
 - **多 Agent 并排工作台**：直接复用本机已登录的 Agent CLI 与自定义模型服务商；支持多分屏、自动 Git Worktree 隔离、跨 Agent 交接、分叉（Fork）、回退撤销、旁路提问（`/btw`）与运行中插话。
-- **内联审批与结构化交互**：改动前审阅语法高亮 Diff、工具操作、多步提问、URL 授权卡片与声明式 GenUI 卡片（在 Windows 本机 `--live` 会话下支持按需于隔离的离线 WebView2 窗口中打开 HTML GenUI 卡片）。
+- **内联审批与结构化交互**：改动前审阅语法高亮 Diff、工具操作、多步提问、URL 授权卡片与声明式 GenUI 卡片。本机 `--live` 会话支持按需在隔离的 Servo 离线视图中打开 HTML GenUI 卡片。
 - **一体化项目与会话面板**：多标签 **Files** 编辑器、**Git** 状态/Diff/PR 创建、每会话 **Terminal**（侧边栏或底部停靠）、**Overview**、**Tasks**、**Board**、**Swarm**、**Artifacts** 与 **Deck**、**Routines**、**Workflows**、**Marketplace**（插件、Skills、MCP 服务器）、**Bots**、本地 **Devices**、**Usage**、主题管理与 **Settings**。
 - **本地优先与显式远程连接**：本机与局域网功能无需账号即可使用；连接远程主机、远程文件浏览、远程桌面查看/共享以及入站移动配对默认关闭，仅在用户主动确认后启用。
 
@@ -77,8 +78,8 @@ _说明：上述数据仅衡量本地界面与服务启动表现，不包含模�
 前往 [**Releases**](https://github.com/Ariember/Kettu/releases) 查看各版本提供的安装包，按系统和处理器架构选择文件。
 
 - **Windows** — 运行 x64 或 ARM64 对应的 `Kettu-<version>-<arch>-setup.exe`。
-- **macOS** — 打开 `Kettu-<version>-<arch>.dmg`，将 Kettu 拖到「应用程序」。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。
-- **Linux** — 在兼容的 Debian 系发行版上安装 `Kettu-<version>-<arch>.deb`。x64 选 `amd64`，ARM64 选 `arm64`。
+- **macOS** — 打开 `Kettu-<version>-<arch>.dmg`，将 Kettu 拖到「应用程序」。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。运行 `brew install gstreamer` 安装 Servo 所需的 [GStreamer](https://formulae.brew.sh/formula/gstreamer)。
+- **Linux** — 在兼容的 Debian 系发行版上安装 `Kettu-<version>-<arch>.deb`。x64 选 `amd64`，ARM64 选 `arm64`。用 `apt` 安装可一并获取所需的 GStreamer 库和插件。
 
 启动 Kettu，选择界面语言并确认 **连接到此电脑**。确保本机已安装 Git、Shell 和需要使用的编码 Agent CLI，并完成各自登录。
 
