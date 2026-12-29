@@ -105,7 +105,10 @@ export async function verifyLivePanels(LiveClient, LiveMediaGrantStore) {
               {
                 kind: 'user',
                 id: 'main',
-                content: [{ type: 'ref', ref: { kind: 'image', mimeType, blob: hash } }],
+                content: [
+                  { type: 'text', text: 'Check the files' },
+                  { type: 'ref', ref: { kind: 'image', mimeType, blob: hash } },
+                ],
               },
               {
                 kind: 'tool',
@@ -136,8 +139,17 @@ export async function verifyLivePanels(LiveClient, LiveMediaGrantStore) {
           }
         case 'sessions.context':
           return { outsideWire: privateText }
+        case 'sessions.modelRequestsOverview':
+          return {
+            source: 'codex',
+            requests: 109,
+            costUsd: null,
+            tokens: request.tokens,
+            turns: { [privateText]: 4 },
+            system: { preview: privateText },
+          }
         case 'sessions.modelRequests':
-          return readLog()
+          return readLog(params)
         case 'sessions.sideAsk':
           return { outcome: 'started' }
         default:
@@ -246,6 +258,9 @@ export async function verifyLivePanels(LiveClient, LiveMediaGrantStore) {
     for (const data of [
       { ...ask, agentId: 'other' },
       { ...read, sessionId: 'other' },
+      { ...read, older: privateText },
+      { ...read, older: -1 },
+      { ...read, older: 1, refresh: 2 },
       { op: 'threadmedia', token: 25, source: { kind: 'file', path: 'a.png', sessionId: 'other' } },
       { op: 'records', token: 1, turn: 'turn-1' },
       { op: 'context', force: true },
@@ -268,21 +283,124 @@ export async function verifyLivePanels(LiveClient, LiveMediaGrantStore) {
     assert.equal(result.token, 18)
     assert.equal(result.epoch, 1)
     const [first, second] = result.page.rows
+    assert.equal(result.page.source, 'codex')
+    assert.equal(result.page.summary.requests, 109)
+    assert.equal(result.page.summary.tokens.input, 4)
+    assert.equal(first.turnPrompt, '')
+    assert.equal(first.turn, second.turn)
+    assert.deepEqual(first.actions, ['read'])
+    assert.equal(first.toolName, undefined)
     assert.notEqual(first.id, second.id)
     assert.equal(first.prompt, 'model-1')
     assert.equal(first.elapsed, 100)
     assert.equal(first.tools, 2)
     assert.equal(first.tokens.output, 10)
     assert.deepEqual(first.received, [{ label: 'tool-call', count: 4, error: false, preview: '' }])
-    readLog = () => ({
-      ...log,
-      turns: [
-        { requests: Array.from({ length: 51 }, (_, id) => ({ ...request, id: String(id) })) },
-      ],
-    })
+    readLog = ({ before }) =>
+      before === privateText
+        ? { ...log, turns: [{ id: 'earlier', index: 3, requests: [{ ...request, id: 'old' }] }] }
+        : {
+            ...log,
+            before: privateText,
+            turns: [
+              {
+                id: privateText,
+                prompt: 'Check the files',
+                requests: Array.from({ length: 51 }, (_, id) => ({
+                  ...request,
+                  id: String(id),
+                  actions: [
+                    { kind: 'thinking', count: 1 },
+                    { kind: 'tool', label: 'manage_task', count: 3 },
+                    { kind: 'reply', count: 1 },
+                  ],
+                })),
+              },
+            ],
+          }
     const [bounded] = await invoke(read)
     assert.equal(bounded.page.rows.length, 50)
     assert.equal(bounded.page.more, true)
+    assert.equal(bounded.page.rows[0].turnIndex, 4)
+    assert.equal(bounded.page.rows[0].turnPrompt, 'Check the files')
+    assert.equal(bounded.page.rows[0].toolName, 'manage_task')
+    assert.equal(bounded.page.rows[0].tools, 3)
+    assert.deepEqual(bounded.page.rows[0].actions, ['thinking', 'tool', 'reply'])
+    const [split] = await invoke({ ...read, token: 19, older: 18 })
+    assert.equal(split.page.rows.length, 1)
+    assert.equal(split.page.rows[0].turn, bounded.page.rows[0].turn)
+    assert.notEqual(split.page.rows[0].id, bounded.page.rows[0].id)
+    assert.equal(split.page.more, true)
+    assert.equal((await invoke({ ...read, token: 20, older: 18 }))[0].page, null)
+    const [earlier] = await invoke({ ...read, token: 21, older: 19 })
+    assert.equal(earlier.page.rows[0].turnIndex, 3)
+    assert.notEqual(earlier.page.rows[0].turn, split.page.rows[0].turn)
+    assert.equal(earlier.page.more, false)
+    assert.equal(calls.at(-1)[1].before, privateText)
+    const [refreshed] = await invoke({ ...read, token: 22, refresh: 21 })
+    assert.equal(refreshed.page.merge, true)
+    assert.equal(refreshed.page.more, false)
+    const [reopened] = await invoke({ ...read, token: 23 })
+    assert.equal(reopened.page.more, true)
+
+    // A growing last turn pushes the partially loaded previous turn off the host's newest page.
+    const turn = (turnId, size) => ({
+      id: turnId,
+      prompt: privateText,
+      requests: Array.from({ length: size }, (_, i) => ({ ...request, turnId, id: String(i) })),
+    })
+    const a = turn('A', 30)
+    readLog = () => ({ ...log, turns: [a, turn('B', 30)] })
+    const [original] = await invoke({ ...read, token: 24 })
+    assert.equal(original.page.rows.length, 50)
+    assert.equal(original.page.more, true)
+    readLog = ({ before }) =>
+      before === privateText
+        ? { ...log, turns: [a] }
+        : { ...log, turns: [turn('B', 50)], before: privateText }
+    const [grown] = await invoke({ ...read, token: 25, refresh: 24 })
+    assert.equal(grown.page.merge, true)
+    assert.equal(grown.page.more, true)
+    const [prefix] = await invoke({ ...read, token: 26, older: 25 })
+    assert.equal(prefix.page?.rows.length, 10)
+    assert.equal(calls.at(-1)[1].before, privateText)
+    assert.equal(prefix.page.more, false)
+    assert.equal(prefix.page.rows[0].turn, original.page.rows[0].turn)
+    assert.equal(new Set([...prefix.page.rows, ...original.page.rows].map((r) => r.id)).size, 60)
+
+    const grownLog = readLog
+    readLog = () => ({ ...log, turns: [a, turn('B', 30)] })
+    await invoke({ ...read, token: 31 })
+    readLog = grownLog
+    const [earlyScroll] = await invoke({ ...read, token: 32, older: 31 })
+    assert.deepEqual(earlyScroll.page.rows, prefix.page.rows)
+    assert.equal(earlyScroll.page.more, false)
+
+    const retained = Array.from({ length: 55 }, (_, i) => turn('turn-' + i, 1))
+    retained[0].requests[0].dropped = 3
+    readLog = () => ({ ...log, source: 'acp', whole: true, latest: true, turns: retained })
+    const [acp] = await invoke({ ...read, token: 27 })
+    assert.equal(acp.page.rows.length, 50)
+    assert.equal(acp.page.more, true)
+    assert.equal(acp.page.latest, true)
+    assert.equal(acp.page.summary.requests, 55)
+    const [retainedStart] = await invoke({ ...read, token: 28, older: 27 })
+    assert.equal(retainedStart.page.rows.length, 5)
+    assert.equal(retainedStart.page.rows[0].dropped, 3)
+    assert.equal(retainedStart.page.more, false)
+    retained.push(turn('turn-55', 1))
+    const [appended] = await invoke({ ...read, token: 29, refresh: 28 })
+    assert.equal(appended.page.merge, true)
+    assert.equal(appended.page.more, false)
+    retained.shift()
+    const [evicted] = await invoke({ ...read, token: 30, refresh: 29 })
+    assert(!evicted.page.merge)
+    assert.equal(evicted.page.more, true)
+    assert.equal(evicted.page.summary.requests, 55)
+    retained[0].requests[0].dropped = 1
+    const [cut] = await invoke({ ...read, token: 33, refresh: 30 })
+    assert(!cut.page.merge)
+    assert.equal(cut.page.more, true)
     readLog = () => {
       throw new Error(privateText)
     }

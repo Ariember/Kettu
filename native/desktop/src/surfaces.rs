@@ -2,6 +2,7 @@
 //! Cards and rows share one keyboard focus. Arrow keys skip unavailable tools.
 
 mod cards;
+mod preview;
 use cards::{Grid, Launcher, arrange_launcher, row_height};
 
 use crate::{
@@ -21,6 +22,7 @@ pub(crate) struct Surfaces {
     selected: Option<Pane>,
     scroll: ScrollHandle,
     columns: usize,
+    preview: Option<preview::CardPreview>,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +61,7 @@ enum Unavailable {
     Project,
     FirstMessage,
     Unsupported,
+    NoSdk,
     Requests,
     Computer,
 }
@@ -69,6 +72,7 @@ impl Unavailable {
             Self::Project => t.tr("Choose a project first", "请先选择项目"),
             Self::FirstMessage => t.tr("After the first message", "发出第一条消息后"),
             Self::Unsupported => t.tr("Currently unavailable", "当前不可用"),
+            Self::NoSdk => t.tr("Needs Xcode or Android SDK", "需要 Xcode 或 Android SDK"),
             Self::Requests => t.tr("Not given by this agent", "此智能体不提供"),
             Self::Computer => t.tr("While an agent uses it", "智能体用电脑时"),
         }
@@ -255,18 +259,37 @@ impl Workbench {
             browser: self.builtin_browser_available(self.active),
             #[cfg(not(windows))]
             browser: false,
-            board_floating: self.board_uses_floating(self.active)
+            board_floating: session.live.source.origin.as_deref() == Some("subagent")
+                || self.board_uses_floating(self.active)
                 || (session.is_draft()
                     && !session.project.trim().is_empty()
                     && self.settings.board_placement_floating),
             computer: self.computer_hold_shown_inline(),
-            requests: self.host.is_some(),
+            requests: self.host.is_some()
+                && !matches!(
+                    session.live.agent_id.split('~').next(),
+                    Some("deepseek" | "zcode")
+                ),
             swarm,
             swarm_present,
             deck,
         }
         .items();
+        if self.launcher_missing_sdk()
+            && let Some(devices) = items
+                .iter_mut()
+                .find(|item| item.tab == Pane::Devices && item.off.is_none())
+        {
+            devices.off = Some(Unavailable::NoSdk);
+        }
         if !menu {
+            // Keep the native-only tools in the Add menu. The launcher shows active surfaces.
+            items.retain(|item| match item.tab {
+                Pane::SideChat => remote && item.off.is_none(),
+                Pane::Deck => !live,
+                Pane::Swarm => !live || swarm_present,
+                _ => true,
+            });
             arrange_launcher(&mut items);
         }
         items
@@ -382,6 +405,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.ensure_launcher_preview(window, cx);
         self.surface_list(false, width, height, window, cx)
     }
 
@@ -489,7 +513,7 @@ impl Workbench {
                     .text_color(t.c("shell-row"))
             })
             .text_size(px(t.ui))
-            .line_height(px(18.))
+            .line_height(px(18. * t.ui_scale()))
             .track_scroll(&self.surfaces.scroll)
             .overflow_y_scroll()
             .on_mouse_down(

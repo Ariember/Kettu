@@ -1,6 +1,7 @@
 //! Only the bounded, display-safe projection from the host belongs here,
 //! including in accessibility labels.
 mod json;
+mod model;
 
 use super::{Part, Row};
 use crate::{
@@ -40,6 +41,10 @@ pub(super) fn content(
         .line_height(px(18.))
         .text_color(t.c("text-tertiary"));
 
+    if !data.rows.is_empty() && !data.log.source.is_empty() {
+        return model::content(root, app, width, cx);
+    }
+
     // Reserve a scrollbar gutter when the detail adds a second viewport.
     let gutter = if data.expanded.is_some() {
         SCROLLBAR_WIDTH
@@ -62,17 +67,14 @@ pub(super) fn content(
         }
     } else {
         let count = data.rows.len();
-        let summary = if local {
+        let summary = if local && data.log.source.is_empty() {
             if t.zh {
                 format!("最近的请求 · {count} 条")
             } else {
                 format!("Recent requests · {count}")
             }
-        } else if t.zh {
-            format!("{count} 轮 · Kettu 这次启动以来的消息")
         } else {
-            let noun = if count == 1 { "turn" } else { "turns" };
-            format!("{count} {noun} · messages since Kettu started")
+            acp_heading(count as u64, false, t)
         };
         root = root.child(
             div()
@@ -103,7 +105,7 @@ pub(super) fn content(
                 width,
                 app.settings.usage_token_unit,
                 t,
-                local,
+                local && data.log.source.is_empty(),
             ))
             .when(data.more, |body| {
                 body.child(
@@ -113,7 +115,7 @@ pub(super) fn content(
                         .child(t.tr("Only the latest page is shown.", "这里只显示最近一页。")),
                 )
             })
-            .child(table(app, width, gutter, cx));
+            .child(table(app, 0..data.rows.len(), width, gutter, cx));
     }
     root.child(
         div()
@@ -156,7 +158,7 @@ fn retry(t: Theme, cx: &mut Context<Workbench>) -> impl IntoElement {
         .active(|s| s.bg(t.c("bg-selected")))
         .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
         .on_click(cx.listener(|app, _, _, cx| {
-            if app.requests.failed && !app.requests.loading {
+            if (app.requests.failed || app.requests.log.overview_failed) && !app.requests.loading {
                 app.refresh_requests(cx);
             }
         }))
@@ -247,6 +249,27 @@ fn inset(edge: Hsla) -> Vec<BoxShadow> {
     ]
 }
 
+fn acp_heading(count: u64, latest: bool, t: Theme) -> String {
+    match (t.zh, latest, count) {
+        (true, true, _) => format!("最近 {count} 轮 · 更早的没有保留"),
+        (true, false, _) => format!("{count} 轮 · Kettu 这次启动以来的消息"),
+        (false, true, 1) => "Latest turn · earlier ones no longer kept".into(),
+        (false, true, _) => format!("Latest {count} turns · earlier ones no longer kept"),
+        (false, false, 1) => "1 turn · messages since Kettu started".into(),
+        (false, false, _) => format!("{count} turns · messages since Kettu started"),
+    }
+}
+
+fn counted(value: u64, partial: bool) -> String {
+    if !partial {
+        exact(value)
+    } else if value > 0 {
+        format!("{}+", exact(value))
+    } else {
+        "—".into()
+    }
+}
+
 fn note(t: Theme, local: bool) -> Div {
     row().items_start().gap(px(8.)).mx(px(2.)).mt(px(2.)).mb(px(12.))
         .px(px(10.5)).py(px(9.)).rounded(px(12.))
@@ -272,6 +295,10 @@ fn card(t: Theme) -> Div {
 
 fn totals(rows: &[Row], width: f32, unit: TokenUnit, t: Theme, local: bool) -> Div {
     let sum = |f: fn(&Row) -> u64| rows.iter().map(f).fold(0u64, u64::saturating_add);
+    let partial = rows.iter().any(|r| r.dropped > 0);
+    let missing_tokens = rows
+        .iter()
+        .any(|r| r.dropped > 0 && r.token_total().is_none());
     let mut used = rows.iter().filter_map(Row::token_total);
     let total = used
         .next()
@@ -285,8 +312,11 @@ fn totals(rows: &[Row], width: f32, unit: TokenUnit, t: Theme, local: bool) -> D
             },
             exact(rows.len() as u64),
         ),
-        (t.tr("Messages", "消息"), exact(sum(|r| r.records))),
-        (t.tr("Tools", "工具"), exact(sum(|r| r.tools))),
+        (
+            t.tr("Messages", "消息"),
+            exact(sum(|r| r.records.saturating_add(r.dropped))),
+        ),
+        (t.tr("Tools", "工具"), counted(sum(|r| r.tools), partial)),
         (
             t.tr("Took", "用时"),
             duration(sum(|r| r.elapsed.unwrap_or_default()), false, t.zh),
@@ -294,10 +324,20 @@ fn totals(rows: &[Row], width: f32, unit: TokenUnit, t: Theme, local: bool) -> D
         (
             t.tr("Tokens", "Token"),
             total
-                .map(|n| tokens(n, unit, t.zh))
+                .map(|n| {
+                    let mut value = tokens(n, unit, t.zh);
+                    if missing_tokens {
+                        value.push('+');
+                    }
+                    value
+                })
                 .unwrap_or_else(|| "—".into()),
         ),
     ];
+    totals_card(cells, width, t)
+}
+
+fn totals_card(cells: [(&'static str, String); 5], width: f32, t: Theme) -> Div {
     let columns = if width <= 320. {
         2
     } else if width <= 460. {
@@ -356,7 +396,7 @@ fn totals(rows: &[Row], width: f32, unit: TokenUnit, t: Theme, local: bool) -> D
 // anchored at the visible left edge, as in .kr-table-wrap > .kr-detail.
 #[derive(IntoElement)]
 struct Table {
-    session: usize,
+    id: SharedString,
     available: f32,
     rows: Vec<AnyElement>,
     detail: Option<(usize, Div)>,
@@ -365,9 +405,7 @@ struct Table {
 
 impl RenderOnce for Table {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let handle = window.use_keyed_state(("request-horizontal", self.session), cx, |_, _| {
-            ScrollHandle::new()
-        });
+        let handle = window.use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new());
         let handle = handle.read(cx).clone();
         let overflow = (MIN_TABLE - self.available).max(0.);
         if let Some((index, detail)) = self.detail {
@@ -380,13 +418,14 @@ impl RenderOnce for Table {
             );
         }
         col()
+            .id(self.id)
             .relative()
             .min_w_0()
             .w_full()
             .flex_none()
             .child(
                 col()
-                    .id(("request-table", self.session))
+                    .id("request-table")
                     .w_full()
                     .min_w_0()
                     .flex_none()
@@ -411,7 +450,7 @@ fn grid() -> Div {
         .pr(px(8.))
 }
 
-fn numbers(mut grid: Div, values: [String; 4], t: Theme) -> Div {
+fn numbers(mut grid: Div, values: [String; 4], hit: Option<f64>, t: Theme) -> Div {
     for (i, (width, value)) in [52., 48., 44., 64.].into_iter().zip(values).enumerate() {
         grid = grid.child(
             div()
@@ -420,16 +459,33 @@ fn numbers(mut grid: Div, values: [String; 4], t: Theme) -> Div {
                 .truncate()
                 .text_right()
                 .when(i == 3, |d| d.text_color(t.c("text-tertiary")))
+                .when_some(hit.filter(|_| i == 2), |d, share| {
+                    d.text_color(t.c(if share >= 0.8 {
+                        "success"
+                    } else if share >= 0.4 {
+                        "warning"
+                    } else {
+                        "danger"
+                    }))
+                })
                 .child(value),
         );
     }
     grid
 }
 
-fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) -> Table {
+fn table(
+    app: &Workbench,
+    range: std::ops::Range<usize>,
+    width: f32,
+    gutter: f32,
+    cx: &mut Context<Workbench>,
+) -> Table {
     let t = app.theme;
     let session = app.active;
-    let mut rows = Vec::with_capacity(app.requests.rows.len() + 2);
+    let model = app.requests.log.is_model();
+    let turn = &app.requests.rows[range.start].turn;
+    let mut rows = Vec::with_capacity(range.len() + 2);
     rows.push(
         numbers(
             grid()
@@ -439,28 +495,47 @@ fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) 
                 .line_height(px(16.))
                 .child(div().w(px(14.)).flex_none())
                 .child(div().w(px(56.)).flex_none())
-                .child(div().flex_1().min_w_0().child(if app.live.is_some() {
-                    t.tr("Model", "模型")
+                .child(div().flex_1().min_w_0().child(if model {
+                    t.tr("Request", "请求")
                 } else {
                     t.tr("Turn", "轮")
                 })),
-            [
-                t.tr("Sent", "发出").into(),
-                t.tr("Updates", "更新").into(),
-                t.tr("Tools", "工具").into(),
-                t.tr("Took", "用时").into(),
-            ],
+            if model {
+                [
+                    t.tr("Input", "输入").into(),
+                    t.tr("Output", "输出").into(),
+                    t.tr("Cached", "缓存").into(),
+                    t.tr("Took", "用时").into(),
+                ]
+            } else {
+                [
+                    t.tr("Sent", "发出").into(),
+                    t.tr("Updates", "更新").into(),
+                    t.tr("Tools", "工具").into(),
+                    t.tr("Took", "用时").into(),
+                ]
+            },
+            None,
             t,
         )
         .into_any_element(),
     );
     let mut detail = None;
-    for (ix, request) in app.requests.rows.iter().enumerate() {
+    for ix in range {
+        let request = &app.requests.rows[ix];
         let open = app.requests.expanded.as_ref() == Some(&request.id);
         let live = request.status == "running" && app.sessions[session].running;
         let failed = request.status == "failed";
         let id = request.id.clone();
-        let prompt = if request.prompt.is_empty() && app.live.is_some() {
+        let prompt = if model {
+            model::description(request, t)
+        } else if app.requests.log.source == "acp" {
+            if request.turn_prompt.is_empty() {
+                t.tr("Earlier turn", "更早的一轮").to_owned()
+            } else {
+                request.turn_prompt.clone()
+            }
+        } else if request.prompt.is_empty() && app.live.is_some() {
             t.tr("Not reported", "未提供").to_owned()
         } else if request.prompt.is_empty() {
             t.tr("Earlier turn", "更早的一轮").to_owned()
@@ -504,14 +579,36 @@ fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) 
                     .text_color(t.c("text-primary"))
                     .text_size(px(t.ui - 0.5))
                     .when(failed, |d| d.child(icon("Alert02Icon", 13., t.c("danger"))))
-                    .child(div().flex_1().min_w_0().truncate().child(prompt)),
+                    .map(|d| {
+                        if model {
+                            model::actions(d, request, prompt, t)
+                        } else {
+                            d.child(div().flex_1().min_w_0().truncate().child(prompt))
+                                .when(request.dropped > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(t.ui - 2.))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(t.tr("partial", "开头未保留")),
+                                    )
+                                })
+                        }
+                    }),
             );
-        let counts = [
-            count(&request.sent).to_string(),
-            count(&request.received).to_string(),
-            request.tools.to_string(),
-            duration(request.elapsed.unwrap_or_default(), live, t.zh),
-        ];
+        let (counts, hit) = if model {
+            model::counts(request, live, app)
+        } else {
+            (
+                [
+                    counted(count(&request.sent), request.dropped > 0),
+                    counted(count(&request.received), request.dropped > 0),
+                    counted(request.tools, request.dropped > 0),
+                    duration(request.elapsed.unwrap_or_default(), live, t.zh),
+                ],
+                None,
+            )
+        };
         // Keep keyboard focus on the same turn when a new page shifts the row indices.
         let button = test_target(row(), &format!("request-turn-{ix}"))
             .id(SharedString::from(format!("request-{session}-{id}")))
@@ -541,14 +638,14 @@ fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) 
                 }
                 app.toggle_request(id.clone(), cx);
             }))
-            .child(numbers(line, counts, t));
+            .child(numbers(line, counts, hit, t));
         rows.push(button.into_any_element());
         if open {
             detail = Some((rows.len(), request_detail(request, width, app, cx)));
         }
     }
     Table {
-        session,
+        id: format!("request-table-{session}-{turn}").into(),
         available: width - 24. - gutter,
         rows,
         detail,
@@ -597,7 +694,13 @@ impl RenderOnce for Clock {
 fn request_detail(request: &Row, width: f32, app: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = app.theme;
     let mut body = card(t).gap(px(12.)).p(px(12.));
-    if let Some(stop) = request.stop.as_ref().filter(|s| !s.is_empty()) {
+    let model = app.requests.log.is_model();
+    let fact = if model {
+        (!request.prompt.is_empty()).then_some(&request.prompt)
+    } else {
+        request.stop.as_ref().filter(|s| !s.is_empty())
+    };
+    if let Some(stop) = fact {
         body = body.child(
             row().child(
                 row()
@@ -612,7 +715,11 @@ fn request_detail(request: &Row, width: f32, app: &Workbench, cx: &mut Context<W
                     .border_color(t.c("border-strong"))
                     .text_size(px(t.ui - 1.5))
                     .text_color(t.c("text-secondary"))
-                    .child(t.tr("stop", "停止原因"))
+                    .child(if model {
+                        t.tr("Model", "模型")
+                    } else {
+                        t.tr("stop", "停止原因")
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -627,19 +734,50 @@ fn request_detail(request: &Row, width: f32, app: &Workbench, cx: &mut Context<W
     if let Some(total) = request.token_total().filter(|&n| n > 0) {
         body = body.child(token_split(request, total, width, t));
     }
-    let label = format!("{} · {}", t.tr("Messages", "消息"), request.records);
-    let mut groups = section(label, t.tr("grouped by kind", "按种类归在一起"), t);
-    if request.sent.is_empty() && request.received.is_empty() {
-        groups = groups.child(t.tr("Nothing yet", "还没有"));
-    } else {
-        for (parts, glyph) in [
-            (&request.sent, "ArrowUpRight01Icon"),
-            (&request.received, "ArrowDownLeft01Icon"),
+    if model {
+        for (parts, heading, empty) in [
+            (
+                &request.sent,
+                t.tr("Sent this time", "这次发出"),
+                t.tr("Nothing new", "没有新内容"),
+            ),
+            (
+                &request.received,
+                t.tr("Received", "收到"),
+                t.tr("Nothing yet", "还没有"),
+            ),
         ] {
-            groups = groups.children(parts.iter().map(|part| group(part, glyph, t)));
+            body = body.child(
+                section(heading.to_owned(), "", t)
+                    .when(parts.is_empty(), |d| d.child(empty))
+                    .children(parts.iter().map(|part| {
+                        let glyph = match part.label.as_str() {
+                            "prompt" => "UserIcon",
+                            "tool-result" => "ComputerTerminal01Icon",
+                            "attachment" => "AttachmentIcon",
+                            "thinking" => "AiBrain01Icon",
+                            "tool-call" => "Wrench01Icon",
+                            _ => "Message01Icon",
+                        };
+                        group(part, glyph, t)
+                    })),
+            );
         }
+    } else {
+        let label = format!("{} · {}", t.tr("Messages", "消息"), request.records);
+        let mut groups = section(label, t.tr("grouped by kind", "按种类归在一起"), t);
+        if request.sent.is_empty() && request.received.is_empty() {
+            groups = groups.child(t.tr("Nothing yet", "还没有"));
+        } else {
+            for (parts, glyph) in [
+                (&request.sent, "ArrowUpRight01Icon"),
+                (&request.received, "ArrowDownLeft01Icon"),
+            ] {
+                groups = groups.children(parts.iter().map(|part| group(part, glyph, t)));
+            }
+        }
+        body = body.child(groups);
     }
-    body = body.child(groups);
     if app.live.is_none() {
         body = body.child(
             section(

@@ -310,7 +310,7 @@ impl Slot {
         self.scratch
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-tests"))]
     pub(crate) fn bind_test_hierarchy(
         &mut self,
         key: &str,

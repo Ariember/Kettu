@@ -35,7 +35,9 @@ import {
 
 type SessionOp = 'cancel' | 'page' | 'choose' | 'unqueue' | 'sendnow' | 'resume'
 export type PanelRequest =
-  SideRequest | Extract<AdapterRequest, { op: 'requests' | 'context' | 'threadmedia' }>
+  | SideRequest
+  | Extract<AdapterRequest, { op: 'context' | 'threadmedia' }>
+  | (Extract<AdapterRequest, { op: 'requests' }> & { older?: number; refresh?: number })
 
 export const services = [
   'usage',
@@ -664,6 +666,18 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
       throw new PreviewError('unexpected_field')
   }
   switch (op) {
+    case 'requests':
+      fields('token', 'older', 'refresh')
+      if (data.older !== undefined && data.refresh !== undefined)
+        throw new PreviewError('unexpected_field')
+      return {
+        v,
+        op,
+        id,
+        token: numberKey(data.token),
+        ...(data.older !== undefined && { older: numberKey(data.older) }),
+        ...(data.refresh !== undefined && { refresh: numberKey(data.refresh) }),
+      }
     case 'visibility':
       fields('visible')
       if (typeof data.visible !== 'boolean') throw new PreviewError('invalid_request')
@@ -753,7 +767,6 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
         case 'sideunqueue':
         case 'sideclear':
         case 'context':
-        case 'requests':
         case 'threadmedia':
         case 'choose':
           return req

@@ -178,9 +178,7 @@ impl State {
             workspace.operations.clear_transient();
             workspace.conflicts.clear();
             workspace.image_viewports.clear();
-            workspace.stage_menu_open = false;
-            workspace.encoding_menu_open = false;
-            workspace.editors_menu_open = false;
+            workspace.close_stage_menu();
             workspace.preview_menu_open = false;
             workspace.context_menu = None;
             workspace.external_notice_open = false;
@@ -221,6 +219,14 @@ pub(crate) enum RailScope {
     #[default]
     All,
     Changed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StageMenu {
+    #[default]
+    More,
+    Document,
+    Editors,
 }
 
 #[derive(Default)]
@@ -269,9 +275,10 @@ pub(crate) struct Workspace {
     pub collapsed_search_files: BTreeSet<String>,
     #[allow(dead_code)]
     pub image_viewports: HashMap<String, ImageViewport>,
-    #[allow(dead_code)]
     pub stage_menu_open: bool,
-    #[allow(dead_code)]
+    pub stage_menu: StageMenu,
+    pub stage_menu_anchor: gpui::Bounds<Pixels>,
+    pub encoding_anchor: gpui::Bounds<Pixels>,
     pub encoding_menu_open: bool,
     pub editors_menu_open: bool,
     pub preview_menu_open: bool,
@@ -509,6 +516,12 @@ pub(crate) fn inside(path: &str, parent: &str) -> bool {
 }
 
 impl Workspace {
+    pub(crate) fn close_stage_menu(&mut self) {
+        self.stage_menu_open = false;
+        self.encoding_menu_open = false;
+        self.editors_menu_open = false;
+    }
+
     pub fn reset_tree(&mut self) {
         self.tree = None;
         self.watch_session = None;

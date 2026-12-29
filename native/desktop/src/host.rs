@@ -152,6 +152,10 @@ pub(crate) enum Request {
     },
     Requests {
         token: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        older: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        refresh: Option<u32>,
     },
     Prompt {
         #[serde(flatten)]

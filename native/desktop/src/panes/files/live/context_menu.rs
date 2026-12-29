@@ -853,7 +853,6 @@ fn render_tab_menu(
 }
 
 /// Renders the inline list of detected external code editors + "Choose app…" button.
-/// Reused by both `diff_view::stage_more_panel` and the file tree right-click context menu.
 pub(super) fn render_editors_inline_list(
     this: &Workbench,
     index: usize,

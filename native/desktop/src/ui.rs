@@ -93,6 +93,8 @@ pub(crate) fn test_target(node: gpui::Div, id: &str) -> gpui::Div {
     }
 }
 
+mod file_icons;
+
 pub(crate) struct Assets;
 
 fn mark(name: &str) -> Option<&'static [u8]> {
@@ -122,6 +124,9 @@ impl AssetSource for Assets {
             }
             "onboarding/scene-self-hosted-night.webp" => {
                 artwork!("onboarding/scene-self-hosted-night.webp")
+            }
+            _ if path.starts_with("material/") => {
+                return Ok(file_icons::bytes(path).map(Cow::Borrowed));
             }
             _ => match mark(path) {
                 Some(icon) => icon,
@@ -371,6 +376,15 @@ impl Glyph {
         self.artwork = crate::settings::themes::file_icon(path, folder, open)
             .map(Into::into)
             .or(self.artwork);
+        self
+    }
+
+    pub(crate) fn for_panel_path(mut self, path: &str, folder: bool, open: bool, t: Theme) -> Self {
+        self.artwork = Some(
+            crate::settings::themes::file_icon(path, folder, open)
+                .map(Into::into)
+                .unwrap_or_else(|| file_icons::resolve(path, folder, open, t.dark).into()),
+        );
         self
     }
 }

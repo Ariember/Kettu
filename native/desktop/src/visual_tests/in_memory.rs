@@ -14,6 +14,7 @@ mod outline;
 mod pages;
 mod panel_tabs;
 mod reply_cards;
+mod requests;
 mod routines;
 mod settings;
 mod settings_parity;

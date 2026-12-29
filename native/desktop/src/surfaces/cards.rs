@@ -146,6 +146,7 @@ impl Unavailable {
         match self {
             Self::Project => t.tr("No project", "未选项目"),
             Self::FirstMessage => t.tr("Send a message", "先发消息"),
+            Self::NoSdk => t.tr("Needs an SDK", "缺 SDK"),
             other => other.notice(t),
         }
     }
@@ -163,6 +164,9 @@ impl Workbench {
         let tab = item.tab;
         let off = item.off;
         let enabled = off.is_none();
+        let failed = enabled
+            && matches!(tab, Pane::Files | Pane::Git)
+            && self.surfaces.preview.as_ref().is_some_and(|s| s.failed);
         let selected = enabled && focused && self.surfaces.selected == Some(tab);
         let scale = t.ui_scale();
         let radius = px(crate::settings::themes::radius("radius-card", 12.));
@@ -202,7 +206,14 @@ impl Workbench {
                     .truncate()
                     .text_size(px(12. * scale))
                     .text_color(t.c("text-tertiary"))
-                    .child(reason.short(t)),
+                    .child(
+                        if matches!(reason, Unavailable::NoSdk) && layout.card_width < 224. * scale
+                        {
+                            t.tr("No SDK", "缺 SDK")
+                        } else {
+                            reason.short(t)
+                        },
+                    ),
             );
         } else if let Some(key) = item.key {
             footer = footer.child(
@@ -210,6 +221,8 @@ impl Workbench {
                     .ml_auto()
                     .flex_none()
                     .font(self.settings.code_font())
+                    .text_size(px(11. * scale))
+                    .text_color(t.c("text-disabled"))
                     .child(key),
             );
         }
@@ -228,6 +241,14 @@ impl Workbench {
                 vec![ring(t.c("border-default"), 0.5)]
             })
             .when(selected, |d| d.aria_active_descendant())
+            .when(failed, |d| {
+                let notice = t.tr(
+                    "Preview unavailable. Open the panel to retry.",
+                    "预览不可用。打开面板重试。",
+                );
+                d.aria_description(notice)
+                    .tooltip(move |window, cx| Tooltip::new(notice).build(window, cx))
+            })
             .when_some(off, |d, reason| {
                 d.aria_description(reason.notice(t))
                     .tooltip(move |window, cx| Tooltip::new(reason.notice(t)).build(window, cx))
@@ -348,7 +369,7 @@ impl Workbench {
                 if item.tab == Pane::Files {
                     preview.files(paper, rule, compact, t)
                 } else {
-                    preview.git(paper, rule, t)
+                    preview.git(paper, rule, t, self.settings.ui_font())
                 }
             }
             _ => blank(paper, rule, 9.),
@@ -574,10 +595,10 @@ impl Workbench {
     }
 }
 
-// Read only the current workspace's snapshots. Opening the launcher must not
-// rebind the Git pane, start a directory walk, or disturb another session's draft.
+// The pane caches provide the initial picture while the current snapshot loads.
 struct Preview<'a> {
     project: &'a str,
+    snapshot: Option<&'a super::preview::Snapshot>,
     repo: Option<&'a Repo>,
     files: Option<&'a Workspace>,
     branch: Option<&'a str>,
@@ -593,6 +614,22 @@ struct ChangeLine<'a> {
 
 impl<'a> Preview<'a> {
     fn for_project(app: &'a Workbench, project: &'a str) -> Self {
+        if let Some(snapshot) = app
+            .surfaces
+            .preview
+            .as_ref()
+            .filter(|state| state.matches(app.active, project))
+            .and_then(|s| s.snapshot.as_ref())
+        {
+            return Self {
+                project,
+                snapshot: Some(snapshot),
+                repo: None,
+                files: None,
+                branch: snapshot.branch.as_deref(),
+                clean: snapshot.clean,
+            };
+        }
         let git = &app.live_git;
         let bound = git.matches_target(app.active, project);
         let repo = bound.then(|| git.repo()).flatten();
@@ -615,6 +652,7 @@ impl<'a> Preview<'a> {
         );
         Self {
             project,
+            snapshot: None,
             repo,
             files,
             branch,
@@ -660,7 +698,17 @@ impl<'a> Preview<'a> {
                 added: file.insertions.unwrap_or_default() as usize,
                 removed: file.deletions.unwrap_or_default() as usize,
             });
-        git.chain(files)
+        let fresh = self
+            .snapshot
+            .into_iter()
+            .flat_map(|s| &s.changes)
+            .map(|file| ChangeLine {
+                path: &file.path,
+                status: file.status,
+                added: file.insertions.unwrap_or_default(),
+                removed: file.deletions.unwrap_or_default(),
+            });
+        fresh.chain(git).chain(files)
     }
 
     fn files(&self, paper: Div, rule: Hsla, compact: bool, t: Theme) -> Div {
@@ -686,6 +734,14 @@ impl<'a> Preview<'a> {
             }
         }
         let show_changes = !lines.is_empty();
+        if let Some(snapshot) = self.snapshot.filter(|_| !show_changes) {
+            lines.extend(
+                snapshot
+                    .roots
+                    .iter()
+                    .map(|r| (r.name.as_str(), r.folder, false, None)),
+            );
+        }
         if !show_changes
             && let Some(root) = self
                 .files
@@ -708,10 +764,11 @@ impl<'a> Preview<'a> {
                 .gap(px(5.))
                 .when(inside, |r| r.pl(px(if compact { 7. } else { 14. })))
                 .child(if folder {
-                    icon("Folder01Icon", 14., t.c("icon-default")).for_path(
+                    icon("Folder01Icon", 14., t.c("icon-default")).for_panel_path(
                         name,
                         true,
                         show_changes,
+                        t,
                     )
                 } else {
                     crate::panes::file_kind_icon(name, t)
@@ -757,7 +814,7 @@ fn squares(insertions: usize, deletions: usize) -> (usize, usize) {
 }
 
 impl Preview<'_> {
-    fn git(&self, paper: Div, rule: Hsla, t: Theme) -> Div {
+    fn git(&self, paper: Div, rule: Hsla, t: Theme, font: gpui::Font) -> Div {
         let mut files = self.changes().take(2).peekable();
         let empty = files.peek().is_none();
         if self.repo.is_none() && self.branch.is_none() && empty {
@@ -813,6 +870,7 @@ impl Preview<'_> {
                     div()
                         .text_color(t.c("text-tertiary"))
                         .text_size(px(12. * t.ui_scale()))
+                        .font(font)
                         .child(t.tr("No changes", "没有改动")),
                 )
             })
@@ -861,6 +919,7 @@ mod tests {
         .unwrap();
         let preview = Preview {
             project: "E:/repo/src",
+            snapshot: None,
             repo: Some(&repo),
             files: None,
             branch: Some("main"),

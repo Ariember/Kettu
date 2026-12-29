@@ -53,6 +53,107 @@ fn surfaces_resize_in_place_and_open_files_by_click() {
 }
 
 #[test]
+fn live_launcher_loads_one_preview_and_only_offers_usable_session_tools() {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(
+            zh,
+            dark,
+            width,
+            height,
+            vec![Message::User("Review".into())],
+        );
+        let (mut host, commands) = Host::fixture();
+        host.ready = true;
+        h.update(|app, window, cx| {
+            app.host = Some(host);
+            app.settings.usage_local_scan = false;
+            app.settings.board_placement_floating = true;
+            app.sessions[0].project = "E:/project".into();
+            app.sessions[0]
+                .live
+                .bind_test_hierarchy("example", None, false);
+            app.live.get_or_insert_default().projects.push(
+                serde_json::from_value(
+                    json!({"path":"E:/project","name":"project","missing":false}),
+                )
+                .unwrap(),
+            );
+            app.layout.panel_width = Some(560.);
+            app.toggle_panel(window, cx);
+        });
+        h.draw();
+        let mut previews = 0;
+        let mut probes = 0;
+        h.update(|app, window, cx| {
+            while let Ok(command) = commands.try_recv() {
+                if let Request::Service {
+                    service,
+                    token,
+                    data,
+                } = command.request
+                {
+                    match service {
+                        "files" => {
+                            previews += 1;
+                            assert_eq!(data, json!({"action":"launcher","project":"E:/project"}));
+                            app.receive_files(
+                                0,
+                                token,
+                                Ok(json!({
+                                    "branch":"feature/panel","clean":true,"changes":[],
+                                    "roots":[{"name":"assets","folder":true}]
+                                })),
+                                window,
+                                cx,
+                            );
+                        }
+                        "devices" => {
+                            probes += 1;
+                            assert_eq!(data, json!({"action":"list"}));
+                            app.receive_devices(
+                                0,
+                                token,
+                                Ok(json!({
+                                    "action":"list","session":"example","revision":1,
+                                    "environment":{"ios":false,"android":false,"iosStream":false},
+                                    "devices":[]
+                                })),
+                                window,
+                                cx,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(app.launcher_missing_sdk());
+        });
+        assert_eq!((previews, probes), (1, 1));
+        h.draw();
+        assert!(bounds("surface-side-chat").is_err());
+        assert!(bounds("surface-swarm").is_err());
+        assert!(bounds("surface-requests").is_ok());
+        h.window.simulate_keystroke("d");
+        h.draw();
+        h.read(|app, _| assert_eq!(app.pane, Some(Pane::Surfaces)));
+        while let Ok(command) = commands.try_recv() {
+            assert!(!matches!(
+                command.request,
+                Request::Service {
+                    service: "files" | "devices",
+                    ..
+                }
+            ));
+        }
+        h.window.simulate_keystroke("r");
+        h.draw();
+        h.read(|app, _| assert_eq!(app.pane, Some(Pane::Requests)));
+    }
+}
+
+#[test]
 fn file_editor_keeps_verbatim_source_through_edit_and_save() {
     use crate::{
         files_live::Document,

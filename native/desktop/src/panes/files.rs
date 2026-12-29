@@ -1,4 +1,5 @@
 mod live;
+mod rail;
 mod tab_strip;
 
 use super::{
@@ -34,7 +35,7 @@ use std::{
     path::PathBuf,
 };
 
-const WIDE_FILES_PX: f32 = 540.0;
+const WIDE_FILES_PX: f32 = 600.;
 const MAX_FILTERED_RESULTS_SHOWN: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,7 +202,6 @@ pub(super) struct ProjectFilesUi {
     tree_focus: Option<FocusHandle>,
     tree_anchor: Option<SharedString>,
     pub(super) rail_open: bool,
-    pub(super) rail_wide: bool,
     pub(super) show_ignored: bool,
     search_mode: SearchMode,
     scope: RailScope,
@@ -261,6 +261,7 @@ impl ProjectFilesUi {
 #[derive(Default)]
 pub(super) struct FilesPaneState {
     next_generation: u64,
+    width: rail::Width,
     pub(super) per_project: Vec<ProjectFilesUi>,
 }
 
@@ -321,7 +322,6 @@ impl FilesPaneState {
             tree_focus: None,
             tree_anchor: None,
             rail_open: true,
-            rail_wide: false,
             show_ignored: false,
             search_mode: SearchMode::File,
             scope: RailScope::All,
@@ -594,10 +594,7 @@ fn ensure_files_inputs(
     ) {
         t.tr("Search in files…", "在文件内容中搜索…")
     } else {
-        t.tr(
-            "Filter files, or ? for content…",
-            "筛选文件名，或输入 ? 搜内容…",
-        )
+        t.tr("Filter files…", "筛选文件名…")
     };
 
     if this.panes.files.per_project[proj_idx]
@@ -1199,29 +1196,25 @@ pub(super) fn render_files_pane(
         ensure_files_inputs(this, proj_idx, window, cx);
     }
     let rail_open = this.panes.files.per_project[proj_idx].rail_open;
-    let rail_wide = this.panes.files.per_project[proj_idx].rail_wide;
-    let rail_w = if wide {
-        if rail_wide { 264.0 } else { 222.0 }
-    } else {
-        (width * 0.78).clamp(210.0, 272.0)
-    };
+    let rail_w = this.panes.files.width.resolve(width);
+    let inner_width = (rail_w - 1.).max(0.);
 
     let tabbar = render_file_tabbar(this, proj_idx, t, window, cx);
     let stage = if is_live {
-        live::stage(this, proj_idx, t, cx)
+        live::stage(this, proj_idx, window, t, cx)
     } else if this.panes.files.per_project[proj_idx].is_local() {
         render_local_file_stage(this, proj_idx, t, cx)
     } else {
         render_synthetic_file_stage(this, proj_idx, width, t, cx)
     };
     let rail = if rail_open && is_live {
-        Some(live::rail(this, proj_idx, rail_w, wide, t, cx))
+        Some(live::rail(this, proj_idx, inner_width, window, t, cx))
     } else if rail_open {
         Some(render_files_rail(
             this,
             proj_idx,
             has_messages,
-            rail_w,
+            inner_width,
             wide,
             t,
             cx,
@@ -1230,69 +1223,73 @@ pub(super) fn render_files_pane(
         None
     };
 
-    let body_h = (height - 34. * t.ui_scale()).max(120.);
-
-    let body = if wide {
-        row()
-            .w_full()
-            .h(px(body_h))
-            .items_stretch()
-            .overflow_hidden()
-            .child(stage)
-            .when_some(rail, |d, r| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .w(px(1.))
-                        .h_full()
-                        .bg(t.c("border-subtle")),
-                )
-                .child(r)
-            })
-    } else {
-        div()
-            .relative()
-            .w_full()
-            .h(px(body_h))
-            .overflow_hidden()
-            .when(
-                !(is_live
-                    && rail_open
-                    && this.panes.files.per_project[proj_idx].active_tab.is_none()),
-                |d| d.child(row().size_full().items_stretch().child(stage)),
-            )
-            .when_some(rail, |d, r| {
+    let body = row()
+        .relative()
+        .w_full()
+        .min_h_0()
+        .flex_1()
+        .items_stretch()
+        .overflow_hidden()
+        .on_drag_move::<rail::Grip>(cx.listener(rail::drag))
+        .when(
+            wide || !rail_open || this.panes.files.per_project[proj_idx].active_tab.is_some(),
+            |d| d.child(stage),
+        )
+        .when_some(rail, |d, tree| {
+            let drawer = if wide {
+                div()
+            } else {
+                crate::ui::test_target(div(), "files-narrow-rail")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .shadow(vec![
+                        gpui::BoxShadow::new(
+                            px(0.),
+                            px(12.),
+                            gpui::black().opacity(if t.dark { 0.50 } else { 0.16 }),
+                        )
+                        .blur_radius(px(14.))
+                        .spread_radius(px(-10.)),
+                        gpui::BoxShadow::new(
+                            px(0.),
+                            px(1.),
+                            gpui::black().opacity(if t.dark { 0.40 } else { 0.05 }),
+                        )
+                        .blur_radius(px(1.)),
+                    ])
+            };
+            d.when(!wide, |d| {
                 d.child(
                     div()
                         .id("files-narrow-scrim")
                         .occlude()
                         .absolute()
-                        .top(px(0.))
-                        .left(px(0.))
-                        .right(px(0.))
-                        .bottom(px(0.))
-                        .bg(t.c("scrim").opacity(0.35))
+                        .inset_0()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.panes.files.per_project[proj_idx].rail_open = false;
                             cx.notify();
                         })),
                 )
-                .child(
-                    // Keep clicks inside the floating tree off the dismiss target behind it.
-                    crate::ui::test_target(div(), "files-narrow-rail")
-                        .occlude()
-                        .absolute()
-                        .top(px(0.))
-                        .right(px(0.))
-                        .bottom(px(0.))
-                        .w(px(rail_w))
-                        .border_l_1()
-                        .border_color(t.c("border-default"))
-                        .bg(t.c("bg-app"))
-                        .child(r),
-                )
             })
-    };
+            .child(
+                drawer
+                    .flex_none()
+                    .w(px(rail_w))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(t.c(if wide {
+                        "border-subtle"
+                    } else {
+                        "border-default"
+                    }))
+                    .bg(t.c("bg-app"))
+                    .child(tree),
+            )
+            .child(rail::grip(rail_w, width, t, cx))
+        });
 
     let hover_overlay = is_live
         .then(|| live::hover_preview_overlay(this, proj_idx, width, t, cx))
@@ -1377,7 +1374,6 @@ fn render_file_tabbar(
     let project_key = SharedString::new(&project.key);
     let is_local = ui.is_local();
     let rail_open = ui.rail_open;
-    let rail_wide = ui.rail_wide;
     let active_idx = ui.active_tab;
 
     let mut basename_counts: HashMap<String, usize> = HashMap::new();
@@ -1560,6 +1556,7 @@ fn render_file_tabbar(
                     .when(selected, |d| {
                         d.bg(t.c("bg-surface"))
                             .border_color(t.c("border-default"))
+                            .shadow_sm()
                             .text_color(t.c("text-primary"))
                     })
                     .when(!selected, |d| {
@@ -1662,7 +1659,6 @@ fn render_file_tabbar(
                             .min_w(px(0.))
                             .truncate()
                             .text_size(px(12.5 * t.ui_scale()))
-                            .font_weight(FontWeight::MEDIUM)
                             .when(is_preview, |d| d.italic())
                             .child(name),
                     )
@@ -1676,21 +1672,7 @@ fn render_file_tabbar(
                                 .child(note),
                         )
                     })
-                    .when(review_count > 0, |d| {
-                        d.child(
-                            row()
-                                .flex_none()
-                                .px(px(4.))
-                                .gap(px(2.))
-                                .rounded(px(999.))
-                                .bg(t.c("control-on").opacity(0.14))
-                                .text_size(px(10.))
-                                .font_family(MONO_FONT)
-                                .text_color(t.c("control-on"))
-                                .child(icon("Comment01Icon", 10., t.c("control-on")))
-                                .child(format!("{review_count}")),
-                        )
-                    })
+                    .when(review_count > 0, |d| d.child(review_badge(review_count, t)))
                     .when_some(change_status, |d, status| {
                         d.child(live::live_change_badge(status, t))
                     })
@@ -1700,9 +1682,11 @@ fn render_file_tabbar(
         strip = strip.child(scroll_tabs);
     }
 
-    let tab_count = this.panes.files.per_project[proj_idx].tabs.len();
-    let is_live = this.live.is_some();
-
+    let label = if rail_open {
+        t.tr("Hide file list", "收起文件列表")
+    } else {
+        t.tr("Show file list", "展开文件列表")
+    };
     row()
         .flex_none()
         .w_full()
@@ -1714,66 +1698,56 @@ fn render_file_tabbar(
         .border_color(t.c("border-subtle"))
         .child(strip)
         .child(
-            row()
+            crate::ui::test_target(div(), "files-toggle-rail")
+                .id("files-toggle-rail")
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_expanded(rail_open)
+                .focusable()
+                .tab_stop(true)
                 .flex_none()
-                .gap(px(2.))
-                .when(is_live && tab_count > 1, |d| {
-                    let close_others = active_idx.map(|active| {
-                        let label = t.tr("Close other clean tabs", "关闭其他未修改标签");
-                        icon_tool_btn("files-close-others", "CancelCircleIcon", false, false, t)
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(label).build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                live::close_tabs_batch(
-                                    this,
-                                    proj_idx,
-                                    active,
-                                    live::BatchCloseKind::Others,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    });
-                    let close_right = active_idx.filter(|&a| a + 1 < tab_count).map(|active| {
-                        let label = t.tr("Close clean tabs to the right", "关闭右侧未修改标签");
-                        icon_tool_btn("files-close-right", "ArrowRight01Icon", false, false, t)
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(label).build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                live::close_tabs_batch(
-                                    this,
-                                    proj_idx,
-                                    active,
-                                    live::BatchCloseKind::Right,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    });
-                    d.when_some(close_others, |el, btn| el.child(btn))
-                        .when_some(close_right, |el, btn| el.child(btn))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24. * t.ui_scale()))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                .when(rail_open, |d| d.bg(t.c("bg-selected")))
+                .when(!rail_open, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(label).build(window, cx)
                 })
-                .when(rail_open, |d| {
-                    d.child(
-                        icon_tool_btn("files-rail-width", "Layout2ColumnIcon", rail_wide, false, t)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let ui = &mut this.panes.files.per_project[proj_idx];
-                                ui.rail_wide = !ui.rail_wide;
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(
-                    icon_tool_btn("files-toggle-rail", "FolderOpenIcon", rail_open, false, t)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let ui = &mut this.panes.files.per_project[proj_idx];
-                            ui.rail_open = !ui.rail_open;
-                            cx.notify();
-                        })),
-                ),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let ui = &mut this.panes.files.per_project[proj_idx];
+                    ui.rail_open = !ui.rail_open;
+                    cx.notify();
+                }))
+                .child(icon(
+                    "FolderOpenIcon",
+                    15.,
+                    t.c(if rail_open {
+                        "text-primary"
+                    } else {
+                        "pane-muted"
+                    }),
+                )),
         )
+}
+
+fn review_badge(count: usize, t: Theme) -> gpui::Div {
+    row()
+        .flex_none()
+        .min_w(px(16.))
+        .h(px(16. * t.ui_scale()))
+        .justify_center()
+        .px(px(4.))
+        .rounded_full()
+        .bg(t.c("comment-num"))
+        .text_size(px(10.5 * t.ui_scale()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.c("control-on"))
+        .child(count.to_string())
 }
 
 fn close_tab_at(ui: &mut ProjectFilesUi, idx: usize) {
@@ -3027,14 +3001,12 @@ fn render_files_rail(
 
     let folder_for_new_file = target_folder_for_new.clone();
     let folder_for_new_dir = target_folder_for_new;
-    let sel_for_rename = selected_path.clone();
-    let sel_for_delete = selected_path.clone();
 
     let mut rail_head = row()
         .flex_none()
         .w_full()
-        .h(px(32.))
-        .pl(px(10.))
+        .h(px(32. * t.ui_scale()))
+        .pl(px(12.))
         .pr(px(6.))
         .gap(px(2.))
         .border_b_1()
@@ -3101,50 +3073,11 @@ fn render_files_rail(
                         cx.notify();
                     }),
                 ),
-            )
-            .child(
-                icon_tool_btn(
-                    "rail-rename",
-                    "PencilEdit02Icon",
-                    false,
-                    sel_for_rename.is_none(),
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let Some(ref target) = sel_for_rename else {
-                        return;
-                    };
-                    let current_base = file_name(target).to_string();
-                    let ui = &mut this.panes.files.per_project[proj_idx];
-                    ui.tree_edit = Some(TreeEditKind::Rename {
-                        path: target.clone(),
-                    });
-                    if let Some(ref inp) = ui.draft_input {
-                        inp.update(cx, |s, cx| {
-                            s.set_value(current_base, window, cx);
-                            s.focus(window, cx);
-                        });
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                icon_tool_btn(
-                    "rail-delete",
-                    "Delete02Icon",
-                    false,
-                    sel_for_delete.is_none(),
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let Some(ref target) = sel_for_delete else {
-                        return;
-                    };
-                    delete_synthetic_entry(this, proj_idx, target, window, cx);
-                })),
             );
     }
 
+    let weak = cx.entity().downgrade();
+    let menu_selection = selected_path.clone();
     rail_head = rail_head
         .child(
             icon_tool_btn("rail-collapse-all", "MinusSignSquareIcon", false, false, t).on_click(
@@ -3156,45 +3089,94 @@ fn render_files_rail(
                 }),
             ),
         )
-        .child(
-            icon_tool_btn("rail-toggle-ignored", "ViewIcon", show_ignored, false, t).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    let ui = &mut this.panes.files.per_project[proj_idx];
-                    ui.show_ignored = !ui.show_ignored;
-                    cx.notify();
-                }),
-            ),
-        )
-        .when(!wide, |d| {
-            d.child(
-                icon_tool_btn("rail-close-narrow", "Cancel01Icon", false, false, t).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.panes.files.per_project[proj_idx].rail_open = false;
-                        cx.notify();
-                    }),
+        .child(rail::more(t, move |menu, _, _| {
+            let ignored = weak.clone();
+            let find = weak.clone();
+            menu.item(
+                rail::item(t, "Search01Icon", t.tr("Find file", "查找文件")).on_click(
+                    move |_, window, cx| {
+                        _ = find.update(cx, |this, cx| this.focus_file_search(window, cx));
+                    },
                 ),
             )
-        });
+            .when(!is_local, |menu| {
+                let rename = weak.clone();
+                let delete = weak.clone();
+                let for_rename = menu_selection.clone();
+                let for_delete = menu_selection.clone();
+                menu.item(
+                    rail::item(t, "PencilEdit02Icon", t.tr("Rename", "重命名"))
+                        .disabled(for_rename.is_none())
+                        .on_click(move |_, window, cx| {
+                            if let Some(target) = &for_rename {
+                                _ = rename.update(cx, |this, cx| {
+                                    let ui = &mut this.panes.files.per_project[proj_idx];
+                                    ui.tree_edit = Some(TreeEditKind::Rename {
+                                        path: target.clone(),
+                                    });
+                                    if let Some(inp) = &ui.draft_input {
+                                        inp.update(cx, |s, cx| {
+                                            s.set_value(file_name(target).to_owned(), window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    rail::item(t, "Delete02Icon", t.tr("Delete", "删除"))
+                        .danger()
+                        .disabled(for_delete.is_none())
+                        .on_click(move |_, window, cx| {
+                            if let Some(target) = &for_delete {
+                                _ = delete.update(cx, |this, cx| {
+                                    delete_synthetic_entry(this, proj_idx, target, window, cx);
+                                });
+                            }
+                        }),
+                )
+            })
+            .separator()
+            .item(
+                rail::item(
+                    t,
+                    "ViewIcon",
+                    t.tr("Show ignored files", "显示被忽略的文件"),
+                )
+                .checked(show_ignored)
+                .on_click(move |_, _, cx| {
+                    _ = ignored.update(cx, |this, cx| {
+                        let ui = &mut this.panes.files.per_project[proj_idx];
+                        ui.show_ignored = !ui.show_ignored;
+                        cx.notify();
+                    });
+                }),
+            )
+        }));
 
     let search_section = col()
         .flex_none()
         .w_full()
-        .p(px(7.))
+        .py(px(6.))
+        .pl(px(10.))
+        .pr(px(8.))
         .gap(px(6.))
         .border_b_1()
         .border_color(t.c("border-subtle"))
         .child(
             row()
                 .w_full()
-                .h(px(28.))
-                .pl(px(7.))
-                .pr(px(3.))
-                .gap(px(5.))
+                .h(px(28. * t.ui_scale()))
+                .pl(px(8.))
+                .pr(px(4.))
+                .gap(px(if rail_w < 220. { 3. } else { 6. }))
                 .rounded(px(7.))
                 .bg(t.c("bg-surface"))
                 .border_1()
                 .border_color(t.c("border-default"))
-                .child(icon("Search01Icon", 13., t.c("text-tertiary")))
+                .child(icon("Search01Icon", 14., t.c("text-disabled")))
                 .when_some(search_input.clone(), |d, inp| {
                     d.child(
                         div().flex_1().min_w(px(0.)).child(
@@ -3208,7 +3190,7 @@ fn render_files_rail(
                         ),
                     )
                 })
-                .when(!query.is_empty(), |d| {
+                .when(!query.is_empty() && rail_w >= 220., |d| {
                     let inp_clear = search_input.clone();
                     d.child(
                         div()
@@ -3538,7 +3520,7 @@ fn render_local_file_tree(
     }
 
     for (idx, item) in rows.into_iter().enumerate() {
-        let indent = 6.0 + (item.depth as f32) * 14.0;
+        let indent = 8.0 + (item.depth as f32) * 14.0;
         let row_id: SharedString = format!("local-tree-{proj_idx}-{idx}").into();
 
         match item.kind {
@@ -3635,19 +3617,27 @@ fn render_local_file_tree(
                                     t,
                                 )),
                         )
-                        .child(icon(
-                            if is_open_folder {
-                                "FolderOpenIcon"
-                            } else {
-                                "FolderMark"
-                            },
-                            14.,
-                            if item.ignored {
-                                t.c("text-disabled")
-                            } else {
-                                t.c("project-folder-body")
-                            },
-                        ))
+                        .child(
+                            icon(
+                                if is_open_folder {
+                                    "FolderOpenIcon"
+                                } else {
+                                    "FolderMark"
+                                },
+                                14.,
+                                if item.ignored {
+                                    t.c("text-disabled")
+                                } else {
+                                    t.c("project-folder-body")
+                                },
+                            )
+                            .for_panel_path(
+                                &item.path,
+                                true,
+                                is_open_folder,
+                                t,
+                            ),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -4215,14 +4205,21 @@ fn mode_chip(
         .id(id)
         .flex()
         .items_center()
-        .h(px(20.))
+        .h(px(20. * t.ui_scale()))
         .px(px(6.))
         .rounded(px(4.))
         .cursor_pointer()
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .aria_selected(active)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+        .text_size(px(11. * t.ui_scale()))
         .when(active, |d| {
-            d.bg(t.c("bg-surface")).text_color(t.c("text-primary"))
+            d.bg(t.c("bg-surface"))
+                .shadow_sm()
+                .text_color(t.c("text-primary"))
         })
         .when(!active, |d| {
             d.text_color(t.c("text-tertiary"))
@@ -4416,9 +4413,9 @@ fn render_file_tree(
             .id(row_id)
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(6.))
             .w_full()
-            .h(px(28.))
+            .h(px(28. * t.ui_scale()))
             .pl(px(indent))
             .pr(px(6.))
             .rounded(px(6.))
@@ -4486,7 +4483,7 @@ fn render_file_tree(
                         t.c("project-folder-body")
                     },
                 )
-                .for_path(&item.path, true, is_open_folder)
+                .for_panel_path(&item.path, true, is_open_folder, t)
             } else {
                 file_kind_icon(&item.path, t)
             })

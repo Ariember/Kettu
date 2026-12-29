@@ -293,6 +293,64 @@ fn saved_copy_and_watch_events_follow_the_attached_root() {
 }
 
 #[test]
+fn file_rail_more_menu_toggles_ignored_entries() {
+    let (mut h, _requests) = files(true, false, 1380., 860.);
+    for shown in [true, false] {
+        h.window.simulate_click(
+            bounds("files-rail-more").unwrap().center(),
+            MouseButton::Left,
+        );
+        h.draw();
+        h.window.simulate_click(
+            bounds("files-rail-menu-ViewIcon").unwrap().center(),
+            MouseButton::Left,
+        );
+        h.draw();
+        h.read(|app, _| {
+            let ws = &app.live_files.projects[&app.file_project_index().unwrap()];
+            let visible = ws.visible.as_ref().unwrap();
+            assert_eq!(visible.show_ignored, shown);
+            assert_eq!(visible.rows.iter().any(|row| row.entry.ignored), shown);
+        });
+    }
+}
+
+#[test]
+fn file_rail_resizes_and_keeps_its_width_when_reopened() {
+    for (zh, dark, width, height) in CASES {
+        let (mut h, _requests) = files(zh, dark, width, height);
+        let grip = || bounds("files-rail-resizer").unwrap().center();
+        let start = grip();
+        let toggle = bounds("files-toggle-rail").unwrap().center();
+        assert!(bounds("files-rail-more").is_ok());
+        h.window.simulate_mouse_down(start, MouseButton::Left);
+        for delta in [8., 32.] {
+            h.window.simulate_event(gpui::MouseMoveEvent {
+                position: gpui::point(start.x + px(delta), start.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            });
+            h.draw();
+        }
+        let resized = grip();
+        assert!((resized.x - start.x - px(32.)).abs() <= px(1.));
+        h.window.simulate_mouse_up(resized, MouseButton::Left);
+        h.draw();
+        h.window.simulate_click(toggle, MouseButton::Left);
+        h.draw();
+        assert!(bounds("files-rail-resizer").is_err());
+        h.window.simulate_click(toggle, MouseButton::Left);
+        h.draw();
+        assert_eq!(grip(), resized);
+        h.window.simulate_click(grip(), MouseButton::Left);
+        key(&mut h, "left");
+        assert_eq!(grip().x, resized.x - px(16.));
+        key(&mut h, "home");
+        assert_eq!(grip(), start);
+    }
+}
+
+#[test]
 fn tree_selection_extends_from_anchor_across_virtual_rows_without_opening_them() {
     for (zh, dark, width, height) in CASES {
         let (mut h, _requests) = files(zh, dark, width, height);
@@ -406,5 +464,86 @@ fn newly_selected_tab_scrolls_into_view_and_reveals_close_on_hover() {
         h.window.simulate_click(target.center(), MouseButton::Left);
         h.draw();
         h.read(|app, _| assert_eq!(app.file_tab_state(), (count - 1, Some("doc-10.txt"))));
+    }
+}
+
+fn open_encoding_menu(h: &mut Harness) {
+    let more = bounds("live-stage-more").unwrap().center();
+    h.window.simulate_click(more, MouseButton::Left);
+    h.draw();
+    let encoding = bounds("live-more-encoding-toggle").unwrap().center();
+    h.window.simulate_mouse_move(encoding);
+    h.draw();
+    assert!(bounds("live-enc-auto").is_ok());
+}
+
+#[test]
+fn escape_dismisses_file_menus_before_restoring_the_maximized_panel() {
+    let (mut h, requests) = files(true, false, 1380., 860.);
+    load_text(&mut h, &requests, "doc-00.txt");
+    h.update(|app, _, cx| {
+        app.layout.maximized = true;
+        cx.notify();
+    });
+    h.draw();
+    open_encoding_menu(&mut h);
+    key(&mut h, "escape");
+    assert!(bounds("live-enc-auto").is_err());
+    assert!(bounds("live-more-copy-abs").is_ok());
+    key(&mut h, "escape");
+    assert!(bounds("live-more-copy-abs").is_err());
+    assert!(h.read(|app, _| app.layout.maximized));
+    key(&mut h, "escape");
+    assert!(!h.read(|app, _| app.layout.maximized));
+}
+
+#[test]
+fn closing_a_file_does_not_transfer_its_encoding_menu_to_the_next_tab() {
+    let (mut h, requests) = files(false, true, 680., 640.);
+    load_text(&mut h, &requests, "doc-00.txt");
+    h.update(|app, _, cx| assert!(app.open_live_file("doc-00.txt", true, cx)));
+    load_text(&mut h, &requests, "doc-01.txt");
+    open_encoding_menu(&mut h);
+    key(&mut h, "ctrl-w");
+    h.read(|app, _| assert_eq!(app.file_tab_state(), (1, Some("doc-00.txt"))));
+    assert!(bounds("live-enc-auto").is_err());
+    assert!(bounds("live-more-copy-abs").is_err());
+}
+
+#[test]
+fn markdown_tools_switch_modes_and_open_encoding_beside_the_document_menu() {
+    let click = |h: &mut Harness, id: &str| {
+        h.window
+            .simulate_click(bounds(id).unwrap().center(), MouseButton::Left);
+        h.draw();
+    };
+    for (zh, dark, width, height) in CASES {
+        let (mut h, requests) = files(zh, dark, width, height);
+        let path = "CONTRIBUTING.md";
+        load_text(&mut h, &requests, path);
+        assert!(h.read(|app, _| app.active_files_markdown_preview().is_some()));
+        click(&mut h, "live-source");
+        assert!(h.read(|app, _| app.active_files_markdown_preview().is_none()));
+        click(&mut h, "live-preview");
+        assert!(h.read(|app, _| app.active_files_markdown_preview().is_some()));
+        click(&mut h, "live-source");
+        let toolbar = bounds("live-stage-more").unwrap();
+        click(&mut h, "live-stage-more");
+        let copy = bounds("live-more-copy-abs").unwrap();
+        let encoding = bounds("live-more-encoding-toggle").unwrap();
+        assert!(copy.top() >= toolbar.bottom() && copy.bottom() < encoding.top());
+        h.window.simulate_mouse_move(encoding.center());
+        h.draw();
+        let automatic = bounds("live-enc-auto").unwrap();
+        assert!(automatic.right() < encoding.left() || automatic.left() > toolbar.right());
+        assert!(automatic.top() >= px(0.));
+        assert!(bounds("windows-1251").unwrap().bottom() <= px(height));
+        assert_eq!(bounds("live-stage-more").unwrap(), toolbar);
+        click(&mut h, "gb18030");
+        let (_, data) = file_request(&requests, "setEncoding");
+        assert_eq!(data["path"], path);
+        assert_eq!(data["encoding"], "gb18030");
+        assert!(bounds("live-enc-auto").is_err());
+        assert!(bounds("live-more-copy-abs").is_err());
     }
 }

@@ -1,13 +1,16 @@
+mod stage_menu;
+
 use super::*;
 use crate::files_live::{
     ChangeStatus, DiskKind, Entry, ImageSurface, ImageViewport, MediaDoc, MediaKind, Note,
-    OfficeArtifactFormat, PreviewReason, RailScope, Row, SearchRow, SearchStatus, TreeMoveDrag,
-    TruncationNotice, Visible, image_surface, is_html_path, is_large_html_preview, is_svg_path,
-    office_artifact_format, split_all_highlights, truncation_notice, visible_search_rows,
+    OfficeArtifactFormat, PreviewReason, RailScope, Row, SearchRow, SearchStatus, StageMenu,
+    TreeMoveDrag, TruncationNotice, Visible, image_surface, is_html_path, is_large_html_preview,
+    is_svg_path, office_artifact_format, split_all_highlights, truncation_notice,
+    visible_search_rows,
 };
 use gpui::{
-    ClipboardEntry, Div, ExternalPaths, KeyDownEvent, ObjectFit, Role, ScrollStrategy, Stateful,
-    uniform_list,
+    ClipboardEntry, Div, ExternalPaths, Focusable as _, KeyDownEvent, ObjectFit, Role,
+    ScrollStrategy, Stateful, uniform_list,
 };
 use gpui_component::tooltip::Tooltip;
 use std::cell::OnceCell;
@@ -142,16 +145,6 @@ fn move_to_trash_label(t: Theme) -> &'static str {
         t.tr("Move to Recycle Bin", "移到回收站")
     } else {
         t.tr("Move to Trash", "移到回收站")
-    }
-}
-
-fn move_to_trash_action_label(t: Theme) -> &'static str {
-    if cfg!(target_os = "macos") {
-        t.tr("Move to Trash…", "移到废纸篓…")
-    } else if cfg!(target_os = "windows") {
-        t.tr("Move to Recycle Bin…", "移到回收站…")
-    } else {
-        t.tr("Move to Trash…", "移到回收站…")
     }
 }
 
@@ -347,7 +340,13 @@ fn media_summary(media: &MediaDoc, t: Theme) -> (&'static str, String) {
     (title, parts.join(" · "))
 }
 
-pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
+pub(crate) fn stage(
+    this: &Workbench,
+    index: usize,
+    window: &Window,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let local_actions = supports_local_file_actions(this, index);
     let ui = &this.panes.files.per_project[index];
     let ws = &this.live_files.projects[&index];
@@ -454,16 +453,10 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     let copied = ui.copied_path.as_ref() == Some(&display_path);
     let revealing = ws.revealing();
     let copy = display_path.clone();
-    let reveal_path = path.clone();
-    let reveal_mgr_path = path.clone();
-    let open_app_path = path.clone();
-    let attach_stage_path = path.clone();
     let html_preview_path = path.clone();
     let diff_path = path.clone();
-    let history_stage_path = path.clone();
     let comment_stage_path = path.clone();
     let mention_path = rel_path_owned.clone();
-    let history_open = ws.history.open && ws.history.tab_id == *path;
     let comment_open = ws
         .reviews
         .composer
@@ -506,9 +499,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
         .map(|pct| SharedString::from(format!("{pct}%")))
         .unwrap_or_else(|| SharedString::from(t.tr("Fit", "适应")));
     let more_open = ws.stage_menu_open;
-    let encoding_open = ws.encoding_menu_open;
     let preview_menu_open = ws.preview_menu_open;
-    let current_enc = ws.operations.encodings.get(path);
     let active_session_id = this
         .sessions
         .get(this.active)
@@ -537,52 +528,125 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
 
     let header = row()
         .flex_none()
-        .h(px(34.))
+        .flex_wrap()
+        .min_h(px(32. * t.ui_scale()))
         .w_full()
-        .px(px(6.))
-        .gap(px(3.))
+        .pl(px(6.))
+        .pr(px(6.))
+        .gap(px(2.))
         .border_b_1()
         .border_color(t.c("border-subtle"))
         .child(
-            div()
-                .id("live-copy-path")
-                .role(Role::Button)
-                .aria_label(t.tr("Copy path", "复制路径"))
-                .flex()
+            row()
+                .group("stage-path")
                 .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(4.))
-                .py(px(4.))
-                .px(px(5.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .tooltip({
-                    let label = display_path.clone();
-                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    this.panes.files.per_project[index].copied_path = Some(copy.clone());
-                    this.notice(this.theme.tr("Path copied", "已复制路径"), cx);
-                    cx.notify();
-                }))
+                .min_w(px(50.))
+                .overflow_hidden()
                 .child(
-                    div()
+                    row()
+                        .id("live-copy-path")
+                        .role(Role::Button)
+                        .aria_label(t.tr("Copy path", "复制路径"))
                         .min_w_0()
-                        .truncate()
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-secondary"))
-                        .child(display_path.clone()),
+                        .gap(px(5.))
+                        .h(px(24. * t.ui_scale()))
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .text_color(t.c("text-tertiary"))
+                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                        .focus_visible(|s| s.bg(t.c("bg-hover")))
+                        .tooltip({
+                            let label =
+                                format!("{} · {}", display_path, t.tr("Copy path", "复制路径"));
+                            move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            this.panes.files.per_project[index].copied_path = Some(copy.clone());
+                            let path = copy.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1500))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(ui) = this.panes.files.per_project.get_mut(index)
+                                        && ui.copied_path.as_ref() == Some(&path)
+                                    {
+                                        ui.copied_path = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_ellipsis_start()
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5 * t.ui_scale()))
+                                .child(display_path.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .when(!copied, |d| {
+                                    d.opacity(0.).group_hover("stage-path", |s| s.opacity(1.))
+                                })
+                                .child(icon(
+                                    if copied { "Tick02Icon" } else { "Copy01Icon" },
+                                    12.,
+                                    t.c("text-tertiary"),
+                                )),
+                        ),
                 )
-                .child(icon(
-                    if copied { "Tick02Icon" } else { "Copy01Icon" },
-                    12.,
-                    t.c("text-tertiary"),
-                )),
+                .child(stage_menu::trigger(index, StageMenu::Document, ws, t, cx)),
         )
+        .when(dirty && !saving, |d| {
+            d.child(
+                tool(
+                    "live-reload",
+                    "RotateClockwiseIcon",
+                    t.tr("Discard edits and reload", "放弃修改并重新加载"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(
+                    cx.listener(move |this, _, _, cx| stage_menu::reload(this, index, &reload, cx)),
+                ),
+            )
+            .child(
+                tool(
+                    "live-save",
+                    "FloppyDiskIcon",
+                    t.tr("Save", "保存"),
+                    false,
+                    disabled,
+                    t,
+                )
+                .when(!disabled, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| save(this, index, &save_path, cx)))
+                }),
+            )
+        })
+        .when(saving, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Saving…", "正在保存…")),
+            )
+        })
+        .when(markdown || is_mermaid, |d| {
+            d.child(mode_toggle(index, preview, t, cx))
+        })
         .when_some(change_status, |d, status| {
             d.child(diff_view::live_change_badge(status, t))
         })
@@ -601,23 +665,11 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 })),
             )
         })
-        .when(valid_ref_path, |d| {
-            d.child(
-                tool(
-                    "live-stage-history",
-                    "GitCommitIcon",
-                    t.tr("File Git history", "单文件 Git 历史"),
-                    history_open,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    actions::toggle_file_history(this, index, &history_stage_path, cx);
-                })),
-            )
-        })
-        .when(text.is_some() && valid_ref_path, |d| {
-            let comment_tip = if review_count > 0 {
+        .when(text.is_some() && valid_ref_path && !preview, |d| {
+            let comment_tip = if !has_line_ref {
+                t.tr("Select text to add a note", "请先选择要批注的文本")
+                    .to_owned()
+            } else if review_count > 0 {
                 if t.zh {
                     format!("添加行批注（已有 {review_count} 条）")
                 } else {
@@ -632,48 +684,43 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     "Comment01Icon",
                     comment_tip,
                     comment_open || review_count > 0,
-                    false,
+                    !has_line_ref,
                     t,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let range_and_text = this
-                        .live_files
-                        .projects
-                        .get(&index)
-                        .and_then(|ws| ws.documents.get(&comment_stage_path))
-                        .and_then(|doc| match doc {
-                            Document::Text(t_doc) => {
-                                let source = if t_doc.dirty {
-                                    t_doc.editor.read(cx).value().to_string()
-                                } else {
-                                    t_doc.baseline.to_string()
-                                };
-                                let (start, end) = active_editor_line_range(&t_doc.editor, cx)
-                                    .unwrap_or_else(|| {
-                                        let st = t_doc.editor.read(cx);
-                                        let rope = st.text();
-                                        let offset = st.selected_range().start.min(rope.len());
-                                        let line = rope.offset_to_position(offset).line + 1;
-                                        (line, line)
-                                    });
-                                crate::files_live::extract_lines_text(&source, start, end)
-                            }
-                            _ => None,
-                        });
-                    if let Some((start, end, excerpt)) = range_and_text {
-                        review_view::open_review_composer(
-                            this,
-                            index,
-                            review_view::ReviewTarget {
-                                tab_id: comment_stage_path.clone(),
-                                lines: start..=end,
-                                text: excerpt,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                })),
+                .when(has_line_ref, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        let range_and_text = this
+                            .live_files
+                            .projects
+                            .get(&index)
+                            .and_then(|ws| ws.documents.get(&comment_stage_path))
+                            .and_then(|doc| match doc {
+                                Document::Text(t_doc) => {
+                                    let source = if t_doc.dirty {
+                                        t_doc.editor.read(cx).value().to_string()
+                                    } else {
+                                        t_doc.baseline.to_string()
+                                    };
+                                    let (start, end) = active_editor_line_range(&t_doc.editor, cx)?;
+                                    crate::files_live::extract_lines_text(&source, start, end)
+                                }
+                                _ => None,
+                            });
+                        if let Some((start, end, excerpt)) = range_and_text {
+                            review_view::open_review_composer(
+                                this,
+                                index,
+                                review_view::ReviewTarget {
+                                    tab_id: comment_stage_path.clone(),
+                                    lines: start..=end,
+                                    text: excerpt,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                }),
             )
         })
         .when(is_html && valid_ref_path, |d| {
@@ -714,77 +761,14 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
         })
         .child(
             tool(
-                "live-reveal-tree",
-                "Gps01Icon",
-                t.tr("Reveal in file tree", "在文件树中定位"),
-                false,
-                false,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                reveal_in_tree(this, index, &reveal_path, window, cx);
-            })),
-        )
-        .when(local_actions && valid_ref_path, |d| {
-            d.child(
-                tool(
-                    "live-stage-reveal-manager",
-                    "FolderOpenIcon",
-                    show_in_file_manager_label(t),
-                    false,
-                    revealing,
-                    t,
-                )
-                .when(!revealing, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        reveal_in_file_manager(this, index, reveal_mgr_path.clone(), cx);
-                    }))
-                }),
-            )
-            .child(
-                tool(
-                    "live-stage-open-default",
-                    "LinkSquare02Icon",
-                    t.tr("Open with default app", "使用默认应用打开"),
-                    false,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    actions::open_in_default_app(this, index, open_app_path.clone(), cx);
-                })),
-            )
-        })
-        .when(can_attach, |row_d| {
-            row_d.child(
-                tool(
-                    "live-stage-attach",
-                    "Attachment01Icon",
-                    t.tr("Attach to chat", "附加到聊天"),
-                    false,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    actions::attach_project_file_to_chat(
-                        this,
-                        index,
-                        attach_stage_path.clone(),
-                        cx,
-                    );
-                })),
-            )
-        })
-        .child(
-            tool(
                 "live-mention-file",
-                "AtIcon",
+                "MessageAdd01Icon",
                 ref_label,
                 false,
                 !ref_enabled,
                 t,
             )
-            .when_some(can_ref.filter(|_| valid_ref_path), |d, (owner, ws_root)| {
+            .when_some(can_ref.filter(|_| ref_enabled), |d, (owner, ws_root)| {
                 d.on_click(cx.listener(move |this, _, window, cx| {
                     let lines = if !preview {
                         this.live_files
@@ -915,150 +899,8 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 })),
             )
         })
-        .when(markdown || is_mermaid, |d| {
-            d.child(
-                tool(
-                    "live-source",
-                    if preview { "CodeIcon" } else { "ViewIcon" },
-                    if preview {
-                        t.tr("Edit", "编辑")
-                    } else {
-                        t.tr("Preview", "预览")
-                    },
-                    preview,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let ui = &mut this.panes.files.per_project[index];
-                    if let Some(tab) = ui.active_tab.and_then(|i| ui.tabs.get_mut(i)) {
-                        tab.view_mode = if preview {
-                            DocViewMode::Code
-                        } else {
-                            DocViewMode::Preview
-                        };
-                    }
-                    if preview
-                        && let Some(ws) = this.live_files.projects.get_mut(&index)
-                        && ws.markdown_find.open
-                    {
-                        ws.markdown_find.close_state();
-                    }
-                    cx.notify();
-                })),
-            )
-        })
-        .when(!preview && text.is_some(), |d| {
-            let find_path = path.clone();
-            let search_open = text.is_some_and(|doc| doc.editor.read(cx).search_session().open);
-            d.child(
-                tool(
-                    "live-editor-find",
-                    "Search01Icon",
-                    t.tr("Find in file", "在文件中查找"),
-                    search_open,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(Document::Text(text)) = this
-                        .live_files
-                        .projects
-                        .get(&index)
-                        .and_then(|ws| ws.documents.get(&find_path))
-                    {
-                        let editor = text.editor.clone();
-                        editor.update(cx, |state, cx| {
-                            if state.search_session().open {
-                                state.close_search(cx);
-                                state.focus(window, cx);
-                            } else {
-                                state.open_search(false, cx);
-                            }
-                        });
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                tool(
-                    "live-wrap",
-                    "TextWrapIcon",
-                    t.tr("Wrap lines", "自动换行"),
-                    ui.soft_wrap,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let ui = &mut this.panes.files.per_project[index];
-                    ui.soft_wrap = !ui.soft_wrap;
-                    for doc in this.live_files.projects[&index].documents.values() {
-                        if let Document::Text(text) = doc {
-                            text.editor.update(cx, |state, cx| {
-                                state.set_soft_wrap(ui.soft_wrap, window, cx)
-                            });
-                        }
-                    }
-                    cx.notify();
-                })),
-            )
-        })
-        .child(
-            tool(
-                "live-reload",
-                if dirty { "Undo02Icon" } else { "RefreshIcon" },
-                if dirty {
-                    t.tr("Discard edits and reload", "放弃修改并重新加载")
-                } else {
-                    t.tr("Reload", "重新加载")
-                },
-                false,
-                saving,
-                t,
-            )
-            .when(!saving, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| {
-                    if this.file_project_index() != Some(index) {
-                        return;
-                    }
-                    let ws = this.live_files.projects.entry(index).or_default();
-                    if ws.saving(&reload) {
-                        return;
-                    }
-                    if ws.dirty_under(&reload) {
-                        ws.confirm = Some(Confirm::Discard {
-                            path: reload.clone(),
-                            close: false,
-                        });
-                    } else {
-                        ws.forget(&reload);
-                    }
-                    cx.notify();
-                }))
-            }),
-        )
-        .when(dirty || saving, |d| {
-            d.child(
-                pane_btn(
-                    "live-save",
-                    Some("FloppyDiskIcon"),
-                    if saving {
-                        t.tr("Saving…", "正在保存…")
-                    } else {
-                        t.tr("Save", "保存")
-                    },
-                    true,
-                    disabled,
-                    t,
-                )
-                .role(Role::Button)
-                .aria_label(t.tr("Save", "保存"))
-                .when(!disabled, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        save(this, index, &save_path, cx);
-                    }))
-                }),
-            )
+        .when(local_actions && valid_ref_path, |d| {
+            d.child(stage_menu::trigger(index, StageMenu::Editors, ws, t, cx))
         })
         .when(!preview_entries.is_empty(), |d| {
             d.child(media_view::preview_choice_trigger(
@@ -1069,27 +911,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 cx,
             ))
         })
-        .child(
-            tool(
-                "live-stage-more",
-                "MoreHorizontalIcon",
-                t.tr("More actions & encoding", "更多操作与编码"),
-                more_open,
-                false,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let ws = this.live_files.projects.entry(index).or_default();
-                ws.stage_menu_open = !ws.stage_menu_open;
-                if ws.stage_menu_open {
-                    ws.preview_menu_open = false;
-                }
-                if !ws.stage_menu_open {
-                    ws.encoding_menu_open = false;
-                }
-                cx.notify();
-            })),
-        );
+        .child(stage_menu::trigger(index, StageMenu::More, ws, t, cx));
     let key_path = path.clone();
     let drop_folder = parent_folder(path).to_owned();
     let mut stage = col()
@@ -1134,15 +956,17 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
         ));
     }
     if more_open {
-        stage = stage.child(diff_view::stage_more_panel(
-            index,
-            path.clone(),
-            project_root.clone(),
-            local_actions && valid_ref_path,
-            dirty || saving || changing_encoding,
-            current_enc,
-            encoding_open,
-            false,
+        stage = stage.child(stage_menu::overlay(
+            this,
+            stage_menu::Target {
+                index,
+                path,
+                valid_path: valid_ref_path,
+                local: local_actions && valid_ref_path,
+                can_attach,
+                editing: !preview && text.is_some(),
+            },
+            window,
             t,
             cx,
         ));
@@ -1911,7 +1735,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 let gutter = GutterStyle::default()
                     .with_gap(px(10.))
                     .with_line_number_font_family(this.settings.code_family())
-                    .with_line_number_font_size(px(this.settings.code_px() - 1.))
+                    .with_line_number_font_size(px(this.settings.code_px()))
                     .with_line_number_color(crate::settings::themes::syntax_color(
                         t,
                         "gutter",
@@ -1922,7 +1746,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .bg(t.c("bg-code-block"))
+                    .bg(t.c("bg-surface"))
                     .when_some(ui.editor_focus.clone(), |d, handle| d.track_focus(&handle))
                     .child(
                         Editor::new(&text.editor)
@@ -1946,10 +1770,6 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     )
                     .into_any_element()
             };
-            let enc_label = current_enc
-                .and_then(|e| e.used)
-                .map(|enc| enc.display_name())
-                .unwrap_or("UTF-8");
             let status = if text.redacted {
                 t.tr("Masked · Read-only", "已脱敏 · 只读")
             } else if text.version.is_none() {
@@ -1959,29 +1779,93 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             } else if dirty {
                 t.tr("Unsaved changes", "有未保存的更改")
             } else {
-                enc_label
+                ""
             };
-            stage.child(body).child(
-                row()
-                    .flex_none()
-                    .h(px(24.))
-                    .w_full()
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .text_size(px(11.))
-                    .text_color(t.c("text-tertiary"))
-                    .child(div().min_w_0().flex_1().truncate().child(format!(
-                        "{} · {}",
-                        infer_language(&rel_path_owned),
-                        format_bytes(text.size)
-                    )))
-                    .child(status),
-            )
+            stage.child(body).when(!status.is_empty(), |d| {
+                d.child(
+                    row()
+                        .flex_none()
+                        .h(px(24.))
+                        .w_full()
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .text_size(px(11.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(div().min_w_0().flex_1().truncate().child(format!(
+                            "{} · {}",
+                            infer_language(&rel_path_owned),
+                            format_bytes(text.size)
+                        )))
+                        .child(status),
+                )
+            })
         }
     };
     stage.when_some(dock, |d, dock| d.child(dock))
+}
+
+fn mode_toggle(index: usize, preview: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let mut tray = row()
+        .flex_none()
+        .p(px(1.))
+        .rounded(px(8.))
+        .bg(t.c("segment-track"))
+        .border_1()
+        .border_color(t.c("segment-track-border"));
+    for (id, label, show) in [
+        ("live-preview", t.tr("Preview", "预览"), true),
+        ("live-source", t.tr("Edit", "编辑"), false),
+    ] {
+        let active = preview == show;
+        tray = tray.child(
+            crate::ui::test_target(row(), id)
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_selected(active)
+                .h(px(24. * t.ui_scale()))
+                .px(px(9. * t.ui_scale()))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .text_size(px(t.ui))
+                .when(active, |d| {
+                    d.bg(t.c("segment-thumb"))
+                        .text_color(t.c("segment-text-active"))
+                        .shadow_sm()
+                })
+                .when(!active, |d| {
+                    d.text_color(t.c("segment-text"))
+                        .hover(|s| s.text_color(t.c("segment-text-hover")))
+                })
+                .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let ui = &mut this.panes.files.per_project[index];
+                    let Some(tab) = ui.active_tab.and_then(|i| ui.tabs.get_mut(i)) else {
+                        return;
+                    };
+                    tab.view_mode = if show {
+                        DocViewMode::Preview
+                    } else {
+                        DocViewMode::Code
+                    };
+                    if !show && let Some(ws) = this.live_files.projects.get_mut(&index) {
+                        if ws.markdown_find.open {
+                            ws.markdown_find.close_state();
+                        }
+                        if let Some(Document::Text(text)) = ws.documents.get(&tab.path) {
+                            text.editor.update(cx, |state, cx| state.focus(window, cx));
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(div().child(label)),
+        );
+    }
+    tray
 }
 
 fn discard(index: usize, path: String, close: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
@@ -2168,8 +2052,6 @@ enum Tool {
     Copy,
     Cut,
     Paste,
-    CopyPath,
-    Rename,
     Delete,
     Refresh,
     Collapse,
@@ -2315,12 +2197,6 @@ fn activate(
             actions::paste_batch_clipboard(this, index, parent, cx);
             return;
         }
-        Tool::CopyPath if has_targets => {
-            let text = selection_paths.join("\n");
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            this.notice(this.theme.tr("Relative path copied", "已复制相对路径"), cx);
-            return;
-        }
         Tool::Delete if has_targets => {
             actions::prompt_direct_delete(this, index, selection_paths, cx);
             return;
@@ -2335,13 +2211,7 @@ fn activate(
                 cx,
             );
         }
-        Tool::Rename => {
-            if valid_entry {
-                start_rename(this, index, selected, window, cx);
-            }
-            return;
-        }
-        Tool::Duplicate | Tool::Copy | Tool::Cut | Tool::CopyPath | Tool::Delete => {}
+        Tool::Duplicate | Tool::Copy | Tool::Cut | Tool::Delete => {}
     }
     cx.notify();
 }
@@ -2846,11 +2716,10 @@ pub(crate) fn rail(
     this: &mut Workbench,
     index: usize,
     width: f32,
-    wide: bool,
+    window: &Window,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let can_ref = can_reference_in_chat(this, index);
     let local_actions = supports_local_file_actions(this, index);
     let ui = &this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
@@ -2866,7 +2735,6 @@ pub(crate) fn rail(
     let rail_scope = ws.rail_scope;
     let changed_count = ws.changes.files.len();
     let busy = ws.busy_any();
-    let revealing = ws.revealing();
     let upload_progress = ws.upload.progress_label(t.zh);
     let upload_ask = ws.upload.asking().cloned();
     let direct_delete = ws.operations.direct_delete.clone();
@@ -2885,9 +2753,10 @@ pub(crate) fn rail(
     let mut header = row()
         .flex_none()
         .w_full()
-        .h(px(32.))
-        .px(px(5.))
-        .gap(px(1.))
+        .h(px(32. * t.ui_scale()))
+        .pl(px(8.))
+        .pr(px(6.))
+        .gap(px(2.))
         .border_b_1()
         .border_color(t.c("border-subtle"))
         .drag_over::<TreeMoveDrag>(move |s, drag, _, _| {
@@ -2916,88 +2785,102 @@ pub(crate) fn rail(
                 .flex_1()
                 .pl(px(4.))
                 .truncate()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(12.5 * t.ui_scale()))
                 .text_color(t.c("text-primary"))
                 .child(t.tr("Files", "文件")),
         );
-    for (action, id, glyph, label, disabled) in [
+    for (action, id, glyph, label) in [
         (
             Tool::File,
             "live-new-file",
             "FileAddIcon",
             t.tr("New file", "新建文件"),
-            false,
         ),
         (
             Tool::Folder,
             "live-new-folder",
             "FolderAddIcon",
             t.tr("New folder", "新建文件夹"),
-            false,
-        ),
-        (
-            Tool::Import,
-            "live-import-files",
-            "FileUploadIcon",
-            t.tr("Import files", "导入文件"),
-            false,
-        ),
-        (
-            Tool::Refresh,
-            "live-refresh",
-            "RefreshIcon",
-            t.tr("Refresh", "刷新"),
-            false,
         ),
         (
             Tool::Collapse,
             "live-collapse",
             "MinusSignSquareIcon",
             t.tr("Collapse all", "全部折叠"),
-            false,
-        ),
-        (
-            Tool::Ignored,
-            "live-ignored",
-            "ViewIcon",
-            t.tr("Show ignored files", "显示被忽略的文件"),
-            false,
         ),
     ] {
-        let disabled = disabled || busy;
         header = header.child(
-            tool(
-                id,
-                glyph,
-                label,
-                matches!(action, Tool::Ignored) && ui.show_ignored,
-                disabled,
-                t,
-            )
-            .when(!disabled, |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| {
-                    activate(this, index, action, window, cx);
-                }))
-            }),
+            tool(id, glyph, label, false, busy, t)
+                .size(px(24. * t.ui_scale()))
+                .when(!busy, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        activate(this, index, action, window, cx);
+                    }))
+                }),
         );
     }
-    if !wide {
-        header = header.child(
-            tool(
-                "live-rail-close",
-                "Cancel01Icon",
-                t.tr("Close file list", "收起文件列表"),
-                false,
-                false,
-                t,
+    let weak = cx.entity().downgrade();
+    let show_ignored = ui.show_ignored;
+    header = header.child(rail::more(t, move |menu, _, _| {
+        let on_action = |action| {
+            let weak = weak.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                _ = weak.update(cx, |this, cx| activate(this, index, action, window, cx));
+            }
+        };
+        let find = weak.clone();
+        let editor = weak.clone();
+        menu.item(
+            rail::item(t, "Search01Icon", t.tr("Find file", "查找文件")).on_click(
+                move |_, window, cx| {
+                    _ = find.update(cx, |this, cx| this.focus_file_search(window, cx));
+                },
+            ),
+        )
+        .when(local_actions, |menu| {
+            menu.item(
+                rail::item(t, "CodeIcon", t.tr("Open in editor", "在编辑器中打开")).on_click(
+                    move |_, _, cx| {
+                        _ = editor.update(cx, |this, cx| {
+                            if let Some(id) = this.live_files.editors.last.clone() {
+                                actions::open_in_editor(this, index, id, String::new(), cx);
+                            } else {
+                                actions::choose_editor_app(this, index, String::new(), cx);
+                            }
+                        });
+                    },
+                ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.panes.files.per_project[index].rail_open = false;
-                cx.notify();
-            })),
-        );
-    }
+        })
+        .item(
+            rail::item(t, "FileUploadIcon", t.tr("Import files…", "导入文件…"))
+                .disabled(busy)
+                .on_click(on_action(Tool::Import)),
+        )
+        .when(valid_selection && multi_count <= 1, |menu| {
+            menu.item(
+                rail::item(t, "Copy01Icon", t.tr("Duplicate", "创建副本"))
+                    .disabled(busy)
+                    .on_click(on_action(Tool::Duplicate)),
+            )
+        })
+        .item(
+            rail::item(t, "RefreshIcon", t.tr("Refresh", "刷新"))
+                .disabled(busy)
+                .on_click(on_action(Tool::Refresh)),
+        )
+        .separator()
+        .item(
+            rail::item(
+                t,
+                "ViewIcon",
+                t.tr("Show ignored files", "显示被忽略的文件"),
+            )
+            .checked(show_ignored)
+            .disabled(busy)
+            .on_click(on_action(Tool::Ignored)),
+        )
+    }));
 
     let mut rail = col()
         .w(px(width))
@@ -3098,8 +2981,11 @@ pub(crate) fn rail(
             row()
                 .w_full()
                 .flex_none()
-                .p(px(6.))
-                .gap(px(4.))
+                .py(px(6.))
+                .pl(px(10.))
+                .pr(px(8.))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
                 .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     handle_search_keydown(this, index, &key_input, event, window, cx);
                 }))
@@ -3107,42 +2993,49 @@ pub(crate) fn rail(
                     row()
                         .min_w_0()
                         .flex_1()
-                        .h(px(28.))
-                        .pl(px(6.))
-                        .pr(px(3.))
-                        .gap(px(4.))
+                        .h(px(24. * t.ui_scale()))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .gap(px(if width < 220. { 3. } else { 6. }))
                         .rounded(px(7.))
                         .border_1()
-                        .border_color(t.c("border-default"))
+                        .border_color(t.c(if input.read(cx).focus_handle(cx).is_focused(window) {
+                            "focus"
+                        } else {
+                            "border-default"
+                        }))
                         .bg(t.c("bg-surface"))
-                        .child(icon("Search01Icon", 13., t.c("text-tertiary")))
+                        .child(icon("Search01Icon", 14., t.c("text-disabled")))
                         .child(
-                            div().flex_1().min_w_0().child(
+                            div().flex_1().min_w_0().overflow_hidden().child(
                                 Input::new(input)
                                     .with_size(Size::XSmall)
                                     .appearance(false)
                                     .bordered(false)
                                     .focus_bordered(false)
-                                    .text_size(px(12.))
+                                    .text_size(px(12.5 * t.ui_scale()))
                                     .text_color(t.c("text-primary")),
                             ),
                         )
-                        .when_some(count_badge, |d, (label, empty_hit)| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(3.))
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(10.5))
-                                    .text_color(t.c(if empty_hit {
-                                        "danger"
-                                    } else {
-                                        "text-tertiary"
-                                    }))
-                                    .child(label),
-                            )
-                        })
-                        .when(!raw_query.is_empty(), |d| {
+                        .when_some(
+                            count_badge.filter(|_| width >= 268.),
+                            |d, (label, empty_hit)| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(3.))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .text_color(t.c(if empty_hit {
+                                            "danger"
+                                        } else {
+                                            "text-tertiary"
+                                        }))
+                                        .child(label),
+                                )
+                            },
+                        )
+                        .when(!raw_query.is_empty() && width >= 220., |d| {
                             d.child(
                                 icon_tool_btn("live-clear", "Cancel01Icon", false, false, t)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3171,10 +3064,7 @@ pub(crate) fn rail(
                                     cx.listener(move |this, _, window, cx| {
                                         this.panes.files.per_project[index].search_mode =
                                             SearchMode::File;
-                                        let pl = this.theme.tr(
-                                            "Filter files, or ? for content…",
-                                            "筛选文件名，或输入 ? 搜内容…",
-                                        );
+                                        let pl = this.theme.tr("Filter files…", "筛选文件名…");
                                         file_input.update(cx, |s, cx| {
                                             s.set_placeholder(pl, window, cx);
                                             s.focus(window, cx);
@@ -3205,7 +3095,10 @@ pub(crate) fn rail(
     }
 
     // Rail scope toggle (All files vs Changed files), matching upstream files-panel RailScope.
-    if search_mode == SearchMode::File && (changed_count > 0 || rail_scope == RailScope::Changed) {
+    if search_mode == SearchMode::File
+        && query.is_empty()
+        && (changed_count > 0 || rail_scope == RailScope::Changed)
+    {
         let changed_label = if t.zh {
             format!("已更改 ({changed_count})")
         } else {
@@ -3291,11 +3184,10 @@ pub(crate) fn rail(
         );
     }
 
-    // Contextual selection and file-clipboard bar keeps narrow drawers clean while
-    // exposing multi-select, local reveal, duplicate, copy/cut/paste, path copy, rename and delete.
+    // Single-file commands live in the row context menu.
     if search_mode == SearchMode::File
         && rail_scope == RailScope::All
-        && (valid_selection || multi_count > 0 || batch_clipboard.is_some() || clipboard.is_some())
+        && (multi_count > 1 || batch_clipboard.is_some() || clipboard.is_some())
     {
         let mut bar = col()
             .flex_none()
@@ -3392,230 +3284,6 @@ pub(crate) fn rail(
                                 .clear();
                             cx.notify();
                         })),
-                    ),
-            );
-        } else if valid_selection && let Some(sel) = selected_path.as_deref() {
-            let is_folder = selected == Some(Kind::Folder);
-            let has_ref = can_ref.is_some();
-            let sel_tip = sel.to_owned();
-            let sel_reveal = sel.to_owned();
-            let delete_label = move_to_trash_action_label(t);
-            bar = bar.child(
-                col()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(6.))
-                    .py(px(4.))
-                    .gap(px(4.))
-                    .rounded(px(6.))
-                    .bg(t.c("bg-subtle"))
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .child(if is_folder {
-                                icon("Folder01Icon", 13., t.c("text-secondary"))
-                                    .for_path(sel, true, false)
-                            } else {
-                                file_kind_icon(sel, t)
-                            })
-                            .child(
-                                div()
-                                    .id("live-selection-name")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.))
-                                    .text_color(t.c("text-secondary"))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(sel_tip.clone()).build(window, cx)
-                                    })
-                                    .child(file_name(sel).to_owned()),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .flex_wrap()
-                            .gap(px(2.))
-                            .when(local_actions, |d| {
-                                d.child(
-                                    tool(
-                                        "live-reveal-manager",
-                                        "FolderOpenIcon",
-                                        show_in_file_manager_label(t),
-                                        false,
-                                        revealing,
-                                        t,
-                                    )
-                                    .when(!revealing, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            reveal_in_file_manager(
-                                                this,
-                                                index,
-                                                sel_reveal.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                    }),
-                                )
-                            })
-                            .child(
-                                tool(
-                                    "live-duplicate",
-                                    "Copy01Icon",
-                                    t.tr("Duplicate", "创建副本"),
-                                    false,
-                                    busy,
-                                    t,
-                                )
-                                .when(!busy, |d| {
-                                    d.on_click(cx.listener(move |this, _, window, cx| {
-                                        activate(this, index, Tool::Duplicate, window, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                tool(
-                                    "live-cut",
-                                    "Scissor01Icon",
-                                    t.tr("Cut", "剪切"),
-                                    clipboard.as_ref().is_some_and(|c| c.cut && c.path == sel),
-                                    busy,
-                                    t,
-                                )
-                                .when(!busy, |d| {
-                                    d.on_click(cx.listener(move |this, _, window, cx| {
-                                        activate(this, index, Tool::Cut, window, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                tool(
-                                    "live-copy-item",
-                                    "FilePasteIcon",
-                                    t.tr("Copy for paste", "复制待粘贴"),
-                                    clipboard.as_ref().is_some_and(|c| !c.cut && c.path == sel),
-                                    busy,
-                                    t,
-                                )
-                                .when(!busy, |d| {
-                                    d.on_click(cx.listener(move |this, _, window, cx| {
-                                        activate(this, index, Tool::Copy, window, cx);
-                                    }))
-                                }),
-                            )
-                            .child({
-                                let sel_path = sel.to_owned();
-                                let label = if is_folder {
-                                    t.tr("Reference folder in chat", "引用文件夹到聊天")
-                                } else {
-                                    t.tr("Reference file in chat", "引用文件到聊天")
-                                };
-                                tool("live-mention-item", "AtIcon", label, false, !has_ref, t)
-                                    .when_some(can_ref, |d, (owner, ws_root)| {
-                                        d.on_click(cx.listener(move |this, _, window, cx| {
-                                            reference_in_chat(
-                                                this,
-                                                index,
-                                                crate::composer::mentions::FileMentionRequest {
-                                                    session: owner,
-                                                    workspace: &ws_root,
-                                                    path: &sel_path,
-                                                    folder: is_folder,
-                                                    lines: None,
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                            })
-                            .when(has_ref, |d| {
-                                let sel_attach = sel.to_owned();
-                                d.child(
-                                    tool(
-                                        "live-attach-item",
-                                        "Attachment01Icon",
-                                        t.tr("Attach to chat", "附加到聊天"),
-                                        false,
-                                        busy,
-                                        t,
-                                    )
-                                    .when(!busy, |b| {
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            actions::attach_project_file_to_chat(
-                                                this,
-                                                index,
-                                                sel_attach.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                    }),
-                                )
-                            })
-                            .child({
-                                let term_dir = if is_folder {
-                                    sel.to_owned()
-                                } else {
-                                    parent_folder(sel).to_owned()
-                                };
-                                tool(
-                                    "live-open-terminal-here",
-                                    "ComputerTerminal01Icon",
-                                    t.tr("Open terminal here", "在此打开终端"),
-                                    false,
-                                    false,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        actions::open_terminal_in_folder(
-                                            this, index, &term_dir, window, cx,
-                                        );
-                                    },
-                                ))
-                            })
-                            .child(
-                                tool(
-                                    "live-copy-rel",
-                                    "Link01Icon",
-                                    t.tr("Copy relative path", "复制相对路径"),
-                                    false,
-                                    false,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        activate(this, index, Tool::CopyPath, window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                tool(
-                                    "live-rename",
-                                    "PencilEdit02Icon",
-                                    t.tr("Rename", "重命名"),
-                                    false,
-                                    busy,
-                                    t,
-                                )
-                                .when(!busy, |d| {
-                                    d.on_click(cx.listener(move |this, _, window, cx| {
-                                        activate(this, index, Tool::Rename, window, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                tool("live-delete", "Delete02Icon", delete_label, false, busy, t)
-                                    .when(!busy, |d| {
-                                        d.on_click(cx.listener(move |this, _, window, cx| {
-                                            activate(this, index, Tool::Delete, window, cx);
-                                        }))
-                                    }),
-                            ),
                     ),
             );
         }
@@ -3822,7 +3490,7 @@ pub(crate) fn rail(
     if search_mode == SearchMode::Content {
         return rail.child(render_search_results(ws, index, &raw_query, t, cx));
     }
-    if rail_scope == RailScope::Changed {
+    if rail_scope == RailScope::Changed && query.is_empty() {
         return rail.child(render_changed_files_list(ws, index, &query, t, cx));
     }
     if ws.multi_root.is_multi() {
@@ -3979,6 +3647,7 @@ pub(crate) fn rail(
     let focus = ui.tree_focus.clone();
     let filtered = !query.is_empty();
     let filter_cursor = ws.filter_cursor;
+    let reviews = review_counts(ws);
     let list_id = ("live-file-list", index);
     let list = uniform_list(list_id, rows.len(), move |range, window, cx| {
         let workspace = workbench.read(cx).live_files.projects.get(&index);
@@ -4028,13 +3697,15 @@ pub(crate) fn rail(
                     .h(px(tree_input::ROW_HEIGHT * t.ui_scale()))
                     .flex()
                     .items_center()
-                    .pl(px(8. + (item.depth.min(8) as f32) * 13.))
+                    .pl(px(8. + (item.depth.min(8) as f32) * 14.))
                     .pr(px(6.))
                     .gap(px(6.))
                     .rounded(px(7.))
                     .text_size(px(12.5 * t.ui_scale()))
                     .text_color(t.c(if entry.ignored {
                         "text-disabled"
+                    } else if node == Kind::Folder {
+                        "text-tertiary"
                     } else {
                         "text-primary"
                     }))
@@ -4161,8 +3832,8 @@ pub(crate) fn rail(
                         .child(crate::ui::chevron(
                             SharedString::from(format!("live-folder-chev:{path}")),
                             item.expanded,
-                            12.,
-                            t.c("text-tertiary"),
+                            10.,
+                            t.c("text-disabled"),
                             t,
                         ))
                         .child(
@@ -4172,19 +3843,28 @@ pub(crate) fn rail(
                                 } else {
                                     "Folder01Icon"
                                 },
-                                14.,
+                                16.,
                                 t.c("text-secondary"),
                             )
-                            .for_path(&path, true, item.expanded),
+                            .for_panel_path(
+                                &path,
+                                true,
+                                item.expanded,
+                                t,
+                            ),
                         )
                     })
                     .when(node == Kind::File, |d| {
-                        d.child(div().w(px(12.))).child(file_kind_icon(&path, t))
+                        d.child(div().flex_none().w(px(10.)))
+                            .child(file_kind_icon(&path, t).size(px(16.)))
                     })
                     .when(node == Kind::External, |d| {
                         d.child(icon("Link01Icon", 13., t.c("text-disabled")))
                     })
                     .child(div().min_w_0().flex_1().truncate().child(label))
+                    .when_some(reviews.get(path.as_ref()), |d, &count| {
+                        d.child(review_badge(count, t))
+                    })
                     .when_some(change_status, |d, status| {
                         d.child(diff_view::live_change_badge(status, t))
                     })
@@ -4226,9 +3906,17 @@ pub(crate) fn rail(
             .flex_1()
             .min_h_0()
             .w_full()
-            .px(px(4.))
+            .pr(px(8.))
             .child(list),
     )
+}
+
+fn review_counts(ws: &Workspace) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for review in &ws.reviews.items {
+        *counts.entry(review.tab_id()).or_default() += 1;
+    }
+    counts
 }
 
 fn tree_change_status(
@@ -4331,6 +4019,7 @@ fn render_multi_root_tree(
         ));
     }
     let rows_rc: Rc<[MultiRootRow]> = items.into();
+    let reviews = review_counts(ws);
     let workbench = cx.entity();
     let primary_owned = SharedString::new(primary_root);
     let selected = ui.selected_path.clone();
@@ -4388,19 +4077,27 @@ fn render_multi_root_tree(
                                 t.c("text-tertiary"),
                                 t,
                             ))
-                            .child(icon(
-                                if is_expanded {
-                                    "FolderOpenIcon"
-                                } else {
-                                    "Folder01Icon"
-                                },
-                                14.,
-                                t.c(if is_primary {
-                                    "control-on"
-                                } else {
-                                    "text-secondary"
-                                }),
-                            ))
+                            .child(
+                                icon(
+                                    if is_expanded {
+                                        "FolderOpenIcon"
+                                    } else {
+                                        "Folder01Icon"
+                                    },
+                                    14.,
+                                    t.c(if is_primary {
+                                        "control-on"
+                                    } else {
+                                        "text-secondary"
+                                    }),
+                                )
+                                .for_panel_path(
+                                    &root.path,
+                                    true,
+                                    is_expanded,
+                                    t,
+                                ),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -4509,13 +4206,15 @@ fn render_multi_root_tree(
                             .role(Role::Button)
                             .aria_label(tab_id.clone())
                             .w_full()
-                            .h(px(27.))
-                            .pl(px(5. + ((*depth).min(8) as f32) * 13.))
-                            .pr(px(5.))
-                            .gap(px(4.))
-                            .rounded(px(6.))
-                            .text_size(px(12.))
+                            .h(px(tree_input::ROW_HEIGHT * t.ui_scale()))
+                            .pl(px(8. + ((*depth).min(8) as f32) * 14.))
+                            .pr(px(6.))
+                            .gap(px(6.))
+                            .rounded(px(7.))
+                            .text_size(px(12.5 * t.ui_scale()))
                             .text_color(t.c(if entry.ignored {
+                                "text-disabled"
+                            } else if node == Kind::Folder {
                                 "text-tertiary"
                             } else {
                                 "text-primary"
@@ -4567,8 +4266,8 @@ fn render_multi_root_tree(
                                 d.child(crate::ui::chevron(
                                     SharedString::from(format!("live-mroot-dir:{i}")),
                                     *expanded,
-                                    12.,
-                                    t.c("text-tertiary"),
+                                    10.,
+                                    t.c("text-disabled"),
                                     t,
                                 ))
                                 .child(
@@ -4578,19 +4277,23 @@ fn render_multi_root_tree(
                                         } else {
                                             "Folder01Icon"
                                         },
-                                        14.,
+                                        16.,
                                         t.c("text-secondary"),
                                     )
-                                    .for_path(&rel, true, *expanded),
+                                    .for_panel_path(&rel, true, *expanded, t),
                                 )
                             })
                             .when(node == Kind::File, |d| {
-                                d.child(div().w(px(12.))).child(file_kind_icon(&rel, t))
+                                d.child(div().flex_none().w(px(10.)))
+                                    .child(file_kind_icon(&rel, t).size(px(16.)))
                             })
                             .when(node == Kind::External, |d| {
                                 d.child(icon("Link01Icon", 13., t.c("text-disabled")))
                             })
                             .child(div().min_w_0().flex_1().truncate().child(label))
+                            .when_some(reviews.get(&tab_id), |d, &count| {
+                                d.child(review_badge(count, t))
+                            })
                             .when_some(change_status, |d, status| {
                                 d.child(diff_view::live_change_badge(status, t))
                             })

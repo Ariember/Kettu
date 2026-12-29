@@ -218,10 +218,7 @@ pub(super) fn reveal_in_tree(
     let need_clear_search = search_input
         .as_ref()
         .is_some_and(|input| !input.read(cx).value().is_empty());
-    let file_placeholder = this.theme.tr(
-        "Filter files, or ? for content…",
-        "筛选文件名，或输入 ? 搜内容…",
-    );
+    let file_placeholder = this.theme.tr("Filter files…", "筛选文件名…");
     if let Some(input) = search_input
         && (need_clear_search
             || this.panes.files.per_project[index].search_mode != SearchMode::File)
@@ -280,10 +277,7 @@ pub(super) fn handle_search_keydown(
             ws.filter_total = 0;
         } else if mode == SearchMode::Content {
             this.panes.files.per_project[index].search_mode = SearchMode::File;
-            let pl = this.theme.tr(
-                "Filter files, or ? for content…",
-                "筛选文件名，或输入 ? 搜内容…",
-            );
+            let pl = this.theme.tr("Filter files…", "筛选文件名…");
             input.update(cx, |state, cx| state.set_placeholder(pl, window, cx));
         } else {
             this.focus.focus(window, cx);
