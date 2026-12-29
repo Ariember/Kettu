@@ -549,6 +549,13 @@ fn project_files(project: &str) -> &'static [&'static str] {
     }
 }
 
+const SIDE_PADDING: f32 = 10.;
+const COMPACT_TRAY_WIDTH: f32 = 364.;
+
+fn toolbar_button_radius() -> f32 {
+    crate::settings::themes::radius("button-radius-sm", 7.)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StartTray {
     show_host_label: bool,
@@ -558,20 +565,20 @@ struct StartTray {
 }
 
 fn start_tray(width: f32, remote: bool, has_worktree: bool) -> StartTray {
-    // CSS inline-size excludes the tray's 6px and 8px side padding.
-    let content = width - 14.;
+    // Keep the start screen's breakpoints relative to the full composer.
     StartTray {
-        show_host_label: content >= if remote { 480. } else { 580. },
-        show_project_label: content >= 300.,
-        show_mode_labels: content >= if has_worktree { 500. } else { 400. },
-        compact: content < 350.,
+        show_host_label: width >= if remote { 494. } else { 594. },
+        show_project_label: width >= 314.,
+        show_mode_labels: width >= if has_worktree { 514. } else { 414. },
+        compact: width < COMPACT_TRAY_WIDTH,
     }
 }
 
 fn permission_label_width(width: f32, stash_space: f32, scale: f32) -> Option<f32> {
     // Leave the model trigger 118px even when the stash grows to two buttons.
     // The remaining fixed widths are card padding, Add, group gaps and Send.
-    let room = width - (20. + 28. + 4. + 8. + 4. + 2. + 28. * scale + 118.) - stash_space;
+    let room =
+        width - (2. * SIDE_PADDING + 28. + 4. + 8. + 4. + 2. + 28. * scale + 118.) - stash_space;
     (width > 330. && room >= 96.).then_some((width * 0.36).min(room))
 }
 
@@ -3999,10 +4006,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
+        let radius = if matches!(kind, ComposerMenu::Model | ComposerMenu::Stash) {
+            toolbar_button_radius()
+        } else {
+            999.
+        };
         let base = row()
             .when(focused, |d| test_target(d, id))
             .id(id)
             .relative()
+            .rounded(px(radius))
             .h(px(if kind == ComposerMenu::Add {
                 28.
             } else {
@@ -4020,11 +4033,6 @@ impl Workbench {
                 .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
         }
         let open = self.composer.open_menu == Some(kind);
-        let radius = if matches!(kind, ComposerMenu::Model | ComposerMenu::Stash) {
-            6.
-        } else {
-            999.
-        };
         let duration = if kind == ComposerMenu::Permission {
             200.
         } else {
@@ -5294,6 +5302,12 @@ impl Workbench {
             }
         };
 
+        let tray_row = row()
+            .w_full()
+            .h(px(metrics.footer()))
+            .px(px(SIDE_PADDING))
+            .justify_between()
+            .gap(px(tray::GROUP_GAP));
         let bottom_tray = if is_new {
             let project_text = if has_project {
                 self.live
@@ -5316,13 +5330,7 @@ impl Workbench {
             let mode_fill = GlideFill::default();
             let launch_mode = has_project.then_some(state.launch_mode);
 
-            row()
-                .w_full()
-                .h(px(metrics.footer()))
-                .pl(px(6.))
-                .pr(px(8.))
-                .justify_between()
-                .gap(px(8.))
+            tray_row
                 .child(
                     row()
                         .gap(px(if fold.compact { 1. } else { 2. }))
@@ -5348,9 +5356,9 @@ impl Workbench {
                                     } else if fold.compact {
                                         4.
                                     } else {
-                                        8.
+                                        tray::CHIP_PADDING
                                     }))
-                                    .gap(px(if fold.compact { 3. } else { 7. }))
+                                    .gap(px(if fold.compact { 3. } else { tray::LABEL_GAP }))
                                     .max_w(px(if fold.compact { 72. } else { 170. } * t.ui_scale()))
                                     .min_w_0()
                                     .when(focused && !proj_open, |d| {
@@ -5473,11 +5481,16 @@ impl Workbench {
             let plugin_items = self.render_statusbar_plugin_items(focused, width, window, cx);
             let fold = tray::Profile {
                 host: if self.is_remote_workspace() {
-                    11. + measure(&self.current_computer_label()).min(120.)
+                    tray::LABEL_GAP + measure(&self.current_computer_label()).min(120.)
                 } else {
                     0.
                 },
-                project: (39. + measure(&project_label)).min(170. * t.ui_scale()) - 26.,
+                project: (16.
+                    + 2. * tray::CHIP_PADDING
+                    + tray::LABEL_GAP
+                    + measure(&project_label))
+                .min(170. * t.ui_scale())
+                    - 26.,
                 branch: has_project.then(|| {
                     branch_label.map_or(0., |s| {
                         tray::label_width(window, &mono, size, s).min(180. * t.ui_scale())
@@ -5491,13 +5504,7 @@ impl Workbench {
             }
             .fit(width);
 
-            row()
-                .w_full()
-                .h(px(metrics.footer()))
-                .pl(px(6.))
-                .pr(px(8.))
-                .justify_between()
-                .gap(px(8.))
+            tray_row
                 .child(
                     row()
                         .gap(px(2.))
@@ -5514,9 +5521,8 @@ impl Workbench {
                             row()
                                 .id("composer-tray-project-active")
                                 .h(px(26. * t.ui_scale()))
-                                .pl(px(if fold.project { 7. } else { 5. }))
-                                .pr(px(if fold.project { 9. } else { 5. }))
-                                .gap(px(7.))
+                                .px(px(if fold.project { tray::CHIP_PADDING } else { 5. }))
+                                .gap(px(tray::LABEL_GAP))
                                 .max_w(px(170. * t.ui_scale()))
                                 .min_w_0()
                                 .flex_shrink_0()
@@ -5578,9 +5584,8 @@ impl Workbench {
                                         row()
                                             .id("composer-tray-branch")
                                             .h(px(26. * t.ui_scale()))
-                                            .pl(px(7.))
-                                            .pr(px(9.))
-                                            .gap(px(6.))
+                                            .px(px(tray::CHIP_PADDING))
+                                            .gap(px(tray::LABEL_GAP))
                                             .min_w_0()
                                             .rounded_full()
                                             .when(focused, |d| {
@@ -6071,7 +6076,7 @@ impl Workbench {
                     .w_full()
                     .min_w_0()
                     .pt(px(if compact { 6. } else { 14. }))
-                    .px(px(10.))
+                    .px(px(SIDE_PADDING))
                     .pb(px(if compact { 6. } else { 10. }))
                     .rounded(px(radius))
                     .bg(t.c("composer-bg"))
@@ -6195,7 +6200,6 @@ impl Workbench {
                                                     cx,
                                                 )
                                                 .w(px(28.))
-                                                .rounded_full()
                                                 .justify_center()
                                                 .child(
                                                     icon(
@@ -6269,7 +6273,6 @@ impl Workbench {
                                                 .when(permission_width.is_none(), |d| {
                                                     d.w(px(28.)).justify_center()
                                                 })
-                                                .rounded_full()
                                                 .child(
                                                     permission_face.icon(
                                                         icon(active_look.icon_name(), 16., icon_fg)
@@ -6370,7 +6373,6 @@ impl Workbench {
                                                 .gap(px(6.))
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .rounded(px(6.))
                                                 .font_weight(crate::ui::text_medium(&model_name))
                                                 .text_size(px(t.ui))
                                                 .line_height(px(20. * t.ui_scale()))

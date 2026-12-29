@@ -612,6 +612,47 @@ fn sidebar_folder_drag_moves_sessions_and_navigation_together() {
 }
 
 #[test]
+fn short_sidebar_scrolls_the_last_session_clear_of_pending_requests() {
+    for (zh, dark, ui) in [(false, true, 13), (true, false, 16)] {
+        let mut h = sidebar(zh, dark, 860., 600.);
+        let list = h.update(|app, _, cx| {
+            app.settings.ui_size = ui;
+            app.theme.ui = f32::from(ui);
+            app.theme.install(&app.settings, cx);
+            for i in 1..10 {
+                app.sessions.push(Session::new(
+                    format!("project-{i}"),
+                    "Review",
+                    "CodexMark",
+                    vec![Message::Permission {
+                        title: "Inspect files".into(),
+                        detail: "List the working directory".into(),
+                        approved: None,
+                    }],
+                ));
+            }
+            cx.notify();
+            app.sidebar.scroll_handle.clone()
+        });
+        h.draw();
+        let last = h.read(|app, _| *app.visible_sidebar_sessions().last().unwrap());
+        let bar = bounds("sidebar-request-bar").unwrap();
+        assert!(list.bounds().bottom() + px(8.) <= bar.top());
+        assert!(list.max_offset().y > px(0.));
+        let center = list.bounds().center();
+        h.window.simulate_mouse_move(center);
+        h.window.simulate_scroll(center, point(px(0.), px(-1500.)));
+        h.draw();
+        let row = bounds(&format!("sidebar-session-{last}")).unwrap();
+        assert!(row.top() >= list.bounds().top() && row.bottom() <= list.bounds().bottom());
+        assert_eq!(bounds("sidebar-request-bar").unwrap(), bar);
+        h.window.simulate_click(row.center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| assert_eq!(app.active, last));
+    }
+}
+
+#[test]
 fn sidebar_folder_drag_scrolls_at_the_edge_and_escape_cancels() {
     let mut h = sidebar(false, true, 1280., 820.);
     let list = h.update(|app, _, cx| {
@@ -805,6 +846,68 @@ fn open_project_menu(h: &mut Harness) {
     h.window.simulate_click(folder, MouseButton::Right);
     h.draw();
     h.read(|app, _| assert!(app.sidebar.has_popup()));
+}
+
+#[test]
+fn expanded_project_menu_scrolls_to_the_last_action_in_a_short_window() {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+
+    let mut h = sidebar(false, true, 860., 600.);
+    let (host, commands) = Host::fixture();
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.fixture_update(
+            json!({"op":"catalog","projects":[
+                {"path":"example","name":"Example","missing":false,"handle":"a"}
+            ],"sessions":[]}),
+            window,
+            cx,
+        );
+        app.ensure_workbench_slots(cx);
+    });
+    h.draw();
+    let (id, token) = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|line| match line.request {
+            Request::Service {
+                service: "market",
+                token,
+                data,
+            } if data["action"] == "slots.list" => Some((line.id, token)),
+            _ => None,
+        })
+        .expect("plugin slots requested");
+    let entries: Vec<_> = (0..24)
+        .map(|i| {
+            json!({
+                "pluginId":"tools","pluginName":"Tools","slot":"menu.item",
+                "id":i.to_string(),"key":format!("tools:{i}"),"title":format!("Action {i}"),
+                "when":{"in":["project"]},"shown":true,"offered":false
+            })
+        })
+        .collect();
+    h.update(|app, window, cx| {
+        app.receive_market(id, token, Ok(json!({"entries":entries})), window, cx);
+    });
+    h.draw();
+    open_project_menu(&mut h);
+    let row_height = bounds("proj-menu-new").unwrap().size.height;
+    projects_click(&mut h, "proj-menu-plugins-more");
+    let menu = bounds("popup-project-menu").unwrap();
+    assert_eq!((menu.top(), menu.bottom()), (px(8.), px(592.)));
+    assert_eq!(bounds("proj-menu-new").unwrap().size.height, row_height);
+    h.window.simulate_mouse_move(menu.center());
+    h.window
+        .simulate_scroll(menu.center(), point(px(0.), px(-1500.)));
+    h.draw();
+    let last = bounds("proj-menu-remove").unwrap();
+    assert!(last.top() >= menu.top() && last.bottom() <= menu.bottom());
+    assert_eq!(last.size.height, row_height);
+    projects_click(&mut h, "proj-menu-remove");
+    assert!(bounds("popup-project-menu").is_err());
+    h.read(|app, _| assert!(app.live_worktrees.visible));
 }
 
 #[test]

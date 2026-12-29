@@ -41,7 +41,6 @@ impl Workbench {
         let tip = format!("{title} · {label}");
         let button = self
             .toolbar_menu_button("composer-collaboration-btn", kind, tip.clone(), focused, cx)
-            .rounded_full()
             .text_color(if open {
                 t.c("composer-ink")
             } else {

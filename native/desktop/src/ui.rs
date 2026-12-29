@@ -18,6 +18,15 @@ use gpui_component::{Theme as Components, ThemeMode};
 use std::{borrow::Cow, time::Duration};
 
 pub(crate) const SCROLLBAR_WIDTH: f32 = 10.;
+pub(crate) const MENU_PADDING: f32 = 5.;
+
+pub(crate) fn menu_radius() -> Pixels {
+    px(crate::settings::themes::radius("radius-card", 12.))
+}
+
+pub(crate) fn menu_item_radius() -> Pixels {
+    (menu_radius() - px(MENU_PADDING)).max(px(0.))
+}
 
 // At weight 500 DirectWrite can choose a semibold Latin face and then
 // synthesize heavy YaHei. The renderer maps this CJK range to regular.

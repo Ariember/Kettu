@@ -2430,7 +2430,7 @@ impl Workbench {
         let is_existing = tray.active_existing.is_some();
         let is_worktree = tray.effective_where == DraftWhere::Worktree;
         let open = focused && self.composer.open_menu == Some(ComposerMenu::Worktree);
-        let compact = width - 14. < 350.;
+        let compact = width < super::COMPACT_TRAY_WIDTH;
         let size = if compact { 11.5 } else { 12. } * t.ui_scale();
         let mono = self.settings.code_font();
 
@@ -2655,9 +2655,8 @@ impl Workbench {
             row()
                 .id("composer-tray-worktree-active")
                 .h(px(26. * t.ui_scale()))
-                .pl(px(7.))
-                .pr(px(9.))
-                .gap(px(6.))
+                .px(px(super::tray::CHIP_PADDING))
+                .gap(px(super::tray::LABEL_GAP))
                 .min_w_0()
                 .rounded_full()
                 .aria_label(label.to_owned())

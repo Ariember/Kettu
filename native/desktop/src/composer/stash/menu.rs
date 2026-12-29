@@ -325,7 +325,7 @@ impl Workbench {
                         .size(px(28. * scale))
                         .flex_shrink_0()
                         .justify_center()
-                        .rounded(px(8.))
+                        .rounded(px(crate::composer::toolbar_button_radius()))
                         .when(focused, |d| {
                             d.role(Role::Button)
                                 .aria_label(label)
@@ -358,7 +358,6 @@ impl Workbench {
                     )
                     .w(px(toolbar.browse_width(scale)))
                     .flex_shrink_0()
-                    .rounded(px(8.))
                     .gap(px(4.))
                     .justify_center()
                     .when(opened, |d| d.bg(t.c("bg-selected")))

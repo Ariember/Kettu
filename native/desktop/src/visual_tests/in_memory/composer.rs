@@ -6,6 +6,23 @@ use gpui::{
 };
 
 #[test]
+fn composer_aligns_the_host_mark_with_add_in_drafts_and_conversations() {
+    for (zh, dark, width, height) in CASES {
+        for messages in [vec![], vec![Message::User("Review".into())]] {
+            let mut h = Harness::new(zh, dark, width, height, messages);
+            h.draw();
+            let add = bounds("composer-plus-btn").unwrap();
+            let host = bounds("composer-tray-host").unwrap();
+            assert!(host.top() > add.bottom());
+            assert!(
+                (add.center().x - host.center().x).abs() <= px(1.),
+                "{add:?} {host:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn file_drop_follows_the_pointer_and_attaches_once_after_keyboard_input() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("clip.mp4");

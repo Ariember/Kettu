@@ -14,7 +14,9 @@ impl Workbench {
         let open = self.composer.open_menu == Some(kind);
         let wash = t.c("shell-hover");
         row()
-            .when(enabled, |d| test_target(d, id))
+            .when(enabled || kind == ComposerMenu::Host, |d| {
+                test_target(d, id)
+            })
             .id(id)
             .group(id)
             .rounded_full()
@@ -76,7 +78,6 @@ impl Workbench {
             t.tr("This computer", "本机").to_owned()
         };
         let color = t.c(if open { "shell-ink" } else { "composer-muted" });
-        let compact = choose && width - 14. < 350.;
         let mark = if remote {
             "ComputerIcon"
         } else {
@@ -94,14 +95,8 @@ impl Workbench {
                     cx,
                 )
                 .h(px(26. * t.ui_scale()))
-                .px(px(if compact {
-                    4.
-                } else if show_label {
-                    8.
-                } else {
-                    6.
-                }))
-                .gap(px(7.))
+                .px(px(tray::HOST_PADDING))
+                .gap(px(tray::LABEL_GAP))
                 .when(!open, |d| {
                     let tip = label.clone();
                     d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))

@@ -14,7 +14,7 @@ use crate::{
         },
     },
     ui::{
-        Theme, col, icon,
+        MENU_PADDING, Theme, col, icon,
         motion::{self, Fill, GlideFill},
         row,
     },
@@ -30,7 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MENU_PADDING: f32 = 5.;
 const TOP_CLEARANCE: f32 = 40.;
 const SEPARATOR: f32 = 11.;
 const STOP_GUARD: Duration = Duration::from_millis(250);
@@ -1423,7 +1422,7 @@ impl MenuRect {
             .h(px(self.height))
             .bg(t.c("popover"))
             .text_color(t.c("popover-foreground"))
-            .rounded(px(10.))
+            .rounded(crate::ui::menu_radius())
             .shadow_lg()
             .overflow_hidden()
             .occlude()
@@ -2081,7 +2080,7 @@ fn menu_item(
         .h(px(menu_row_height(t)))
         .px(px(8.))
         .gap(px(10.))
-        .rounded(px(6.))
+        .rounded(crate::ui::menu_item_radius())
         .line_height(px(18.))
         .when(item.disabled.is_none(), |r| r.cursor_pointer())
         .when(destructive, |r| r.text_color(t.c("danger")))

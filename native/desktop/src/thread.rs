@@ -1308,8 +1308,13 @@ pub(crate) const SCROLLBAR_GUTTER: f32 = 10.;
 const THREAD_END_PADDING: f32 = 56.;
 
 fn message_gap(prev: &Message, prev_expanded: bool, cur: &Message, cur_expanded: bool) -> Pixels {
-    if matches!(prev, Message::User(_)) || matches!(cur, Message::User(_)) {
-        return px(22.);
+    // Messages reserve their action row even when its buttons are hidden.
+    // Leave more space before a new turn than before its reply.
+    if matches!(cur, Message::User(_)) {
+        return px(16.);
+    }
+    if matches!(prev, Message::User(_)) {
+        return px(8.);
     }
     if is_review_tool(prev) || is_review_tool(cur) {
         return px(14.0);

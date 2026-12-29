@@ -65,10 +65,13 @@ impl Workbench {
             .role(Role::Button)
             .aria_label(title)
             .w_full()
-            .py(px(8.))
+            .py(m.snap(4.))
             .px(m.row_pad)
-            .gap(px(10.))
-            .rounded(px(9.))
+            .gap(m.snap(8.))
+            .rounded(px(crate::settings::themes::radius(
+                "sidebar-item-radius",
+                super::ROW_RADIUS,
+            )))
             .items_center()
             .flex_shrink_0()
             .cursor_pointer()
@@ -86,13 +89,12 @@ impl Workbench {
             }))
             .child(
                 div()
-                    .w(px(38.))
-                    .h(px(38.))
+                    .size(m.snap(32.))
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(10.))
+                    .rounded(m.snap(8.))
                     .border_1()
                     .border_dashed()
                     .border_color(t.c("border-strong"))
@@ -106,17 +108,17 @@ impl Workbench {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_size(m.text(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(px(17.5))
+                            .line_height(m.text(17.))
                             .text_color(t.c("shell-ink"))
                             .child(title),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.))
-                            .line_height(px(15.5))
+                            .text_size(m.text(12.))
+                            .line_height(m.text(15.))
                             .text_color(t.c("shell-muted"))
                             .child(hint),
                     ),
@@ -218,7 +220,7 @@ impl Workbench {
                     }))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(m.text(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.c(if active || hovered {
                                 "shell-ink"

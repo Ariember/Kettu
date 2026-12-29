@@ -185,7 +185,6 @@ impl Workbench {
             .gap(px(6.))
             .min_w_0()
             .overflow_hidden()
-            .rounded(px(6.))
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(t.ui))
             .line_height(px(20. * t.ui_scale()));

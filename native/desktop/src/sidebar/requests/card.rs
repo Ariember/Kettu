@@ -93,11 +93,11 @@ impl Workbench {
             .aria_label(format!("{title} · {names}"))
             .aria_expanded(open)
             .w_full()
-            .h(m.snap(48.))
-            .pl(m.snap(11.))
-            .pr(m.snap(13.))
+            .min_h(m.snap(48.))
+            .py(m.snap(6.))
+            .px(m.snap(10.))
             .gap(m.snap(10.))
-            .rounded(m.snap(14.))
+            .rounded(m.snap(crate::settings::themes::radius("radius-card", 12.)))
             .bg(t.c(if open { "bg-hover" } else { "bg-surface" }))
             .border_1()
             .border_color(t.c("border-default"))
@@ -122,7 +122,7 @@ impl Workbench {
                         div()
                             .truncate()
                             .text_size(m.text(13.5))
-                            .line_height(px(18.))
+                            .line_height(m.text(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.c("attention"))
                             .child(title),
@@ -132,7 +132,7 @@ impl Workbench {
                             div()
                                 .truncate()
                                 .text_size(m.text(12.))
-                                .line_height(px(16.))
+                                .line_height(m.text(16.))
                                 .text_color(t.c("thread-muted"))
                                 .child(names),
                         )
@@ -177,11 +177,10 @@ impl Workbench {
             div()
                 .flex_shrink_0()
                 .w_full()
-                .when(self.settings.activity_sidebar, |el| {
-                    el.pt(m.snap(8.)).pr(m.side_pr)
-                })
+                .pt(m.snap(8.))
+                .pr(m.side_pr)
                 .when(!self.settings.activity_sidebar, |el| {
-                    el.px(m.snap(10.)).pb(m.snap(8.))
+                    el.pl(m.side_pl).pb(m.snap(8.))
                 })
                 .child(crate::ui::test_target(trigger, "sidebar-request-bar")),
         )

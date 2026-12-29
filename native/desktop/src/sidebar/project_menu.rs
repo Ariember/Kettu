@@ -251,7 +251,7 @@ fn copy_path_shortcut() -> &'static str {
 }
 
 fn menu_inset_divider(t: Theme) -> Div {
-    div().w_full().px(px(8.)).my(px(5.)).child(
+    div().w_full().flex_shrink_0().px(px(8.)).my(px(5.)).child(
         div()
             .w_full()
             .h(px(1.))
@@ -264,6 +264,7 @@ fn menu_what_row(name: String, where_label: String, t: Theme) -> Div {
     let scale = t.ui_scale();
     row()
         .w_full()
+        .flex_shrink_0()
         .h(px((26. * scale).round().max(22.)))
         .px(px(8.))
         .pt(px(2.))
@@ -295,10 +296,11 @@ fn kettu_menu_row(
         .aria_label(label_str.clone())
         .relative()
         .w_full()
+        .flex_shrink_0()
         .h(px((30. * scale).round().max(24.)))
         .px(px(8.))
         .gap(px(10.))
-        .rounded(px(8.))
+        .rounded(crate::ui::menu_item_radius())
         .text_size(px(t.ui))
         .text_color(fg)
         .when(!enabled, |el| el.opacity(0.4))
@@ -390,17 +392,22 @@ impl Workbench {
         self.notice(self.theme.tr("Path copied", "已复制路径"), cx);
     }
 
-    pub(super) fn render_project_menu(&self, menu: Menu, cx: &mut Context<Self>) -> Anchored {
+    pub(super) fn render_project_menu(
+        &self,
+        menu: Menu,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Anchored {
         let t = self.theme;
         let scale = t.ui_scale().max(1.);
         let project_key = menu.project.clone();
         let is_scratch = project_key.trim().is_empty();
         let where_label = self.project_menu_where_label();
         let new_session_shortcut = self.settings.shortcuts.label("newSession");
-        let panel = |id: &'static str, width: f32| {
-            popup_card(id, (width * scale).round(), t)
-                .bg(t.c("popover"))
-                .role(Role::Menu)
+        let scrollable = |panel: Stateful<Div>| {
+            panel
+                .max_h((viewport_height - px(16.)).max(px(1.)))
+                .overflow_y_scroll()
         };
 
         let sub_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
@@ -412,7 +419,12 @@ impl Workbench {
             Trigger::Point(_) => None,
         };
 
-        let mut main = panel("popup-project-menu", 224.)
+        let mut main = scrollable(popup_card("popup-project-menu", (224. * scale).round(), t))
+            .bg(t.c("popover"))
+            .role(Role::Menu)
+            .when(menu.submenu.is_some(), |el| {
+                el.on_scroll(cx.listener(|this, _, _, cx| this.set_project_submenu(None, cx)))
+            })
             .aria_label(if is_scratch {
                 t.tr("No project", "无项目")
             } else {
@@ -539,7 +551,7 @@ impl Workbench {
                                     crate::visual_tests::record_target(sub_target, rect);
                                 }
                             })
-                            .child(sub),
+                            .child(scrollable(sub)),
                     ),
             );
 
@@ -566,7 +578,7 @@ impl Workbench {
                                         );
                                     }
                                 })
-                                .child(editor_panel),
+                                .child(scrollable(editor_panel)),
                         ),
                 );
             }
@@ -867,6 +879,7 @@ impl Workbench {
 
         div()
             .w_full()
+            .flex_shrink_0()
             .on_children_prepainted(move |rects, _, _| {
                 if let Some(&rect) = rects.first() {
                     anchor_rec.set(rect);
@@ -1106,6 +1119,7 @@ impl Workbench {
                     panel = panel.child(
                         div()
                             .w_full()
+                            .flex_shrink_0()
                             .on_children_prepainted(move |rects, _, _| {
                                 if let Some(&rect) = rects.first() {
                                     rec.set(rect);

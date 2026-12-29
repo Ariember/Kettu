@@ -175,7 +175,11 @@ impl GlideFill {
             ),
             Fill::Model => ("model-fill", t.c("bg-selected"), 6.),
             Fill::Search => ("search-fill", t.c("bg-selected"), 6.),
-            Fill::Menu => ("menu-fill", t.c("bg-hover"), 6.),
+            Fill::Menu => (
+                "menu-fill",
+                t.c("bg-hover"),
+                super::menu_item_radius().as_f32(),
+            ),
             Fill::Pickup => ("pickup-fill", t.c("composer-hover-fill"), 9.),
             Fill::Title => ("title-fill", t.c("bg-hover"), 7.),
             Fill::Rail => ("rail-fill", t.c("bg-hover"), 8.),

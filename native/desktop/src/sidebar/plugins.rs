@@ -562,6 +562,7 @@ impl Workbench {
         out.push(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .px(px(8.))
                 .my(px(5.))
                 .child(
@@ -587,16 +588,17 @@ impl Workbench {
         let more_label = t.tr("More from plugins", "更多插件操作");
         let count_text = items.len().to_string();
         out.push(
-            row()
+            crate::ui::test_target(row(), "proj-menu-plugins-more")
                 .id("proj-menu-plugins-more")
                 .role(Role::Button)
                 .aria_label(more_label)
                 .aria_expanded(false)
                 .w_full()
+                .flex_shrink_0()
                 .h(px((30. * t.ui_scale()).round().max(24.)))
                 .px(px(8.))
                 .gap(px(10.))
-                .rounded(px(8.))
+                .rounded(crate::ui::menu_item_radius())
                 .cursor_pointer()
                 .focusable()
                 .tab_stop(true)
@@ -651,10 +653,11 @@ impl Workbench {
             .role(Role::Button)
             .aria_label(title.clone())
             .w_full()
+            .flex_shrink_0()
             .h(px((30. * t.ui_scale()).round().max(24.)))
             .px(px(8.))
             .gap(px(10.))
-            .rounded(px(8.))
+            .rounded(crate::ui::menu_item_radius())
             .cursor_pointer()
             .focusable()
             .tab_stop(true)

@@ -2,6 +2,11 @@
 //! New sessions use the separate container breakpoints in the start screen.
 use gpui::{Font, Window, px};
 
+pub(super) const GROUP_GAP: f32 = 4.;
+pub(super) const CHIP_PADDING: f32 = 6.;
+pub(super) const LABEL_GAP: f32 = 6.;
+pub(super) const HOST_PADDING: f32 = 7.;
+
 pub(super) fn label_width(window: &Window, font: &Font, size: f32, text: &str) -> f32 {
     // Project names and agent labels can come from the host. Every visible
     // field is capped, so do not shape an arbitrarily long label for sizing.
@@ -56,22 +61,21 @@ impl Profile {
         let has_quota = meters.quota > 0.;
         // Keep the last way to open usage visible even if there is no ring.
         let keep_quota = meters.quota_alert || !has_context;
-        let mut room = width + 1.
-            - 14. // tray padding
-            - 26. // host mark
-            - 2. - 26.; // gap and folded project
+        let host_mark = 14. + 2. * HOST_PADDING;
+        let folded_project = 2. + 26.; // gap and icon-only button
+        let mut room = width + 1. - 2. * super::SIDE_PADDING - host_mark - folded_project;
         if self.plugins > 0. {
-            room -= 8. + self.plugins;
+            room -= GROUP_GAP + self.plugins;
         }
         if has_quota || has_context {
-            room -= 8. + 12.; // gap and meter padding
+            room -= GROUP_GAP + 12.; // gap and meter padding
         }
         if has_context {
             room -= 14.; // ring
         }
         let quota = meters.quota + if has_context && has_quota { 12. } else { 0. };
         let branch = self.branch.map_or(0., |label| {
-            2. + 16. + 13.5 + if label > 0. { 6. + label } else { 0. }
+            2. + 2. * CHIP_PADDING + 13.5 + if label > 0. { LABEL_GAP + label } else { 0. }
         });
         room -= branch
             + self.host

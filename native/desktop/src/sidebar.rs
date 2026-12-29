@@ -1034,8 +1034,8 @@ fn popup_card(id: &'static str, width: f32, t: Theme) -> Stateful<Div> {
     col()
         .id(id)
         .w(px(width))
-        .p(px(5.))
-        .rounded(px(12.))
+        .p(px(crate::ui::MENU_PADDING))
+        .rounded(crate::ui::menu_radius())
         .bg(t.c("bg-surface"))
         .border_1()
         .border_color(t.c("border-default"))
@@ -1060,8 +1060,8 @@ fn popup_row(
         .w_full()
         .h(px((30. * t.ui_scale()).round().max(24.)))
         .px(px(8.))
-        .gap(px(8.))
-        .rounded(px(7.))
+        .gap(px(10.))
+        .rounded(crate::ui::menu_item_radius())
         .when(!enabled, |el| el.opacity(0.42))
         .when(enabled, |el| {
             el.cursor_pointer()
@@ -2232,7 +2232,7 @@ impl Workbench {
                     .id("section-pinned-head")
                     .w_full()
                     .h(m.sec_h)
-                    .mt(m.snap(11.0))
+                    .mt(m.snap(8.))
                     .px(m.row_pad)
                     .rounded(px(6.))
                     .justify_between()
@@ -2435,7 +2435,7 @@ impl Workbench {
                     .id("section-projects-head")
                     .w_full()
                     .h(m.sec_h)
-                    .mt(m.snap(11.0))
+                    .mt(m.snap(8.))
                     .px(m.row_pad)
                     .gap(px(4.))
                     .text_size(m.text(12.))
@@ -5047,7 +5047,7 @@ impl Workbench {
                     card_shell("popup-project-group-menu", 210.0, cx)
                         .children(self.render_group_popup_items(&group_id, cx)),
                 ),
-            SidebarPopup::Project(menu) => self.render_project_menu(menu, cx),
+            SidebarPopup::Project(menu) => self.render_project_menu(menu, viewport_height, cx),
             SidebarPopup::Reminder { session_index, pos } => {
                 let sess = self.sessions.get(session_index)?;
                 let session_key = sess.live.session_key().map(str::to_owned)?;
