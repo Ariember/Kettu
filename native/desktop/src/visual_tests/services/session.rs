@@ -244,9 +244,10 @@ impl Chat {
                         "approved":true,"answered":1}]}));
             }
             Request::Page => send(thread(id, self.epoch, true)),
-            Request::Requests { token } => send(json!({
+            Request::Requests { token, .. } => send(json!({
                 "op":"requests","id":id,"epoch":self.epoch,"token":token,
-                "page":{"more":false,"rows":[{"id":"first","prompt":"Codex","status":"done",
+                "page":{"source":"codex","more":false,"rows":[{"id":"first","prompt":"Codex","status":"done",
+                    "turn":"one","turnIndex":1,"turnPrompt":"Check the package.","actions":["read","reply"],
                     "tools":2,"records":12,"elapsed":1240,"sentAt":1766010300000_i64,
                     "sent":[],"received":[],"tokens":{"input":423,"output":171,"cacheRead":8192}}]}
             })),
@@ -603,6 +604,21 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "requests", cx).await?;
+    hit("request-group-0", cx).await?;
+    wait_for("request turn collapsed", view, cx, |_| {
+        bounds("request-turn-0").is_err()
+    })
+    .await?;
+    hit("request-group-0", cx).await?;
+    wait_for("request turn expanded", view, cx, |_| {
+        bounds("request-turn-0").is_ok()
+    })
+    .await?;
+    hit("request-turn-0", cx).await?;
+    wait_for("live request details", view, cx, |app| {
+        app.requests.expanded.as_deref() == Some("first") && bounds("request-detail").is_ok()
+    })
+    .await?;
     cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.show_pane(None, cx);

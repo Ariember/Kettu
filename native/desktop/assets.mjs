@@ -16,8 +16,10 @@ import {
 } from '../../src/shared/notification-sounds.ts'
 import { compileSettings } from './settings-assets.mjs'
 import { frameTokens } from './preview/frame-theme.ts'
+import { compileFileIcons } from './file-icons.mjs'
 
 const output = process.argv[2]
+compileFileIcons(output)
 const refs = JSON.parse(readFileSync(process.argv[3], 'utf8'))
 if (process.env.CARGO_CFG_TARGET_OS === 'windows') {
   const badges = Array.from({ length: 10 }, (_, i) => renderBadge(badgeLabel(i + 1), 32))

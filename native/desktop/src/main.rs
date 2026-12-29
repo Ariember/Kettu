@@ -260,13 +260,15 @@ impl Options {
                 #[cfg(feature = "visual-tests")]
                 "--capture" | "--capture-suite" | "--capture-settings" | "--capture-uia"
                 | "--capture-usage" | "--capture-startup" | "--capture-services"
-                | "--capture-browser" | "--capture-remote" | "--check-services" => {
+                | "--capture-browser" | "--capture-panel" | "--capture-remote"
+                | "--check-services" => {
                     result.capture = Some(args.next().ok_or("Missing capture directory")?.into());
                     result.suite = match arg.as_str() {
                         "--capture-uia" => visual_tests::Suite::Accessibility,
                         "--capture-startup" => visual_tests::Suite::Startup,
                         "--capture-services" => visual_tests::Suite::Services,
                         "--capture-browser" => visual_tests::Suite::Browser,
+                        "--capture-panel" => visual_tests::Suite::Panel,
                         "--capture-remote" => visual_tests::Suite::Remote,
                         "--check-services" => visual_tests::Suite::CheckServices,
                         "--capture-suite" => visual_tests::Suite::Full,
@@ -313,6 +315,7 @@ impl Options {
             visual_tests::Suite::Startup
                 | visual_tests::Suite::Services
                 | visual_tests::Suite::Browser
+                | visual_tests::Suite::Panel
                 | visual_tests::Suite::CheckServices
                 | visual_tests::Suite::Remote
         ) && result.scene != Scene::Empty
@@ -758,7 +761,7 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --reply-cards       Open isolated reply card examples.\n  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-usage DIR Test the usage dashboard with --demo.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-startup DIR Test startup with --empty and isolated data.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-browser DIR Test local browser controls with --empty.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
+            "  --reply-cards       Open isolated reply card examples.\n  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-usage DIR Test the usage dashboard with --demo.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-startup DIR Test startup with --empty and isolated data.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-panel DIR Test the side panel with --empty.\n  --capture-browser DIR Test local browser controls with --empty.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
         );
         return ExitCode::SUCCESS;
     }
@@ -1030,6 +1033,12 @@ mod tests {
         assert!(parse("--empty --capture-usage frames").is_err());
         assert!(parse("--welcome --capture-settings frames").is_err());
         assert!(parse("--live --capture-services frames").is_err());
+        assert!(parse("--live --capture-panel frames").is_err());
+        assert!(parse("--demo --capture-panel frames").is_err());
+        assert_eq!(
+            parse("--empty --capture-panel frames").is_ok(),
+            cfg!(feature = "visual-tests")
+        );
         assert!(parse("--live --capture-startup frames").is_err());
         assert!(parse("--local --capture-startup frames").is_err());
         assert!(parse("--demo --capture-startup frames").is_err());

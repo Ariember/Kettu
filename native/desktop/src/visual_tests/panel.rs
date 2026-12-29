@@ -11,8 +11,8 @@ use crate::{Pane, Workbench};
 use gpui::{AsyncWindowContext, Entity, MouseButton, Result};
 use std::path::Path;
 
-// A fractional-DPI edge may blend the tab and title bar colors, but a
-// perimeter shadow introduces a third, darker band between the two.
+// The selected tab has a one-pixel rim and a shallow shadow. Sample both
+// edges at the display's scale so a missing rim or a heavy outline fails.
 pub(super) fn check_tab_edge(image: &image::RgbaImage, scale: f32) -> Result<()> {
     let tab = bounds("selected-tab-face")?;
     let x = (tab.center().x.as_f32() * scale).round() as u32;
@@ -30,11 +30,179 @@ pub(super) fn check_tab_edge(image: &image::RgbaImage, scale: f32) -> Result<()>
         if light(start).abs_diff(light(end - 1)) <= 2 {
             return Err(std::io::Error::other("Selected tab blends into the title bar").into());
         }
-        let floor = light(start).min(light(end - 1));
-        if (start..end).any(|y| light(y) + 2 < floor) {
-            return Err(std::io::Error::other(format!("Dark rim at tab edge {edge:?}")).into());
+        // In dark mode the white rim over the title bar is lighter than the bar
+        // but darker than the tab face. Only sample outside the face.
+        let at = center.round() as u32;
+        let (outside, bar) = if edge == tab.top() {
+            (start..at, light(start))
+        } else {
+            (at..end, light(end - 1))
+        };
+        let rim: Vec<_> = outside
+            .filter(|&y| {
+                if bar < 128 {
+                    light(y) > bar + 6
+                } else {
+                    light(y) + 6 < bar
+                }
+            })
+            .collect();
+        if rim.is_empty() || rim.len() > (1.5 * scale).ceil() as usize {
+            return Err(std::io::Error::other(format!(
+                "Unexpected rim at tab edge {edge:?}: {rim:?}"
+            ))
+            .into());
         }
     }
+    Ok(())
+}
+
+/// Exercise live rendering with isolated replies and no filesystem, agent or device access.
+pub(super) async fn capture_tools(
+    path: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    use crate::{
+        Message,
+        host::{Host, Request},
+    };
+    use serde_json::json;
+    const ROOT: &str = "E:/workspace/Orbit";
+    const FILE: &str = "CONTRIBUTING.md";
+    let (mut host, commands) = Host::fixture();
+    host.ready = true;
+    let id = cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            assert!(app.live.is_none() && app.host.is_none() && !app.demo);
+            let id = app.active;
+            app.host = Some(host);
+            app.settings.usage_local_scan = false;
+            app.settings.board_placement_floating = true;
+            app.live.get_or_insert_default().projects.push(
+                serde_json::from_value(json!({"path":ROOT,"name":"Orbit","missing":false}))
+                    .unwrap(),
+            );
+            app.sessions[id].project = ROOT.into();
+            app.sessions[id]
+                .live
+                .bind_test_hierarchy("example", None, false);
+            app.sessions[id].append([Message::User("Review the project files.".into())]);
+            app.layout.panel_width = Some(560.);
+            cx.notify();
+            id
+        })
+    })?;
+    super::wait_for_frame("panel session", cx).await?;
+    hit("toggle-panel", cx).await?;
+    super::wait_for_frame("launcher", cx).await?;
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        while let Ok(command) = commands.try_recv() {
+            if let Request::Service { service, token, data } = command.request {
+                match (service, data["action"].as_str()) {
+                    ("files", Some("launcher")) => app.receive_files(id, token, Ok(json!({
+                        "branch":"feature/sidebar","clean":true,"changes":[],
+                        "roots":(["AppScope","assets","docs","entry"].map(|name| json!({"name":name,"folder":true})))
+                    })),window,cx),
+                    ("devices", Some("list")) => app.receive_devices(id, token, Ok(json!({
+                        "session":"example","action":"list","revision":1,
+                        "environment":{"android":false,"ios":false,"iosStream":false},"devices":[]
+                    })),window,cx),
+                    _ => {}
+                }
+            }
+        }
+        assert!(app.launcher_missing_sdk());
+    }))?;
+    frame(path, "panel-launcher", cx).await?;
+    assert!(bounds("surface-side-chat").is_err());
+    key("d", cx).await?;
+    check(view, cx, "unavailable device shortcut", |app, _| {
+        app.pane == Some(Pane::Surfaces)
+    })?;
+    hit("surface-files", cx).await?;
+    super::wait_for_frame("file drawer", cx).await?;
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        while let Ok(command) = commands.try_recv() {
+            if let Request::Service {service:"files",token,data} = command.request && data["action"] == "list" {
+                app.receive_files(id,token,Ok(json!({
+                    "paths":[".github/workflows/release.yml","AppScope/app.json5","assets/icon.png","docs/index.md",
+                    "entry/index.ts","tools/check.ts",".gitignore","AGENTS.md","build-profile.json5","CLAUDE.md",FILE,
+                    "CONTRIBUTING.zh-CN.md","hvigorfile.ts","LICENSE","LICENSE-EXCEPTION","oh-package.json5","README.md","SECURITY.md"],
+                    "ignored":[".cache/build"],"externalSymlinks":[],"truncated":false
+                })),window,cx);
+            }
+        }
+        assert!(app.open_live_file(FILE,false,cx));
+    }))?;
+    super::wait_for_frame("file read", cx).await?;
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        while let Ok(command) = commands.try_recv() {
+            if let Request::Service {service:"files",token,data} = command.request && data["action"] == "read" {
+                let text = "# Contributing to Orbit\n\n## Getting started\n\nRead [the guide](docs/index.md) and run the tests.\n\n## Review requirements\n\nDescribe the change in the pull request.\n";
+                app.receive_files(id,token,Ok(json!({
+                    "kind":"text","text":text,"size":text.len(),"version":"a".repeat(64),"redacted":false,
+                    "encoding":{"used":"utf-8","chosen":null}
+                })),window,cx);
+            }
+        }
+    }))?;
+    super::wait_for_frame("file editor", cx).await?;
+    if bounds("files-rail-resizer").is_ok() {
+        hit("files-toggle-rail", cx).await?;
+    }
+    hit("live-source", cx).await?;
+    hit("files-toggle-rail", cx).await?;
+    frame(path, "panel-files", cx).await?;
+    hit("files-toggle-rail", cx).await?;
+    hit("live-stage-more", cx).await?;
+    let encoding = bounds("live-more-encoding-toggle")?.center();
+    super::input::hover_at(
+        encoding.x.as_f32(),
+        encoding.y.as_f32(),
+        std::time::Duration::from_millis(180),
+        cx,
+    )
+    .await?;
+    bounds("live-enc-auto")?;
+    frame(path, "panel-encoding", cx).await?;
+    key("escape", cx).await?;
+    key("escape", cx).await?;
+    hit("add-pane", cx).await?;
+    key("r", cx).await?;
+    cx.update(|_, cx| view.update(cx, |app, cx| {
+        let prompts = [
+            app.theme.tr("Review the project files.", "检查项目文件和目录结构。"),
+            app.theme.tr("Show me the changes.", "看看这次改了什么。"),
+            app.theme.tr("Update the guide.", "更新使用说明。"),
+            app.theme.tr("Run the tests.", "运行测试。"),
+        ];
+        let rows = (0..6).map(|i| {
+            let (actions, tool, count) = match i {
+                3 => (json!(["thinking","tool","run","reply"]), Some("manage_task"), 4),
+                4 => (json!(["tool"]), Some("update_steps"), 1),
+                _ => (json!(["reply"]), None, 0),
+            };
+            json!({
+                "id":i.to_string(),"prompt":"Codex","status":"done","turn":i.min(3).to_string(),
+                "turnIndex":i.min(3)+1,"turnPrompt":prompts[i.min(3) as usize],"actions":actions,
+                "toolName":tool,"tools":count,"records":12,"elapsed":1240,"sentAt":1766010300000_i64 + i*2000,
+                "sent":[],"received":[],"tokens":{"input":423,"output":171,"cacheRead":8192}
+            })
+        }).collect::<Vec<_>>();
+        app.requests.receive(id,1,Some(serde_json::from_value(json!({
+            "source":"codex","more":false,"rows":rows,
+            "summary":{"requests":6,"tokens":{"input":2538,"output":1026,"cacheRead":49152,"reasoning":512}}
+        })).unwrap()));
+        assert_eq!(app.requests.rows.len(),6);
+        cx.notify();
+    }))?;
+    frame(path, "panel-requests", cx).await?;
+    bounds("request-turn-3")?;
+    hit("request-group-3", cx).await?;
+    check(view, cx, "collapse request group", |_, _| {
+        bounds("request-turn-3").is_err()
+    })?;
     Ok(())
 }
 

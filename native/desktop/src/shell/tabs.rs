@@ -975,6 +975,30 @@ impl Workbench {
                 .when(!tight && !icon_and_close, |d| d.pl(px(9.)).pr(px(24.)))
                 .bg(paint.background)
                 .text_color(paint.text)
+                .when(on && paint.edge.is_none(), |el| {
+                    let ink = t.c("canvas-ink");
+                    let rim = if t.dark {
+                        t.c("canvas").opacity(0.09)
+                    } else {
+                        t.c("border-default")
+                    };
+                    el.shadow(vec![
+                        gpui::BoxShadow::new(
+                            px(0.),
+                            px(1.),
+                            ink.opacity(if t.dark { 0.45 } else { 0.04 }),
+                        )
+                        .blur_radius(px(1.)),
+                        gpui::BoxShadow::new(
+                            px(0.),
+                            px(2.),
+                            ink.opacity(if t.dark { 0.4 } else { 0.06 }),
+                        )
+                        .blur_radius(px(if t.dark { 3. } else { 2. }))
+                        .spread_radius(px(-2.)),
+                        gpui::BoxShadow::new(px(0.), px(0.), rim).spread_radius(px(0.5)),
+                    ])
+                })
                 .when_some(paint.edge, |el, edge| {
                     el.shadow(vec![
                         gpui::BoxShadow::new(px(0.), px(0.), edge).spread_radius(px(1.5)),
@@ -1106,6 +1130,7 @@ impl Workbench {
                         .size(px(18.))
                         .flex_none()
                         .opacity(opacity)
+                        .when(!on && !reveal_close, |el| el.invisible())
                         .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
                         .rounded(px(5.))
                         .hover(|s| s.bg(t.c("pane-tab-x-hover")).opacity(1.))

@@ -26,7 +26,7 @@ import {
   type FileSearch,
   type ProjectLinkTarget,
 } from '@shared/files'
-import { isChangeStatus, type ChangedFile, type FileDiff } from '@shared/git'
+import { changedFileCount, isChangeStatus, type ChangedFile, type FileDiff } from '@shared/git'
 import { redactLogText } from '@shared/log/process-log'
 import { REDACTED } from '@shared/log/redact'
 import {
@@ -563,6 +563,27 @@ function projectChanges(raw: unknown) {
     files.push({ path: rec.path, oldPath, status: rec.status, insertions, deletions })
   }
   return { files, truncated }
+}
+
+// Only the four visible entries cross the bridge. Keep the list out of the
+// editor's watcher lifecycle and prefer informative folders over dot directories.
+function launcherRoots(list: FileList) {
+  const rows: Array<{ name: string; folder: boolean }> = []
+  const compare = (a: (typeof rows)[number], b: (typeof rows)[number]) =>
+    Number(b.folder) - Number(a.folder) ||
+    Number(a.name.startsWith('.')) - Number(b.name.startsWith('.')) ||
+    a.name.localeCompare(b.name)
+  for (const path of list.paths) {
+    const slash = path.indexOf('/')
+    const name = slash < 0 ? path : path.slice(0, slash)
+    if (rows.some((row) => row.name === name) || !safePath(name)) continue
+    const item = { name, folder: slash > 0 }
+    if (rows.length === 4 && compare(item, rows[3]!) >= 0) continue
+    rows.push(item)
+    rows.sort(compare)
+    if (rows.length > 4) rows.pop()
+  }
+  return rows
 }
 
 function checkedSearchQuery(value: unknown): string {
@@ -2224,6 +2245,49 @@ export class FilesService {
     try {
       const projectPath = this.ctx.workspace(id, body.project)
       switch (body.action) {
+        case 'launcher': {
+          fields(body)
+          const target = { projectPath, watcher: `gpui-launcher-${token}` }
+          const checkOwner = () => {
+            if (this.closed || !this.rowMatchesWorkspace(id, projectPath))
+              throw new PreviewError('operation_restricted')
+          }
+          // git.status retains a watcher. Never borrow the Git tab's watcher or selection.
+          const status = await port
+            .request('git.status', target)
+            .finally(() => port.request('git.unwatch', target))
+          checkOwner()
+          if (status.stale) throw new PreviewError('request_failed')
+          const branch =
+            status.repo && safeDisplayText(status.head.branch ?? status.head.oid?.slice(0, 7), 256)
+          const clean = !!status.repo && changedFileCount(status.changes) === 0
+          const changes = []
+          if (status.repo && !clean) {
+            const root = stripHostPrefix(status.repo.root)
+            const paths = WINDOWS_ROOT_PATH_RE.test(root) ? nodePath.win32 : nodePath.posix
+            const relativeDir = paths
+              .relative(root, stripHostPrefix(projectPath))
+              .replaceAll('\\', '/')
+            if (relativeDir && !safePath(relativeDir))
+              throw new PreviewError('operation_restricted')
+            const prefix = relativeDir ? relativeDir + '/' : ''
+            const files = await port.request('git.changes', { projectPath })
+            checkOwner()
+            for (const file of files) {
+              if (!safePath(file.path) || !file.path.startsWith(prefix)) continue
+              const path = file.path.slice(prefix.length)
+              if (!safePath(path)) continue
+              const entry = projectChanges([{ ...file, path }]).files[0]
+              if (entry) changes.push({ ...entry, oldPath: null })
+              if (changes.length === 4) break
+            }
+          }
+          const roots = changes.length
+            ? []
+            : launcherRoots(await port.request('files.list', { projectPath }))
+          checkOwner()
+          return { branch: branch ? redactLogText(branch) : null, clean, changes, roots }
+        }
         case 'roots': {
           fields(body)
           const roots = await this.loadWorkspaceRoots(projectPath)

@@ -220,12 +220,14 @@ APPENDIX: How to apply the Apache License to your work.
    limitations under the License.
 
 CodeBuddy, DeepAgents and Nova artwork: MIT.
+Material Icon Theme (MIT) https://github.com/material-extensions/vscode-material-icon-theme
 
 MIT License
 
 Copyright (c) 2023 LobeHub
 Copyright (c) LangChain, Inc.
 Copyright (c) 2026 Compass Agentic Platform
+Copyright (c) 2025 Material Extensions
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

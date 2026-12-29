@@ -72,6 +72,7 @@ pub(crate) enum Suite {
     Startup,
     Services,
     Browser,
+    Panel,
     Remote,
     CheckServices,
 }
@@ -144,7 +145,9 @@ fn save_current_frame(
     let target = dir.join(format!("{name}.png"));
     let executor = cx.update(|_, cx| cx.background_executor().clone())?;
     let image = cx.update(|window, _| window.render_to_image())??;
-    if name == "working-diff" || (name == "initial" && controls::bounds("tab-Deck").is_ok()) {
+    if matches!(name, "working-diff" | "panel-requests")
+        || (name == "initial" && controls::bounds("tab-Deck").is_ok())
+    {
         panel::check_tab_edge(&image, cx.update(|window, _| window.scale_factor())?)?;
     }
     // A hit target alone survives a blank SVG. Only inspect icons with
@@ -248,6 +251,7 @@ async fn run(
         Suite::Browser => {
             return Err(std::io::Error::other("Browser tests require the Windows desktop").into());
         }
+        Suite::Panel => return panel::capture_tools(path, &view, cx).await,
         Suite::Services => return services::exercise(path, &view, cx).await,
         Suite::Remote => return remote::exercise(path, &view, cx).await,
         Suite::CheckServices => return workspace::exercise(&view, cx).await,

@@ -484,6 +484,16 @@ impl Workbench {
             && !self.sidebar.has_popup()
             && !self.sidebar.peek.visible()
         {
+            if self.page == Page::Chat
+                && self.pane == Some(Pane::Files)
+                && matches_binding(&event.keystroke, "Esc")
+                && !is_ime_preedit(&event.keystroke)
+                && self.dismiss_file_stage_menu(event.is_held, cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if self.page == Page::Chat && self.queue_key(event, window, cx) {
                 return;
             }

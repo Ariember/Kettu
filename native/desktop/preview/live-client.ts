@@ -29,7 +29,7 @@ import {
 import type { RemoteTerminalPort } from './live-remote-hub'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { ReplicaManager, type HostRequester } from './replica'
-import { liveRequestsPage } from './requests'
+import { LiveRequestPages } from './requests'
 import { isSideOp } from './side'
 import { LiveServices, type DesktopRuntime } from './live-services'
 import { SessionDirectory } from './live-sessions'
@@ -171,6 +171,7 @@ export class LiveClient {
   private readonly beforeCatalog = new Map<string, SessionSummary | null>()
   private readonly bindings = new Map<number, string>()
   private readonly epochs = new Map<number, number>()
+  private readonly requestPages = new Map<number, LiveRequestPages>()
   private readonly pending = new Map<number, Promise<void>>()
   private readonly reads = new WeakSet<Promise<void>>()
   private readonly panels = new Set<Promise<void>>()
@@ -824,6 +825,7 @@ export class LiveClient {
     this.activeDraftChecks.delete(id)
     this.releaseDraft(this.drafts.get(id))
     if (this.replicas.hasSession(id)) await this.replicas.detach(id)
+    this.requestPages.delete(id)
     this.epochs.set(id, epoch)
     try {
       await this.replicas.attachNewSession(id, session, { suppressInitialEmit: true })
@@ -860,9 +862,13 @@ export class LiveClient {
         if (current() && result !== 'ignored')
           this.emit({ ...header, op: 'context', failed: result === 'failed' })
       } else if (req.op === 'requests') {
-        const page = await this.port.request('sessions.modelRequests', { sessionId })
-        if (current())
-          this.emit({ ...header, op: 'requests', token: req.token, page: liveRequestsPage(page) })
+        let pages = this.requestPages.get(id)
+        if (!pages) {
+          pages = new LiveRequestPages()
+          this.requestPages.set(id, pages)
+        }
+        const page = await pages.read(this.port, sessionId, req, this.replicas.requestContext(id))
+        if (current()) this.emit({ ...header, op: 'requests', token: req.token, page })
       } else if (req.op === 'threadmedia') {
         const result = await readThreadMedia({
           port: this.port,
@@ -1024,6 +1030,7 @@ export class LiveClient {
         return this.port.request('sessions.retry', { sessionId: this.bindings.get(id)! })
       case 'detach':
         if (this.epochs.get(id) === req.epoch) {
+          this.requestPages.delete(id)
           this.epochs.delete(id)
           await this.replicas.detach(id)
         }

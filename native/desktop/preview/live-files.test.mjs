@@ -131,7 +131,102 @@ async function verifyOfficeFailure(
   }
 }
 
+async function verifyLauncher(FilesService) {
+  const project = 'E:\\project\\app'
+  const calls = []
+  let active = project
+  let changed = 0
+  let stale = false
+  const service = new FilesService({
+    workspace(_id, candidate) {
+      assert.equal(candidate, active)
+      return active
+    },
+    port: {
+      async request(method, params) {
+        calls.push([method, params])
+        assert.equal(params.projectPath, project)
+        switch (method) {
+          case 'git.status':
+            return {
+              repo: { root: 'E:\\project' },
+              head: { branch: 'feature/sidebar' },
+              changes: { changed },
+              stale,
+            }
+          case 'git.unwatch':
+            return
+          case 'git.changes':
+            return ['other/hidden', 'app/../outside', 'app/src/one.ts', 'app/docs/README.md'].map(
+              (path) => ({
+                path,
+                oldPath: 'other/hidden',
+                status: 'modified',
+                insertions: 2,
+                deletions: 1,
+              }),
+            )
+          case 'files.list':
+            return {
+              paths: [
+                '.github/pr.md',
+                'README.md',
+                'docs/one',
+                'docs/two',
+                '../outside',
+                'assets/icon.png',
+                'entry/file',
+                'AppScope/config',
+              ],
+              truncated: false,
+            }
+          default:
+            throw new Error('Unexpected launcher request')
+        }
+      },
+    },
+  })
+  const send = (token) => service.handle(1, token, { action: 'launcher', project })
+  try {
+    assert.deepEqual(await send(1), {
+      branch: 'feature/sidebar',
+      clean: true,
+      changes: [],
+      roots: ['AppScope', 'assets', 'docs', 'entry'].map((name) => ({ name, folder: true })),
+    })
+    assert.deepEqual(
+      calls.map(([name]) => name),
+      ['git.status', 'git.unwatch', 'files.list'],
+    )
+    assert.deepEqual(calls[0][1], calls[1][1])
+    assert.notEqual(calls[0][1].watcher, 'gpui-git')
+    changed = 2
+    assert.deepEqual(await send(2), {
+      branch: 'feature/sidebar',
+      clean: false,
+      roots: [],
+      changes: ['src/one.ts', 'docs/README.md'].map((path) => ({
+        path,
+        oldPath: null,
+        status: 'modified',
+        insertions: 2,
+        deletions: 1,
+      })),
+    })
+    stale = true
+    await assert.rejects(send(3), { code: 'request_failed' })
+    assert.equal(calls.at(-1)[0], 'git.unwatch')
+    const obsolete = send(4)
+    active = 'E:\\other'
+    await assert.rejects(obsolete, { code: 'operation_restricted' })
+    assert.equal(calls.at(-1)[0], 'git.unwatch')
+  } finally {
+    await service.close()
+  }
+}
+
 export async function verifyLiveFiles(FilesService) {
+  await verifyLauncher(FilesService)
   const project = 'E:\\project'
   const version = 'a'.repeat(64)
   const next = 'b'.repeat(64)

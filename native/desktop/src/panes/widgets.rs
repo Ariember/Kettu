@@ -371,21 +371,7 @@ pub(super) fn segmented_pair(
 }
 
 pub(crate) fn file_kind_icon(path: &str, t: Theme) -> crate::ui::Glyph {
-    let lower = path.to_ascii_lowercase();
-    let (glyph, color) = if lower.ends_with(".rs") {
-        ("CodeIcon", t.c("syntax-number"))
-    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {
-        ("CodeIcon", t.c("syntax-function"))
-    } else if lower.ends_with(".md") {
-        ("Book02Icon", t.c("kind-document"))
-    } else if lower.ends_with(".json") || lower.ends_with(".toml") {
-        ("Layers01Icon", t.c("syntax-type"))
-    } else if lower.ends_with(".css") {
-        ("SparklesIcon", t.c("syntax-keyword"))
-    } else {
-        ("File01Icon", t.c("icon-default"))
-    };
-    icon(glyph, 14., color).for_path(path, false, false)
+    icon("File01Icon", 14., t.c("icon-default")).for_panel_path(path, false, false, t)
 }
 
 pub(super) fn is_double_click(ev: &ClickEvent) -> bool {

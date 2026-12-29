@@ -49,6 +49,7 @@ import { isCollaborationOption, modeLabel, modeLook } from './live-agents'
 import { projectInterruption } from './live-recovery'
 import { hasReplyCommandInMarkdown } from './live-terminal-binding'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
+import { promptPrefix } from './requests'
 import { canReadSession, SideChannel, type SideRequest } from './side'
 import { PreviewPlan } from './usage'
 import { workingDiff, workingKey, type WorkingProject, type WireWorkingDiff } from './working'
@@ -285,6 +286,17 @@ export class ReplicaManager {
         (message) => message.kind === 'subagent' && message.sessionId === childId,
       )
     )
+  }
+
+  // A provider prompt is only a lookup key. The excerpt comes from an already displayed message.
+  requestContext(id: number) {
+    const slot = this.slotsById.get(id)
+    const visible = slot?.suppressEmit ? undefined : slot?.lastSent
+    const prompts = new Set<string>()
+    for (const message of visible?.messages ?? []) {
+      if (message.kind === 'user') prompts.add(promptPrefix(message.text))
+    }
+    return { prompts, running: visible?.running === true }
   }
 
   sessionProjectPath(id: number): string | undefined {

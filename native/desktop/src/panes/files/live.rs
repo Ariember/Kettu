@@ -99,8 +99,7 @@ impl Workbench {
         let ui = &mut self.panes.files.per_project[index];
         ws.cancel_delete();
         ws.confirm = None;
-        ws.stage_menu_open = false;
-        ws.encoding_menu_open = false;
+        ws.close_stage_menu();
         ws.preview_menu_open = false;
         ws.operations.direct_delete = None;
         ui.tree_edit = None;
@@ -333,6 +332,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_launcher_preview(id, token, &result, cx) {
+            return;
+        }
         if self
             .live_files
             .viewer
@@ -733,6 +735,9 @@ impl Workbench {
                         None
                     };
                     if let Some(idx) = ui.tabs.iter().position(|t| t.path == path) {
+                        if ui.active_tab == Some(idx) {
+                            ws.close_stage_menu();
+                        }
                         close_tab_at(ui, idx);
                     }
                     if let Some(next_path) = next
@@ -874,6 +879,9 @@ impl Workbench {
                 }
                 for idx in (0..ui.tabs.len()).rev() {
                     if inside(&ui.tabs[idx].path, &path) {
+                        if ui.active_tab == Some(idx) {
+                            ws.close_stage_menu();
+                        }
                         close_tab_at(ui, idx);
                     }
                 }
@@ -1893,10 +1901,7 @@ pub(super) fn inputs(
     let placeholder = if ui.search_mode == SearchMode::Content {
         t.tr("Search in files…", "在文件内容中搜索…")
     } else {
-        t.tr(
-            "Filter files, or ? for content…",
-            "筛选文件名，或输入 ? 搜内容…",
-        )
+        t.tr("Filter files…", "筛选文件名…")
     };
     let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
     let draft =
@@ -2008,6 +2013,9 @@ pub(super) fn close_tab(
     };
     let (saving, dirty, can_auto_save) = {
         let ws = this.live_files.projects.entry(index).or_default();
+        if this.panes.files.per_project[index].active_tab == Some(idx) {
+            ws.close_stage_menu();
+        }
         let saving = ws.saving(&path);
         let dirty = ws.dirty_under(&path);
         let can_auto_save = dirty

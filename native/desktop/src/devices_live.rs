@@ -540,6 +540,38 @@ impl State {
 }
 
 impl Workbench {
+    pub(crate) fn launcher_missing_sdk(&self) -> bool {
+        let state = &self.live_devices;
+        state.bound_row == Some(self.active)
+            && state.bound_session.as_deref() == self.current_local_live_session_key()
+            && state.snapshot.as_ref().is_some_and(|snapshot| {
+                !snapshot.environment.android
+                    && !snapshot.environment.ios
+                    && !snapshot
+                        .devices
+                        .iter()
+                        .any(|d| d.holder == DeviceHolder::Here)
+            })
+    }
+
+    // A one-shot list checks SDK availability without subscribing to streams.
+    pub(crate) fn probe_launcher_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_devices_target().is_none() || self.sessions[self.active].messages.is_empty()
+        {
+            return;
+        }
+        self.sync_live_devices_session(window, cx);
+        if !self.live_devices.has_pending(DeviceAction::List) && !self.live_devices.list_watched {
+            self.dispatch_devices_request_inner(
+                DeviceAction::List,
+                None,
+                build_list_request(),
+                false,
+                cx,
+            );
+        }
+    }
+
     pub(crate) fn render_live_devices(
         &mut self,
         width: f32,

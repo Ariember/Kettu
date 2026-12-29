@@ -4,11 +4,11 @@
 mod pane;
 
 use crate::{Page, Pane, Workbench, host::Request};
-use gpui::{AnyElement, Context, ScrollHandle, Task, Window};
+use gpui::{AnyElement, Context, ListAlignment, ListState, ScrollHandle, Task, Window, px};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::HashMap, ops::Range, time::Duration};
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Tokens {
     input: Option<u64>,
@@ -16,6 +16,24 @@ struct Tokens {
     cache_write: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
+}
+
+impl Tokens {
+    fn input_total(&self) -> Option<u64> {
+        self.input.or(self.cache_read).or(self.cache_write)?;
+        Some(
+            [self.input, self.cache_read, self.cache_write]
+                .into_iter()
+                .flatten()
+                .fold(0, u64::saturating_add),
+        )
+    }
+
+    fn hit(&self) -> Option<f64> {
+        let read = self.cache_read?;
+        let input = self.input_total()?;
+        (input > 0).then(|| read as f64 / input as f64)
+    }
 }
 
 #[derive(Deserialize)]
@@ -31,10 +49,23 @@ struct Part {
 pub(crate) struct Row {
     id: String,
     pub(crate) prompt: String,
+    #[serde(default)]
+    turn: String,
+    turn_index: Option<usize>,
+    #[serde(default)]
+    turn_prompt: String,
+    started_at: Option<i64>,
+    #[serde(default)]
+    actions: Vec<String>,
+    tool_name: Option<String>,
+    #[serde(default)]
+    single_tool: bool,
     sent_at: Option<i64>,
     elapsed: Option<u64>,
     pub(crate) tools: u64,
     pub(crate) records: u64,
+    #[serde(default)]
+    dropped: u64,
     sent: Vec<Part>,
     received: Vec<Part>,
     stop: Option<String>,
@@ -45,21 +76,99 @@ pub(crate) struct Row {
 impl Row {
     pub(crate) fn token_total(&self) -> Option<u64> {
         // Match shared/model-requests.inputTotal. Reasoning is part of output.
-        let t = &self.tokens;
-        t.input.or(t.cache_read).or(t.cache_write)?;
         Some(
-            [t.input, t.cache_read, t.cache_write, t.output]
-                .into_iter()
-                .flatten()
-                .sum(),
+            self.tokens
+                .input_total()?
+                .saturating_add(self.tokens.output.unwrap_or_default()),
         )
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Summary {
+    requests: Option<u64>,
+    tokens: Option<Tokens>,
+    cost_usd: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RequestPage {
     rows: Vec<Row>,
     more: bool,
+    source: Option<String>,
+    #[serde(default)]
+    merge: bool,
+    summary: Option<Summary>,
+    #[serde(default)]
+    overview_failed: bool,
+    #[serde(default)]
+    latest: bool,
+}
+
+#[derive(Default)]
+struct ModelLog {
+    source: String,
+    summary: Option<Summary>,
+    overview_failed: bool,
+    latest: bool,
+    revision: Option<u32>,
+    cursor: Option<u32>,
+    loading_older: bool,
+    older_failed: bool,
+    turns: Vec<Range<usize>>,
+    open: HashMap<String, bool>,
+    list: Option<ListState>,
+}
+
+impl ModelLog {
+    fn is_model(&self) -> bool {
+        !self.source.is_empty() && self.source != "acp"
+    }
+
+    fn expanded(&self, id: &str, index: usize) -> bool {
+        self.open
+            .get(id)
+            .copied()
+            .unwrap_or(index + 1 == self.turns.len())
+    }
+
+    fn rebuild(&mut self, rows: &[Row], older: bool) {
+        let previous = self.turns.len();
+        self.turns.clear();
+        if self.source == "acp" {
+            // ACP is a flat table. Virtualize a page at a time, aligned at the
+            // newest end so prepending history keeps the existing rows together.
+            let mut end = rows.len();
+            for chunk in rows.rchunks(50) {
+                self.turns.push(end - chunk.len()..end);
+                end -= chunk.len();
+            }
+            self.turns.reverse();
+        } else {
+            let mut start = 0;
+            for chunk in rows.chunk_by(|a, b| a.turn == b.turn) {
+                self.turns.push(start..start + chunk.len());
+                start += chunk.len();
+            }
+        }
+        let count = self.turns.len();
+        if let Some(list) = &self.list {
+            if older && count > previous {
+                // The first item is the totals card, followed by one item per turn.
+                list.splice(1..1, count - previous);
+            } else if count != previous {
+                let shared = count.min(previous);
+                list.splice(shared + 1..previous + 1, count - shared);
+            }
+            list.remeasure();
+        } else {
+            let list = ListState::new(count + 1, ListAlignment::Top, px(120.));
+            list.scroll_to_end();
+            self.list = Some(list);
+        }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -97,6 +206,7 @@ pub(crate) struct Requests {
     pub(crate) loading: bool,
     pub(crate) failed: bool,
     pub(crate) rows: Vec<Row>,
+    log: ModelLog,
     more: bool,
     pub(crate) expanded: Option<String>,
     pub(crate) scroll: ScrollHandle,
@@ -120,6 +230,7 @@ impl Requests {
         }
         self.token = self.token.wrapping_add(1);
         self.stamp = stamp;
+        self.log.loading_older = false;
         self.loading = true;
         self.failed = false;
         self.token
@@ -132,11 +243,60 @@ impl Requests {
             return false;
         }
         self.loading = false;
+        let older = std::mem::take(&mut self.log.loading_older);
+        if older {
+            self.log.older_failed = true;
+            let Some(mut page) = page.filter(|p| p.source.as_deref() == Some(&self.log.source))
+            else {
+                return false;
+            };
+            if let Some(first) = self.rows.first()
+                && let Some(ix) = page.rows.iter().position(|row| row.id == first.id)
+            {
+                page.rows.truncate(ix);
+            }
+            if page.rows.is_empty() {
+                return false;
+            }
+            page.rows.append(&mut self.rows);
+            self.rows = page.rows;
+            self.more = page.more;
+            self.log.cursor = page.more.then_some(token);
+            self.log.revision = Some(token);
+            self.log.older_failed = false;
+            self.log.rebuild(&self.rows, true);
+            return false;
+        }
         self.failed = page.is_none();
         if let Some(page) = page {
             let previous = self.selected().map(|row| row.records);
-            self.rows = page.rows;
+            let source = page.source.unwrap_or_default();
+            if self.log.source != source {
+                self.log = ModelLog {
+                    source,
+                    ..Default::default()
+                };
+            }
+            if page.merge
+                && !self.log.source.is_empty()
+                && let Some(first) = page.rows.first()
+                && let Some(overlap) = self.rows.iter().position(|r| r.id == first.id)
+            {
+                self.rows.truncate(overlap);
+                self.rows.extend(page.rows);
+            } else {
+                self.rows = page.rows;
+            }
             self.more = page.more;
+            if !self.log.source.is_empty() {
+                self.log.latest = page.latest;
+                self.log.revision = Some(token);
+                self.log.cursor = page.more.then_some(token);
+                self.log.older_failed = false;
+                self.log.summary = page.summary;
+                self.log.overview_failed = page.overview_failed;
+                self.log.rebuild(&self.rows, false);
+            }
             if let Some(row) = self.selected() {
                 if previous != Some(row.records) {
                     self.raw = Raw::WaitingForPage;
@@ -243,6 +403,9 @@ impl Workbench {
         if self.pane != Some(Pane::Requests) || self.requests.owner != Some(self.active) {
             return;
         }
+        if let Some(list) = &self.requests.log.list {
+            list.remeasure();
+        }
         if self.requests.expanded.as_ref() == Some(&id) {
             self.requests.collapse();
             cx.notify();
@@ -309,16 +472,47 @@ impl Workbench {
                 self.requests.receive(self.active, token, None);
             }
         } else if self.host.is_none() || row.messages.is_empty() {
-            self.requests.receive(
-                self.active,
+            self.requests
+                .receive(self.active, token, Some(RequestPage::default()));
+        } else if !self.send_host(
+            Request::Requests {
                 token,
-                Some(RequestPage {
-                    rows: vec![],
-                    more: false,
-                }),
-            );
-        } else if !self.send_host(Request::Requests { token }, cx) {
+                older: None,
+                refresh: self.requests.log.revision,
+            },
+            cx,
+        ) {
             self.requests.receive(self.active, token, None);
+        }
+        cx.notify();
+    }
+
+    fn older_requests(&mut self, session: usize, before: u32, cx: &mut Context<Self>) {
+        let data = &mut self.requests;
+        if self.active != session
+            || self.pane != Some(Pane::Requests)
+            || self.page != Page::Chat
+            || data.owner != Some(session)
+            || data.failed
+            || data.loading
+            || data.log.cursor != Some(before)
+        {
+            return;
+        }
+        data.token = data.token.wrapping_add(1);
+        data.loading = true;
+        data.log.loading_older = true;
+        data.log.older_failed = false;
+        let token = data.token;
+        if !self.send_host(
+            Request::Requests {
+                token,
+                older: Some(before),
+                refresh: None,
+            },
+            cx,
+        ) {
+            self.requests.receive(session, token, None);
         }
         cx.notify();
     }
@@ -386,6 +580,117 @@ mod tests {
     }
 
     #[test]
+    fn model_turns_keep_the_selected_request_when_a_page_splits_a_turn() {
+        let mut panel = Requests::default();
+        let token = panel.begin(4, Stamp::default());
+        let mut page = example();
+        page.source = Some("antigravity".into());
+        page.more = true;
+        page.rows[0].turn = "last".into();
+        panel.receive(4, token, Some(page));
+        panel.expanded = Some("turn-7".into());
+        assert!(panel.log.expanded("last", 0));
+        panel.log.open.insert("last".into(), false);
+        let mut older = example();
+        older.source = Some("antigravity".into());
+        older.rows[0].turn = "first".into();
+        older.rows[0].id = "r1".into();
+        let mut partial = example().rows.remove(0);
+        partial.id = "r2".into();
+        partial.turn = "last".into();
+        older.rows.push(partial);
+        let mut duplicate = example().rows.remove(0);
+        duplicate.turn = "last".into();
+        older.rows.push(duplicate);
+        panel.loading = true;
+        panel.log.loading_older = true;
+        panel.token += 1;
+        let older_token = panel.token;
+        panel.receive(4, token, None);
+        assert!(panel.loading);
+        panel.receive(4, older_token, Some(older));
+        assert_eq!(panel.log.turns, vec![0..1, 1..3]);
+        assert!(!panel.log.expanded("first", 0));
+        assert!(!panel.log.expanded("last", 1));
+        assert_eq!(panel.selected().unwrap().id, "turn-7");
+        assert_eq!(panel.log.list.as_ref().unwrap().item_count(), 3);
+        assert!(panel.log.cursor.is_none());
+        assert!(!panel.more);
+        let mut refresh = example();
+        refresh.merge = true;
+        refresh.source = Some("antigravity".into());
+        refresh.rows[0].turn = "last".into();
+        refresh.rows[0].records = 24;
+        let refreshed = panel.begin(4, Stamp::default());
+        panel.receive(4, refreshed, Some(refresh));
+        assert_eq!(panel.log.turns, vec![0..1, 1..3]);
+        assert_eq!(panel.selected().unwrap().records, 24);
+        panel.begin(5, Stamp::default());
+        assert!(panel.log.turns.is_empty() && panel.log.open.is_empty());
+    }
+
+    #[test]
+    fn acp_history_keeps_flat_pages_and_drops_evicted_turns() {
+        let mut panel = Requests::default();
+        let page = |range: Range<usize>| RequestPage {
+            source: Some("acp".into()),
+            more: range.start > 0,
+            latest: true,
+            rows: range
+                .map(|i| {
+                    let mut row = example().rows.remove(0);
+                    row.id = format!("turn-{i}");
+                    row.turn = row.id.clone();
+                    row
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let token = panel.begin(4, Stamp::default());
+        panel.receive(4, token, Some(page(5..55)));
+        assert!(!panel.log.is_model() && panel.log.latest);
+        assert_eq!(panel.log.cursor, Some(token));
+        assert_eq!(panel.log.turns, vec![0..50]);
+        panel.expanded = Some("turn-9".into());
+        panel.loading = true;
+        panel.log.loading_older = true;
+        panel.token += 1;
+        panel.receive(4, panel.token, Some(page(0..5)));
+        assert_eq!(panel.log.turns, vec![0..5, 5..55]);
+        assert!(panel.log.cursor.is_none());
+        let mut next = page(6..56);
+        next.merge = true;
+        next.more = false;
+        let token = panel.begin(4, Stamp::default());
+        panel.receive(4, token, Some(next));
+        assert_eq!(panel.rows.len(), 56);
+        assert_eq!(panel.selected().unwrap().id, "turn-9");
+        let token = panel.begin(4, Stamp::default());
+        panel.receive(4, token, Some(page(10..60)));
+        assert_eq!(panel.rows[0].id, "turn-10");
+        assert!(panel.expanded.is_none());
+        assert_eq!(panel.log.cursor, Some(token));
+    }
+
+    #[test]
+    fn older_page_failure_leaves_loaded_rows_and_retry_cursor_intact() {
+        let mut panel = Requests::default();
+        let token = panel.begin(4, Stamp::default());
+        let mut page = example();
+        page.source = Some("codex".into());
+        page.more = true;
+        page.rows[0].turn = "one".into();
+        panel.receive(4, token, Some(page));
+        panel.loading = true;
+        panel.log.loading_older = true;
+        panel.token += 1;
+        panel.receive(4, panel.token, None);
+        assert_eq!(panel.rows.len(), 1);
+        assert_eq!(panel.log.cursor, Some(token));
+        assert!(panel.log.older_failed && !panel.loading && !panel.failed);
+    }
+
+    #[test]
     fn cached_input_and_output_are_counted_once() {
         let mut row = example().rows.remove(0);
         assert_eq!(row.token_total(), Some(2720));
@@ -424,14 +729,7 @@ mod tests {
         let token = panel.begin(4, Stamp::default());
         assert!(panel.receive(4, token, Some(changed)));
         let token = panel.begin(4, Stamp::default());
-        assert!(!panel.receive(
-            4,
-            token,
-            Some(RequestPage {
-                rows: vec![],
-                more: false
-            })
-        ));
+        assert!(!panel.receive(4, token, Some(RequestPage::default())));
         assert!(panel.expanded.is_none());
     }
 

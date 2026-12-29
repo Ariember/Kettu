@@ -295,7 +295,9 @@ impl Mark {
         }
         Paint {
             background: if active {
-                t.c("tab-active-bg")
+                crate::settings::themes::color("tab-active-bg", t.dark)
+                    .map(|rgba| gpui::rgba(rgba).into())
+                    .unwrap_or_else(|| t.c("pane-tab-card"))
             } else if hovered {
                 t.c("pane-tab-hover")
             } else {
