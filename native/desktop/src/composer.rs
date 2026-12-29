@@ -4863,7 +4863,7 @@ impl Workbench {
             t.tr("Answer in the form above", "请在上方表单中回答")
                 .into()
         } else if starting && !waiting {
-            t.tr("Starting session…", "正在拉起会话…").into()
+            t.tr("Starting session…", "正在启动会话…").into()
         } else {
             reply_placeholder(
                 t,
@@ -5124,7 +5124,7 @@ impl Workbench {
                 cx,
             )
         } else if starting && !has_content {
-            let label = t.tr("Starting session…", "正在拉起会话…");
+            let label = t.tr("Starting session…", "正在启动会话…");
             row()
                 .when(focused, |d| test_target(d, "composer-starting-btn"))
                 .id("composer-starting-btn")

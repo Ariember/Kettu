@@ -563,12 +563,16 @@ fn tool_group_opens_from_summary_and_collapses_from_footer_at_larger_text_size()
 }
 
 #[test]
-fn session_launching_shows_centered_card_and_transitions_to_inline_progress() {
+fn session_launching_keeps_stable_bounds_and_transitions_to_inline_progress() {
     use crate::host::live::Status;
 
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);
         h.update(|app, _, cx| {
+            app.settings.set_system_motion(false);
+            app.settings.always_reduce_motion = false;
+            app.settings.background_motion = true;
+            cx.set_reduce_motion(false);
             let session = &mut app.sessions[0];
             session.agent = "CodexMark";
             session.running = true;
@@ -583,17 +587,48 @@ fn session_launching_shows_centered_card_and_transitions_to_inline_progress() {
         assert!(bounds("turn-progress").is_err());
         assert!(bounds("composer-starting-btn").is_ok());
 
-        // Reduced motion still renders the launch card cleanly without animation.
+        let dots = |h: &mut Harness| {
+            h.window.update(|_, window, _| {
+                let scale = window.scale_factor();
+                let area = launch_card.scale(scale);
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| {
+                        area.contains(&q.bounds.center())
+                            && q.bounds.size.width <= px(6.).scale(scale)
+                    })
+                    .map(|q| (q.bounds, q.background))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(!dots(&mut h).is_empty(), "first frame has a visible mark");
+        h.app.advance_clock(std::time::Duration::from_millis(360));
+        h.draw();
+        assert_eq!(bounds("session-launching").unwrap(), launch_card);
+        let moving = dots(&mut h);
+        assert!(!moving.is_empty());
+        h.app.advance_clock(std::time::Duration::from_millis(240));
+        h.draw();
+        assert_ne!(dots(&mut h), moving);
+
         h.update(|app, _, cx| {
-            app.theme.reduce_motion = true;
+            app.settings.always_reduce_motion = true;
+            cx.set_reduce_motion(true);
             cx.notify();
         });
         h.draw();
-        assert!(bounds("session-launching").is_ok());
+        assert_eq!(bounds("session-launching").unwrap(), launch_card);
+        let still = dots(&mut h);
+        assert_eq!(still.len(), moving.len());
+        h.app.advance_clock(std::time::Duration::from_millis(240));
+        h.draw();
+        assert_eq!(dots(&mut h), still);
 
         // Once the first message arrives while the agent is still starting, switch to inline progress.
         h.update(|app, _, cx| {
-            app.theme.reduce_motion = false;
+            app.settings.always_reduce_motion = false;
+            cx.set_reduce_motion(false);
             let session = &mut app.sessions[0];
             session.live = Default::default();
             session.host_info.status = Some(Status::Starting);

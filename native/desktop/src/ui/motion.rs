@@ -360,6 +360,17 @@ pub(crate) fn enter<E: IntoElement + Styled + 'static>(
     ms: u64,
     t: Theme,
 ) -> gpui::AnyElement {
+    enter_from_opacity(element, id, offset, ms, 0., t)
+}
+
+pub(crate) fn enter_from_opacity<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: impl Into<gpui::ElementId>,
+    offset: (f32, f32),
+    ms: u64,
+    initial: f32,
+    t: Theme,
+) -> gpui::AnyElement {
     if t.reduce_motion || ms == 0 {
         return element.into_any_element();
     }
@@ -373,7 +384,8 @@ pub(crate) fn enter<E: IntoElement + Styled + 'static>(
         move |mut entry, p| {
             let shift = 1. - bezier(p, PICKER_EASE);
             entry.offset = point(px(shift * offset.0), px(shift * offset.1));
-            entry.element = entry.element.opacity(enter_opacity(p, ms));
+            let opacity = initial + (1. - initial) * enter_opacity(p, ms);
+            entry.element = entry.element.opacity(opacity);
             entry
         },
     )

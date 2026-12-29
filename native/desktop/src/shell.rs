@@ -1095,7 +1095,7 @@ impl Workbench {
                     || matches!(code, "auth_required" | "session_failed");
                 let status =
                     if code == "starting" || (code == "opening" && session.live.is_launching()) {
-                        t.tr("Starting session…", "正在拉起会话…")
+                        t.tr("Starting session…", "正在启动会话…")
                     } else {
                         crate::host::live::label(code, t)
                     };

@@ -3,18 +3,16 @@ use crate::{
     Message,
     shell::glide::bezier,
     sidebar::agent_mark_color,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, launch, motion, ui_medium},
 };
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Bounds, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    canvas, div, fill, point, px, size,
+    Animation, AnimationExt as _, AnyElement, Bounds, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, canvas, div,
+    fill, point, px, size,
 };
 use std::time::{Duration, Instant};
 
 const WRITING_STALL: Duration = Duration::from_secs(6);
-const LAUNCH_PERIOD_MS: u64 = 1680;
-const LAUNCH_STEPS: usize = 28;
 
 #[derive(Default)]
 pub(super) struct Activity {
@@ -160,7 +158,7 @@ impl Phase {
             Self::Thinking => t.tr("Thinking", "正在思考").into(),
             Self::Writing => t.tr("Writing", "正在回复").into(),
             Self::Deck => t.tr("Updating deck", "正在更新演示文稿").into(),
-            Self::Starting => t.tr("Starting session", "正在拉起会话").into(),
+            Self::Starting => t.tr("Starting session", "正在启动会话").into(),
             Self::Working => t.tr("Working", "处理中").into(),
             Self::Waiting => t.tr("Waiting for input", "等待回复").into(),
         }
@@ -171,7 +169,7 @@ impl Phase {
             Self::Thinking => 2000,
             Self::Writing => 1800,
             Self::Read(_) => 1500,
-            Self::Starting => 1440,
+            Self::Starting => launch::PERIOD_MS,
             Self::Edit(_) | Self::Waiting => 1400,
             Self::Fetch(_) => 1200,
             Self::Search => 1600,
@@ -188,7 +186,7 @@ impl Phase {
         let ease = |p: f32| bezier(p.clamp(0., 1.), [0.42, 0., 0.58, 1.]);
         let trail = |start: f32| 1. - ((phase - start).rem_euclid(1.) / 0.4).min(1.);
         let level = match self {
-            Self::Starting => trail((x - 1.).hypot(y - 1.) / 2.2),
+            Self::Starting => launch::pulse(phase, ((x - 1.).abs() + (y - 1.).abs()) / 5.),
             Self::Thinking => ease(1. - ((phase + TWINKLE[cell]).fract() - 0.15).abs() / 0.15),
             Self::Writing => {
                 let p = (phase - cell as f32 * 0.05).rem_euclid(1.);
@@ -383,53 +381,15 @@ pub(crate) fn render_starting_dots(
     Phase::Starting.dots(id, t, edge, color)
 }
 
-fn launch_halo(phase: f32) -> (f32, f32) {
-    let p = phase.clamp(0., 1.);
-    if p >= 0.78 {
-        return (1., 0.);
-    }
-    let active = p / 0.78;
-    let grow = bezier(active, [0.22, 1., 0.36, 1.]);
-    let scale = 0.74 + 0.26 * grow;
-    let alpha = if active < 0.20 {
-        0.28 * bezier(active / 0.20, [0.25, 0.1, 0.25, 1.])
-    } else {
-        0.28 * (1. - bezier((active - 0.20) / 0.80, [0.4, 0., 0.2, 1.]))
-    };
-    (scale, alpha)
-}
-
-fn launch_bar(phase: f32) -> (f32, f32) {
-    let p = (phase.clamp(0., 1.) / 0.88).clamp(0., 1.);
-    let end = bezier(p, [0.22, 0.85, 0.36, 1.]).clamp(0., 1.);
-    let start = bezier(((p - 0.22) / 0.78).clamp(0., 1.), [0.42, 0., 0.58, 1.]).clamp(0., end);
-    (start, end)
-}
-
-fn session_starting_subtitle(agent_name: &str, preparing_worktree: bool, t: Theme) -> SharedString {
-    let generic = agent_name.is_empty() || agent_name == "The agent" || agent_name == "智能体";
-    if preparing_worktree {
-        if generic {
-            t.tr(
-                "Preparing worktree and session",
-                "正在准备 Worktree 与会话环境",
-            )
-            .into()
-        } else if t.zh {
-            format!("正在准备 Worktree 与 {agent_name} 会话").into()
-        } else {
-            format!("Preparing worktree and {agent_name}").into()
-        }
-    } else if generic {
-        t.tr(
-            "Initializing session, almost ready",
-            "正在初始化会话环境，马上就好",
-        )
-        .into()
-    } else if t.zh {
-        format!("正在初始化 {agent_name}，马上就好").into()
-    } else {
-        format!("Initializing {agent_name}, almost ready").into()
+fn launch_label(agent_name: &str, preparing_worktree: bool, t: Theme) -> SharedString {
+    let generic = matches!(agent_name, "" | "The agent" | "智能体");
+    match (preparing_worktree, generic, t.zh) {
+        (true, true, _) => t.tr("Preparing worktree", "正在准备工作树").into(),
+        (true, false, true) => format!("正在为 {agent_name} 准备工作树").into(),
+        (true, false, false) => format!("Preparing worktree for {agent_name}").into(),
+        (false, true, _) => Phase::Starting.label(t),
+        (false, false, true) => format!("正在启动 {agent_name}").into(),
+        (false, false, false) => format!("Starting {agent_name}").into(),
     }
 }
 
@@ -442,198 +402,43 @@ pub(super) fn render_session_starting(
     t: Theme,
 ) -> AnyElement {
     let scale = t.ui_scale();
-    let title = Phase::Starting.label(t);
-    let subtitle = session_starting_subtitle(agent_name.as_ref(), preparing_worktree, t);
-    let aria: SharedString = format!("{title} · {subtitle}").into();
-    let fox = t.c("thread-fox");
-
-    let emblem_size = 38. * scale;
-    let well_size = 28. * scale;
-    let mark_size = 15. * scale;
-    let halo: AnyElement = if t.reduce_motion {
-        div()
-            .size(px(34. * scale))
-            .rounded_full()
-            .bg(t.c("thread-fox-halo"))
-            .into_any_element()
-    } else {
-        // Stepped 60 ms beat synced with the progress sweep: 1 quad paint, no layout work.
-        div()
-            .size_full()
-            .with_animation(
-                ("session-launch-halo", session_ix),
-                Animation::new(Duration::from_millis(LAUNCH_PERIOD_MS))
-                    .repeat_synced()
-                    .with_steps(LAUNCH_STEPS),
-                move |el, phase| {
-                    let (ratio, alpha) = launch_halo(phase);
-                    el.child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                if alpha <= 0.002 {
-                                    return;
-                                }
-                                let diameter = bounds.size.width.min(bounds.size.height) * ratio;
-                                let radius = diameter / 2.;
-                                let origin = bounds.center() - point(radius, radius);
-                                let ring = Bounds::new(origin, size(diameter, diameter));
-                                window.paint_quad(
-                                    fill(ring, fox.opacity(alpha)).corner_radii(radius),
-                                );
-                            },
-                        )
-                        .size_full(),
-                    )
-                },
-            )
-            .into_any_element()
-    };
-
-    let emblem = div()
-        .relative()
-        .size(px(emblem_size))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(halo),
-        )
-        .child(
-            div()
-                .relative()
-                .size(px(well_size))
-                .rounded_full()
-                .bg(t.c(if t.dark { "bg-subtle" } else { "bg-surface" }))
-                .border_1()
-                .border_color(t.c("thread-line"))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(agent_mark, mark_size, agent_mark_color(agent_mark, t))),
-        );
-
-    let bar_fill: AnyElement = if t.reduce_motion {
-        div()
-            .h_full()
-            .w_1_3()
-            .mx_auto()
-            .rounded_full()
-            .bg(fox.opacity(0.4))
-            .into_any_element()
-    } else {
-        div()
-            .size_full()
-            .with_animation(
-                ("session-launch-bar", session_ix),
-                Animation::new(Duration::from_millis(LAUNCH_PERIOD_MS))
-                    .repeat_synced()
-                    .with_steps(LAUNCH_STEPS),
-                move |el, phase| {
-                    let (start, end) = launch_bar(phase);
-                    el.child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                let span = end - start;
-                                if span <= 0.004 || bounds.size.width <= px(0.) {
-                                    return;
-                                }
-                                let x = bounds.origin.x + bounds.size.width * start;
-                                let remaining = (bounds.right() - x).max(px(0.));
-                                let width = (bounds.size.width * span).max(px(4.)).min(remaining);
-                                if width <= px(0.) {
-                                    return;
-                                }
-                                let rect = Bounds::new(
-                                    point(x, bounds.origin.y),
-                                    size(width, bounds.size.height),
-                                );
-                                window.paint_quad(
-                                    fill(rect, fox.opacity(0.85))
-                                        .corner_radii(bounds.size.height / 2.),
-                                );
-                            },
-                        )
-                        .size_full(),
-                    )
-                },
-            )
-            .into_any_element()
-    };
-
-    let progress_track = div()
-        .w_full()
-        .h(px(2.5))
-        .rounded_full()
-        .bg(t.c("thread-line"))
-        .overflow_hidden()
-        .child(bar_fill);
-
-    let card_width = content_width.min(344.);
-    let card = col()
+    let label = launch_label(&agent_name, preparing_worktree, t);
+    let edge = 36. * scale;
+    let emblem = icon(agent_mark, edge, agent_mark_color(agent_mark, t));
+    let status = col()
         .id(("session-launching", session_ix))
         .role(gpui::Role::Status)
-        .aria_label(aria)
-        .w(px(card_width))
+        .aria_label(label.clone())
+        .w(px(content_width.min(360. * scale)))
         .max_w_full()
-        .px(px(18.))
-        .py(px(15.))
-        .gap(px(11.))
-        .rounded(px(14.))
-        .border_1()
-        .border_color(t.c("thread-line-strong"))
-        .bg(if t.dark {
-            t.c("bg-surface")
-        } else {
-            t.c("bg-subtle").opacity(0.65)
-        })
+        .items_center()
+        .text_center()
+        .child(launch::mark(
+            ("session-launch-pulse", session_ix),
+            emblem,
+            edge,
+            t,
+        ))
         .child(
-            row().w_full().min_w_0().gap(px(12.)).child(emblem).child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.5 * scale))
-                            .line_height(px(19. * scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("thread-ink"))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12. * scale))
-                            .line_height(px(16. * scale))
-                            .text_color(t.c("thread-muted"))
-                            .child(subtitle),
-                    ),
-            ),
-        )
-        .child(progress_track);
-
-    let card: AnyElement = if t.reduce_motion {
-        card.into_any_element()
-    } else {
-        card.with_animation(
-            ("session-launch-enter", session_ix),
-            Animation::new(Duration::from_millis(180)),
-            |el, p| el.opacity(bezier(p, [0.25, 0.1, 0.25, 1.])),
-        )
-        .into_any_element()
-    };
+            div()
+                .mt(px(14. * scale))
+                .max_w_full()
+                .truncate()
+                .text_size(px(14. * scale))
+                .line_height(px(20. * scale))
+                .font_weight(ui_medium(t))
+                .text_color(t.c("thread-ink"))
+                .child(label),
+        );
+    // Keep the first frame legible even when the next paint is delayed.
+    let status = motion::enter_from_opacity(
+        status,
+        ("session-launch-enter", session_ix),
+        (0., 6. * scale),
+        260,
+        0.56,
+        t,
+    );
 
     div()
         .size_full()
@@ -644,7 +449,7 @@ pub(super) fn render_session_starting(
         .justify_center()
         .px(px(16.))
         .pb(px(28.))
-        .child(crate::ui::test_target(div().max_w_full(), "session-launching").child(card))
+        .child(crate::ui::test_target(div().max_w_full(), "session-launching").child(status))
         .into_any_element()
 }
 
@@ -741,35 +546,18 @@ mod tests {
     }
 
     #[test]
-    fn session_launch_curves_stay_bounded_smooth_and_clear_the_loop_seam() {
-        let mut max_alpha = 0.0_f32;
-        let mut max_span = 0.0_f32;
-        for step in 0..=LAUNCH_STEPS {
-            let phase = step as f32 / LAUNCH_STEPS as f32;
-            let (scale, alpha) = launch_halo(phase);
-            assert!((0.74..=1.0).contains(&scale), "scale={scale}");
-            assert!((0.0..=0.281).contains(&alpha), "alpha={alpha}");
-            max_alpha = max_alpha.max(alpha);
-
-            let (start, end) = launch_bar(phase);
-            assert!(
-                (0.0..=1.0).contains(&start) && (0.0..=1.0).contains(&end) && start <= end,
-                "bar=({start}, {end})"
-            );
-            max_span = max_span.max(end - start);
+    fn starting_dots_carry_the_pulse_from_center_to_corners() {
+        let opacity = |index, phase| Phase::Starting.opacity(index, phase);
+        assert_eq!(opacity(4, 0.), 1.);
+        assert_eq!(opacity(1, 0.2), 1.);
+        assert_eq!(opacity(0, 0.4), 1.);
+        for cell in 0..9 {
+            assert_eq!(opacity(cell, 0.), opacity(cell, 1.));
         }
-        assert!(max_alpha > 0.2);
-        assert!(max_span > 0.3);
-        assert_eq!(launch_halo(0.0).1, 0.0);
-        assert_eq!(launch_halo(0.8), (1.0, 0.0));
-        assert_eq!(launch_halo(1.0), (1.0, 0.0));
-        assert_eq!(launch_bar(0.0), (0.0, 0.0));
-        assert_eq!(launch_bar(0.9), (1.0, 1.0));
-        assert_eq!(launch_bar(1.0), (1.0, 1.0));
     }
 
     #[test]
-    fn starting_phase_labels_and_subtitles_cover_both_languages_and_worktree() {
+    fn launch_labels_name_the_agent_and_the_current_step_in_both_languages() {
         let en = Theme {
             dark: false,
             zh: false,
@@ -780,30 +568,17 @@ mod tests {
         };
         let zh = Theme { zh: true, ..en };
         assert_eq!(Phase::Starting.label(en), "Starting session");
-        assert_eq!(Phase::Starting.label(zh), "正在拉起会话");
+        assert_eq!(Phase::Starting.label(zh), "正在启动会话");
+        assert_eq!(launch_label("Codex", false, zh), "正在启动 Codex");
+        assert_eq!(launch_label("Codex", false, en), "Starting Codex");
+        assert_eq!(launch_label("Codex", true, zh), "正在为 Codex 准备工作树");
         assert_eq!(
-            session_starting_subtitle("Codex", false, zh),
-            "正在初始化 Codex，马上就好"
+            launch_label("Codex", true, en),
+            "Preparing worktree for Codex"
         );
-        assert_eq!(
-            session_starting_subtitle("Codex", false, en),
-            "Initializing Codex, almost ready"
-        );
-        assert_eq!(
-            session_starting_subtitle("Codex", true, zh),
-            "正在准备 Worktree 与 Codex 会话"
-        );
-        assert_eq!(
-            session_starting_subtitle("Codex", true, en),
-            "Preparing worktree and Codex"
-        );
-        assert_eq!(
-            session_starting_subtitle("智能体", false, zh),
-            "正在初始化会话环境，马上就好"
-        );
-        assert_eq!(
-            session_starting_subtitle("The agent", true, en),
-            "Preparing worktree and session"
-        );
+        assert_eq!(launch_label("智能体", false, zh), "正在启动会话");
+        assert_eq!(launch_label("", false, en), "Starting session");
+        assert_eq!(launch_label("The agent", true, en), "Preparing worktree");
+        assert_eq!(launch_label("", true, zh), "正在准备工作树");
     }
 }

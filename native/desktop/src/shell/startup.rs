@@ -16,7 +16,8 @@ use std::{
 
 // A stalled host must not keep the window behind the launch screen.
 const MAX_WAIT: Duration = Duration::from_secs(10);
-const FADE: Duration = Duration::from_millis(300);
+const ENTER: Duration = Duration::from_millis(360);
+const FADE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
 struct Cover {
@@ -29,9 +30,12 @@ impl Cover {
         if reduced {
             return (1., 1.);
         }
-        let cycle = (now.saturating_duration_since(self.appeared).as_secs_f32() / 2.4).fract();
-        let breath = bezier(1. - (2. * cycle - 1.).abs(), [0.42, 0., 0.58, 1.]);
-        (0.3 + 0.6 * breath, 0.96 + 0.04 * breath)
+        let elapsed = now.saturating_duration_since(self.appeared);
+        let progress = bezier(
+            elapsed.as_secs_f32() / ENTER.as_secs_f32(),
+            [0.22, 1., 0.36, 1.],
+        );
+        (0.36 + 0.64 * progress, 0.82 + 0.18 * progress)
     }
 
     fn opacity(self, now: Instant) -> f32 {
@@ -39,7 +43,7 @@ impl Cover {
             return 1.;
         };
         let elapsed = now.saturating_duration_since(started).as_secs_f32();
-        1. - bezier(elapsed / FADE.as_secs_f32(), [0.165, 0.84, 0.44, 1.])
+        1. - bezier(elapsed / FADE.as_secs_f32(), [0.32, 0.72, 0.24, 1.])
     }
 }
 
@@ -63,35 +67,33 @@ impl Asset for Fox {
 }
 
 fn cover(t: Theme, (opacity, scale): (f32, f32)) -> gpui::Div {
+    const EDGE: f32 = 64.;
+    let fox = col().size(px(EDGE)).child(
+        canvas(
+            |_, window, cx| window.use_asset::<AssetLogger<Fox>>(&(), cx),
+            move |bounds, loaded, window, _| {
+                if let Some(Ok(image)) = loaded {
+                    // Anchor the bottom so the fox rises into place without moving its layout.
+                    let inset = bounds.size.width * ((1. - scale) / 2.);
+                    let mut picture = bounds.inset(inset);
+                    picture.origin.y += inset;
+                    if let Err(error) =
+                        window.paint_image(bounds, picture, Default::default(), image, 0, false)
+                    {
+                        eprintln!("Cannot paint startup fox: {error}");
+                    }
+                }
+            },
+        )
+        .size_full(),
+    );
     col()
         .size_full()
         .bg(t.c("bg-sidebar"))
         .items_center()
         .justify_center()
         .pb(px(40.))
-        .child(
-            col().size(px(56.)).opacity(opacity).child(
-                canvas(
-                    |_, window, cx| window.use_asset::<AssetLogger<Fox>>(&(), cx),
-                    move |bounds, loaded, window, _| {
-                        if let Some(Ok(image)) = loaded {
-                            let picture = bounds.inset(bounds.size.width * ((1. - scale) / 2.));
-                            if let Err(error) = window.paint_image(
-                                bounds,
-                                picture,
-                                Default::default(),
-                                image,
-                                0,
-                                false,
-                            ) {
-                                eprintln!("Cannot paint startup fox: {error}");
-                            }
-                        }
-                    },
-                )
-                .size_full(),
-            ),
-        )
+        .child(ui::launch::mark("startup-pulse", fox, EDGE, t).opacity(opacity))
 }
 
 impl Workbench {
@@ -172,7 +174,7 @@ impl Workbench {
                 exiting: None,
             });
         state.read(cx).set(Some(phase));
-        if !t.reduce_motion {
+        if !t.reduce_motion && now.saturating_duration_since(phase.appeared) < ENTER {
             window.request_animation_frame();
         }
         Some(
@@ -232,20 +234,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_fox_breathes_once_in_2400ms_and_motion_off_is_static() {
+    fn launch_fox_settles_once_and_reduced_motion_skips_the_entrance() {
         let now = Instant::now();
         let cover = Cover {
             appeared: now,
             exiting: None,
         };
-        assert_eq!(cover.mark(now, false), (0.3, 0.96));
-        let (opacity, scale) = cover.mark(now + Duration::from_millis(1200), false);
-        assert!((opacity - 0.9).abs() < 0.001 && (scale - 1.).abs() < 0.001);
-        assert_eq!(
-            cover.mark(now + Duration::from_millis(2400), false),
-            (0.3, 0.96)
-        );
-        assert_eq!(cover.mark(now + Duration::from_millis(900), true), (1., 1.));
+        let mut previous = cover.mark(now, false);
+        assert!(previous.0 > 0. && previous.1 < 1.);
+        for step in 1..=36 {
+            let sample = cover.mark(now + ENTER * step / 36, false);
+            assert!((previous.0..=1.).contains(&sample.0));
+            assert!((previous.1..=1.).contains(&sample.1));
+            previous = sample;
+        }
+        assert_eq!(previous, (1., 1.));
+        assert_eq!(cover.mark(now + MAX_WAIT, false), previous);
+        assert_eq!(cover.mark(now, true), previous);
     }
 
     #[test]

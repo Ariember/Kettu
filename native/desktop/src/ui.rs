@@ -1,5 +1,6 @@
 pub(crate) mod agents;
 mod disclosure;
+pub(crate) mod launch;
 pub(crate) mod motion;
 mod note_editor;
 pub(crate) mod openui;

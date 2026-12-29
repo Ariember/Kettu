@@ -4535,7 +4535,7 @@ pub(super) fn render_turn_progress(
     } else {
         phase.dots("status-turn-dots", t, 12., t.c("thread-fox"))
     };
-    let label_el = if t.reduce_motion || waiting.is_some() {
+    let label_el = if t.reduce_motion || waiting.is_some() || phase == Phase::Starting {
         div()
             .min_w_0()
             .truncate()
