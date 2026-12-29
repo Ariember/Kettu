@@ -17127,7 +17127,7 @@ describe('Routine full-access remote dispatch (#13479) and non-Git handoff write
 
     const mgr = new BotManager({
       userDataPath: path.join(tmp, 'user-data'),
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       hostName: () => 'Dev Mac',
       settings: () =>
         makeHostSettings({

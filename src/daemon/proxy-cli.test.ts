@@ -33,6 +33,8 @@ import {
 import { buildDaemonInstallEnv } from './remote-updater'
 import { runningReport } from './report'
 
+declare const __KETTU_KERNEL_FILE__: string | undefined
+
 const cleanup: Array<{
   server?: ControlServer
   httpServer?: http.Server
@@ -902,7 +904,7 @@ describe('kettu proxy live control and offline settings.json execution (#5159)',
     const entryFile = path.join(workDir, 'worker.ts')
     const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
     const proxyCliPath = path.join(repoRoot, 'src/daemon/proxy-cli.ts')
-    const settingsPath = path.join(repoRoot, 'src/main/settings.ts')
+    const settingsPath = path.join(repoRoot, 'src/host-services/settings.ts')
 
     await writeFile(
       entryFile,
@@ -932,6 +934,10 @@ describe('kettu proxy live control and offline settings.json execution (#5159)',
       root: repoRoot,
       configFile: false,
       logLevel: 'silent',
+      define:
+        typeof __KETTU_KERNEL_FILE__ === 'string'
+          ? { __KETTU_KERNEL_FILE__: JSON.stringify(__KETTU_KERNEL_FILE__) }
+          : undefined,
       resolve: {
         alias: [{ find: '@shared', replacement: path.join(repoRoot, 'src/shared') }],
       },

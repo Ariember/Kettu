@@ -171,7 +171,7 @@ async function createManager(options: {
     remember: (file) => rememberedSnapshots.push(file),
     status: (status) => emitted.push(status),
     processes: () => {},
-    authCommands: options.authCommands ?? (() => {}),
+    ...(options.authCommands ? { authCommands: options.authCommands } : {}),
     ...(options.isOfficialDisabled ? { isOfficialDisabled: options.isOfficialDisabled } : {}),
     ...(options.hasUsableBoundProvider
       ? { hasUsableBoundProvider: options.hasUsableBoundProvider }
@@ -9087,15 +9087,23 @@ describe('agent update checks and the copy an update changes (#6633)', () => {
   })
 
   it('keeps @minimax-ai/code-acp and global @minimax-ai/code updates and uninstalls separate', async () => {
+    const platform = process.platform === 'win32' ? 'win32' : 'darwin'
     const root = await realpath(await tempFolder('kettu-minimax-split-'))
     const prefix = path.join(root, 'prefix')
-    const cliEntry = path.join(prefix, 'lib', 'node_modules', '@minimax-ai', 'code', 'cli.js')
+    const cliEntry = path.join(
+      prefix,
+      ...(platform === 'win32' ? [] : ['lib']),
+      'node_modules',
+      '@minimax-ai',
+      'code',
+      'cli.js',
+    )
     await mkdir(path.dirname(cliEntry), { recursive: true })
     await writeFile(cliEntry, '#!/usr/bin/env node\n')
     await chmod(cliEntry, 0o755)
-    const npm = path.join(root, 'bin', 'npm')
+    const npm = path.join(root, 'bin', platform === 'win32' ? 'npm.cmd' : 'npm')
     await mkdir(path.dirname(npm), { recursive: true })
-    await writeFile(npm, '#!/bin/sh\n')
+    await writeFile(npm, platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\n')
     await chmod(npm, 0o755)
 
     const fetchedPackages: string[] = []
@@ -9113,7 +9121,7 @@ describe('agent update checks and the copy an update changes (#6633)', () => {
     )
 
     const env = new EnvironmentService({
-      platform: 'darwin',
+      platform,
       nodeRuntime: { command: process.execPath, env: {} },
       baseEnv: { PATH: path.dirname(npm), HOME: root },
       resolve: async ({ baseEnv }) => ({
@@ -9128,7 +9136,7 @@ describe('agent update checks and the copy an update changes (#6633)', () => {
 
     const agents = new AgentManager({
       catalog: [MINIMAX],
-      platform: 'darwin',
+      platform,
       nodeRuntime: { command: process.execPath, env: {} },
       appVersion: '0.1.0-test',
       env,
@@ -9212,13 +9220,16 @@ describe('agent update checks and the copy an update changes (#6633)', () => {
       expect(withUserCli.automatic).toBeNull()
       expect(withUserCli.cli?.command).toBe('mcode')
       expect(withUserCli.cli?.newerVersion).toBe('0.9.3')
+      const updatePkg =
+        platform === 'win32' ? "'@minimax-ai/code@latest'" : '@minimax-ai/code@latest'
+      const uninstallPkg = platform === 'win32' ? "'@minimax-ai/code'" : '@minimax-ai/code'
       await vi.waitFor(() =>
         expect(agents.status('minimax').cli?.update?.command).toBe(
-          `npm install -g --prefix ${prefix} @minimax-ai/code@latest`,
+          `npm install -g --prefix ${prefix} ${updatePkg}`,
         ),
       )
       expect(withUserCli.uninstallCommand).toBe(
-        `npm uninstall -g --prefix ${prefix} @minimax-ai/code`,
+        `npm uninstall -g --prefix ${prefix} ${uninstallPkg}`,
       )
 
       // 2. Managed @minimax-ai/code-acp (no user mcode): follows ACP Registry, never queries or

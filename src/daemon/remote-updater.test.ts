@@ -1855,6 +1855,7 @@ describe('DaemonUpdater incomplete busy-probe protection (#7472)', () => {
       env: {},
       tmpDir,
       keys: [key.raw],
+      releaseSources: () => [DOWNLOADS, RELEASES],
       releaseOptions: () => ({ cloudEnabled: true, source: 'auto', channel: 'stable' }),
       fetch: newerFetch.fetch,
       busyWork: async () => ({ sessions: [], terminals: [] }),
@@ -1877,6 +1878,7 @@ describe('DaemonUpdater incomplete busy-probe protection (#7472)', () => {
       env: {},
       tmpDir,
       keys: [key.raw],
+      releaseSources: () => [DOWNLOADS, RELEASES],
       releaseOptions: () => ({ cloudEnabled: true, source: 'auto', channel: 'stable' }),
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         if (String(input).startsWith(RELEASES)) {

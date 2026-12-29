@@ -752,6 +752,7 @@ describe('account changes, logout, and credential cleanup ignore hidden sessions
     expect(err).toBeInstanceOf(AgentRequestError)
     expect((err as AgentRequestError).kind).toBe('closed')
 
+    await agents.readOptions('codebuddy')
     agents.sessionsChanged('codebuddy')
     await vi.advanceTimersByTimeAsync(IDLE_MS)
     expect(launches[1]?.stopped).toBe(true)

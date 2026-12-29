@@ -88,24 +88,20 @@ pub(crate) fn split_command(line: &str) -> Option<Vec<String>> {
         if let Some(open) = quote {
             if ch == open {
                 quote = None;
-            } else if ch == '\\' && open == '"' {
-                if let Some(next) = chars.next() {
-                    word.push(next);
-                } else {
-                    word.push(ch);
-                }
+            } else if ch == '\\' && open == '"' && chars.peek() == Some(&'"') {
+                word.push(chars.next().unwrap());
             } else {
                 word.push(ch);
             }
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
             has = true;
-        } else if ch == '\\' {
-            if let Some(next) = chars.next() {
-                word.push(next);
-            } else {
-                word.push(ch);
-            }
+        } else if ch == '\\'
+            && chars
+                .peek()
+                .is_some_and(|&next| is_js_whitespace(next) || next == '"' || next == '\'')
+        {
+            word.push(chars.next().unwrap());
             has = true;
         } else if is_js_whitespace(ch) {
             if has {
@@ -449,6 +445,22 @@ mod tests {
         assert_eq!(
             split_command(r#"echo "" ''"#),
             Some(vec!["echo".into(), "".into(), "".into()])
+        );
+        assert_eq!(
+            split_command(
+                r#"claude mcp add fs -- "C:\Program Files\MCP\server.exe" 'C:\dir\' next \\server\share\data"#
+            ),
+            Some(vec![
+                "claude".into(),
+                "mcp".into(),
+                "add".into(),
+                "fs".into(),
+                "--".into(),
+                r"C:\Program Files\MCP\server.exe".into(),
+                r"C:\dir\".into(),
+                "next".into(),
+                r"\\server\share\data".into(),
+            ])
         );
     }
 

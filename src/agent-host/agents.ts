@@ -6032,9 +6032,7 @@ export class AgentManager {
     const targets = agentId !== undefined ? [this.slots.get(agentId)] : [...this.slots.values()]
     for (const slot of targets) {
       if (!slot) continue
-      if (agentStatusBroadcastKey(this.status(slot.id)) !== slot.lastStatus) {
-        this.emit(slot)
-      }
+      this.emit(slot)
     }
   }
 

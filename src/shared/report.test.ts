@@ -36,7 +36,8 @@ describe('bugIssueUrl', () => {
 
   it('opens the forms without details when there are none', () => {
     expect(new URL(bugIssueUrl(null)).search).toBe('?template=bug.yml')
-    expect(FEATURE_ISSUE_URL).toBe('https://github.com/KettuAI/Kettu/discussions/categories/ideas')
-    expect(form('config.yml')).toContain(FEATURE_ISSUE_URL)
+    expect(form(new URL(FEATURE_ISSUE_URL).searchParams.get('template')!)).toContain(
+      'type: Feature',
+    )
   })
 })

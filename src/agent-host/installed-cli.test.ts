@@ -2014,7 +2014,9 @@ describe('MiniMax Code and Autohand Code detection after ACP Registry migration'
       }),
     )
 
-    const archiveBin = path.join(archiveDir, 'autohand')
+    const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+    const binName = platform === 'win32' ? 'autohand.exe' : 'autohand'
+    const archiveBin = path.join(archiveDir, binName)
     await writeFile(archiveBin, '#!/bin/sh\n')
     await chmod(archiveBin, 0o755)
     await writeFile(
@@ -2023,16 +2025,16 @@ describe('MiniMax Code and Autohand Code detection after ACP Registry migration'
         version: '0.9.16',
         url: 'https://github.com/autohandai/code-cli/releases/download/v0.9.16/autohand-macos-arm64.tar.gz',
         sha256: 'dd936ad873be5b2d02d87c44b5f6bf8133f0c06b7dd683afdd2bafd01634da53',
-        cmd: './autohand',
+        cmd: `./${binName}`,
         args: ['--acp'],
         installedAt: 2,
       }),
     )
 
     const detected = await detectAgent(AUTOHAND, {
-      platform: 'darwin',
-      env: { HOME: dir, PATH: '' },
-      nodeRuntime: { command: '/usr/bin/node', env: {} },
+      platform,
+      env: platform === 'win32' ? { USERPROFILE: dir, PATH: '' } : { HOME: dir, PATH: '' },
+      nodeRuntime: { command: process.execPath, env: {} },
       binaryOverride: null,
       node: { nodePath: null, nodeVersion: null, npmPath: null },
       adaptersDir: dir,

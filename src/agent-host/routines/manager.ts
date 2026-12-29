@@ -1716,7 +1716,9 @@ export class RoutinesManager {
         // bypass Bot grants via routine-level readRoots.
         const effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
         if (live.owed !== null) {
+          live.pendingOnce = live.owed
           const taken = await this.waits.take(routine.id, live.owed)
+          delete live.pendingOnce
           live.tookOwed = taken === 'taken'
           if (taken === 'unwritten') {
             this.deferUnwrittenWait(live, routine.name, scheduled)

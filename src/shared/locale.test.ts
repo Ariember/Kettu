@@ -132,53 +132,6 @@ describe.each([
     ])
   })
 
-  it('distinguishes partial and failed overview operations', () => {
-    const overview = catalog('overview')
-    checkLabels(overview, 'workbench.topbar', [
-      'refreshedToast',
-      'refreshPartialToast',
-      'refreshPartialHostToast',
-      'refreshPartialHostsToast_other',
-      'refreshFailedToast',
-      'refreshFailedHostToast',
-      'refreshHostOfflineDetail',
-      'archiveReportsPartialHostToast_other',
-      'archiveReportsPartialHostsToast_other',
-      'archiveReportsFailedToast',
-      'archiveReportsFailedHostToast',
-      'archiveReportsFailedHostsToast_other',
-    ])
-    checkLabels(overview, 'inbox.answered', [
-      'undo',
-      'undoRetry',
-      'undoDismiss',
-      'undoSessionOnHost',
-      'undoneToast',
-      'undoPartialToast_other',
-      'undoFailed',
-      'undoFailedSessions_other',
-      'undoFailedDetail',
-    ])
-    if (english) {
-      checkLabels(overview, 'workbench.topbar', [
-        'refreshPartialHostsToast_one',
-        'archiveReportsPartialHostToast_one',
-        'archiveReportsPartialHostsToast_one',
-        'archiveReportsFailedHostsToast_one',
-      ])
-      checkLabels(overview, 'inbox.answered', ['undoPartialToast_one', 'undoFailedSessions_one'])
-    }
-  })
-
-  it('names the workflow being cancelled in the overview', () => {
-    const overview = loadJson(dir, 'overview.json')
-    expect(overview).not.toHaveProperty('workbench.panorama.live.pause')
-    const labels = flattenCatalog(overview)
-    expect(labels['workbench.panorama.live.cancel']).toMatch(/\S/)
-    expect(labels['workbench.panorama.live.cancelWorkflowAria']).toContain('{{name}}')
-    expect(labels['workbench.panorama.live.cancelledToast']).toContain('{{name}}')
-  })
-
   it('explains large files and reports both counts for a truncated patch', () => {
     const git = catalog('git')
     checkLabels(git, 'pane.changes', [

@@ -113,7 +113,13 @@ class Computer {
       },
     })
     const flushWritten = file.flushWritten.bind(file)
-    file.flushWritten = () => this.onDisk(flushWritten())
+    file.flushWritten = () =>
+      this.onDisk(
+        (async () => {
+          await this.beforeWrite?.()
+          return this.writable && flushWritten()
+        })(),
+      )
     this.file = file
     if (routines) {
       this.file.save({ version: 1, routines })
@@ -295,9 +301,9 @@ describe('a one-time routine that could not run at its time (#10187)', () => {
       expect(c.started).toEqual([])
       expect(c.shown.get(ID)).toMatchObject({
         enabled: true,
-        waiting: { for: 'storage', at: DUE },
+        waiting: { for: wait ? 'plan_limit' : 'storage', at: DUE },
         activeRun: null,
-        lastRun: { status: 'failed', error: { message: expect.any(String) } },
+        lastRun: { status: wait ? 'skipped' : 'failed', error: { message: expect.any(String) } },
       })
       await c.at(DUE + MINUTE)
       expect(c.started).toEqual([])

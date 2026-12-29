@@ -83,22 +83,27 @@ export interface DataPathInput {
   cwd: string
 }
 
+function pathFor(platform: NodeJS.Platform): typeof path.posix | typeof path.win32 {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
 /**
  * The daemon's data folder. It is not the desktop app's, so an app on the same computer stays a
  * host of its own, with its own identity and sessions.
  */
 export function dataPath({ platform, home, env, cwd }: DataPathInput): string {
+  const p = pathFor(platform)
   const override = env[DATA_ENV]?.trim()
-  if (override) return path.resolve(cwd, override)
+  if (override) return p.resolve(cwd, override)
   if (platform === 'darwin') {
     if (!home) throw new HomeDirectoryError()
-    return path.join(home, 'Library', 'Application Support', 'Kettu Daemon')
+    return p.join(home, 'Library', 'Application Support', 'Kettu Daemon')
   }
   // The XDG base directory spec ignores a relative path.
   const xdg = env.XDG_DATA_HOME?.trim()
-  if (xdg && path.isAbsolute(xdg)) return path.join(xdg, 'kettu')
+  if (xdg && p.isAbsolute(xdg)) return p.join(xdg, 'kettu')
   if (!home) throw new HomeDirectoryError()
-  return path.join(home, '.local', 'share', 'kettu')
+  return p.join(home, '.local', 'share', 'kettu')
 }
 
 // sun_path holds 104 bytes on macOS and 108 on Linux, its terminating NUL included.
@@ -130,14 +135,15 @@ export function logPath(data: string): string {
  * in place of the default, so a test or development run keeps to its own.
  */
 export function logFolderPath({ platform, home, env, cwd }: DataPathInput): string {
+  const p = pathFor(platform)
   const override = env[DATA_ENV]?.trim()
-  if (override) return path.join(path.resolve(cwd, override), 'logs')
+  if (override) return p.join(p.resolve(cwd, override), 'logs')
   if (platform === 'darwin') {
     if (!home) throw new HomeDirectoryError()
-    return path.join(home, 'Library', 'Logs', 'Kettu Daemon')
+    return p.join(home, 'Library', 'Logs', 'Kettu Daemon')
   }
   const xdg = env.XDG_STATE_HOME?.trim()
-  if (xdg && path.isAbsolute(xdg)) return path.join(xdg, 'kettu', 'logs')
+  if (xdg && p.isAbsolute(xdg)) return p.join(xdg, 'kettu', 'logs')
   if (!home) throw new HomeDirectoryError()
-  return path.join(home, '.local', 'state', 'kettu', 'logs')
+  return p.join(home, '.local', 'state', 'kettu', 'logs')
 }

@@ -14685,7 +14685,11 @@ export class SessionManager {
     if (this.has(sessionId)) this.markViewed(sessionId, this.recordOf(sessionId))
   }
 
-  private markViewed(sessionId: string, record: SessionRecord): void {
+  private markViewed(
+    sessionId: string,
+    record: SessionRecord,
+    options?: { touchViewedAt?: boolean },
+  ): void {
     this.deps.events.seen(sessionId)
     this.deps.events.viewed?.(sessionId)
     if (this.workViews.note(record)) this.touch(sessionId)
@@ -14699,7 +14703,10 @@ export class SessionManager {
     }
     // 已读会话切换时不再改写 lastViewedAt，避免每次点击会话重写整份 sessions.json。
     if (wasPersistedUnread || hadLiveUnread) {
-      record.lastViewedAt = Math.max(this.now(), record.updatedAt)
+      record.lastViewedAt =
+        options?.touchViewedAt === false
+          ? Math.max(record.lastViewedAt ?? 0, record.updatedAt)
+          : Math.max(this.now(), record.updatedAt)
       // 未读转已读采用 8 秒慢防抖，高频连点多个未读会话合并为单次落盘。
       if (this.records.has(sessionId)) this.saveIndex(sessionId, { delayMs: 8_000 })
       this.touch(sessionId)
@@ -39596,7 +39603,8 @@ export class SessionManager {
     const folders = entry.defaults ? Object.keys(entry.defaults) : []
     if (
       folders.length === 0 ||
-      folders[folders.length - 1] === pathKey(folder, this.deps.platform)
+      pathKey(folders[folders.length - 1]!, this.deps.platform) ===
+        pathKey(folder, this.deps.platform)
     ) {
       return entry.config
     }
@@ -44749,7 +44757,9 @@ export class SessionManager {
       // Taking back a mark that a wait or a failure hides does not count that as seen.
       const hidden = record.manualUnread && this.summary(sessionId).attention !== 'unread'
       this.dropUnreadMark(sessionId)
-      if (!hidden) this.markViewed(sessionId, record)
+      // Clearing an unread mark without opening the session should not refresh lastViewedAt to
+      // now, or an inactive session whose reminder was settled would look freshly opened.
+      if (!hidden) this.markViewed(sessionId, record, { touchViewedAt: false })
       return
     }
     if (!this.showsUnread(record)) return

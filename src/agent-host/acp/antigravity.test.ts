@@ -4289,7 +4289,13 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
   })
 
   it('preserves open thoughts and scope claims when an auto-allowed permission plugin preflight allows', async () => {
-    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const agy = flaggedAgy(
+      '1.5.9',
+      '--dangerously-skip-permissions',
+      false,
+      {},
+      { platform: 'darwin' },
+    )
     const { connection } = agy
     await connection.initialize('1.0.0')
     const { sessionId } = await connection.newSession('/repo')

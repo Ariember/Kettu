@@ -689,11 +689,15 @@ describe('moving workspace entries, verification and pack avatars', () => {
 
     const dstSpace = path.join(laptop.dir, 'bots', BOT, 'workspace')
     expect(await readFile(path.join(dstSpace, 'run.sh'), 'utf8')).toBe('#!/bin/sh\necho hi\n')
-    expect((await lstat(path.join(dstSpace, 'run.sh'))).mode & 0o111).not.toBe(0)
+    if (process.platform !== 'win32') {
+      expect((await lstat(path.join(dstSpace, 'run.sh'))).mode & 0o111).not.toBe(0)
+    }
     expect((await lstat(path.join(dstSpace, 'note.txt'))).mode & 0o111).toBe(0)
     expect((await lstat(path.join(dstSpace, 'empty-dir', 'nested-empty'))).isDirectory()).toBe(true)
     expect((await lstat(path.join(dstSpace, 'inside-link'))).isSymbolicLink()).toBe(true)
-    expect(await readlink(path.join(dstSpace, 'inside-link'))).toBe('./note.txt')
+    expect((await readlink(path.join(dstSpace, 'inside-link'))).replace(/\\/g, '/')).toBe(
+      './note.txt',
+    )
     expect((await lstat(path.join(dstSpace, 'outside-link'))).isSymbolicLink()).toBe(true)
     expect(await readlink(path.join(dstSpace, 'outside-link'))).toBe(outsideFile)
   })
@@ -723,12 +727,14 @@ describe('moving workspace entries, verification and pack avatars', () => {
   })
 
   it('retires the local Bot while keeping the original folder when post-move verification mismatches', async () => {
+    const linkTarget = process.platform === 'win32' ? '.\\run.sh' : './run.sh'
+    const runExecutable = process.platform !== 'win32'
     const cases: Array<[string, Record<string, unknown> | null]> = [
       ['missing verification', null],
       [
         'count',
         {
-          workspace: [{ path: 'run.sh', kind: 'file', size: 18, executable: true }],
+          workspace: [{ path: 'run.sh', kind: 'file', size: 18, executable: runExecutable }],
           memory: [],
           avatars: [],
           preservesExecutable: true,
@@ -738,8 +744,8 @@ describe('moving workspace entries, verification and pack avatars', () => {
         'size',
         {
           workspace: [
-            { path: 'link', kind: 'symlink', linkTarget: './run.sh' },
-            { path: 'run.sh', kind: 'file', size: 10, executable: true },
+            { path: 'link', kind: 'symlink', linkTarget },
+            { path: 'run.sh', kind: 'file', size: 10, executable: runExecutable },
           ],
           memory: [],
           avatars: [],
@@ -751,7 +757,7 @@ describe('moving workspace entries, verification and pack avatars', () => {
         {
           workspace: [
             { path: 'link', kind: 'symlink', linkTarget: './other.sh' },
-            { path: 'run.sh', kind: 'file', size: 18, executable: true },
+            { path: 'run.sh', kind: 'file', size: 18, executable: runExecutable },
           ],
           memory: [],
           avatars: [],
@@ -762,8 +768,8 @@ describe('moving workspace entries, verification and pack avatars', () => {
         'executable',
         {
           workspace: [
-            { path: 'link', kind: 'symlink', linkTarget: './run.sh' },
-            { path: 'run.sh', kind: 'file', size: 18, executable: false },
+            { path: 'link', kind: 'symlink', linkTarget },
+            { path: 'run.sh', kind: 'file', size: 18, executable: !runExecutable },
           ],
           memory: [],
           avatars: [],
@@ -818,7 +824,9 @@ describe('moving workspace entries, verification and pack avatars', () => {
       expect(await readFile(path.join(srcSpace, 'run.sh'), 'utf8'), label).toBe(
         '#!/bin/sh\necho ok\n',
       )
-      expect(await readlink(path.join(srcSpace, 'link')), label).toBe('./run.sh')
+      expect((await readlink(path.join(srcSpace, 'link'))).replace(/\\/g, '/'), label).toBe(
+        './run.sh',
+      )
       expect(await readFile(path.join(srcMemory, 'note.md'), 'utf8'), label).toBe('keep me')
     }
   })

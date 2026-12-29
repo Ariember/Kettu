@@ -759,10 +759,20 @@ export async function resumeMove(
 
   const journal = { step: options.step, last: databasesStep(userDataPath, options) }
   const { outcome, id: whose } = await recoverJournal(work, journal)
-  const read = await readRequest(file, options.readRequestFile)
+  let read: RequestRead
+  try {
+    read = await readRequest(file, options.readRequestFile)
+  } catch (error) {
+    throw new StuckError(file, error, 'request')
+  }
   if (read.kind === 'missing') return null
   if (read.kind === 'malformed') {
-    await rm(file, { force: true })
+    const backup = corruptName(file, Date.now())
+    await rename(file, backup)
+    options.log?.(
+      'error',
+      `Invalid project folder change request saved as ${path.basename(backup)}`,
+    )
     return null
   }
   const { request } = read

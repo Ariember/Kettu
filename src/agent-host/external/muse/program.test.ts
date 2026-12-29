@@ -66,7 +66,7 @@ describe('ensureMused shared download cancellation', () => {
     expect(runs[0]!.signal?.aborted).toBe(false)
     expect(getEventListeners(callerA.signal, 'abort')).toHaveLength(0)
 
-    const dir = path.posix.join(root, 'mused', MUSED_VERSION)
+    const dir = path.posix.join('/tmp/kettu-mused-program', 'mused', MUSED_VERSION)
     runs[0]!.gate.resolve(fakeInstalled(dir))
     await expect(pB).resolves.toBe(path.posix.join(dir, 'mused'))
     expect(getEventListeners(callerB.signal, 'abort')).toHaveLength(0)
@@ -95,7 +95,7 @@ describe('ensureMused shared download cancellation', () => {
     expect(runs[0]!.signal?.aborted).toBe(false)
     expect(getEventListeners(callerB.signal, 'abort')).toHaveLength(0)
 
-    const dir = path.posix.join(root, 'mused', MUSED_VERSION)
+    const dir = path.posix.join('/tmp/kettu-mused-program', 'mused', MUSED_VERSION)
     runs[0]!.gate.resolve(fakeInstalled(dir))
     await expect(pNoSignal).resolves.toBe(path.posix.join(dir, 'mused'))
   })
@@ -140,7 +140,7 @@ describe('ensureMused shared download cancellation', () => {
     runs[0]!.gate.reject(new Error('Install stopped'))
     await Promise.resolve()
 
-    const dir = path.posix.join(root, 'mused', MUSED_VERSION)
+    const dir = path.posix.join('/tmp/kettu-mused-program', 'mused', MUSED_VERSION)
     runs[1]!.gate.resolve(fakeInstalled(dir))
     await expect(pC).resolves.toBe(path.posix.join(dir, 'mused'))
     expect(getEventListeners(callerC.signal, 'abort')).toHaveLength(0)
@@ -148,7 +148,7 @@ describe('ensureMused shared download cancellation', () => {
 
   it('allows a fresh retry after a download failure and cleans up caller listeners', async () => {
     let calls = 0
-    const dir = path.posix.join(root, 'mused', MUSED_VERSION)
+    const dir = path.posix.join('/tmp/kettu-mused-program', 'mused', MUSED_VERSION)
     const install = async (): Promise<InstalledArchive> => {
       calls++
       if (calls === 1) throw new Error('network down')
@@ -193,7 +193,7 @@ describe('ensureMused shared download cancellation', () => {
     await expect(ensureMused({ ...base, signal: aborted.signal })).rejects.toThrow()
     expect(runs[0]!.signal?.aborted).toBe(false)
 
-    const dir = path.posix.join(root, 'mused', MUSED_VERSION)
+    const dir = path.posix.join('/tmp/kettu-mused-program', 'mused', MUSED_VERSION)
     runs[0]!.gate.resolve(fakeInstalled(dir))
     await expect(pLive).resolves.toBe(path.posix.join(dir, 'mused'))
     expect(getEventListeners(live.signal, 'abort')).toHaveLength(0)

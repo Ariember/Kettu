@@ -13,6 +13,7 @@ import { AccountApi, REFRESH_TIMEOUT_MS, type AccountFetch } from './service'
 import {
   accountFile,
   readAccount,
+  REFRESH_LOCK_WAIT_MS,
   withAccountRefreshLock,
   writeAccount,
   type StoredAccount,
@@ -737,15 +738,15 @@ describe('Account refresh locking, retry, persistence, and error handling', () =
       const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
       const pending = withAccountRefreshLock(file, work)
       await vi.waitFor(() => expect(probe).toHaveBeenCalledWith(holder.pid, 0))
-      clock.mockReturnValue(start + 35_000)
-      await expect(pending).rejects.toMatchObject({ code: 'EBUSY' })
+      clock.mockReturnValue(start + REFRESH_LOCK_WAIT_MS)
+      await expect(pending).rejects.toMatchObject({ code: 'ELOCKTIMEOUT' })
       // Even a wall clock jump past the corrupt-lock grace period cannot evict a live owner.
-      clock.mockReturnValue(start + 200_000)
+      clock.mockReturnValue(start + 10_000)
       probe.mockClear()
-      const retry = withAccountRefreshLock(file, work)
+      const retry = withAccountRefreshLock(file, work, { waitMs: 35_000 })
       await vi.waitFor(() => expect(probe).toHaveBeenCalledWith(holder.pid, 0))
-      clock.mockReturnValue(start + 235_000)
-      await expect(retry).rejects.toMatchObject({ code: 'EBUSY' })
+      clock.mockReturnValue(start + 45_000)
+      await expect(retry).rejects.toMatchObject({ code: 'ELOCKTIMEOUT' })
       expect(work).not.toHaveBeenCalled()
       expect(JSON.parse(await readFile(lock, 'utf8'))).toMatchObject({
         pid: holder.pid,

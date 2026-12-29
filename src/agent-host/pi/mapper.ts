@@ -128,7 +128,7 @@ function resolveSinglePiPath(
     target = pathApi.join(home, target.slice(2))
   } else if (/^file:\/\//i.test(target)) {
     try {
-      target = fileURLToPath(target)
+      target = fileURLToPath(target, { windows: platform === 'win32' })
     } catch {
       return null
     }

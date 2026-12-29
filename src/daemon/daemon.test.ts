@@ -1343,7 +1343,9 @@ describe('collectDaemonBusyWork (#7472)', () => {
       terminalsCovered: true,
     })
   })
+})
 
+describeUnix('startDaemon external MCP, abort, and relay-link handling', () => {
   it('requests a bind retry when mcp.external.set re-applies the same fixed port', async () => {
     const fixture = await createDaemonFixture()
     const logDir = path.join(fixture.dataPath, 'logs')

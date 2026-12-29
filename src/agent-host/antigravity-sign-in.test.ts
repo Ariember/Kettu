@@ -629,7 +629,7 @@ describe('Antigravity logout process cleanup', () => {
       )
     }
 
-    const program = path.join(root, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(root, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const platform = process.platform === 'win32' ? 'win32' : process.platform

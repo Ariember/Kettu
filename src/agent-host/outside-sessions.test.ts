@@ -428,7 +428,7 @@ describe('claudeOutside Antigravity transcript discovery', () => {
     )
 
     const reader = claudeOutside({
-      platform: 'darwin',
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
       home: root,
       env: async () => ({}),
       log: () => {},

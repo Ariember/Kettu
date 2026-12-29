@@ -3,7 +3,7 @@
 // for any active self-hosted relay (`ownRelay`).
 
 import { lookup } from 'node:dns'
-import { setGlobalProxyFromEnv } from 'node:http'
+import http from 'node:http'
 import type { LookupFunction } from 'node:net'
 import type { Platform } from '@shared/platform'
 import { hasBypassRange } from '@shared/proxy-bypass'
@@ -55,6 +55,12 @@ function daemonPlatform(platform: NodeJS.Platform = process.platform): Platform 
   return 'linux'
 }
 
+const globalProxyFromEnv =
+  typeof (http as { setGlobalProxyFromEnv?: (variables: Env) => () => void })
+    .setGlobalProxyFromEnv === 'function'
+    ? (http as { setGlobalProxyFromEnv: (variables: Env) => () => void }).setGlobalProxyFromEnv
+    : null
+
 /**
  * Calls `setGlobalProxyFromEnv(variables)` while temporarily hiding proxy variables on
  * `process.env`. Undici's `EnvHttpProxyAgent` falls back to `process.env` for whichever of
@@ -62,6 +68,7 @@ function daemonPlatform(platform: NodeJS.Platform = process.platform): Platform 
  * invalid or stripped variable from `process.env`.
  */
 function applyGlobalProxyFromSanitizedEnv(variables: Env): () => void {
+  if (!globalProxyFromEnv) return () => {}
   const saved: Array<[string, string | undefined]> = []
   for (const key of Object.keys(process.env)) {
     if (PROXY_ENV_UPPER.has(key.toUpperCase())) {
@@ -70,7 +77,7 @@ function applyGlobalProxyFromSanitizedEnv(variables: Env): () => void {
     }
   }
   try {
-    return setGlobalProxyFromEnv(variables)
+    return globalProxyFromEnv(variables)
   } finally {
     for (const [key, value] of saved) {
       if (value !== undefined) process.env[key] = value
@@ -429,7 +436,7 @@ export function proxiedFetch(
       warn,
     )
     const noProxy = variables['NO_PROXY'] || variables['no_proxy'] || ''
-    if (!hasBypassRange(noProxy)) {
+    if (globalProxyFromEnv && !hasBypassRange(noProxy)) {
       const at = URL.parse(url)
       if (!at) return fetch(url, init)
       const { resolved } = resolveProxyFromEnv(at, variables, daemonPlatform())

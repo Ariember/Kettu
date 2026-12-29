@@ -256,6 +256,8 @@ export interface DaemonUpdaterDeps {
   /** The version skipped before this start, and how to keep the next one across restarts. */
   skipped?: string | null
   saveSkipped?: (version: string | null) => void
+  /** Optional override for release source URLs (used in tests). */
+  releaseSources?: () => string[]
   now?: () => number
   idlePollMs?: number
   installFlushMs?: number
@@ -1319,7 +1321,10 @@ export class DaemonUpdater implements AdminUpdates {
   }
 
   private sources(): string[] {
-    return resolveReleaseSources(this.deps.env[RELEASES_ENV], this.deps.releaseOptions())
+    return (
+      this.deps.releaseSources?.() ??
+      resolveReleaseSources(this.deps.env[RELEASES_ENV], this.deps.releaseOptions())
+    )
   }
 
   private channel(): UpdateChannel {

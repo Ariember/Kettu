@@ -867,14 +867,14 @@ describe('resumeMove', () => {
       const reqText = await readFile(reqFile, 'utf8')
       const ioError = Object.assign(new Error(`${code}: cannot read request`), { code })
 
-      await expect(
-        resumeMove(data, {
-          platform,
-          readRequestFile: async () => {
-            throw ioError
-          },
-        }),
-      ).rejects.toBe(ioError)
+      const err = await resumeMove(data, {
+        platform,
+        readRequestFile: async () => {
+          throw ioError
+        },
+      }).catch((error: unknown) => error)
+      expect(err).toBeInstanceOf(StuckError)
+      expect(err).toMatchObject({ state: 'request', cause: ioError })
 
       expect(await movePending(data)).toBe(true)
       expect(await readFile(reqFile, 'utf8')).toBe(reqText)
@@ -898,7 +898,9 @@ describe('resumeMove', () => {
       await chmod(reqFile, 0o000)
       try {
         expect(await movePending(data)).toBe(true)
-        await expect(resumeMove(data, { platform })).rejects.toMatchObject({ code: 'EACCES' })
+        const err = await resumeMove(data, { platform }).catch((error: unknown) => error)
+        expect(err).toBeInstanceOf(StuckError)
+        expect(err).toMatchObject({ state: 'request', cause: { code: 'EACCES' } })
         expect(await movePending(data)).toBe(true)
         expect(await lastMove(data)).toBeNull()
         expect((await readJson(state('projects.json'))).projects[0].path).toBe(from)

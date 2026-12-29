@@ -687,16 +687,17 @@ export function candidateBridgeDataDirs(input: {
   env: NodeJS.ProcessEnv
   cwd: string
 }): string[] {
+  const p = input.platform === 'win32' ? path.win32 : path.posix
   if (input.explicitData?.trim()) {
-    return [path.resolve(input.cwd, input.explicitData.trim())]
+    return [p.resolve(input.cwd, input.explicitData.trim())]
   }
   const envData = input.env[CLI_DATA_ENV]?.trim()
   if (envData) {
-    return [path.resolve(input.cwd, envData)]
+    return [p.resolve(input.cwd, envData)]
   }
   const daemonOverride = input.env[DATA_ENV]?.trim()
   if (daemonOverride) {
-    return [path.resolve(input.cwd, daemonOverride)]
+    return [p.resolve(input.cwd, daemonOverride)]
   }
   const desktop = desktopDataPath(input)
   let daemon: string | null = null

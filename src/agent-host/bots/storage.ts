@@ -2060,7 +2060,7 @@ export class BotStorage {
         const real = await realpath(target)
         // A part replaced by a link out of the space lists nothing.
         if (!withinWorkspaceRoot(real, rootReal, platform)) return []
-        return await listWorkspaceDir(real, folder, rootReal, platform)
+        return await listWorkspaceDir(real, folder, rootReal, platform, this.readDir)
       } catch (error) {
         // Cleanup can remove a part between realpath and readdir.
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []

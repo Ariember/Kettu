@@ -115,13 +115,11 @@ describe('createExec dedicated git status pool, queue budget, and priority', () 
     // Launch 6 slow git status calls (3 waves of 2 = 18s > 10s GIT_TIMEOUT_MS) and 4 local config calls.
     const statusTasks = Array.from({ length: 6 }, (_, i) =>
       runner.exec('git', ['status', '--porcelain=v2', `--wave=${i}`], {
-        cwd: `/repo-${i}`,
         timeoutMs: GIT_TIMEOUT_MS,
       }),
     )
     const localTasks = Array.from({ length: 4 }, (_, i) =>
       runner.exec('git', ['config', '--get', `remote.origin.url.${i}`], {
-        cwd: `/repo-${i}`,
         timeoutMs: GIT_TIMEOUT_MS,
       }),
     )

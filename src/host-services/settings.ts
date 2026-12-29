@@ -1,5 +1,5 @@
 import { createHash, randomInt } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { sameComputerAppId } from '@shared/computer-use'
 import {
@@ -21,6 +21,7 @@ import { HARNESS_IDS, isHarnessId, type AgentId, type HarnessId } from '@shared/
 import { isRetiredHarness } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import { newMoves, type ProjectFolderMove } from '@shared/project-move'
+import { hostKernel } from '../agent-host/native-kernel'
 import { marketplaceAfter } from '../agent-host/project-move/settings'
 import { parseSessionsFile, parseRoutinesFile } from '../agent-host/storage'
 import { withFileLock } from './atomic-write'
@@ -112,7 +113,10 @@ async function readSettingsDiskState(filePath: string): Promise<SettingsDiskRead
   let size: number
   for (let attempt = 0; ; attempt++) {
     try {
-      const [info, content] = await Promise.all([stat(filePath), readFile(filePath, 'utf8')])
+      const [info, content] = await Promise.all([
+        stat(filePath),
+        hostKernel().readStateFile(filePath),
+      ])
       text = content
       mtimeMs = info.mtimeMs
       size = info.size

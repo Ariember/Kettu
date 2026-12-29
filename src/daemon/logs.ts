@@ -177,13 +177,33 @@ interface LogFile {
   file: string
 }
 
+async function hasNonDirectoryAncestor(dir: string): Promise<boolean> {
+  let current = path.dirname(path.resolve(dir))
+  for (;;) {
+    try {
+      return !(await fs.stat(current)).isDirectory()
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOTDIR') return true
+      if (code !== 'ENOENT') return false
+    }
+    const parent = path.dirname(current)
+    if (parent === current) return false
+    current = parent
+  }
+}
+
 /** The process logs, each name's rotations oldest first. */
 async function logFiles(dir: string): Promise<LogFile[]> {
   let names: string[]
   try {
     names = await fs.readdir(dir)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      // On Windows, readdir through a regular file fails with ENOENT instead of ENOTDIR.
+      if (await hasNonDirectoryAncestor(dir)) throw error
+      return []
+    }
     throw error
   }
   const files: LogFile[] = []

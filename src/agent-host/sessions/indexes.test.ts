@@ -173,9 +173,10 @@ describe('Projects.list + SessionManager.projectActivitySnapshot integration', (
       }),
     )
 
+    const platform = process.platform === 'win32' ? 'win32' : 'darwin'
     const projects = new Projects({
       file: projectsFile(dir, () => {}),
-      platform: 'darwin',
+      platform,
       isDirectory: async () => true,
       realpath: async (p) => p,
     })
@@ -215,7 +216,7 @@ describe('Projects.list + SessionManager.projectActivitySnapshot integration', (
       diagnostics: new Diagnostics(),
       git: () => null,
       events,
-      platform: 'darwin',
+      platform,
       reportsDir: path.join(dir, 'reports'),
       settings: () =>
         ({

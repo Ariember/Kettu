@@ -285,7 +285,7 @@ function buildManager(options: {
   const outside =
     options.outside ??
     claudeOutside({
-      platform: 'darwin',
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
       home: options.home ?? dir,
       env: async () => ({}),
       log: () => {},

@@ -110,6 +110,7 @@ export function oldestOf(def, kettu) {
     def.launch.minimum,
     def.installs?.archive?.minimum,
     kettu?.BUNDLED.kettu.get(def.id)?.version,
+    def.registryId ? kettu?.BUNDLED.registry.get(def.registryId)?.version : null,
   ]
   return named.find((version) => typeof version === 'string') ?? null
 }

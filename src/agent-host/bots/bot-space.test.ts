@@ -106,19 +106,19 @@ describe('BotStorage space', () => {
     const stgConfig = new TextEncoder().encode('{"env":"stg"}')
     expect(devConfig.byteLength).toBe(prdConfig.byteLength)
 
-    const first = await storage.addToSpace(BOT, 'config.json', devConfig, 'darwin')
+    const first = await storage.addToSpace(BOT, 'config.json', devConfig, PLATFORM)
     expect(first.name).toBe('config.json')
 
     // Same name and length, different bytes: must save as next numbered name instead of reusing.
-    const second = await storage.addToSpace(BOT, 'config.json', prdConfig, 'darwin')
+    const second = await storage.addToSpace(BOT, 'config.json', prdConfig, PLATFORM)
     expect(second.name).toBe('config (2).json')
 
     // Re-uploading the second version reuses config (2).json instead of creating a third copy.
-    const secondAgain = await storage.addToSpace(BOT, 'config.json', prdConfig, 'darwin')
+    const secondAgain = await storage.addToSpace(BOT, 'config.json', prdConfig, PLATFORM)
     expect(secondAgain.name).toBe('config (2).json')
 
     // A third distinct same-length file advances to (3).
-    const third = await storage.addToSpace(BOT, 'config.json', stgConfig, 'darwin')
+    const third = await storage.addToSpace(BOT, 'config.json', stgConfig, PLATFORM)
     expect(third.name).toBe('config (3).json')
 
     expect(await readFile(path.join(root, 'inbox', 'config.json'), 'utf8')).toBe('{"env":"dev"}')
@@ -134,16 +134,16 @@ describe('BotStorage space', () => {
     largeA.fill(0x41)
     const largeB = new Uint8Array(largeA)
     largeB[largeB.length - 1] = 0x42
-    expect((await storage.addToSpace(BOT, 'blob.bin', largeA, 'darwin')).name).toBe('blob.bin')
-    expect((await storage.addToSpace(BOT, 'blob.bin', largeA, 'darwin')).name).toBe('blob.bin')
-    expect((await storage.addToSpace(BOT, 'blob.bin', largeB, 'darwin')).name).toBe('blob (2).bin')
+    expect((await storage.addToSpace(BOT, 'blob.bin', largeA, PLATFORM)).name).toBe('blob.bin')
+    expect((await storage.addToSpace(BOT, 'blob.bin', largeA, PLATFORM)).name).toBe('blob.bin')
+    expect((await storage.addToSpace(BOT, 'blob.bin', largeB, PLATFORM)).name).toBe('blob (2).bin')
 
     // A symlink in inbox with the same name and target bytes is never followed or reused.
     const outside = path.join(tmpDir, 'linked-target.txt')
     const linkBytes = new TextEncoder().encode('PASS')
     await writeFile(outside, linkBytes)
     await symlink(outside, path.join(root, 'inbox', 'status.txt'))
-    const saved = await storage.addToSpace(BOT, 'status.txt', linkBytes, 'darwin')
+    const saved = await storage.addToSpace(BOT, 'status.txt', linkBytes, PLATFORM)
     expect(saved.name).toBe('status (2).txt')
     expect(await readFile(path.join(root, 'inbox', 'status (2).txt'), 'utf8')).toBe('PASS')
   })
@@ -447,7 +447,7 @@ describe('BotStorage space', () => {
         return readdir(target, options as never)
       }) as typeof readdir,
     })
-    const space = await racingStorage.listSpace(BOT, 'darwin')
+    const space = await racingStorage.listSpace(BOT, PLATFORM)
     expect(space.inbox).toEqual([])
     expect(space.notes.map((e) => e.name)).toEqual(['plan.md'])
 
@@ -465,10 +465,10 @@ describe('BotStorage space', () => {
         return readdir(target, options as never)
       }) as typeof readdir,
     })
-    await expect(deniedStorage.listSpace(BOT, 'darwin')).rejects.toMatchObject({ code: 'EACCES' })
+    await expect(deniedStorage.listSpace(BOT, PLATFORM)).rejects.toMatchObject({ code: 'EACCES' })
 
     // 3. Explicit listWorkspace on a missing folder still reports an error.
-    await expect(racingStorage.listWorkspace(BOT, 'inbox', 'darwin')).rejects.toMatchObject({
+    await expect(racingStorage.listWorkspace(BOT, 'inbox', PLATFORM)).rejects.toMatchObject({
       code: 'ENOENT',
     })
   })
