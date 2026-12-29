@@ -3,13 +3,17 @@
 // sessions.dispatchRemote (plus local target discovery), and sessions.close
 // (with running-work pre-flight inspection), plus prepared-session live events.
 import { randomUUID } from 'node:crypto'
+import { platform } from 'node:process'
+import { isDeepStrictEqual } from 'node:util'
 import type { AgentStatus, HostEvent, Project, SessionSummary } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import type { RemoteDispatchParams } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
 import { PortRequestError } from '@shared/port-rpc'
 import { isProviderProtocol, PROVIDER_ID_RE, PROVIDER_MAX_MODEL_ID_CHARS } from '@shared/providers'
-import type { ConfigOption, SessionProviderView } from '@shared/thread'
+import type { ConfigOption, SessionProviderView, SlashCommand } from '@shared/thread'
+import { samePath } from '../../../src/agent-host/paths'
+import { parseAgentCommands } from './live-commands'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
@@ -77,6 +81,7 @@ export interface WirePreparedOption {
 
 export interface WirePreparedSession {
   preparedHandle: string
+  commandsHandle: string
   agentId: AgentId
   projectPath: string | null
   parentHandle: string | null
@@ -110,6 +115,8 @@ export interface PreparedCreateMatch {
 
 interface HeldPrepared {
   handle: string
+  commandsHandle: string
+  commands: SlashCommand[] | null
   sessionId: string
   agentId: AgentId
   projectPath: string | null
@@ -354,6 +361,7 @@ function projectPreparedNotices(summary: SessionSummary): string[] {
 function toWirePrepared(held: HeldPrepared): WirePreparedSession {
   return {
     preparedHandle: held.handle,
+    commandsHandle: held.commandsHandle,
     agentId: held.agentId,
     projectPath: held.projectPath,
     parentHandle: held.parentHandle,
@@ -659,23 +667,60 @@ export class SessionLifecycle {
     return { id: resolved.id, handle: resolved.handle }
   }
 
+  preparedCommands(handle: string) {
+    const held = this.held
+    if (held?.commandsHandle !== handle) return
+    return { agentId: held.agentId, commands: held.commands }
+  }
+
+  private matchesTarget(
+    summary: SessionSummary,
+    target: Pick<HeldPrepared, 'agentId' | 'projectPath' | 'parentId'>,
+  ): boolean {
+    if (
+      summary.origin !== 'user' ||
+      summary.bot != null ||
+      summary.agentId !== target.agentId ||
+      (summary.parentId ?? null) !== target.parentId ||
+      typeof summary.projectPath !== 'string'
+    )
+      return false
+    // A scratch session gets a private directory. Children use the parent's project.
+    if (target.projectPath === null) return summary.scratch || target.parentId !== null
+    return samePath(
+      summary.projectPath,
+      target.projectPath,
+      this.ctx.projectDirectory?.hostPlatform ?? platform,
+    )
+  }
+
   private buildHeld(
     summary: SessionSummary,
     projectPath: string | null,
     parentId: string | null,
     parentHandle: string | null,
-    handle: string = randomUUID(),
   ): HeldPrepared {
     const openedAt =
       typeof summary.prepared?.openedAt === 'number' &&
       Number.isSafeInteger(summary.prepared.openedAt)
         ? summary.prepared.openedAt
         : this.now()
-    const commandCount = Array.isArray(summary.prepared?.commands)
-      ? Math.min(summary.prepared.commands.length, MAX_PREPARED_COMMANDS)
-      : 0
+    const previous = this.held?.sessionId === summary.id ? this.held : null
+    // Older hosts omit commands. /btw needs a conversation, which a draft does not have yet.
+    const reported = summary.prepared?.commands
+    const commands =
+      reported === undefined
+        ? []
+        : Array.isArray(reported)
+          ? parseAgentCommands(reported).filter((command) => command.name !== 'btw')
+          : null
     return {
-      handle,
+      handle: previous?.handle ?? randomUUID(),
+      commandsHandle:
+        previous && isDeepStrictEqual(previous.commands, commands)
+          ? previous.commandsHandle
+          : randomUUID(),
+      commands,
       sessionId: summary.id,
       agentId: summary.agentId,
       projectPath,
@@ -684,7 +729,7 @@ export class SessionLifecycle {
       openedAt,
       provider: sanitizeProvider(summary.provider),
       options: projectPreparedOptions(summary.prepared?.config),
-      commandCount,
+      commandCount: Math.min(commands?.length ?? 0, MAX_PREPARED_COMMANDS),
       notices: projectPreparedNotices(summary),
     }
   }
@@ -692,19 +737,22 @@ export class SessionLifecycle {
   receive(event: HostEvent): void {
     if (event.type === 'session.summary') {
       const { summary } = event
-      if (!summary.prepared || summary.origin === 'bot_main' || summary.bot !== null) return
       const current = this.held
-      if (!current || current.agentId !== summary.agentId) return
-      if (summary.status !== 'ready') return
-      const nextOpenedAt = summary.prepared.openedAt ?? 0
-      if (current.sessionId !== summary.id && nextOpenedAt < current.openedAt) return
-      const handle = current.sessionId === summary.id ? current.handle : randomUUID()
+      if (
+        !current ||
+        !summary.prepared ||
+        summary.status !== 'ready' ||
+        !this.matchesTarget(summary, current)
+      )
+        return
+      // Settings changes can replace this window's prepared session for the same target.
+      if (current.sessionId !== summary.id && !(summary.prepared.openedAt > current.openedAt))
+        return
       const updated = this.buildHeld(
         summary,
         current.projectPath,
         current.parentId,
         current.parentHandle,
-        handle,
       )
       this.held = updated
       this.ctx.emit(0, { event: 'preparedChanged', prepared: toWirePrepared(updated) })
@@ -714,7 +762,7 @@ export class SessionLifecycle {
       this.attachAskedAt.delete(event.sessionId)
       if (this.discardedIds.delete(event.sessionId)) return
       if (this.held?.sessionId !== event.sessionId) return
-      this.prepareSeq += 1
+      // The old session can exit before sessions.prepare returns its replacement.
       this.held = null
       this.ctx.emit(0, { event: 'preparedChanged', prepared: null, exited: true })
     }
@@ -781,15 +829,18 @@ export class SessionLifecycle {
               .catch(() => {})
             return { action: 'prepare', prepared: this.held ? toWirePrepared(this.held) : null }
           }
+          if (
+            !this.matchesTarget(summary, {
+              agentId: req.agentId,
+              projectPath: validatedProject,
+              parentId,
+            }) ||
+            (prev?.sessionId === summary.id && !this.held)
+          )
+            throw new PreviewError('conflict')
           const previousDifferent =
             this.held && this.held.sessionId !== summary.id ? this.held.sessionId : null
-          const next = this.buildHeld(
-            summary,
-            validatedProject,
-            parentId,
-            parentHandle,
-            this.held?.sessionId === summary.id ? this.held.handle : randomUUID(),
-          )
+          const next = this.buildHeld(summary, validatedProject, parentId, parentHandle)
           this.held = next
           if (previousDifferent) {
             this.discardedIds.add(previousDifferent)

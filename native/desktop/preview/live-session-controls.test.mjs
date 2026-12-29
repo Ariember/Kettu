@@ -66,6 +66,7 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
   const records = [saved, child, archived]
   const calls = []
   const frames = []
+  let duringCommandList
   let runningWorkPayload = { sessions: [] }
   let runningWorkError = null
   let returnedQueue = [
@@ -240,9 +241,14 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
                   ],
                 },
               ],
-              commands: [{ name: 'help', description: 'Help' }],
+              commands: [{ name: 'help', description: 'Help', privateData: secret }],
               notices: [{ optionId: 'model', message: 'Ready' }],
             },
+          }
+        case 'commands.list':
+          duringCommandList?.()
+          return {
+            commands: [{ name: 'help', description: 'Custom help', origin: { kind: 'user' } }],
           }
         case 'agents.check':
           return [
@@ -357,11 +363,9 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
   assert.ok(savedHandle && childHandle)
 
   let token = 0
-  const invoke = async (data, id = 1) => {
+  const invoke = async (data, id = 1, service = 'sessions') => {
     const current = ++token
-    client.processLine(
-      JSON.stringify({ v: 1, id, op: 'service', service: 'sessions', token: current, data }),
-    )
+    client.processLine(JSON.stringify({ v: 1, id, op: 'service', service, token: current, data }))
     await client.drain()
     const index = frames.findIndex((f) => f.op === 'service' && f.token === current)
     assert.notEqual(index, -1)
@@ -696,6 +700,70 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
   const prepHandle = prep.data.prepared.preparedHandle
   assert.ok(prepHandle)
 
+  // The unbound draft uses only the current prepared command list, even across late updates.
+  const draftCommands = (commandsHandle, id = 9) =>
+    invoke({ action: 'list', commandsHandle }, id, 'commands')
+  const initial = prep.data.prepared.commandsHandle
+  assert.ok(initial && initial !== prepHandle)
+  const draft = await draftCommands(initial)
+  assert.equal(draft.data.sessionBound, false)
+  assert.equal(draft.data.agentState, 'loaded')
+  assert.equal(draft.data.agentId, 'codex')
+  assert.deepEqual(
+    draft.data.commands.map((c) => c.name),
+    ['user:help', 'help'],
+  )
+  assert.equal((await draftCommands(prepHandle)).error, 'conflict')
+  assert.equal((await draftCommands('')).error, 'invalid_request')
+  const updatePrepared = (commands, patch = {}) => {
+    client.receive({
+      type: 'session.summary',
+      summary: {
+        ...saved,
+        id: 'prep-1',
+        prepared: { openedAt: patch.id ? 150 : 100, commands, config: [], notices: [] },
+        ...patch,
+      },
+    })
+  }
+  const latestPrepared = () =>
+    frames.findLast((frame) => frame.data?.event === 'preparedChanged').data.prepared
+  updatePrepared([{ name: 'help', description: 'Help' }])
+  assert.equal(latestPrepared().commandsHandle, initial)
+  updatePrepared([], { id: 'other-project', projectPath: path.resolve('other-project') })
+  updatePrepared([], { id: 'other-parent', parentId: 'parent' })
+  updatePrepared([], { projectPath: path.resolve('other-project') })
+  assert.equal(latestPrepared().commandsHandle, initial)
+  const skill = { name: 'review', description: 'Review', kind: 'skill', privateData: secret }
+  duringCommandList = () => updatePrepared([skill])
+  assert.equal((await draftCommands(initial)).error, 'conflict')
+  duringCommandList = undefined
+  const updated = latestPrepared()
+  assert.equal(updated.preparedHandle, prepHandle)
+  assert.equal(updated.commandCount, 1)
+  assert.notEqual(updated.commandsHandle, initial)
+  assert.equal((await draftCommands(initial)).error, 'conflict')
+  assert.deepEqual(
+    (await draftCommands(updated.commandsHandle)).data.commands.map((c) => [c.name, c.kind]),
+    [
+      ['help', 'command'],
+      ['review', 'skill'],
+    ],
+  )
+  updatePrepared([skill, { name: 'btw' }, { name: 'bad/name' }])
+  const latest = latestPrepared().commandsHandle
+  assert.deepEqual(
+    (await draftCommands(latest)).data.commands.map((c) => c.name),
+    ['help', 'review'],
+  )
+  updatePrepared('malformed')
+  const failed = (await draftCommands(latestPrepared().commandsHandle)).data
+  assert.equal(failed.agentState, 'failed')
+  assert.deepEqual(
+    failed.commands.map((c) => c.name),
+    ['help'],
+  )
+
   const setOpt = await invoke(
     {
       action: 'setPreparedOption',
@@ -711,9 +779,17 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
     { sessionId: 'prep-1', optionId: 'model', value: 'gpt-5-mini' },
   ])
 
-  const disc = await invoke({ action: 'discard', preparedHandle: prepHandle }, 0)
+  // The host can replace the session on a settings change without an explicit prepare request.
+  updatePrepared([skill], { id: 'prep-after-settings' })
+  const replacement = latestPrepared()
+  assert.notEqual(replacement.preparedHandle, prepHandle)
+  assert.notEqual(replacement.commandsHandle, latest)
+  updatePrepared([])
+  assert.equal(latestPrepared().commandsHandle, replacement.commandsHandle)
+  const disc = await invoke({ action: 'discard', preparedHandle: replacement.preparedHandle }, 0)
   assert.deepEqual(disc.data, { action: 'discard', discarded: true })
-  assert.deepEqual(calls.at(-1), ['sessions.discard', { sessionId: 'prep-1' }])
+  assert.deepEqual(calls.at(-1), ['sessions.discard', { sessionId: 'prep-after-settings' }])
+  assert.equal((await draftCommands(replacement.commandsHandle)).error, 'conflict')
 
   const attach1 = await invoke({ action: 'attachEarly', handle: savedHandle })
   assert.deepEqual(attach1.data, {
@@ -777,7 +853,7 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
   // End-to-end LiveClient prepared-session adoption on `op: 'create'`:
   // 1) Prepare + checkagent + create adopts `preparedId: 'prep-1'` without discarding.
   await client.loadAgents()
-  await invoke({ action: 'prepare', agentId: 'codex', projectPath }, 0)
+  const toAdopt = await invoke({ action: 'prepare', agentId: 'codex', projectPath }, 0)
   client.processLine(
     JSON.stringify({
       v: 1,
@@ -806,6 +882,8 @@ export async function verifyLiveSessionControls(LiveClient, PortError) {
   assert.ok(adoptedCreate)
   assert.equal(adoptedCreate[1].preparedId, 'prep-1')
   assert.equal(calls.filter(([m]) => m === 'sessions.discard').length, discardsBeforeAdopt)
+  assert.equal((await draftCommands(toAdopt.data.prepared.commandsHandle)).error, 'conflict')
+  assert.equal((await draftCommands(toAdopt.data.prepared.commandsHandle, 10)).error, 'conflict')
 
   // 2) Failed `sessions.create` must discard the claimed prepared session cleanly.
   await invoke({ action: 'prepare', agentId: 'codex', projectPath, replace: true }, 0)
@@ -1016,6 +1094,7 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
             },
           ]
         case 'sessions.prepare':
+          if (data.replace) service.receive({ type: 'session.removed', sessionId: 'prep-direct-1' })
           return {
             ...saved,
             id: data.replace ? 'prep-direct-2' : 'prep-direct-1',
@@ -1491,7 +1570,12 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
   assert.equal(calls.length, callsBeforeAdopt)
 
   // Prepare + replace, then failed create must discard the claimed prepared session.
-  await run({ action: 'prepare', agentId: 'codex', projectPath, replace: true }, 0)
+  const beforeExit = await run({ action: 'prepare', agentId: 'codex', projectPath }, 0)
+  const afterExit = await run(
+    { action: 'prepare', agentId: 'codex', projectPath, replace: true },
+    0,
+  )
+  assert.notEqual(beforeExit.prepared.commandsHandle, afterExit.prepared.commandsHandle)
   const claimed2 = service.claimPreparedForCreate({ agentId: 'codex', projectPath })
   assert.equal(claimed2, 'prep-direct-2')
   await service.settlePreparedAfterCreate({ agentId: 'codex', projectPath }, null, claimed2)

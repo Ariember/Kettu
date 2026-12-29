@@ -666,6 +666,212 @@ fn cache_notice_keeps_both_actions_inline_and_distinguishes_dismiss_from_disable
     }
 }
 
+fn open_draft_slash(
+    h: &mut Harness,
+) -> (async_channel::Receiver<super::host::CommandLine>, u32, u32) {
+    use serde_json::json;
+
+    let (mut host, requests) = super::host::Host::fixture();
+    host.ready = true;
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.sessions[0].project = "/repo".into();
+        app.sessions[0].live.agent_id = "codex".into();
+        app.sessions[0].live.checked = Some(
+            serde_json::from_value(json!({
+                "id":"codex", "name":"Codex", "state":"available", "models":[], "modes":[]
+            }))
+            .unwrap(),
+        );
+        app.on_new_session_entered(0, cx);
+        app.composer.focus(window, cx);
+    });
+    let (prepare, data) = slash_request(&requests, "sessions");
+    assert_eq!(
+        data,
+        json!({"action":"prepare","agentId":"codex","projectPath":"/repo"})
+    );
+    h.draw();
+    h.window.simulate_input("/");
+    h.draw();
+    let (files, data) = slash_request(&requests, "commands");
+    assert_eq!(data, json!({"action":"list"}));
+    (requests, prepare, files)
+}
+
+fn slash_request(
+    requests: &async_channel::Receiver<super::host::CommandLine>,
+    name: &str,
+) -> (u32, serde_json::Value) {
+    use super::host::Request;
+    std::iter::from_fn(|| requests.try_recv().ok())
+        .find_map(|line| match line.request {
+            Request::Service {
+                service,
+                token,
+                data,
+            } if service == name => Some((token, data)),
+            Request::Create { .. } => panic!("completion submitted the draft"),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {name} request"))
+}
+
+#[test]
+fn draft_slash_refreshes_open_commands_and_only_sends_after_acceptance() {
+    use super::host::Request;
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (requests, prepare, files) = open_draft_slash(&mut h);
+        h.update(|app, window, cx| {
+            app.receive_commands(
+                0,
+                files,
+                Ok(json!({
+                    "action":"list","agentState":"draft","commands":[]
+                })),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        h.window.simulate_keystroke("enter");
+        h.read(|app, cx| assert_eq!(app.composer.value(cx), "/"));
+
+        let prepared = |handle: &str| {
+            json!({
+                "preparedHandle":"session","agentId":"codex","projectPath":"/repo",
+                "commandsHandle":handle,"commandCount":2
+            })
+        };
+        h.update(|app, window, cx| {
+            app.fixture_update(
+                json!({
+                    "op":"service","service":"sessions","id":0,"token":prepare,
+                    "data":{"action":"prepare","prepared":prepared("first")}
+                }),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        let (old, data) = slash_request(&requests, "commands");
+        assert_eq!(data, json!({"action":"list","commandsHandle":"first"}));
+        h.update(|app, window, cx| {
+            app.fixture_update(
+                json!({
+                    "op":"service","service":"sessions","id":0,"token":0,
+                    "data":{"event":"preparedChanged","prepared":prepared("latest")}
+                }),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        let (latest, data) = slash_request(&requests, "commands");
+        assert_eq!(data, json!({"action":"list","commandsHandle":"latest"}));
+        h.update(|app, window, cx| {
+            app.receive_commands(
+                0,
+                latest,
+                Ok(json!({
+                    "action":"list","agentState":"loaded","sessionBound":false,"agentId":"codex","commands":[
+                        {"name":"review","sourceKind":"agent"},
+                        {"name":"audit","sourceKind":"agent","kind":"skill"}
+                    ]
+                })),
+                window,
+                cx,
+            );
+            app.receive_commands(0, old, Err("conflict".into()), window, cx);
+            assert_eq!(app.highlighted_completion(cx).as_deref(), Some("/review"));
+        });
+        h.draw();
+        if dark {
+            h.window.simulate_keystroke("down");
+            h.window
+                .simulate_keystroke(if zh { "enter" } else { "tab" });
+        } else {
+            let point = bounds("composer-slash-item-1").unwrap().center();
+            h.window.simulate_mouse_move(point);
+            h.window.simulate_click(point, MouseButton::Left);
+        }
+        h.draw();
+        h.read(|app, cx| {
+            assert_eq!(app.composer.value(cx), "/audit ");
+            assert_eq!(app.composer.open_menu, None);
+            assert!(app.sessions[0].is_draft());
+        });
+        h.window.simulate_input("src");
+        h.window.simulate_keystroke("enter");
+        h.draw();
+        let sent =
+            std::iter::from_fn(|| requests.try_recv().ok()).find_map(|line| match line.request {
+                Request::Create { text, .. } => Some(text.text),
+                _ => None,
+            });
+        assert_eq!(sent.as_deref(), Some("/audit src"));
+    }
+}
+
+#[test]
+fn draft_slash_retries_preparation_and_ignores_the_previous_project() {
+    use serde_json::json;
+
+    let mut h = Harness::new(true, false, 960., 760., vec![]);
+    let (requests, prepare, files) = open_draft_slash(&mut h);
+    h.update(|app, window, cx| {
+        app.receive_commands(0, files, Ok(json!({
+            "action":"list","agentState":"draft","commands":[{"name":"help","sourceKind":"user"}]
+        })), window, cx);
+        app.fixture_update(json!({
+            "op":"service","service":"sessions","id":0,"token":prepare,"error":"agent_unavailable"
+        }), window, cx);
+        assert_eq!(app.highlighted_completion(cx).as_deref(), Some("/help"));
+    });
+    h.draw();
+    h.window.simulate_input("rev");
+    h.draw();
+    h.window.simulate_keystroke("enter");
+    let (retry, data) = slash_request(&requests, "sessions");
+    assert_eq!(data["replace"], true);
+    h.update(|app, window, cx| {
+        assert_eq!(app.composer.value(cx), "/rev");
+        app.sessions[0].project = "/new".into();
+        app.on_new_session_entered(0, cx);
+        app.fixture_update(json!({
+            "op":"service","service":"sessions","id":0,"token":retry,
+            "data":{"action":"prepare","prepared":{
+                "preparedHandle":"old","agentId":"codex","projectPath":"/repo","commandsHandle":"old-list"
+            }}
+        }), window, cx);
+        app.fixture_update(json!({
+            "op":"service","service":"sessions","id":0,"token":0,
+            "data":{"event":"preparedChanged","prepared":null,"exited":true}
+        }), window, cx);
+        assert!(matches!(app.draft_preparation(0), Some(crate::session_controls::PreparedPhase::Opening { .. })));
+    });
+    let (new, data) = slash_request(&requests, "sessions");
+    assert_eq!(data["projectPath"], "/new");
+    h.update(|app, window, cx| {
+        app.fixture_update(json!({
+            "op":"service","service":"sessions","id":0,"token":new,
+            "data":{"action":"prepare","prepared":{
+                "preparedHandle":"new","agentId":"codex","projectPath":"/new","commandsHandle":"new-list"
+            }}
+        }), window, cx);
+    });
+    h.draw();
+    assert_eq!(
+        slash_request(&requests, "commands").1["commandsHandle"],
+        "new-list"
+    );
+}
+
 #[test]
 fn mention_navigation_in_newline_mode_wraps_files_and_preserves_the_prefix() {
     for (zh, dark, width, height) in CASES {

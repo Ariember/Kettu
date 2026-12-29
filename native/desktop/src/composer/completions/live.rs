@@ -5,6 +5,7 @@ use crate::{
     commands_live::{AgentState, LiveCommand, apply_slash_draft, filter_commands},
     files_live::{Failure, Matches, State},
     host::live::Project,
+    session_controls::PreparedPhase,
     ui::Theme,
 };
 use gpui::{Context, SharedString, Window};
@@ -25,7 +26,7 @@ pub(super) enum Feedback {
     CommandsDisconnected,
     CommandsLoading,
     CommandsFailed,
-    CommandsDraft,
+    CommandsSelectAgent,
     CommandsArchived,
     CommandsAgentFailed,
     CommandsEmpty,
@@ -74,9 +75,9 @@ impl Feedback {
                 "Couldn’t load commands. Click or press Enter to retry.",
                 "无法加载命令。点击或按回车键重试。",
             ),
-            Self::CommandsDraft => t.tr(
-                "Showing Kettu commands. Agent commands appear after the session starts.",
-                "当前显示 Kettu 命令；会话启动后将加载智能体命令。",
+            Self::CommandsSelectAgent => t.tr(
+                "Choose an agent to load its commands.",
+                "请选择智能体以加载命令。",
             ),
             Self::CommandsArchived => t.tr(
                 "Archived session: showing Kettu commands only.",
@@ -96,11 +97,7 @@ impl Feedback {
     pub(super) fn partial(self) -> bool {
         matches!(
             self,
-            Self::Truncated
-                | Self::More
-                | Self::CommandsDraft
-                | Self::CommandsArchived
-                | Self::CommandsAgentFailed
+            Self::Truncated | Self::More | Self::CommandsArchived | Self::CommandsAgentFailed
         )
     }
 
@@ -458,13 +455,36 @@ impl Workbench {
             self.builtin_command_caps(self.active),
             self.theme,
         );
-        let rows = filter_commands(&merged, query)
+        let rows: Vec<_> = filter_commands(&merged, query)
             .into_iter()
             .map(Choice::LiveSlash)
             .collect();
         let feedback = match row.agent_state {
+            AgentState::Draft | AgentState::Failed if self.sessions[self.active].is_draft() => {
+                let phase = self.draft_preparation(self.active);
+                if row.agent_state == AgentState::Failed
+                    || matches!(phase, Some(PreparedPhase::Failed { .. }))
+                {
+                    Some(if rows.is_empty() {
+                        Feedback::CommandsFailed
+                    } else {
+                        Feedback::CommandsAgentFailed
+                    })
+                } else if !rows.is_empty() {
+                    None
+                } else if phase.is_some()
+                    || matches!(
+                        self.live_reason(self.active),
+                        Some("checking" | "detecting")
+                    )
+                {
+                    Some(Feedback::CommandsLoading)
+                } else {
+                    Some(Feedback::CommandsSelectAgent)
+                }
+            }
             AgentState::Failed => Some(Feedback::CommandsAgentFailed),
-            AgentState::Draft => Some(Feedback::CommandsDraft),
+            AgentState::Draft => None,
             AgentState::Archived => Some(Feedback::CommandsArchived),
             AgentState::Loaded if merged.is_empty() && query.is_empty() => {
                 Some(Feedback::CommandsEmpty)
@@ -679,8 +699,8 @@ mod tests {
         assert!(Feedback::CommandsAgentFailed.retryable());
         assert!(!Feedback::CommandsAgentFailed.blocks_submit());
         assert!(Feedback::CommandsAgentFailed.partial());
-        assert!(Feedback::CommandsDraft.partial());
-        assert!(!Feedback::CommandsDraft.blocks_submit());
+        assert!(!Feedback::CommandsSelectAgent.partial());
+        assert!(!Feedback::CommandsSelectAgent.blocks_submit());
         assert!(!Feedback::CommandsEmpty.blocks_submit());
         assert!(!Feedback::CommandsEmpty.partial());
     }

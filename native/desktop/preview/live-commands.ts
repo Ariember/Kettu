@@ -1,6 +1,6 @@
 // Live slash commands service for GPUI --live mode. Loads Kettu user/plugin commands
-// via `commands.list` and active session agent commands from the bound SessionView
-// (or read-only `sessions.snapshot`), merges and qualifies collisions per upstream
+// via `commands.list` and agent commands from the draft's prepared session or
+// the bound SessionView (or read-only `sessions.snapshot`), merges collisions per upstream
 // slash-list semantics, verifies row/session ownership across awaits, and projects
 // a strict credential- and path-free wire payload.
 import type { HostEvent, KettuCommand } from '@shared/agent-host'
@@ -23,7 +23,7 @@ const MAX_DESC_CHARS = 240
 const MAX_HINT_CHARS = 120
 const MAX_SOURCE_LABEL_CHARS = 64
 
-const LIST_KEYS = new Set(['action'])
+const LIST_KEYS = new Set(['action', 'commandsHandle'])
 
 const HARNESS_LABELS: Readonly<Record<string, string>> = {
   'claude-code': 'Claude Code',
@@ -71,7 +71,7 @@ export interface WireCommandsListResult {
 
 export type CommandsServiceContext = ServiceContext
 
-type ParsedRequest = { action: 'list' }
+type ParsedRequest = { action: 'list'; commandsHandle?: string }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -129,13 +129,17 @@ function parseRequestToken(token: number): number {
 
 function parseRequest(data: unknown): ParsedRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
-  const { action } = data
+  const { action, commandsHandle } = data
   if (typeof action !== 'string') throw new PreviewError('invalid_request')
   if (action !== 'list') throw new PreviewError('unsupported_op')
   for (const key of Object.keys(data)) {
     if (!LIST_KEYS.has(key)) throw new PreviewError('unexpected_field')
   }
-  return { action: 'list' }
+  if (commandsHandle === undefined) return { action }
+  if (typeof commandsHandle !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(commandsHandle)) {
+    throw new PreviewError('invalid_request')
+  }
+  return { action, commandsHandle }
 }
 
 function parseCommandName(value: unknown): string | null {
@@ -205,7 +209,7 @@ function parseKettuCommands(raw: unknown): KettuCommand[] {
   return out
 }
 
-function parseAgentCommands(raw: unknown): SlashCommand[] {
+export function parseAgentCommands(raw: unknown): SlashCommand[] {
   if (!Array.isArray(raw)) throw new PreviewError('snapshot_failed')
   const out: SlashCommand[] = []
   for (const item of raw) {
@@ -333,9 +337,10 @@ export class CommandsService {
     if (this.closed) throw new PreviewError('request_failed')
     const rowId = parseRowId(id)
     parseRequestToken(token)
-    parseRequest(data)
+    const { commandsHandle } = parseRequest(data)
 
     const sessionId = this.resolveBoundSession(rowId)
+    if (commandsHandle && sessionId !== null) throw new PreviewError('conflict')
     const summary = sessionId ? this.context.sessionDirectory.get(sessionId) : undefined
     let agentId: AgentId | null = summary ? this.assertLiveAgent(summary.agentId) : null
     let agentState: WireAgentCommandsState = 'draft'
@@ -353,7 +358,22 @@ export class CommandsService {
       throw new PreviewError('conflict')
     }
 
-    if (sessionId !== null) {
+    if (commandsHandle) {
+      // A replacement, discard or adoption can invalidate this handle during commands.list.
+      const prepared = this.context.sessionDirectory
+        .preparedSource()
+        ?.preparedCommands(commandsHandle)
+      if (!prepared) throw new PreviewError('conflict')
+      agentId = this.assertLiveAgent(prepared.agentId)
+      if (!agentId) throw new PreviewError('request_failed')
+      if (prepared.commands === null) {
+        agentState = 'failed'
+        agentError = 'snapshot_failed'
+      } else {
+        agentCommands = prepared.commands
+        agentState = 'loaded'
+      }
+    } else if (sessionId !== null) {
       if (summary?.archivedAt != null) {
         agentState = 'archived'
       } else {

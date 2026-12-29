@@ -1,5 +1,5 @@
 //! Live slash command catalog for GPUI `--live` mode.
-//! Loads Kettu commands (`commands.list`) and active session agent commands
+//! Loads Kettu commands (`commands.list`) and prepared or active session commands
 //! through the `commands` desktop service, validates row + session + token
 //! ownership on every response, and provides upstream-aligned filtering and
 //! draft-only insertion helpers.
@@ -10,7 +10,7 @@ use gpui::{Context, SharedString, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Workbench, composer::ComposerMenu, ui::Theme};
+use crate::{Workbench, composer::ComposerMenu, session_controls::PreparedPhase, ui::Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandKind {
@@ -68,6 +68,8 @@ pub(crate) struct RowKey {
     pub(crate) session_key: Option<String>,
     pub(crate) agent_id: String,
     pub(crate) archived: bool,
+    // The host rotates this handle when the prepared command list changes.
+    pub(crate) commands_handle: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -95,6 +97,12 @@ pub(crate) enum ReceiveOutcome {
 }
 
 impl State {
+    pub(crate) fn invalidate(&mut self, id: usize) {
+        if let Some(row) = self.rows.get_mut(&id) {
+            row.dirty = true;
+        }
+    }
+
     pub(crate) fn row_for(&self, id: usize, key: &RowKey) -> Option<&RowState> {
         self.rows.get(&id).filter(|row| row.key == *key)
     }
@@ -157,8 +165,8 @@ impl State {
                 for row in self.rows.values_mut() {
                     row.dirty = true;
                 }
-            } else if let Some(row) = self.rows.get_mut(&id) {
-                row.dirty = true;
+            } else {
+                self.invalidate(id);
             }
             return if active_slash_open {
                 ReceiveOutcome::RefreshRow
@@ -176,21 +184,23 @@ impl State {
         row.in_flight = None;
         row.loading = false;
 
-        match result {
-            Ok(value) => match parse_list_response(value) {
-                Ok(parsed) => {
-                    row.commands = parsed.commands;
-                    row.agent_state = parsed.agent_state;
-                    row.loaded = true;
-                    row.dirty = false;
-                    row.error = None;
-                }
-                Err(code) => {
-                    row.commands.clear();
-                    row.loaded = false;
-                    row.error = Some(code.to_owned());
-                }
-            },
+        let parsed = result.and_then(|value| {
+            if current_key.commands_handle.is_some()
+                && (value["sessionBound"] != false
+                    || value["agentId"] != current_key.agent_id
+                    || !matches!(value["agentState"].as_str(), Some("loaded" | "failed")))
+            {
+                return Err("conflict".into());
+            }
+            parse_list_response(value).map_err(str::to_owned)
+        });
+        match parsed {
+            Ok(parsed) => {
+                row.commands = parsed.commands;
+                row.agent_state = parsed.agent_state;
+                row.loaded = true;
+                row.error = None;
+            }
             Err(code) => {
                 row.commands.clear();
                 row.loaded = false;
@@ -416,6 +426,10 @@ impl Workbench {
             session_key: session.live.session_key().map(str::to_owned),
             agent_id: session.live.agent_id.clone(),
             archived: session.archived,
+            commands_handle: self
+                .draft_preparation(id)
+                .and_then(|phase| phase.ready())
+                .map(|prep| prep.commands_handle.clone()),
         })
     }
 
@@ -423,13 +437,30 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() {
             return;
         }
-        let Some(key) = self.live_commands_row_key(id) else {
+        let Some(mut key) = self.live_commands_row_key(id) else {
             return;
         };
+        if self.sessions[id].is_draft() {
+            let phase = self.draft_preparation(id);
+            let retry_agent = retry
+                && (matches!(phase, Some(PreparedPhase::Failed { .. }))
+                    || self
+                        .live_commands
+                        .row_for(id, &key)
+                        .is_some_and(|row| row.agent_state == AgentState::Failed));
+            if phase.is_none() || retry_agent {
+                self.prepare_for_draft_row(id, retry_agent, cx);
+                key.commands_handle = None;
+            }
+        }
         if !self.live_commands.needs_load(id, &key, retry) {
             return;
         }
-        let Some(token) = self.send_service("commands", id, json!({ "action": "list" }), cx) else {
+        let mut data = json!({ "action": "list" });
+        if let Some(handle) = &key.commands_handle {
+            data["commandsHandle"] = json!(handle);
+        }
+        let Some(token) = self.send_service("commands", id, data, cx) else {
             return;
         };
         self.live_commands.begin_load(id, key, token);
@@ -461,7 +492,7 @@ impl Workbench {
                 cx.notify();
             }
             ReceiveOutcome::RefreshRow => {
-                self.request_live_commands(id, true, cx);
+                self.request_live_commands(id, false, cx);
             }
         }
     }
@@ -593,17 +624,46 @@ mod tests {
     }
 
     #[test]
+    fn draft_slash_rejects_another_agent_and_refreshes_changes_during_a_load() {
+        let key = RowKey {
+            agent_id: "codex".into(),
+            commands_handle: Some("prepared-commands".into()),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        let response = |agent: &str| {
+            json!({
+                "action":"list","sessionBound":false,"agentId":agent,"agentState":"loaded",
+                "commands":[{"name":"review","sourceKind":"agent"}]
+            })
+        };
+        state.begin_load(0, key.clone(), 1);
+        state.apply_response(0, 1, &key, true, Ok(response("claude-code")));
+        let row = state.row_for(0, &key).unwrap();
+        assert_eq!(row.error.as_deref(), Some("conflict"));
+        assert!(row.commands.is_empty());
+        state.begin_load(0, key.clone(), 2);
+        state.invalidate(0);
+        assert!(!state.needs_load(0, &key, false));
+        state.apply_response(0, 2, &key, true, Ok(response("codex")));
+        assert!(state.needs_load(0, &key, false));
+        state.begin_load(0, key.clone(), 3);
+        state.apply_response(0, 3, &key, true, Ok(response("codex")));
+        assert!(!state.needs_load(0, &key, false));
+    }
+
+    #[test]
     fn response_checks_token_row_and_session_binding_and_preserves_errors() {
         let mut state = State::default();
         let key_a = RowKey {
             session_key: Some("sess-a".into()),
             agent_id: "claude-code".into(),
-            archived: false,
+            ..Default::default()
         };
         let key_b = RowKey {
             session_key: Some("sess-b".into()),
             agent_id: "codex".into(),
-            archived: false,
+            ..Default::default()
         };
 
         assert!(state.needs_load(0, &key_a, false));

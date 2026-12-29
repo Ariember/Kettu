@@ -30,6 +30,7 @@ type Summary = ReturnType<typeof liveSummary> & {
   autoArchived?: true
 }
 type CacheSource = Parameters<typeof projectLiveSummaryCache>[0]
+type PreparedSource = PreparedCreateSource & Pick<SessionLifecycle, 'preparedCommands'>
 
 interface Entry {
   summary: Summary
@@ -178,7 +179,7 @@ export class SessionDirectory {
   private creating = 0
   private readonly byRawParent = new Map<string, Set<Entry>>()
   private childListener?: (sessions: Summary[]) => void
-  private prepared?: PreparedCreateSource
+  private prepared?: PreparedSource
 
   constructor(
     private readonly pending: (id: number) => boolean | Promise<void>,
@@ -212,11 +213,11 @@ export class SessionDirectory {
     this.childListener = listener
   }
 
-  bindPreparedSource(source: PreparedCreateSource | undefined): void {
+  bindPreparedSource(source: PreparedSource | undefined): void {
     this.prepared = source
   }
 
-  preparedSource(): PreparedCreateSource | undefined {
+  preparedSource(): PreparedSource | undefined {
     return this.prepared
   }
 
@@ -994,7 +995,7 @@ export class SessionsService {
         return ctx.sessionDirectory.track(summary)
       })
     }
-    this.ctx.sessionDirectory.bindPreparedSource(this)
+    this.ctx.sessionDirectory.bindPreparedSource(this.lifecycle)
     this.ctx.sessionDirectory.onChildrenChanged((sessions) => {
       this.ctx.emit(0, { event: 'children', sessions })
     })

@@ -134,7 +134,8 @@ pub(super) async fn exercise(
                                 assert!(!agent.is_empty());
                                 json!({"action":"prepare","prepared":{
                                     "agentId":agent, "projectPath":data["projectPath"],
-                                    "preparedHandle":"a".repeat(48),"options":[],"notices":[]
+                                    "preparedHandle":"a".repeat(48),"commandsHandle":"b".repeat(48),
+                                    "options":[],"notices":[]
                                 }, "reused":false})
                             },
                             "attachEarly" => json!({"action":action,"handle":data["handle"].as_str().unwrap(),"attached":true,"throttled":false}),

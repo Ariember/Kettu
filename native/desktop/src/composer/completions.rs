@@ -635,6 +635,10 @@ impl Workbench {
         let selection = self.composer.input.read(cx).selected_range();
         let at_end = selection == (text.len()..text.len());
         if at_end && slash_query_for_mode(text, self.live.is_some()).is_some() {
+            // File commands can change outside Kettu between menu openings.
+            if self.live.is_some() && self.composer.open_menu != Some(ComposerMenu::Slash) {
+                self.live_commands.invalidate(self.active);
+            }
             self.composer.open_menu = Some(ComposerMenu::Slash);
             self.composer.clear_mention_browse();
             self.live_market.contributions.clear_mention_search_quiet();
@@ -949,6 +953,14 @@ impl Workbench {
             )
         };
         let choices = self.inline_choices(cx);
+        if slash
+            && self.live.is_some()
+            && self.sessions[self.active].is_draft()
+            && choices.rows.is_empty()
+            && choices.feedback.is_none()
+        {
+            return gpui::Empty.into_any_element();
+        }
         let has_bot_rows = !slash
             && browse_folder.is_none()
             && choices
@@ -1775,6 +1787,7 @@ impl Workbench {
             panel,
             cx,
         )
+        .into_any_element()
     }
 
     #[cfg(feature = "visual-tests")]

@@ -30,6 +30,7 @@ pub(crate) struct PreparedOption {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PreparedSession {
     pub(crate) prepared_handle: String,
+    pub(crate) commands_handle: String,
     pub(crate) agent_id: String,
     #[serde(default)]
     pub(crate) project_path: Option<String>,
@@ -46,6 +47,7 @@ pub(crate) enum PreparedPhase {
     #[default]
     Idle,
     Opening {
+        token: u32,
         agent_id: String,
         project_path: Option<String>,
     },
@@ -64,6 +66,7 @@ impl PreparedPhase {
             Self::Opening {
                 agent_id: a,
                 project_path: p,
+                ..
             }
             | Self::Failed {
                 agent_id: a,
@@ -339,26 +342,24 @@ impl Workbench {
         out
     }
 
-    pub(crate) fn draft_prepare_target(&self, id: usize) -> Option<(String, Option<String>)> {
+    pub(crate) fn draft_prepare_target(&self, id: usize) -> Option<(&str, Option<&str>)> {
         let session = self.sessions.get(id)?;
         if !session.live.is_draft() {
             return None;
         }
-        let agent_id = session
-            .live
-            .checked
-            .as_ref()
-            .map(|a| a.id.clone())
-            .filter(|id| !id.is_empty())
-            .or_else(|| {
-                (!session.live.agent_id.is_empty()).then(|| session.live.agent_id.clone())
-            })?;
+        let agent_id = session.live.checked.as_ref()?.id.as_str();
         let project_path = if session.project.trim().is_empty() || session.live.is_scratch() {
             None
         } else {
-            Some(session.project.clone())
+            Some(session.project.as_str())
         };
         Some((agent_id, project_path))
+    }
+
+    pub(crate) fn draft_preparation(&self, id: usize) -> Option<&PreparedPhase> {
+        let (agent, project) = self.draft_prepare_target(id)?;
+        let phase = &self.session_controls.lifecycle.prepared;
+        phase.matches_target(agent, project).then_some(phase)
     }
 
     /// Pre-warms a prepared session for `agent_id` and optional `project_path` via `sessions.prepare`.
@@ -379,12 +380,11 @@ impl Workbench {
                 .lifecycle
                 .prepared
                 .matches_target(agent_id, project_path)
-            && !matches!(
+        {
+            return !matches!(
                 self.session_controls.lifecycle.prepared,
                 PreparedPhase::Failed { .. }
-            )
-        {
-            return true;
+            );
         }
         let mut payload = json!({
             "action": "prepare",
@@ -401,10 +401,6 @@ impl Workbench {
                 obj.insert("replace".into(), json!(true));
             }
         }
-        self.session_controls.lifecycle.prepared = PreparedPhase::Opening {
-            agent_id: agent_id.to_owned(),
-            project_path: project_path.map(str::to_owned),
-        };
         let Some(token) = self.send_service("sessions", 0, payload, cx) else {
             self.session_controls.lifecycle.prepared = PreparedPhase::Failed {
                 agent_id: agent_id.to_owned(),
@@ -413,6 +409,11 @@ impl Workbench {
             };
             cx.notify();
             return false;
+        };
+        self.session_controls.lifecycle.prepared = PreparedPhase::Opening {
+            token,
+            agent_id: agent_id.to_owned(),
+            project_path: project_path.map(str::to_owned),
         };
         self.session_controls.track(
             token,
@@ -435,6 +436,8 @@ impl Workbench {
         let Some((agent_id, project_path)) = self.draft_prepare_target(id) else {
             return false;
         };
+        let agent_id = agent_id.to_owned();
+        let project_path = project_path.map(str::to_owned);
         self.prepare_session(&agent_id, project_path.as_deref(), None, replace, cx)
     }
 
@@ -463,24 +466,6 @@ impl Workbench {
             .track(token, PendingOp::DiscardPrepared);
         cx.notify();
         true
-    }
-
-    /// Retries preparing after a failed prepare.
-    #[allow(dead_code)]
-    pub(crate) fn retry_prepare_session(&mut self, cx: &mut Context<Self>) -> bool {
-        let target = match &self.session_controls.lifecycle.prepared {
-            PreparedPhase::Failed {
-                agent_id,
-                project_path,
-                ..
-            } => Some((agent_id.clone(), project_path.clone())),
-            PreparedPhase::Ready(p) => Some((p.agent_id.clone(), p.project_path.clone())),
-            _ => None,
-        };
-        let Some((agent_id, project_path)) = target else {
-            return false;
-        };
-        self.prepare_session(&agent_id, project_path.as_deref(), None, true, cx)
     }
 
     /// Asks the host to attach an idle-released session early via `sessions.attachEarly`.
@@ -977,12 +962,28 @@ impl Workbench {
     }
 
     pub(super) fn handle_prepared_changed_event(&mut self, data: &Value) {
-        if let Some(raw) = data.get("prepared") {
-            if raw.is_null() {
-                self.session_controls.lifecycle.prepared = PreparedPhase::Idle;
-            } else if let Ok(prep) = serde_json::from_value::<PreparedSession>(raw.clone()) {
-                self.session_controls.lifecycle.prepared = PreparedPhase::Ready(prep);
-            }
+        let Some(raw) = data.get("prepared") else {
+            return;
+        };
+        let phase = &mut self.session_controls.lifecycle.prepared;
+        if raw.is_null() {
+            // The previous session may exit while its replacement is still opening.
+            let PreparedPhase::Ready(current) = phase else {
+                return;
+            };
+            *phase = if data["exited"] == true {
+                PreparedPhase::Failed {
+                    agent_id: current.agent_id.clone(),
+                    project_path: current.project_path.clone(),
+                    error: "agent_unavailable".into(),
+                }
+            } else {
+                PreparedPhase::Idle
+            };
+        } else if let Ok(prep) = serde_json::from_value::<PreparedSession>(raw.clone())
+            && phase.matches_target(&prep.agent_id, prep.project_path.as_deref())
+        {
+            *phase = PreparedPhase::Ready(prep);
         }
     }
 }

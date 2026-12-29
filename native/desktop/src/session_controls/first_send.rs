@@ -66,23 +66,9 @@ impl Workbench {
         if has_worktree || has_role || explicit_provider {
             return None;
         }
-        let (agent_id, project_path) = self.draft_prepare_target(id)?;
-        let matches = self
-            .session_controls
-            .lifecycle
-            .prepared
-            .matches_target(&agent_id, project_path.as_deref());
-        if !matches {
-            return None;
-        }
-        let prev = std::mem::take(&mut self.session_controls.lifecycle.prepared);
-        match prev {
-            PreparedPhase::Ready(prep) => Some(prep.prepared_handle),
-            other => {
-                self.session_controls.lifecycle.prepared = other;
-                None
-            }
-        }
+        let handle = self.draft_preparation(id)?.ready()?.prepared_handle.clone();
+        self.session_controls.lifecycle.prepared = PreparedPhase::Idle;
+        Some(handle)
     }
 
     /// Reconciles prepared state after a first-turn `sessions.create` finishes or fails.
@@ -98,13 +84,7 @@ impl Workbench {
             self.discard_prepared_session(cx);
             return;
         }
-        if let Some((agent_id, project_path)) = self.draft_prepare_target(id)
-            && self
-                .session_controls
-                .lifecycle
-                .prepared
-                .matches_target(&agent_id, project_path.as_deref())
-        {
+        if self.draft_preparation(id).is_some() {
             self.discard_prepared_session(cx);
         }
     }

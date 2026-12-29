@@ -1173,6 +1173,12 @@ impl Workbench {
         let Some(op) = self.session_controls.take(token) else {
             return false;
         };
+        // A newer prepare or a pushed summary already superseded this reply.
+        if matches!(op, PendingOp::Prepare { .. })
+            && !matches!(self.session_controls.lifecycle.prepared, PreparedPhase::Opening { token: pending, .. } if pending == token)
+        {
+            return true;
+        }
         let t = self.theme;
         match result {
             Err(code) => {
@@ -1555,21 +1561,25 @@ impl Workbench {
                 agent_id,
                 project_path,
             } => {
-                if let Ok(reply) = serde_json::from_value::<WirePrepareReply>(value.clone())
-                    && reply.action == "prepare"
-                {
-                    if let Some(prep) = reply.prepared {
-                        self.session_controls.lifecycle.prepared = PreparedPhase::Ready(prep);
-                    } else if reply.adopted
-                        || self
-                            .session_controls
-                            .lifecycle
-                            .prepared
-                            .matches_target(&agent_id, project_path.as_deref())
+                let reply = serde_json::from_value::<WirePrepareReply>(value.clone());
+                self.session_controls.lifecycle.prepared = match reply {
+                    Ok(reply) if reply.action == "prepare" && reply.adopted => PreparedPhase::Idle,
+                    Ok(WirePrepareReply {
+                        action,
+                        prepared: Some(prep),
+                        ..
+                    }) if action == "prepare"
+                        && prep.agent_id == agent_id
+                        && prep.project_path == project_path =>
                     {
-                        self.session_controls.lifecycle.prepared = PreparedPhase::Idle;
+                        PreparedPhase::Ready(prep)
                     }
-                }
+                    _ => PreparedPhase::Failed {
+                        agent_id,
+                        project_path,
+                        error: "request_failed".into(),
+                    },
+                };
             }
             PendingOp::AttachEarly { id, explicit } => {
                 if let Ok(reply) = serde_json::from_value::<WireAttachEarlyReply>(value.clone())
@@ -1875,6 +1885,7 @@ mod tests {
         let mut state = State::default();
         let prep = PreparedSession {
             prepared_handle: "prep-h1".into(),
+            commands_handle: "commands-h1".into(),
             agent_id: "codex".into(),
             project_path: Some("/repo".into()),
             command_count: 2,
