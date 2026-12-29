@@ -6,11 +6,12 @@ Guidance for coding agents working in this repository. `CLAUDE.md` imports this 
 
 This repository is an independently maintained fork of Kettu. The project owner sets priorities, approves changes and chooses branches here. The upstream issue, approval, CLA, release and pull request workflows in the contributing guides apply only when contributing upstream. Preserve the licenses, notices and attribution of the code, fonts and artwork.
 
+Choose branches for development, commits and releases according to each task's requirements. Check the current branch and `git status --short` before editing, preserve existing work and review the diff before handing it back.
+
 Kettu is a workbench for terminal coding agents. The [native desktop](./native/desktop) uses Rust and GPUI. See [README.md](./README.md), [ROADMAP.md](./ROADMAP.md) and [the desktop guide](./docs/gpui-desktop.md).
 
 ### Native desktop work
 
-- Develop, commit and release directly on `main`, including Rust and GPUI changes. The migration branch `rust` is retired. Check the current branch and `git status --short` before editing, preserve existing work and review the diff before handing it back.
 - Draw the desktop UI in GPUI. Use the shared theme tokens, translations and workbench images as visual references.
 - Reuse the existing TypeScript services and their host contract. The side browser remains out of scope for the native desktop.
 - Keep the demo and `--test-host` isolated. Real service access must be explicit. Let the host own credentials and persisted sessions, surface connection failures and never substitute a simulated answer for a failed request.
