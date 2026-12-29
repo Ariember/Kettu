@@ -27,7 +27,7 @@ import {
 } from './topics'
 
 export type { GuideFlags, GuideTopic }
-export { NATIVE_REPLY_CARD_KINDS, replyCardsPrompt } from './reply-cards'
+export { replyCardsPrompt }
 
 export const GUIDE_TOOL = 'read_kettu_guide'
 
@@ -252,8 +252,11 @@ export function guidePrompt(
   if (topicVisible('artifacts')) {
     uses.push(['show the user a page, report or document', ['artifacts']])
   }
-  if (topicVisible('genui')) {
-    uses.push(['render an interactive UI card inline in the conversation', ['genui']])
+  if (topicVisible('genui') && !disabledTools?.has('render_ui')) {
+    uses.push([
+      'use render_ui to collect a structured answer, update a card in place or show an offline HTML app',
+      ['genui'],
+    ])
   }
   if (topicVisible('sessions')) {
     uses.push(['hand work to another session or agent', ['sessions']])

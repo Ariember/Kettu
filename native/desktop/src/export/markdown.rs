@@ -198,7 +198,7 @@ fn without_thinking(mut text: &str) -> &str {
 }
 
 pub(crate) fn assistant_markdown(text: &str) -> String {
-    message_markdown(&super::reply_cards::as_markdown(without_thinking(text)))
+    message_markdown(without_thinking(text))
 }
 
 #[cfg(test)]

@@ -327,30 +327,6 @@ fn builtin_group_runtime_note(id: &str, t: Theme) -> &'static str {
     }
 }
 
-/// Built-in reply card kinds (matching `src/shared/reply-cards/types.ts`).
-const REPLY_CARD_KINDS: [(&str, &str, &str); 20] = [
-    ("stats", "Figures", "数字"),
-    ("chart", "Chart", "图表"),
-    ("usage", "Usage", "用量"),
-    ("points", "Points", "要点"),
-    ("compare", "Comparison", "对比"),
-    ("checks", "Checks", "检查结果"),
-    ("steps", "Progress", "进度"),
-    ("facts", "Facts", "信息"),
-    ("table", "Table", "表格"),
-    ("links", "Links", "链接"),
-    ("files", "Changes", "改动"),
-    ("gallery", "Pictures", "图片"),
-    ("code", "Code", "代码讲解"),
-    ("timeline", "Timeline", "时间线"),
-    ("choice", "Choice", "选择"),
-    ("ask", "Questions", "连问"),
-    ("form", "Values", "参数"),
-    ("todo", "To-dos", "待办"),
-    ("draft", "Draft", "草稿"),
-    ("app", "App", "小程序"),
-];
-
 pub(crate) fn tokens_of(bytes: u64) -> u64 {
     bytes.div_ceil(4)
 }
@@ -786,35 +762,27 @@ fn render_filter_bar_end(
     )
 }
 
-/// Built-in reply cards pill list (`CardsBeside` in `installed-cards.tsx`).
+const BUILTIN_CARD_ENGINE_COUNT: usize = 1;
+
 fn render_builtin_cards_shelf(t: Theme) -> Div {
     let scale = t.ui_scale();
     installed_shelf(
-        t.tr("Built in", "内置"),
-        Some(SharedString::from(t.tr(
-            "Always there, on every device",
-            "一直都在，每台设备上都有",
-        ))),
+        "OpenUI",
+        Some(t.tr("Built in", "内置").into()),
         None,
         true,
         t,
     )
     .child(
-        row()
+        crate::ui::test_target(div(), "installed-openui")
             .w_full()
-            .flex_wrap()
-            .gap(px(8.))
-            .children(REPLY_CARD_KINDS.into_iter().map(|(_, en, zh)| {
-                row()
-                    .h(px(28. * scale))
-                    .px(px(12.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .text_size(px(13. * scale))
-                    .text_color(t.c("text-secondary"))
-                    .child(t.tr(en, zh))
-            })),
+            .text_size(px(13. * scale))
+            .line_height(px(19. * scale))
+            .text_color(t.c("text-secondary"))
+            .child(t.tr(
+                "Explore charts and tables or fill out forms directly in agent replies.",
+                "直接在智能体回复中查看图表和表格，填写交互表单。",
+            )),
     )
 }
 
@@ -893,7 +861,6 @@ impl Workbench {
         let filter = filter_override.unwrap_or_else(|| self.live_market.current_installed_filter());
         let counts = self.compute_live_installed_counts(Some(overview));
         let looks_count = self.installed_looks_count();
-        let cards_count: usize = 0;
 
         if filter == InstalledFilter::Builtin {
             self.ensure_live_builtin_agents_loaded(cx);
@@ -943,7 +910,7 @@ impl Workbench {
                 InstalledFilter::Workflows => Some(counts.workflows),
                 InstalledFilter::Plugins => Some(counts.plugins),
                 InstalledFilter::Themes => Some(looks_count),
-                InstalledFilter::Cards => Some(cards_count),
+                InstalledFilter::Cards => Some(BUILTIN_CARD_ENGINE_COUNT),
             }
         };
 
@@ -1058,7 +1025,7 @@ impl Workbench {
             InstalledFilter::Workflows => self.render_live_installed_workflows(overview, cx),
             InstalledFilter::Plugins => self.render_live_installed_plugins(overview, cx),
             InstalledFilter::Themes => self.render_live_installed_looks(cx),
-            InstalledFilter::Cards => col().w_full().child(render_builtin_cards_shelf(t)),
+            InstalledFilter::Cards => render_builtin_cards_shelf(t),
         };
 
         col()
@@ -2957,7 +2924,6 @@ impl Workbench {
             .filter(|it| it.kind == MarketKind::Plugin)
             .count();
         let themes_cnt: usize = 0;
-        let cards_cnt: usize = 0;
 
         let subtitle = t.tr(
             "Everything your agents and Kettu can use on this computer.",
@@ -2972,7 +2938,7 @@ impl Workbench {
                 InstalledFilter::Workflows => Some(wf_cnt),
                 InstalledFilter::Plugins => Some(plugins_cnt),
                 InstalledFilter::Themes => Some(themes_cnt),
-                InstalledFilter::Cards => Some(cards_cnt),
+                InstalledFilter::Cards => Some(BUILTIN_CARD_ENGINE_COUNT),
             }
         };
 
@@ -3036,7 +3002,7 @@ impl Workbench {
 
         let content: Div = match filter {
             InstalledFilter::Builtin => self.render_demo_builtin_page(cx),
-            InstalledFilter::Cards => col().w_full().child(render_builtin_cards_shelf(t)),
+            InstalledFilter::Cards => render_builtin_cards_shelf(t),
             InstalledFilter::Themes => self.render_live_installed_looks(cx),
             InstalledFilter::All => {
                 let mut stack = col().w_full();

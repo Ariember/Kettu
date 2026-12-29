@@ -673,6 +673,24 @@ mod tests {
     }
 
     #[test]
+    fn openui_search_finds_reply_settings_in_live_and_demo_sessions() {
+        for live in [false, true] {
+            for query in ["OpenUI", "openui forms", "OpenUI 图表"] {
+                let results = search_catalog(query, live);
+                assert!(
+                    results
+                        .hits
+                        .iter()
+                        .any(|hit| hit.section == SectionId::Conversation
+                            && hit.row_id == "conv-reply-cards"
+                            && hit.key == "general.reply-cards"),
+                    "missing {query} live={live}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mobile_pairing_and_relay_searches_point_to_matching_controls() {
         for (query, row) in [
             ("扫码", "remote-add-device"),

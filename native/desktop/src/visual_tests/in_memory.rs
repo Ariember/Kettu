@@ -5,6 +5,7 @@ mod catalog_market;
 mod composer;
 mod composer_parity;
 mod files_parity;
+mod genui;
 mod header;
 mod history;
 mod layout;

@@ -127,8 +127,8 @@
     },
     "replyCards": {
       "name": "回复卡片",
-      "description": "选择智能体何时在回复中绘制图表、表格和清单。选择「按需」时，只有你明确要求才会生成卡片。关闭后以表格或文字显示。",
-      "keywords": "回复卡片 卡片 图表 表格 指标 清单 表单 摘要 自动 按需 关闭 reply cards ui card chart table",
+      "description": "选择智能体何时用 OpenUI 在回复中展示图表、表格和交互表单。「自动」由智能体判断，「按需」仅在你明确要求时生成卡片。关闭后以文本显示源码。",
+      "keywords": "回复卡片 卡片 图表 表格 滑块 清单 表单 摘要 自动 按需 关闭 reply cards OpenUI chart table",
       "auto": "自动",
       "ask": "按需",
       "off": "关闭"

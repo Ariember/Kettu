@@ -24,6 +24,7 @@ mod devices_live;
 mod drafts_live;
 mod export;
 mod files_live;
+mod genui;
 mod git_live;
 mod handoff_live;
 mod host;
@@ -45,7 +46,6 @@ mod queue;
 mod queueundo_live;
 mod recovery_live;
 mod reminders_live;
-mod reply_cards;
 mod requests;
 mod review_live;
 mod rewind_live;
@@ -629,10 +629,6 @@ impl Workbench {
             next_queue_token: 0,
         };
         app.init_workspace_selection();
-        #[cfg(feature = "visual-tests")]
-        if options.scene == Scene::ReplyCards {
-            visual_tests::reply_cards::seed_gallery(&mut app, cx);
-        }
         if options.scene == Scene::Welcome {
             app.scan_commands(cx);
         }

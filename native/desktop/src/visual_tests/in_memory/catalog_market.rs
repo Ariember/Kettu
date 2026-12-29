@@ -123,6 +123,10 @@ fn market_installed_filters_and_builtin_preset_menu_work_in_both_themes_and_loca
             );
         }
 
+        click(&mut h, "demo-inst-chip-cards");
+        let details = bounds("installed-openui").unwrap();
+        assert!(details.left() >= px(0.) && details.right() <= px(width));
+
         click(&mut h, "demo-inst-chip-builtin");
         h.read(|app, _| {
             assert_eq!(app.catalog.installed_filter, InstalledFilter::Builtin);
@@ -226,6 +230,9 @@ fn live_market_installed_builtin_loads_agents_and_dispatches_edits() {
         cx.notify();
     });
     h.draw();
+
+    click(&mut h, "live-inst-chip-cards");
+    assert!(bounds("installed-openui").is_ok());
 
     // Switch to Built into Kettu; should lazily request builtinAgents.
     click(&mut h, "live-inst-chip-builtin");

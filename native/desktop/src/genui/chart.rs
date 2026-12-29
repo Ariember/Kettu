@@ -3,19 +3,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
 };
 
-use crate::{
-    Workbench,
-    ui::{Theme, col, icon, row},
-};
-
-use super::{
-    State,
-    genui::{
-        GenUiCard, GenUiChart, GenUiChartPoint, GenUiChartType, GenUiDraft, GenUiTabScope,
-        GenUiTone, GenUiValue,
-    },
-    view::RenderOpts,
-};
+use super::{Event, Host, LocalAction, RenderOpts, ViewState, model::*};
+use crate::ui::{Theme, col, icon, row};
 
 const CHART_PALETTE: [&str; 8] = [
     "focus",
@@ -149,12 +138,6 @@ fn tone_token(tone: Option<GenUiTone>, idx: usize) -> &'static str {
     }
 }
 
-fn view_anchor_key(opts: &RenderOpts<'_>) -> String {
-    opts.anchor
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("msg:{}", opts.msg_ix))
-}
-
 fn chart_type_label(kind: GenUiChartType, t: Theme) -> &'static str {
     match kind {
         GenUiChartType::Bar => t.tr("Bar chart", "柱状图"),
@@ -173,16 +156,13 @@ fn attach_point_click(
     el: gpui::Stateful<Div>,
     can_pick: bool,
     is_bound: bool,
-    session_ix: usize,
-    anchor_live: Option<String>,
-    view_anchor: String,
-    digest: String,
+    target: std::rc::Rc<super::Target>,
     chart_id: String,
     bind_key: Option<String>,
     next_label: String,
     focused: bool,
     t: Theme,
-    cx: &mut Context<Workbench>,
+    cx: &mut Context<impl Host>,
 ) -> gpui::Stateful<Div> {
     el.when(can_pick, |b| {
         b.cursor_pointer()
@@ -195,28 +175,23 @@ fn attach_point_click(
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                if is_bound {
-                    if let (Some(a), Some(key)) = (anchor_live.clone(), bind_key.clone()) {
-                        this.set_genui_value(
-                            session_ix,
-                            a,
-                            digest.clone(),
-                            key,
-                            GenUiValue::String(next_label.clone()),
-                            cx,
-                        );
+                let event = if is_bound {
+                    let Some(key) = bind_key.clone() else {
+                        return;
+                    };
+                    Event::Change {
+                        key,
+                        value: GenUiValue::String(next_label.clone()),
                     }
                 } else {
-                    this.toggle_genui_chart_local(
-                        session_ix,
-                        view_anchor.clone(),
-                        chart_id.clone(),
-                        next_label.clone(),
-                        cx,
-                    );
-                }
+                    Event::Local(LocalAction::SelectPoint {
+                        chart: chart_id.clone(),
+                        label: next_label.clone(),
+                    })
+                };
+                this.on_genui(&target, event, window, cx);
             }))
     })
 }
@@ -224,13 +199,13 @@ fn attach_point_click(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_charts(
     genui: &GenUiCard,
-    digest: &str,
-    state: &State,
+
+    state: Option<&ViewState>,
     draft: Option<&GenUiDraft>,
     interactive: bool,
     scope: &[GenUiTabScope],
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
+    opts: &RenderOpts,
+    cx: &mut Context<impl Host>,
 ) -> Option<Div> {
     if !genui
         .charts
@@ -242,7 +217,6 @@ pub(super) fn render_charts(
     let t = opts.t;
     let narrow = opts.width < 460.0;
     let mut wrapper = col().w_full().min_w_0().gap(px(10.0));
-    let view_anchor = view_anchor_key(opts);
 
     for (c_idx, chart) in genui.charts.iter().enumerate() {
         if chart.data.is_empty() || chart.tab_scope.as_slice() != scope {
@@ -252,16 +226,14 @@ pub(super) fn render_charts(
         let selected_label: Option<String> = if is_bound {
             effective_chart_value(chart, draft).filter(|s| !s.is_empty())
         } else {
-            state
-                .genui_chart_local_for(opts.session_ix, &view_anchor, &chart.id)
-                .map(str::to_owned)
+            state.and_then(|s| s.chart_points.get(&chart.id)).cloned()
         };
         let active_point = selected_label
             .as_deref()
             .and_then(|lbl| chart.data.iter().find(|p| p.label == lbl));
         let can_pick = !is_bound || interactive;
-        let base_key = ((opts.session_ix as u64) << 36)
-            | ((opts.msg_ix as u64) << 18)
+        let base_key = ((opts.target.session_ix as u64) << 36)
+            | ((opts.target.msg_ix as u64) << 18)
             | ((c_idx as u64) << 12)
             | 0x800;
 
@@ -340,8 +312,6 @@ pub(super) fn render_charts(
                 can_pick,
                 is_bound,
                 base_key,
-                &view_anchor,
-                digest,
                 opts,
                 cx,
             ),
@@ -352,8 +322,6 @@ pub(super) fn render_charts(
                 is_bound,
                 narrow,
                 base_key,
-                &view_anchor,
-                digest,
                 opts,
                 cx,
             ),
@@ -364,8 +332,6 @@ pub(super) fn render_charts(
                 is_bound,
                 narrow,
                 base_key,
-                &view_anchor,
-                digest,
                 opts,
                 cx,
             ),
@@ -418,10 +384,9 @@ fn render_donut_body(
     can_pick: bool,
     is_bound: bool,
     base_key: u64,
-    view_anchor: &str,
-    digest: &str,
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
+
+    opts: &RenderOpts,
+    cx: &mut Context<impl Host>,
 ) -> Div {
     let t = opts.t;
     let total: f64 = chart.data.iter().map(|p| point_f64(p).max(0.0)).sum();
@@ -475,10 +440,7 @@ fn render_donut_body(
             seg,
             can_pick,
             is_bound,
-            opts.session_ix,
-            opts.anchor.map(str::to_owned),
-            view_anchor.to_owned(),
-            digest.to_owned(),
+            opts.target.clone(),
             chart.id.clone(),
             chart.bind_selected.clone(),
             next,
@@ -578,10 +540,7 @@ fn render_donut_body(
             item,
             can_pick,
             is_bound,
-            opts.session_ix,
-            opts.anchor.map(str::to_owned),
-            view_anchor.to_owned(),
-            digest.to_owned(),
+            opts.target.clone(),
             chart.id.clone(),
             chart.bind_selected.clone(),
             next,
@@ -636,10 +595,9 @@ fn render_bar_body(
     is_bound: bool,
     narrow: bool,
     base_key: u64,
-    view_anchor: &str,
-    digest: &str,
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
+
+    opts: &RenderOpts,
+    cx: &mut Context<impl Host>,
 ) -> Div {
     let t = opts.t;
     let unit = chart.unit.as_deref();
@@ -656,8 +614,6 @@ fn render_bar_body(
             can_pick,
             is_bound,
             base_key,
-            view_anchor,
-            digest,
             opts,
             cx,
         );
@@ -875,10 +831,7 @@ fn render_bar_body(
             bar_col,
             can_pick,
             is_bound,
-            opts.session_ix,
-            opts.anchor.map(str::to_owned),
-            view_anchor.to_owned(),
-            digest.to_owned(),
+            opts.target.clone(),
             chart.id.clone(),
             chart.bind_selected.clone(),
             next,
@@ -904,10 +857,9 @@ fn render_horizontal_bars(
     can_pick: bool,
     is_bound: bool,
     base_key: u64,
-    view_anchor: &str,
-    digest: &str,
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
+
+    opts: &RenderOpts,
+    cx: &mut Context<impl Host>,
 ) -> Div {
     let t = opts.t;
     let unit = chart.unit.as_deref();
@@ -1000,10 +952,7 @@ fn render_horizontal_bars(
             item,
             can_pick,
             is_bound,
-            opts.session_ix,
-            opts.anchor.map(str::to_owned),
-            view_anchor.to_owned(),
-            digest.to_owned(),
+            opts.target.clone(),
             chart.id.clone(),
             chart.bind_selected.clone(),
             next,
@@ -1024,10 +973,9 @@ fn render_line_body(
     is_bound: bool,
     narrow: bool,
     base_key: u64,
-    view_anchor: &str,
-    digest: &str,
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
+
+    opts: &RenderOpts,
+    cx: &mut Context<impl Host>,
 ) -> Div {
     let t = opts.t;
     let unit = chart.unit.as_deref();
@@ -1074,8 +1022,6 @@ fn render_line_body(
                 can_pick,
                 is_bound,
                 base_key,
-                view_anchor,
-                digest,
                 opts,
                 cx,
             ));
@@ -1209,10 +1155,7 @@ fn render_line_body(
             pt_col,
             can_pick,
             is_bound,
-            opts.session_ix,
-            opts.anchor.map(str::to_owned),
-            view_anchor.to_owned(),
-            digest.to_owned(),
+            opts.target.clone(),
             chart.id.clone(),
             chart.bind_selected.clone(),
             next,

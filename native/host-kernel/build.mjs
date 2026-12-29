@@ -27,6 +27,7 @@ export async function rustNotices(packages) {
       .filter((file) => file.isFile() && /^(licen[cs]e|notice|copying)([-._]|$)/i.test(file.name))
       .map((file) => file.name)
     if (pkg.license_file) files.push(pkg.license_file)
+    if (pkg.name === 'gpui-intelligent-ui') files.push('THIRD_PARTY.md')
     entries.push(pkg.name + ' ' + pkg.version + '\n' + (pkg.license || pkg.license_file))
     for (const file of [...new Set(files)].sort()) {
       entries.push((await readFile(resolve(dir, file), 'utf8')).trim())

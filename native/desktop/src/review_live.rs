@@ -2,16 +2,16 @@
 //! for GPUI `--live` mode (`review` service).
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui::{AppContext as _, Context, Entity, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::Workbench;
+#[cfg(test)]
+use crate::genui::{chart as genui_chart, table as genui_table};
+use crate::{Workbench, genui};
 
-mod genui;
-mod genui_chart;
-mod genui_table;
+mod genui_host;
 mod html;
 mod html_window;
 mod media;
@@ -755,16 +755,6 @@ enum PreviewOutcome {
 }
 
 #[derive(Default)]
-pub(super) struct GenUiTableUiState {
-    pub active_filter: Option<usize>,
-    pub sort_key: Option<String>,
-    pub sort_desc: bool,
-    pub sort_initialized: bool,
-    pub search_input: Option<Entity<InputState>>,
-    pub _search_sub: Option<Subscription>,
-}
-
-#[derive(Default)]
 pub(super) struct WorkQuestionDraft {
     pub choices: Vec<usize>,
     pub text: Option<Entity<InputState>>,
@@ -1040,9 +1030,7 @@ pub(crate) struct State {
     card_controls: HashMap<(usize, String), CardControls>,
     genui_drafts: HashMap<(usize, String), GenUiDraft>,
     genui_previews: HashMap<(usize, String), GenUiPreviewOverlay>,
-    active_tabs: HashMap<(usize, String, String), String>,
-    table_views: HashMap<(usize, String, String), GenUiTableUiState>,
-    chart_local_selected: HashMap<(usize, String, String), String>,
+    genui_views: HashMap<(usize, String), genui::ViewState>,
     expanded_previews: HashSet<(usize, String)>,
     collapsed_options: HashSet<(usize, String)>,
     html: html::HtmlState,
@@ -1336,17 +1324,6 @@ impl State {
             .map(|item| &item.genui)
     }
 
-    pub(super) fn genui_active_tab_for(
-        &self,
-        row_id: usize,
-        anchor: &str,
-        group_id: &str,
-    ) -> Option<&str> {
-        self.active_tabs
-            .get(&(row_id, anchor.to_owned(), group_id.to_owned()))
-            .map(String::as_str)
-    }
-
     fn is_preview_token(&self, token: u32) -> bool {
         token != 0 && self.preview_in_flight.contains_key(&token)
     }
@@ -1415,28 +1392,6 @@ impl State {
                 PreviewOutcome::Handled
             }
         }
-    }
-
-    pub(super) fn genui_table_view_for(
-        &self,
-        row_id: usize,
-        anchor: &str,
-        table_id: &str,
-    ) -> Option<&GenUiTableUiState> {
-        self.table_views
-            .get(&(row_id, anchor.to_owned(), table_id.to_owned()))
-    }
-
-    pub(super) fn genui_chart_local_for(
-        &self,
-        row_id: usize,
-        anchor: &str,
-        chart_id: &str,
-    ) -> Option<&str> {
-        self.chart_local_selected
-            .get(&(row_id, anchor.to_owned(), chart_id.to_owned()))
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
     }
 
     pub(crate) fn preview_expanded(&self, row_id: usize, anchor: &str) -> bool {
@@ -2473,23 +2428,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn select_genui_tab(
-        &mut self,
-        session_ix: usize,
-        view_anchor: String,
-        group_id: String,
-        tab_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        if session_ix != self.active || group_id.is_empty() || tab_id.is_empty() {
-            return;
-        }
-        self.live_review
-            .active_tabs
-            .insert((session_ix, view_anchor, group_id), tab_id);
-        cx.notify();
-    }
-
     fn request_genui_preview(
         &mut self,
         session_ix: usize,
@@ -2578,138 +2516,6 @@ impl Workbench {
                 },
             );
         }
-    }
-
-    pub(super) fn set_genui_table_filter(
-        &mut self,
-        session_ix: usize,
-        anchor: String,
-        table_id: String,
-        filter_idx: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        if session_ix != self.active {
-            return;
-        }
-        let view = self
-            .live_review
-            .table_views
-            .entry((session_ix, anchor, table_id))
-            .or_default();
-        view.active_filter = filter_idx;
-        cx.notify();
-    }
-
-    pub(super) fn toggle_genui_table_sort(
-        &mut self,
-        session_ix: usize,
-        anchor: String,
-        table_id: String,
-        col_key: String,
-        default_sort: Option<(String, bool)>,
-        cx: &mut Context<Self>,
-    ) {
-        if session_ix != self.active {
-            return;
-        }
-        let view = self
-            .live_review
-            .table_views
-            .entry((session_ix, anchor, table_id))
-            .or_default();
-        if !view.sort_initialized {
-            if let Some((def_key, def_desc)) = default_sort {
-                view.sort_key = Some(def_key);
-                view.sort_desc = def_desc;
-            }
-            view.sort_initialized = true;
-        }
-        if view.sort_key.as_deref() == Some(col_key.as_str()) {
-            view.sort_desc = !view.sort_desc;
-        } else {
-            view.sort_key = Some(col_key);
-            view.sort_desc = false;
-        }
-        cx.notify();
-    }
-
-    pub(super) fn open_genui_table_search(
-        &mut self,
-        session_ix: usize,
-        anchor: String,
-        table_id: String,
-        placeholder: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if session_ix != self.active {
-            return;
-        }
-        let key = (session_ix, anchor, table_id);
-        let view = self.live_review.table_views.entry(key).or_default();
-        if let Some(existing) = view.search_input.as_ref() {
-            let input = existing.clone();
-            input.update(cx, |s, cx| s.focus(window, cx));
-        } else {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            });
-            input.update(cx, |s, cx| s.focus(window, cx));
-            view.search_input = Some(input);
-            view._search_sub = Some(sub);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn clear_genui_table_search(
-        &mut self,
-        session_ix: usize,
-        anchor: String,
-        table_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if session_ix != self.active {
-            return;
-        }
-        let key = (session_ix, anchor, table_id);
-        if let Some(input) = self
-            .live_review
-            .table_views
-            .get(&key)
-            .and_then(|v| v.search_input.clone())
-        {
-            input.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            });
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_genui_chart_local(
-        &mut self,
-        session_ix: usize,
-        anchor: String,
-        chart_id: String,
-        next_label: String,
-        cx: &mut Context<Self>,
-    ) {
-        if session_ix != self.active {
-            return;
-        }
-        let key = (session_ix, anchor, chart_id);
-        if next_label.is_empty() {
-            self.live_review.chart_local_selected.remove(&key);
-        } else {
-            self.live_review
-                .chart_local_selected
-                .insert(key, next_label);
-        }
-        cx.notify();
     }
 
     fn report_genui_input_error(&mut self, err: &str, cx: &mut Context<Self>) {
@@ -2861,9 +2667,9 @@ impl Workbench {
                         && is_scope_active(
                             genui,
                             &a.tab_scope,
-                            &self.live_review,
-                            session_ix,
-                            &anchor,
+                            self.live_review
+                                .genui_views
+                                .get(&(session_ix, anchor.clone())),
                         )
                         && !is_submit_action_disabled(a, genui, draft, cx)
                 })
@@ -3101,9 +2907,9 @@ impl Workbench {
                                         && is_scope_active(
                                             g,
                                             &a.tab_scope,
-                                            &self.live_review,
-                                            session_ix,
-                                            &anchor,
+                                            self.live_review
+                                                .genui_views
+                                                .get(&(session_ix, anchor.clone())),
                                         )
                                         && !is_submit_action_disabled(a, g, draft, cx)
                                 })
@@ -5104,10 +4910,10 @@ mod tests {
             "3 pods"
         );
 
-        let toggled = genui::toggle_list_value(&card.fields[2].value, "test");
-        assert_eq!(toggled, vec!["lint".to_owned(), "test".to_owned()]);
-        let removed = genui::toggle_list_value(&GenUiValue::List(toggled), "lint");
-        assert_eq!(removed, vec!["test".to_owned()]);
+        assert_eq!(
+            card.fields[2].value,
+            GenUiValue::List(vec!["lint".to_owned()])
+        );
 
         let anchor = hex('a');
         let digest = hex('e');
@@ -5394,22 +5200,21 @@ mod tests {
         // Default tab follows spec defaultTab ("targets"), so general-scoped button is inactive
         // while footer button (empty tab_scope) remains active.
         assert_eq!(
-            genui::active_tab_for(&card.tab_groups[0], &state, 0, &anchor),
+            genui::active_tab_for(
+                &card.tab_groups[0],
+                state.genui_views.get(&(0, anchor.clone()))
+            ),
             Some("targets")
         );
         assert!(!genui::is_scope_active(
             card,
             &card.submit_actions[0].tab_scope,
-            &state,
-            0,
-            &anchor
+            state.genui_views.get(&(0, anchor.clone()))
         ));
         assert!(genui::is_scope_active(
             card,
             &card.submit_actions[1].tab_scope,
-            &state,
-            0,
-            &anchor
+            state.genui_views.get(&(0, anchor.clone()))
         ));
 
         // Switching tab activates general scope while leaving local draft intact.
@@ -5424,14 +5229,14 @@ mod tests {
             },
         );
         state
-            .active_tabs
-            .insert((0, anchor.clone(), "main_tabs".into()), "general".into());
+            .genui_views
+            .entry((0, anchor.clone()))
+            .or_default()
+            .select_tab("main_tabs".into(), "general".into());
         assert!(genui::is_scope_active(
             card,
             &card.submit_actions[0].tab_scope,
-            &state,
-            0,
-            &anchor
+            state.genui_views.get(&(0, anchor.clone()))
         ));
         assert!(state.genui_draft_for(0, &anchor, &digest).is_some());
 

@@ -819,6 +819,9 @@ impl RemoteSession {
                 session.list.remeasure_items(changed_from..old.min(count));
             }
         }
+        session
+            .reply_cards
+            .reconcile(&session.messages, &self.anchors, from, prepended);
         session.running = running;
         session.waiting = !self.permissions.is_empty();
         self.selections.retain(|_, state| {

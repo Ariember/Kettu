@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, type HostSettings, type ReplyCardMode } from '@shared/settings'
 import { hostSettings } from '../../host-services/settings-schema'
-import { NATIVE_REPLY_CARD_KINDS, replyCardsPrompt } from '../guide/reply-cards'
+import { replyCardsPrompt } from '../guide/reply-cards'
 import { FakeAppServer, threadResponse, turn } from '../testing/fake-app-server'
 import { startTestHost, type TestHost } from '../testing/harness'
 
@@ -27,7 +27,7 @@ function testHostSettings(replyCards?: ReplyCardMode): HostSettings {
 }
 
 describe('replyCards guide injection in real AgentHost sessions', () => {
-  it('injects the 19-card guide in auto/ask modes, drops prepared sessions on change, and omits it when off', async () => {
+  it('injects OpenUI guidance in auto/ask modes, drops prepared sessions on change, and omits it when off', async () => {
     const instructions: string[] = []
     const unsubscribed: string[] = []
     let nextThread = 0
@@ -54,7 +54,7 @@ describe('replyCards guide injection in real AgentHost sessions', () => {
     const window = host.connect()
     await window.request('projects.add', { path: host.project })
 
-    // 1. Default `'auto'` mode injects all 19 native cards (including `table`) without `app` or `market`.
+    // 1. Default 'auto' mode requests native OpenUI blocks.
     await window.request('sessions.create', {
       projectPath: host.project,
       agentId: 'codex',
@@ -62,10 +62,8 @@ describe('replyCards guide injection in real AgentHost sessions', () => {
     expect(instructions).toHaveLength(1)
     const autoInstructions = instructions[0]!
     expect(autoInstructions).toContain(replyCardsPrompt('auto'))
-    for (const kind of NATIVE_REPLY_CARD_KINDS) {
-      expect(autoInstructions).toContain(`ui ${kind}`)
-    }
-    expect(autoInstructions).not.toMatch(/\bui\s+app\b/i)
+    expect(autoInstructions).toContain('```openui\nroot = Card(')
+    expect(autoInstructions).not.toMatch(/`+ui\b/i)
 
     // 2. Preparing a session while `'auto'`, then switching to `'ask'`, drops the stale prepared
     //    session so the next new session starts with `'ask'` guidance.
@@ -94,7 +92,7 @@ describe('replyCards guide injection in real AgentHost sessions', () => {
       agentId: 'codex',
     })
     expect(instructions).toHaveLength(4)
-    expect(instructions[3]).not.toContain('ui table')
-    expect(instructions[3]).not.toContain('ui chart')
+    expect(instructions[3]).not.toContain('```openui')
+    expect(instructions[3]).not.toContain('@ToAssistant(')
   })
 })

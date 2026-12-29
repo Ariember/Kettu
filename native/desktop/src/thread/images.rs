@@ -87,18 +87,6 @@ pub(crate) enum Preview {
     Ready(ImagePreview),
 }
 
-pub(in crate::thread) enum ThumbState {
-    Ready {
-        thumb: Arc<RenderImage>,
-        dimensions: (u32, u32),
-    },
-    Missing(&'static str),
-    Failed(&'static str),
-    Loading {
-        can_enqueue: bool,
-    },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Problem {
     Missing,
@@ -255,21 +243,6 @@ impl ThreadImages {
         Some(item.result.as_ref().map_err(|e| *e))
     }
 
-    pub(in crate::thread) fn thumb_state(&self, picture: &Picture, t: Theme) -> ThumbState {
-        match self.get(picture) {
-            Some(Ok(loaded)) => ThumbState::Ready {
-                thumb: loaded.thumb.clone(),
-                dimensions: loaded.dimensions,
-            },
-            Some(Err(Problem::Missing)) => ThumbState::Missing(Problem::Missing.label(t)),
-            Some(Err(error)) => ThumbState::Failed(error.label(t)),
-            None => ThumbState::Loading {
-                can_enqueue: self.pending.len() < MAX_PENDING
-                    && !self.pending.values().any(|pending| pending == picture),
-            },
-        }
-    }
-
     fn insert(&mut self, picture: Picture, result: Result<Loaded, Problem>, cx: &mut gpui::App) {
         let used = Cell::new(self.tick());
         if let Some(old) = self.entries.insert(picture, Cached { used, result }) {
@@ -313,39 +286,6 @@ impl Cached {
 }
 
 impl Workbench {
-    #[cfg(feature = "visual-tests")]
-    pub(crate) fn seed_preview_image(
-        &mut self,
-        id: usize,
-        path: &str,
-        bytes: &'static [u8],
-        cx: &mut Context<Self>,
-    ) {
-        assert!(self.host.is_none() && self.live.is_none());
-        let mime = match image::guess_format(bytes).ok() {
-            Some(image::ImageFormat::Jpeg) => "image/jpeg",
-            Some(image::ImageFormat::WebP) => "image/webp",
-            Some(image::ImageFormat::Gif) => "image/gif",
-            Some(image::ImageFormat::Bmp) => "image/bmp",
-            Some(image::ImageFormat::Ico) => "image/x-icon",
-            _ => "image/png",
-        };
-        self.thread.image_token = self.thread.image_token.wrapping_add(1).max(1);
-        let token = self.thread.image_token;
-        self.thread
-            .images
-            .entry(id)
-            .or_default()
-            .pending
-            .insert(token, Picture::file(path.to_owned()));
-        self.decode_thread_image(
-            id,
-            token,
-            move || decode_raster(mime, bytes.to_vec(), None, None),
-            cx,
-        );
-    }
-
     pub(super) fn prepare_thread_images(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.live.is_none() {
             return;

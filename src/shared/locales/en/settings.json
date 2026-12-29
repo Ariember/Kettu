@@ -128,8 +128,8 @@
     },
     "replyCards": {
       "name": "Reply cards",
-      "description": "Let agents draw inline cards such as charts, tables, checklists, and summaries inside replies. Auto draws them when they fit; When asked waits for your request; Off disables reply cards.",
-      "keywords": "reply cards ui card chart table stats checklist form summary inline auto ask off",
+      "description": "Choose when agents use OpenUI for charts, tables and interactive forms in replies. Auto lets the agent decide. When asked requires an explicit request. Off displays the source as text.",
+      "keywords": "reply cards OpenUI chart table slider checklist form summary inline auto ask off",
       "auto": "Auto",
       "ask": "When asked",
       "off": "Off"

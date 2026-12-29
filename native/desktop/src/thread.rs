@@ -1197,7 +1197,7 @@ fn turn_reply_text(messages: &[Message], closing_msg_ix: usize) -> String {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
-                out.push_str(&crate::export::reply_cards::as_markdown(trimmed));
+                out.push_str(trimmed);
             }
         }
     }
@@ -1990,7 +1990,7 @@ impl Workbench {
                 }
                 match s.messages.get(msg_ix) {
                     Some(Message::Assistant(raw_md)) if raw_md.contains("https://") => {
-                        Some(crate::export::reply_cards::as_markdown(raw_md).into_owned())
+                        Some(raw_md.clone())
                     }
                     _ => None,
                 }
@@ -2391,7 +2391,6 @@ impl Workbench {
                     &mut markdown::reply::Place {
                         session,
                         anchor: review_anchor,
-                        width,
                         focused,
                         window,
                     },

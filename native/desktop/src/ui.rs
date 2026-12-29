@@ -1,6 +1,9 @@
 pub(crate) mod agents;
 mod disclosure;
 pub(crate) mod motion;
+mod note_editor;
+pub(crate) mod openui;
+pub(crate) use note_editor::note_editor;
 
 pub(crate) use disclosure::{
     chevron, chevron_down_up, disclosure_enter, disclosure_opt, sidebar_fold,

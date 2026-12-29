@@ -10,29 +10,33 @@ fn click(h: &mut Harness, label: &str) {
 }
 
 #[test]
-fn reply_cards_choice_waits_for_receipt_and_preserves_the_draft() {
+fn reply_cards_openui_waits_for_confirmation_and_keeps_the_draft() {
+    let program = r#"~~~openui
+root = Button("Pick", @ToAssistant("Picked", {count:2}), "solid", "primary", "md", "", false, true)
+~~~"#;
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);
-        let (requests, _) = connect(
-            &mut h,
-            json!([{"kind":"assistant","text":"```ui choice\ntitle: Target\n|Option|Why|\n|A|One|\n|/api|Two|\n```"}]),
-        );
+        let (requests, _) = connect(&mut h, json!([{"kind":"assistant","text":program}]));
         h.update(|app, window, cx| {
             app.composer.set_value("draft".to_string(), window, cx);
             cx.notify();
         });
         h.draw();
-        let reply = if zh { "发送回答" } else { "Reply" };
-        click(&mut h, "○ /api");
-        click(&mut h, reply);
         let prompt = || {
             std::iter::from_fn(|| requests.try_recv().ok()).find_map(|line| match line.request {
                 Request::Prompt { text } => Some(text.text),
                 _ => None,
             })
         };
-        assert_eq!(prompt().as_deref(), Some(" /api"));
-        h.read(|app, cx| assert_eq!(app.composer.value(cx), "draft"));
+        click(&mut h, "openui");
+        assert_eq!(prompt(), None);
+        click(&mut h, if zh { "取消" } else { "Cancel" });
+        assert_eq!(prompt(), None);
+        click(&mut h, "openui");
+        click(&mut h, if zh { "发送回答" } else { "Reply" });
+        let expected = "Picked\n\n{\"count\":2}";
+        assert_eq!(prompt().as_deref(), Some(expected));
+        let reply = if zh { "发送回答" } else { "Reply" };
         assert!(bounds(&format!("reply-card-{reply}")).is_err());
         h.update(|app, window, cx| {
             app.fixture_update(
@@ -42,139 +46,113 @@ fn reply_cards_choice_waits_for_receipt_and_preserves_the_draft() {
             )
         });
         h.draw();
-        h.read(|app, cx| assert_eq!(app.composer.value(cx), "draft"));
         click(&mut h, reply);
-        assert_eq!(prompt().as_deref(), Some(" /api"));
+        assert_eq!(prompt().as_deref(), Some(expected));
         h.update(|app, window, cx| app.fixture_update(json!({"op":"accepted","id":0}), window, cx));
         h.draw();
         click(&mut h, if zh { "修改回答" } else { "Edit answer" });
-        h.read(|app, cx| assert_eq!(app.composer.value(cx), "draft"));
         assert!(bounds(&format!("reply-card-{reply}")).is_ok());
+        assert_eq!(prompt(), None);
+        h.read(|app, cx| assert_eq!(app.composer.value(cx), "draft"));
     }
 }
 
 #[test]
-fn reply_cards_all_views_draw_in_both_languages_and_sizes() {
-    let cards = [
-        ("stats", "|Name|Value|Change|\n|Speed|43|+6%|\n|Jobs|20|-1|"),
-        ("usage", "|What|Used|Limit|Note|\n|Disk|30|100|GB|"),
-        ("points", "|Point|Why|Figure|\n|Fast|Cached|2x|"),
-        ("facts", "|Name|Value|\n|OS|Windows|"),
-        ("checks", "|Name|State|Detail|\n|CI|failed|retry|"),
-        ("steps", "- [x] Read\n- [ ] Build"),
-        ("compare", "best: A\n|What|A|B|\n|Cost|2|3|"),
-        (
-            "timeline",
-            "|Time|What|Detail|State|\n|09:00-10:00|Plan|UI|done|",
-        ),
-        (
-            "links",
-            "|Name|URL|State|Note|\n|Docs|https://example.org|open|docs|",
-        ),
-        ("files", "|Path|Changes|Note|\n|main.rs|+2 −1|UI|"),
-        ("gallery", "|File|Caption|\n|local.png|Local|"),
-        ("table", "|Name|Value|\n|A|9|\n|B|17|"),
-        (
-            "code",
-            "lang: rs\nfile: main.rs\nfn main() {} // (1)\n|Mark|Note|\n|1|Run|",
-        ),
-        ("draft", "to: Team\nsubject: Release\n---\nAll set."),
-        ("todo", "|What|How|\n|Run tests|$ cargo test|"),
-        ("choice", "|Option|Why|\n|A|Test|"),
-        ("ask", "|Question|Options|Suggested|\n|Where|A, B|B|"),
-        (
-            "form",
-            "out: Total = n * 3\n|Name|Key|Control|Value|\n|Jobs|n|1..5/1|2|\n|Use|use|switch|on|",
-        ),
-    ];
-    for (zh, dark, width, height) in CASES {
-        let mut h = Harness::new(zh, dark, width, height, vec![]);
-        let mut show = |kind: &str, body: &str| {
-            h.update(|app, _, cx| {
-                let session = &mut app.sessions[0];
-                session.invalidate_message_history();
-                session.messages = vec![Message::Assistant(format!(
-                    "```ui {kind}\ntitle: Example\n{body}\n```"
-                ))];
-                if session.list.item_count() == 1 {
-                    session.list.remeasure_items(0..1);
-                }
-                cx.notify();
-            });
-            h.draw();
-            let target = if zh {
-                "reply-card-复制"
-            } else {
-                "reply-card-Copy"
-            };
-            assert!(bounds(target).is_ok(), "missing {kind} at {width}");
-        };
-        for (kind, body) in cards {
-            show(kind, body);
-        }
-        for chart in [
-            "bar", "column", "line", "area", "stacked", "scatter", "share",
-        ] {
-            show(
-                "chart",
-                &format!("kind: {chart}\n|X|A|B|\n|1|4|2|\n|2|6|3|"),
+fn reply_cards_rewritten_programs_discard_stale_previews() {
+    let mut h = Harness::new(false, false, 1180., 800., vec![]);
+    let source = "~~~openui\nroot=Button(\"Preview\", @ToAssistant(\"Original\"), \"solid\", \"primary\", \"md\", \"\", false, true)\n~~~";
+    let (requests, epoch) = connect(&mut h, json!([{"kind":"assistant","text":source}]));
+    h.draw();
+    click(&mut h, "openui");
+    assert!(bounds("reply-card-Reply").is_ok());
+    for text in ["Replacement", source] {
+        h.update(|app, window, cx| {
+            app.fixture_update(
+                json!({
+                    "op":"thread","id":0,"epoch":epoch,"from":0,
+                    "messages":[{"kind":"assistant","text":text}],
+                    "info":{"status":"ready","model":"Codex"}, "running":false,
+                    "more":false,"queue":[],"paused":false
+                }),
+                window,
+                cx,
             );
-        }
-        click(&mut h, if zh { "表格" } else { "Table" });
-        click(&mut h, "A");
-        click(&mut h, if zh { "图表" } else { "Chart" });
-        h.update(|app, _, cx| {
-            app.settings.reply_cards = "off".into();
-            cx.notify()
         });
         h.draw();
-        assert!(
-            bounds(if zh {
-                "reply-card-复制"
-            } else {
-                "reply-card-Copy"
-            })
-            .is_err()
-        );
+        h.draw();
+        assert!(bounds("reply-card-Reply").is_err());
     }
+    assert!(bounds("reply-card-openui").is_ok());
+    assert!(
+        !std::iter::from_fn(|| requests.try_recv().ok())
+            .any(|cmd| matches!(cmd.request, Request::Prompt { .. }))
+    );
 }
 
 #[test]
-fn reply_cards_submit_edits_as_user_messages() {
-    for (kind, body, tap, expected) in [
-        (
-            "form",
-            "|Name|Value|Unit|\n|Jobs|2|items|",
-            Some("+"),
-            "Jobs: 3 items",
-        ),
-        (
-            "ask",
-            "|Question|Options|Suggested|\n|Where|A,B|A|",
-            Some("B"),
-            "Where B",
-        ),
-        (
-            "todo",
-            "|What|How|\n|Build|$ pnpm build|",
-            Some("□ Build"),
-            "Completed: Build",
-        ),
-        ("draft", "to: Jane\n---\nHello", None, "Hello"),
-    ] {
-        let mut h = Harness::new(false, false, 1180., 800., vec![]);
-        let text = format!("```ui {kind}\n{body}\n```");
-        let (requests, _) = connect(&mut h, json!([{"kind":"assistant","text":text}]));
-        if let Some(label) = tap {
-            click(&mut h, label);
-        }
-        click(&mut h, "Reply");
-        let answer = std::iter::from_fn(|| requests.try_recv().ok())
-            .find_map(|r| match r.request {
-                Request::Prompt { text } => Some(text.text),
-                _ => None,
+fn reply_cards_openui_mounts_only_complete_enabled_fences() {
+    let mut h = Harness::new(false, false, 1180., 800., vec![]);
+    let mut show = |source: &str, enabled: bool| {
+        h.update(|app, _, cx| {
+            app.settings.reply_cards = if enabled { "auto" } else { "off" }.into();
+            let session = &mut app.sessions[0];
+            session.invalidate_message_history();
+            session.messages = vec![Message::Assistant(source.into())];
+            if session.list.item_count() == 1 {
+                session.list.remeasure_items(0..1);
+            }
+            cx.notify();
+        });
+        h.draw();
+        h.draw();
+        bounds("reply-card-openui").is_ok()
+    };
+    assert!(!show("~~~oui\nroot=Text(\"in progress\")", true));
+    for lang in ["openui", "openui-lang", "oui"] {
+        let text = format!("~~~{lang}\nroot=Text(\"hello\")\n~~~");
+        assert!(show(&text, true));
+        assert!(!show(&text, false));
+    }
+    assert!(!show("> ~~~openui\n> root=Text(\"example\")\n> ~~~", true));
+    assert!(!show("~~~ui line\nunit: s\n|X|Y|\n|A|1|\n|B|2|\n~~~", true));
+    assert!(!show("~~~ui line\n|X|Y|\n|A|1|\n|B|2|\n~~~", true));
+    assert!(show(
+        "~~~openui\nroot=Chart(\"line\", [{x:\"A\",y:1},{x:\"B\",y:2}], \"x\", [\"y\"])\n~~~",
+        true
+    ));
+    click(&mut h, "Source");
+    assert!(bounds("reply-card-openui").is_err());
+    click(&mut h, "Preview");
+    assert!(bounds("reply-card-openui").is_ok());
+}
+
+#[test]
+fn reply_cards_openui_toolbar_switches_views_and_copies_only_the_source() {
+    let source = "root = Text($name)\n$name = \"Kettu\"\n";
+    for (zh, dark, width, height) in CASES {
+        let message = Message::Assistant(format!("~~~openui\n{source}~~~"));
+        let mut h = Harness::new(zh, dark, width, height, vec![message]);
+        h.draw();
+        assert!(bounds("reply-card-openui").is_ok());
+        click(&mut h, if zh { "源码" } else { "Source" });
+        assert!(bounds("reply-card-openui").is_err());
+        click(&mut h, if zh { "预览" } else { "Preview" });
+        assert!(bounds("reply-card-openui").is_ok());
+
+        click(&mut h, if zh { "复制" } else { "Copy" });
+        assert!(
+            bounds(if zh {
+                "reply-card-已复制"
+            } else {
+                "reply-card-Copied"
             })
-            .unwrap_or_else(|| panic!("no {kind} prompt"));
-        assert!(answer.contains(expected), "{kind}: {answer}");
+            .is_ok()
+        );
+        h.read(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(source)
+            );
+        });
     }
 }

@@ -287,10 +287,6 @@ pub(super) struct CachedMarkdown {
 impl CachedMarkdown {
     pub(super) fn has_images(&self) -> bool {
         !self.galleries.is_empty()
-            || self
-                .blocks
-                .iter()
-                .any(|b| matches!(&b.kind, MdBlockKind::Reply(block) if block.is_image_compare()))
     }
 
     #[cfg(feature = "visual-tests")]
@@ -449,7 +445,7 @@ fn collect_block_segments(
                     msg_ix,
                     seg_ix: *seg_ix,
                 },
-                raw_text: block.plain.clone(),
+                raw_text: block.source.clone(),
                 pad_bytes: Arc::from([]),
             });
             *seg_ix += 1;
@@ -1048,17 +1044,15 @@ fn parse_blocks(
                     {
                         let kind = if is_fenced
                             && stack.is_empty()
-                            && let Some(meta) = crate::reply_cards::meta(&info)
+                            && gpui_intelligent_ui::is_openui_fence(&info)
                         {
                             let original = &slice[start..range.end];
                             let done = !has_unclosed_code_fence(original);
                             MdBlockKind::Reply(Arc::new(reply::Block::new(
-                                meta,
-                                &buf,
+                                buf,
                                 done,
                                 original,
                                 base_offset + start,
-                                galleries,
                             )))
                         } else {
                             MdBlockKind::Code(build_code_block_data_with_fence(
@@ -1887,7 +1881,7 @@ pub(super) fn render_markdown_doc_with_slots(
                 seg_ix,
             };
             seg_ix += 1;
-            reply::render(card, node, place, rctx, &doc.galleries, cx)
+            reply::render(card, node, place, rctx, cx)
         } else {
             render_block_kind(
                 &block.kind,
@@ -2200,6 +2194,28 @@ impl gpui::RenderOnce for CodeFrame {
     }
 }
 
+fn toolbar_button(
+    button: gpui::Stateful<Div>,
+    label: &'static str,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    button
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(t.c("thread-hover")))
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .size(px(26. * t.ui_scale()))
+        .flex_none()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.c("thread-hover")))
+        .active(|s| s.bg(t.c("bg-selected")))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 fn render_code_frame(
     code: &CodeBlockData,
     node: SelectableId,
@@ -2333,22 +2349,8 @@ fn render_code_frame(
             )
         });
     let button = |id: &'static str, label: &'static str| {
-        test_target(row(), id)
-            .id((id, ((node.msg_ix as u64) << 16) | code_ix as u64))
-            .role(gpui::Role::Button)
-            .aria_label(label)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| s.bg(t.c("thread-hover")))
-            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-            .size(px(26. * t.ui_scale()))
-            .flex_none()
-            .justify_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.c("thread-hover")))
-            .active(|s| s.bg(t.c("bg-selected")))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let key = ((node.msg_ix as u64) << 16) | code_ix as u64;
+        toolbar_button(test_target(row(), id).id((id, key)), label, t)
     };
     let copy_label = if is_copied {
         t.tr("Copied", "已复制")

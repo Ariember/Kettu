@@ -6,19 +6,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::{
-    Workbench,
-    ui::{col, icon, row},
-};
-
-use super::{
-    State,
-    genui::{
-        GenUiCard, GenUiDraft, GenUiScalar, GenUiTabScope, GenUiTable, GenUiTableColumn,
-        GenUiTableRow, GenUiTableSelectable, GenUiValue,
-    },
-    view::{RenderOpts, note_editor},
-};
+use super::{Event, Host, LocalAction, RenderOpts, ViewState, model::*};
+use crate::ui::{col, icon, note_editor, row};
 
 pub(crate) fn table_selected_ids(table: &GenUiTable, draft: Option<&GenUiDraft>) -> Vec<String> {
     if table.selectable == GenUiTableSelectable::None {
@@ -269,7 +258,7 @@ pub(crate) fn filter_and_sort_rows<'a>(
 
 fn effective_sort<'a>(
     table: &'a GenUiTable,
-    view_state: Option<&'a super::GenUiTableUiState>,
+    view_state: Option<&'a super::TableState>,
 ) -> (Option<&'a str>, bool) {
     if let Some(vs) = view_state
         && vs.sort_initialized
@@ -280,12 +269,6 @@ fn effective_sort<'a>(
         .default_sort
         .as_ref()
         .map_or((None, false), |s| (Some(s.key.as_str()), s.desc))
-}
-
-fn view_anchor_key(opts: &RenderOpts<'_>) -> String {
-    opts.anchor
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("msg:{}", opts.msg_ix))
 }
 
 fn column_flex_basis(col: &GenUiTableColumn, total_cols: usize, narrow: bool) -> f32 {
@@ -303,13 +286,13 @@ fn column_flex_basis(col: &GenUiTableColumn, total_cols: usize, narrow: bool) ->
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tables(
     genui: &GenUiCard,
-    digest: &str,
-    state: &State,
+
+    state: Option<&ViewState>,
     draft: Option<&GenUiDraft>,
     interactive: bool,
     scope: &[GenUiTabScope],
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
+    opts: &RenderOpts,
+    cx: &mut Context<impl Host>,
 ) -> Option<Div> {
     if !genui
         .tables
@@ -321,13 +304,12 @@ pub(super) fn render_tables(
     let t = opts.t;
     let narrow = opts.width < 460.0;
     let mut wrapper = col().w_full().min_w_0().gap(px(10.0));
-    let view_anchor = view_anchor_key(opts);
 
     for (t_idx, table) in genui.tables.iter().enumerate() {
         if table.tab_scope.as_slice() != scope {
             continue;
         }
-        let view_state = state.genui_table_view_for(opts.session_ix, &view_anchor, &table.id);
+        let view_state = state.and_then(|s| s.tables.get(&table.id));
         let active_filter = view_state.and_then(|v| v.active_filter);
         let (sort_key, sort_desc) = effective_sort(table, view_state);
         let query_text = view_state
@@ -342,12 +324,10 @@ pub(super) fn render_tables(
             && table.selectable != GenUiTableSelectable::None
             && table.bind_selection.is_some();
 
-        let base_key = ((opts.session_ix as u64) << 36)
-            | ((opts.msg_ix as u64) << 18)
+        let base_key = ((opts.target.session_ix as u64) << 36)
+            | ((opts.target.msg_ix as u64) << 18)
             | ((t_idx as u64) << 12);
-        let session_ix = opts.session_ix;
-        let anchor_live = opts.anchor.map(str::to_owned);
-        let digest_owned = digest.to_owned();
+
         let table_id = table.id.clone();
 
         let mut box_el = col()
@@ -446,7 +426,7 @@ pub(super) fn render_tables(
                     .clone()
                     .unwrap_or_else(|| t.tr("Search rows…", "搜索表格…").to_owned());
                 if let Some(input) = view_state.and_then(|v| v.search_input.as_ref()) {
-                    let clear_anchor = view_anchor.clone();
+                    let clear_target = opts.target.clone();
                     let clear_table = table_id.clone();
                     let has_query = !query_text.is_empty();
                     toolbar = toolbar.child(
@@ -483,10 +463,11 @@ pub(super) fn render_tables(
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.clear_genui_table_search(
-                                                session_ix,
-                                                clear_anchor.clone(),
-                                                clear_table.clone(),
+                                            this.on_genui(
+                                                &clear_target,
+                                                Event::Local(LocalAction::ClearSearch {
+                                                    table: clear_table.clone(),
+                                                }),
                                                 window,
                                                 cx,
                                             );
@@ -496,7 +477,7 @@ pub(super) fn render_tables(
                             }),
                     );
                 } else {
-                    let open_anchor = view_anchor.clone();
+                    let open_target = opts.target.clone();
                     let open_table = table_id.clone();
                     let open_ph = placeholder.clone();
                     toolbar = toolbar.child(
@@ -522,11 +503,12 @@ pub(super) fn render_tables(
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.open_genui_table_search(
-                                    session_ix,
-                                    open_anchor.clone(),
-                                    open_table.clone(),
-                                    open_ph.clone(),
+                                this.on_genui(
+                                    &open_target,
+                                    Event::Local(LocalAction::Search {
+                                        table: open_table.clone(),
+                                        placeholder: open_ph.clone(),
+                                    }),
                                     window,
                                     cx,
                                 );
@@ -548,7 +530,7 @@ pub(super) fn render_tables(
             if !table.filters.is_empty() {
                 let mut chips = row().w_full().min_w_0().flex_wrap().gap(px(5.0));
                 let all_active = active_filter.is_none();
-                let all_anchor = view_anchor.clone();
+                let all_target = opts.target.clone();
                 let all_table = table_id.clone();
                 let all_lbl = t.tr("All", "全部");
                 chips = chips.child(
@@ -586,13 +568,15 @@ pub(super) fn render_tables(
                             window.prevent_default();
                             cx.stop_propagation();
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.set_genui_table_filter(
-                                session_ix,
-                                all_anchor.clone(),
-                                all_table.clone(),
-                                None,
+                            this.on_genui(
+                                &all_target,
+                                Event::Local(LocalAction::Filter {
+                                    table: all_table.clone(),
+                                    index: None,
+                                }),
+                                window,
                                 cx,
                             );
                         }))
@@ -601,7 +585,7 @@ pub(super) fn render_tables(
 
                 for (f_idx, f) in table.filters.iter().enumerate() {
                     let is_active = active_filter == Some(f_idx);
-                    let f_anchor = view_anchor.clone();
+                    let f_target = opts.target.clone();
                     let f_table = table_id.clone();
                     let next_filter = if is_active { None } else { Some(f_idx) };
                     chips = chips.child(
@@ -639,13 +623,15 @@ pub(super) fn render_tables(
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.set_genui_table_filter(
-                                    session_ix,
-                                    f_anchor.clone(),
-                                    f_table.clone(),
-                                    next_filter,
+                                this.on_genui(
+                                    &f_target,
+                                    Event::Local(LocalAction::Filter {
+                                        table: f_table.clone(),
+                                        index: next_filter,
+                                    }),
+                                    window,
                                     cx,
                                 );
                             }))
@@ -689,8 +675,8 @@ pub(super) fn render_tables(
 
         if show_sel_col {
             if table.selectable == GenUiTableSelectable::Multi {
-                let all_anchor = anchor_live.clone();
-                let all_digest = digest_owned.clone();
+                let all_target = opts.target.clone();
+
                 let all_bind = table.bind_selection.clone();
                 let current_ids_clone = selected_ids.clone();
                 let visible_ids: Vec<String> = filtered.iter().map(|r| r.id.clone()).collect();
@@ -721,21 +707,20 @@ pub(super) fn render_tables(
                                     window.prevent_default();
                                     cx.stop_propagation();
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    if let (Some(a), Some(bind_key)) =
-                                        (all_anchor.clone(), all_bind.clone())
-                                    {
+                                    if let Some(bind_key) = all_bind.clone() {
                                         let next = toggle_all_visible_rows(
                                             &current_ids_clone,
                                             &visible_ids,
                                         );
-                                        this.set_genui_value(
-                                            session_ix,
-                                            a,
-                                            all_digest.clone(),
-                                            bind_key,
-                                            GenUiValue::List(next),
+                                        this.on_genui(
+                                            &all_target,
+                                            Event::Change {
+                                                key: bind_key,
+                                                value: GenUiValue::List(next),
+                                            },
+                                            window,
                                             cx,
                                         );
                                     }
@@ -760,7 +745,7 @@ pub(super) fn render_tables(
                 ""
             };
             let title_text = format!("{}{}", col_def.label, indicator);
-            let sort_anchor = view_anchor.clone();
+            let sort_target = opts.target.clone();
             let sort_table = table_id.clone();
             let col_key = col_def.key.clone();
             let def_sort = default_sort_pair.clone();
@@ -788,14 +773,16 @@ pub(super) fn render_tables(
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.toggle_genui_table_sort(
-                                    session_ix,
-                                    sort_anchor.clone(),
-                                    sort_table.clone(),
-                                    col_key.clone(),
-                                    def_sort.clone(),
+                                this.on_genui(
+                                    &sort_target,
+                                    Event::Local(LocalAction::Sort {
+                                        table: sort_table.clone(),
+                                        column: col_key.clone(),
+                                        default_sort: def_sort.clone(),
+                                    }),
+                                    window,
                                     cx,
                                 );
                             }))
@@ -819,8 +806,8 @@ pub(super) fn render_tables(
         } else {
             for (r_idx, table_row) in filtered.iter().enumerate() {
                 let is_selected = selected_set.contains(table_row.id.as_str());
-                let row_anchor = anchor_live.clone();
-                let row_digest = digest_owned.clone();
+                let row_target = opts.target.clone();
+
                 let row_bind = table.bind_selection.clone();
                 let row_id_owned = table_row.id.clone();
                 let selectable = table.selectable;
@@ -868,22 +855,21 @@ pub(super) fn render_tables(
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let (Some(a), Some(bind_key)) =
-                                    (row_anchor.clone(), row_bind.clone())
-                                {
+                                if let Some(bind_key) = row_bind.clone() {
                                     let next = toggle_table_row_value(
                                         selectable,
                                         &current_ids_clone,
                                         &row_id_owned,
                                     );
-                                    this.set_genui_value(
-                                        session_ix,
-                                        a,
-                                        row_digest.clone(),
-                                        bind_key,
-                                        next,
+                                    this.on_genui(
+                                        &row_target,
+                                        Event::Change {
+                                            key: bind_key,
+                                            value: next,
+                                        },
+                                        window,
                                         cx,
                                     );
                                 }
