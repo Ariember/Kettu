@@ -464,14 +464,7 @@ impl Workbench {
 
         for s in &ov.mcp.servers {
             let sid = s.server_id.clone();
-            let title = ov
-                .catalog
-                .sections
-                .iter()
-                .flat_map(|sec| sec.items.iter())
-                .find(|item| item.id == s.server_id)
-                .map(|c| c.title.clone())
-                .unwrap_or_else(|| short_server_label(&s.server_id));
+            let title = mcp_title(&sid, Some(s), ov.catalog.server(&sid)).to_owned();
             let tile = tile_for_brand(None, &s.server_id, "mcp");
 
             if s.run_state == "needs-sign-in" {
@@ -1772,7 +1765,7 @@ impl Workbench {
             .mcp
             .servers
             .iter()
-            .filter(|s| show(MarketKindFilter::Mcp) && contains_ci(&s.server_id, &needle))
+            .filter(|s| show(MarketKindFilter::Mcp) && installed_mcp_matches(s, overview, &needle))
             .collect();
         let installed_hits_total = installed_plugin_hits.len()
             + installed_mcp_hits.len()
@@ -2413,15 +2406,8 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
         let server_id_open = server.server_id.clone();
-        let catalog_match = overview
-            .catalog
-            .sections
-            .iter()
-            .flat_map(|sec| sec.items.iter())
-            .find(|item| item.id == server.server_id);
-        let display_name = catalog_match
-            .map(|c| c.title.clone())
-            .unwrap_or_else(|| short_server_label(&server.server_id));
+        let catalog_match = overview.catalog.server(&server.server_id);
+        let display_name = mcp_title(&server.server_id, Some(server), catalog_match).to_owned();
         let tile = tile_for_brand(
             catalog_match.and_then(|c| c.brand.as_deref()),
             &server.server_id,
@@ -2453,11 +2439,9 @@ impl Workbench {
             });
         }
 
-        row()
-            .id(SharedString::from(format!(
-                "live-mcp-row-{}",
-                server.server_id
-            )))
+        let row_id = format!("live-mcp-row-{}", server.server_id);
+        crate::ui::test_target(row(), &row_id)
+            .id(SharedString::from(row_id))
             .role(gpui::Role::Button)
             .aria_label(display_name.clone())
             .w_full()
@@ -2525,25 +2509,50 @@ impl Workbench {
                                 ))
                             }),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(t.c("shell-muted"))
-                            .child(if details.is_empty() {
-                                server.server_id.clone()
-                            } else {
-                                details.join(" · ")
-                            }),
-                    ),
+                    .when(!details.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(t.c("shell-muted"))
+                                .child(details.join(" · ")),
+                        )
+                    }),
             )
             .child(icon("ArrowRight01Icon", 15., t.c("shell-faint")))
     }
 }
 
-pub(crate) fn short_server_label(server_id: &str) -> String {
-    let tail = server_id.rsplit('/').next().unwrap_or(server_id);
-    tail.rsplit(':').next().unwrap_or(tail).to_owned()
+pub(crate) fn mcp_title<'a>(
+    id: &'a str,
+    installed: Option<&'a LiveMcpServerStatus>,
+    catalog: Option<&'a LiveCatalogServer>,
+) -> &'a str {
+    [
+        installed.map(|s| s.title.as_str()),
+        installed.map(|s| s.name.as_str()),
+        catalog.map(|s| s.title.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|label| !label.is_empty() && *label != id)
+    .unwrap_or_else(|| id.rsplit(['/', ':']).next().unwrap_or(id))
+}
+
+fn installed_mcp_matches(
+    server: &LiveMcpServerStatus,
+    overview: &MarketOverview,
+    needle: &str,
+) -> bool {
+    contains_ci(&server.server_id, needle)
+        || contains_ci(&server.name, needle)
+        || contains_ci(&server.title, needle)
+        || (server.title.is_empty()
+            && overview
+                .catalog
+                .server(&server.server_id)
+                .is_some_and(|s| contains_ci(&s.title, needle)))
 }
 
 fn catalog_server_entry(
@@ -2821,4 +2830,52 @@ fn render_workflows_entry_slot(
                 })),
             ),
     )
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn installed_mcp_uses_saved_labels_without_a_catalog() {
+        let overview: MarketOverview = serde_json::from_value(json!({
+            "mcp": {"servers": [
+                {"serverId":"manual:abc", "runState":"idle", "name":"blender"},
+                {"serverId":"manual:def", "runState":"idle", "name":"local-3d", "title":"Studio Tools"}
+            ]}
+        }))
+        .unwrap();
+        let [manual, titled] = overview.mcp.servers.as_slice() else {
+            panic!("expected two installed servers");
+        };
+        assert_eq!(mcp_title(&manual.server_id, Some(manual), None), "blender");
+        assert_eq!(
+            mcp_title(&titled.server_id, Some(titled), None),
+            "Studio Tools"
+        );
+        for query in ["studio", "local-3d", "manual:def"] {
+            assert!(installed_mcp_matches(titled, &overview, query));
+            assert!(!installed_mcp_matches(manual, &overview, query));
+        }
+    }
+
+    #[test]
+    fn installed_mcp_falls_back_to_catalog_then_short_id_for_older_hosts() {
+        let overview: MarketOverview = serde_json::from_value(json!({
+            "mcp": {"servers": [{"serverId":"example/devtools", "runState":"idle"}]},
+            "catalog": {"sections": [{"id":"tools", "items":[
+                {"id":"example/devtools", "title":"Chrome DevTools MCP", "publisher":"Chrome"}
+            ]}]}
+        }))
+        .unwrap();
+        let server = &overview.mcp.servers[0];
+        let id = &server.server_id;
+        assert_eq!(
+            mcp_title(id, Some(server), overview.catalog.server(id)),
+            "Chrome DevTools MCP"
+        );
+        assert!(installed_mcp_matches(server, &overview, "chrome"));
+        assert_eq!(mcp_title(id, Some(server), None), "devtools");
+    }
 }

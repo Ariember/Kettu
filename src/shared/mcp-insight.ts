@@ -116,6 +116,9 @@ export interface McpAgentCost {
 /** A library server's state, tools and per-agent context, for its page and the Marketplace. */
 export interface McpServerInsight {
   serverId: string
+  /** Older hosts only send the server id. */
+  name?: string
+  title?: string
   state: McpRunState
   /** Null until the server has listed its tools once. */
   tools: McpToolInfo[] | null

@@ -79,6 +79,9 @@ it('names each server the agent does not have, once, and tells the agent of held
     remote('signed-out', `${origin}/sign`, { oauth: { flow: 'browser' } }),
   ]
   await host.host.updateSettings(settings)
+  expect(await window.request('market.mcpInsight', {})).toMatchObject(
+    settings.marketplace.mcp.map(({ id, name, title }) => ({ serverId: id, name, title })),
+  )
   const check = async (id: string): Promise<void> => {
     await window.request('market.checkMcp', { serverId: `manual:${id}` })
     await expect

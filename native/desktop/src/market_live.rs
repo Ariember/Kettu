@@ -125,6 +125,15 @@ pub(crate) struct LiveCatalogData {
     pub(crate) has_error: bool,
 }
 
+impl LiveCatalogData {
+    pub(crate) fn server(&self, id: &str) -> Option<&LiveCatalogServer> {
+        self.sections
+            .iter()
+            .flat_map(|section| &section.items)
+            .find(|server| server.id == id)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveCatalogSkill {
@@ -512,6 +521,10 @@ pub(crate) struct LiveMcpToolInfo {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveMcpServerStatus {
     pub(crate) server_id: String,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) title: String,
     pub(crate) run_state: String,
     #[serde(default)]
     pub(crate) instances: usize,

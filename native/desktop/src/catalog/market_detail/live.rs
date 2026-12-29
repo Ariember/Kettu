@@ -12,8 +12,8 @@ use gpui::{AnyElement, Div, FontWeight, SharedString, WindowControlArea, div, px
 use crate::Workbench;
 use crate::catalog::data::TileBrand;
 use crate::catalog::market::live::{
-    community_kind_label, mcp_run_state_pill, plugin_state_pill, short_server_label,
-    tile_for_brand, transport_label,
+    community_kind_label, mcp_run_state_pill, mcp_title, plugin_state_pill, tile_for_brand,
+    transport_label,
 };
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, status_pill, text_medium,
@@ -109,18 +109,14 @@ impl Workbench {
                     .map(|p| p.title.as_str()),
             },
             LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
+                let installed = match detail {
+                    Some(LiveDetailPayload::Mcp(mcp)) => Some(&mcp.status),
+                    _ => overview.and_then(|ov| ov.mcp.servers.iter().find(|s| s.server_id == *id)),
+                };
                 let server = overview
-                    .and_then(|ov| {
-                        ov.catalog
-                            .sections
-                            .iter()
-                            .flat_map(|s| &s.items)
-                            .find(|s| s.id == *id)
-                    })
+                    .and_then(|ov| ov.catalog.server(id))
                     .or_else(|| search.and_then(|s| s.mcp.iter().find(|m| m.id == *id)));
-                return server
-                    .map(|s| s.title.clone())
-                    .unwrap_or_else(|| short_server_label(id));
+                return mcp_title(id, installed, server).to_owned();
             }
             LiveDetailTarget::BuiltinSkill(name) => match detail {
                 Some(
@@ -1425,13 +1421,7 @@ impl Workbench {
             .live_market
             .overview
             .as_ref()
-            .and_then(|ov| {
-                ov.catalog
-                    .sections
-                    .iter()
-                    .flat_map(|sec| sec.items.iter())
-                    .find(|item| item.id == server_id)
-            })
+            .and_then(|ov| ov.catalog.server(server_id))
             .cloned();
 
         let Some(status) = detail_mcp.map(|m| m.status.clone()).or(overview_status) else {
@@ -1440,10 +1430,7 @@ impl Workbench {
                 .unwrap_or_else(|| missing_detail_card(t));
         };
 
-        let title = catalog_info
-            .as_ref()
-            .map(|c| c.title.clone())
-            .unwrap_or_else(|| short_server_label(&status.server_id));
+        let title = mcp_title(server_id, Some(&status), catalog_info.as_ref()).to_owned();
         let tile = tile_for_brand(
             catalog_info.as_ref().and_then(|c| c.brand.as_deref()),
             &status.server_id,

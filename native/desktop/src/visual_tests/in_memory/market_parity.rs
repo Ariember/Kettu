@@ -167,6 +167,39 @@ fn editing_an_install_source_discards_the_late_preview_handle() {
 }
 
 #[test]
+fn installed_mcp_search_by_name_opens_the_original_server() {
+    for (zh, dark, width, height) in CASES {
+        let (mut h, commands) = market(zh, dark, width, height);
+        h.update(|app, _, cx| {
+            app.live_market.overview.as_mut().unwrap().mcp = serde_json::from_value(json!({
+                "servers": [
+                    {"serverId":"manual:abc", "name":"blender", "runState":"idle"},
+                    {"serverId":"manual:def", "name":"other", "runState":"idle"}
+                ]
+            }))
+            .unwrap();
+            app.live_market.space = Some(MarketSpace::Installed);
+            app.live_market.installed_filter = Some(crate::catalog::InstalledFilter::Mcp);
+            app.live_market.discover_kind = Some(MarketKindFilter::All);
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("live-mcp-row-manual:abc").is_ok());
+        assert!(bounds("live-mcp-row-manual:def").is_ok());
+        h.update(|app, window, cx| app.focus_marketplace_search(window, cx));
+        h.draw();
+        h.window.simulate_input("BlenDer");
+        h.draw();
+        assert!(bounds("live-mcp-row-manual:def").is_err());
+        click(&mut h, "live-mcp-row-manual:abc", width, height);
+        assert_eq!(
+            actions(&commands, "detail"),
+            [json!({"action":"detail", "kind":"mcp", "id":"manual:abc"})]
+        );
+    }
+}
+
+#[test]
 fn server_toolbar_fits_and_search_survives_disabled_cloud_catalog() {
     for (zh, dark, width, height) in CASES {
         let (mut h, commands) = market(zh, dark, width, height);

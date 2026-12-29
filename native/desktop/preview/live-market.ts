@@ -559,6 +559,8 @@ export interface WireMcpToolInfo {
 
 export interface WireMcpServerStatus {
   serverId: string
+  name: string
+  title: string
   runState: 'running' | 'idle' | 'starting' | 'needs-sign-in' | 'by-agent' | 'error'
   instances: number
   toolsCount: number | null
@@ -1338,6 +1340,8 @@ function projectMcpStatus(
     }))
   return {
     serverId,
+    name: sanitizeText(insight.name, 80),
+    title: sanitizeText(insight.title, MAX_TITLE_CHARS),
     runState,
     instances,
     toolsCount: tools ? tools.length : null,

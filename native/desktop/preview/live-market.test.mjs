@@ -510,6 +510,8 @@ export async function verifyLiveMarket(MarketService) {
   const rawMcpInsight = [
     {
       serverId: 'io.github.github/github-mcp-server',
+      name: 'github',
+      title: 'GitHub MCP',
       state: { state: 'running', instances: 2 },
       tools: [
         {
@@ -534,6 +536,15 @@ export async function verifyLiveMarket(MarketService) {
         removed: [],
         since: 1_700_000_000_000,
       },
+    },
+    {
+      serverId: 'manual:00000000-0000-4000-8000-000000000001',
+      name: 'local-modeler',
+      title: ' Local\nModeler ',
+      state: { state: 'idle' },
+      tools: null,
+      agents: [],
+      changes: null,
     },
   ]
 
@@ -1144,7 +1155,10 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(overview.mcp.builtin.running, true)
   assert.equal(overview.mcp.builtin.externalEnabled, true)
   assert.equal(overview.mcp.builtin.places.length, 1)
-  assert.equal(overview.mcp.servers.length, 1)
+  assert.equal(overview.mcp.servers.length, 2)
+  assert.equal(overview.mcp.servers[1].serverId, rawMcpInsight[1].serverId)
+  assert.equal(overview.mcp.servers[1].name, 'local-modeler')
+  assert.equal(overview.mcp.servers[1].title, 'Local Modeler')
   assert.equal(overview.mcp.servers[0].connectionState, 'connected')
   assert.equal(overview.mcp.servers[0].checkReason, 'timeout')
   assert.equal(overview.mcp.servers[0].pendingToolChanges, 1)
@@ -1439,6 +1453,7 @@ export async function verifyLiveMarket(MarketService) {
     id: 'io.github.github/github-mcp-server',
   })
   assertNoCanaries(mcpDetail, 'mcp detail')
+  assert.equal(mcpDetail.detail.status.title, 'GitHub MCP')
   assert.equal(mcpDetail.detail.tools.length, 1)
   assert.deepEqual(mcpDetail.detail.addedTools, ['list_issues'])
   assert.equal(mcpDetail.detail.toolGuard, 'hold')
@@ -1920,6 +1935,7 @@ export async function verifyLiveMarket(MarketService) {
   assertNoCanaries(checkRes, 'checkMcpServer result')
   assert.equal(checkRes.action, 'checkMcpServer')
   assert.equal(checkRes.status.checkState, 'connected')
+  assert.equal(checkRes.status.name, 'github')
 
   // Session reconnect respects routed vs by-agent and missing session.
   mcpHasActiveSession = false

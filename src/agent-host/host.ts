@@ -7980,7 +7980,15 @@ export class AgentHost {
           const carry = carryOf(agentId, this.agents.toolGateway(agentId) && big)
           return { agentId, carry, tokens: tools ? turnTokens(tools, carry, server.name) : 0 }
         })
-        return { serverId: server.id, state: this.mcpState(server), tools, agents, changes }
+        return {
+          serverId: server.id,
+          name: server.name,
+          title: server.title,
+          state: this.mcpState(server),
+          tools,
+          agents,
+          changes,
+        }
       })
   }
 
