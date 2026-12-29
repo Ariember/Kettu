@@ -1664,7 +1664,12 @@ function appendableText(message: WireMessage): { kind: ThreadAppendKind; text: s
   return null
 }
 
-function tryTailAppend(prev: WireMessage, next: WireMessage, index: number): ThreadAppend | null {
+function tryTailAppend(
+  prev: WireMessage,
+  next: WireMessage,
+  index: number,
+  appended = '',
+): ThreadAppend | null {
   if (!prev.anchor || prev.anchor !== next.anchor) return null
   if (
     prev.kind === 'assistant' &&
@@ -1692,7 +1697,12 @@ function tryTailAppend(prev: WireMessage, next: WireMessage, index: number): Thr
     wireUtf8Bytes.set(prev, { len: before.text.length, bytes: baseBytes })
   }
 
-  const delta = after.text.slice(before.text.length)
+  // Slicing a concatenated string can flatten the entire reply on every frame.
+  // A read between paints can have already applied part of the suffix.
+  const delta =
+    sameLineage && before.text.length + appended.length === after.text.length
+      ? appended
+      : after.text.slice(before.text.length)
   if (delta.length === 0 || hasLoneSurrogate(delta)) return null
   const deltaBytes = Buffer.byteLength(delta, 'utf8')
   wireUtf8Bytes.set(next, { len: after.text.length, bytes: baseBytes + deltaBytes })
@@ -1792,6 +1802,7 @@ export class MessageMapper {
     previous: SentThreadSnapshot,
     info: DisplayInfo,
     earlierPlan: PlanEntry | null,
+    appended: string,
   ): ThreadDiff | 'unchanged' | null {
     const { messages } = previous
     const tail = this.tails.get(state)
@@ -1827,7 +1838,7 @@ export class MessageMapper {
       return null
     }
     wireLineage.set(next, entryTextLineage(entry))
-    const append = tryTailAppend(last, next, messages.length - 1)
+    const append = tryTailAppend(last, next, messages.length - 1, appended)
     if (!append) return null
     this.cache.set(entry, next)
     messages[messages.length - 1] = next

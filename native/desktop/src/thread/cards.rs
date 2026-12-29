@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     CopiedTarget,
-    markdown::{highlight_code_tokens, thread_code_size},
+    markdown::{SynKind, highlight_code_tokens, thread_code_size},
     selection::{
         LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment,
         link_icon_for_url, push_link_icon_pad,
@@ -2329,12 +2329,74 @@ pub(super) fn described_tool(
     }
 }
 
+// Keep only the current presentation while the expanded row is mounted.
+// Token kinds stay independent of the theme used to draw this frame.
+#[derive(Default)]
+struct ToolOutput {
+    source: SharedString,
+    formatted: SharedString,
+    lang: &'static str,
+    shown: SharedString,
+    lines: usize,
+    preview_end: usize,
+    highlight: bool,
+    tokens: Vec<(Range<usize>, SynKind)>,
+}
+
+impl ToolOutput {
+    fn sync(&mut self, body: &str, show_all: bool, highlight: bool) {
+        // All output formats discard trailing newlines. Share ordinary logs with the copy action.
+        let body = body.trim_end_matches('\n');
+        let changed = self.lines == 0 || self.source.as_ref() != body;
+        if changed {
+            let (text, lang) = format_tool_body(body);
+            self.formatted = text.into();
+            self.lang = lang;
+            self.source = if body == self.formatted.as_ref() {
+                self.formatted.clone()
+            } else {
+                body.into()
+            };
+            let (preview, lines, _) = cap_lines_prefix(&self.formatted, TOOL_PREVIEW_LINES);
+            self.preview_end = preview.len();
+            self.lines = lines;
+        }
+        let end = if show_all {
+            self.formatted.len()
+        } else {
+            self.preview_end
+        };
+        if !changed && self.shown.len() == end && self.highlight == highlight {
+            return;
+        }
+        self.shown = if end == self.formatted.len() {
+            self.formatted.clone()
+        } else {
+            SharedString::from(&self.formatted[..end])
+        };
+        self.highlight = highlight;
+        self.tokens = if highlight {
+            highlight_code_tokens(self.lang, &self.shown)
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn styles(&self, theme: Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+        self.tokens
+            .iter()
+            .map(|(range, kind)| (range.clone(), kind.style(theme)))
+            .collect()
+    }
+}
+
 pub(super) fn render_tool_message(
     title: &str,
     body: &str,
     opts: ToolViewOpts<'_>,
     card: CardContext<'_>,
     tool_slots: Option<&ToolCardSlots>,
+    window: &mut gpui::Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let CardContext {
@@ -2844,53 +2906,6 @@ pub(super) fn render_tool_message(
         Vec::new()
     };
 
-    let (formatted, lang) = if use_structured_failure {
-        let joined = failure_sections
-            .iter()
-            .map(|s| s.raw_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        (joined, "")
-    } else {
-        format_tool_body(body)
-    };
-    let (slice, total_lines, over_limit) = if use_structured_failure {
-        ("", 0, false)
-    } else {
-        cap_lines_prefix(&formatted, TOOL_PREVIEW_LINES)
-    };
-    let is_capped = over_limit && !opts.show_all;
-    let display_body = if is_capped {
-        slice.to_string()
-    } else {
-        formatted.clone()
-    };
-
-    let highlights: Vec<(Range<usize>, HighlightStyle)> =
-        if meta.kind == ToolKind::Plan || use_structured_failure || lang.is_empty() {
-            Vec::new()
-        } else {
-            highlight_code_tokens(lang, &display_body)
-                .into_iter()
-                .map(|(r, k)| (r, k.style(t)))
-                .collect()
-        };
-
-    let copy_val: SharedString = formatted.into();
-    let is_copied = copied == Some(CopiedTarget::ToolBody(session_ix, msg_ix));
-
-    let selectable = (!use_structured_failure).then(|| {
-        SelectableText::new(
-            ("tool-body", msg_ix as u64),
-            SelectableId { msg_ix, seg_ix: 0 },
-            display_body.into(),
-            highlights,
-            None,
-            t.c("selection"),
-            selection.clone(),
-        )
-    });
-
     let slot_render = matched_slot
         .as_ref()
         .map(|matched| plugin_slot::ToolCardRender {
@@ -2907,6 +2922,36 @@ pub(super) fn render_tool_message(
     let show_plugin_card = slot_render
         .as_ref()
         .is_some_and(|sr| !(sr.show_raw && sr.has_raw_body));
+
+    let (copy_val, selectable, total_lines) = if use_structured_failure {
+        let joined = failure_sections
+            .iter()
+            .map(|s| s.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (SharedString::from(joined), None, 0)
+    } else {
+        let key = ((session_ix as u64) << 32) | msg_ix as u64;
+        let highlight = meta.kind != ToolKind::Plan && !show_plugin_card;
+        let output = window.use_keyed_state(("tool-output", key), cx, |_, _| ToolOutput::default());
+        output.update(cx, |output, _| output.sync(body, opts.show_all, highlight));
+        let output = output.read(cx);
+        let selectable = (!show_plugin_card).then(|| {
+            SelectableText::new(
+                ("tool-body", msg_ix as u64),
+                SelectableId { msg_ix, seg_ix: 0 },
+                output.shown.clone(),
+                output.styles(t),
+                None,
+                t.c("selection"),
+                selection.clone(),
+            )
+        });
+        (output.formatted.clone(), selectable, output.lines)
+    };
+    let over_limit = total_lines > TOOL_PREVIEW_LINES;
+    let is_capped = over_limit && !opts.show_all;
+    let is_copied = copied == Some(CopiedTarget::ToolBody(session_ix, msg_ix));
 
     let header = col()
         .w_full()
@@ -4970,6 +5015,43 @@ mod tool_summary_tests {
                 changes,
                 ..Default::default()
             })),
+        }
+    }
+
+    #[test]
+    fn tool_output_updates_text_and_tokens_after_equal_length_replacements() {
+        let mut output = ToolOutput::default();
+        output.sync(r#"{"test":1}"#, false, true);
+        assert_eq!(output.formatted.as_ref(), "{\n  \"test\": 1\n}");
+        output.sync(r#"{"next":2}"#, false, true);
+        assert_eq!(output.formatted.as_ref(), "{\n  \"next\": 2\n}");
+        assert_eq!(output.shown, output.formatted);
+        assert_eq!(output.tokens, highlight_code_tokens("json", &output.shown));
+        assert!(!output.tokens.is_empty());
+        output.sync(r#"{"next":2}"#, false, false);
+        assert!(output.tokens.is_empty());
+    }
+
+    #[test]
+    fn tool_output_preview_keeps_the_full_copy_and_highlights_only_visible_text() {
+        let body = "let value = 123;\n".repeat(TOOL_PREVIEW_LINES + 2);
+        let full = body.trim_end();
+        let preview = full
+            .lines()
+            .take(TOOL_PREVIEW_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut output = ToolOutput::default();
+        output.sync(&body, false, true);
+        let previous = output.formatted.clone();
+        for show_all in [false, true, false] {
+            output.sync(&body, show_all, true);
+            assert_eq!(previous.as_ptr(), output.formatted.as_ptr());
+            let shown = if show_all { full } else { &preview };
+            assert_eq!(output.shown.as_ref(), shown);
+            assert_eq!(output.lines, TOOL_PREVIEW_LINES + 2);
+            assert_eq!(output.formatted.as_ref(), full);
+            assert_eq!(output.tokens, highlight_code_tokens("rust", shown));
         }
     }
 

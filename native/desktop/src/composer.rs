@@ -4679,35 +4679,34 @@ impl Workbench {
             };
             self.sync_market_contributions_mention_query(query.as_deref(), cx);
         }
-        if focused
-            && !self.composer.is_composing(cx)
-            && !self.composer.bot_handoff.is_pending_for(index)
-            && let Some((row, handle, _)) = &self.composer.bot_handoff.preferred
-            && *row == index
-            && !bot_mentions::parse_leading_bot_mention(&self.composer.value(cx))
-                .is_some_and(|target| target.handle.eq_ignore_ascii_case(handle))
-        {
-            self.composer.bot_handoff.preferred = None;
-        }
-        if focused
-            && self.supports_bot_direct_handoff(index)
-            && self.composer.value(cx).starts_with(['@', '\u{FF20}'])
-        {
-            self.ensure_live_bots_for_mentions(cx);
+        let active_draft = focused.then(|| self.composer.value(cx));
+        let composing = focused && self.composer.is_composing(cx);
+        if let Some(text) = active_draft.as_deref() {
+            if !composing
+                && !self.composer.bot_handoff.is_pending_for(index)
+                && let Some((row, handle, _)) = &self.composer.bot_handoff.preferred
+                && *row == index
+                && !bot_mentions::parse_leading_bot_mention(text)
+                    .is_some_and(|target| target.handle.eq_ignore_ascii_case(handle))
+            {
+                self.composer.bot_handoff.preferred = None;
+            }
+            if self.supports_bot_direct_handoff(index) && text.starts_with(['@', '\u{FF20}']) {
+                self.ensure_live_bots_for_mentions(cx);
+            }
         }
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Slash) {
             self.prepare_live_commands(false, window, cx);
         }
-        if focused
+        if let Some(text) = active_draft.as_deref()
             && self.live.is_some()
             && matches!(
                 self.composer.open_menu,
                 None | Some(ComposerMenu::GithubRef)
             )
-            && !self.composer.is_composing(cx)
+            && !composing
         {
-            let text = self.composer.value(cx);
-            if self.sync_hash_ref_menu(&text, window, cx) {
+            if self.sync_hash_ref_menu(text, window, cx) {
                 self.composer.open_menu = Some(ComposerMenu::GithubRef);
             } else if self.composer.open_menu == Some(ComposerMenu::GithubRef) {
                 self.composer.open_menu = None;
@@ -4743,16 +4742,25 @@ impl Workbench {
         } else {
             None
         };
-        let draft_text_for_bot = if focused {
-            self.composer.value(cx)
+        let draft = active_draft
+            .as_deref()
+            .unwrap_or(&self.sessions[index].draft);
+        // The editor includes IME preedit text, while the draft only contains committed text.
+        let (input_empty, has_text) = if composing {
+            let input = self.composer.input.read(cx);
+            (input.text().len() == 0, !input.value().trim().is_empty())
         } else {
-            self.sessions[index].draft.clone()
+            (draft.is_empty(), !draft.trim().is_empty())
         };
-        let bot_handoff_banner =
-            self.render_bot_handoff_banner(index, focused, &draft_text_for_bot, cx);
+        let mentioned = self.leading_mentioned_bot(index, draft);
+        let bot_handoff_banner = self.render_bot_handoff_banner(
+            index,
+            focused,
+            mentioned.as_ref().map(|(bot, _)| *bot),
+            cx,
+        );
         let bot_handoff_sent_banner = self.render_bot_handoff_sent_banner(index, focused, cx);
-        let bot_handoff_label = self
-            .leading_mentioned_bot(index, &draft_text_for_bot)
+        let bot_handoff_label = mentioned
             .filter(|(_, parsed)| {
                 !parsed.body.is_empty()
                     || self
@@ -4788,13 +4796,6 @@ impl Workbench {
         let project = session.project.as_str();
         let has_project = !project.is_empty();
         let in_workflow = self.is_workflow_text_only(index);
-        let composing = focused && self.composer.is_composing(cx);
-        let (input_empty, has_text) = if focused {
-            let input = self.composer.input.read(cx);
-            (input.text().len() == 0, !input.value().trim().is_empty())
-        } else {
-            (session.draft.is_empty(), !session.draft.trim().is_empty())
-        };
         let has_content = has_text || !state.attachments.is_empty() || !state.quotes.is_empty();
         if self.settings.prompt_cache_notices
             && has_content

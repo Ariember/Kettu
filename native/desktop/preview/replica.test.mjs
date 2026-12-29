@@ -150,6 +150,25 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
     assert.equal(frames[3].append.text, 'D')
     manager.setWindowVisible(true)
     assert.equal(frames.length, 4)
+
+    // An options read consumes patches before the next paint. The delta must
+    // still include everything since the last frame, including both emoji halves.
+    append('中\ud83d')
+    assert.equal(manager.activeOptions(0).status, 'idle')
+    assert.equal(frames.length, 4)
+    append('\ude80')
+    patch({ op: 'session.update', changes: { status: 'running' } })
+    assert.equal(frames[4].append.baseBytes, Buffer.byteLength('StartABCD'))
+    assert.equal(frames[4].append.text, '中🚀')
+
+    append('🚀')
+    patch({ op: 'session.update', changes: { status: 'idle' } })
+    assert.equal(frames[5].append.baseBytes, Buffer.byteLength('StartABCD中🚀'))
+    assert.equal(frames[5].append.text, '🚀')
+    append('\ud83d')
+    patch({ op: 'session.update', changes: { status: 'running' } })
+    assert.equal(frames[6].append, undefined)
+    assert.equal(frames[6].messages[0].text, 'StartABCD中🚀🚀\ud83d')
     await manager.close()
   }
 

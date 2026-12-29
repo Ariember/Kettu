@@ -1528,13 +1528,14 @@ export class ReplicaManager {
     this.flushSlot(slot)
   }
 
-  private applyIncomingLiveBatches(slot: SessionSlot): boolean {
-    if (!slot.state || slot.incomingLive.length === 0) return false
-    if (slot.snapshotInFlight && slot.snapshotInFlight.gen === slot.gen) return false
+  private applyIncomingLiveBatches(slot: SessionSlot): string {
+    if (!slot.state || slot.incomingLive.length === 0) return ''
+    if (slot.snapshotInFlight && slot.snapshotInFlight.gen === slot.gen) return ''
 
     const batches = sortBatches(slot.incomingLive)
     slot.incomingLive = []
     slot.coalescedPatchCount = 0
+    let appended = ''
 
     for (let i = 0; i < batches.length; i++) {
       const batch = batches[i]!
@@ -1542,7 +1543,7 @@ export class ReplicaManager {
       if (firstSeq(batch) !== slot.seq + 1) {
         slot.pendingBeforeSnapshot = batches.slice(i).filter((item) => item.seq > slot.seq)
         this.triggerBackgroundRefetch(slot, slot.gen)
-        return false
+        return ''
       }
       try {
         const resets = batch.patches.some((patch) => patch.op === 'thread.reset')
@@ -1567,6 +1568,7 @@ export class ReplicaManager {
           // replica's index and state identity, replacing the session view as needed.
           for (const patch of batch.patches) {
             state.session = applyPatchInPlace(state, patch).session
+            if (patch.op === 'entry.appendText') appended += patch.text
             if (patch.op !== 'session.update') slot.replyAnchorState = null
           }
         } else {
@@ -1582,14 +1584,14 @@ export class ReplicaManager {
         if (error instanceof UnknownEntryError) {
           slot.pendingBeforeSnapshot = batches.slice(i + 1).filter((item) => item.seq > slot.seq)
           this.triggerBackgroundRefetch(slot, slot.gen)
-          return false
+          return ''
         }
         throw error
       }
     }
 
     this.notifyReadyWaiters(slot)
-    return true
+    return appended
   }
 
   private scheduleFlush(slot: SessionSlot): void {
@@ -1616,7 +1618,7 @@ export class ReplicaManager {
   private flushSlot(slot: SessionSlot, forceFull = false, emitEvenIfUnchanged = false): void {
     this.clearSlotTimer(slot)
     if (this.closed) return
-    this.applyIncomingLiveBatches(slot)
+    const appended = this.applyIncomingLiveBatches(slot)
     if (slot.suppressEmit || !slot.state) return
     if (slot.snapshotInFlight && slot.snapshotInFlight.gen === slot.gen) return
 
@@ -1631,7 +1633,7 @@ export class ReplicaManager {
     const useFull = forceFull || slot.forceFullEmit
     const tail =
       !useFull && slot.lastSent
-        ? this.mapper.reuseThread(slot.state, slot.lastSent, info, slot.earlierPlan)
+        ? this.mapper.reuseThread(slot.state, slot.lastSent, info, slot.earlierPlan, appended)
         : null
     const nextSnapshot: SentThreadSnapshot = {
       messages:

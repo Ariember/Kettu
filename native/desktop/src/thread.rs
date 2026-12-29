@@ -2552,6 +2552,7 @@ impl Workbench {
                                     ..card
                                 },
                                 tool_slots.as_ref(),
+                                window,
                                 cx,
                             );
                             let item = if closing_group && msg_ix == run_end {
@@ -2610,6 +2611,7 @@ impl Workbench {
                             },
                             card,
                             tool_slots.as_ref(),
+                            window,
                             cx,
                         )
                         .into_any_element(),

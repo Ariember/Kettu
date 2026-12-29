@@ -592,10 +592,10 @@ impl Workbench {
         &self,
         index: usize,
         focused: bool,
-        text: &str,
+        bot: Option<&LiveBot>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
-        let (bot, _) = self.leading_mentioned_bot(index, text)?;
+        let bot = bot?;
         let t = self.theme;
         let raster = self.live_bots.avatar_image_for(bot);
         let avatar = render_bot_avatar(&bot.avatar, &bot.name, raster, 20., t);

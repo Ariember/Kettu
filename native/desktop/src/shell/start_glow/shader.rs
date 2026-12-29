@@ -48,6 +48,13 @@ fn gradient(x: f32, y: f32, z: f32) -> [f32; 3] {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Coordinate {
+    cell: usize,
+    delta: f32,
+    weight: f32,
+}
+
 // Every sample in a lattice cell shares the eight gradient vectors. Cache
 // just the two adjacent time slices for the visible portion of each field.
 struct Noise {
@@ -86,11 +93,19 @@ impl Noise {
         }
     }
 
-    fn sample(&self, x: f32, y: f32) -> f32 {
-        let x = x / self.scale - self.origin[0];
-        let y = y / self.scale - self.origin[1];
-        let i = (y as usize) * self.stride + x as usize;
-        let (x, y) = (x.fract(), y.fract());
+    fn coordinate(&self, axis: usize, position: f32) -> Coordinate {
+        let value = position / self.scale - self.origin[axis];
+        let delta = value.fract();
+        Coordinate {
+            cell: value as usize,
+            delta,
+            weight: fade(delta),
+        }
+    }
+
+    fn sample(&self, col: Coordinate, row: Coordinate) -> f32 {
+        let i = row.cell * self.stride + col.cell;
+        let (x, y) = (col.delta, row.delta);
         let corner = |offset: usize, dx: f32, dy: f32| {
             let [a, b] = self.cells[i + offset];
             mix(
@@ -99,7 +114,7 @@ impl Noise {
                 self.blend,
             )
         };
-        let u = fade(x);
+        let u = col.weight;
         mix(
             mix(corner(0, x, y), corner(1, x - 1., y), u),
             mix(
@@ -107,7 +122,7 @@ impl Noise {
                 corner(self.stride + 1, x - 1., y - 1.),
                 u,
             ),
-            fade(y),
+            row.weight,
         )
     }
 }
@@ -123,22 +138,43 @@ impl Surface {
         let (px, py) = (px * presence, py * presence);
         let lean = px.hypot(py);
         let (sin, cos) = (0.35 * (t * 0.35).sin() + 0.25).sin_cos();
-        let width = (w / 7.).ceil().clamp(1., 208.) as u32;
-        let height = (h / 7.).ceil().clamp(1., 160.) as u32;
+        const MAX_WIDTH: usize = 208;
+        const MAX_HEIGHT: usize = 160;
+        let width = (w / 7.).ceil().clamp(1., MAX_WIDTH as f32) as u32;
+        let height = (h / 7.).ceil().clamp(1., MAX_HEIGHT as f32) as u32;
+        // A column or row shares its lattice offsets and weights across all pixels.
+        let fields = [&swell, &fine, &drift];
+        let axis = |axis, origin: f32, step: f32| {
+            move |i: usize| {
+                let p = origin + (i as f32 + 0.5) * step;
+                (p, fields.map(|field| field.coordinate(axis, p)))
+            }
+        };
+        let cols: [_; MAX_WIDTH] = std::array::from_fn(axis(0, left, w / width as f32));
+        let rows: [_; MAX_HEIGHT] = std::array::from_fn(axis(1, top, h / height as f32));
         let image = RgbaImage::from_fn(width, height, |i, j| {
-            let x = left + (i as f32 + 0.5) * (w / width as f32);
-            let y = top + (j as f32 + 0.5) * (h / height as f32);
-            let bulge = swell.sample(x, y) + 0.3 * fine.sample(x, y);
-            let toward = (x * px + y * py) / (x.hypot(y) * lean + 1.);
-            let reach = (104. + 105. * bulge + 34. * toward * presence) * mix(0.35, 1., light.open);
+            let (x, [sx, fx, drift_x]) = cols[i as usize];
+            let (y, [sy, fy, drift_y]) = rows[j as usize];
             let dx = (x.abs() - 320. + self.radius).max(0.);
             let dy = (y.abs() - self.half_height + self.radius).max(0.);
             let away = (dx.hypot(dy) - self.radius).max(0.);
-            let edge = (-(away / reach.max(44.)).powf(1.1)).exp();
+            let edge = if away == 0. {
+                1.
+            } else {
+                let bulge = swell.sample(sx, sy) + 0.3 * fine.sample(fx, fy);
+                let toward = if lean == 0. {
+                    0.
+                } else {
+                    (x * px + y * py) / (x.hypot(y) * lean + 1.)
+                };
+                let reach =
+                    (104. + 105. * bulge + 34. * toward * presence) * mix(0.35, 1., light.open);
+                (-(away / reach.max(44.)).powf(1.1)).exp()
+            };
             let wide = (-1.6 * ((x / 560.).powi(2) + (y / 330.).powi(2))).exp();
             let above_list = mix(1., 0.62, smooth(40., 150., y) * smooth(620., 120., x.abs()));
             let alpha = (edge * 0.36 + wide * 0.1) * above_list * light.strength;
-            let along = x / 400. * cos + y / 260. * sin + 0.75 * drift.sample(x, y);
+            let along = x / 400. * cos + y / 260. * sin + 0.75 * drift.sample(drift_x, drift_y);
             let [r, g, b] = self.palette.color(smooth(-1.15, 1.15, along));
             Rgba([b, g, r, (alpha * 255.).round() as u8])
         });
@@ -153,8 +189,22 @@ mod tests {
     #[test]
     fn gradient_noise_crosses_cell_boundaries_without_a_seam() {
         let field = Noise::new([-510., -300., 1020., 600.], 170., 7.25);
+        let sample = |x| field.sample(field.coordinate(0, x), field.coordinate(1, -14.));
         for x in [-340., -170., 0., 170., 340.] {
-            assert!((field.sample(x - 0.01, -14.) - field.sample(x + 0.01, -14.)).abs() < 0.001);
+            assert!((sample(x - 0.01) - sample(x + 0.01)).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn clipping_the_glow_preserves_the_noise_at_shared_positions() {
+        let full = Noise::new([-510., -300., 1020., 600.], 170., 7.25);
+        let clipped = Noise::new([-125., -80., 420., 280.], 170., 7.25);
+        for x in [-100., 0., 240.] {
+            for y in [-60., 50., 190.] {
+                let sample =
+                    |field: &Noise| field.sample(field.coordinate(0, x), field.coordinate(1, y));
+                assert!((sample(&full) - sample(&clipped)).abs() < 0.00001);
+            }
         }
     }
 }
