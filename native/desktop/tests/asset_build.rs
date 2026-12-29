@@ -151,6 +151,10 @@ fn icon_cache_follows_esm_exports_and_relinked_packages() -> io::Result<()> {
         root.join("native/desktop/settings-assets.mjs"),
         "export function compileSettings() {}",
     )?;
+    fs::write(
+        root.join("native/desktop/file-icons.mjs"),
+        "export function compileFileIcons() {}",
+    )?;
     let package = root.join("node_modules/@hugeicons/core-free-icons");
     fs::create_dir_all(package.parent().unwrap())?;
     let exports = r#"{
