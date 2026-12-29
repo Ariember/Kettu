@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events'
 import path from 'node:path'
 import process from 'node:process'
 import { runnerImport as viteRunnerImport } from 'vite'
+import { withHostModules } from './host-import.mjs'
 
 const kernelOverride = process.env.KETTU_TEST_KERNEL_FILE
 const runnerImport = kernelOverride
@@ -512,36 +513,28 @@ try {
   assert.equal(service.listClientTunnels(HOST_A).length, 0)
 
   // 8. End-to-end LiveServices + live-protocol wiring for the desktop-local `tunnels` service.
-  const [{ module: protoMod }, { module: servicesMod }] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-protocol.ts'), {
-      ...options,
-      plugins: [
-        {
-          name: 'kettu-test-virtual-page-runtime',
-          resolveId(id) {
-            return id === 'virtual:kettu-page-runtime' ? '\0virtual:kettu-page-runtime' : null
-          },
-          load(id) {
-            return id === '\0virtual:kettu-page-runtime' ? 'export default ""\n' : null
-          },
+  await withHostModules(verifyTunnelRouting, {
+    define: kernelOverride ? { __KETTU_KERNEL_FILE__: JSON.stringify(kernelOverride) } : undefined,
+    plugins: [
+      {
+        name: 'kettu-test-virtual-page-runtime',
+        resolveId(id) {
+          return id === 'virtual:kettu-page-runtime' ? '\0virtual:kettu-page-runtime' : null
         },
-      ],
-    }),
-    runnerImport(path.join(import.meta.dirname, 'live-services.ts'), {
-      ...options,
-      plugins: [
-        {
-          name: 'kettu-test-virtual-page-runtime',
-          resolveId(id) {
-            return id === 'virtual:kettu-page-runtime' ? '\0virtual:kettu-page-runtime' : null
-          },
-          load(id) {
-            return id === '\0virtual:kettu-page-runtime' ? 'export default ""\n' : null
-          },
+        load(id) {
+          return id === '\0virtual:kettu-page-runtime' ? 'export default ""\n' : null
         },
-      ],
-    }),
-  ])
+      },
+    ],
+  })
+  console.log('Live remote tunnels & loopback port discovery tests passed.')
+} finally {
+  service.close()
+}
+
+async function verifyTunnelRouting(load) {
+  const protoMod = await load('live-protocol.ts')
+  const servicesMod = await load('live-services.ts')
   assert.ok(protoMod.services.includes('tunnels'))
   assert.ok(protoMod.DESKTOP_LOCAL_SERVICES.has('tunnels'))
   assert.ok(!protoMod.ALLOWED_REMOTE_SERVICES.has('tunnels'))
@@ -649,7 +642,4 @@ try {
   )
   assert.ok(streamCalls.length > 0)
   assert.ok(adminCalls.length > 0)
-  console.log('Live remote tunnels & loopback port discovery tests passed.')
-} finally {
-  service.close()
 }

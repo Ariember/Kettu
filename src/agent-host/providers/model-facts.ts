@@ -10,8 +10,8 @@ import { modelFactKey, type PublicModelData } from './public-model-data'
 export const BUNDLED_MODEL_DATA = snapshot as PublicModelData
 
 const indexed = (data: PublicModelData) => ({
-  context: new Map(Object.entries(data.context)),
-  makers: new Map(Object.entries(data.models)),
+  context: data.context,
+  makers: data.models,
   notChat: new Set(data.notChat),
 })
 let known = indexed(BUNDLED_MODEL_DATA)
@@ -21,13 +21,14 @@ export function adoptModelData(data: PublicModelData): void {
   known = indexed(data)
 }
 
-function lookUp<T>(data: ReadonlyMap<string, T>, id: string): T | null {
+function lookUp<T>(data: Readonly<Record<string, T>>, id: string): T | null {
   const key = modelFactKey(id)
+  const get = (name: string) => (Object.hasOwn(data, name) ? data[name] : undefined)
   // Services write a version as `4-5` or `4.5`.
   return (
-    data.get(key) ??
-    data.get(key.replace(/(\d)-(?=\d(?:-|$))/g, '$1.')) ??
-    data.get(key.replace(/(\d)\.(?=\d)/g, '$1-')) ??
+    get(key) ??
+    get(key.replace(/(\d)-(?=\d(?:-|$))/g, '$1.')) ??
+    get(key.replace(/(\d)\.(?=\d)/g, '$1-')) ??
     null
   )
 }
@@ -64,7 +65,7 @@ export function withMakerFacts<T extends { id: string; makerFacts?: ModelMakerFa
 export function isAgentModel(id: string): boolean {
   const key = modelFactKey(id)
   if (known.notChat.has(key)) return false
-  return known.context.has(key) || !NON_CHAT_MODEL_RE.test(id)
+  return Object.hasOwn(known.context, key) || !NON_CHAT_MODEL_RE.test(id)
 }
 
 /** Whether public data has the name at all. */

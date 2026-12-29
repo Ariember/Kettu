@@ -12842,7 +12842,7 @@ export class AgentHost {
           model === undefined && project === undefined ? undefined : { model, project },
         ),
       'usage.total': ({ from, to }) => this.usage.total(from, to),
-      'usage.status': () => this.usage.status(),
+      'usage.status': () => this.usage.loadStatus(),
       'usage.sync': () => this.usage.sync(),
       'usage.reimport': ({ agentId }) => this.usage.reimport(agentId),
       'usage.clearRecord': () => this.usage.clearRecord(),

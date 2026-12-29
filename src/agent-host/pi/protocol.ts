@@ -1,6 +1,8 @@
 // The records of `pi --mode rpc` that Kettu reads and writes, as pi 0.81.0 to 1.5.2 send them.
 // Only the fields Kettu uses are named; everything else a record carries is left alone.
 
+export const PI_SIGN_IN_METHOD = 'pi_terminal_login'
+
 export interface PiModel {
   id: string
   name?: string

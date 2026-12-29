@@ -12,7 +12,6 @@ import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-f
 import { checkStore } from './live-account'
 import { redactLogText } from '@shared/log/process-log'
 import { longEnough, queryWords } from '@shared/search-fold'
-import { projectTranscriptEntries } from './live-bots'
 import { sameProjectPath } from './live-projects'
 import type { ThreadEntry } from '@shared/thread'
 import type { TaskSummary } from '@shared/workflow'
@@ -33,7 +32,8 @@ type Target = {
 type TranscriptMessage = { kind: string; text: string }
 type Transcript = { key: number; older: number | null; rows: TranscriptMessage[] }
 
-function projectMessages(entries: ThreadEntry[]) {
+async function projectMessages(entries: ThreadEntry[]) {
+  const { projectTranscriptEntries } = await import('./live-bots')
   const messages: TranscriptMessage[] = []
   // Reuse the Bot transcript's finite content projection. This view has no
   // attachment, tool payload, command, account or clipboard capability.
@@ -603,7 +603,7 @@ export class ArchivedLibrary {
         (snap.older !== null && !validCount(snap.older))
       )
         throw new PreviewError('conflict')
-      transcript = { key, rows: projectMessages(snap.entries), older: snap.older }
+      transcript = { key, rows: await projectMessages(snap.entries), older: snap.older }
     } else {
       if (!transcript || transcript.key !== key) throw new PreviewError('operation_restricted')
       if (!transcript.rows.length) {
@@ -616,9 +616,10 @@ export class ArchivedLibrary {
           (page.older !== null && (!validCount(page.older) || page.older >= before))
         )
           throw new PreviewError('conflict')
-        transcript = { key, rows: projectMessages(page.entries), older: page.older }
+        transcript = { key, rows: await projectMessages(page.entries), older: page.older }
       }
     }
+    this.current(generation)
     await this.inspect(target, false, generation)
     this.current(generation)
     if (target.owner && !this.ctx.projectDirectory?.forUnarchive(target.owner))

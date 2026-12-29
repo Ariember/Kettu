@@ -47,13 +47,11 @@ export { AccountService } from './live-account'
 export { FilesService } from './live-files'
 export { GitService } from './live-git'
 export { OptionsService } from './live-options'
-export { SearchService } from './live-search'
 export { SessionsService } from './live-sessions'
 export { LiveSettings } from './live-settings'
 export { TerminalService } from './live-terminal'
 export { LiveMediaGrantStore } from './live-thread-media'
 export { signInMethods } from './live-agent-signin'
-export { UsageService } from './live-usage'
 
 type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' | 'visibility' }>
 type AgentCheck = Extract<Command, { op: 'checkagent' }>

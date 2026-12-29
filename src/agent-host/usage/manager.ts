@@ -49,7 +49,7 @@ import type { UsageStore } from './store'
 import { UsageLogWatcher } from './watcher'
 
 export interface UsageTimings {
-  /** After launch, how long the first scan waits for startup to settle. */
+  /** How long the first background stats read and scan wait for startup to settle. */
   firstScanMs: number
   intervalMs: number
   /** Debounce window before scanning after a watched log directory changes. */
@@ -127,6 +127,7 @@ export class UsageManager {
   private readonly readerById = new Map<AgentId, LogReader>()
   private readonly logs = new Map<AgentId, LogState>()
   private stats: SourceStats[] = []
+  private initialStats: Promise<void> | null = null
   private unavailable = false
   private firstTimer: ReturnType<typeof setTimeout> | null = null
   private interval: ReturnType<typeof setInterval> | null = null
@@ -224,21 +225,17 @@ export class UsageManager {
     return { added, removed }
   }
 
-  /** Reads the stored figures, then scans once startup has settled and every interval after. */
+  /** Defer the background database open until the first scan. Queries can open it earlier. */
   start(): void {
     const { store } = this.deps
     if (!store) {
       this.unavailable = true
       return
     }
-    void store.ready.then((status) => {
-      this.unavailable = unusable(status)
-      void this.refreshStats()
-    })
     void this.readEnvs(this.activeReaders.map((r) => r.agentId)).then(() => this.publish())
     this.firstTimer = setTimeout(() => {
       this.firstTimer = null
-      void this.scan()
+      void this.ensureStats().then(() => this.scan())
     }, this.timings.firstScanMs)
     this.interval = setInterval(() => void this.scan(), this.timings.intervalMs)
     this.interval.unref?.()
@@ -869,6 +866,19 @@ export class UsageManager {
     this.publish()
   }
 
+  /** Load the source choices and date range once, even for concurrent first queries. */
+  private ensureStats(): Promise<void> {
+    const { store } = this.deps
+    if (!store || this.stopped) return Promise.resolve()
+    this.initialStats ??= store.ready.then((status) => {
+      if (this.stopped) return
+      this.unavailable = unusable(status)
+      if (this.unavailable) this.publish()
+      else return this.refreshStats()
+    })
+    return this.initialStats
+  }
+
   private async refreshStats(): Promise<void> {
     const { store } = this.deps
     if (!store) return
@@ -913,6 +923,7 @@ export class UsageManager {
     clock?: ClockRequest,
     filter?: UsageSummaryFilter,
   ): Promise<UsageSummary> {
+    await this.ensureStats()
     const sources = this.sources(scope)
     const { store } = this.deps
     const first = this.stats
@@ -985,6 +996,7 @@ export class UsageManager {
 
   /** The stored quarter hours of a range, both sources of an agent as they are. */
   async buckets(query: BucketQuery): Promise<BucketPage> {
+    await this.ensureStats()
     const { store } = this.deps
     return !store || this.unavailable ? { rows: [], next: null } : store.buckets(query)
   }
@@ -1000,6 +1012,7 @@ export class UsageManager {
   }
 
   async total(from: number, to: number): Promise<UsageTotal> {
+    await this.ensureStats()
     const { store } = this.deps
     if (!store || this.unavailable) {
       return {
@@ -1014,6 +1027,11 @@ export class UsageManager {
     }
     const rows = await store.totals(from, to, this.sources('computer'))
     return aggregateTotalsNative(rows)
+  }
+
+  async loadStatus(): Promise<UsageStatus> {
+    await this.ensureStats()
+    return this.status()
   }
 
   status(): UsageStatus {

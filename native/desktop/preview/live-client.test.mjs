@@ -3159,29 +3159,20 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const options = {
-    configFile: false,
-    envDir: false,
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  }
-  const [{ module }, { module: wf }, { module: protocol }] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-client.ts'), options),
-    runnerImport(path.join(import.meta.dirname, 'live-workspace-folder.ts'), options),
-    runnerImport(path.join(import.meta.dirname, 'protocol.ts'), options),
-  ])
-  await verifyLiveClient(module.LiveClient)
-  await verifyWorkspaceLexicalBoundaries(wf.sessionWorkspaceFolder)
-  await verifyCacheDropProjection(
-    module.LiveClient,
-    protocol.displayCacheDrop,
-    protocol.displayInfo,
-  )
-  await verifyLinkpreviewProjection(module.LiveClient)
-  await verifyTerminalRowAndReplyCommand(module.LiveClient)
-  await verifySummaryCacheProjection(module.LiveClient)
-  await verifyAgentOrderAndRemoteClient(module.LiveClient, module)
-  await verifyPluginMentionsAndRemoteMarket(module.LiveClient)
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const module = await load('live-client.ts')
+    const { LiveClient } = module
+    const { sessionWorkspaceFolder } = await load('live-workspace-folder.ts')
+    const { displayCacheDrop, displayInfo } = await load('protocol.ts')
+    await verifyLiveClient(LiveClient)
+    await verifyWorkspaceLexicalBoundaries(sessionWorkspaceFolder)
+    await verifyCacheDropProjection(LiveClient, displayCacheDrop, displayInfo)
+    await verifyLinkpreviewProjection(LiveClient)
+    await verifyTerminalRowAndReplyCommand(LiveClient)
+    await verifySummaryCacheProjection(LiveClient)
+    await verifyAgentOrderAndRemoteClient(LiveClient, module)
+    await verifyPluginMentionsAndRemoteMarket(LiveClient)
+  })
   console.log('Live client checks passed.')
 }

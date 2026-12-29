@@ -1068,31 +1068,13 @@ export async function verifyLiveBindings({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
-  const opts = {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  }
-  const [
-    { module: clientMod },
-    { module: replicaMod },
-    { module: protoMod },
-    { module: liveProtoMod },
-  ] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-client.ts'), opts),
-    runnerImport(path.join(import.meta.dirname, 'replica.ts'), opts),
-    runnerImport(path.join(import.meta.dirname, 'protocol.ts'), opts),
-    runnerImport(path.join(import.meta.dirname, 'live-protocol.ts'), opts),
-  ])
-  await verifyLiveBindings({
-    LiveClient: clientMod.LiveClient,
-    ReplicaManager: replicaMod.ReplicaManager,
-    MessageMapper: protoMod.MessageMapper,
-    diffThreadMessages: protoMod.diffThreadMessages,
-    displayInfo: protoMod.displayInfo,
-    messageAnchor: protoMod.messageAnchor,
-    parseAdapterRequest: protoMod.parseAdapterRequest,
-    parseLiveRequest: liveProtoMod.parseLiveRequest,
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const { LiveClient } = await load('live-client.ts')
+    const { ReplicaManager } = await load('replica.ts')
+    const { parseLiveRequest } = await load('live-protocol.ts')
+    const protocol = await load('protocol.ts')
+    await verifyLiveBindings({ LiveClient, ReplicaManager, ...protocol, parseLiveRequest })
   })
   console.log('Live bindings checks passed.')
 }

@@ -30,6 +30,7 @@ import type {
 } from '@shared/thread'
 import type { GatewayModelList } from './agent-gateway/listing'
 import type { Shell } from './command-safety'
+import type { OpenCodeSessions } from './model-requests/opencode'
 import type { AgySuggestMode, CodexSuggestMode } from './next-message'
 import type { MarkerSuggestStatus } from './next-message-marker'
 import type { SessionProviderLaunchSpec } from './providers/adapters'
@@ -1000,6 +1001,9 @@ export interface AgentConnection {
   readAuthStatus?(options?: { force?: boolean }): Promise<void>
   /** Drops the models it keeps, so the next session or options read asks the agent again. */
   refreshModels?(): Promise<void>
+  /** OpenCode can read stored sessions and drop stale offers through the running server. */
+  readonly stored?: OpenCodeSessions
+  invalidateOffers?(cwd?: string): void
   logout(): Promise<void>
 
   /**

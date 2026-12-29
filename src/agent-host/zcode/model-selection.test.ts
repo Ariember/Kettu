@@ -22,7 +22,8 @@ import {
   resolveImportedZCodeProvider,
   zcodeAttachInitialModel,
 } from '../sessions/zcode-import'
-import { buildZCodeConfigOptions, ZCodeConnection } from './connection'
+import { ZCodeConnection } from './connection'
+import { buildZCodeConfigOptions } from './options'
 import {
   ZCODE_BUILTIN_PROVIDER_CONFIG_VAR,
   ZCODE_PERSONAL_PROVIDER_CONFIG_VAR,
@@ -88,7 +89,7 @@ describe('ZCode native model fallback & picker selection (#13488)', () => {
       }),
     )
 
-    const info = await inspectZCodeNativeModels({ env: {}, home, platform: 'darwin' })
+    const info = await inspectZCodeNativeModels({ env: {}, home, platform: process.platform })
     expect(info.explicitDefault).toBeNull()
     expect(info.defaultSelection).toEqual({ providerId: 'personal-glm', modelId: 'GLM-5.4' })
     expect(resolveZCodeNativeModelChoice(info, 'GLM-5.3')).toEqual({
@@ -114,14 +115,18 @@ describe('ZCode native model fallback & picker selection (#13488)', () => {
     const configOptions = await buildZCodeConfigOptions({
       env: {},
       home,
-      platform: 'darwin',
+      platform: process.platform,
       allowFallback: true,
     })
     const modelOpt = configOptions.find((option) => option.id === 'model')
     expect(modelOpt?.value).toBe('GLM-5.4')
     expect(modelOpt?.choices?.map((choice) => choice.value)).toEqual(['GLM-5.4', 'GLM-5.3'])
     // Agent-level probe without explicit defaultModelSelection still stays mode-only (#5832).
-    const probeOptions = await buildZCodeConfigOptions({ env: {}, home, platform: 'darwin' })
+    const probeOptions = await buildZCodeConfigOptions({
+      env: {},
+      home,
+      platform: process.platform,
+    })
     expect(probeOptions.find((option) => option.id === 'model')).toBeUndefined()
   })
 
@@ -206,7 +211,7 @@ describe('ZCode native model fallback & picker selection (#13488)', () => {
       },
       env: {},
       home,
-      platform: 'darwin',
+      platform: process.platform,
       kettuDir: await makeTempDir(),
       providerRuns: runs,
       spawn,

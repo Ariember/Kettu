@@ -161,11 +161,10 @@ import {
 } from './zcode/credentials'
 import { zcodeAuthMethods } from './zcode/auth'
 import { supportsZCodeMcp } from './zcode/mcp-config'
-import { PI_SIGN_IN_METHOD } from './pi/connection'
+import { PI_SIGN_IN_METHOD } from './pi/protocol'
 import { readAccountBalance, type AccountBalance } from './dsh/balance'
 import { fingerprintClaudeUserConfig } from './claude/config-fingerprint'
 import { fileState } from './chosen-program'
-import { claudeAuthMethods } from './claude/connection'
 import { allowsBypassPermissions } from './claude/config'
 import { claudeUpdateChannel, type ClaudeUpdateChannel } from './agents/claude-code'
 import {
@@ -231,6 +230,7 @@ import {
   type ModelCatalogScope,
 } from './catalog'
 import {
+  claudeAuthMethods,
   configuredClaudeAccount,
   hasClaudeAuthToken,
   hasClaudeOAuthToken,
@@ -249,7 +249,7 @@ import {
 } from './connection'
 import { isDesktopAppBinary } from './desktop-app-binary'
 import type { AgentDriver } from './driver'
-import { driverOf, preferredProtocol, protocolFor } from './drivers'
+import { driverOf, preferredProtocol, protocolFor, type DriverEntry } from './drivers'
 import { isDownloadError } from './download-failure'
 import { HostError, invalidParams } from './errors'
 import {
@@ -294,7 +294,6 @@ import { CliVersions, type CliProbeOptions, type CliVersion } from './installed-
 import { installManifestBinary, manifestUpdateCommand } from './manifest-binary-update'
 import { OpenCodeClient } from './opencode/client'
 import { fingerprintOpenCodeUserConfig } from './opencode/config-fingerprint'
-import { OpenCodeFolders } from './opencode/folders'
 import type { OpenCodeSessions } from './model-requests/opencode'
 import { readProviderUsage } from './opencode/provider-usage'
 import { pathKey } from './paths'
@@ -1740,9 +1739,9 @@ export class AgentManager {
     const program = await this.configWatch.lists.program(slot)
     const launchAbort = new AbortController()
     slot.launchAbort = launchAbort
-    const driver = this.driver(slot)
+    const entry = this.driver(slot)
     const launcherHandlesRetry =
-      driver.kind === 'process' && typeof this.deps.launcher.launchAsync === 'function'
+      entry.kind === 'process' && typeof this.deps.launcher.launchAsync === 'function'
     const retryDelays = launcherHandlesRetry ? [] : this.timings.spawnRetryDelaysMs
     const maxAttempts = retryDelays.length + 1
     const geminiUnverifiedOAuth =
@@ -1752,6 +1751,8 @@ export class AgentManager {
       : this.timings.initializeMs
 
     try {
+      // Load before spawning, then recheck cancellation and registration after the import.
+      const driver = 'load' in entry ? await entry.load() : entry
       for (let attempt = 0; ; attempt++) {
         this.registeredSlot(agentId)
         this.assertEnabled(agentId)
@@ -1765,6 +1766,7 @@ export class AgentManager {
         let connection: AgentConnection
         try {
           const connected = await this.connect(
+            driver,
             slot,
             spec,
             env,
@@ -2110,7 +2112,7 @@ export class AgentManager {
     return restored
   }
 
-  private driver(slot: Slot): AgentDriver {
+  private driver(slot: Slot): DriverEntry {
     return driverOf(slot.def, this.deps, slot.protocol)
   }
 
@@ -2297,6 +2299,7 @@ export class AgentManager {
   }
 
   private async connect(
+    driver: AgentDriver,
     slot: Slot,
     spec: LaunchSpec,
     env: Env,
@@ -2304,7 +2307,6 @@ export class AgentManager {
     folderConfigOffArgs: string[] | null = null,
     launchSignal?: AbortSignal,
   ): Promise<{ launched: AgentRun; connection: AgentConnection }> {
-    const driver = this.driver(slot)
     const home = this.ownHome(slot)
     const generation = ++slot.runGeneration
     slot.runEpoch = slot.accountEpoch
@@ -7507,9 +7509,8 @@ export class AgentManager {
     const slot = this.slots.get(agentId)
     if (!slot || harnessOf(agentId) !== 'opencode') return null
     const connection = slot.stopping ? null : slot.runtime?.connection
-    return connection instanceof OpenCodeFolders && !connection.isClosed
-      ? connection.stored
-      : this.openCodeClient(slot)
+    if (connection && !connection.isClosed && connection.stored) return connection.stored
+    return this.openCodeClient(slot)
   }
 
   private openCodeProgram(slot: Slot): { command: string; env?: Env } {

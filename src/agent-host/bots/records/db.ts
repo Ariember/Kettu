@@ -4,9 +4,9 @@
 
 import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import type { BotPageCursor } from '@shared/bot-paging'
 import type { LogFn } from '../../storage'
+import { openSqlite, type SqliteDatabase } from '../../native-sqlite'
 import { transaction } from '../../sqlite'
 import { foldWal, foldWalToClose } from '../../wal'
 import type {
@@ -90,7 +90,7 @@ function isCorrupt(error: unknown): boolean {
 
 const text = (value: unknown): string | null => (typeof value === 'string' ? value : null)
 
-function prepareAll(db: DatabaseSync) {
+function prepareAll(db: SqliteDatabase) {
   const sql = (statement: string) => db.prepare(statement)
   return {
     lists: sql('SELECT owner, id, at, json FROM lists WHERE kind = ? ORDER BY owner, seq'),
@@ -162,7 +162,7 @@ type Statements = ReturnType<typeof prepareAll>
 const START: BotPageCursor = { at: Number.MAX_SAFE_INTEGER, id: '' }
 
 export class BotRecordsDb {
-  private db: DatabaseSync | null = null
+  private db: SqliteDatabase | null = null
   private sql: Statements | null = null
 
   private constructor(
@@ -185,7 +185,7 @@ export class BotRecordsDb {
   }
 
   private connect(): void {
-    const db = new DatabaseSync(this.file)
+    const db = openSqlite(this.file)
     try {
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
       if (version > BOT_RECORDS_VERSION) {
@@ -268,7 +268,7 @@ export class BotRecordsDb {
     }
   }
 
-  private answer(db: DatabaseSync, sql: Statements, call: BotRecordCall): unknown {
+  private answer(db: SqliteDatabase, sql: Statements, call: BotRecordCall): unknown {
     switch (call.name) {
       case 'lists': {
         const lists = new Map<string, BotListRow[]>()

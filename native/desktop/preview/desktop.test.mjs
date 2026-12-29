@@ -43,6 +43,51 @@ test(
       const host = bundle.output.find((file) => file.fileName === 'live-host.cjs')
       // Worker paths are resolved relative to the service's __dirname.
       assert.ok(Object.keys(host.modules).some((id) => id.endsWith('/preview/live-service.ts')))
+      // Include shared chunks: moving an eager import into a second file saves no startup memory.
+      const chunks = new Map(
+        bundle.output.filter((file) => file.type === 'chunk').map((file) => [file.fileName, file]),
+      )
+      const startup = new Set([host])
+      for (const chunk of startup) {
+        for (const name of chunk.imports) {
+          assert.notEqual(name, 'node:sqlite')
+          const dependency = chunks.get(name)
+          if (dependency) startup.add(dependency)
+        }
+      }
+      const loaded = [...startup].flatMap((chunk) => Object.keys(chunk.modules))
+      const deferred = [
+        'artifacts',
+        'bots',
+        'devices',
+        'market',
+        'providers',
+        'rd',
+        'remote-workspace',
+        'search',
+        'tasks',
+        'usage',
+        'workflows',
+      ]
+      for (const name of deferred) {
+        const file = '/preview/live-' + name + '.ts'
+        assert.ok(
+          [...chunks.values()].some((chunk) =>
+            Object.keys(chunk.modules).some((id) => id.endsWith(file)),
+          ),
+          file,
+        )
+        assert.ok(!loaded.some((id) => id.endsWith(file)), file)
+      }
+      assert.deepEqual(
+        loaded.filter(
+          (id) =>
+            /\/agent-host\/(acp|claude|cline|codex|dsh|opencode|pi|zcode)\/(driver|connection)\.ts$/.test(
+              id,
+            ) || id.endsWith('/assets/tokens.css?raw'),
+        ),
+        [],
+      )
       // Test the emitted source, including bundled translations, without dumping it on failure.
       assert.equal(
         /[\u0100-\uffff]/.test(host.code),

@@ -42,7 +42,8 @@ import {
 import { FakeCodexCli } from '../testing/fake-codex-cli'
 import { SUGGEST_MARKER_PROMPT } from '../next-message'
 import { SIDE_INSTRUCTIONS } from '../side-chat'
-import { CodexConnection, parseCodexResumeProviderError, userInputs } from './connection'
+import { CodexConnection, userInputs } from './connection'
+import { parseCodexResumeProviderError } from './resume-provider-error'
 import type { Model } from './protocol'
 import {
   isSubagentNotification,

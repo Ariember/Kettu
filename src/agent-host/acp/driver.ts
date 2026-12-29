@@ -5,7 +5,6 @@ import type { ChildProcess } from 'node:child_process'
 import path from 'node:path'
 import { harnessOf } from '@shared/agents'
 import type { Platform } from '@shared/platform'
-import type { AgentId, ConfigOption } from '@shared/thread'
 import type { AgentDefinition } from '../catalog'
 import { STOP_TIMINGS } from '../agent-process'
 import type { ConnectionHooks } from '../connection'
@@ -18,7 +17,7 @@ import { createPrivateRun, type PrivateRun } from '../providers/private-run'
 import type { AcpHooks } from './connection'
 import { createAcpStderrTracker, ensureBinaryDirOnPath } from './crow-mcp'
 import { DualAcpConnection } from './negotiate'
-import { restoreOmpConfig } from './omp-access'
+import { restoreConfig } from './stored-config'
 
 function mergeEnv(
   base: Env,
@@ -138,17 +137,6 @@ function trackChildExit(child: ChildProcess | undefined): ChildExitTracker {
       })
     },
   }
-}
-
-function restoreConfig(
-  config: readonly ConfigOption[],
-  legacy?: unknown,
-  agentId?: AgentId,
-): ConfigOption[] {
-  if (agentId && harnessOf(agentId) === 'omp') {
-    return restoreOmpConfig(config, legacy)
-  }
-  return [...config]
 }
 
 export const ACP_DRIVER: ProcessDriver = { kind: 'process', connect, restoreConfig }
