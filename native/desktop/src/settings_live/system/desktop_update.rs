@@ -247,6 +247,13 @@ impl Snapshot {
     pub(crate) fn needs_attention(&self) -> bool {
         self.phase == "error"
     }
+
+    fn notes_range(&self) -> (Option<&str>, &str) {
+        match self.target.as_deref() {
+            Some(target) => (Some(&self.current), target),
+            None => (self.updated_from.as_deref(), &self.current),
+        }
+    }
 }
 
 fn source_display_name(
@@ -637,6 +644,36 @@ impl Workbench {
             json!({"action": "desktopUpdate", "command": "reveal", "revision": revision}),
             cx,
         );
+    }
+
+    pub(crate) fn sidebar_update_version(&self) -> String {
+        self.live_settings
+            .system
+            .desktop_update
+            .snapshot
+            .as_ref()
+            .map_or(env!("KETTU_APP_VERSION"), |snap| snap.notes_range().1)
+            .to_owned()
+    }
+
+    pub(crate) fn open_sidebar_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self
+            .live_settings
+            .system
+            .desktop_update
+            .snapshot
+            .as_ref()
+            .filter(|_| self.can_use_desktop_updates())
+        else {
+            self.open_desktop_update_release(cx);
+            return;
+        };
+        let (from, to) = snapshot.notes_range();
+        let (from, to) = (from.map(str::to_owned), to.to_owned());
+        self.leave_settings_host(window, cx);
+        self.settings.open_section(SectionId::Updates);
+        self.navigate(crate::Page::Settings, window, cx);
+        self.open_release_notes_range(from, to, window, cx);
     }
 
     pub(crate) fn open_desktop_update_release(&mut self, cx: &mut Context<Self>) {
@@ -1779,6 +1816,7 @@ mod tests {
         });
         let snap = Snapshot::parse(&valid).expect("valid snapshot");
         assert!(snap.is_available());
+        assert_eq!(snap.notes_range(), (Some("0.1.0"), "0.1.1"));
         assert!(!snap.needs_attention());
         assert_eq!(snap.source, "auto");
         assert_eq!(snap.effective_source, "auto");
@@ -1788,6 +1826,13 @@ mod tests {
             release_page_url(snap.target.as_deref()),
             "https://github.com/Ariember/Kettu/releases/tag/v0.1.1"
         );
+
+        let mut installed = valid.clone();
+        installed["phase"] = json!("idle");
+        installed["target"] = Value::Null;
+        installed["updatedFrom"] = json!("0.0.9");
+        let snap = Snapshot::parse(&installed).expect("installed update");
+        assert_eq!(snap.notes_range(), (Some("0.0.9"), "0.1.0"));
 
         let mut bad_phase = valid.clone();
         bad_phase["phase"] = json!("arbitrary");

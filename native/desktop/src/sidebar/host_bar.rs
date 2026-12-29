@@ -70,16 +70,26 @@ impl Workbench {
             .child(button)
     }
 
-    pub(super) fn render_remote_host_header(&self, m: Metrics, cx: &Context<Self>) -> Div {
-        row()
-            .w_full()
-            .mb(m.snap(6.))
-            .pr(m.side_pr)
-            .flex_shrink_0()
-            .when(!self.settings.activity_sidebar, |el| {
-                el.mt(m.snap(4.)).pl(m.side_pl)
-            })
-            .child(self.host_switcher_button(
+    pub(super) fn render_host_foot(&self, m: Metrics, cx: &Context<Self>) -> Option<Div> {
+        let t = self.theme;
+        let foot = |trigger: Div| {
+            row()
+                .w_full()
+                .flex_shrink_0()
+                .mt_auto()
+                .when(!self.settings.activity_sidebar, |el| el.pl(m.side_pl))
+                .pr(m.side_pr)
+                .child(
+                    row()
+                        .w_full()
+                        .pt(m.snap(5.))
+                        .border_t(px(1. / m.scale))
+                        .border_color(t.c("border-subtle"))
+                        .child(trigger),
+                )
+        };
+        if self.is_remote_workspace() {
+            return Some(foot(self.host_switcher_button(
                 self.workspace_switcher_label(),
                 host_tile(self.theme, m.snap(20.), true),
                 Some(div().child(self.render_remote_host_status_badge(
@@ -87,18 +97,13 @@ impl Workbench {
                 ))),
                 m,
                 cx,
-            ))
-    }
-
-    pub(super) fn render_host_foot(&self, m: Metrics, cx: &Context<Self>) -> Option<Div> {
-        if self.is_remote_workspace() || self.live.is_none() {
-            return None;
+            )));
         }
+        self.live.as_ref()?;
         let paired = self.paired_workspace_hosts();
         if paired.len() < 2 && !self.live_hosts.failed {
             return None;
         }
-        let t = self.theme;
         let filter = self.live_hosts.workspaces.active_filter.as_deref();
         let selected = paired.iter().find(|host| Some(host.id.as_str()) == filter);
         let count = if let Some(workspace) = self.active_host_workspace() {
@@ -157,53 +162,33 @@ impl Workbench {
             m,
             cx,
         );
-        Some(
-            row()
-                .w_full()
-                .flex_shrink_0()
-                .mt_auto()
-                .pl(if self.settings.activity_sidebar {
-                    px(0.)
-                } else {
-                    m.side_pl
-                })
-                .pr(m.side_pr)
-                .child(
+        Some(foot(row().w_full().child(trigger).when(
+            count == 1 && paired.len() > 1 && self.services_ready(),
+            |el| {
+                let label = t.tr("Show all", "显示全部");
+                el.child(
                     row()
-                        .w_full()
-                        .pt(m.snap(5.))
-                        .border_t(px(1. / m.scale))
-                        .border_color(t.c("border-subtle"))
-                        .child(trigger)
-                        .when(
-                            count == 1 && paired.len() > 1 && self.services_ready(),
-                            |el| {
-                                let label = t.tr("Show all", "显示全部");
-                                el.child(
-                                    row()
-                                        .id("sidebar-host-show-all")
-                                        .role(Role::Button)
-                                        .aria_label(label)
-                                        .h(m.row_h)
-                                        .px(m.snap(6.))
-                                        .rounded(m.snap(7.))
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .flex_shrink_0()
-                                        .text_size(m.text(11.5))
-                                        .text_color(t.c("shell-accent"))
-                                        .hover(|s| s.bg(t.c("shell-hover")))
-                                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_sidebar_popups(cx);
-                                            this.save_host_filter(None, cx);
-                                        }))
-                                        .child(label),
-                                )
-                            },
-                        ),
-                ),
-        )
+                        .id("sidebar-host-show-all")
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .h(m.row_h)
+                        .px(m.snap(6.))
+                        .rounded(m.snap(7.))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .flex_shrink_0()
+                        .text_size(m.text(11.5))
+                        .text_color(t.c("shell-accent"))
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_sidebar_popups(cx);
+                            this.save_host_filter(None, cx);
+                        }))
+                        .child(label),
+                )
+            },
+        )))
     }
 }

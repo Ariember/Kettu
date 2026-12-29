@@ -20,6 +20,7 @@ fn remote_access_shortcut_opens_settings_in_both_sidebar_styles() {
                 cx.notify();
             });
             h.draw();
+            assert!(bounds("sidebar-host-switcher").is_err());
             let button = bounds("sidebar-remote-access").unwrap();
             assert!(button.top() > px(height / 2.) && button.bottom() <= px(height));
             assert_eq!(button.size.width, px(if activity { 36. } else { 28. }));
@@ -101,6 +102,159 @@ fn remote_access_shortcut_tracks_paired_devices_before_opening_settings() {
             });
         }
     }
+}
+
+#[test]
+fn sidebar_account_menu_fits_above_the_footer_and_opens_shortcuts() {
+    for (zh, dark, width, height) in CASES {
+        for activity in [false, true] {
+            let mut h = sidebar(zh, dark, width, height);
+            h.update(|app, _, cx| {
+                app.settings.activity_sidebar = activity;
+                cx.notify();
+            });
+            h.draw();
+            projects_click(&mut h, "sidebar-account");
+            let button = bounds("sidebar-account").unwrap();
+            let mut prev = px(60.);
+            for id in [
+                "acc-header",
+                "devices",
+                "storage",
+                "points",
+                "acc-usage",
+                "acc-updates",
+                "acc-shortcuts",
+                "acc-docs",
+                "acc-sign-out",
+            ] {
+                let rect = bounds(id).unwrap();
+                assert!(
+                    rect.top() >= prev && rect.bottom() <= px(height),
+                    "{id} {rect:?}"
+                );
+                assert!(rect.left() >= px(8.) && rect.right() <= px(width - 8.));
+                assert!(rect.size.width >= px(249.));
+                if activity {
+                    assert!(rect.left() >= button.right());
+                } else {
+                    assert!(rect.bottom() < button.top());
+                }
+                prev = rect.bottom();
+            }
+            projects_click(&mut h, "acc-shortcuts");
+            h.read(|app, _| {
+                assert_eq!(app.overlay, Some(Overlay::Shortcuts));
+                assert!(!app.sidebar.has_popup());
+            });
+        }
+    }
+}
+
+#[test]
+fn sidebar_account_quota_goes_to_its_setting_and_docs_open_the_readme() {
+    use crate::settings::SectionId;
+
+    for id in ["devices", "storage", "points"] {
+        let mut h = sidebar(true, false, 1280., 820.);
+        projects_click(&mut h, "sidebar-account");
+        projects_click(&mut h, id);
+        h.read(|app, _| {
+            assert_eq!(app.overlay, Some(Overlay::Settings));
+            assert_eq!(app.settings.section, SectionId::Account);
+            assert_eq!(app.settings.row_state().flashed, Some(id));
+        });
+    }
+    let mut h = sidebar(false, true, 1280., 820.);
+    h.update(|app, _, _| app.links.intercepted = Some(Vec::new()));
+    projects_click(&mut h, "sidebar-account");
+    projects_click(&mut h, "acc-docs");
+    h.read(|app, _| {
+        assert!(!app.sidebar.has_popup());
+        assert_eq!(
+            app.links.intercepted.as_ref().unwrap(),
+            &["https://github.com/Ariember/Kettu#readme"]
+        );
+    });
+    projects_click(&mut h, "sidebar-account");
+    projects_click(&mut h, "acc-usage");
+    h.read(|app, _| assert_eq!(app.page, crate::Page::Usage));
+}
+
+#[test]
+fn sidebar_account_uses_the_local_profile_and_waits_for_sign_out() {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+
+    let mut h = sidebar(true, false, 1280., 820.);
+    let (host, commands) = Host::fixture();
+    let request = |action: &str| {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command.request {
+                Request::Service {
+                    service: "account",
+                    token,
+                    data,
+                } if data["action"] == action => Some((command.id, token)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no account request for {action}"))
+    };
+    let profile = |revision, hidden| {
+        json!({
+            "revision": revision, "cloud": true, "hideAccount": hidden,
+            "account": {
+                "state": "signed-in", "name": "Reviewer", "email": "test@example.invalid",
+                "plan": "example", "subscription": "active", "plainText": false,
+                "devices": 9, "maxDevices": null, "storageBytes": 1024, "maxStorageBytes": 2048,
+                "points": 0
+            }
+        })
+    };
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.fixture_update(
+            json!({"op":"catalog","projects":[],"sessions":[]}),
+            window,
+            cx,
+        );
+        let (id, token) = request("profile");
+        app.receive_account(id, token, Ok(profile(1, false)), window, cx);
+        assert_eq!(app.account_name(true), "Reviewer");
+    });
+    h.draw();
+    projects_click(&mut h, "sidebar-account");
+    h.update(|app, window, cx| {
+        let (id, token) = request("refresh");
+        app.receive_account(id, token, Ok(profile(2, true)), window, cx);
+        assert_eq!(app.account_name(true), crate::account_live::ACCOUNT_MASK);
+    });
+    h.draw();
+    projects_click(&mut h, "acc-header");
+    h.read(|app, _| assert!(app.sidebar.has_popup()));
+    projects_click(&mut h, "acc-sign-out");
+    h.update(|app, window, cx| {
+        let (id, token) = request("sign-out");
+        assert!(app.live_account_signed_in());
+        assert!(!app.sidebar.has_popup());
+        app.receive_account(
+            id,
+            token,
+            Ok(json!({
+                "revision": 3, "cloud": true, "account": {"state": "signed-out"}
+            })),
+            window,
+            cx,
+        );
+        assert!(!app.live_account_signed_in());
+    });
+    h.draw();
+    projects_click(&mut h, "sidebar-account");
+    assert!(bounds("devices").is_err() && bounds("acc-sign-out").is_err());
+    projects_click(&mut h, "acc-sign-in");
+    request("sign-in");
 }
 
 fn sidebar(zh: bool, dark: bool, width: f32, height: f32) -> Harness {

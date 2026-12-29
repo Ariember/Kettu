@@ -3,6 +3,7 @@
 mod avatar;
 mod collections;
 mod comparison;
+mod menu;
 mod search;
 mod sync;
 mod sync_view;
@@ -357,7 +358,18 @@ impl Workbench {
             self.live_account.account(),
             Some(Account::SigningIn | Account::Saving)
         );
+        let account_action = token != 0
+            && matches!(
+                self.live_account.pending(),
+                Some(Action::SignIn | Action::Cancel | Action::Manage | Action::SignOut)
+            );
         if self.live_account.receive(id, token, project, result) {
+            if account_action
+                && self.overlay != Some(crate::actions::Overlay::Settings)
+                && let Some(message) = self.account_request_issue()
+            {
+                self.notice(message, cx);
+            }
             self.update_account_avatar(cx);
             if self.live_account.finish_turn_off(token) {
                 self.set_live_cloud(false, cx);

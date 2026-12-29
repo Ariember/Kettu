@@ -2427,11 +2427,10 @@ impl Workbench {
                             .or_insert_with(|| turn_changes(&session.messages[..change_end]));
                         if !files.is_empty() {
                             footer = footer.child(thread.changes.render(
-                                (session_ix, msg_ix),
+                                card,
                                 files,
-                                width,
+                                session.workspace_folder(),
                                 self.live.is_some(),
-                                t,
                                 cx,
                             ));
                         }

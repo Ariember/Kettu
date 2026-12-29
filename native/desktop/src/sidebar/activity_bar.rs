@@ -15,8 +15,8 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use super::{
-    FolderStats, HoveredItem, Metrics, SIDEBAR_PAGES, SidebarData, SidebarPopup, account_initials,
-    icon_btn, menu_divider, page_icon, page_label, plan_ring, rows, show_top_nav_page,
+    FolderStats, HoveredItem, Metrics, SIDEBAR_PAGES, SidebarData, SidebarPopup, icon_btn,
+    menu_divider, page_icon, page_label, plan_ring, rows, show_top_nav_page,
 };
 use crate::{
     Page, Workbench,
@@ -1215,7 +1215,7 @@ impl Workbench {
         let signals = self.collect_activity_page_signals(self.sidebar_overview_counts());
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
-        let signed_in = demo_signed_in || (self.live.is_some() && self.live_account_signed_in());
+        let signed_in = self.sidebar_signed_in(demo_signed_in);
         let active_is_empty_chat = self.page == Page::Chat
             && self
                 .sessions
@@ -1711,31 +1711,12 @@ impl Workbench {
         // 5. Foot group: PlanRing, Remote access, Account avatar, Settings
         let account_open = matches!(self.sidebar.popup, Some(SidebarPopup::Account));
         let user_label = self.account_name(params.signed_in);
-        let initials = account_initials(&user_label);
+        let account_avatar = self.sidebar_account_avatar(&user_label, params.signed_in, 24.);
         let account_tip = SharedString::from(if user_label.trim().is_empty() {
             t.tr("Account", "账号").to_owned()
         } else {
             user_label
         });
-        let account_avatar = row()
-            .size(px(24.))
-            .rounded_full()
-            .bg(if params.signed_in {
-                t.c("shell-accent-soft")
-            } else {
-                t.c("bg-selected")
-            })
-            .justify_center()
-            .flex_shrink_0()
-            .when(params.signed_in, |el| {
-                el.text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("shell-accent"))
-                    .child(initials)
-            })
-            .when(!params.signed_in, |el| {
-                el.child(icon("UserIcon", 13., t.c("shell-muted")))
-            });
         let account_btn = activity_bar_btn(
             "ab-account",
             account_tip.clone(),
@@ -1745,14 +1726,11 @@ impl Workbench {
         )
         .aria_expanded(account_open)
         .child(account_avatar)
-        .on_click(cx.listener(|this, _, _, cx| {
-            let closing = matches!(this.sidebar.popup, Some(SidebarPopup::Account));
-            this.close_sidebar_popups(cx);
-            if !closing {
-                this.sidebar.popup = Some(SidebarPopup::Account);
-            }
-            cx.notify();
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_account_menu(account_open, cx);
         }));
+        #[cfg(feature = "visual-tests")]
+        let account_btn = crate::ui::test_target(row(), "sidebar-account").child(account_btn);
 
         let settings_btn = (!params.remote_workspace).then(|| {
             let settings_label = t.tr("Settings", "设置");
@@ -1913,9 +1891,6 @@ impl Workbench {
             .pt(m.snap(6.0))
             .pb(m.snap(8.0))
             .on_drag_move::<ActivityViewSash>(cx.listener(Self::drag_activity_sash))
-            .when(self.is_remote_workspace(), |el| {
-                el.child(self.render_remote_host_header(m, cx))
-            })
             .when(!archives && !self.flat_sidebar_with_local(), |el| {
                 el.children(self.render_workspace_index("sessions", "", cx).map(|list| {
                     div()

@@ -11,6 +11,7 @@ use crate::{
 pub(super) const KETTU_APP_VERSION: &str = env!("KETTU_APP_VERSION");
 pub(super) const CONTACT_EMAIL: &str = "hello@kettu.sh";
 pub(super) const SOURCE_URL: &str = "https://github.com/Ariember/Kettu";
+const DOCS_URL: &str = "https://github.com/Ariember/Kettu#readme";
 pub(super) const GITHUB_CLI_URL: &str = "https://cli.github.com";
 pub(super) const RELEASES_URL: &str = "https://github.com/Ariember/Kettu/releases";
 pub(super) const BUG_ISSUE_URL: &str =
@@ -36,6 +37,7 @@ pub(super) fn browser_extension_links(zh: bool) -> (&'static str, &'static str) 
 
 const ALLOWED_PUBLIC_URLS: &[&str] = &[
     SOURCE_URL,
+    DOCS_URL,
     GITHUB_CLI_URL,
     RELEASES_URL,
     BUG_ISSUE_URL,
@@ -113,6 +115,12 @@ pub(super) fn community_url(zh: bool) -> &'static str {
 
 pub(super) fn is_allowed_public_url(url: &str) -> bool {
     ALLOWED_PUBLIC_URLS.contains(&url)
+}
+
+impl Workbench {
+    pub(crate) fn open_sidebar_docs(&mut self, cx: &mut Context<Self>) {
+        open_public_url(self, DOCS_URL, cx);
+    }
 }
 
 pub(super) fn open_public_url(
@@ -269,6 +277,7 @@ mod tests {
     fn public_url_allowlist_only_accepts_fixed_https_urls() {
         for url in [
             SOURCE_URL,
+            DOCS_URL,
             GITHUB_CLI_URL,
             RELEASES_URL,
             BUG_ISSUE_URL,

@@ -889,34 +889,6 @@ fn show_top_nav_page(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AccountMenuEntries {
-    add_host: bool,
-    remote_desktop: bool,
-    settings: bool,
-    shortcuts: bool,
-    auth: bool,
-}
-
-fn account_menu_entries(live: bool, demo: bool, remote_workspace: bool) -> AccountMenuEntries {
-    if remote_workspace {
-        return AccountMenuEntries {
-            add_host: false,
-            remote_desktop: false,
-            settings: false,
-            shortcuts: true,
-            auth: false,
-        };
-    }
-    AccountMenuEntries {
-        add_host: live || demo,
-        remote_desktop: live || demo,
-        settings: true,
-        shortcuts: true,
-        auth: true,
-    }
-}
-
 fn show_host_menu_add(live: bool, demo: bool, remote_workspace: bool) -> bool {
     !remote_workspace && (live || demo)
 }
@@ -1021,15 +993,6 @@ fn render_project_folder_mark(t: Theme) -> Div {
     )
 }
 
-fn account_initials(label: &str) -> String {
-    label
-        .split_whitespace()
-        .filter_map(|s| s.chars().next())
-        .take(2)
-        .collect::<String>()
-        .to_uppercase()
-}
-
 fn popup_card(id: &'static str, width: f32, t: Theme) -> Stateful<Div> {
     col()
         .id(id)
@@ -1045,7 +1008,7 @@ fn popup_card(id: &'static str, width: f32, t: Theme) -> Stateful<Div> {
         .occlude()
 }
 
-fn popup_row(
+pub(crate) fn popup_row(
     id: impl Into<ElementId>,
     glyph: Option<&'static str>,
     label: &'static str,
@@ -1556,7 +1519,7 @@ impl Workbench {
         let signals = self.collect_activity_page_signals(overview.counts());
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
-        let signed_in = demo_signed_in || (self.live.is_some() && self.live_account_signed_in());
+        let signed_in = self.sidebar_signed_in(demo_signed_in);
 
         let active_is_empty_chat = self.page == Page::Chat
             && self
@@ -1750,9 +1713,6 @@ impl Workbench {
             .text_color(t.c("shell-row"))
             .when(!hide_top_bar, |el| {
                 el.child(self.render_sidebar_top_bar(total_stats, hide_corner, m, cx))
-            })
-            .when(remote_workspace, |el| {
-                el.child(self.render_remote_host_header(m, cx))
             })
             .children(fixed_menu)
             .child(self.sidebar_scroller(scroller))
@@ -4435,16 +4395,14 @@ impl Workbench {
             })
     }
 
-    fn account_name(&self, signed_in: bool) -> String {
-        if self.demo && signed_in {
-            return "Alex Chen".into();
+    fn toggle_account_menu(&mut self, was_open: bool, cx: &mut Context<Self>) {
+        self.close_sidebar_popups(cx);
+        if !was_open {
+            self.sidebar.popup = Some(SidebarPopup::Account);
+            self.refresh_sidebar_account(cx);
+            self.ensure_desktop_update(cx);
         }
-        if self.live.is_some() {
-            return self
-                .live_account_label()
-                .unwrap_or_else(|| self.live_account_status_label().to_owned());
-        }
-        self.theme.tr("Not signed in", "未登录").into()
+        cx.notify();
     }
 
     #[cfg(feature = "visual-tests")]
@@ -4532,26 +4490,13 @@ impl Workbench {
         let muted = t.c("shell-muted");
 
         let user_label = self.account_name(signed_in);
-        let initials = account_initials(&user_label);
-        let avatar = row()
-            .size(m.snap(22.0))
-            .rounded_full()
-            .bg(t.c("shell-accent-soft"))
-            .justify_center()
-            .flex_shrink_0()
-            .when(signed_in, |el| {
-                el.text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("shell-accent"))
-                    .child(initials)
-            })
-            .when(!signed_in, |el| {
-                el.child(icon("UserIcon", 12., t.c("shell-accent")))
-            });
+        let avatar = self.sidebar_account_avatar(&user_label, signed_in, 22.);
 
-        let user_trigger = row()
+        let user_trigger = crate::ui::test_target(row(), "sidebar-account")
             .id("sidebar-user-trigger")
             .role(Role::Button)
+            .aria_label(user_label.clone())
+            .aria_expanded(account_open)
             .flex_1()
             .min_w_0()
             .h(m.snap(36.0))
@@ -4565,13 +4510,8 @@ impl Workbench {
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .when(account_open, |el| el.bg(hover_bg))
             .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar.popup = if matches!(this.sidebar.popup, Some(SidebarPopup::Account)) {
-                    None
-                } else {
-                    Some(SidebarPopup::Account)
-                };
-                cx.notify();
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_account_menu(account_open, cx);
             }))
             .child(avatar)
             .child(
@@ -4701,17 +4641,17 @@ impl Workbench {
                     .child(menu)
             }
             SidebarPopup::Host { bounds } => {
+                let popup = anchored()
+                    .attach(bounds, Anchor::TopLeft)
+                    .offset(point(px(0.), px(-5.)))
+                    .anchor(Anchor::BottomLeft)
+                    .snap_to_window_with_margin(px(8.));
                 if remote_workspace {
                     let popup_width = if self.layout.narrow { 284.0 } else { 348.0 };
-                    anchored()
-                        .attach(bounds, Anchor::BottomLeft)
-                        .offset(point(px(0.), px(5.)))
-                        .anchor(Anchor::TopLeft)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            card_shell("popup-remote-host-load", popup_width, cx)
-                                .child(self.render_remote_host_popover(popup_width, cx)),
-                        )
+                    popup.child(
+                        card_shell("popup-remote-host-load", popup_width, cx)
+                            .child(self.render_remote_host_popover(popup_width, cx)),
+                    )
                 } else {
                     let this_computer = self.only_this_computer();
                     let computer_label = self.current_computer_label();
@@ -4723,12 +4663,7 @@ impl Workbench {
                         format!("This computer · {real_session_count} sessions")
                     };
 
-                    anchored()
-                        .attach(bounds, Anchor::TopLeft)
-                        .offset(point(px(0.), px(-5.)))
-                        .anchor(Anchor::BottomLeft)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
+                    popup.child(
                             card_shell("popup-host-menu", 252.0, cx)
                                 .child(
                                     div()
@@ -4802,150 +4737,27 @@ impl Workbench {
                 }
             }
             SidebarPopup::Account => {
-                let entries = account_menu_entries(live, self.demo, remote_workspace);
-                let show_host_group = entries.add_host || entries.remote_desktop;
-                let name = self.account_name(signed_in);
-                let initials = account_initials(&name);
-                let email = if signed_in && self.demo {
-                    "alex@kettu.sh"
+                let activity = self.settings.activity_sidebar;
+                let bottom = if activity { 12. } else { 54. };
+                let width = (260. * t.ui_scale()).max(if activity {
+                    260.
                 } else {
-                    t.tr("Kettu account", "Kettu 账号")
-                };
-                let settings_key = self.settings.shortcuts.label("settings");
-                let shortcuts_key = self.settings.shortcuts.label("showShortcuts");
-                let (auth_icon, auth_label) = if live && signed_in {
-                    ("UserCircleIcon", t.tr("Manage account", "管理账号"))
-                } else if signed_in {
-                    ("Logout01Icon", t.tr("Sign out", "退出登录"))
-                } else {
-                    ("Login01Icon", t.tr("Sign in to Kettu…", "登录 Kettu…"))
-                };
-
-                let acc_x = activity_bar::activity_popup_x(self.settings.activity_sidebar);
-                let acc_margin = if self.settings.activity_sidebar {
-                    px(12.)
-                } else {
-                    px(52.)
-                };
+                    self.layout.sidebar - 20.
+                });
                 anchored()
-                    .position(point(acc_x, px(99999.)))
+                    .position(point(
+                        activity_bar::activity_popup_x(activity),
+                        viewport_height - px(bottom),
+                    ))
                     .anchor(Anchor::BottomLeft)
-                    .snap_to_window_with_margin(acc_margin)
+                    .snap_to_window_with_margin(px(8.))
                     .child(
-                        card_shell("popup-account-menu", 252.0, cx)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .px(px(8.))
-                                    .py(px(7.))
-                                    .mb(px(3.))
-                                    .gap(px(9.))
-                                    .border_b_1()
-                                    .border_color(t.c("border-subtle"))
-                                    .child(
-                                        row()
-                                            .size(px(30.))
-                                            .rounded_full()
-                                            .bg(t.c("shell-accent-soft"))
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .when(signed_in, |el| {
-                                                el.text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.c("shell-accent")).child(initials)
-                                            })
-                                            .when(!signed_in, |el| el.child(icon("UserIcon", 15., t.c("shell-accent")))),
-                                    )
-                                    .child(
-                                        col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(div().min_w_0().truncate().font_weight(crate::ui::text_medium(&name)).child(name))
-                                            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.c("shell-muted")).child(email)),
-                                    ),
-                            )
-                            .when(entries.add_host, |el| {
-                                el.child(self.render_popup_item(
-                                    "acc-add-host",
-                                    "Add01Icon",
-                                    t.tr("Add host…", "添加电脑…"),
-                                    None,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.sidebar.close_popups();
-                                        if this.live.is_some() {
-                                            this.open_host_settings(window, cx);
-                                            return;
-                                        }
-                                        this.notice(
-                                            this.theme.tr(
-                                                "Local preview runs on this computer only; remote host pairing is not connected.",
-                                                "本地预览仅运行在本机，未接入远程主机连接。",
-                                            ),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                            .when(entries.remote_desktop, |el| {
-                                el.child(self.render_popup_item(
-                                    "acc-remote-desktop",
-                                    "ComputerIcon",
-                                    t.tr("Remote Desktop", "远程桌面"),
-                                    None,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.sidebar.close_popups();
-                                        this.navigate(Page::RemoteDesktop, window, cx);
-                                    }),
-                                ))
-                            })
-                            .when(show_host_group && (entries.settings || entries.shortcuts), |el| {
-                                el.child(menu_divider(t))
-                            })
-                            .when(entries.settings, |el| {
-                                el.child(self.render_popup_item(
-                                    "acc-settings",
-                                    "Settings01Icon",
-                                    t.tr("Settings", "设置"),
-                                    Some(settings_key),
-                                    cx.listener(|this, _, window, cx| {
-                                        this.sidebar.close_popups();
-                                        this.navigate(Page::Settings, window, cx);
-                                    }),
-                                ))
-                            })
-                            .when(entries.shortcuts, |el| {
-                                el.child(self.render_popup_item(
-                                    "acc-shortcuts",
-                                    "HelpCircleIcon",
-                                    t.tr("Keyboard shortcuts", "键盘快捷键"),
-                                    Some(shortcuts_key),
-                                    cx.listener(|this, _, window, cx| {
-                                        this.sidebar.close_popups();
-                                        this.open_shortcuts(window, cx);
-                                    }),
-                                ))
-                            })
-                            .when(entries.auth, |el| {
-                                el.child(menu_divider(t)).child(self.render_popup_item(
-                                    "acc-auth",
-                                    auth_icon,
-                                    auth_label,
-                                    None,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.sidebar.close_popups();
-                                        if this.live.is_some() {
-                                            this.settings.open_section(crate::settings::SectionId::Account);
-                                            this.navigate(Page::Settings, window, cx);
-                                            return;
-                                        }
-                                        this.notice(
-                                            this.theme.tr(
-                                                "Account sign-in is not connected in the local GPUI preview.",
-                                                "本地 GPUI 预览未接入账号登录。",
-                                            ),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            }),
+                        card_shell("popup-account-menu", width, cx)
+                            .role(Role::Menu)
+                            .aria_label(t.tr("Account", "账号"))
+                            .p(px(0.))
+                            .max_h((viewport_height - px(61. + bottom)).max(px(1.)))
+                            .child(self.render_account_menu(signed_in, cx)),
                     )
             }
             SidebarPopup::PlanLimits => {
@@ -5314,10 +5126,7 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AccountMenuEntries, SIDEBAR_PAGES, account_menu_entries, page_icon, show_host_menu_add,
-        show_top_nav_page,
-    };
+    use super::{SIDEBAR_PAGES, page_icon, show_host_menu_add, show_top_nav_page};
     use crate::Page;
 
     #[test]
@@ -5565,48 +5374,7 @@ mod tests {
     }
 
     #[test]
-    fn account_and_host_menu_entries_respect_live_demo_isolated_and_remote_modes() {
-        assert_eq!(
-            account_menu_entries(true, false, false),
-            AccountMenuEntries {
-                add_host: true,
-                remote_desktop: true,
-                settings: true,
-                shortcuts: true,
-                auth: true,
-            }
-        );
-        assert_eq!(
-            account_menu_entries(false, true, false),
-            AccountMenuEntries {
-                add_host: true,
-                remote_desktop: true,
-                settings: true,
-                shortcuts: true,
-                auth: true,
-            }
-        );
-        assert_eq!(
-            account_menu_entries(false, false, false),
-            AccountMenuEntries {
-                add_host: false,
-                remote_desktop: false,
-                settings: true,
-                shortcuts: true,
-                auth: true,
-            }
-        );
-        assert_eq!(
-            account_menu_entries(true, false, true),
-            AccountMenuEntries {
-                add_host: false,
-                remote_desktop: false,
-                settings: false,
-                shortcuts: true,
-                auth: false,
-            }
-        );
-
+    fn host_menu_add_respects_live_demo_isolated_and_remote_modes() {
         assert!(show_host_menu_add(true, false, false));
         assert!(show_host_menu_add(false, true, false));
         assert!(!show_host_menu_add(false, false, false));

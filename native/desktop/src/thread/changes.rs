@@ -1,21 +1,22 @@
 //! Read-only changes for one assistant turn. The adapter provides counts and
 //! unified diffs. Expanding a row never opens the path or executes a Git command.
-use std::{
-    cmp::Reverse,
-    collections::HashMap,
-    sync::{Arc, LazyLock},
-};
+use std::{cmp::Reverse, collections::HashMap};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, FontWeight, HighlightStyle, Image, ImageFormat,
-    KeyDownEvent, MouseButton, Role, SharedString, Stateful, StyledText, div, img, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Div, HighlightStyle, KeyDownEvent, MouseButton, Role,
+    SharedString, Stateful, StyledText, div, prelude::*, px,
 };
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{
+    Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    tooltip::Tooltip,
+};
 
 use crate::{
     Workbench,
     session::FileChange,
-    ui::{Theme, col, icon, row, test_target},
+    ui::{Theme, col, icon, row, test_target, ui_medium},
 };
 
 mod diff;
@@ -131,17 +132,18 @@ impl Changes {
 
     pub(super) fn render(
         &self,
-        (session_ix, msg_ix): (usize, usize),
+        card: super::cards::CardContext<'_>,
         files: &[FileChange],
-        width: f32,
+        workspace: Option<&str>,
         live: bool,
-        t: Theme,
         cx: &mut Context<Workbench>,
     ) -> AnyElement {
         if files.is_empty() {
             return div().into_any_element();
         }
+        let (session_ix, msg_ix, width, t) = (card.session_ix, card.msg_ix, card.width, card.t);
         let turn = Turn(session_ix, msg_ix);
+        let scale = t.ui_scale();
         let initial = Card::default();
         let state = self.cards.get(&turn).unwrap_or(&initial);
         let open = !state.collapsed;
@@ -153,20 +155,20 @@ impl Changes {
             .mt(px(14.))
             .mb(px(6.))
             .p(px(PADDING - 0.5))
-            .rounded(px(9.6))
+            .rounded(px(crate::settings::themes::radius("radius-code", 9.6)))
             .bg(t.c("bg-code-block"))
             .border(px(0.5))
             .border_color(t.c("code-block-border"))
-            .text_size(px(t.ui - 0.5))
-            .line_height(px(t.ui + 5.))
+            .text_size(px(12.5 * scale))
+            .line_height(px(18. * scale))
             .text_color(t.c("thread-ink"))
-            .gap(px(2.))
+            .gap(px(2. * scale))
             // Let the focused button receive Enter/Space, without starting a
             // drag or a selection on the thread's canvas behind the card.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(turn.header(files, open, width, live, t, cx));
         let body = if open {
-            let mut list = col().w_full().min_w_0().gap(px(2.));
+            let mut list = col().w_full().min_w_0().gap(px(2. * scale));
             let hidden = files.len().saturating_sub(SHOWN);
             let view = RowView {
                 width,
@@ -175,7 +177,7 @@ impl Changes {
             };
             for (index, file) in visible_files(files, state.show_all).into_iter().enumerate() {
                 let expanded = state.file_open(&file.path);
-                list = list.child(turn.file(index, file, expanded, view, cx));
+                list = list.child(turn.file(index, file, expanded, workspace, view, cx));
             }
             if hidden > 0 {
                 let all = state.show_all;
@@ -184,9 +186,9 @@ impl Changes {
                     button("changes-more", label.clone().into(), t)
                         .aria_expanded(all)
                         .w_full()
-                        .h(px(30.))
+                        .h(px(30. * scale))
                         .px(px(6.))
-                        .gap(px(8.))
+                        .gap(px(8. * scale))
                         .text_color(t.c("thread-muted"))
                         .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-ink")))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -195,7 +197,7 @@ impl Changes {
                         .child(crate::ui::chevron_down_up(
                             ("changes-more-chev", turn.1),
                             all,
-                            16.,
+                            16. * scale,
                             t.c("thread-muted"),
                             t,
                         ))
@@ -247,6 +249,26 @@ fn display_path(path: &str) -> SharedString {
     }
 }
 
+// Keep the reported path intact for clipboard, diff and file actions. An absolute
+// path from another workspace must stay recognizable in the list.
+fn card_path(path: &str, workspace: Option<&str>) -> SharedString {
+    if let Some(root) = workspace {
+        if root.starts_with('/') && !root.starts_with("//") {
+            return path
+                .strip_prefix(root.trim_end_matches('/'))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(path)
+                .to_owned()
+                .into();
+        }
+        if let Some(relative) = crate::files_live::relative_path(root, path) {
+            return display_path(&relative);
+        }
+    }
+    display_path(path)
+}
+
 fn more_label(hidden: usize, all: bool, zh: bool) -> String {
     match (all, zh, hidden) {
         (true, true, _) => "收起".into(),
@@ -255,13 +277,6 @@ fn more_label(hidden: usize, all: bool, zh: bool) -> String {
         (false, false, 1) => "Show 1 more file".into(),
         (false, false, _) => format!("Show {hidden} more files"),
     }
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path)
 }
 
 fn button(id: &'static str, label: SharedString, t: Theme) -> Stateful<Div> {
@@ -288,6 +303,23 @@ fn icon_button(id: (&'static str, usize), label: SharedString, t: Theme) -> Stat
         .cursor_pointer()
 }
 
+fn menu_item(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+    t: Theme,
+) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, _| {
+        test_target(row(), id)
+            .gap(px(8. * t.ui_scale()))
+            .text_size(px(12.5 * t.ui_scale()))
+            .text_color(t.c("text-primary"))
+            .child(icon(glyph, 16. * t.ui_scale(), t.c("text-tertiary")))
+            .child(label)
+    })
+    .accessibility_label(label)
+}
+
 fn counts(additions: impl std::fmt::Display, deletions: impl std::fmt::Display, t: Theme) -> Div {
     row()
         .flex_none()
@@ -302,6 +334,44 @@ fn counts(additions: impl std::fmt::Display, deletions: impl std::fmt::Display, 
                 .text_color(t.c("thread-del"))
                 .child(format!("−{deletions}")),
         )
+}
+
+fn line_labels(added: u128, removed: u128) -> (Option<String>, Option<String>) {
+    (
+        (added > 0).then(|| format!("+{added}")),
+        (removed > 0).then(|| format!("-{removed}")),
+    )
+}
+
+fn card_counts(added: u128, removed: u128, columns: bool, t: Theme, cx: &gpui::App) -> Option<Div> {
+    let (add, del) = line_labels(added, removed);
+    if add.is_none() && del.is_none() {
+        return None;
+    }
+    let scale = t.ui_scale();
+    Some(
+        row()
+            .flex_none()
+            .gap(px(6. * scale))
+            .font_family(gpui_component::Theme::global(cx).mono_font_family.clone())
+            .text_size(px(11. * scale))
+            .line_height(px(16. * scale))
+            .whitespace_nowrap()
+            .when_some(add, |d, label| {
+                d.child(div().text_color(t.c("success")).child(label))
+            })
+            .when(columns || del.is_some(), |d| {
+                // Reserve four monospace characters even on insertion-only rows.
+                d.child(
+                    div()
+                        .when(columns, |d| {
+                            d.min_w(px(4. * 0.6 * 11. * scale)).text_right()
+                        })
+                        .text_color(t.c("danger"))
+                        .children(del),
+                )
+            }),
+    )
 }
 
 impl Turn {
@@ -337,15 +407,16 @@ impl Turn {
             t.tr("Expand file changes", "展开改动列表")
         };
         let (summary, added, removed) = summary(files, t);
+        let scale = t.ui_scale();
         let toggle = button("changes-toggle", label.into(), t)
             .aria_expanded(open)
-            .min_h(px(26.))
+            .min_h(px(26. * scale))
             .min_w_0()
             .flex_wrap()
             .pl(px(6.))
             .pr(px(9.))
-            .gap_x(px(7.))
-            .gap_y(px(4.))
+            .gap_x(px(7. * scale))
+            .gap_y(px(4. * scale))
             .text_size(px(t.ui))
             .hover(|s| s.bg(t.c("bg-hover")))
             .active(|s| s.bg(t.c("bg-selected")))
@@ -356,33 +427,29 @@ impl Turn {
             .child(crate::ui::chevron(
                 ("changes-toggle-chev", self.1),
                 open,
-                14.,
+                14. * scale,
                 t.c("thread-muted"),
                 t,
             ))
             .child(
                 div()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(ui_medium(t))
                     .whitespace_nowrap()
                     .child(summary),
             )
-            .child(counts(added, removed, t));
-        let leading_file = visible_files(files, false)
-            .first()
-            .map(|file| file_name(&file.path));
+            .children(card_counts(added, removed, false, t, cx));
         row()
             .w_full()
             .min_w_0()
             .flex_wrap()
-            .gap_x(px(10.))
-            .gap_y(px(6.))
+            .gap_x(px(10. * scale))
+            .gap_y(px(6. * scale))
             .when(open, |d| d.pb(px(4.)))
             .child(toggle)
             .child(actions(
                 self,
-                width - PADDING * 2. < 480.,
+                width - PADDING * 2. < 480. * scale,
                 live,
-                leading_file,
                 t,
                 cx,
             ))
@@ -393,22 +460,18 @@ impl Turn {
         index: usize,
         file: &FileChange,
         open: bool,
+        workspace: Option<&str>,
         view: RowView,
         cx: &mut Context<Workbench>,
     ) -> Stateful<Div> {
-        let RowView {
-            width,
-            live,
-            theme: t,
-        } = view;
+        let RowView { live, theme: t, .. } = view;
+        let scale = t.ui_scale();
         let key: SharedString = file.path.clone().into();
         let path = display_path(&file.path);
-        let short_name = file_name(&file.path);
         let first_line = diff::first_changed_line(&file.preview);
-        let mut name = StyledText::new(path.clone());
-        // Match relativePath's native separators. Only slash-separated
-        // directories have a muted prefix in the renderer.
-        if let Some(cut) = path.rfind('/') {
+        let shown = card_path(&file.path, workspace);
+        let mut name = StyledText::new(shown.clone());
+        if let Some(cut) = shown.rfind(['/', '\\']) {
             name = name.with_highlights([(
                 0..cut + 1,
                 HighlightStyle {
@@ -419,20 +482,7 @@ impl Turn {
         }
         let tip = path.clone();
         let key_path = key.clone();
-        let open_path = key.clone();
-        let git_path = key.clone();
-        let open_label: SharedString = if t.zh {
-            format!("打开 {short_name}")
-        } else {
-            format!("Open {short_name}")
-        }
-        .into();
-        let git_label: SharedString = if t.zh {
-            format!("在 Git 中对比 {short_name}")
-        } else {
-            format!("Compare {short_name} in Git")
-        }
-        .into();
+        let menu_path = key.clone();
         let id = if index == 0 {
             "changes-file"
         } else {
@@ -440,11 +490,11 @@ impl Turn {
         };
         let control = button(id, path.clone(), t)
             .aria_expanded(open)
-            .flex_1()
+            .w_full()
             .min_w_0()
-            .h(px(30.))
+            .h(px(30. * scale))
             .px(px(6.))
-            .gap(px(8.))
+            .gap(px(8. * scale))
             .when(open, |d| d.bg(t.c("thread-hover")))
             .hover(|s| s.bg(t.c("thread-hover")))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -473,62 +523,69 @@ impl Turn {
                 }
             }))
             .child(file_icon(&file.path, t))
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(counts(file.additions, file.deletions, t));
-        let show_row_actions = live && (width >= 340. || open);
-        let row_bar = if show_row_actions {
-            let open_tip = open_label.clone();
-            let git_tip = git_label.clone();
-            row()
-                .w_full()
-                .min_w_0()
-                .gap(px(2.))
-                .group("changes-file-row")
-                .child(control)
-                .child(
-                    icon_button(("changes-row-open", index), open_label, t)
-                        .flex_none()
-                        .size(px(24.))
-                        .justify_center()
-                        .opacity(if open { 1.0 } else { 0.0 })
-                        .group_hover("changes-file-row", |s| s.opacity(1.0))
-                        .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
-                        .hover(|s| s.bg(t.c("thread-hover")))
-                        .tooltip(move |window, cx| Tooltip::new(open_tip.clone()).build(window, cx))
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .child(name),
+            )
+            .children(card_counts(
+                file.additions as u128,
+                file.deletions as u128,
+                true,
+                t,
+                cx,
+            ));
+        let app = cx.entity().downgrade();
+        let row_bar = control.context_menu(move |menu, _, _| {
+            let open = app.clone();
+            let compare = app.clone();
+            let open_path = menu_path.clone();
+            let git_path = menu_path.clone();
+            let copy = display_path(&menu_path);
+            menu.when(live, |menu| {
+                menu.item(
+                    menu_item(
+                        "changes-row-open",
+                        "FolderOpenIcon",
+                        t.tr("Open in Files", "在文件面板中打开"),
+                        t,
+                    )
+                    .on_click(move |_, window, cx| {
+                        _ = open.update(cx, |this, cx| {
                             self.open_working_file(&open_path, first_line, this, window, cx);
-                        }))
-                        .child(icon("FolderOpenIcon", 13.5, t.c("thread-muted"))),
+                        });
+                    }),
                 )
-                .child(
-                    icon_button(("changes-row-git", index), git_label, t)
-                        .flex_none()
-                        .size(px(24.))
-                        .justify_center()
-                        .opacity(if open { 1.0 } else { 0.0 })
-                        .group_hover("changes-file-row", |s| s.opacity(1.0))
-                        .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
-                        .hover(|s| s.bg(t.c("thread-hover")))
-                        .tooltip(move |window, cx| Tooltip::new(git_tip.clone()).build(window, cx))
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
+                .item(
+                    menu_item(
+                        "changes-row-git",
+                        "GitBranchIcon",
+                        t.tr("Compare in Git", "在 Git 中对比"),
+                        t,
+                    )
+                    .on_click(move |_, window, cx| {
+                        _ = compare.update(cx, |this, cx| {
                             self.open_live_git_file(&git_path, this, window, cx);
-                        }))
-                        .child(icon("GitBranchIcon", 13.5, t.c("thread-muted"))),
+                        });
+                    }),
                 )
-                .into_any_element()
-        } else {
-            control.w_full().into_any_element()
-        };
+                .separator()
+            })
+            .item(
+                menu_item(
+                    "changes-row-copy",
+                    "Copy01Icon",
+                    t.tr("Copy path", "复制路径"),
+                    t,
+                )
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                }),
+            )
+        });
         col()
             .id(("changes-row", index))
             .w_full()
@@ -543,78 +600,42 @@ impl Turn {
     }
 }
 
-fn actions(
-    turn: Turn,
-    compact: bool,
-    live: bool,
-    leading_file: Option<&str>,
-    t: Theme,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let mut buttons = row().gap(px(4.)).ml_auto().flex_none();
-    let choices: &[_] = if live {
-        &[
-            (
-                "changes-undo",
-                t.tr("Undo", "撤销更改"),
-                "ArrowTurnBackwardIcon",
-                false,
-                None,
-            ),
-            (
-                "changes-open",
-                t.tr("Open file", "打开文件"),
-                "FolderOpenIcon",
-                false,
-                None,
-            ),
-            (
-                "changes-review",
-                t.tr("Turn diff", "本轮快照"),
-                "ViewIcon",
-                false,
-                None,
-            ),
-            (
-                "changes-git",
-                t.tr("Commit", "去提交"),
-                "GitCommitIcon",
-                true,
-                None,
-            ),
-        ]
-    } else {
-        &[
-            (
-                "changes-undo",
-                t.tr("Undo", "撤销更改"),
-                "ArrowTurnBackwardIcon",
-                false,
-                Some(t.tr(
-                    "Read-only preview. No file changes were undone.",
-                    "当前为只读预览，未撤销文件改动。",
-                )),
-            ),
-            (
-                "changes-review",
-                t.tr("Review", "查看"),
-                "ViewIcon",
-                false,
-                None,
-            ),
-            (
-                "changes-commit",
-                t.tr("Commit and open PR", "提交并创建 PR"),
-                "GitPullRequestIcon",
-                true,
-                Some(t.tr(
-                    "Read-only preview. No commit or pull request was created.",
-                    "当前为只读预览，未提交或创建 PR。",
-                )),
-            ),
-        ]
-    };
-    for &(id, label, glyph, primary, reason) in choices {
+fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let scale = t.ui_scale();
+    let height = px(26. * scale);
+    let mut buttons = row().gap(px(4. * scale)).ml_auto().flex_none();
+    let choices = [
+        (
+            "changes-undo",
+            t.tr("Undo", "撤销更改"),
+            "ArrowTurnBackwardIcon",
+            (!live).then_some(t.tr(
+                "Read-only preview. No file changes were undone.",
+                "当前为只读预览，未撤销文件改动。",
+            )),
+        ),
+        (
+            "changes-review",
+            t.tr("Review", "查看对比"),
+            "ViewIcon",
+            None,
+        ),
+        (
+            if live {
+                "changes-git"
+            } else {
+                "changes-commit"
+            },
+            t.tr("Commit", "提交"),
+            "GitCommitIcon",
+            (!live).then_some(t.tr(
+                "Read-only preview. No commit was created.",
+                "当前为只读预览，未提交。",
+            )),
+        ),
+    ];
+    for (id, label, glyph, reason) in choices {
+        let primary = matches!(id, "changes-git" | "changes-commit");
         let fg = if primary {
             t.c("primary-foreground")
         } else {
@@ -622,26 +643,20 @@ fn actions(
         };
         let hint = if let Some(reason) = reason {
             SharedString::from(format!("{label} · {reason}"))
-        } else if live && id == "changes-open" {
-            match leading_file {
-                Some(name) if t.zh => SharedString::from(format!("打开 {name}")),
-                Some(name) => SharedString::from(format!("Open {name}")),
-                None => SharedString::from(label),
-            }
         } else if live && id == "changes-review" {
             SharedString::from(t.tr("Review this turn's snapshot", "查看本轮改动快照"))
-        } else if live && id == "changes-git" {
+        } else if live && primary {
             SharedString::from(t.tr(
-                "Select these files and commit in Git",
-                "在 Git 中选中这些文件并提交",
+                "Select these files for a commit in Git",
+                "在 Git 中选择本轮文件准备提交",
             ))
         } else {
             SharedString::from(label)
         };
         let action = button(id, hint.clone(), t)
-            .h(px(26.))
+            .h(height)
             .justify_center()
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(ui_medium(t))
             .text_color(fg)
             .when(primary, |d| d.bg(t.c("primary-from")))
             .hover(move |s| {
@@ -656,71 +671,89 @@ fn actions(
                 cx.stop_propagation();
                 if let Some(reason) = reason {
                     this.notice(reason, cx);
-                } else if live && id == "changes-undo" {
+                } else if !live {
+                    turn.open_working(this, window, cx);
+                } else if id == "changes-undo" {
                     turn.open_undo(this, cx);
-                } else if live && id == "changes-review" {
-                    turn.focus_if_eligible(this, window, cx);
-                    turn.open_review(this, cx);
-                } else if live && id == "changes-git" {
+                } else if primary {
                     turn.open_live_git_commit(this, window, cx);
                 } else {
-                    turn.open_working(this, window, cx);
+                    turn.focus_if_eligible(this, window, cx);
+                    turn.open_review(this, cx);
                 }
             }));
-        buttons = buttons.child(if compact {
-            action.w(px(26.)).child(icon(glyph, 14., fg))
+        let action = if compact {
+            action.w(height).child(icon(glyph, 14. * scale, fg))
         } else {
-            action.px(px(9.)).whitespace_nowrap().child(label)
-        });
+            action
+                .px(px(9.))
+                .gap(px(5. * scale))
+                .whitespace_nowrap()
+                .when(primary, |d| d.child(icon(glyph, 14. * scale, fg)))
+                .child(label)
+        };
+        if primary && live {
+            let app = cx.entity().downgrade();
+            let more = t.tr("More change actions", "更多改动操作");
+            let menu = Button::new("changes-menu")
+                .ghost()
+                .with_size(Size::XSmall)
+                .w(px(23. * scale))
+                .h(height)
+                .rounded(px(0.))
+                .p_0()
+                .accessibility_label(more)
+                .tooltip(more)
+                .child(icon("ArrowDown01Icon", 12. * scale, fg))
+                .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                    let commit = app.clone();
+                    let open = app.clone();
+                    menu.item(
+                        menu_item(
+                            "changes-commit-files",
+                            "GitCommitIcon",
+                            t.tr("Commit turn files", "提交本轮文件"),
+                            t,
+                        )
+                        .on_click(move |_, window, cx| {
+                            _ = commit
+                                .update(cx, |this, cx| turn.open_live_git_commit(this, window, cx));
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        menu_item(
+                            "changes-open",
+                            "FolderOpenIcon",
+                            t.tr("Open in Files", "在文件面板中打开"),
+                            t,
+                        )
+                        .on_click(move |_, window, cx| {
+                            _ = open.update(cx, |this, cx| turn.open_working(this, window, cx));
+                        }),
+                    )
+                });
+            buttons = buttons.child(
+                row().child(action.rounded_r(px(0.))).child(
+                    test_target(row(), "changes-menu")
+                        .rounded_r(px(7.))
+                        .border_l_1()
+                        .border_color(fg.opacity(0.22))
+                        .bg(t.c("primary-from"))
+                        .hover(|s| s.bg(t.c("primary-hover-from")))
+                        .child(menu),
+                ),
+            );
+        } else {
+            buttons = buttons.child(action);
+        }
     }
     buttons
 }
 
-// The built-in Material Icon Theme is already a pinned desktop dependency.
-// Load only common types, once each. Never resolve a host-supplied file URL.
 fn file_icon(path: &str, t: Theme) -> impl IntoElement {
-    macro_rules! svg {
-        ($name:literal) => {{
-            static ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    include_bytes!(concat!(
-                        "../../../../node_modules/material-icon-theme/icons/",
-                        $name,
-                        ".svg"
-                    ))
-                    .to_vec(),
-                ))
-            });
-            ICON.clone()
-        }};
-    }
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    let icon = match ext {
-        "ts" | "mts" | "cts" => svg!("typescript"),
-        "tsx" => svg!("react_ts"),
-        "js" | "mjs" | "cjs" => svg!("javascript"),
-        "jsx" => svg!("react"),
-        "json" if name == "package.json" => svg!("nodejs"),
-        "json" => svg!("json"),
-        "md" => svg!("markdown"),
-        "rs" => svg!("rust"),
-        "toml" if !t.dark => svg!("toml_light"),
-        "toml" => svg!("toml"),
-        "py" => svg!("python"),
-        "html" => svg!("html"),
-        "css" => svg!("css"),
-        "sh" => svg!("console"),
-        "txt" => svg!("document"),
-        "yml" | "yaml" => svg!("yaml"),
-        _ => svg!("file"),
-    };
-    img(icon).size(px(16.)).flex_none()
+    icon("File01Icon", 16. * t.ui_scale(), t.c("thread-muted"))
+        .for_panel_path(path, false, false, t)
 }
 
 #[cfg(test)]
@@ -736,6 +769,36 @@ mod tests {
             created: false,
             preview: String::new(),
         }
+    }
+
+    #[test]
+    fn card_paths_are_relative_only_inside_the_current_workspace() {
+        let root = Some(r"E:\code\Kettu\");
+        let path = r"E:\code\Kettu\native/src/改动.rs";
+        assert_eq!(card_path(path, root), display_path("native/src/改动.rs"));
+        assert_eq!(card_path(path, None), display_path(path));
+        let outside = r"E:\code\Kettu-old\src\lib.rs";
+        assert_eq!(card_path(outside, root), display_path(outside));
+        let posix = Some("/home/work");
+        assert_eq!(card_path("/home/work/src/lib.rs", posix), "src/lib.rs");
+        assert_eq!(card_path("/home/Work/lib.rs", posix), "/home/Work/lib.rs");
+        assert_eq!(card_path("src/lib.rs", posix), "src/lib.rs");
+        assert_eq!(
+            card_path("ssh://host/src/lib.rs", root),
+            "ssh://host/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn card_counts_show_only_nonzero_sides_and_preserve_large_totals() {
+        assert_eq!(line_labels(0, 0), (None, None));
+        assert_eq!(line_labels(8, 0), (Some("+8".into()), None));
+        assert_eq!(line_labels(0, 13), (None, Some("-13".into())));
+        let total = usize::MAX as u128 + 1;
+        assert_eq!(
+            line_labels(total, 2),
+            (Some(format!("+{total}")), Some("-2".into()))
+        );
     }
 
     #[test]

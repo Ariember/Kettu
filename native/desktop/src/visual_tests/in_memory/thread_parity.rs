@@ -5,6 +5,49 @@ use serde_json::json;
 use std::time::Duration;
 
 #[test]
+fn changes_card_keeps_the_full_path_and_separates_file_and_turn_actions() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        h.update(|app, _, _| app.sessions[0].project = r"E:\work".into());
+        let path = r"E:\work\src\改动.rs";
+        let (_requests, _) = connect(
+            &mut h,
+            json!([
+                {"kind":"user","text":"Update"},
+                {"kind":"tool","title":"Edit","body":"","anchor":"a".repeat(64),
+                 "info":{"kind":"edit","status":"completed","path":path,"changes":[
+                     {"path":path,"created":true,"additions":2,"deletions":0,
+                      "preview":"@@ -0,0 +1,2 @@\n+one\n+two"}
+                 ]}},
+                {"kind":"assistant","text":"Done","anchor":"b".repeat(64)}
+            ]),
+        );
+        let click = |h: &mut Harness, id: &str, button| {
+            h.window
+                .simulate_click(bounds(id).unwrap().center(), button);
+            h.draw();
+        };
+        click(&mut h, "changes-file", MouseButton::Right);
+        assert!(bounds("changes-row-open").is_ok() && bounds("changes-row-git").is_ok());
+        click(&mut h, "changes-row-copy", MouseButton::Left);
+        h.read(|app, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(path)
+            );
+            assert_eq!(app.displayed_changes_state(0, 2), (false, false, 0));
+        });
+        click(&mut h, "changes-file", MouseButton::Left);
+        h.read(|app, _| assert_eq!(app.displayed_changes_state(0, 2), (false, false, 1)));
+        click(&mut h, "changes-toggle", MouseButton::Left);
+        h.read(|app, _| assert_eq!(app.displayed_changes_state(0, 2), (true, false, 0)));
+        click(&mut h, "changes-menu", MouseButton::Left);
+        assert!(bounds("changes-open").is_ok() && bounds("changes-commit-files").is_ok());
+        h.read(|app, _| assert!(app.pane.is_none()));
+    }
+}
+
+#[test]
 fn long_prompt_clamps_only_the_body_and_search_reveals_the_last_line() {
     for (zh, dark, width, height) in [(true, true, 680., 720.), (false, false, 1240., 850.)] {
         let prompt = format!(

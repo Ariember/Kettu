@@ -492,18 +492,10 @@ impl Workbench {
         panel
     }
 
-    fn account_details(&self, mut page: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn account_request_issue(&self) -> Option<&'static str> {
         let t = self.theme;
         let snapshot = self.live_account.snapshot.as_ref();
-        let profile = match self.live_account.account() {
-            Some(Account::SignedIn(profile)) => Some(profile),
-            _ => None,
-        };
-        let mut panel = card(t, true).child(self.account_row(cx));
-        if let Some(profile) = profile {
-            panel = self.account_profile(panel, profile, cx);
-        }
-        let issue = if self.live_account.failed && snapshot.is_some() {
+        if self.live_account.failed && snapshot.is_some() {
             Some(t.tr(
                 "Account request failed. Refresh to see the current status.",
                 "账号请求失败，请刷新查看当前状态。",
@@ -523,8 +515,20 @@ impl Workbench {
                     "已在本机退出，请在账号页面结束这次登录。",
                 ),
             })
+        }
+    }
+
+    fn account_details(&self, mut page: Div, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let profile = match self.live_account.account() {
+            Some(Account::SignedIn(profile)) => Some(profile),
+            _ => None,
         };
-        if let Some(message) = issue {
+        let mut panel = card(t, true).child(self.account_row(cx));
+        if let Some(profile) = profile {
+            panel = self.account_profile(panel, profile, cx);
+        }
+        if let Some(message) = self.account_request_issue() {
             let refresh = if profile.is_some() {
                 Action::Refresh
             } else {
