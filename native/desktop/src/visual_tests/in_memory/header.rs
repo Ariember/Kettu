@@ -77,6 +77,38 @@ fn family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
 }
 
 #[test]
+fn completed_subagents_leave_no_strip_above_the_composer() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (_commands, root, child) = family(&mut h);
+        h.update(|app, _, cx| {
+            assert!(!app.sessions[child].subagent_running());
+            assert!(app.render_session_controls(root, width, cx).is_none());
+        });
+        for (references, visible) in [
+            (
+                json!([{"label":"Example","url":"https://example.com"}]),
+                true,
+            ),
+            (json!([]), false),
+        ] {
+            h.update(|app, window, cx| {
+                app.fixture_update(
+                    json!({
+                        "op":"service", "service":"sessions", "id":0, "token":0,
+                        "data":{"event":"controlPatch","handle":"handle-root","references":references}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(app.render_session_controls(root, width, cx).is_some(), visible);
+            });
+            h.draw();
+        }
+    }
+}
+
+#[test]
 fn subagent_card_navigates_and_reveals_the_original_across_pages() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);

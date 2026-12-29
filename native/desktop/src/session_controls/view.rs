@@ -2,7 +2,7 @@
 //! restart banner + conditional confirmation dialog, skipped project config
 //! banner, MCP apply banner, Gemini folder trust banner, pending project hooks
 //! card, scheduled continuation notice, dismissible notices, reference pills,
-//! provider override indicator, and completed-subsession cleanup strip.
+//! and provider override indicator.
 use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px};
 
 use super::{
@@ -90,14 +90,7 @@ fn close_icon_button(id: (&'static str, usize), enabled: bool, t: Theme) -> Stat
         .child(icon("Cancel01Icon", 12., t.c("shell-muted")))
 }
 
-fn banner_shell(
-    id: (&'static str, usize),
-    narrow: bool,
-    amber: bool,
-    lead: Div,
-    actions: Div,
-    t: Theme,
-) -> Stateful<Div> {
+fn banner_frame(id: (&'static str, usize), amber: bool, t: Theme) -> Stateful<Div> {
     let bg = if amber {
         t.c("tone-amber-fill")
     } else {
@@ -118,22 +111,32 @@ fn banner_shell(
         .bg(bg)
         .border_1()
         .border_color(border)
-        .child(if narrow {
-            col()
-                .min_w_0()
-                .w_full()
-                .gap(px(6.))
-                .child(lead)
-                .child(row().w_full().justify_end().gap(px(6.)).child(actions))
-        } else {
-            row()
-                .min_w_0()
-                .w_full()
-                .justify_between()
-                .gap(px(10.))
-                .child(lead)
-                .child(actions)
-        })
+}
+
+fn banner_shell(
+    id: (&'static str, usize),
+    narrow: bool,
+    amber: bool,
+    lead: Div,
+    actions: Div,
+    t: Theme,
+) -> Stateful<Div> {
+    banner_frame(id, amber, t).child(if narrow {
+        col()
+            .min_w_0()
+            .w_full()
+            .gap(px(6.))
+            .child(lead)
+            .child(row().w_full().justify_end().gap(px(6.)).child(actions))
+    } else {
+        row()
+            .min_w_0()
+            .w_full()
+            .justify_between()
+            .gap(px(10.))
+            .child(lead)
+            .child(actions)
+    })
 }
 
 fn skipped_config_copy(skipped: &ProjectConfigSkipped, t: Theme) -> &'static str {
@@ -169,7 +172,7 @@ impl Workbench {
     /// Renders active session control banners/cards above the thread or composer
     /// (restart, skipped project config, MCP changes, Gemini folder trust,
     /// pending project hooks, auto-continue countdown, dismissible notices,
-    /// provider/reference/subsession strip). Returns `None` when nothing applies.
+    /// provider/reference strip). Returns `None` when nothing applies.
     pub(crate) fn render_session_controls(
         &self,
         id: usize,
@@ -184,8 +187,6 @@ impl Workbench {
         }
         let busy = self.session_controls.is_busy(id);
         let interactive = !busy && self.services_ready();
-        let row_state = self.session_controls.row(id);
-        let completed_subs = self.completed_subsession_handles(id);
 
         let mut items: Vec<Div> = Vec::new();
 
@@ -195,7 +196,7 @@ impl Workbench {
             items.push(banner);
         }
 
-        if let Some(ctrl) = row_state {
+        if let Some(ctrl) = self.session_controls.row(id) {
             if let Some(banner) = self.render_restart_banner(id, ctrl, narrow, interactive, cx) {
                 items.push(banner);
             }
@@ -226,19 +227,9 @@ impl Workbench {
                     cx,
                 ));
             }
-            if let Some(strip) =
-                self.render_meta_strip(id, ctrl, completed_subs.len(), narrow, interactive, cx)
-            {
+            if let Some(strip) = self.render_meta_strip(id, ctrl, interactive, cx) {
                 items.push(strip);
             }
-        } else if !completed_subs.is_empty() {
-            items.push(self.render_completed_subsessions_banner(
-                id,
-                completed_subs.len(),
-                narrow,
-                interactive,
-                cx,
-            ));
         }
 
         if let Some(thought_bar) = self.render_live_thought_translations_bar(id, width, cx) {
@@ -777,15 +768,13 @@ impl Workbench {
         &self,
         id: usize,
         ctrl: &SessionRowControls,
-        completed_subs: usize,
-        narrow: bool,
         interactive: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let t = self.theme;
         let has_provider = ctrl.provider.is_some() || ctrl.pending_provider.is_some();
         let has_refs = !ctrl.references.is_empty();
-        if !has_provider && !has_refs && completed_subs == 0 {
+        if !has_provider && !has_refs {
             return None;
         }
         let mut chips = row().flex_wrap().gap(px(6.)).min_w_0();
@@ -871,35 +860,11 @@ impl Workbench {
             chips = chips.child(self.render_reference_chip(id, idx, item, interactive, cx));
         }
 
-        let actions = row()
-            .flex_shrink_0()
-            .gap(px(6.))
-            .when(completed_subs > 0, |d| {
-                let label = if t.zh {
-                    format!("归档已完成子会话 ({completed_subs})")
-                } else {
-                    format!("Archive completed ({completed_subs})")
-                };
-                d.child(
-                    ghost_button(("sc-archive-subs", id), label, interactive, t).when(
-                        interactive,
-                        |b| {
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.archive_completed_subsessions(id, false, Vec::new(), cx);
-                            }))
-                        },
-                    ),
-                )
-            });
-
-        Some(div().w_full().child(banner_shell(
-            ("sc-meta-strip", id),
-            narrow,
-            false,
-            chips,
-            actions,
-            t,
-        )))
+        Some(
+            div()
+                .w_full()
+                .child(banner_frame(("sc-meta-strip", id), false, t).child(chips)),
+        )
     }
 
     fn render_reference_chip(
@@ -934,56 +899,6 @@ impl Workbench {
                     },
                 ),
             )
-    }
-
-    fn render_completed_subsessions_banner(
-        &self,
-        id: usize,
-        count: usize,
-        narrow: bool,
-        interactive: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let msg = if t.zh {
-            format!("有 {count} 个已完成的子会话可以归档。")
-        } else {
-            format!("{count} completed sub-session(s) ready to archive.")
-        };
-        let lead = row()
-            .flex_1()
-            .min_w_0()
-            .gap(px(8.))
-            .child(icon("CheckmarkCircle02Icon", 14., t.c("shell-accent")))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(t.c("composer-ink"))
-                    .child(msg),
-            );
-        let actions = row().flex_shrink_0().child(
-            ghost_button(
-                ("sc-archive-subs-only", id),
-                t.tr("Archive completed", "归档已完成"),
-                interactive,
-                t,
-            )
-            .when(interactive, |b| {
-                b.on_click(cx.listener(move |this, _, _, cx| {
-                    this.archive_completed_subsessions(id, false, Vec::new(), cx);
-                }))
-            }),
-        );
-        div().w_full().child(banner_shell(
-            ("sc-subs-banner", id),
-            narrow,
-            false,
-            lead,
-            actions,
-            t,
-        ))
     }
 
     /// Renders modal confirmation dialogs required by upstream (restart when

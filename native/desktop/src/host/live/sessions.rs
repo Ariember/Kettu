@@ -1692,28 +1692,6 @@ impl Workbench {
         out
     }
 
-    pub(crate) fn completed_subsession_handles(&self, parent_id: usize) -> Vec<String> {
-        let Some(parent_key) = self
-            .sessions
-            .get(parent_id)
-            .and_then(|row| row.live.session_key())
-        else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (idx, row) in self.sessions.iter().enumerate() {
-            if idx == parent_id || !row.session_available() || row.archive_busy() {
-                continue;
-            }
-            if row.live.parent_key() == Some(parent_key)
-                && let Some(handle) = row.live.handle.as_deref()
-            {
-                out.push(handle.to_owned());
-            }
-        }
-        out
-    }
-
     pub(crate) fn apply_taken_returned_text(
         &mut self,
         target_id: Option<usize>,

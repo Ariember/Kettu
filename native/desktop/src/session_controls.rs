@@ -1,5 +1,5 @@
 //! Live session runtime & management controls for GPUI `--live` mode:
-//! covers all 17 upstream `sessions.*` management RPCs, restart pre-flight
+//! covers `sessions.*` management RPCs, restart pre-flight
 //! inspection, live control-state updates, and upstream-aligned banners/cards.
 mod first_send;
 mod lifecycle;
@@ -255,9 +255,6 @@ enum PendingOp {
         handle: String,
         mode_label: Option<String>,
     },
-    ArchiveCompletedSubsessions {
-        id: usize,
-    },
     DismissReference {
         id: usize,
         handle: String,
@@ -414,7 +411,6 @@ impl PendingOp {
             | Self::AnswerProjectHooks { id, .. }
             | Self::AllowProjectConfig { id, .. }
             | Self::TrustGeminiFolder { id, .. }
-            | Self::ArchiveCompletedSubsessions { id, .. }
             | Self::DismissReference { id, .. }
             | Self::CancelContinue { id, .. }
             | Self::DismissNotice { id, .. }
@@ -479,16 +475,6 @@ struct WireInspectRestart {
     tasks: u32,
     #[serde(default)]
     unverified: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireArchiveCompletedReply {
-    action: String,
-    #[serde(default)]
-    archived: Vec<Value>,
-    #[serde(default)]
-    skipped: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -900,35 +886,6 @@ impl Workbench {
                 handle,
                 mode_label,
             },
-            cx,
-        )
-    }
-
-    pub(crate) fn archive_completed_subsessions(
-        &mut self,
-        id: usize,
-        include_failed: bool,
-        exclude_handles: Vec<String>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(handle) = self.active_session_handle(id) else {
-            return false;
-        };
-        let mut payload = json!({
-            "action": "archiveCompletedSubsessions",
-            "handle": handle,
-            "includeFailed": include_failed,
-        });
-        if !exclude_handles.is_empty() {
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("excludeHandles".into(), json!(exclude_handles));
-        }
-        self.send_control(
-            id,
-            payload,
-            PendingOp::ArchiveCompletedSubsessions { id },
             cx,
         )
     }
@@ -1454,33 +1411,6 @@ impl Workbench {
                     } else {
                         t.tr("Folder trusted for Gemini CLI.", "已信任 Gemini CLI 目录。")
                             .to_owned()
-                    };
-                    self.notice(msg, cx);
-                }
-            }
-            PendingOp::ArchiveCompletedSubsessions { .. } => {
-                if let Ok(reply) =
-                    serde_json::from_value::<WireArchiveCompletedReply>(value.clone())
-                    && reply.action == "archiveCompletedSubsessions"
-                {
-                    let archived = reply.archived.len();
-                    let skipped = reply.skipped.len();
-                    let msg = if archived == 0 && skipped == 0 {
-                        t.tr(
-                            "No completed sub-sessions to archive.",
-                            "没有可归档的已完成子会话。",
-                        )
-                        .to_owned()
-                    } else if t.zh {
-                        if skipped > 0 {
-                            format!("已归档 {archived} 个已完成子会话（跳过 {skipped} 个）。")
-                        } else {
-                            format!("已归档 {archived} 个已完成子会话。")
-                        }
-                    } else if skipped > 0 {
-                        format!("Archived {archived} completed sub-session(s) ({skipped} skipped).")
-                    } else {
-                        format!("Archived {archived} completed sub-session(s).")
                     };
                     self.notice(msg, cx);
                 }
