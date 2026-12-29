@@ -618,7 +618,15 @@ pub(crate) struct Review {
     pub market_publish: Option<MarketPublishConfig>,
     #[serde(default)]
     pub project_mcp: Option<ProjectMcpConfig>,
+    pub artifact: Option<Box<ArtifactConfig>>,
     pub memory: Option<Box<MemoryConfig>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct ArtifactConfig {
+    pub key: String,
+    pub version: Option<u64>,
+    pub writes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

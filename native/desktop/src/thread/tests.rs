@@ -1106,6 +1106,7 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
                 file_access: None,
                 market_publish: None,
                 project_mcp: None,
+                artifact: None,
                 memory: None,
             }),
             ..Default::default()

@@ -381,6 +381,25 @@ export async function verifyLiveReview(
     after: null,
   })
   assert.ok(!JSON.stringify(artifactValid.projected).includes('art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'))
+  assert.equal(artifactValid.projected.title, 'Design Spec')
+  assert.deepEqual(artifactValid.projected.review.artifact, {
+    key: createHash('sha256').update('art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3').digest('hex'),
+    version: 3,
+    writes: 2,
+  })
+  const deleted = projectReviewEntry({
+    kind: 'artifact',
+    id: 'entry-art-deleted',
+    artifactId: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3',
+    title: 'Design Spec',
+    action: 'delete',
+    version: null,
+    writes: 1,
+    after: null,
+  })
+  assert.equal(deleted.review.artifact.key, artifactValid.projected.review.artifact.key)
+  assert.equal(deleted.review.artifact.version, null)
+  assert.deepEqual(deleted.review.actions, [])
   assert.deepEqual(
     artifactValid.projected.review.actions.map((a) => a.id),
     ['open'],

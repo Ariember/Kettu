@@ -1,4 +1,5 @@
 mod artifact_picker;
+pub(crate) use artifact_picker::artifact_uri;
 pub(crate) mod attachments;
 pub(crate) use attachments::{ImagePreview, Submission};
 mod bot_mentions;

@@ -25,6 +25,7 @@ use super::{
 };
 
 mod access;
+pub(super) mod artifact;
 mod clamp;
 mod edit;
 mod git;
@@ -45,6 +46,8 @@ const TOOL_PREVIEW_LINES: usize = 28;
 const THOUGHT_PREVIEW_LINES: usize = 12;
 #[derive(Clone, Copy)]
 pub(super) struct CardContext<'a> {
+    pub artifacts: &'a crate::artifacts_live::State,
+    pub artifact_menu: Option<&'a artifact::Menu>,
     pub images: Option<&'a super::images::ThreadImages>,
     pub entrance: Option<super::motion::Frame>,
     pub actions_opacity: f32,
@@ -3548,8 +3551,12 @@ pub(super) fn render_review_message(
     review: &crate::review_live::Review,
     session: (&'static str, Option<&str>, &str),
     card: CardContext<'_>,
+    window: &mut gpui::Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    if review.kind == crate::review_live::ReviewKind::Artifact {
+        return artifact::render(title, review, card, window, cx);
+    }
     let state = card.live_review;
     let live = (card.review_anchor, card.review_ready);
     if review.kind == crate::review_live::ReviewKind::Git
