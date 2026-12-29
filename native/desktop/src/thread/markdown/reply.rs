@@ -10,8 +10,7 @@ use crate::{
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
-    ClipboardItem, Context, Div, FontWeight, MouseButton, Role, SharedString, Window, div,
-    prelude::*, px,
+    ClipboardItem, Context, Div, MouseButton, Role, SharedString, Window, div, prelude::*, px,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -443,15 +442,8 @@ pub(super) fn render(
     let head = row()
         .w_full()
         .min_w_0()
+        .justify_end()
         .gap(px(2.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("OpenUI"),
-        )
         .child(
             tool("reply-toggle-source", toggle_label, Action::ToggleSource).child(icon(
                 glyph,
