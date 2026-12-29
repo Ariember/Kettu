@@ -39,7 +39,7 @@ import {
   claimPreparedIdForCreate,
   settlePreparedAfterCreate,
 } from './live-sessions-create-adapter'
-import { resolveWorkspacePath } from './live-workspace-folder'
+import { resolveWorkspacePath, sessionWorkspaceFolder } from './live-workspace-folder'
 
 export { LiveAgents }
 export { AccountService } from './live-account'
@@ -870,13 +870,13 @@ export class LiveClient {
         const page = await pages.read(this.port, sessionId, req, this.replicas.requestContext(id))
         if (current()) this.emit({ ...header, op: 'requests', token: req.token, page })
       } else if (req.op === 'threadmedia') {
+        const summary = this.sessions.get(sessionId)
         const result = await readThreadMedia({
           port: this.port,
           sessionId,
-          projectPath:
-            this.replicas.sessionProjectPath(id) ??
-            this.sessions.get(sessionId)?.projectPath ??
-            null,
+          projectPath: summary?.worktree
+            ? sessionWorkspaceFolder(summary, this.hostPlatform)
+            : (this.replicas.sessionProjectPath(id) ?? summary?.projectPath ?? null),
           remote: this.remote,
           source: req.source,
           mediaGrants: this.mediaGrants,

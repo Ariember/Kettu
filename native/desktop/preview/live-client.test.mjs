@@ -1255,9 +1255,13 @@ async function verifyWorkspaceFolderBinding(LiveClient) {
   ]
   const byId = new Map(allSessions.map((s) => [s.id, s]))
   const frames = []
+  const mediaRequests = []
   const port = {
     async request(method, params) {
       switch (method) {
+        case 'media.open':
+          mediaRequests.push(params)
+          return { kind: 'not_found' }
         case 'projects.list':
           return [
             { name: 'main', path: mainProject, missing: false },
@@ -1272,9 +1276,12 @@ async function verifyWorkspaceFolderBinding(LiveClient) {
           return {
             session: { ...summary, config: [], queue: [], queuePaused: false, usage: null },
             entries: [],
-            hasMore: false,
+            seq: 1,
+            older: null,
           }
         }
+        case 'sessions.watch':
+        case 'sessions.show':
         case 'sessions.unwatch':
           return
         default:
@@ -1335,6 +1342,25 @@ async function verifyWorkspaceFolderBinding(LiveClient) {
   await openRow(14, pseudoReadyRoot.id, 1)
 
   const { project, workspace } = client.services.bindings
+
+  // Relative image links use the session's working folder, even when the sidebar groups it elsewhere.
+  const readImage = async (id, session, folder) => {
+    const source = { kind: 'file', path: './out/day/chart.png' }
+    client.processLine(JSON.stringify({ v: 1, op: 'threadmedia', id, token: 1, source }))
+    await client.drain()
+    assert.deepEqual(
+      mediaRequests.splice(0),
+      folder ? [{ projectPath: folder, sessionId: session.id, path: source.path }] : [],
+    )
+    const reply = frames.at(-1)
+    assert.equal(reply.op, 'threadmedia')
+    assert.equal(reply.result.status, folder ? 'not_found' : 'forbidden')
+  }
+  await readImage(1, plainSession, mainProject)
+  await readImage(2, readySingle, wtPath)
+  await readImage(3, readyTaskCwd, wtCwd)
+  await readImage(9, scratchSession, mainProject)
+  await readImage(11, escapedMainCwd, null)
 
   // Global project() semantics remain strictly scoped to registered main projects.
   assert.equal(project(mainProject), mainProject)
@@ -1401,6 +1427,7 @@ async function verifyWorkspaceFolderBinding(LiveClient) {
     })
     assert.throws(() => workspace(4, wtUnreadyPath), { code: 'project_unavailable' })
     assert.throws(() => workspace(4, mainProject), { code: 'project_unavailable' })
+    await readImage(4, unreadySession, null)
   }
   // Once it transitions to `ready`, only wtUnreadyPath becomes available.
   client.receive({
@@ -1412,6 +1439,7 @@ async function verifyWorkspaceFolderBinding(LiveClient) {
   })
   assert.equal(workspace(4, wtUnreadyPath), wtUnreadyPath)
   assert.throws(() => workspace(4, mainProject), { code: 'project_unavailable' })
+  await readImage(4, unreadySession, wtUnreadyPath)
 
   // Corrupted worktrees (empty branch, empty path, empty cwd) and scratch reject all paths.
   assert.throws(() => workspace(5, wtCorruptPath), { code: 'project_unavailable' })
