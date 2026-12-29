@@ -90,6 +90,11 @@ async function windowsEnvironment(target, env) {
   const path = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') || 'PATH'
   env[path] = [bin, llvm, env[path]].join(delimiter)
   if (await info(join(llvm, 'libclang.dll'))) env.LIBCLANG_PATH = llvm.replaceAll('\\', '/')
+  // MSVC 14.52+ STL headers reject older libclang versions in bindgen with STL1000.
+  const stlFlag = '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
+  if (!env.BINDGEN_EXTRA_CLANG_ARGS?.includes(stlFlag)) {
+    env.BINDGEN_EXTRA_CLANG_ARGS = [env.BINDGEN_EXTRA_CLANG_ARGS, stlFlag].filter(Boolean).join(' ')
+  }
   env.PKG_CONFIG = join(bin, 'pkg-config.exe')
   env.PKG_CONFIG_PATH = join(sdk, 'lib', 'pkgconfig')
   if (!(await info(env.PKG_CONFIG)))
