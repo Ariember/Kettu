@@ -543,52 +543,58 @@ fn shown_percent(used: f64, show_left: bool) -> f64 {
     pct.clamp(0., 100.).round()
 }
 
-fn list_meter(t: Theme, label: Option<String>, pct: Option<f64>, level: &str) -> Div {
+fn list_meter(t: Theme, narrow: bool, label: Option<String>, pct: Option<f64>, level: &str) -> Div {
     let (fill_color, text_color) = limit_level_colors(level, t);
-    let bar_w = 72.0f32;
+    let bar_w = if narrow { 96. } else { 72. };
     let fill_w = pct
         .map(|p| ((p.clamp(0., 100.) as f32) / 100. * bar_w).max(if p > 0. { 2. } else { 0. }))
         .unwrap_or(0.);
     let value_text = pct.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%"));
-    row()
+    let period = div()
+        .truncate()
+        .text_size(px(t.ui - 1.))
+        .text_color(t.c("shell-muted"))
+        .child(SharedString::from(label.unwrap_or_default()));
+    let bar = div()
+        .w(px(bar_w))
+        .h(px(4.))
+        .rounded(px(2.))
+        .bg(t.c("segment-track"))
+        .overflow_hidden()
+        .when(fill_w > 0., |el| {
+            el.child(div().h_full().w(px(fill_w)).rounded(px(2.)).bg(fill_color))
+        });
+    let value = div()
         .flex_shrink_0()
-        .gap(px(8.))
-        .child(
-            div()
-                .w(px(64.))
-                .truncate()
-                .text_right()
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("shell-muted"))
-                .child(SharedString::from(label.unwrap_or_default())),
-        )
-        .child(
-            row()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .w(px(bar_w))
-                        .h(px(4.))
-                        .rounded(px(2.))
-                        .bg(t.c("segment-track"))
-                        .overflow_hidden()
-                        .when(fill_w > 0., |el| {
-                            el.child(div().h_full().w(px(fill_w)).rounded(px(2.)).bg(fill_color))
-                        }),
-                )
-                .child(
-                    div()
-                        .min_w(px(34.))
-                        .text_right()
-                        .text_size(px(t.ui - 1.))
-                        .text_color(if pct.is_some() {
-                            text_color
-                        } else {
-                            t.c("shell-muted")
-                        })
-                        .child(SharedString::from(value_text)),
-                ),
-        )
+        .min_w(px(34.))
+        .text_right()
+        .text_size(px(t.ui - 1.))
+        .text_color(if pct.is_some() {
+            text_color
+        } else {
+            t.c("shell-muted")
+        })
+        .child(SharedString::from(value_text));
+    if narrow {
+        col()
+            .flex_shrink_0()
+            .w(px(bar_w))
+            .gap(px(4.))
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(period.flex_1().min_w_0())
+                    .child(value),
+            )
+            .child(bar)
+    } else {
+        row()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .child(period.w(px(64.)).text_right())
+            .child(bar)
+            .child(value)
+    }
 }
 
 fn long_meter(t: Theme, pct: f64, level: &str) -> Div {
@@ -1097,9 +1103,12 @@ fn render_agents_common(
                     .map(|u| shown_percent(u, show_left))
                     .unwrap_or(0.);
                 let label = window_short_label(limit, t);
-                Some(list_meter(t, Some(label), Some(pct), &limit.level).into_any_element())
+                Some(
+                    list_meter(t, flashed.narrow, Some(label), Some(pct), &limit.level)
+                        .into_any_element(),
+                )
             } else if agent.reports_limits {
-                Some(list_meter(t, None, None, "ok").into_any_element())
+                Some(list_meter(t, flashed.narrow, None, None, "ok").into_any_element())
             } else {
                 None
             };

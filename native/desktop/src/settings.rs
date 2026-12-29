@@ -1199,7 +1199,6 @@ fn nav_row_metrics(index: usize, scale: f32, ui_scale: f32) -> (f32, f32) {
 #[derive(Default)]
 struct NavHover {
     row: Cell<Option<SectionId>>,
-    fill: crate::ui::motion::GlideFill,
     opacity: Cell<Option<crate::ui::motion::Tween<{ ALL_SECTIONS.len() }>>>,
 }
 
@@ -1990,9 +1989,6 @@ impl Workbench {
             .h_full()
             .pt(px(nav_pt))
             .pb(px(nav_pb))
-            .rounded_tl(px(15.5))
-            .rounded_bl(px(15.5))
-            .bg(t.c("shell-frame"))
             .relative()
             .child(
                 div()
@@ -2027,7 +2023,6 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .ml(px(nav_pl - NAV_LIST_PADDING))
-                    .child(search.hover.fill.layer(crate::ui::motion::Fill::Sidebar, t))
                     .child(nav_list)
                     .child(scrollbar(
                         "settings-nav-scrollbar",
@@ -2065,7 +2060,11 @@ impl Workbench {
         } else {
             "shell-text"
         });
-        let glyph = t.c(if active { "shell-ink" } else { "shell-muted" });
+        let glyph = if active || hovered {
+            fg
+        } else {
+            t.c("shell-muted")
+        };
 
         row()
             .id(("settings-nav-sec", sec.index()))
@@ -2099,8 +2098,6 @@ impl Workbench {
             .gap(px(8.))
             .justify_between()
             .rounded(px(themes::radius("sidebar-item-radius", 8.)))
-            .when(active, |s| s.bg(t.c("shell-select")))
-            .when(!active && hovered, |s| s.child(hover.fill.target()))
             .on_hover(cx.listener(move |_, &over, _, cx| {
                 if over || hover.row.get() == Some(sec) {
                     hover.row.set(over.then_some(sec));
@@ -2128,7 +2125,7 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .line_height(px(20. * t.ui_scale()))
                             .font_weight(if active {
-                                crate::ui::text_medium(sec.title(t))
+                                FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })

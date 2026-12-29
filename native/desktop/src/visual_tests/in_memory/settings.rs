@@ -448,6 +448,41 @@ fn language_menu_returns_focus_and_switches_keep_their_thumb_track_size() {
 }
 
 #[test]
+fn compact_settings_keep_switches_aligned_when_the_language_menu_wraps() {
+    for (zh, dark) in [(false, false), (true, true)] {
+        let mut h = settings(zh, dark, 1280., 820., SectionId::General);
+        let menu = bounds("menu-general-lang").unwrap();
+        let restore = bounds("switch-sw-restore-session").unwrap();
+        assert_eq!(menu.right(), restore.right());
+
+        h.window.update(|_, window, cx| {
+            let compact = size(px(640.), px(600.));
+            window.resize(compact);
+            window.bounds_changed(cx);
+            assert_eq!(window.viewport_size(), compact);
+        });
+        h.draw();
+        for scale in [1., 1.25] {
+            h.update(|app, _, cx| {
+                app.theme.ui = f32::from(crate::settings::DEFAULT_UI_SIZE) * scale;
+                cx.notify();
+            });
+            h.draw();
+            let menu = bounds("menu-general-lang").unwrap();
+            let launch = bounds("switch-sw-launch-login").unwrap();
+            let restore = bounds("switch-sw-restore-session").unwrap();
+            assert!((menu.size.width - px(210. * scale)).abs() <= px(0.5));
+            assert!(
+                menu.right() < launch.left(),
+                "menu {menu:?}, switch {launch:?}"
+            );
+            assert_eq!(launch.right(), restore.right());
+            assert!(launch.bottom() < restore.top());
+        }
+    }
+}
+
+#[test]
 fn settings_search_handles_escape_and_navigates_to_a_specific_result() {
     for (zh, dark, width, height) in CASES {
         let mut h = settings(zh, dark, width, height, SectionId::General);

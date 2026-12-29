@@ -302,7 +302,7 @@ pub(crate) fn first_group_head(
     right: Option<AnyElement>,
     desc: Option<&str>,
 ) -> Div {
-    group_head_with_margin(t, 28., label, count, right, desc)
+    group_head_with_margin(t, 20., label, count, right, desc)
 }
 
 pub(crate) fn group_head(
@@ -312,7 +312,7 @@ pub(crate) fn group_head(
     right: Option<AnyElement>,
     desc: Option<&str>,
 ) -> Div {
-    group_head_with_margin(t, 36., label, count, right, desc)
+    group_head_with_margin(t, 24., label, count, right, desc)
 }
 
 fn group_head_with_margin(
@@ -339,7 +339,7 @@ fn group_head_with_margin(
                             div()
                                 .text_size(px(14. * t.ui_scale()))
                                 .line_height(px(20. * t.ui_scale()))
-                                .font_weight(crate::ui::text_medium(label))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.c("shell-strong"))
                                 .child(SharedString::from(label.to_owned())),
                         )
@@ -491,7 +491,7 @@ struct RowControl {
 impl RowControl {
     fn new(state: RowState<'_>, control: impl IntoElement) -> Self {
         let content = if state.narrow {
-            row().flex_wrap().gap(px(8.))
+            row().max_w_full().flex_wrap().gap(px(8.))
         } else {
             div().flex_shrink_0()
         };
@@ -530,12 +530,17 @@ fn row_contents<E: gpui::ParentElement + gpui::Styled>(
 ) -> E {
     let control = RowControl::new(state, control);
     if state.narrow {
+        // Reserve three quarters for text so switches fit beside it, but
+        // segmented controls stay below their changing descriptions.
         base.flex()
-            .flex_col()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
             .py(px(12.))
             .px(px(14.))
-            .gap(px(10.))
-            .child(row_label(t, title, desc).w_full())
+            .gap_x(px(16.))
+            .gap_y(px(8.))
+            .child(row_label(t, title, desc).flex_basis(gpui::relative(0.75)))
             .child(control)
     } else {
         let (top, bottom) = row_insets(state.scale);
@@ -950,17 +955,7 @@ pub(super) fn select_button(
     label: &str,
     open: bool,
 ) -> Stateful<Div> {
-    let shadow = if open {
-        css_shadow(0., 0., t.c("shell-accent-soft")).spread_radius(px(3.))
-    } else {
-        css_shadow(1., 1., t.c("canvas-ink").opacity(0.03))
-    };
-    let borders = |line| {
-        vec![
-            css_shadow(0., 0., line).spread_radius(px(0.5)).inset(),
-            shadow.clone(),
-        ]
-    };
+    let outline = |line| vec![css_shadow(0., 0., line).spread_radius(px(1.))];
     button(t, id, label)
         .aria_expanded(open)
         .h(px(32. * t.ui_scale()))
@@ -970,9 +965,13 @@ pub(super) fn select_button(
         .justify_between()
         .rounded(px(8.))
         .bg(t.c("shell-card"))
-        .shadow(borders(t.c("shell-line-strong")))
+        .shadow(outline(t.c(if open {
+            "shell-muted"
+        } else {
+            "shell-line-strong"
+        })))
         .when(!open, |el| {
-            el.hover(|s| s.shadow(borders(t.c("border-strong"))))
+            el.hover(|s| s.shadow(outline(t.c("border-strong"))))
         })
 }
 
