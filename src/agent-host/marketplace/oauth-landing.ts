@@ -22,49 +22,27 @@ export interface OAuthLandingResponse {
   headers: Record<string, string>
 }
 
-// Kettu's leaping origami fox mark (same geometry as native/desktop/assets/kettu-fox.svg, kept
+// Oinas's obsidian geometric ram emblem (same geometry as tools/brand/oinas.mjs, kept
 // self-contained so both the desktop host and headless daemon render identically offline).
 const FOX_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="6 4 88 88">' +
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' +
   '<defs>' +
-  '<linearGradient id="tol" x1="12" y1="50" x2="24" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFA754"/><stop offset="1" stop-color="#FA7A26"/></linearGradient>' +
-  '<linearGradient id="tor" x1="20" y1="53" x2="36" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FA5B08"/><stop offset="1" stop-color="#DF3801"/></linearGradient>' +
-  '<linearGradient id="twl" x1="14" y1="38" x2="19" y2="52" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F7F1F0"/></linearGradient>' +
-  '<linearGradient id="twr" x1="25" y1="38" x2="22" y2="54" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#DBC4BE"/><stop offset="1" stop-color="#F5EEEC"/></linearGradient>' +
-  '<linearGradient id="hch" x1="56" y1="43" x2="38" y2="68" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FC6105"/><stop offset="1" stop-color="#FE953D"/></linearGradient>' +
-  '<linearGradient id="bly" x1="47" y1="61" x2="66" y2="50" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#F7802E"/><stop offset="1" stop-color="#FFB263"/></linearGradient>' +
-  '<linearGradient id="trs" x1="65" y1="38" x2="55" y2="53" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#EA4002"/><stop offset=".55" stop-color="#FA5904"/><stop offset="1" stop-color="#EB4602"/></linearGradient>' +
-  '<linearGradient id="hcr" x1="65" y1="28" x2="81" y2="27" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FA5B05"/><stop offset="1" stop-color="#FE8022"/></linearGradient>' +
-  '<linearGradient id="chw" x1="71" y1="35.5" x2="68" y2="51.5" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#C8AAA4"/><stop offset=".3" stop-color="#EAE0DF"/><stop offset="1" stop-color="#FFFFFF"/></linearGradient>' +
+  '<linearGradient id="bg" x1="50" y1="0" x2="50" y2="100" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#272526"/><stop offset=".48" stop-color="#1A1818"/><stop offset="1" stop-color="#121011"/></linearGradient>' +
+  '<linearGradient id="rb" x1="50" y1="22" x2="50" y2="82" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F2F4F7"/></linearGradient>' +
+  '<linearGradient id="bl" x1="30" y1="32.5" x2="12" y2="53" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#C8CDD6"/><stop offset=".6" stop-color="#E4E7EC"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>' +
+  '<linearGradient id="br" x1="70" y1="32.5" x2="88" y2="53" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#C8CDD6"/><stop offset=".6" stop-color="#E4E7EC"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>' +
   '</defs>' +
+  '<rect x="1.5" y="1.5" width="97" height="97" rx="22" fill="url(#bg)" stroke="rgba(255,255,255,0.14)" stroke-width="1.6"/>' +
   '<g>' +
-  '<path d="M26.2 49L37.5 56.8 30.6 55.5Z" fill="#FC6E08"/>' +
-  '<path d="M11.4 50.6C14.4 56.2 19 61.6 24.4 63.7L18.7 53Z" fill="url(#tol)"/>' +
-  '<path d="M18.7 53L24.4 63.7C25.5 64.2 27.6 64 34.4 62.6L37.5 56.8 30.6 55.5Z" fill="url(#tor)"/>' +
-  '<path d="M11.4 50.6C12.6 45.2 14.8 40.6 18.2 38.6 22 36.5 26.6 36.4 30.5 36.6 25.1 38.4 20.9 42.8 17.7 52.8Z" fill="url(#twl)" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
-  '<path d="M17.7 52.8C20.9 42.8 25.1 38.4 30.5 36.6 25.5 40.4 24.3 45 26.4 49.2L30.6 55.5Z" fill="url(#twr)" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
-  '<path d="M69.5 48.2L78 42.6 83.2 45 88.6 47.1 83 46.2 78.4 46.8 73.2 50.6Z" fill="#F04E03"/>' +
-  '<path d="M78 42.6Q84.8 43.3 88.6 47.1L83.2 45.1Z" fill="#FF8429"/>' +
-  '<path d="M68.9 14.5L65.5 23.8 67.8 25.6 69.8 24.6Z" fill="#FA5F0C"/>' +
-  '<path d="M68.9 14.5L74.2 25.4 69.8 24.6Z" fill="#F2E9E8" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
-  '<path d="M33.8 70.6L43.8 68 50.6 61 45.4 60.8 36.4 68.2Z" fill="#D53703"/>' +
-  '<path d="M24.6 80.5L28 72.1 34.1 70.4Z" fill="#FA5504"/>' +
-  '<path d="M28 72.1L29.8 68.5 38 62.6 36.7 68.8 34.1 70.4Z" fill="#FF731C"/>' +
-  '<path d="M32.6 66.4L40 51.6 41.2 50 38 62.6Z" fill="#F55102"/>' +
-  '<path d="M74 53.7L78.4 53.3 83.1 57.9 78.5 55.2Z" fill="#BD2A01"/>' +
-  '<path d="M62.3 56.6L68 49.3 74.4 50.3 78.4 53.6 74.6 53.9Z" fill="#F75B07"/>' +
-  '<path d="M74.4 50.3L80.7 52.3Q82.4 55 83.1 57.9L78.2 53.6Z" fill="#FF721D"/>' +
-  '<path d="M50.7 55L59.6 42.1 63.6 37.6 67.8 36.8 68 49.3Z" fill="url(#trs)"/>' +
-  '<path d="M45.5 62.3L50.7 55 68 49.3 60.6 58.2Z" fill="url(#bly)"/>' +
-  '<path d="M41.2 50L59.6 42.1 45.5 62.3 36.7 68.8Z" fill="url(#hch)"/>' +
-  '<path d="M73.6 35.6L74.8 34.8 73.4 44.2 70 51.5Z" fill="#DFCBC5" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
-  '<path d="M66.4 37.2L74.4 35.2 70 51.5 69.6 51.8 64.4 44.2Z" fill="url(#chw)" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
-  '<path d="M57.5 17.4L57.1 30.8 60 36.6 67.8 25.5Z" fill="#FA5A08"/>' +
-  '<path d="M58.5 18.7L66.9 26 61.8 32.9Z" fill="#F6EEED" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
-  '<path d="M62.5 32.1Q67.2 25 70.2 24.4L77.8 26.8 83.5 26.5 72.6 29.7Z" fill="url(#hcr)"/>' +
-  '<path d="M58.8 39.2L62.5 32.1 72.6 29.7 61.2 38.4Z" fill="#F24F04"/>' +
-  '<path d="M72.6 29.7L83.5 26.5 82.1 29.2 82 27.6Z" fill="#C42800"/>' +
-  '<path d="M61.2 38.4L72.6 29.7 82.1 27.6 82 29.2 73.7 35.7Z" fill="#F4ECEB" stroke="rgba(229,158,112,0.45)" stroke-width="0.48" stroke-linejoin="round"/>' +
+  '<path d="M50 38.6C48.2 38.6 46.8 34.4 43.8 29.8 39.6 24.4 34.4 22 28 22 14.6 22 7.2 32.8 7.2 46 7.2 58.2 14.2 65.4 23 65.4 27.6 65.4 30.8 62.6 31.6 58.8 29.6 60 27.8 60.5 26.4 60.4 19.8 60 15.6 55.2 15.6 48.6 15.6 41.8 20.6 37.6 26.6 37.6 32.2 37.6 36.2 41.8 37.2 49L36.4 52.2 47.4 78.8C48.2 81 49 81.8 50 81.8 51 81.8 51.8 81 52.6 78.8L63.6 52.2 62.8 49C63.8 41.8 67.8 37.6 73.4 37.6 79.4 37.6 84.4 41.8 84.4 48.6 84.4 55.2 80.2 60 73.6 60.4 72.2 60.5 70.4 60 68.4 58.8 69.2 62.6 72.4 65.4 77 65.4 85.8 65.4 92.8 58.2 92.8 46 92.8 32.8 85.4 22 72 22 65.6 22 60.4 24.4 56.2 29.8 53.2 34.4 51.8 38.6 50 38.6Z" fill="url(#rb)"/>' +
+  '<path d="M11.4 54C10.2 41.8 18 32.3 29.8 32.3L33.8 41.6C31.6 38.8 29.2 37.6 26.6 37.6 20.6 37.6 15.6 41.8 15.6 48.6 15.6 52 16.8 54.8 18.6 57 14.4 56.6 11.8 55.4 11.4 54Z" fill="url(#bl)"/>' +
+  '<path d="M88.6 54C89.8 41.8 82 32.3 70.2 32.3L66.2 41.6C68.4 38.8 70.8 37.6 73.4 37.6 79.4 37.6 84.4 41.8 84.4 48.6 84.4 52 83.2 54.8 81.4 57 85.6 56.6 88.2 55.4 88.6 54Z" fill="url(#br)"/>' +
+  '<path d="M29.8 32.3L42.4 45.2 37.2 49C36.6 45.8 35.4 43.4 33.8 41.6Z" fill="#C4C9D2"/>' +
+  '<path d="M70.2 32.3L57.6 45.2 62.8 49C63.4 45.8 64.6 43.4 66.2 41.6Z" fill="#C4C9D2"/>' +
+  '<path d="M37.2 49L42.8 55.6 48.4 80.2 47.4 78.8 36.4 52.2Z" fill="#CFD4DC"/>' +
+  '<path d="M62.8 49L57.2 55.6 51.6 80.2 52.6 78.8 63.6 52.2Z" fill="#CFD4DC"/>' +
+  '<path d="M25.4 53.6C27 55.8 27.2 58.2 26.4 60.4 28 60.5 29.8 60 31.6 58.8 30.8 56.2 28.4 54.4 25.4 53.6Z" fill="#FA5615"/>' +
+  '<path d="M74.6 53.6C73 55.8 72.8 58.2 73.6 60.4 72 60.5 70.2 60 68.4 58.8 69.2 56.2 71.6 54.4 74.6 53.6Z" fill="#FA5615"/>' +
   '</g></svg>'
 
 const FOX_DATA_URI = `data:image/svg+xml;base64,${Buffer.from(FOX_SVG, 'utf8').toString('base64')}`

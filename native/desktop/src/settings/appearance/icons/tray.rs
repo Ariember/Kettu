@@ -351,7 +351,8 @@ struct Preview<'a> {
 fn app_edge(app: AppIcon, dark: bool) -> Option<&'static str> {
     use AppIcon::*;
     match app {
-        Ink | InkSheets | OrigamiInk | OrigamiNight | OrigamiIndigo | CurledNight | CurledSnow
+        Kettu | Ink | InkSheets | OrigamiInk | OrigamiNight | OrigamiIndigo | CurledNight
+        | CurledSnow
             if dark =>
         {
             Some("tray-edge-light")
@@ -717,6 +718,7 @@ mod tests {
     #[test]
     fn matching_tray_background_gets_a_contrasting_edge() {
         for dark_tile in [
+            AppIcon::Kettu,
             AppIcon::CurledNight,
             AppIcon::CurledSnow,
             AppIcon::OrigamiInk,

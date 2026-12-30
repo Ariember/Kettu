@@ -51,7 +51,7 @@ macro_rules! app_icons {
             }
 
             pub(crate) fn image(self) -> gpui::ImageSource {
-                // The curled SVGs embed WebP bitmaps. Let GPUI decode the packaged PNG
+                // The sculpted ram variants use raster shading. Let GPUI decode the packaged PNG
                 // asynchronously and keep the existing 2x cache for true vectors.
                 match self {
                     $(Self::$variant => {
@@ -353,10 +353,10 @@ mod tests {
         assert_eq!(AppIcon::ALL[6], AppIcon::OrigamiKettu);
         assert_eq!(AppIcon::ALL[14], AppIcon::OrigamiRose);
         for (app, english, chinese) in [
-            (AppIcon::CurledWarm, "Curled Warm", "卷尾暖橙"),
-            (AppIcon::CurledNight, "Curled Night", "卷尾夜橙"),
-            (AppIcon::CurledSnow, "Curled Snow", "卷尾白狐"),
-            (AppIcon::CurledInk, "Curled Ink", "卷尾墨狐"),
+            (AppIcon::CurledWarm, "Sculpted Warm", "卷角暖橙"),
+            (AppIcon::CurledNight, "Sculpted Night", "卷角夜橙"),
+            (AppIcon::CurledSnow, "Sculpted Snow", "卷角白羊"),
+            (AppIcon::CurledInk, "Sculpted Ink", "卷角墨羊"),
         ] {
             assert_eq!(app.label(en), english);
             assert_eq!(app.label(zh), chinese);

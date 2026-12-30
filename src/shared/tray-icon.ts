@@ -4,7 +4,7 @@ import type { AppIcon } from './settings'
 export const TRAY_ICON_STYLES = ['auto', 'brand', 'app-icon', 'white', 'black', 'color'] as const
 export type TrayIconStyle = (typeof TRAY_ICON_STYLES)[number]
 
-/** Default custom tint color (Kettu fox orange). */
+/** Default custom tint color (Oinas brand vermilion). */
 export const DEFAULT_TRAY_ICON_COLOR = '#FA5615'
 
 /** Curated custom tint presets shown in Settings > Appearance. */
@@ -19,90 +19,55 @@ export const TRAY_ICON_SWATCHES = [
 
 export type TrayIconSwatchId = (typeof TRAY_ICON_SWATCHES)[number]['id']
 
-/** Flat-layered leaping origami fox glyph paths on the 0..100 tile geometry. */
-export const TRAY_FOX_PATHS = {
-  tailBack: 'M 26.2 49.0 L 37.5 56.8 L 30.6 55.5 Z',
-  tailOrangeLeft: 'M 11.4 50.6 C 14.4 56.2 19.0 61.6 24.4 63.7 L 18.7 53.0 Z',
-  tailOrangeRight:
-    'M 18.7 53.0 L 24.4 63.7 C 25.5 64.2 27.6 64.0 34.4 62.6 L 37.5 56.8 L 30.6 55.5 Z',
-  tailWhiteLeft:
-    'M 11.4 50.6 C 12.6 45.2 14.8 40.6 18.2 38.6 C 22.0 36.5 26.6 36.4 30.5 36.6 C 25.1 38.4 20.9 42.8 17.7 52.8 Z',
-  tailWhiteRight:
-    'M 17.7 52.8 C 20.9 42.8 25.1 38.4 30.5 36.6 C 25.5 40.4 24.3 45.0 26.4 49.2 L 30.6 55.5 Z',
-  frontLegTop:
-    'M 69.5 48.2 L 78.0 42.6 L 83.2 45.0 L 88.6 47.1 L 83.0 46.2 L 78.4 46.8 L 73.2 50.6 Z',
-  earFarOrange: 'M 68.9 14.5 L 65.5 23.8 L 67.8 25.6 L 69.8 24.6 Z',
-  earFarWhite: 'M 68.9 14.5 L 74.2 25.4 L 69.8 24.6 Z',
-  hindTip: 'M 24.6 80.5 L 28.0 72.1 L 34.1 70.4 Z',
-  hindKnee: 'M 28.0 72.1 L 29.8 68.5 L 38.0 62.6 L 36.7 68.8 L 34.1 70.4 Z',
-  hindThighBack: 'M 32.6 66.4 L 40.0 51.6 L 41.2 50.0 L 38.0 62.6 Z',
-  frontLegBotArm: 'M 62.3 56.6 L 68.0 49.3 L 74.4 50.3 L 78.4 53.6 L 74.6 53.9 Z',
-  frontLegBotPaw: 'M 74.4 50.3 L 80.7 52.3 Q 82.4 55.0 83.1 57.9 L 78.2 53.6 Z',
-  torsoMain: 'M 50.7 55.0 L 59.6 42.1 L 63.6 37.6 L 67.8 36.8 L 68.0 49.3 Z',
-  bellyLit: 'M 45.5 62.3 L 50.7 55.0 L 68.0 49.3 L 60.6 58.2 Z',
-  haunchMain: 'M 41.2 50.0 L 59.6 42.1 L 45.5 62.3 L 36.7 68.8 Z',
-  chestWhite: 'M 66.4 37.2 L 74.4 35.2 L 70.0 51.5 L 69.6 51.8 L 64.4 44.2 Z',
-  earNearOrange: 'M 57.5 17.4 L 57.1 30.8 L 60.0 36.6 L 67.8 25.5 Z',
-  earNearWhite: 'M 58.5 18.7 L 66.9 26.0 L 61.8 32.9 Z',
-  headCrown: 'M 62.5 32.1 Q 67.2 25.0 70.2 24.4 L 77.8 26.8 L 83.5 26.5 L 72.6 29.7 Z',
-  headCheekOrange: 'M 58.8 39.2 L 62.5 32.1 L 72.6 29.7 L 61.2 38.4 Z',
-  cheekWhite: 'M 61.2 38.4 L 72.6 29.7 L 82.1 27.6 L 82.0 29.2 L 73.7 35.7 Z',
+/** Flat-layered symmetrical Oinas ram emblem paths on the 0..100 tile geometry. */
+export const TRAY_RAM_PATHS = {
+  base: 'M 50.0 38.6 C 48.2 38.6 46.8 34.4 43.8 29.8 C 39.6 24.4 34.4 22.0 28.0 22.0 C 14.6 22.0 7.2 32.8 7.2 46.0 C 7.2 58.2 14.2 65.4 23.0 65.4 C 27.6 65.4 30.8 62.6 31.6 58.8 C 29.6 60.0 27.8 60.5 26.4 60.4 C 19.8 60.0 15.6 55.2 15.6 48.6 C 15.6 41.8 20.6 37.6 26.6 37.6 C 32.2 37.6 36.2 41.8 37.2 49.0 L 36.4 52.2 L 47.4 78.8 C 48.2 81.0 49.0 81.8 50.0 81.8 C 51.0 81.8 51.8 81.0 52.6 78.8 L 63.6 52.2 L 62.8 49.0 C 63.8 41.8 67.8 37.6 73.4 37.6 C 79.4 37.6 84.4 41.8 84.4 48.6 C 84.4 55.2 80.2 60.0 73.6 60.4 C 72.2 60.5 70.4 60.0 68.4 58.8 C 69.2 62.6 72.4 65.4 77.0 65.4 C 85.8 65.4 92.8 58.2 92.8 46.0 C 92.8 32.8 85.4 22.0 72.0 22.0 C 65.6 22.0 60.4 24.4 56.2 29.8 C 53.2 34.4 51.8 38.6 50.0 38.6 Z',
+  hornBevelL:
+    'M 11.4 54.0 C 10.2 41.8 18.0 32.3 29.8 32.3 L 33.8 41.6 C 31.6 38.8 29.2 37.6 26.6 37.6 C 20.6 37.6 15.6 41.8 15.6 48.6 C 15.6 52.0 16.8 54.8 18.6 57.0 C 14.4 56.6 11.8 55.4 11.4 54.0 Z',
+  hornBevelR:
+    'M 88.6 54.0 C 89.8 41.8 82.0 32.3 70.2 32.3 L 66.2 41.6 C 68.4 38.8 70.8 37.6 73.4 37.6 C 79.4 37.6 84.4 41.8 84.4 48.6 C 84.4 52.0 83.2 54.8 81.4 57.0 C 85.6 56.6 88.2 55.4 88.6 54.0 Z',
+  templeFoldL: 'M 29.8 32.3 L 42.4 45.2 L 37.2 49.0 C 36.6 45.8 35.4 43.4 33.8 41.6 Z',
+  templeFoldR: 'M 70.2 32.3 L 57.6 45.2 L 62.8 49.0 C 63.4 45.8 64.6 43.4 66.2 41.6 Z',
+  headShield:
+    'M 50.0 38.6 L 42.4 45.2 L 37.2 49.0 L 42.8 55.6 L 48.4 80.2 C 49.0 81.4 49.5 81.8 50.0 81.8 C 50.5 81.8 51.0 81.4 51.6 80.2 L 57.2 55.6 L 62.8 49.0 L 57.6 45.2 Z',
+  cheekBevelL: 'M 37.2 49.0 L 42.8 55.6 L 48.4 80.2 L 47.4 78.8 L 36.4 52.2 Z',
+  cheekBevelR: 'M 62.8 49.0 L 57.2 55.6 L 51.6 80.2 L 52.6 78.8 L 63.6 52.2 Z',
+  hornTipL:
+    'M 25.4 53.6 C 27.0 55.8 27.2 58.2 26.4 60.4 C 28.0 60.5 29.8 60.0 31.6 58.8 C 30.8 56.2 28.4 54.4 25.4 53.6 Z',
+  hornTipR:
+    'M 74.6 53.6 C 73.0 55.8 72.8 58.2 73.6 60.4 C 72.0 60.5 70.2 60.0 68.4 58.8 C 69.2 56.2 71.6 54.4 74.6 53.6 Z',
 } as const
 
-/** Luminance mask levels for the monochrome/tinted layered tray fox. */
+/** Luminance mask levels for the monochrome/tinted layered tray ram. */
 export const TRAY_MONO_LAYERS: ReadonlyArray<readonly [string, string]> = [
-  [TRAY_FOX_PATHS.tailBack, 'rgb(214,214,214)'],
-  [TRAY_FOX_PATHS.tailOrangeLeft, 'rgb(219,219,219)'],
-  [TRAY_FOX_PATHS.tailOrangeRight, 'rgb(255,255,255)'],
-  [TRAY_FOX_PATHS.tailWhiteLeft, 'rgb(158,158,158)'],
-  [TRAY_FOX_PATHS.tailWhiteRight, 'rgb(138,138,138)'],
-  [TRAY_FOX_PATHS.frontLegTop, 'rgb(235,235,235)'],
-  [TRAY_FOX_PATHS.earFarOrange, 'rgb(240,240,240)'],
-  [TRAY_FOX_PATHS.earFarWhite, 'rgb(148,148,148)'],
-  [TRAY_FOX_PATHS.hindTip, 'rgb(255,255,255)'],
-  [TRAY_FOX_PATHS.hindKnee, 'rgb(230,230,230)'],
-  [TRAY_FOX_PATHS.hindThighBack, 'rgb(235,235,235)'],
-  [TRAY_FOX_PATHS.frontLegBotArm, 'rgb(245,245,245)'],
-  [TRAY_FOX_PATHS.frontLegBotPaw, 'rgb(235,235,235)'],
-  [TRAY_FOX_PATHS.torsoMain, 'rgb(255,255,255)'],
-  [TRAY_FOX_PATHS.bellyLit, 'rgb(214,214,214)'],
-  [TRAY_FOX_PATHS.haunchMain, 'rgb(245,245,245)'],
-  [TRAY_FOX_PATHS.chestWhite, 'rgb(168,168,168)'],
-  [TRAY_FOX_PATHS.earNearOrange, 'rgb(255,255,255)'],
-  [TRAY_FOX_PATHS.earNearWhite, 'rgb(158,158,158)'],
-  [TRAY_FOX_PATHS.headCrown, 'rgb(255,255,255)'],
-  [TRAY_FOX_PATHS.headCheekOrange, 'rgb(240,240,240)'],
-  [TRAY_FOX_PATHS.cheekWhite, 'rgb(173,173,173)'],
+  [TRAY_RAM_PATHS.base, 'rgb(255,255,255)'],
+  [TRAY_RAM_PATHS.hornBevelL, 'rgb(204,204,204)'],
+  [TRAY_RAM_PATHS.hornBevelR, 'rgb(204,204,204)'],
+  [TRAY_RAM_PATHS.templeFoldL, 'rgb(168,168,168)'],
+  [TRAY_RAM_PATHS.templeFoldR, 'rgb(168,168,168)'],
+  [TRAY_RAM_PATHS.cheekBevelL, 'rgb(194,194,194)'],
+  [TRAY_RAM_PATHS.cheekBevelR, 'rgb(194,194,194)'],
+  [TRAY_RAM_PATHS.hornTipL, 'rgb(232,232,232)'],
+  [TRAY_RAM_PATHS.hornTipR, 'rgb(232,232,232)'],
 ]
 
-/** High-contrast flat multi-tone brand orange fox layers tuned for 16-48 px tray/menu bar clarity. */
+/** High-contrast flat multi-tone brand ram layers tuned for 16-48 px tray/menu bar clarity. */
 export const TRAY_BRAND_LAYERS: ReadonlyArray<readonly [string, string]> = [
-  [TRAY_FOX_PATHS.tailBack, '#FF8638'],
-  [TRAY_FOX_PATHS.tailOrangeLeft, '#FF984B'],
-  [TRAY_FOX_PATHS.tailOrangeRight, '#FA5615'],
-  [TRAY_FOX_PATHS.tailWhiteLeft, '#FFF4EB'],
-  [TRAY_FOX_PATHS.tailWhiteRight, '#FFE2CE'],
-  [TRAY_FOX_PATHS.frontLegTop, '#E8470A'],
-  [TRAY_FOX_PATHS.earFarOrange, '#F55B15'],
-  [TRAY_FOX_PATHS.earFarWhite, '#FFE7D6'],
-  [TRAY_FOX_PATHS.hindTip, '#EB4A0C'],
-  [TRAY_FOX_PATHS.hindKnee, '#FF7D2E'],
-  [TRAY_FOX_PATHS.hindThighBack, '#E8480A'],
-  [TRAY_FOX_PATHS.frontLegBotArm, '#FA5815'],
-  [TRAY_FOX_PATHS.frontLegBotPaw, '#FF7C2E'],
-  [TRAY_FOX_PATHS.torsoMain, '#F24D0D'],
-  [TRAY_FOX_PATHS.bellyLit, '#FF9A4D'],
-  [TRAY_FOX_PATHS.haunchMain, '#FF7424'],
-  [TRAY_FOX_PATHS.chestWhite, '#FFF4EB'],
-  [TRAY_FOX_PATHS.earNearOrange, '#FA5615'],
-  [TRAY_FOX_PATHS.earNearWhite, '#FFF3E8'],
-  [TRAY_FOX_PATHS.headCrown, '#FF7828'],
-  [TRAY_FOX_PATHS.headCheekOrange, '#EC490C'],
-  [TRAY_FOX_PATHS.cheekWhite, '#FFF3E9'],
+  [TRAY_RAM_PATHS.base, '#FA5615'],
+  [TRAY_RAM_PATHS.hornBevelL, '#E04106'],
+  [TRAY_RAM_PATHS.hornBevelR, '#E04106'],
+  [TRAY_RAM_PATHS.templeFoldL, '#BC2E02'],
+  [TRAY_RAM_PATHS.templeFoldR, '#BC2E02'],
+  [TRAY_RAM_PATHS.headShield, '#FFF5EE'],
+  [TRAY_RAM_PATHS.cheekBevelL, '#FF7C2E'],
+  [TRAY_RAM_PATHS.cheekBevelR, '#FF7C2E'],
+  [TRAY_RAM_PATHS.hornTipL, '#FFA64D'],
+  [TRAY_RAM_PATHS.hornTipR, '#FFA64D'],
 ]
 
 /** App icon tile luminance hints used to add a subtle 0.5 px adaptive outline on matching bars. */
 export const DARK_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
+  'kettu',
   'ink',
   'ink-sheets',
   'origami-ink',
@@ -113,7 +78,6 @@ export const DARK_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
 ])
 
 export const LIGHT_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
-  'kettu',
   'paper',
   'paper-sheets',
   'origami-warm',

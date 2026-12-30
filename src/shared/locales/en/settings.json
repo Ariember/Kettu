@@ -547,11 +547,11 @@
       "legacyDockPinTitle": "Re-pin Oinas to the Dock to keep this icon after quitting",
       "legacyDockPinHint": "Old Dock pins don’t pick up custom icons. Right-click Oinas in the Dock, uncheck Options › Keep in Dock, then pin again.",
       "recheckDockPin": "Re-check",
-      "keywords": "app icon dock taskbar window logo oinas kettu ink paper orange flat sheets origami warm night sage indigo rose curled fox tail snow",
+      "keywords": "app icon dock taskbar window logo oinas aries ram kettu ink paper orange flat sheets origami warm night sage indigo rose sculpted curled horn snow",
       "groups": {
         "classic": "Classic",
         "origami": "Origami",
-        "curled": "Curled Fox"
+        "curled": "Sculpted Ram"
       },
       "options": {
         "kettu": "Oinas",
@@ -560,7 +560,7 @@
         "orange-flat": "Orange Flat",
         "ink-sheets": "Ink Sheets",
         "paper-sheets": "Paper Sheets",
-        "origami-kettu": "Origami Kettu",
+        "origami-kettu": "Origami Oinas",
         "origami-warm": "Origami Warm",
         "origami-orange": "Origami Orange",
         "origami-ink": "Origami Ink",
@@ -569,22 +569,22 @@
         "origami-sage": "Origami Sage",
         "origami-indigo": "Origami Indigo",
         "origami-rose": "Origami Rose",
-        "curled-warm": "Curled Warm",
-        "curled-night": "Curled Night",
-        "curled-snow": "Curled Snow",
-        "curled-ink": "Curled Ink"
+        "curled-warm": "Sculpted Warm",
+        "curled-night": "Sculpted Night",
+        "curled-snow": "Sculpted Snow",
+        "curled-ink": "Sculpted Ink"
       }
     },
     "trayIcon": {
       "nameMac": "Menu bar icon",
       "nameWindows": "Notification area icon",
       "nameLinux": "System tray icon",
-      "descriptionMac": "Shown in the macOS menu bar. Follows the wallpaper by default, or switch to the colored fox or a custom color.",
+      "descriptionMac": "Shown in the macOS menu bar. Follows the wallpaper by default, or switch to the colored ram or a custom color.",
       "descriptionWindows": "Shown in the Windows notification area. Switch styles or tint colors to keep it clear on any taskbar.",
       "descriptionLinux": "Shown in the Linux system tray. Switch styles or tint colors for your desktop panel.",
       "colorName": "Tray icon color",
       "colorDescription": "Custom hex color used when the tray or menu bar icon style is set to Custom color.",
-      "keywords": "menu bar tray notification area icon color tint monochrome white black orange fox follow app icon",
+      "keywords": "menu bar tray notification area icon color tint monochrome white black orange ram oinas follow app icon",
       "colorKeywords": "menu bar tray icon color hex custom tint",
       "previewGroup": "Preview background",
       "defaultBadge": "Default",
@@ -593,7 +593,7 @@
         "default": "Platform default",
         "auto": "Automatic",
         "autoMac": "Auto (template)",
-        "brand": "Colored fox",
+        "brand": "Colored ram",
         "app-icon": "Follow app icon",
         "white": "White",
         "black": "Black",

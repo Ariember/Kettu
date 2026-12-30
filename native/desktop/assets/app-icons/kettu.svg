@@ -1,116 +1,55 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-<defs><clipPath id="kettuBadgeClip"><path d="M 357.5 139.75 L 889.5 139.75 C 1011.5 139.75 1110.5 238.75 1110.5 360.75 L 1110.5 892.75 C 1110.5 1014.75 1011.5 1113.75 889.5 1113.75 L 357.5 1113.75 C 235.5 1113.75 136.5 1014.75 136.5 892.75 L 136.5 360.75 C 136.5 238.75 235.5 139.75 357.5 139.75 Z"/></clipPath>
-  <linearGradient id="bgGrad" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FEF4E9"/><stop offset=".55" stop-color="#FDEEE0"/><stop offset="1" stop-color="#FEEBDD"/>
+<defs><clipPath id="oinasBadgeClip"><path d="M 357.5 139.75 L 889.5 139.75 C 1011.5 139.75 1110.5 238.75 1110.5 360.75 L 1110.5 892.75 C 1110.5 1014.75 1011.5 1113.75 889.5 1113.75 L 357.5 1113.75 C 235.5 1113.75 136.5 1014.75 136.5 892.75 L 136.5 360.75 C 136.5 238.75 235.5 139.75 357.5 139.75 Z"/></clipPath>
+  <linearGradient id="bgObsidian" x1="50" y1="0" x2="50" y2="100" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#272526"/><stop offset=".48" stop-color="#1A1818"/><stop offset="1" stop-color="#121011"/>
   </linearGradient>
-  <radialGradient id="bgGlow" cx="47" cy="48" r="36" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFDF5" stop-opacity=".88"/><stop offset=".55" stop-color="#FEF2DF" stop-opacity=".38"/><stop offset="1" stop-color="#FEEBDD" stop-opacity="0"/>
+  <radialGradient id="bgAura" cx="50" cy="36" r="54" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#353130" stop-opacity=".42"/><stop offset="1" stop-color="#121011" stop-opacity="0"/>
   </radialGradient>
-  <linearGradient id="edgeLight" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFFFF" stop-opacity=".72"/><stop offset=".45" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="1" stop-color="#F7C7A3" stop-opacity=".28"/>
-  </linearGradient>
-  <filter id="shadowBlur" x="-30%" y="-200%" width="160%" height="500%"><feGaussianBlur stdDeviation="2.1"/></filter>
 
-  <linearGradient id="gTailOrangeL" x1="12" y1="50" x2="24" y2="64" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFA754"/><stop offset="1" stop-color="#FA7A26"/>
+  <linearGradient id="gBase" x1="50" y1="22" x2="50" y2="82" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFFFFF"/><stop offset=".72" stop-color="#FBFBFD"/><stop offset="1" stop-color="#F2F4F7"/>
   </linearGradient>
-  <linearGradient id="gTailOrangeR" x1="20" y1="53" x2="36" y2="62" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FA5B08"/><stop offset="1" stop-color="#DF3801"/>
+  <linearGradient id="gBevelL" x1="30" y1="32.5" x2="12" y2="53" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#C8CDD6"/><stop offset=".48" stop-color="#DFE3E9"/><stop offset=".86" stop-color="#F4F5F8"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
   </linearGradient>
-  <linearGradient id="gTailWhiteL" x1="14" y1="38" x2="19" y2="52" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F7F1F0"/>
+  <linearGradient id="gBevelR" x1="70" y1="32.5" x2="88" y2="53" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#C8CDD6"/><stop offset=".48" stop-color="#DFE3E9"/><stop offset=".86" stop-color="#F4F5F8"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
   </linearGradient>
-  <linearGradient id="gTailWhiteR" x1="25" y1="38" x2="22" y2="54" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#DBC4BE"/><stop offset=".42" stop-color="#E9DFDD"/><stop offset="1" stop-color="#F5EEEC"/>
+  <linearGradient id="gTempleL" x1="30" y1="33" x2="42" y2="48" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#B9C0CA"/><stop offset="1" stop-color="#D2D7DF"/>
   </linearGradient>
-  <linearGradient id="gHindTip" x1="33" y1="70" x2="25" y2="80" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#DC3701"/><stop offset=".45" stop-color="#FA5504"/><stop offset="1" stop-color="#FF6D14"/>
+  <linearGradient id="gTempleR" x1="70" y1="33" x2="58" y2="48" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#B9C0CA"/><stop offset="1" stop-color="#D2D7DF"/>
   </linearGradient>
-  <linearGradient id="gHindKnee" x1="37" y1="63" x2="28" y2="72" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF8126"/><stop offset="1" stop-color="#FA5C06"/>
+  <linearGradient id="gCheekL" x1="37" y1="50" x2="48" y2="80" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#BFC5CF"/><stop offset=".52" stop-color="#D6DBE2"/><stop offset="1" stop-color="#E7EAEF"/>
   </linearGradient>
-  <linearGradient id="gHaunch" x1="56" y1="43" x2="38" y2="68" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FC6105"/><stop offset=".55" stop-color="#FD751B"/><stop offset="1" stop-color="#FE953D"/>
+  <linearGradient id="gCheekR" x1="63" y1="50" x2="52" y2="80" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#BFC5CF"/><stop offset=".52" stop-color="#D6DBE2"/><stop offset="1" stop-color="#E7EAEF"/>
   </linearGradient>
-  <linearGradient id="gBelly" x1="47" y1="61" x2="66" y2="50" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#F7802E"/><stop offset=".5" stop-color="#FDA04E"/><stop offset="1" stop-color="#FFB263"/>
+  <linearGradient id="gTipL" x1="25.5" y1="53.6" x2="31.5" y2="60.4" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FF6A1A"/><stop offset=".55" stop-color="#FA5615"/><stop offset="1" stop-color="#DE3D04"/>
   </linearGradient>
-  <linearGradient id="gTorso" x1="65" y1="38" x2="55" y2="53" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#EA4002"/><stop offset=".55" stop-color="#FA5904"/><stop offset="1" stop-color="#EB4602"/>
-  </linearGradient>
-  <linearGradient id="gFrontTop" x1="72" y1="49" x2="86" y2="44" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#E23B01"/><stop offset=".55" stop-color="#FA5C05"/><stop offset="1" stop-color="#E84502"/>
-  </linearGradient>
-  <linearGradient id="gFrontTopRim" x1="78" y1="42.5" x2="88.5" y2="47" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF8B2E"/><stop offset="1" stop-color="#FA640D"/>
-  </linearGradient>
-  <linearGradient id="gFrontBotArm" x1="64" y1="55" x2="76" y2="51" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#E64202"/><stop offset=".6" stop-color="#FC6409"/><stop offset="1" stop-color="#FF781C"/>
-  </linearGradient>
-  <linearGradient id="gFrontBotPaw" x1="75" y1="50" x2="83" y2="58" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF7F24"/><stop offset="1" stop-color="#F04802"/>
-  </linearGradient>
-  <linearGradient id="gEarFarO" x1="69" y1="15" x2="67" y2="25" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF7614"/><stop offset="1" stop-color="#E84201"/>
-  </linearGradient>
-  <linearGradient id="gEarNearO" x1="58" y1="18" x2="60" y2="35" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FA5203"/><stop offset=".6" stop-color="#FF6D14"/><stop offset="1" stop-color="#F24F03"/>
-  </linearGradient>
-  <linearGradient id="gEarNearW" x1="59" y1="19" x2="64" y2="31" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FFFFFF"/><stop offset=".6" stop-color="#F3EAE9"/><stop offset="1" stop-color="#E6D5D2"/>
-  </linearGradient>
-  <linearGradient id="gHeadCrown" x1="65" y1="28" x2="81" y2="27" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FA5B05"/><stop offset=".5" stop-color="#FF7214"/><stop offset="1" stop-color="#FE8022"/>
-  </linearGradient>
-  <linearGradient id="gHeadCheekO" x1="71" y1="30" x2="59" y2="39" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#DC3A01"/><stop offset=".55" stop-color="#FA5905"/><stop offset="1" stop-color="#FF7018"/>
-  </linearGradient>
-  <linearGradient id="gCheekWhite" x1="81" y1="28" x2="63" y2="38" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#F5ECEB"/><stop offset=".5" stop-color="#EFE5E4"/><stop offset="1" stop-color="#FFFFFF"/>
-  </linearGradient>
-  <linearGradient id="gChestWhite" x1="71" y1="35.5" x2="68" y2="51.5" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#C8AAA4"/><stop offset=".22" stop-color="#EAE0DF"/><stop offset=".62" stop-color="#F6F1F0"/><stop offset="1" stop-color="#FFFFFF"/>
-  </linearGradient>
-  <linearGradient id="gChestSide" x1="74.5" y1="35" x2="70.5" y2="51" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#D2BAB4"/><stop offset="1" stop-color="#ECE0DD"/>
+  <linearGradient id="gTipR" x1="74.5" y1="53.6" x2="68.5" y2="60.4" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FF6A1A"/><stop offset=".55" stop-color="#FA5615"/><stop offset="1" stop-color="#DE3D04"/>
   </linearGradient>
 </defs>
 <g transform="translate(32 32) scale(0.985626) translate(-136.5 -139.75)">
-<g clip-path="url(#kettuBadgeClip)">
+<g clip-path="url(#oinasBadgeClip)">
 <g transform="translate(136.5 139.75) scale(9.74)">
-<rect width="100" height="100" fill="url(#bgGrad)"/>
-<rect width="100" height="100" fill="url(#bgGlow)"/>
-<ellipse cx="48.5" cy="84.0" rx="22.5" ry="1.8" fill="#F07B3C" opacity="0.28" filter="url(#shadowBlur)"/>
-<g id="fox">
-  <path id="tail-back" d="M 26.2 49.0 L 37.5 56.8 L 30.6 55.5 Z" fill="#FC6E08"/>
-  <path id="tail-orange-left" d="M 11.4 50.6 C 14.4 56.2 19.0 61.6 24.4 63.7 L 18.7 53.0 Z" fill="url(#gTailOrangeL)"/>
-  <path id="tail-orange-right" d="M 18.7 53.0 L 24.4 63.7 C 25.5 64.2 27.6 64.0 34.4 62.6 L 37.5 56.8 L 30.6 55.5 Z" fill="url(#gTailOrangeR)"/>
-  <path id="tail-white-left" d="M 11.4 50.6 C 12.6 45.2 14.8 40.6 18.2 38.6 C 22.0 36.5 26.6 36.4 30.5 36.6 C 25.1 38.4 20.9 42.8 17.7 52.8 Z" fill="url(#gTailWhiteL)"/>
-  <path id="tail-white-right" d="M 17.7 52.8 C 20.9 42.8 25.1 38.4 30.5 36.6 C 25.5 40.4 24.3 45.0 26.4 49.2 L 30.6 55.5 Z" fill="url(#gTailWhiteR)"/>
-  <path id="front-leg-top" d="M 69.5 48.2 L 78.0 42.6 L 83.2 45.0 L 88.6 47.1 L 83.0 46.2 L 78.4 46.8 L 73.2 50.6 Z" fill="url(#gFrontTop)"/>
-  <path id="front-leg-top-rim" d="M 78.0 42.6 Q 84.8 43.3 88.6 47.1 L 83.2 45.1 Z" fill="url(#gFrontTopRim)"/>
-  <path id="ear-far-orange" d="M 68.9 14.5 L 65.5 23.8 L 67.8 25.6 L 69.8 24.6 Z" fill="url(#gEarFarO)"/>
-  <path id="ear-far-white" d="M 68.9 14.5 L 74.2 25.4 L 69.8 24.6 Z" fill="#F2E9E8"/>
-  <path id="hind-shadow" d="M 33.8 70.6 L 43.8 68.0 L 50.6 61.0 L 45.4 60.8 L 36.4 68.2 Z" fill="#D53703"/>
-  <path id="hind-tip" d="M 24.6 80.5 L 28.0 72.1 L 34.1 70.4 Z" fill="url(#gHindTip)"/>
-  <path id="hind-knee" d="M 28.0 72.1 L 29.8 68.5 L 38.0 62.6 L 36.7 68.8 L 34.1 70.4 Z" fill="url(#gHindKnee)"/>
-  <path id="hind-thigh-back" d="M 32.6 66.4 L 40.0 51.6 L 41.2 50.0 L 38.0 62.6 Z" fill="#F55102"/>
-  <path id="front-leg-bot-under" d="M 74.0 53.7 L 78.4 53.3 L 83.1 57.9 L 78.5 55.2 Z" fill="#BD2A01"/>
-  <path id="front-leg-bot-arm" d="M 62.3 56.6 L 68.0 49.3 L 74.4 50.3 L 78.4 53.6 L 74.6 53.9 Z" fill="url(#gFrontBotArm)"/>
-  <path id="front-leg-bot-paw" d="M 74.4 50.3 L 80.7 52.3 Q 82.4 55.0 83.1 57.9 L 78.2 53.6 Z" fill="url(#gFrontBotPaw)"/>
-  <path id="torso-main" d="M 50.7 55.0 L 59.6 42.1 L 63.6 37.6 L 67.8 36.8 L 68.0 49.3 Z" fill="url(#gTorso)"/>
-  <path id="belly-lit" d="M 45.5 62.3 L 50.7 55.0 L 68.0 49.3 L 60.6 58.2 Z" fill="url(#gBelly)"/>
-  <path id="haunch-main" d="M 41.2 50.0 L 59.6 42.1 L 45.5 62.3 L 36.7 68.8 Z" fill="url(#gHaunch)"/>
-  <path id="chest-side" d="M 73.6 35.6 L 74.8 34.8 L 73.4 44.2 L 70.0 51.5 Z" fill="url(#gChestSide)"/>
-  <path id="chest-white" d="M 66.4 37.2 L 74.4 35.2 L 70.0 51.5 L 69.6 51.8 L 64.4 44.2 Z" fill="url(#gChestWhite)"/>
-  <path id="ear-near-orange" d="M 57.5 17.4 L 57.1 30.8 L 60.0 36.6 L 67.8 25.5 Z" fill="url(#gEarNearO)"/>
-  <path id="ear-near-white" d="M 58.5 18.7 L 66.9 26.0 L 61.8 32.9 Z" fill="url(#gEarNearW)"/>
-  <path id="head-crown" d="M 62.5 32.1 Q 67.2 25.0 70.2 24.4 L 77.8 26.8 L 83.5 26.5 L 72.6 29.7 Z" fill="url(#gHeadCrown)"/>
-  <path id="head-cheek-orange" d="M 58.8 39.2 L 62.5 32.1 L 72.6 29.7 L 61.2 38.4 Z" fill="url(#gHeadCheekO)"/>
-  <path id="nose-fold" d="M 72.6 29.7 L 83.5 26.5 L 82.1 29.2 L 82.0 27.6 Z" fill="#C42800"/>
-  <path id="jaw-shade" d="M 66.4 37.3 L 73.7 35.7 L 82.0 29.2 L 74.6 35.3 Z" fill="#D5BCB7"/>
-  <path id="cheek-white" d="M 61.2 38.4 L 72.6 29.7 L 82.1 27.6 L 82.0 29.2 L 73.7 35.7 Z" fill="url(#gCheekWhite)"/>
-  <path d="M 59.6 42.1 L 50.7 55.0" fill="none" stroke="#B82C00" stroke-width="0.45" opacity="0.28"/><path d="M 57.5 17.4 L 67.8 25.5 M 68.9 14.5 L 74.2 25.4 M 41.2 50.0 L 36.7 68.8 M 50.7 55.0 L 68.0 49.3" fill="none" stroke="#FFF6EC" stroke-width="0.24" opacity="0.58" stroke-linecap="round"/>
+<rect width="100" height="100" fill="url(#bgObsidian)"/>
+<rect width="100" height="100" fill="url(#bgAura)"/>
+<g id="ram">
+  <path id="ram-base" d="M 50.0 38.6 C 48.2 38.6 46.8 34.4 43.8 29.8 C 39.6 24.4 34.4 22.0 28.0 22.0 C 14.6 22.0 7.2 32.8 7.2 46.0 C 7.2 58.2 14.2 65.4 23.0 65.4 C 27.6 65.4 30.8 62.6 31.6 58.8 C 29.6 60.0 27.8 60.5 26.4 60.4 C 19.8 60.0 15.6 55.2 15.6 48.6 C 15.6 41.8 20.6 37.6 26.6 37.6 C 32.2 37.6 36.2 41.8 37.2 49.0 L 36.4 52.2 L 47.4 78.8 C 48.2 81.0 49.0 81.8 50.0 81.8 C 51.0 81.8 51.8 81.0 52.6 78.8 L 63.6 52.2 L 62.8 49.0 C 63.8 41.8 67.8 37.6 73.4 37.6 C 79.4 37.6 84.4 41.8 84.4 48.6 C 84.4 55.2 80.2 60.0 73.6 60.4 C 72.2 60.5 70.4 60.0 68.4 58.8 C 69.2 62.6 72.4 65.4 77.0 65.4 C 85.8 65.4 92.8 58.2 92.8 46.0 C 92.8 32.8 85.4 22.0 72.0 22.0 C 65.6 22.0 60.4 24.4 56.2 29.8 C 53.2 34.4 51.8 38.6 50.0 38.6 Z" fill="url(#gBase)"/>
+  <path id="horn-bevel-l" d="M 11.4 54.0 C 10.2 41.8 18.0 32.3 29.8 32.3 L 33.8 41.6 C 31.6 38.8 29.2 37.6 26.6 37.6 C 20.6 37.6 15.6 41.8 15.6 48.6 C 15.6 52.0 16.8 54.8 18.6 57.0 C 14.4 56.6 11.8 55.4 11.4 54.0 Z" fill="url(#gBevelL)"/>
+  <path id="horn-bevel-r" d="M 88.6 54.0 C 89.8 41.8 82 32.3 70.2 32.3 L 66.2 41.6 C 68.4 38.8 70.8 37.6 73.4 37.6 C 79.4 37.6 84.4 41.8 84.4 48.6 C 84.4 52.0 83.2 54.8 81.4 57.0 C 85.6 56.6 88.2 55.4 88.6 54.0 Z" fill="url(#gBevelR)"/>
+  <path id="temple-fold-l" d="M 29.8 32.3 L 42.4 45.2 L 37.2 49.0 C 36.6 45.8 35.4 43.4 33.8 41.6 Z" fill="url(#gTempleL)"/>
+  <path id="temple-fold-r" d="M 70.2 32.3 L 57.6 45.2 L 62.8 49.0 C 63.4 45.8 64.6 43.4 66.2 41.6 Z" fill="url(#gTempleR)"/>
+  <path id="cheek-bevel-l" d="M 37.2 49.0 L 42.8 55.6 L 48.4 80.2 L 47.4 78.8 L 36.4 52.2 Z" fill="url(#gCheekL)"/>
+  <path id="cheek-bevel-r" d="M 62.8 49.0 L 57.2 55.6 L 51.6 80.2 L 52.6 78.8 L 63.6 52.2 Z" fill="url(#gCheekR)"/>
+  <path id="horn-tip-l" d="M 25.4 53.6 C 27.0 55.8 27.2 58.2 26.4 60.4 C 28.0 60.5 29.8 60.0 31.6 58.8 C 30.8 56.2 28.4 54.4 25.4 53.6 Z" fill="url(#gTipL)"/>
+  <path id="horn-tip-r" d="M 74.6 53.6 C 73 55.8 72.8 58.2 73.6 60.4 C 72 60.5 70.2 60.0 68.4 58.8 C 69.2 56.2 71.6 54.4 74.6 53.6 Z" fill="url(#gTipR)"/>
 </g>
 </g>
 </g>
