@@ -571,7 +571,26 @@ impl Workbench {
             self.ensure_inline_artifact_frame(viewer.mode, zoom, cx);
             let frame = &self.live_artifacts.frame;
             #[cfg(windows)]
-            if let Some(surface) = frame.inline_surface() {
+            let content = match &frame.status {
+                FrameStatus::Native { html, has_script } => {
+                    let generation = frame.generation;
+                    Some(crate::static_html::artifact(
+                        generation,
+                        html.clone(),
+                        *has_script,
+                        zoom,
+                        t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.use_artifact_browser(generation, cx)
+                        }),
+                    ))
+                }
+                _ => frame
+                    .inline_surface()
+                    .map(|surface| surface.element(t).into_any_element()),
+            };
+            #[cfg(windows)]
+            if let Some(content) = content {
                 pane = pane
                     .when(_frame_w < width, |b| b.bg(t.c("bg-subtle")))
                     .child(
@@ -580,7 +599,9 @@ impl Workbench {
                             .mx_auto()
                             .flex_1()
                             .min_h_0()
-                            .child(surface.element(t)),
+                            .flex()
+                            .flex_col()
+                            .child(content),
                     );
                 if is_web || is_canvas {
                     pane = pane.child(self.artifact_viewer_dock(width, is_web, cx));

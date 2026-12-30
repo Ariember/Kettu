@@ -232,6 +232,11 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: cargo test --locked --bin kettu-desktop -- hidden_webview2_ webview2_large_3mb_page_roundtrip builtin_browser_webview2_ --ignored --test-threads=1
+      - name: Check trusted HTML interactions with QuickJS
+        working-directory: native/desktop
+        run: |
+          node preview/prepare-html.mjs test
+          cargo test --locked --features visual-tests --bin kettu-desktop -- static_html_ trusted_html_ --include-ignored --test-threads=1
 
   bridge:
     name: Protocol bridge

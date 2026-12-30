@@ -707,6 +707,7 @@ async function verifyService(ArtifactsService, wire, webHtml, fixture) {
   const pricingHtml = '<!doctype html><html><body><h1>Pricing Page</h1></body></html>'
 
   let commentReads = 0
+  let singlePage
   const service = new ArtifactsService({
     port: {
       request: async (method, params) => {
@@ -761,6 +762,7 @@ async function verifyService(ArtifactsService, wire, webHtml, fixture) {
               ],
             }
           }
+          if (singlePage) return singlePage
           return {
             id: WEB_ID,
             version: 2,
@@ -877,6 +879,7 @@ async function verifyService(ArtifactsService, wire, webHtml, fixture) {
         theme: 'light',
         locale: 'zh',
         inline: true,
+        preferStatic: true,
       }),
     )
     await service.close()
@@ -912,6 +915,7 @@ async function verifyService(ArtifactsService, wire, webHtml, fixture) {
     action: 'openFrame',
     id: WEB_ID,
     inline: true,
+    preferStatic: true,
     theme: 'light',
     locale: 'en',
   })
@@ -1022,6 +1026,157 @@ async function verifyService(ArtifactsService, wire, webHtml, fixture) {
   assert.equal(canvasCapture.width, 1280)
   assert.equal(canvasCapture.height, 800)
   assert.ok(canvasCapture.document.includes('Pricing Page'))
+
+  // An embedded, self-contained report needs neither the browser shell nor a bridge token.
+  const report = [
+    '<!doctype html><meta charset="utf-8"><style>h1 { color: #2563eb }</style>',
+    '<h1>数据</h1><table><tr><td>token=report-canary</td></tr></table>',
+    '<svg viewBox="0 0 1 1"><rect width="1" height="1"/></svg>',
+    '<img alt="dot" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">',
+  ].join('\n')
+  const openPage = (html, overrides = {}, content = {}) => {
+    singlePage = {
+      version: 2,
+      html,
+      files: [{ path: 'index.html', size: encoder.encode(html).length, type: 'text/html' }],
+      ...content,
+    }
+    return service.handle(0, 11, {
+      action: 'openFrame',
+      id: WEB_ID,
+      theme: 'dark',
+      locale: 'zh',
+      inline: true,
+      preferStatic: true,
+      ...overrides,
+    })
+  }
+  const page = await openPage(report)
+  assert.deepEqual(wire(page), {
+    action: 'openFrame',
+    artifactId: WEB_ID,
+    version: 2,
+    path: 'index.html',
+    staticHtml: report,
+  })
+  for (const other of [
+    wire({ ...page }),
+    wire(page, { service: 'files' }),
+    wire(page, { token: 0 }),
+    wire({ nested: page }).nested,
+  ]) {
+    assert.ok(!other.staticHtml.includes('report-canary'))
+  }
+  page.document = page.staticHtml
+  assert.ok(!wire(page).document.includes('report-canary'))
+  page.staticHtml = 'token=changed-canary'
+  assert.equal(wire(page).staticHtml, 'token=<redacted>')
+  await assert.rejects(() => openPage(report, { preferStatic: 'yes' }), {
+    name: 'PreviewError',
+    code: 'invalid_request',
+  })
+  const interactive = [
+    '<style>button:hover {color:tomato}</style>',
+    '<label for="name">备注</label><input id="name" type="text">',
+    '<button id="inc">+</button><span id="count">0</span>',
+    '<script type="text/javascript">',
+    'const count = document.querySelector("#count");',
+    'document.getElementById("inc").addEventListener("click", () => {',
+    '  if (Number(count.textContent) < 5) count.textContent++;',
+    '  count.classList.toggle("changed");',
+    '});',
+    'document.querySelector("#name").addEventListener("input", e => {',
+    '  const label = document.createElement("span");',
+    '  label.textContent = e.target.value;',
+    '  document.body.appendChild(label);',
+    '});',
+    '</script>',
+    '<ScRiPt type="application/javascript">',
+    '/* fetch and window.chrome are just text here */',
+    'Promise.resolve("token=script-canary").then(text => {',
+    '  window.setTimeout(() => count.textContent = text, 100);',
+    '});',
+    '</ScRiPt>',
+  ].join('\n')
+  const candidate = await openPage(interactive)
+  assert.deepEqual(wire(candidate), {
+    action: 'openFrame',
+    artifactId: WEB_ID,
+    version: 2,
+    path: 'index.html',
+    staticHtml: interactive,
+    hasScript: true,
+  })
+  assert.ok(!wire({ ...candidate }).staticHtml.includes('script-canary'))
+  assert.ok(!wire(candidate, { service: 'files' }).staticHtml.includes('script-canary'))
+  await assert.rejects(() => openPage(report, { hasScript: true }), {
+    name: 'PreviewError',
+    code: 'unexpected_field',
+  })
+  for (const extra of [
+    '<script src="chart.js"></script>',
+    '<script type="module">document.body.hidden = true</script>',
+    '<script>fetch("data.json")</script>',
+    '<script>window.chrome.webview.postMessage({})</script>',
+    '<script>document.addEventListener("DOMContentLoaded", init)</script>',
+    '<script>count.addEventListener("click", handle, {capture: true})</script>',
+    '<script>document.createElement("canvas")</script>',
+    '<script>count.innerHTML = "done"</script>',
+    '<script>count.onclick = run</script>',
+    '<script>localStorage.getItem("shown")</script>',
+    '<script>document.body.hidden = true',
+    '<input type="file">',
+    '<select multiple></select>',
+    '<button onclick="run()">Run</button>',
+    '<iframe srcdoc="hello"></iframe>',
+    '<svg><script>run()</script></svg>',
+    '<style>.dot { animation: pulse 1s }</style>',
+  ]) {
+    const fallback = await openPage(interactive + extra)
+    assert.match(fallback.bridgeToken, /^[0-9a-f]{64}$/, extra)
+    assert.ok(!('staticHtml' in fallback))
+  }
+  const browserOnly = [
+    '<ScRiPt>document.title="Ready"</ScRiPt>',
+    '<script type="application/json" data-kettu-params>{}</script>',
+    '<div onClick="run()">Run</div>',
+    '<div contenteditable>Draft</div>',
+    '<a href="#target">Jump</a>',
+    '<form><button>Send</button></form>',
+    '<meta http-equiv="refresh" content="2">',
+    '<canvas></canvas>',
+    '<iframe srcdoc="hello"></iframe>',
+    '<svg><use href="#icon"/></svg>',
+    '<img src="asset.png">',
+    '<img srcset="a.png 1x">',
+    '<link rel="stylesheet" href="theme.css">',
+    '<style>@import "theme.css";</style>',
+    '<div style="background: url(asset.png)"></div>',
+    '<div style="background: u&#114;l(asset.png)"></div>',
+    '<style>div { background: u\\72l(asset.png) }</style>',
+    '<style>.menu:hover {display:block}</style>',
+    '<p>' + '宽'.repeat(180_000) + '</p>',
+  ]
+  for (const extra of browserOnly) {
+    const framed = await openPage(report + extra)
+    assert.match(framed.bridgeToken, /^[0-9a-f]{64}$/)
+    assert.ok(framed.document.includes('sandbox="allow-scripts"'))
+  }
+  for (const fallback of [
+    await openPage(interactive, { preferStatic: false }),
+    await openPage(interactive, { inline: false }),
+    await openPage(interactive, {}, { strict: true }),
+    await openPage(interactive, {}, { files: [{ path: 'index.html' }, { path: 'app.js' }] }),
+    await openPage(report, { inline: false }),
+    await openPage(report, { preferStatic: false }),
+    await openPage(report, { preferStatic: undefined }),
+    await openPage(report, { legacyPage: { group: 0, index: 1 } }),
+    await openPage(report, {}, { strict: true }),
+    await openPage(report, {}, { files: [{ path: 'index.html' }, { path: 'asset.png' }] }),
+    await openPage(report, { id: CANVAS_ID }),
+  ]) {
+    assert.match(fallback.bridgeToken, /^[0-9a-f]{64}$/)
+  }
 
   await service.close()
   console.log('Live artifact frame checks passed.')

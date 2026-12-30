@@ -162,7 +162,9 @@ impl Workbench {
         };
         let index = self.panes.ensure_project(&root);
         let ui = &mut self.panes.files.per_project[index];
-        if (is_markdown_path(&rel) || is_mermaid_path(&rel))
+        if (is_markdown_path(&rel)
+            || is_mermaid_path(&rel)
+            || crate::files_live::is_html_path(&rel))
             && let Some(tab) = ui.tabs.iter_mut().find(|tab| tab.path == rel)
         {
             tab.view_mode = DocViewMode::Code;
@@ -715,6 +717,7 @@ impl Workbench {
                         text.size = saved.size;
                         text.version = Some(saved.version);
                         text.baseline = sent;
+                        text.preview_edits.take();
                         text.dirty = text.editor.read(cx).value() != text.baseline;
                         text.error = None;
                         text.disk_status = None;
@@ -1511,6 +1514,7 @@ fn make_editor(
             return;
         }
         let rope = editor.read(cx).text();
+        text.preview_edits.take();
         text.dirty = rope.len() != text.baseline.len() || editor.read(cx).value() != text.baseline;
         if !text.dirty {
             text.disk_status = None;
@@ -1534,6 +1538,7 @@ fn make_editor(
         _subscription: subscription,
         version: source.version.filter(|_| !redacted),
         baseline,
+        preview_edits: Default::default(),
         size: source.size,
         dirty: false,
         redacted,

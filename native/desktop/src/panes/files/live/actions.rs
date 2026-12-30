@@ -76,7 +76,7 @@ pub(super) fn open_tab_at_line(
         }
         select_tab(ui, tab_id, pin, false);
         if let Some(active) = ui.active_tab.and_then(|i| ui.tabs.get_mut(i))
-            && active.view_mode == DocViewMode::Diff
+            && (active.view_mode == DocViewMode::Diff || is_html_path(parsed.path))
         {
             active.view_mode = DocViewMode::Code;
         }

@@ -115,6 +115,7 @@ Section "Uninstall"
 
   RMDir /r "$INSTDIR\runtime"
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\gpui-html-script-host.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\LICENSE-EXCEPTION"
   Delete "$INSTDIR\rust-notices.txt"

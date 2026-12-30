@@ -283,7 +283,7 @@ fn render_tree_menu(
                 menu_item(
                     "files-ctx-html-preview",
                     Some("Globe02Icon"),
-                    t.tr("Preview HTML", "预览 HTML"),
+                    t.tr("Open in browser", "在浏览器中打开"),
                     false,
                     busy,
                     t,

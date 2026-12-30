@@ -1,5 +1,6 @@
 // Safe static HTML inspection, parameter parsing and direct element-edit validation
 // for live-artifacts.ts. Never executes untrusted HTML or scripts.
+import { Buffer } from 'node:buffer'
 import { isHtmlPath } from '@shared/artifact-files'
 import {
   PARAMS_MAX,
@@ -15,9 +16,10 @@ import {
   type EditableProperty,
   type PreviewStyle,
 } from '@shared/artifact-runtime/page-messages'
-import { decodeText, eachStartTag, textContentRange } from '@shared/artifact-source'
+import { decodeText, eachStartTag, textContentRange, type StartTag } from '@shared/artifact-source'
 import { PreviewError } from './protocol'
 
+const MAX_NATIVE_HTML_BYTES = 512 * 1024
 export const MAX_HTML_INSPECT_CHARS = 512 * 1024
 export const MAX_HTML_ELEMENTS = 160
 export const MAX_HTML_TEXT_BLOCKS = 80
@@ -63,6 +65,139 @@ const TEXT_BLOCK_TAGS = new Set([
   'summary',
 ])
 const EDITABLE_PROP_SET: ReadonlySet<string> = new Set<string>(EDITABLE_PROPERTIES)
+
+// A routing hint only. Script permission is granted by the native UI for one snapshot.
+const STATIC_TAGS = new Set(
+  `html head body title meta style main article header footer section aside nav div span
+   h1 h2 h3 h4 h5 h6 p br wbr hr ul ol li dl dt dd blockquote pre code kbd samp var
+   b i strong em small s u sub sup mark abbr time del ins q cite figure figcaption
+   table caption colgroup col thead tbody tfoot tr th td img
+   svg g path line circle ellipse rect polygon polyline text tspan desc`.split(/\s+/),
+)
+const CONTROL_TAGS = new Set('button input label select option optgroup textarea'.split(' '))
+const INPUT_TYPES = /^(?:text|password|email|url|search|tel|number|checkbox|radio|hidden|button)$/i
+const BROWSER_CSS =
+  /\\|@(?:import|font-face|(?:-webkit-)?keyframes)\b|(?:url|image|image-set|src|paint)\s*\(|:(?:focus|target)\b|\b(?:animation|transition)\b/i
+const POINTER_CSS = /:(?:hover|active)\b/i
+const BROWSER_ATTRIBUTES = new Set(
+  `src srcset href xlink:href background usemap ismap contenteditable tabindex draggable
+   popover http-equiv`.split(/\s+/),
+)
+const STATIC_IMAGE = /^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$/i
+
+// gpui-html-script-host provides a small DOM bridge alongside QuickJS. Keep browser
+// calls on WebView even if the rest of the page is self-contained.
+const BROWSER_APIS = new Set(
+  `fetch XMLHttpRequest WebSocket EventSource WebTransport Worker SharedWorker import
+   localStorage sessionStorage indexedDB caches navigator location history performance
+   postMessage MessageChannel BroadcastChannel chrome parent opener frames self
+   matchMedia getComputedStyle ResizeObserver MutationObserver IntersectionObserver
+   alert prompt confirm console crypto URL URLSearchParams Blob Image Audio FileReader
+   CustomEvent Event dispatchEvent attachShadow getContext toDataURL DOMParser
+   innerHTML outerHTML innerText insertAdjacentHTML append prepend removeChild replaceChild
+   scrollIntoView scrollTop scrollLeft clientWidth clientHeight offsetWidth offsetHeight
+   React ReactDOM Vue angular jQuery eval Function`.split(/\s+/),
+)
+const JS_STRINGS_AND_COMMENTS =
+  /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\]|\\[\s\S])*"?|'(?:[^'\\]|\\[\s\S])*'?/g
+const UNSUPPORTED_DOCUMENT_API =
+  /\bdocument\b(?!\s*\??\.\s*(?:body|getElementById|querySelector(?:All)?|createElement|addEventListener|removeEventListener)\b)/
+const UNSUPPORTED_WINDOW_API =
+  /\b(?:window|globalThis)\b(?!\s*\??\.\s*(?:document|(?:set|clear)(?:Timeout|Interval)|(?:request|cancel)AnimationFrame)\b)/
+const SUPPORTED_EVENT =
+  /^\s*['"](?:click|input|change|keydown|keyup|focus|blur|focusin|focusout)['"]\s*,/
+const SUPPORTED_ELEMENT =
+  /^\s*['"](?:div|p|span|b|strong|em|i|code|pre|ul|ol|li|br|button|input|textarea|select|option|optgroup|label|section|article|h[123])['"]\s*\)/i
+
+function supportsInlineScript(source: string): boolean {
+  // Keep offsets for checking literal arguments without interpreting any script.
+  const code = source.replace(JS_STRINGS_AND_COMMENTS, (part) => ' '.repeat(part.length))
+  if (
+    UNSUPPORTED_DOCUMENT_API.test(code) ||
+    UNSUPPORTED_WINDOW_API.test(code) ||
+    /\.\s*on[a-z]+\b|\bcapture\s*:\s*true\b/.test(code)
+  ) {
+    return false
+  }
+  for (const [name] of code.matchAll(/[$\w]+/g)) {
+    if (BROWSER_APIS.has(name)) return false
+  }
+  for (const call of code.matchAll(/\b(addEventListener|createElement)\s*\(/g)) {
+    const first = source.slice(call.index + call[0].length)
+    const supported = call[1] === 'addEventListener' ? SUPPORTED_EVENT : SUPPORTED_ELEMENT
+    if (!supported.test(first)) return false
+  }
+  return true
+}
+
+function supportsAttributes(tag: StartTag): boolean {
+  for (const { name, value } of tag.attributes) {
+    if (name === 'src' && tag.name === 'img' && value && STATIC_IMAGE.test(value)) continue
+    if (name.startsWith('on') || name.startsWith('data-kettu-') || BROWSER_ATTRIBUTES.has(name)) {
+      return false
+    }
+    if (tag.name === 'select' && name === 'multiple') return false
+    if (tag.name === 'input' && name === 'type' && value && !INPUT_TYPES.test(value)) return false
+    if (tag.name === 'script') {
+      if (name === 'nomodule' || name === 'language') return false
+      if (
+        name === 'type' &&
+        value?.trim() &&
+        !/^(?:text|application)\/javascript$/i.test(value.trim())
+      ) {
+        return false
+      }
+    }
+    // CSS escapes and character references can hide resource URLs in style attributes.
+    if (value && (BROWSER_CSS.test(value) || (name === 'style' && value.includes('&')))) {
+      return false
+    }
+  }
+  return true
+}
+
+export function htmlPreviewMode(path: string, html: string): 'static' | 'interactive' | 'browser' {
+  if (!isHtmlPath(path) || Buffer.byteLength(html) > MAX_NATIVE_HTML_BYTES) return 'browser'
+  let supported = false
+  let hasScript = false
+  let needsInteraction = false
+  let svgDepth = 0
+  eachStartTag(
+    html,
+    (tag) => {
+      if (tag.name === 'svg' && html[tag.end - 2] !== '/') svgDepth++
+      supported = supportsAttributes(tag)
+      if (!supported) return false
+      if (tag.name === 'script') {
+        const close = /<\/script[\s/>]/gi
+        close.lastIndex = tag.end
+        const end = close.exec(html)
+        const source = end && html.slice(tag.end, end.index)
+        supported = svgDepth === 0 && source !== null && supportsInlineScript(source)
+        hasScript ||= !!source?.trim()
+      } else if (tag.name === 'style') {
+        const end = html.indexOf('<', tag.end)
+        const css = html.slice(tag.end, end)
+        supported =
+          end >= 0 && html.slice(end, end + 7).toLowerCase() === '</style' && !BROWSER_CSS.test(css)
+        needsInteraction ||= POINTER_CSS.test(css)
+      } else if (CONTROL_TAGS.has(tag.name)) {
+        needsInteraction = true
+      } else {
+        supported = STATIC_TAGS.has(tag.name)
+      }
+      needsInteraction ||= tag.attributes.some(
+        ({ name, value }) => name === 'style' && value && POINTER_CSS.test(value),
+      )
+      return supported
+    },
+    (name) => {
+      if (name === 'svg' && svgDepth) svgDepth--
+    },
+  )
+  if (!supported || (needsInteraction && !hasScript)) return 'browser'
+  return hasScript ? 'interactive' : 'static'
+}
 
 export type WirePageParam = PageParam
 

@@ -444,7 +444,6 @@ pub(crate) fn stage(
         is_mermaid_path(&rel_path_owned) && text.is_some_and(|doc| doc.size <= 64 * 1024);
     let markdown =
         is_markdown_path(&rel_path_owned) && text.is_some_and(|doc| doc.size <= 64 * 1024);
-    let preview = (markdown || is_mermaid) && active.view_mode == DocViewMode::Preview;
     let conflict_state = ws.conflicts.get(path);
     let has_conflict = conflict_state.is_some_and(|c| c.changed_on_disk)
         || text
@@ -474,6 +473,11 @@ pub(crate) fn stage(
                 )
             }));
     let can_attach = valid_ref_path && can_ref.is_some();
+    let static_html = is_html
+        && valid_ref_path
+        && text.is_some_and(|doc| !doc.redacted && doc.size <= file_read_limit(path));
+    let preview =
+        (markdown || is_mermaid || static_html) && active.view_mode == DocViewMode::Preview;
     let has_line_ref = !preview
         && text
             .and_then(|doc| active_editor_line_range(&doc.editor, cx))
@@ -644,9 +648,10 @@ pub(crate) fn stage(
                     .child(t.tr("Saving…", "正在保存…")),
             )
         })
-        .when(markdown || is_mermaid, |d| {
-            d.child(mode_toggle(index, preview, t, cx))
-        })
+        .when(
+            markdown || is_mermaid || (static_html && shown_plugin_preview.is_none()),
+            |d| d.child(mode_toggle(index, preview, static_html, t, cx)),
+        )
         .when_some(change_status, |d, status| {
             d.child(diff_view::live_change_badge(status, t))
         })
@@ -724,19 +729,18 @@ pub(crate) fn stage(
             )
         })
         .when(is_html && valid_ref_path, |d| {
-            d.child(
-                tool(
-                    "live-html-preview",
-                    "Globe02Icon",
-                    t.tr("Preview HTML", "预览 HTML"),
-                    false,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let id = "live-html-preview";
+            let label = if dirty {
+                t.tr("Open saved file in browser", "在浏览器中打开已保存的文件")
+            } else {
+                t.tr("Open in browser", "在浏览器中打开")
+            };
+            let open = tool(id, "Globe02Icon", label, false, false, t).on_click(cx.listener(
+                move |this, _, _, cx| {
                     actions::open_html_preview(this, index, html_preview_path.clone(), cx);
-                })),
-            )
+                },
+            ));
+            d.child(crate::ui::test_target(div().flex_none(), id).child(open))
         })
         .when(is_svg, |d| {
             d.child(
@@ -1664,12 +1668,17 @@ pub(crate) fn stage(
             }
             let body = if preview {
                 let content = if text.dirty {
-                    text.editor.read(cx).value()
+                    // Flatten the editor rope once per edit, not on each preview redraw.
+                    text.preview_edits
+                        .get_or_init(|| text.editor.read(cx).value())
+                        .clone()
                 } else {
                     text.baseline.clone()
                 };
                 let scope = preview_scope(index, path);
-                if is_mermaid {
+                if static_html {
+                    crate::static_html::file(text.editor.entity_id(), content, t)
+                } else if is_mermaid {
                     div()
                         .id(("live-mermaid", index))
                         .flex_1()
@@ -1807,7 +1816,14 @@ pub(crate) fn stage(
     stage.when_some(dock, |d, dock| d.child(dock))
 }
 
-fn mode_toggle(index: usize, preview: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+fn mode_toggle(
+    index: usize,
+    preview: bool,
+    static_html: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let preview_label = t.tr("Preview", "预览");
     let mut tray = row()
         .flex_none()
         .p(px(1.))
@@ -1816,7 +1832,7 @@ fn mode_toggle(index: usize, preview: bool, t: Theme, cx: &mut Context<Workbench
         .border_1()
         .border_color(t.c("segment-track-border"));
     for (id, label, show) in [
-        ("live-preview", t.tr("Preview", "预览"), true),
+        ("live-preview", preview_label, true),
         ("live-source", t.tr("Edit", "编辑"), false),
     ] {
         let active = preview == show;
@@ -1826,6 +1842,15 @@ fn mode_toggle(index: usize, preview: bool, t: Theme, cx: &mut Context<Workbench
                 .role(Role::Button)
                 .aria_label(label)
                 .aria_selected(active)
+                .when(static_html && show, |d| {
+                    d.tooltip(move |window, cx| {
+                        Tooltip::new(t.tr(
+                            "Preview current edits. JavaScript stays off until you allow it.",
+                            "预览当前编辑内容。只有你授权后才会运行 JavaScript。",
+                        ))
+                        .build(window, cx)
+                    })
+                })
                 .h(px(24. * t.ui_scale()))
                 .px(px(9. * t.ui_scale()))
                 .rounded(px(6.))

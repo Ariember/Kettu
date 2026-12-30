@@ -37,8 +37,10 @@ gpui-component = { version = "=1.2.0", features = [
   "tree-sitter-typescript",
   "tree-sitter-yaml",
 ] }
+gpui-html = { version = "=0.1.0", features = ["script-client"] }
 gpui-intelligent-ui = { git = "https://github.com/Ariember/gpui-intelligent-ui.git", rev = "5e4d9bcb48556923aac7b9481d6bf3e2eb56c7dc" }
 gpui-kit-assets = "=1.2.0"
+html5ever = "0.35.0"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 kettu-markdown = { path = "../markdown" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

@@ -9,6 +9,7 @@ import { buildNativeHelper } from '../../tools/build/native-helper.mjs'
 import { buildHostKernel, rustNotices } from '../host-kernel/build.mjs'
 import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
+import { buildScriptHost, buildWithHtmlMarkers } from './preview/package-html.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
 import { copyInstalledWeb } from './preview/package-web.mjs'
 import { buildWebSurface } from './web-surface/build.mjs'
@@ -67,11 +68,11 @@ async function assemble(dir) {
     throw new Error('Packaging requires a standalone Node.js distribution')
   }
   const host = run('rustc', ['-vV']).match(/^host: (.+)$/m)?.[1]
+  // Resolve the locked sources before the offline build and keep these paths for notices.
   const metadata = JSON.parse(
     run('cargo', [
       'metadata',
       '--locked',
-      '--offline',
       '--format-version=1',
       '--features',
       'bundled-host',
@@ -79,10 +80,29 @@ async function assemble(dir) {
       host,
     ]),
   )
-  const binary = join(metadata.target_directory, 'release', 'kettu-desktop' + suffix)
+  const binary = join(dir, 'Oinas' + suffix)
+  const scriptPackages = await buildScriptHost(metadata, host, dir)
+  await buildWithHtmlMarkers(metadata, async (config) => {
+    execFileSync(
+      'cargo',
+      [
+        '--config',
+        config,
+        'build',
+        '--release',
+        '--locked',
+        '--offline',
+        '--features',
+        'bundled-host',
+      ],
+      { cwd: desktop, windowsHide: true, stdio: 'inherit' },
+    )
+    await copyFile(join(metadata.target_directory, 'release', 'kettu-desktop' + suffix), binary)
+    return binary
+  })
   const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
   if (run(binary, ['--version']).trim() !== 'Oinas GPUI ' + version + ' (standalone)') {
-    throw new Error('Build the bundled-host release with pnpm package:gpui first')
+    throw new Error('The standalone desktop build does not match the package version')
   }
   const runtime = join(dir, 'runtime')
   await mkdir(runtime)
@@ -107,11 +127,12 @@ async function assemble(dir) {
       join(root, 'native/host-kernel/Cargo.toml'),
     ]),
   )
-  await copyFile(binary, join(dir, 'Oinas' + suffix))
   for (const name of ['LICENSE', 'LICENSE-EXCEPTION']) {
     await copyFile(join(root, name), join(dir, name))
   }
-  const packages = new Map([...metadata.packages, ...kernel.packages].map((pkg) => [pkg.id, pkg]))
+  const packages = new Map(
+    [...metadata.packages, ...kernel.packages, ...scriptPackages].map((pkg) => [pkg.id, pkg]),
+  )
   await writeFile(join(dir, 'rust-notices.txt'), await rustNotices(packages.values()))
   await copyFile(process.execPath, join(runtime, 'node' + suffix))
   await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())

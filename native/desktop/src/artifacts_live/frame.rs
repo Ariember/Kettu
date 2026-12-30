@@ -2,7 +2,7 @@
 //! isolated bidirectional WebView window (`frame_window`).
 use std::collections::HashMap;
 
-use gpui::{Context, Task, Window};
+use gpui::{Context, SharedString, Task, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,6 +39,16 @@ impl InlineMode {
 }
 
 impl ArtifactDetail {
+    fn allows_native_html(&self, mode: InlineMode, zoom: u16) -> bool {
+        // Pins, source selection and zoom outside HtmlSession's range need the browser.
+        mode == InlineMode::View
+            && (50..=300).contains(&zoom)
+            && matches!(&self.content, ArtifactContent::Web(web) if web.file_count == 1 && web.params.is_empty())
+            && self.comments.as_ref().is_some_and(Vec::is_empty)
+            && self.comments_error.is_none()
+            && !self.comments_truncated
+    }
+
     pub(crate) fn supports_inline_frame(&self) -> bool {
         cfg!(windows) && self.supports_frame()
     }
@@ -121,6 +131,10 @@ pub(crate) enum FrameStatus {
     #[default]
     Idle,
     Opening,
+    Native {
+        html: SharedString,
+        has_script: bool,
+    },
     Live,
     Error(String),
 }
@@ -132,6 +146,7 @@ struct PendingFrameOpen {
     generation: u64,
     artifact_id: String,
     dark: bool,
+    prefer_static: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +169,7 @@ pub(crate) struct ArtifactFrameState {
     surface: Option<Surface>,
     mode: InlineMode,
     zoom: u16,
+    restore_native: bool,
     position: Option<FramePosition>,
     position_revision: u32,
     draft: bool,
@@ -296,7 +312,10 @@ impl ArtifactFrameState {
 
     pub(crate) fn is_open_for(&self, artifact_id: &str) -> bool {
         self.artifact_id.as_deref() == Some(artifact_id)
-            && matches!(self.status, FrameStatus::Opening | FrameStatus::Live)
+            && matches!(
+                self.status,
+                FrameStatus::Opening | FrameStatus::Native { .. } | FrameStatus::Live
+            )
     }
 
     pub(crate) fn close(&mut self) {
@@ -316,6 +335,22 @@ impl ArtifactFrameState {
         }
         self.logs.push(text);
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FrameReply {
+    Native {
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+        version: u64,
+        path: String,
+        #[serde(rename = "staticHtml")]
+        html: String,
+        #[serde(default, rename = "hasScript")]
+        has_script: bool,
+    },
+    Browser(WireFrameOpenPayload),
 }
 
 #[derive(Deserialize)]
@@ -368,13 +403,23 @@ impl Workbench {
         if frame.is_detached() && frame.matches_target(detail) {
             return;
         }
-        let open = !frame.matches_target(detail) || frame.status == FrameStatus::Idle;
+        let same_page = frame.matches_target(detail);
+        let can_render = detail.allows_native_html(mode, zoom);
+        // Restore a native preview after using browser-only controls, but never
+        // replace a browser that the user explicitly selected for this page.
+        let needs_browser =
+            same_page && matches!(frame.status, FrameStatus::Native { .. }) && !can_render;
+        let open = !same_page
+            || frame.status == FrameStatus::Idle
+            || needs_browser
+            || (frame.restore_native && can_render);
         if frame.has_unsaved_draft() && (open || frame.mode != mode) {
             return;
         }
         frame.update_controls(mode, zoom, false);
         if open {
             self.request_artifact_frame(None, true, cx);
+            self.live_artifacts.frame.restore_native = needs_browser;
         } else {
             self.live_artifacts.sync_frame_position();
         }
@@ -406,6 +451,32 @@ impl Workbench {
         inline: bool,
         cx: &mut Context<Self>,
     ) {
+        let frame = &self.live_artifacts.frame;
+        let prefer_native = cfg!(windows)
+            && inline
+            && self
+                .live_artifacts
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.allows_native_html(frame.mode, frame.zoom));
+        self.open_artifact_frame(path_override, inline, prefer_native, cx);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn use_artifact_browser(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let frame = &self.live_artifacts.frame;
+        if frame.generation == generation && matches!(frame.status, FrameStatus::Native { .. }) {
+            self.open_artifact_frame(Some(frame.path.clone()), true, false, cx);
+        }
+    }
+
+    fn open_artifact_frame(
+        &mut self,
+        path_override: Option<String>,
+        inline: bool,
+        prefer_static: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.live_artifacts.frame.has_unsaved_draft() {
             self.notice(
                 self.theme.tr(
@@ -423,8 +494,8 @@ impl Workbench {
         let version = detail.version;
 
         let frame = &mut self.live_artifacts.frame;
-        // Every load gets its own bridge, worker and surface. A worker finishing teardown
-        // must never receive layout or keyboard focus meant for the replacement view.
+        // A worker finishing teardown must never receive layout or keyboard focus
+        // meant for the replacement view.
         let (mode, zoom) = (frame.mode, frame.zoom);
         frame.close();
         frame.artifact_id = Some(art_id.clone());
@@ -464,6 +535,9 @@ impl Workbench {
         req.insert("locale".into(), json!(locale));
         if cfg!(windows) && inline {
             req.insert("inline".into(), json!(true));
+            if prefer_static {
+                req.insert("preferStatic".into(), json!(true));
+            }
         }
         if let Some(p) = path_override.filter(|s| !s.is_empty()) {
             req.insert("path".into(), json!(p));
@@ -477,6 +551,7 @@ impl Workbench {
                 generation,
                 artifact_id: art_id,
                 dark: self.theme.dark,
+                prefer_static,
             });
             cx.notify();
         } else {
@@ -655,10 +730,22 @@ impl Workbench {
                 return true;
             }
             match result.and_then(|v| {
-                serde_json::from_value::<WireFrameOpenPayload>(v)
+                serde_json::from_value::<FrameReply>(v)
                     .map_err(|_| "invalid_response".into())
             }) {
-                Ok(payload)
+                Ok(FrameReply::Native { artifact_id, version, path, html, has_script })
+                    if pending.prefer_static
+                        && artifact_id == pending.artifact_id
+                        && version == self.live_artifacts.frame.version
+                        && html.len() <= gpui_html::MAX_HTML
+                        && self.live_artifacts.detail.as_ref().is_some_and(|detail|
+                            matches!(&detail.content, ArtifactContent::Web(web) if web.entry_path == path)
+                        ) =>
+                {
+                    self.live_artifacts.frame.path = path;
+                    self.live_artifacts.frame.status = FrameStatus::Native { html: html.into(), has_script };
+                }
+                Ok(FrameReply::Browser(payload))
                     if payload.artifact_id == pending.artifact_id
                         && payload.version == self.live_artifacts.frame.version =>
                 {

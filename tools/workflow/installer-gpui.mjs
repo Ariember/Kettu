@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { installerArtifact } from './release.mjs'
 
 const target = `${process.platform}-${process.arch}`
@@ -54,6 +54,7 @@ const sourceDir = join(dist, pkgName)
 const filename = installerArtifact(target, version)
 const outFile = join(dist, filename)
 const unixHelpers = ['kettu-browser-host', 'kettu-mcp-bridge', 'kettu-web-surface']
+const scriptHost = 'gpui-html-script-host'
 assert(!existsSync(outFile), `Installer already exists: ${outFile}`)
 
 /** @param {string} dir */
@@ -69,6 +70,9 @@ function assertNoElectron(dir) {
  */
 function verifyInstalledLayout({ executable, noticesDir, runtime }) {
   const suffix = process.platform === 'win32' ? '.exe' : ''
+  const host = join(dirname(executable), scriptHost + suffix)
+  assert(lstatSync(host).isFile() && statSync(host).size > 0, 'Expected the HTML script host')
+  if (!suffix) accessSync(host, constants.X_OK)
   for (const file of ['LICENSE', 'LICENSE-EXCEPTION', 'rust-notices.txt']) {
     const stat = statSync(join(noticesDir, file))
     assert(stat.isFile() && stat.size > 0, `Expected a nonempty ${file}`)
@@ -179,6 +183,10 @@ function buildWindowsInstaller() {
       windowsHide: true,
     })
     assert(!existsSync(join(installDir, 'Oinas.exe')), 'Uninstaller should remove Oinas.exe')
+    assert(
+      !existsSync(join(installDir, scriptHost + '.exe')),
+      'Uninstaller left the HTML script host',
+    )
   } finally {
     rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
@@ -229,6 +237,11 @@ function buildMacInstaller() {
 
     copyFileSync(join(sourceDir, 'Oinas'), join(macosDir, 'Oinas'))
     chmodSync(join(macosDir, 'Oinas'), 0o755)
+    copyFileSync(join(sourceDir, scriptHost), join(macosDir, scriptHost))
+    chmodSync(join(macosDir, scriptHost), 0o755)
+    execFileSync('codesign', ['--force', '--sign', '-', join(macosDir, scriptHost)], {
+      stdio: 'inherit',
+    })
     cpSync(join(sourceDir, 'runtime'), join(resourcesDir, 'runtime'), {
       recursive: true,
       verbatimSymlinks: true,
@@ -404,6 +417,7 @@ function linuxDependencies(stage, optDir) {
     [
       '-O',
       join(optDir, 'Oinas'),
+      join(optDir, scriptHost),
       ...['node', 'kettu-host.node', ...unixHelpers].map((name) => join(runtime, name)),
       ...(existsSync(driver) ? [driver] : []),
     ],
@@ -442,6 +456,7 @@ function buildLinuxInstaller() {
 
     cpSync(sourceDir, optDir, { recursive: true, verbatimSymlinks: true })
     chmodSync(join(optDir, 'Oinas'), 0o755)
+    chmodSync(join(optDir, scriptHost), 0o755)
     chmodSync(join(optDir, 'runtime', 'node'), 0o755)
     chmodSync(join(optDir, 'runtime', 'kettu-web-surface'), 0o755)
     symlinkSync('/opt/Oinas/Oinas', join(binDir, 'oinas'))

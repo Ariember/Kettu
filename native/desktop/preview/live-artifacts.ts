@@ -90,6 +90,7 @@ import {
   type WireWebOverview,
 } from './live-artifact-canvas'
 import {
+  htmlPreviewMode,
   inspectHtmlSource,
   MAX_HTML_INSPECT_CHARS,
   parseEditElementChange,
@@ -224,6 +225,7 @@ const OPEN_FRAME_KEYS = new Set([
   'action',
   'id',
   'inline',
+  'preferStatic',
   'version',
   'path',
   'theme',
@@ -540,6 +542,15 @@ interface ParsedCommentAnchorInput {
   pageFile: string | null
 }
 
+interface NativeArtifactFrame {
+  action: 'openFrame'
+  artifactId: string
+  version: number
+  path: string
+  staticHtml: string
+  hasScript?: true
+}
+
 type ParsedRequest =
   | { action: 'list' }
   | { action: 'hidden' }
@@ -638,6 +649,7 @@ type ParsedRequest =
       action: 'openFrame'
       id: string
       inline?: boolean
+      preferStatic?: boolean
       version?: number
       path?: string
       theme: ArtifactFrameThemeMode
@@ -1944,6 +1956,10 @@ export class ArtifactsService {
         if (inline !== undefined && typeof inline !== 'boolean') {
           throw new PreviewError('invalid_request')
         }
+        const preferStatic = ownField(data, 'preferStatic')
+        if (preferStatic !== undefined && typeof preferStatic !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
         const id = parseArtifactId(ownField(data, 'id'))
         const rawVersion = ownField(data, 'version')
         const version = rawVersion === undefined ? undefined : parseVersionParam(rawVersion)
@@ -1983,6 +1999,7 @@ export class ArtifactsService {
           action: 'openFrame',
           id,
           ...(inline !== undefined ? { inline } : {}),
+          ...(preferStatic !== undefined ? { preferStatic } : {}),
           version,
           path,
           theme: rawTheme,
@@ -3718,15 +3735,7 @@ export class ArtifactsService {
       case 'image':
         return this.readSafeImage(req.id, req.version, req.path)
       case 'openFrame':
-        return this.openArtifactFrame(
-          req.id,
-          req.version,
-          req.path,
-          req.theme,
-          req.locale,
-          req.legacyPage ?? null,
-          req.inline === true,
-        )
+        return this.openArtifactFrame(req)
       case 'readFile':
         return this.readArtifactFileBase64(req.id, req.version, req.path)
       case 'import':
@@ -4012,15 +4021,18 @@ export class ArtifactsService {
     }
   }
 
-  private async openArtifactFrame(
-    id: string,
-    requestedVersion: number | undefined,
-    requestedPath: string | undefined,
-    theme: ArtifactFrameThemeMode,
-    locale: ArtifactFrameLocale,
-    legacyPage: { group: number; index: number } | null,
-    inline: boolean,
-  ): Promise<BuiltArtifactFrameWindow & { action: 'openFrame'; title: string }> {
+  private async openArtifactFrame({
+    id,
+    version: requestedVersion,
+    path: requestedPath,
+    theme,
+    locale,
+    legacyPage = null,
+    inline = false,
+    preferStatic = false,
+  }: Extract<ParsedRequest, { action: 'openFrame' }>): Promise<
+    NativeArtifactFrame | (BuiltArtifactFrameWindow & { action: 'openFrame'; title: string })
+  > {
     const summary = await this.resolveOwned(id, 'any')
     let rawContent: unknown
     try {
@@ -4139,6 +4151,29 @@ export class ArtifactsService {
 
     const sourceText = await readText(targetPath)
     if (sourceText === null) throw new PreviewError('not_found')
+
+    if (
+      inline &&
+      preferStatic &&
+      summary.kind === 'web' &&
+      !legacyPage &&
+      !content.strict &&
+      !content.type &&
+      rawFiles.length === 1 &&
+      files.has(targetPath)
+    ) {
+      const mode = htmlPreviewMode(targetPath, sourceText)
+      if (mode !== 'browser') {
+        return artifactDocument({
+          action: 'openFrame',
+          artifactId: id,
+          version: actualVersion,
+          path: targetPath,
+          staticHtml: sourceText,
+          ...(mode === 'interactive' ? { hasScript: true as const } : {}),
+        })
+      }
+    }
 
     const frameThreads: ArtifactFramePin[] = []
     try {

@@ -8,7 +8,7 @@ Use `pnpm dev --zh` for a [local agent session](../../docs/gpui-desktop.md#local
 
 Use the repository's Node.js and pnpm environment and install [rustup](https://rustup.rs/). The crate pins Rust in [rust-toolchain.toml](./rust-toolchain.toml).
 
-- **Windows** — Use MSVC with the Visual Studio C++ build tools and Windows SDK. The built-in browser and HTML previews require the Microsoft Edge WebView2 Runtime.
+- **Windows** — Use MSVC with the Visual Studio C++ build tools and Windows SDK. The built-in browser and previews that require browser APIs use the Microsoft Edge WebView2 Runtime.
 - **macOS** — Install Xcode with the Metal toolchain. The WebKit helper uses the system frameworks.
 - **Linux** — Install a C/C++ toolchain and the X11, Wayland and WebKitGTK development packages listed in [gpui-linux-deps.sh](../../tools/workflow/gpui-linux-deps.sh). The release workflow runs this script on hosted Ubuntu runners.
 
@@ -47,6 +47,8 @@ GPUI maps supported CSS variables, colors, text sizes and corner radii to native
 ## Package the desktop
 
 Run `pnpm package:gpui` on the target computer. The first build creates `dist/Oinas-GPUI-<platform>-<arch>/` with `Oinas.exe` on Windows or `Oinas` on macOS and Linux. The command prints the actual path and uses a fresh name if that directory already exists. Copy the entire directory, including `runtime` and the license notices.
+
+For distribution, use this packaging command. It builds against an isolated copy of Blitz with the [GPUI HTML list marker font](assets/LICENSES.txt) and checks the packaged executable for the replacement. Ordinary Cargo builds use the original development dependency.
 
 Open **Oinas**, choose the language and select **Connect to this computer** or press Enter. The packaged client defaults to `--local`. It opens the welcome page without starting a service on first launch. Confirming the connection completes onboarding. Future launches reconnect to the configured profile automatically.
 
@@ -111,7 +113,9 @@ Start `pnpm dev` from the repository root. Open **Overview**, **Artifacts**, **R
 - **Bots** manages roles, agents, permissions, chats and work requests. Installed channel plugins add their own connections. Configure them from the Bot, and choose which system notices to forward under Notifications.
 - **Workflows** opens the workflow library to edit YAML and review workflow drafts before running.
 - **File previews** keep the quick waveform, video details and extracted PDF text. Use **Open player** for playback and seeking in supported project audio and video files up to 128 MiB. **View PDF pages** renders the original layout and scans up to 25 MB, one page at a time. The viewer receives verified file bytes from the host and runs offline. It uses WebView2 inside the Files pane on Windows. Codec support depends on the system runtime. Press Enter on a focused embedded view to enter it and F6 to return to the workbench.
-- **Artifacts** opens a searchable gallery with previews, filters, sorting, multi-select and import. Choose a card to view, comment on or edit the artifact. The title menu switches between artifacts in the same project. The back arrow returns to the gallery. On Windows, interactive previews use WebView2. For web pages, the bottom controls change the viewport and zoom. Press F6 to return focus to the workbench. The **More** menu also offers the native reader and a separate preview window for supported artifacts.
+- **HTML files** open in the editor. Choose **Preview** to render the current text, including unsaved changes, with [gpui-html](https://github.com/Ariember/gpui-html). This mode accepts up to 2 MiB of HTML and uses embedded resources only. **Open in browser** opens the saved file.
+- **Artifacts** opens a searchable gallery with previews, filters, sorting, multi-select and import. Choose a card to view, comment on or edit the artifact. The title menu switches between artifacts in the same project. The back arrow returns to the gallery. On Windows, **View** renders supported single-file HTML pages up to 512 KiB directly in GPUI. Browser APIs, external scripts, modules, comments and editing use WebView2. For web pages, the bottom controls change the viewport and zoom. Press F6 to return focus from WebView2 to the workbench. The **More** menu also offers the native reader and a separate preview window for supported artifacts.
+- **JavaScript in native previews** starts disabled. Choose **Trust & run** only for a version you trust. The separate QuickJS process supports simple inline scripts, including click and input listeners, text and class changes, promises and timers. It provides no security sandbox guarantee. **Stop JavaScript** restores the original snapshot. Leaving the preview or changing the source discards the grant and any script state. A script failure shows a diagnostic and returns to the static page. For Windows artifacts that need additional browser features, select **Use WebView2**.
 - The native reader opens raster images (`images/*.png|jpg|jpeg|gif`, static frames up to 4 MiB) in a lightbox. You can review open and resolved comments, present slides or preview them in the local **Deck** side panel. Artifacts also supports single-file export (`docx`, `md`, `pptx`, `xlsx`, `csv`, plus `svg` and `mmd` for diagrams, up to 6 MiB per file) and detaching sync without deleting local files.
 - **Files** searches, creates, renames and edits text files up to 1 MiB across multiple tabs with version-checked saves (`Ctrl+S`), conflict confirmation that keeps your draft and Markdown preview. On local workspaces it supports confirmed move-to-system-trash (failures never escalate to permanent deletion), separate confirmed permanent deletion and revealing paths in the system file manager, while remote workspaces restrict trash and file-manager reveal.
 - **Git and Diff** show working-tree diffs (in **Git** or the **Diff** side panel), commits, local branches, read-only views of authorized sub-repositories and session worktree setup logs (with retry or skip). Git also reviews and creates GitHub pull requests through local `gh` on an already-pushed, synced GitHub branch, re-verifying the confirmed target on the host without auto-pushing.
@@ -190,6 +194,8 @@ The sample and test-host scenes leave saved sessions, credentials and the live p
 ## Verify
 
 From the repository root, run `pnpm test:gpui` for Rust tests, the isolated test host and the live adapter contract against a simulated host port. This requires no agent credentials.
+
+The development launcher and packaged builds place a matching `gpui-html-script-host` beside the desktop executable. For direct Cargo runs, use `node preview/prepare-html.mjs debug` from `native/desktop` first (or `release` for optimized builds). To exercise real QuickJS interactions in the in-memory workbench, run `node preview/prepare-html.mjs test` followed by `cargo test --locked --features visual-tests --bin kettu-desktop -- trusted_html_ --ignored --test-threads=1`.
 
 On Windows with the Evergreen WebView2 Runtime installed, run `cargo test --locked --bin kettu-desktop -- hidden_webview2_ webview2_large_3mb_page_roundtrip builtin_browser_webview2_ --ignored --test-threads=1` from `native/desktop` to check actual offline pages and [the local browser](../../docs/gpui-desktop.md#local-browser-panel). These fixtures use the loopback interface and do not start an agent.
 

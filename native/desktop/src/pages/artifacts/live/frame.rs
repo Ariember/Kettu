@@ -57,7 +57,7 @@ impl Workbench {
             return None;
         }
         match &frame.status {
-            FrameStatus::Idle => None,
+            FrameStatus::Idle | FrameStatus::Native { .. } => None,
             FrameStatus::Opening => Some(
                 surface_card(t)
                     .w_full()

@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readdir, rm, rmdir, stat, utimes } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import process from 'node:process'
+import { scriptHostName } from './package-html.mjs'
 
 const source = resolve(process.argv[2])
 const runs = join(dirname(source), 'kettu-runs')
@@ -30,6 +31,7 @@ async function cleanOldRuns() {
     try {
       if (runnerAlive(Number(match[1])) || (await stat(dir)).mtimeMs >= cutoff) continue
       await rm(join(dir, name), { force: true })
+      await rm(join(dir, scriptHostName), { force: true })
       await rmdir(dir)
     } catch (error) {
       // Another runner may have cleaned it or a restarted window still owns the image.
@@ -43,6 +45,7 @@ await cleanOldRuns()
 const dir = await mkdtemp(join(runs, `run-${process.pid}-`))
 const image = join(dir, name)
 await copyFile(source, image)
+await copyFile(join(dirname(source), scriptHostName), join(dir, scriptHostName))
 const child = spawn(image, process.argv.slice(3), { stdio: 'inherit' })
 const [status] = await once(child, 'exit')
 process.exitCode = status ?? 1

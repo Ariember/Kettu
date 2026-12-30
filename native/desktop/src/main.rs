@@ -66,6 +66,7 @@ mod sidebar;
 mod sidechat;
 mod split;
 mod ssh_live;
+mod static_html;
 mod surfaces;
 mod tasks_live;
 mod terminal_live;

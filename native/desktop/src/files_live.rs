@@ -95,6 +95,7 @@ use gpui_component::input::EditorState;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    cell::OnceCell,
     collections::{BTreeSet, HashMap},
     rc::Rc,
 };
@@ -495,6 +496,7 @@ pub(crate) struct Text {
     pub _subscription: Subscription,
     pub version: Option<String>,
     pub baseline: SharedString,
+    pub preview_edits: OnceCell<SharedString>,
     pub size: u64,
     pub dirty: bool,
     pub redacted: bool,

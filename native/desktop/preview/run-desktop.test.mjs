@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -58,6 +58,10 @@ debug = 0
       '--',
       'with spaces',
     ]
+    const output = join(root, 'target', 'debug')
+    const host = 'gpui-html-script-host.exe'
+    await mkdir(output, { recursive: true })
+    await writeFile(join(output, host), 'old helper')
     await program('old')
     const child = spawn('cargo', [...args, '--wait'], options)
     let diagnostics = ''
@@ -70,11 +74,14 @@ debug = 0
       old = (await lines.next()).value
       assert.equal((await lines.next()).value, 'old with spaces')
       await utimes(dirname(old), 1, 1)
+      await writeFile(join(output, host), 'updated helper')
       await program('updated')
       const { stdout } = await run('cargo', args, options)
       const [image, message] = stdout.trim().split(/\r?\n/)
       assert.equal(message, 'updated with spaces')
       assert.notEqual(image, old)
+      assert.equal(await readFile(join(dirname(old), host), 'utf8'), 'old helper')
+      assert.equal(await readFile(join(dirname(image), host), 'utf8'), 'updated helper')
       assert.equal(child.exitCode, null)
       await stat(old)
       idle = dirname(image)

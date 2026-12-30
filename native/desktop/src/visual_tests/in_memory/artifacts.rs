@@ -273,6 +273,136 @@ fn card_opens_inline_and_switcher_returns_to_gallery() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn static_html_script_offer_does_not_open_a_webview_until_requested() {
+    use std::time::{Duration, Instant};
+
+    for (zh, dark, width, height) in [(false, false, 1380., 860.), (true, true, 680., 640.)] {
+        let (mut h, rx) = open(zh, dark, width, height);
+        h.update(|app, _, cx| {
+            let state = &mut app.live_artifacts;
+            state.frame.close();
+            let detail = state.detail.as_mut().unwrap();
+            detail.summary.kind = LiveKind::Web;
+            detail.content = serde_json::from_value(json!({
+                "kind":"web", "entryPath":"index.html", "fileCount":1, "totalBytes":128
+            }))
+            .unwrap();
+            cx.notify();
+        });
+        h.draw();
+        let (id, token, req) = command(&rx, "openFrame");
+        assert_eq!(req["preferStatic"], true);
+        receive(
+            &mut h,
+            id,
+            token,
+            Ok(json!({
+                "action":"openFrame", "artifactId":FIRST, "version":1, "path":"index.html",
+                "staticHtml":"<p>Page</p><script>document.querySelector('p').textContent='changed'</script>",
+                "hasScript":true
+            })),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while bounds("html-trust-run").is_err() {
+            assert!(Instant::now() < deadline, "missing native script offer");
+            std::thread::sleep(Duration::from_millis(10));
+            h.draw();
+        }
+        assert!(bounds("html-stop").is_err());
+        assert!(bounds("html-use-browser").unwrap().right() <= px(width));
+        assert!(h.read(|app, _| app.live_artifacts.frame.inline_surface().is_none()));
+        click(&mut h, "html-use-browser");
+        let (_, _, req) = command(&rx, "openFrame");
+        assert_eq!(req["inline"], true);
+        assert_eq!(req["path"], "index.html");
+        assert_eq!(req["version"], 1);
+        assert!(req.get("preferStatic").is_none());
+        assert!(bounds("static-html-preview").is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn static_html_renders_in_gpui_until_the_page_needs_the_browser() {
+    use std::time::{Duration, Instant};
+
+    for (zh, dark, width, height) in [(false, false, 1380., 860.), (true, true, 680., 640.)] {
+        let (mut h, rx) = open(zh, dark, width, height);
+        h.update(|app, _, cx| {
+            let state = &mut app.live_artifacts;
+            state.frame.close();
+            let detail = state.detail.as_mut().unwrap();
+            detail.summary.kind = LiveKind::Web;
+            detail.content = serde_json::from_value(json!({
+                "kind":"web", "entryPath":"index.html", "fileCount":1, "totalBytes":128
+            }))
+            .unwrap();
+            cx.notify();
+        });
+        h.draw();
+        let (id, token, req) = command(&rx, "openFrame");
+        assert_eq!(req["preferStatic"], true);
+        let page = json!({
+            "action":"openFrame", "artifactId":FIRST, "version":1, "path":"index.html",
+            "staticHtml":"<div style='height:32px;background:#35b481'>Report</div>"
+        });
+        receive(&mut h, id, token, Ok(page.clone()));
+        assert!(h.read(|app, _| app.live_artifacts.frame.inline_surface().is_none()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while bounds("static-html-content").is_err() {
+            assert!(Instant::now() < deadline, "missing native HTML scene");
+            std::thread::sleep(Duration::from_millis(10));
+            h.draw();
+        }
+        let area = bounds("static-html-content").unwrap();
+        assert!(area.size.height > px(200.) && area.size.width > px(200.));
+        h.update(|_, window, _| {
+            let marker = gpui::Background::from(gpui::rgb(0x35b481));
+            let area = area.scale(window.scale_factor());
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|q| { q.background == marker && area.contains(&q.bounds.center()) }),
+                "missing page background"
+            );
+        });
+        click(&mut h, "artifact-zoom-in");
+        assert!(h.read(|app, _| matches!(
+            app.live_artifacts.frame.status,
+            FrameStatus::Native {
+                has_script: false,
+                ..
+            }
+        )));
+        assert!(bounds("html-trust-run").is_err());
+        click(
+            &mut h,
+            if zh {
+                "artifact-mode-comment"
+            } else {
+                "artifact-mode-edit"
+            },
+        );
+        let (id, token, req) = command(&rx, "openFrame");
+        assert_eq!(req["inline"], true);
+        assert!(req.get("preferStatic").is_none());
+        assert!(bounds("static-html-preview").is_err());
+        receive(&mut h, id, token, Ok(page.clone()));
+        assert_eq!(
+            h.read(|app, _| app.live_artifacts.frame.status.clone()),
+            FrameStatus::Error("invalid_response".into())
+        );
+        click(&mut h, "artifact-mode-view");
+        let (id, token, req) = command(&rx, "openFrame");
+        assert_eq!(req["preferStatic"], true);
+        receive(&mut h, id, token, Ok(page));
+        assert!(bounds("static-html-preview").is_ok());
+    }
+}
+
 #[test]
 fn embedded_page_dock_changes_the_viewport_and_reloads_the_same_artifact() {
     for (zh, dark, width, height) in [(true, false, 1730., 980.), (false, true, 680., 640.)] {

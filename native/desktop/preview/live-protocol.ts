@@ -370,7 +370,7 @@ export type LiveResponse =
 // the original document on the exact local reply may cross the GPUI pipe
 // verbatim. A shape or flag from the host cannot opt in.
 const editorText = new WeakMap<object, string>()
-const artifactHtml = new WeakMap<object, string>()
+const artifactHtml = new WeakMap<object, { field: string; text: string }>()
 
 export function editorDocument<T extends { kind: 'text'; text: string }>(document: T): T {
   editorText.set(document, document.text)
@@ -378,9 +378,16 @@ export function editorDocument<T extends { kind: 'text'; text: string }>(documen
 }
 
 export function artifactDocument<
-  T extends { action: 'openFrame' | 'prepareCapture'; document: string },
+  T extends
+    | { action: 'openFrame' | 'prepareCapture'; document: string }
+    | { action: 'openFrame'; staticHtml: string },
 >(reply: T): T {
-  artifactHtml.set(reply, reply.document)
+  artifactHtml.set(
+    reply,
+    'staticHtml' in reply
+      ? { field: 'staticHtml', text: reply.staticHtml }
+      : { field: 'document', text: reply.document },
+  )
   return reply
 }
 
@@ -410,8 +417,10 @@ export function encodeLiveJsonFrame(
       if (reply && this === reply.data) {
         if (reply.service === 'files' && key === 'text' && editorText.get(this) === value)
           return value
-        if (reply.service === 'artifacts' && key === 'document' && artifactHtml.get(this) === value)
-          return value
+        if (reply.service === 'artifacts') {
+          const html = artifactHtml.get(this)
+          if (html?.field === key && html.text === value) return value
+        }
       }
       return redact(value)
     }) + '\n'

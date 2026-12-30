@@ -510,13 +510,199 @@ fn closing_a_file_does_not_transfer_its_encoding_menu_to_the_next_tab() {
     assert!(bounds("live-more-copy-abs").is_err());
 }
 
+fn click(h: &mut Harness, id: &str) {
+    h.window
+        .simulate_click(bounds(id).unwrap().center(), MouseButton::Left);
+    h.draw();
+}
+
+#[test]
+fn static_html_files_offer_only_inline_scripts_from_the_current_draft() {
+    for (zh, dark, width, height) in [(true, true, 680., 640.), (false, false, 1380., 860.)] {
+        let (mut h, requests) = files(zh, dark, width, height);
+        load_text(&mut h, &requests, "demo.html");
+        h.window
+            .simulate_input("<script>throw Error('only after approval')</script>");
+        h.draw();
+        click(&mut h, "live-preview");
+        wait_for_html(&mut h, "html-trust-run");
+        assert!(bounds("html-stop").is_err() && bounds("html-preview-error").is_err());
+        assert!(bounds("html-trust-run").unwrap().right() <= px(width));
+        click(&mut h, "live-source");
+        key(&mut h, "ctrl-end");
+        h.window.simulate_input("<script src='app.js'></script>");
+        h.draw();
+        click(&mut h, "live-preview");
+        wait_for_html(&mut h, "html-preview-status");
+        assert!(bounds("html-trust-run").is_err());
+        assert!(bounds("live-html-preview").is_ok());
+        while let Ok(command) = requests.try_recv() {
+            assert!(
+                !matches!(command.request, Request::Service { service: "files", data, .. }
+                if matches!(data["action"].as_str(), Some("htmlPreview" | "read" | "write")))
+            );
+        }
+        click(&mut h, "live-html-preview");
+        let (_, request) = file_request(&requests, "htmlPreview");
+        assert_eq!(
+            request,
+            json!({"action": "htmlPreview", "path": "demo.html", "project": "E:/project"})
+        );
+    }
+}
+
+fn wait_for_html(h: &mut Harness, target: &str) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while bounds(target).is_err() {
+        assert!(std::time::Instant::now() < end, "missing {target}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.draw();
+    }
+}
+
+#[test]
+#[ignore = "requires gpui-html-script-host next to the test executable"]
+fn trusted_html_interaction_changes_pixels_and_stop_restores_the_snapshot() {
+    fn marker(h: &mut Harness, color: u32) -> gpui::Point<gpui::Pixels> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            h.draw();
+            if let Ok(area) = bounds("static-html-content")
+                && let Some(center) = h.update(|_, window, _| {
+                    let scale = window.scale_factor();
+                    let area = area.scale(scale);
+                    window
+                        .painted_quads()
+                        .iter()
+                        .find(|q| {
+                            q.background == gpui::Background::from(gpui::rgb(color))
+                                && area.contains(&q.bounds.center())
+                        })
+                        .map(|q| q.bounds.center().map(|p| px(p.0 / scale)))
+                })
+            {
+                return center;
+            }
+            assert!(std::time::Instant::now() < end, "missing marker {color:x}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let (mut h, requests) = files(false, false, 1380., 860.);
+    load_text(&mut h, &requests, "counter.html");
+    h.window.simulate_input(
+        r#"<style>
+        button { width:110px; height:48px; background:#35b481 }
+        button.ready { background:#a35813 }
+        button.done { background:#236cb3 }
+        </style><button id="b">Press</button><script>
+        const b = document.getElementById('b');
+        b.classList.add('ready');
+        b.addEventListener('click', () => b.classList.add('done'));
+        </script>"#,
+    );
+    h.draw();
+    click(&mut h, "live-preview");
+    wait_for_html(&mut h, "html-trust-run");
+    marker(&mut h, 0x35b481);
+    click(&mut h, "html-trust-run");
+    let pos = marker(&mut h, 0xa35813);
+    h.window.simulate_mouse_move(pos);
+    h.draw();
+    h.window.simulate_click(pos, MouseButton::Left);
+    marker(&mut h, 0x236cb3);
+    click(&mut h, "html-stop");
+    marker(&mut h, 0x35b481);
+    assert!(bounds("html-stop").is_err());
+    click(&mut h, "html-trust-run");
+    marker(&mut h, 0xa35813);
+    click(&mut h, "live-source");
+    click(&mut h, "live-preview");
+    wait_for_html(&mut h, "html-trust-run");
+    marker(&mut h, 0x35b481);
+}
+
+#[test]
+#[ignore = "requires gpui-html-script-host next to the test executable"]
+fn trusted_html_script_failure_preserves_the_static_page_and_requires_new_approval() {
+    let (mut h, requests) = files(true, true, 680., 640.);
+    load_text(&mut h, &requests, "error.html");
+    h.window
+        .simulate_input("<p>Report</p><script>throw Error('test')</script>");
+    h.draw();
+    click(&mut h, "live-preview");
+    wait_for_html(&mut h, "html-trust-run");
+    click(&mut h, "html-trust-run");
+    wait_for_html(&mut h, "html-preview-error");
+    wait_for_html(&mut h, "static-html-content");
+    assert!(bounds("html-trust-run").is_ok() && bounds("html-stop").is_err());
+    assert!(bounds("html-preview-error").is_ok());
+}
+
+#[test]
+fn static_html_preview_uses_unsaved_edits_without_opening_the_browser() {
+    for (zh, dark, width, height) in CASES {
+        let (mut h, requests) = files(zh, dark, width, height);
+        let path = if zh { "report.HTM" } else { "report.html" };
+        load_text(&mut h, &requests, path);
+        let mut expected = String::from("base");
+        for addition in ["<h1>Report</h1>", "<p>Details</p>"] {
+            assert!(bounds("static-html-preview").is_err());
+            h.window.simulate_input(addition);
+            h.draw();
+            expected.push_str(addition);
+            click(&mut h, "live-preview");
+            let area = bounds("static-html-preview").unwrap();
+            assert!(area.left() >= px(0.) && area.right() <= px(width));
+            assert!(area.top() >= px(0.) && area.bottom() <= px(height));
+            h.read(|app, _| {
+                let ws = &app.live_files.projects[&app.file_project_index().unwrap()];
+                let Document::Text(text) = &ws.documents[path] else {
+                    panic!("expected editable HTML")
+                };
+                assert!(text.dirty);
+                assert_eq!(text.preview_edits.get().unwrap().as_ref(), expected);
+                assert_eq!(text.baseline.as_ref(), "base");
+            });
+            click(&mut h, "live-source");
+        }
+        click(&mut h, "live-preview");
+        h.update(|app, window, cx| assert!(app.open_live_file_at_line(path, 1, true, window, cx)));
+        h.draw();
+        assert!(bounds("static-html-preview").is_err());
+        while let Ok(command) = requests.try_recv() {
+            assert!(!matches!(
+                command.request,
+                Request::Service { service: "files", data, .. }
+                    if matches!(data["action"].as_str(), Some("htmlPreview" | "read" | "write"))
+            ));
+        }
+    }
+}
+
+#[test]
+fn static_html_preview_requires_complete_unmasked_text() {
+    let (mut h, requests) = files(false, false, 1380., 860.);
+    for (path, reply) in [
+        (
+            "masked.html",
+            json!({"kind":"text","text":"***","size":3,"redacted":true}),
+        ),
+        ("binary.html", json!({"kind":"binary","size":100})),
+        ("large.html", json!({"kind":"too-large","size":11_000_000})),
+    ] {
+        h.update(|app, _, cx| assert!(app.open_live_file(path, false, cx)));
+        h.draw();
+        let (token, request) = file_request(&requests, "read");
+        assert_eq!(request["path"], path);
+        h.update(|app, window, cx| app.receive_files(0, token, Ok(reply), window, cx));
+        h.draw();
+        assert!(bounds("live-preview").is_err());
+        assert!(bounds("static-html-preview").is_err());
+    }
+}
+
 #[test]
 fn markdown_tools_switch_modes_and_open_encoding_beside_the_document_menu() {
-    let click = |h: &mut Harness, id: &str| {
-        h.window
-            .simulate_click(bounds(id).unwrap().center(), MouseButton::Left);
-        h.draw();
-    };
     for (zh, dark, width, height) in CASES {
         let (mut h, requests) = files(zh, dark, width, height);
         let path = "CONTRIBUTING.md";
