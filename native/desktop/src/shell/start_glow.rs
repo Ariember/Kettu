@@ -8,8 +8,8 @@ use crate::{
     ui::{icon, row, test_target},
 };
 use gpui::{
-    AnyElement, Bounds, Context, Div, PathBuilder, Pixels, RenderImage, Role, WeakEntity, Window,
-    canvas, point, prelude::*, px,
+    AnyElement, Bounds, Context, Corners, Div, PathBuilder, Pixels, RenderImage, Role, WeakEntity,
+    Window, canvas, point, prelude::*, px, size,
 };
 use gpui_component::tooltip::Tooltip;
 use palette::Palette;
@@ -158,6 +158,7 @@ impl Glow {
         &mut self,
         stage: Bounds<Pixels>,
         composer: Bounds<Pixels>,
+        round_bottom_right: bool,
         mut options: Options,
         palette: Palette,
         window: &mut Window,
@@ -232,11 +233,62 @@ impl Glow {
             }));
         }
         if let Some(image) = &self.frame
-            && let Err(error) =
-                window.paint_image(bounds, bounds, px(0.).into(), image.clone(), 0, false)
+            && let Err(error) = window.paint_image(
+                bounds,
+                padded_image_bounds(bounds, image),
+                glow_corners(stage, bounds, round_bottom_right),
+                image.clone(),
+                0,
+                false,
+            )
         {
             eprintln!("Cannot paint new session glow: {error}");
         }
+    }
+}
+
+fn padded_image_bounds(bounds: Bounds<Pixels>, image: &RenderImage) -> Bounds<Pixels> {
+    let tile = image.size(0);
+    let gutter = shader::GUTTER as i32;
+    if tile.width.0 <= 2 * gutter || tile.height.0 <= 2 * gutter {
+        return bounds;
+    }
+    let inner_w = (tile.width.0 - 2 * gutter) as f32;
+    let inner_h = (tile.height.0 - 2 * gutter) as f32;
+    let pad_x = bounds.size.width * (gutter as f32 / inner_w);
+    let pad_y = bounds.size.height * (gutter as f32 / inner_h);
+    Bounds {
+        origin: bounds.origin - point(pad_x, pad_y),
+        size: size(
+            bounds.size.width + pad_x * 2.,
+            bounds.size.height + pad_y * 2.,
+        ),
+    }
+}
+
+fn glow_corners(
+    stage: Bounds<Pixels>,
+    bounds: Bounds<Pixels>,
+    round_bottom_right: bool,
+) -> Corners<Pixels> {
+    let radius = px((crate::settings::themes::radius("radius-card", 12.) - 1.).max(0.));
+    let at_bottom = bounds.bottom() >= stage.bottom() - px(0.5);
+    let bottom_left = if at_bottom && bounds.left() <= stage.left() + px(0.5) {
+        radius
+    } else {
+        px(0.)
+    };
+    let bottom_right =
+        if round_bottom_right && at_bottom && bounds.right() >= stage.right() - px(0.5) {
+            radius
+        } else {
+            px(0.)
+        };
+    Corners {
+        top_left: px(0.),
+        top_right: px(0.),
+        bottom_right,
+        bottom_left,
     }
 }
 
@@ -250,6 +302,7 @@ impl Workbench {
     pub(super) fn start_glow(
         &self,
         index: usize,
+        round_bottom_right: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Layer {
@@ -273,7 +326,15 @@ impl Workbench {
             move |stage, _, window, cx| {
                 if let Some(bounds) = measured.get() {
                     state.update(cx, |glow, cx| {
-                        glow.paint(stage, bounds, options, palette, window, cx)
+                        glow.paint(
+                            stage,
+                            bounds,
+                            round_bottom_right,
+                            options,
+                            palette,
+                            window,
+                            cx,
+                        )
                     });
                 }
             },
@@ -406,5 +467,86 @@ mod tests {
             normal.step(off, None, now + FRAME * i);
         }
         assert_eq!(normal.shown, 0.);
+    }
+
+    #[test]
+    fn padded_image_bounds_insets_atlas_sampling_by_one_gutter_texel() {
+        let palette = Palette::new(Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        });
+        let light = Light {
+            time: 40.,
+            open: 1.,
+            strength: 1.,
+            pointer: [0.; 3],
+        };
+        let gutter = shader::GUTTER as i32;
+        for (region, bounds) in [
+            (
+                [-2., -2., 4., 4.],
+                Bounds::new(point(px(260.), px(45.)), size(px(12.), px(12.))),
+            ),
+            (
+                [-500., -300., 1000., 600.],
+                Bounds::new(point(px(261.), px(45.)), size(px(1000.), px(600.))),
+            ),
+            // Mid-resize case: cached image dimensions differ from current bounds.
+            (
+                [-320., -200., 640., 400.],
+                Bounds::new(point(px(261.), px(45.)), size(px(1380.), px(920.))),
+            ),
+            (
+                [-1200., -900., 2400., 1800.],
+                Bounds::new(point(px(1.), px(45.)), size(px(1920.), px(1080.))),
+            ),
+        ] {
+            let image = Surface {
+                region,
+                half_height: 56.,
+                radius: 16.,
+                palette,
+            }
+            .draw(light);
+            let image_bounds = padded_image_bounds(bounds, &image);
+            let visible = bounds.intersect(&image_bounds);
+            assert_eq!(visible, bounds);
+            let tile = image.size(0);
+            let x_off = ((visible.origin.x - image_bounds.origin.x) / image_bounds.size.width
+                * tile.width.0 as f32)
+                .round() as i32;
+            let y_off = ((visible.origin.y - image_bounds.origin.y) / image_bounds.size.height
+                * tile.height.0 as f32)
+                .round() as i32;
+            let sub_w =
+                (visible.size.width / image_bounds.size.width * tile.width.0 as f32).round() as i32;
+            let sub_h = (visible.size.height / image_bounds.size.height * tile.height.0 as f32)
+                .round() as i32;
+            assert_eq!(x_off, gutter);
+            assert_eq!(y_off, gutter);
+            assert_eq!(sub_w, tile.width.0 - 2 * gutter);
+            assert_eq!(sub_h, tile.height.0 - 2 * gutter);
+        }
+    }
+
+    #[test]
+    fn glow_corners_round_only_exposed_bottom_sheet_corners() {
+        let stage = Bounds::new(point(px(261.), px(45.)), size(px(900.), px(700.)));
+        let full = glow_corners(stage, stage, true);
+        assert_eq!(full.top_left, px(0.));
+        assert_eq!(full.top_right, px(0.));
+        assert!(full.bottom_left > px(0.));
+        assert_eq!(full.bottom_right, full.bottom_left);
+
+        let docked_board = glow_corners(stage, stage, false);
+        assert_eq!(docked_board.bottom_left, full.bottom_left);
+        assert_eq!(docked_board.bottom_right, px(0.));
+
+        let inset = Bounds::new(point(px(261.), px(45.)), size(px(900.), px(500.)));
+        assert_eq!(glow_corners(stage, inset, true), Corners::all(px(0.)));
     }
 }

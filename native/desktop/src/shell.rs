@@ -1510,7 +1510,8 @@ impl Workbench {
             } else if self.settings.theme_background("window", t, 0.).is_none()
                 && !self.is_workflow_text_only(index)
             {
-                let glow = self.start_glow(index, window, cx);
+                let round_bottom_right = float_layout.is_none_or(|fl| fl.overlay);
+                let glow = self.start_glow(index, round_bottom_right, window, cx);
                 stage = stage.child(glow.underlay);
                 glow_switch = Some(glow.switch);
                 glow_composer = Some(glow.composer);
