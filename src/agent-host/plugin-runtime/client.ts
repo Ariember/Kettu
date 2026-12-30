@@ -121,6 +121,11 @@ export class PluginHostClient {
     this.now = options.now ?? Date.now
   }
 
+  /** Whether any plugin host calls, startup waiters, or activations are in flight. */
+  hasActiveWork(): boolean {
+    return this.pending.size > 0 || this.waiters.size > 0 || this.inFlightActivations.size > 0
+  }
+
   /**
    * Makes an installed plugin's script known, or replaces what was known of it; nothing is
    * loaded until something it declares wakes it. `permissions` are the ones the user agreed to

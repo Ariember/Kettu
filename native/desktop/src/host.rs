@@ -220,6 +220,12 @@ struct Response {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Update {
+    #[serde(skip)]
+    Native,
+    Quiescent {
+        seen: u64,
+        resume: serde_json::Value,
+    },
     Ready,
     ShowWindow,
     Service(services::Frame),
@@ -432,6 +438,7 @@ pub(crate) struct Host {
     connection: transport::Connection,
     sessions: HashMap<usize, RemoteSession>,
     pub(crate) ready: bool,
+    native: bool,
     notifications: notifications::Tracker,
 }
 
@@ -1196,6 +1203,7 @@ impl Workbench {
             connection,
             sessions: HashMap::new(),
             ready: false,
+            native: false,
             notifications: if allow_notifications {
                 notifications::Tracker::enabled()
             } else {
@@ -1331,6 +1339,8 @@ impl Workbench {
             return Err("Unexpected test host response");
         };
         match update {
+            Update::Native => host.native = true,
+            Update::Quiescent { .. } => return Err("unsupported_version"),
             Update::ShowWindow => notifications::activate_notification_window(window, cx),
             Update::Ready if self.live.is_none() => host.ready = true,
             Update::Ready => return Err("unsupported_version"),
@@ -1641,6 +1651,10 @@ impl Workbench {
         if self.send_host(Request::Context, cx) {
             self.sessions[self.active].begin_context_read();
         }
+    }
+
+    pub(crate) fn native_host(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.native)
     }
 
     pub(crate) fn sync_host_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {

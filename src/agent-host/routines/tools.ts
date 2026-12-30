@@ -756,6 +756,14 @@ export class RoutineTools {
 
   constructor(private readonly deps: RoutineToolsDeps) {}
 
+  /** Whether any routine tool approval cards are currently pending. */
+  hasPending(): boolean {
+    for (const list of this.jobs.values()) {
+      if (list.length > 0) return true
+    }
+    return false
+  }
+
   private now(): number {
     return this.deps.now?.() ?? Date.now()
   }

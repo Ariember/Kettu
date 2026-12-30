@@ -49,6 +49,11 @@ export class ArtifactConsents {
 
   constructor(private readonly deps: ConsentDeps) {}
 
+  /** Whether any artifact capability approval prompts are open. */
+  hasPending(): boolean {
+    return this.pending.size > 0
+  }
+
   private now(): number {
     return (this.deps.now ?? Date.now)()
   }

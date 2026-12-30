@@ -195,6 +195,11 @@ export class FileAccessTools {
 
   constructor(private readonly deps: FileAccessToolsDeps) {}
 
+  /** Whether any macOS file access requests are currently awaiting user action. */
+  hasPending(): boolean {
+    return this.preWaits.size > 0 || this.waits.size > 0
+  }
+
   private get homeDir(): string {
     return this.deps.homeDir ?? homedir()
   }

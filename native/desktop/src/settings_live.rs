@@ -1818,7 +1818,16 @@ impl Workbench {
             ob.sync_language(self.settings.language);
         }
         self.apply_theme(window, cx);
-        self.sync_native_theme(cx);
+        if !self.native_host()
+            || self.settings.color_theme != "kettu"
+            || self
+                .settings
+                .theme_mix
+                .as_object()
+                .is_none_or(|mix| !mix.is_empty())
+        {
+            self.sync_native_theme(cx);
+        }
     }
 
     fn install_preferences(
@@ -2268,16 +2277,20 @@ impl Workbench {
                     saved.general.archive_inactive_days,
                     saved.general.archive_inactive_confirmed_days,
                 );
-                self.load_site_visits(cx);
+                if !self.native_host() {
+                    self.load_site_visits(cx);
+                }
                 self.apply_initial_live_board_view(&saved, cx);
                 self.apply_initial_live_terminal_dock(&saved, cx);
                 self.sync_live_settings(cx);
                 let can_open_onboarding = self.restore_live_selection(&saved, window, cx);
                 self.handle_initial_live_onboarding(&saved, can_open_onboarding, cx);
-                self.load_live_account(cx);
-                self.ensure_live_plan_limits_loaded(cx);
+                if !self.native_host() {
+                    self.load_live_account(cx);
+                    self.ensure_live_plan_limits_loaded(cx);
+                    self.refresh_live_agents_overview(cx);
+                }
                 self.refresh_today(cx);
-                self.refresh_live_agents_overview(cx);
             }
             (Some(sent), Some(saved)) => {
                 self.live_settings.failed = false;

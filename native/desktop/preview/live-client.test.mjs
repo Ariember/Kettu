@@ -153,6 +153,22 @@ export async function verifyLiveClient(LiveClient) {
       ['scratch', '', true],
     ],
   )
+  const resume = client.sleepState()
+  assert.ok(resume)
+  assert.deepEqual(resume.rows, {})
+  assert.equal(resume.visible, true)
+  assert.equal(JSON.stringify(resume).includes(hidden), false)
+  const revived = []
+  const next = new LiveClient(port, (frame) => revived.push(frame))
+  await next.start({
+    ...resume,
+    sessions: [...resume.sessions, ['removed', '00000000-0000-4000-9000-000000000001']],
+  })
+  assert.deepEqual(revived[0], catalog)
+  await next.restoreRows(resume)
+  assert.equal(paramsFor('sessions.create').length, 0)
+  assert.equal(paramsFor('sessions.prompt').length, 0)
+  await next.close()
   await client.loadAgents()
   const [installed] = frames.splice(0)
   assert.equal(installed.op, 'agents')

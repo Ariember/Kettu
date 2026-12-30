@@ -8872,6 +8872,82 @@ export class AgentHost {
     return this.folderChange.held ? t('project.folderChanging') : null
   }
 
+  /**
+   * Synchronous authoritative check for whether this host has in-flight sessions, running
+   * background/bot/routine/workflow work, active approvals or host calls, installs/downloads,
+   * live SSH state, active plugin work, or connected remote devices.
+   */
+  get hasActiveWork(): boolean {
+    return (
+      this.startupLoading ||
+      this.hub.activeRequestCount > 0 ||
+      this.hub.hasRemoteDevicePorts() ||
+      this.folderChange.held ||
+      this.folderChange.state().current !== null ||
+      this.sessions.busy().length > 0 ||
+      this.sessions.hasActiveTurn() ||
+      this.botWorking ||
+      this.sessions.hasWorkingBotWork() ||
+      this.routines.activeRuns().length > 0 ||
+      this.tasks.hasActiveWork() ||
+      this.autofix.hasActiveWork() ||
+      this.bots.hasActiveWork() ||
+      this.webhookConnector.hasActiveConnection() ||
+      this.activeWorkflowPlans.size > 0 ||
+      this.inFlightListingTranslations.size > 0 ||
+      this.mcpChecking.size > 0 ||
+      this.runtimeRequests.hasPending() ||
+      this.cliSessionListeners.size > 0 ||
+      this.terminalTurns.size > 0 ||
+      this.deviceTurns.size > 0 ||
+      this.browserAsksInFlight.size > 0 ||
+      this.localComputerHold !== null ||
+      this.remoteComputerHold !== null ||
+      this.consents.hasPending() ||
+      this.pluginProjectAdds.hasPending() ||
+      this.settingsTools.hasPending() ||
+      this.routineTools.hasPending() ||
+      this.mcpTools.hasPending() ||
+      this.extensionTools.hasPending() ||
+      this.marketTools.hasPending() ||
+      this.genuiTools.hasPending() ||
+      this.decisionTools.hasPending() ||
+      this.fileAccessTools.hasPending() ||
+      this.browserCalls.size > 0 ||
+      this.deviceCalls.size > 0 ||
+      this.terminalCalls.size > 0 ||
+      this.bridgeCalls.hasPending() ||
+      this.pluginRemoteCalls.size > 0 ||
+      this.mcpInstallCalls.size > 0 ||
+      this.mcpBackupKeyCalls.size > 0 ||
+      this.pluginSecretCalls.size > 0 ||
+      this.botWebhookSecretCalls.size > 0 ||
+      this.botChannelSecretCalls.size > 0 ||
+      this.providerKeyCalls.size > 0 ||
+      this.marketCalls.size > 0 ||
+      this.trashCalls.size > 0 ||
+      this.revealCalls.size > 0 ||
+      this.openBrowserCalls.size > 0 ||
+      this.decisionRenderCalls.size > 0 ||
+      this.fileAccessProbeCalls.size > 0 ||
+      this.fileAccessPickCalls.size > 0 ||
+      this.fileAccessCopyProtectedCalls.size > 0 ||
+      this.fileAccessReopenCalls.size > 0 ||
+      this.proxyCalls.size > 0 ||
+      this.protocolBridgeCalls.size > 0 ||
+      this.settingsCalls.size > 0 ||
+      this.themeCalls.size > 0 ||
+      this.agents.hasActiveInstallOrDownload() ||
+      this.protocolBridgeInstall !== null ||
+      this.protocolBridgeStatus.state === 'downloading' ||
+      this.sshDraftProbes.size > 0 ||
+      this.sshSignIns.hasActive() ||
+      this.sshTools.hasActiveWork() ||
+      this.pluginWebSockets.hasOpenSockets() ||
+      this.pluginHost.hasActiveWork()
+    )
+  }
+
   busy(requestId: number): void {
     try {
       this.options.send({ type: 'host:busy', requestId, sessions: this.sessions.busy() })

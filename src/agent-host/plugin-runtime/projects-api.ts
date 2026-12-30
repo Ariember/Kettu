@@ -162,6 +162,11 @@ export class PluginProjectAddService implements PluginProjectsDeps {
     return typeof this.deps.platform === 'function' ? this.deps.platform() : this.deps.platform
   }
 
+  /** Whether any plugin project-add approval requests are pending or preparing. */
+  hasPending(): boolean {
+    return this.pending.size > 0 || this.preparing.size > 0
+  }
+
   private userDataPath(): string | undefined {
     return typeof this.deps.userDataPath === 'function'
       ? this.deps.userDataPath()

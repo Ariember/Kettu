@@ -414,6 +414,12 @@ export class TerminalService {
     return busy
   }
 
+  /** Whether any local terminal tab is live or opening, including detached tabs. */
+  hasActiveTerminals(): boolean {
+    if (this.closed) return false
+    return this.tabs.size > 0 || this.opening.size > 0
+  }
+
   /** Queries live busy terminals across all active tabs for update idle checks (tri-state fail-closed). */
   async busyTerminals(timeoutMs = 2000): Promise<{ ok: boolean; items: BusyTerminal[] }> {
     if (this.closed) return { ok: false, items: [] }

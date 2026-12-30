@@ -1,0 +1,90 @@
+//! Local desktop services. All disk and database work runs on a host thread.
+
+pub mod agents;
+pub mod background;
+pub mod catalog;
+pub mod files;
+pub mod history;
+pub mod profile;
+pub mod settings;
+pub mod usage;
+
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
+
+// Even SQLITE_OPEN_READ_ONLY creates WAL and SHM files on a checkpointed
+// database. Only use immutable mode when there is no journal to replay.
+fn read_database(path: &Path) -> Result<Connection, &'static str> {
+    let mut wal = false;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::symlink_metadata(&name) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err("needs_host");
+                    }
+                }
+                if !meta.is_file() {
+                    return Err("needs_host");
+                }
+                if suffix == "-journal" && meta.len() > 0 {
+                    return Err("needs_host");
+                }
+                if suffix == "-wal" && meta.len() > 0 {
+                    wal = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("needs_host"),
+        }
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = if wal {
+        Connection::open_with_flags(path, flags)
+    } else {
+        let escaped = path
+            .to_str()
+            .ok_or("needs_host")?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let escaped = escaped.replace('\\', "/");
+        let uri = format!("file:{escaped}?immutable=1");
+        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+    }
+    .map_err(|_| "needs_host")?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
+        .map_err(|_| "needs_host")?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a disposable profile written by the real desktop service"]
+    fn reopen_after_live_shutdown() {
+        let parent =
+            std::env::var_os("KETTU_TEST_PROFILE_PARENT").expect("isolated profile required");
+        let path = Path::new(&parent).join("Oinas");
+        assert!(path.starts_with(std::env::temp_dir()));
+        let _broker = profile::BrokerLock::acquire(&path).unwrap();
+        let _lock = profile::ProfileLock::acquire(&path).unwrap();
+        let (raw, _) = settings::load_settings(&path, false, None).expect("desktop settings");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(background::background(&path, &raw, now), Ok(None));
+        let catalog = catalog::catalog(&path).expect("desktop catalog");
+        assert_eq!(catalog["op"], "catalog");
+        usage::today(&path, &raw).expect("today's totals");
+    }
+}

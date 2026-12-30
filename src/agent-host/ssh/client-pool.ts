@@ -1004,6 +1004,11 @@ export class SshClientPool {
     this.systemTransport = new SystemSshTransport(systemOptions)
   }
 
+  /** Whether any pooled SSH connections, handshakes, or active streams exist. */
+  hasActiveConnections(): boolean {
+    return this.connections.size > 0 || this.connecting.size > 0 || this.activeStreams.size > 0
+  }
+
   private poolKey(sessionId: string, serverId: string): string {
     return `${sessionId}\0${serverId}`
   }

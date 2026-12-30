@@ -404,6 +404,11 @@ export class PortHub {
     return this.devices.get(portId) ?? null
   }
 
+  /** Whether at least one paired remote device port is currently connected. */
+  hasRemoteDevicePorts(): boolean {
+    return this.devices.size > 0
+  }
+
   /** Whether at least one full local desktop window port (non-device, non-panel) is connected. */
   hasLocalWindowPort(): boolean {
     for (const portId of this.ports.keys()) {

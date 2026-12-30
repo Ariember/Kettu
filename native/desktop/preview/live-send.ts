@@ -62,6 +62,10 @@ export class LiveSends {
     }
   }
 
+  canSleep(): boolean {
+    return !this.unanswered.size && !this.restoreSends.size
+  }
+
   close(): void {
     this.restoreSends.clear()
     for (const attempt of this.unanswered.values()) attempt.controller.abort()

@@ -3142,6 +3142,52 @@ export class BotManager {
   }
 
   /**
+   * Whether any Bot has active dispatched work, handoffs, report flushes, session lifecycle
+   * operations, or running channel connections.
+   */
+  hasActiveWork(): boolean {
+    if (
+      this.launchingWriters.size > 0 ||
+      this.handoffs.size > 0 ||
+      this.startingHandoffs.size > 0 ||
+      this.settlingHandoffs.size > 0 ||
+      this.reportTimers.size > 0 ||
+      this.flushingReports.size > 0 ||
+      this.readingWorkReply.size > 0 ||
+      this.mainSessionOpening.size > 0 ||
+      this.chatSessionOpening.size > 0 ||
+      this.retiringMainSessions.size > 0 ||
+      this.syncingArchivedChatSessions.size > 0 ||
+      this.stoppingSessions.size > 0 ||
+      this.botWrites.size > 0 ||
+      this.removing.size > 0 ||
+      this.channels.hasActiveActivity()
+    ) {
+      return true
+    }
+    for (const [botId, reports] of this.pendingReports) {
+      const bot = this.bots.get(botId)
+      if (!bot || bot.paused) continue
+      if (
+        reports.some(
+          (req) =>
+            req.archivedAt === null &&
+            !req.supersededBy &&
+            req.status !== 'cancelled' &&
+            BOT_TERMINAL_STATUSES.has(req.status),
+        )
+      ) {
+        return true
+      }
+    }
+    for (const req of this.requests.values()) {
+      if (req.archivedAt !== null || req.supersededBy) continue
+      if (BOT_WORKING_STATUSES.has(req.status)) return true
+    }
+    return false
+  }
+
+  /**
    * Whether `sessionId` is a Bot's main conversation with active dispatched work, outgoing handoffs,
    * or a pending completion report debounce, used by SessionManager to hold the main agent warm
    * across idle release windows until in-flight work settles.

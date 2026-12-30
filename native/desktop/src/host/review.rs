@@ -940,6 +940,7 @@ mod tests {
             },
             sessions: [(0, session)].into(),
             ready: true,
+            native: false,
             notifications: super::super::notifications::Tracker::disabled(),
         }
     }

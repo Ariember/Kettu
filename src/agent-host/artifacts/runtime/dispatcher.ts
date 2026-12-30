@@ -275,6 +275,11 @@ export class RuntimeRequests {
 
   constructor(private readonly dispatcher: RuntimeDispatcher) {}
 
+  /** Whether any artifact runtime requests are currently in flight. */
+  hasPending(): boolean {
+    return this.open.size > 0
+  }
+
   private run(
     key: string,
     artifactId: string,

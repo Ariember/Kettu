@@ -646,6 +646,11 @@ export class WebhookConnector {
 
   constructor(private readonly deps: WebhookConnectorDeps) {}
 
+  /** Whether the webhook connector is connected, connecting, or scheduled to retry. */
+  hasActiveConnection(): boolean {
+    return !this.disposed && (this.socket !== null || this.connecting || this.retryTimer !== null)
+  }
+
   /** The active webhook route key (e.g. `official:<accountId>` or `own:<origin>`), null when none. */
   setRoute(routeKey: string | null): void {
     if (routeKey === this.routeKey) return

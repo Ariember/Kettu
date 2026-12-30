@@ -620,6 +620,14 @@ export class MarketTools {
 
   constructor(private readonly deps: MarketToolsDeps) {}
 
+  /** Whether any Marketplace publish approval cards are currently pending. */
+  hasPending(): boolean {
+    for (const list of this.jobs.values()) {
+      if (list.length > 0) return true
+    }
+    return false
+  }
+
   /** Whether the host is signed in to a Kettu account with Kettu's services on, which lists them. */
   get on(): boolean {
     return this.deps.account() !== null

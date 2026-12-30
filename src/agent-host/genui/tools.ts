@@ -225,6 +225,14 @@ export class GenUiTools {
 
   constructor(private readonly deps: GenUiToolsDeps) {}
 
+  /** Whether any interactive UI render cards are currently pending. */
+  hasPending(): boolean {
+    for (const entries of this.jobs.values()) {
+      if (entries.size > 0) return true
+    }
+    return false
+  }
+
   /** Clears tracked blocking jobs once a session's turn finishes. */
   turnEnded(sessionId: string): void {
     this.jobs.delete(sessionId)

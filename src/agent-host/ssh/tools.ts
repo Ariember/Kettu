@@ -814,6 +814,19 @@ export class SshTools {
     return SSH_TOOLS
   }
 
+  /** Whether any SSH jobs, active leases, port forwards, or pooled connections are live. */
+  hasActiveWork(): boolean {
+    return (
+      this.pendingJobs.size > 0 ||
+      this.telling.size > 0 ||
+      this.turnAborts.size > 0 ||
+      this.approvedAborts.size > 0 ||
+      this.portForwards.list().length > 0 ||
+      this.leases.listActive().length > 0 ||
+      this.pool.hasActiveConnections()
+    )
+  }
+
   /** Called when the master toggle is turned off or the host shuts down. */
   disconnectAll(): void {
     this.disconnects++

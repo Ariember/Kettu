@@ -1407,7 +1407,8 @@ impl Workbench {
     /// Runs the passive millisecond-level directory existence check for the onboarding strip.
     /// Never downloads the migrator or opens external databases.
     pub(crate) fn ensure_onboarding_migration_detect(&mut self, cx: &mut Context<Self>) {
-        if self.live_migration.onboarding_strip_dismissed
+        if self.native_host()
+            || self.live_migration.onboarding_strip_dismissed
             || self.live.is_none()
             || !self.services_ready()
             || self.is_remote_workspace()

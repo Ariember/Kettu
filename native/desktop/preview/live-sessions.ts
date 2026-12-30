@@ -490,7 +490,7 @@ export class SessionDirectory {
 
   // The host sorts its catalog newest first, so a nested child may precede all its ancestors.
   // Keep unlinked records out of the desktop catalog until their parent is actually available.
-  catalog(sessions: SessionSummary[]): Summary[] {
+  catalog(sessions: SessionSummary[], previous?: ReadonlyMap<string, string>): Summary[] {
     const rows: Summary[] = []
     for (const s of sessions) {
       if (s.archivedAt != null) continue
@@ -498,7 +498,22 @@ export class SessionDirectory {
       else this.deferSubagent(s)
     }
     this.resolveSubagents(rows)
+    // A saved handle can only name a row authorized by this fresh catalog.
+    for (const row of rows) {
+      const handle = previous?.get(row.id)
+      const entry = this.handles.get(row.handle)
+      if (entry && handle && !this.handles.has(handle)) {
+        this.handles.delete(row.handle)
+        row.handle = handle
+        entry.summary.handle = handle
+        this.handles.set(handle, entry)
+      }
+    }
     return rows
+  }
+
+  desktopHandles(): [string, string][] {
+    return [...this.entries].map(([id, entry]) => [id, entry.summary.handle])
   }
 
   private deferSubagent(s: SessionSummary): void {

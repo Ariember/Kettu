@@ -433,6 +433,9 @@ impl Workbench {
         replace: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.native_host() {
+            return false;
+        }
         let Some((agent_id, project_path)) = self.draft_prepare_target(id) else {
             return false;
         };

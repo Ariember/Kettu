@@ -601,6 +601,19 @@ export class BotChannelManager {
     this.places = new ChannelPlaces(deps.lists ?? NO_CHANNEL_LISTS, parseGroup, parseDmPeer)
   }
 
+  /** Whether any Bot channels are running, connecting, processing inbound work, or persisting. */
+  hasActiveActivity(): boolean {
+    return (
+      !this.disposed &&
+      (this.runningKeys.size > 0 ||
+        this.runningConnections.size > 0 ||
+        this.activeConnects.size > 0 ||
+        this.inFlightDedup.size > 0 ||
+        this.drafts.size > 0 ||
+        this.persistLoop !== null)
+    )
+  }
+
   async load(options?: { deferSync?: boolean }): Promise<void> {
     try {
       const text = await readFile(this.metaFile, 'utf8')

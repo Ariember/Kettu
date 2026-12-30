@@ -532,6 +532,14 @@ export class ExtensionTools {
     this.authoring = new PluginAuthoring(deps)
   }
 
+  /** Whether any Marketplace extension approval cards are currently pending. */
+  hasPending(): boolean {
+    for (const list of this.jobs.values()) {
+      if (list.length > 0) return true
+    }
+    return false
+  }
+
   /** Whether Kettu's shared gate installs or switches extensions without a card in `sessionId`. */
   private passes(sessionId: string): boolean {
     return this.deps.gate?.(sessionId, 'extension.install') === 'allow'

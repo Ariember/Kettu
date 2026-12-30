@@ -247,6 +247,11 @@ export class SshSignIns {
     this.timings = { ...TIMINGS, ...deps.timings }
   }
 
+  /** Whether any interactive SSH sign-in prompts are currently active. */
+  hasActive(): boolean {
+    return this.flows.size > 0
+  }
+
   /** For a session's connections: any window with the user at it, those showing it first. */
   forSession(sessionId: string): SshSignIn {
     return (alias) =>

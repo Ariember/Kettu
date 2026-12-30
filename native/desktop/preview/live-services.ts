@@ -1184,6 +1184,10 @@ export class LiveServices {
     }
   }
 
+  canSleep(): boolean {
+    return !this.closing && !this.pending.size
+  }
+
   async drain(): Promise<void> {
     await Promise.all(this.pending.values())
   }

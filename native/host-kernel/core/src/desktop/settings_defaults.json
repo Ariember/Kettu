@@ -1,0 +1,240 @@
+{
+  "general": {
+    "language": "system",
+    "defaultAgent": null,
+    "defaultAgentUnset": "last",
+    "lastUsedAgent": null,
+    "sendKey": "enter",
+    "runningSend": "queue",
+    "restoreLastSession": true,
+    "openAtLogin": false,
+    "background": false,
+    "minimizeOnClose": false,
+    "trayIcon": true,
+    "newSessionList": "sessions",
+    "confirmQuitWhileRunning": true,
+    "sessionTitles": false,
+    "promptSuggestions": true,
+    "replyCards": "auto",
+    "lightModel": {
+      "mode": "small"
+    },
+    "localizeUpstreamTitles": false,
+    "sessionTitleConstraints": "",
+    "thinkingTranslationModel": {
+      "mode": "follow"
+    },
+    "continueAfterLimit": false,
+    "autoSwitchAccountOnLimit": false,
+    "autoArchiveFinishedSessions": true,
+    "autoArchiveFinishedBotWork": false,
+    "archiveInactiveDays": null,
+    "archiveInactiveConfirmedDays": null,
+    "scratchSessionSubdirs": true,
+    "autoResumeAfterUpdate": false,
+    "strictPermissions": false,
+    "toolLoopAbortCap": null
+  },
+  "idleSessions": {
+    "release": "auto",
+    "outOfView": 5,
+    "inView": 30,
+    "limit": null,
+    "compact": false,
+    "compactMinPercent": 50,
+    "compactLeadMinutes": 5,
+    "compactShortCache": false
+  },
+  "startedSessions": {
+    "working": null,
+    "reports": null,
+    "unarchived": null
+  },
+  "browser": {
+    "defaultEngine": "builtin",
+    "isolateTabs": true,
+    "autoCloseTabs": true,
+    "idleDetach": "60s",
+    "autoTakeOverOnInteract": false
+  },
+  "bots": {
+    "maxConcurrent": null,
+    "allowAgentHandoff": true
+  },
+  "workflow": {
+    "enabled": true,
+    "maxWorkingSteps": 6,
+    "defaultStepAgent": {
+      "mode": "session"
+    },
+    "customModels": {},
+    "customModelTiers": {}
+  },
+  "appearance": {
+    "theme": "system",
+    "colorTheme": "kettu",
+    "themeMix": {},
+    "themeComponents": {},
+    "trustInKettuLook": false,
+    "macSyncAppBundleIcon": false,
+    "trayWidgets": [
+      { "kind": "new-session", "size": "4x1" },
+      { "kind": "remote", "size": "2x1" },
+      { "kind": "island", "size": "1x1" },
+      { "kind": "sound", "size": "1x1" },
+      { "kind": "usage", "size": "4x2" },
+      { "kind": "limits", "size": "4x2" }
+    ],
+    "appIcon": "kettu",
+    "trayIconStyle": null,
+    "trayIconColor": "#FA5615",
+    "alwaysOnTop": false,
+    "uiSize": 13,
+    "textSize": 15,
+    "codeLigatures": false,
+    "codeSize": 12,
+    "conversationWidth": "standard",
+    "codeBlockWrap": false,
+    "codeBlockExpand": false,
+    "zoom": 1,
+    "sidebarHover": true,
+    "sidebarAutoFollow": true,
+    "closeSidePanelWithLastTab": false,
+    "sidebarArrangement": "byHost",
+    "pluginSlots": {},
+    "sidebarStyle": "classic",
+    "sidebarActivityTime": true,
+    "projectSort": "manual",
+    "thisComputerName": "thisComputer",
+    "backgroundMotion": false,
+    "sidebarOrder": ["overview", "artifacts", "routines", "marketplace", "usage", "remoteDesktop"],
+    "sidebarHidden": [],
+    "toolbarLeft": ["pin"],
+    "toolbarRight": [
+      "search",
+      "activity",
+      "new-session",
+      "overview",
+      "all-history",
+      "terminal",
+      "settings"
+    ],
+    "toolbarHidden": ["new-session", "overview", "all-history", "terminal", "settings"],
+    "fonts": {},
+    "effortGlow": false,
+    "effortStyle": "morph",
+    "effortTranslated": false,
+    "modelLine": {
+      "order": ["model", "effort", "source"],
+      "hidden": [],
+      "source": "nearest"
+    },
+    "newSessionGlow": true,
+    "powerSaving": false,
+    "reduceMotion": "system"
+  },
+  "thread": {
+    "restorePromptOnCancel": false,
+    "restoreAttachmentsOnCancel": false,
+    "guidedQuestions": false,
+    "autoExpandTools": "none",
+    "autoExpandDepth": "details",
+    "autoCollapseAfterTurn": false,
+    "outlineSummaries": true,
+    "promptCacheExpiryNotice": true,
+    "promptCacheDropNotice": false,
+    "autoHideFloatingBoard": true,
+    "confirmLinks": true,
+    "openLinksIn": "browser",
+    "alwaysOpenIn": {},
+    "thoughtExpand": "collapsed",
+    "autoTranslateThoughts": false,
+    "webLinkPreviews": true
+  },
+  "notifications": {
+    "permission": true,
+    "turnEnded": true,
+    "error": true,
+    "routines": true,
+    "subSessions": false,
+    "botWork": false,
+    "plugins": true,
+    "pluginKinds": {},
+    "island": true,
+    "islandStyle": "auto",
+    "updates": true,
+    "planLimits": true,
+    "sound": false,
+    "soundTiming": "background",
+    "toastDuration": "6s",
+    "sounds": {
+      "approval": "glass",
+      "turnEnded": "pop",
+      "bot": "tink",
+      "subtask": "none",
+      "error": "basso"
+    },
+    "badge": true
+  },
+  "shortcuts": {
+    "overrides": {},
+    "stopSession": "esc",
+    "toggleWindow": "",
+    "captureArea": "",
+    "captureAreaGlobal": false
+  },
+  "git": {
+    "backgroundFetch": false,
+    "newSessionWorkspace": "local",
+    "autoFixMaxFailures": 3
+  },
+  "terminal": {
+    "fontSize": 13,
+    "ctrlCopyPaste": false
+  },
+  "updates": {
+    "checkAgents": true,
+    "autoUpdateSafeExtensions": false,
+    "automatic": "download",
+    "channel": "stable",
+    "source": "auto"
+  },
+  "usage": {
+    "fromComputer": false,
+    "sidebar": "today",
+    "limits": "used",
+    "tokenUnit": "locale",
+    "turnDisplay": "cost",
+    "indicators": ["context", "quota", "reset"]
+  },
+  "cloud": {
+    "enabled": true,
+    "marketplaceCatalog": false
+  },
+  "cli": {
+    "agents": {
+      "enabled": false
+    }
+  },
+  "remoteDesktop": {
+    "defaultQuality": "auto",
+    "autoLockOnDisconnect": false,
+    "smartModifierMap": true,
+    "shareClipboard": true
+  },
+  "onboarding": {
+    "done": false,
+    "step": "welcome"
+  },
+  "atLimit": {},
+  "customHostName": null,
+  "piPermissionModes": false,
+  "notificationBadge": 0,
+  "computerStopShortcut": "",
+  "lastSession": null,
+  "lastProject": null,
+  "lastSplit": null,
+  "boardView": null,
+  "terminalDock": null,
+  "revision": 0
+}

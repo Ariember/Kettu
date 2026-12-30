@@ -32,6 +32,7 @@ export type TerminalCallHost = Pick<AgentHost, 'terminalResult'>
 export interface TerminalAgentService {
   agentCall(call: TerminalCall): Promise<TerminalCallAnswer>
   turnEnded(sessionId: string): void
+  hasActiveTerminals?(): boolean
 }
 
 // Async providers must supply a synchronous peek so turn-ended never loads a terminal.
@@ -231,6 +232,21 @@ export class LiveTerminalBinding {
       if (this.binding !== entry) return
       this.binding = null
       this.abortPending(TERMINAL_UNAVAILABLE)
+    }
+  }
+
+  /** Whether any terminal tool call is pending or any local terminal tab is open (including detached). */
+  hasActiveTerminals(): boolean {
+    if (this.closed) return false
+    if (this.pending.size > 0) return true
+    const provider = this.binding?.provider
+    if (!provider) return false
+    try {
+      const service = provider.peek ? provider.peek() : provider.get()
+      return service?.hasActiveTerminals?.() === true
+    } catch {
+      // A failed inspection cannot establish that it is safe to park the process.
+      return true
     }
   }
 

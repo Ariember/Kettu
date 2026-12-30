@@ -167,6 +167,25 @@ export class AutoFixService {
     return existing != null && existing.phase !== 'idle'
   }
 
+  /** Whether any PR autofix watch or repair task is currently active. */
+  hasActiveWork(): boolean {
+    if (this.disposed) return false
+    if (
+      this.inFlight.size > 0 ||
+      this.runningTasks.size > 0 ||
+      this.activeAborts.size > 0 ||
+      this.evaluatingUrls.size > 0 ||
+      this.queuedEvaluates.size > 0 ||
+      this.deferred.size > 0
+    ) {
+      return true
+    }
+    for (const watch of this.watches.values()) {
+      if (isAutoFixActivePhase(watch.phase)) return true
+    }
+    return false
+  }
+
   async toggle(params: AutoFixToggleParams): Promise<AutoFixWatch> {
     const { projectPath, pr, enabled } = params
     const existing = this.watches.get(pr.url)

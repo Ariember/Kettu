@@ -994,7 +994,28 @@ impl Workbench {
         match update {
             Update::Catalog { projects, sessions } => {
                 if host.ready {
-                    return Err("unsupported_version");
+                    if !host.native {
+                        return Err("unsupported_version");
+                    }
+                    // A new sidecar has validated the directory. Keep the existing UI
+                    // selection, epochs and drafts, and resume deferred subscriptions.
+                    host.native = false;
+                    live.update_project_catalog(projects)?;
+                    self.update_session_catalog(sessions, window, cx)?;
+                    self.sync_live_sessions(cx);
+                    self.load_live_account(cx);
+                    self.load_live_hosting(cx);
+                    self.ensure_session_browser_overview(cx);
+                    self.sync_session_browser_focus(cx);
+                    self.load_site_visits(cx);
+                    self.sync_native_theme(cx);
+                    if self.onboarding.is_some() {
+                        self.ensure_onboarding_migration_detect(cx);
+                    }
+                    self.ensure_live_plan_limits_loaded(cx);
+                    self.refresh_live_agents_overview(cx);
+                    self.ensure_draft_options(cx);
+                    return Ok(());
                 }
                 live.update_project_catalog(projects)?;
                 host.ready = true;
@@ -1008,7 +1029,7 @@ impl Workbench {
                     self.live.as_mut().unwrap().startup_project = None;
                 }
                 self.load_live_settings(cx);
-                if !self.is_remote_workspace() {
+                if !self.native_host() && !self.is_remote_workspace() {
                     self.load_live_account(cx);
                     self.load_live_hosting(cx);
                 }
@@ -1026,7 +1047,7 @@ impl Workbench {
                 if !host.ready {
                     return Err("unsupported_version");
                 }
-                live.discovering = discovering;
+                live.discovering = discovering && !host.native;
                 live.default_agent = default_agent;
                 live.agents = Some(agents);
                 // Losing a login or uninstalling a CLI invalidates a checked
@@ -1089,7 +1110,11 @@ impl Workbench {
                 if !row.live.accepts_agent(token) || row.live.agent_id != agent.id {
                     return Ok(());
                 }
-                if agent.state == Availability::Available {
+                // Cached choices let a draft be composed offline. The live client
+                // checks identity and model again before accepting its first send.
+                if agent.state == Availability::Available
+                    || (host.native && agent.state == Availability::Unchecked)
+                {
                     if id == self.active
                         && row.live.preview.is_none()
                         && let Some(previous) = row.live.checked.as_deref()
@@ -1099,7 +1124,9 @@ impl Workbench {
                     row.live.install_agent(token, agent);
                     if self.active == id {
                         self.ensure_draft_options(cx);
-                        self.on_new_session_entered(id, cx);
+                        if !self.native_host() {
+                            self.on_new_session_entered(id, cx);
+                        }
                     }
                 } else {
                     row.live.checking = None;

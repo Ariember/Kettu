@@ -14,6 +14,8 @@ use std::{
 
 use super::{CommandLine, Response, Update, VERSION, services};
 
+mod broker;
+
 pub(super) type Event = Result<Response, &'static str>;
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
 const BINARY_MAGIC: [u8; 3] = [0x00, b'K', b'B'];
@@ -219,7 +221,11 @@ fn connect_command(target: Target, profile: Option<PathBuf>) -> Connection {
     let (responses, events) = bounded(64);
     let (done, exited) = bounded(1);
     thread::spawn(move || {
-        let result = serve(target, profile, &requests, &responses);
+        let result = if matches!(target, Target::Test) {
+            serve(target, profile, &requests, &responses)
+        } else {
+            broker::run(target, profile, &requests, &responses)
+        };
         if let Err(error) = result {
             fail(&requests, &responses, error);
         }
@@ -371,26 +377,7 @@ fn serve(
     requests: &Receiver<CommandLine>,
     responses: &Sender<Event>,
 ) -> Result<(), &'static str> {
-    let mut command = target.command()?;
-    if let Some(profile) = profile {
-        command.env("KETTU_GPUI_DATA_DIR", profile);
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("GIT_")
-            {
-                command.env_remove(key);
-            }
-        }
-    }
-    let mut child = command.spawn().map_err(|_| {
-        if cfg!(feature = "bundled-host") {
-            "missing_runtime"
-        } else {
-            "Could not start the Node agent host"
-        }
-    })?;
+    let mut child = spawn(target, profile.as_deref(), false)?;
     let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
     let pending = requests.clone();
@@ -411,6 +398,44 @@ fn serve(
     // Each frame has already flushed. Drop unsent bytes on write failure
     // instead of letting BufWriter retry during drop.
     drop(output.into_parts());
+    reap(target, child, reader)
+}
+
+fn spawn(
+    target: Target,
+    profile: Option<&Path>,
+    managed: bool,
+) -> Result<std::process::Child, &'static str> {
+    let mut command = target.command()?;
+    if let Some(profile) = profile {
+        command.env("KETTU_GPUI_DATA_DIR", profile);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+    }
+    if managed {
+        command.env("KETTU_GPUI_SIDECAR", "1");
+    }
+    command.spawn().map_err(|_| {
+        if cfg!(feature = "bundled-host") {
+            "missing_runtime"
+        } else {
+            "Could not start the Node agent host"
+        }
+    })
+}
+
+fn reap(
+    target: Target,
+    mut child: std::process::Child,
+    reader: thread::JoinHandle<Result<(), &'static str>>,
+) -> Result<(), &'static str> {
     let end = Instant::now() + target.shutdown_timeout();
     let status = loop {
         match child.try_wait() {

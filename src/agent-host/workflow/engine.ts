@@ -8606,6 +8606,26 @@ export class TaskEngine implements TaskSessionHooks {
       .map(({ id, title }) => ({ id, title }))
   }
 
+  /** Whether any workflow task is running or has in-flight step/remote/save work. */
+  hasActiveWork(): boolean {
+    if (this.closed) return false
+    if (
+      this.activeReports.size > 0 ||
+      this.pendingRemoteCalls.size > 0 ||
+      this.stepTitleInFlight.size > 0 ||
+      this.pendingSaves.size > 0 ||
+      this.worktreeMergeLocks.size > 0 ||
+      this.pendingDispatch.size > 0 ||
+      this.deliveredDispatch.size > 0
+    ) {
+      return true
+    }
+    for (const task of this.tasks.values()) {
+      if (task.status === 'running') return true
+    }
+    return false
+  }
+
   /** The user changed how many step sessions may work at once. */
   limitChanged(): void {
     void this.locked(() => this.pump())

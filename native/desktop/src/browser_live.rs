@@ -609,7 +609,10 @@ impl Workbench {
     }
 
     pub(crate) fn ensure_session_browser_overview(&mut self, cx: &mut Context<Self>) {
-        if !self.local_external_browser_available() || self.session_browser.overview_requested {
+        if self.native_host()
+            || !self.local_external_browser_available()
+            || self.session_browser.overview_requested
+        {
             return;
         }
         self.request_session_browser(self.active, Action::Overview, cx);
@@ -674,7 +677,7 @@ impl Workbench {
     }
 
     pub(crate) fn sync_session_browser_focus(&mut self, cx: &mut Context<Self>) {
-        if !self.local_external_browser_available() {
+        if self.native_host() || !self.local_external_browser_available() {
             return;
         }
         let in_chat = self.page == Page::Chat && self.overlay != Some(Overlay::Settings);

@@ -1104,7 +1104,13 @@ export class ProjectDirectory {
     return row
   }
 
-  catalog(projects: Project[]) {
+  desktopHandles(): [string, string][] {
+    return [...this.projects.values()].flatMap((row): [string, string][] =>
+      row.archivedAt == null && row.handle ? [[row.path, row.handle]] : [],
+    )
+  }
+
+  catalog(projects: Project[], previous?: ReadonlyMap<string, string>) {
     const seen = new Set<string>()
     return projects.flatMap((project) => {
       if (!project.path || !isAbsolutePath(project.path, this.hostPlatform)) {
@@ -1113,7 +1119,11 @@ export class ProjectDirectory {
       const key = projectKey(project.path, this.hostPlatform)
       if (seen.has(key)) throw new PreviewError('conflict')
       seen.add(key)
-      return project.archivedAt == null ? [liveProject(this.track(project))] : []
+      if (project.archivedAt != null) return []
+      const row = this.track(project)
+      const handle = previous?.get(project.path)
+      if (row.handle && handle) row.handle = handle
+      return [liveProject(row)]
     })
   }
 

@@ -216,6 +216,7 @@ export async function startLiveService(
 ): Promise<{
   port: HostRequester
   runtime: DesktopRuntime
+  canSleep(): boolean
   close(): Promise<void>
 }> {
   // Fail a damaged installation before opening the user's profile or workers.
@@ -280,6 +281,8 @@ export async function startLiveService(
   let closing: Promise<void> | undefined
   let renewing: Promise<void> | undefined
   let binding: Promise<void> | undefined
+  let bindingInFlight = 0
+  let agentsRegistering = 0
   let nextBusyId = 1
   let nextUpdateResumeId = 1
   const busyRequests = new Map<number, (result: { ok: boolean; items: BusySession[] }) => void>()
@@ -504,17 +507,27 @@ export async function startLiveService(
     const pushAppearance = () =>
       host?.setColorMode(settings.snapshot().appearance.theme === 'dark' ? 'dark' : 'light')
     async function registerAgents(): Promise<void> {
-      const currentHost = host
-      if (!currentHost || closing) throw new ServiceError('host_start_failed')
-      await currentHost.agents.detectAll()
-      if (closing || host !== currentHost) throw new ServiceError('host_start_failed')
-      binding = settings.bind(
-        applySettings,
-        currentHost.env.info().source === 'fallback'
-          ? undefined
-          : currentHost.agents.userPrograms(),
-      )
-      await binding
+      agentsRegistering++
+      try {
+        const currentHost = host
+        if (!currentHost || closing) throw new ServiceError('host_start_failed')
+        await currentHost.agents.detectAll()
+        if (closing || host !== currentHost) throw new ServiceError('host_start_failed')
+        bindingInFlight++
+        try {
+          binding = settings.bind(
+            applySettings,
+            currentHost.env.info().source === 'fallback'
+              ? undefined
+              : currentHost.agents.userPrograms(),
+          )
+          await binding
+        } finally {
+          bindingInFlight--
+        }
+      } finally {
+        agentsRegistering--
+      }
     }
     const agentsReady = () => (registration ??= registerAgents())
     const handleHostMessage = (message: HostToMain): void => {
@@ -947,6 +960,23 @@ export async function startLiveService(
         },
       },
       runtime,
+      canSleep(): boolean {
+        if (
+          closing !== undefined ||
+          renewing !== undefined ||
+          bindingInFlight > 0 ||
+          agentsRegistering > 0 ||
+          !hostAlive ||
+          !host
+        ) {
+          return false
+        }
+        if (busyRequests.size > 0 || updateResumeRequests.size > 0) return false
+        if (host.hasActiveWork) return false
+        if (terminalBinding?.hasActiveTerminals()) return false
+        if (remoteHub && remoteHub.deviceId() !== null) return false
+        return true
+      },
       close: () => (closing ??= shutdown()),
     }
   } catch (error) {

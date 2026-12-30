@@ -428,6 +428,14 @@ export class DecisionTools {
 
   constructor(private readonly deps: DecisionToolsDeps) {}
 
+  /** Whether any visual decision cards are currently pending. */
+  hasPending(): boolean {
+    for (const entries of this.jobs.values()) {
+      if (entries.size > 0) return true
+    }
+    return false
+  }
+
   /** Clears tracked blocking jobs once a session's turn finishes. */
   turnEnded(sessionId: string): void {
     this.jobs.delete(sessionId)

@@ -84,6 +84,11 @@ export class BridgeCalls {
 
   constructor(private readonly host: BridgeCallsHost) {}
 
+  /** Whether any cross-computer bridge calls are awaiting a reply. */
+  hasPending(): boolean {
+    return this.botCalls.size > 0 || this.hostCalls.size > 0
+  }
+
   /** Forwards a cross-computer Bot bridge call to the parent. */
   callBots(call: BotRemoteCall): Promise<BotRemoteAnswer> {
     const callId = this.nextCall++

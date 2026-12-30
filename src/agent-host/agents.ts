@@ -605,6 +605,25 @@ export class AgentManager {
     return registeredByDefault(slot.def.id, this.deps.settings().agents)
   }
 
+  /** Whether any agent harness or slot is installing, downloading, or starting up. */
+  hasActiveInstallOrDownload(): boolean {
+    for (const h of this.harnesses.values()) {
+      if (
+        h.installing !== null ||
+        h.packageInstall !== null ||
+        h.autoRun !== null ||
+        h.taskRun !== null ||
+        h.task?.state === 'running'
+      ) {
+        return true
+      }
+    }
+    for (const slot of this.slots.values()) {
+      if (slot.state === 'installing' || slot.starting !== null) return true
+    }
+    return false
+  }
+
   private registeredSlot(agentId: AgentId): Slot {
     if (!this.has(agentId)) throw agentGone(agentId)
     return this.slot(agentId)

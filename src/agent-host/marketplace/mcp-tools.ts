@@ -479,6 +479,14 @@ export class McpTools {
 
   constructor(private readonly deps: McpToolsDeps) {}
 
+  /** Whether any MCP tool approval cards are currently pending. */
+  hasPending(): boolean {
+    for (const list of this.jobs.values()) {
+      if (list.length > 0) return true
+    }
+    return false
+  }
+
   /** The session's turn ended: a later turn's call with the same arguments asks again. */
   turnEnded(sessionId: string): void {
     this.jobs.delete(sessionId)

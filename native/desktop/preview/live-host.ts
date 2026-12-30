@@ -7,6 +7,7 @@ import { writeLog } from '@shared/log/process-log'
 import { LiveClient } from './live-client'
 import { LivePipeWriter } from './live-pipe'
 import type { LiveResponse } from './live-protocol'
+import { parseResume, type Resume } from './live-sidecar'
 import { startLiveService } from './live-service'
 
 // A 1 MiB editable file can expand sixfold when escaped as JSON. Leave room
@@ -14,6 +15,8 @@ import { startLiveService } from './live-service'
 const MAX_LINE = 7 * 1024 * 1024
 
 export async function startLiveHost(): Promise<void> {
+  const managed = process.env.KETTU_GPUI_SIDECAR === '1'
+  delete process.env.KETTU_GPUI_SIDECAR
   let client: LiveClient | undefined
   let service: Awaited<ReturnType<typeof startLiveService>> | undefined
   let stopped = false
@@ -80,20 +83,44 @@ export async function startLiveHost(): Promise<void> {
     client = new LiveClient(service.port, write, service.runtime)
     for (const status of early.values()) client.receive({ type: 'agent.status', status })
     early.clear()
-    // A cache miss still has the normal per-agent read path.
-    void client
-      .loadAgentOptions()
-      .catch(() => writeLog('warn', 'live-host', 'agent_options_cache_failed'))
-    await client.start()
-    if (stopped) return
-    // Serve workspace requests while CLI discovery runs. A failed discovery must
-    // still report the startup error, never an empty list of installed agents.
-    void client.loadAgents().catch(() => {
+    const live = client
+    const owner = service
+    let started = false
+    let seen = 0
+    let lastRequest = performance.now()
+    const start = async (resume?: Resume): Promise<void> => {
+      started = true
+      const options = live
+        .loadAgentOptions()
+        .catch(() => writeLog('warn', 'live-host', 'agent_options_cache_failed'))
+      await live.start(resume)
       if (stopped) return
-      failed = true
-      write({ v: 1, op: 'error', error: 'host_start_failed' })
-      stop()
-    })
+      const discovery = live.loadAgents().catch(() => {
+        if (stopped) return
+        failed = true
+        write({ v: 1, op: 'error', error: 'host_start_failed' })
+        stop()
+      })
+      if (!managed) return
+      if (resume && Object.keys(resume.rows).length) {
+        await options
+        await live.restoreRows(resume)
+      } else if (resume && !resume.visible) {
+        await live.restoreRows(resume)
+      }
+      void Promise.all([options, discovery]).then(() => {
+        if (stopped) return
+        // The parent checks the receipt count before closing stdin. A request
+        // crossing this notification keeps the same process alive.
+        setInterval(() => {
+          if (stopped || performance.now() - lastRequest < 60_000 || !owner.canSleep()) return
+          const state = live.sleepState()
+          if (!state || Buffer.byteLength(JSON.stringify(state)) > MAX_LINE) return
+          write({ v: 1, op: 'quiescent', seen, resume: state })
+        }, 5_000).unref()
+      })
+    }
+    if (!managed) await start()
     process.stdin.setEncoding('utf8')
     let buffered = ''
     for await (const chunk of process.stdin) {
@@ -101,7 +128,13 @@ export async function startLiveHost(): Promise<void> {
       buffered += chunk
       let nl = buffered.indexOf('\n')
       while (nl >= 0 && nl <= MAX_LINE) {
-        client.processLine(buffered.slice(0, nl))
+        const line = buffered.slice(0, nl)
+        if (!started) await start(parseResume(line))
+        else {
+          seen++
+          lastRequest = performance.now()
+          client.processLine(line)
+        }
         buffered = buffered.slice(nl + 1)
         nl = buffered.indexOf('\n')
       }

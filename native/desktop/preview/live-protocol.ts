@@ -337,6 +337,7 @@ export type LiveBinaryFrame = {
 }
 
 export type LiveResponse =
+  | { v: 1; op: 'quiescent'; seen: number; resume: import('./live-sidecar').Resume }
   | { v: 1; op: 'showwindow' }
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
   | LiveBinaryFrame

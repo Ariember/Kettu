@@ -412,6 +412,9 @@ impl Workbench {
     // A background check may finish while the picker previews another agent.
     // Keep the composer's effort and speed independent of that preview.
     pub(crate) fn ensure_draft_options(&mut self, cx: &mut Context<Self>) {
+        if self.native_host() {
+            return;
+        }
         let row = &self.sessions[self.active];
         if row.is_draft() && row.live.checked.is_some() && row.option_state().is_none() {
             self.load_options_for(false, cx);

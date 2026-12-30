@@ -16,6 +16,7 @@ import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { HostSettingsPart } from '@shared/remote/host-admin'
 import type { SettingsPatch } from '@shared/settings'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
+import type { Resume } from './live-sidecar'
 import { LiveSends } from './live-send'
 import { readThreadMedia } from './live-thread-media'
 import { ProjectDirectory, sameProjectPath } from './live-projects'
@@ -448,7 +449,46 @@ export class LiveClient {
     if (frame) this.emitAgentsFrame(frame)
   }
 
-  async start(): Promise<void> {
+  private visible = true
+
+  sleepState(): Resume | undefined {
+    if (
+      this.closing ||
+      !this.catalogSent ||
+      this.pending.size ||
+      this.activeDraftChecks.size ||
+      this.checkTasks.size ||
+      this.panels.size ||
+      !this.sends.canSleep() ||
+      !this.services.canSleep()
+    )
+      return
+    const rows: Resume['rows'] = {}
+    for (const [id, epoch] of this.epochs) {
+      const session = this.bindings.get(id)
+      if (session) rows[id] = { op: 'open', id, epoch, session }
+    }
+    for (const [id, { req }] of this.drafts) {
+      rows[id] = { op: 'checkagent', id, project: req.project, token: req.token, agent: req.agent }
+    }
+    return {
+      projects: this.projects.desktopHandles(),
+      sessions: this.sessions.desktopHandles(),
+      visible: this.visible,
+      rows,
+    }
+  }
+
+  async restoreRows(resume: Resume): Promise<void> {
+    this.replicas.setWindowVisible((this.visible = resume.visible))
+    for (const row of Object.values(resume.rows)) {
+      this.processLine(JSON.stringify({ ...row, v: 1 }))
+    }
+    // A first prompt must see its original binding and a freshly validated model.
+    await Promise.all([...this.pending.values(), ...this.checkTasks])
+  }
+
+  async start(resume?: Resume): Promise<void> {
     const [projects, sessions] = await Promise.all([
       this.port.request('projects.list', undefined),
       this.port.request('sessions.list', { excludeArchived: true }),
@@ -463,8 +503,8 @@ export class LiveClient {
     this.emit({
       v: 1,
       op: 'catalog',
-      projects: this.projects.catalog(projects),
-      sessions: this.sessions.catalog(visible),
+      projects: this.projects.catalog(projects, new Map(resume?.projects)),
+      sessions: this.sessions.catalog(visible, new Map(resume?.sessions)),
     })
     this.catalogSent = true
     if (!this.remote && this.settingsRef) {
@@ -697,6 +737,7 @@ export class LiveClient {
     }
 
     if (req.op === 'visibility') {
+      this.visible = req.visible
       this.replicas.setWindowVisible(req.visible)
       return
     }

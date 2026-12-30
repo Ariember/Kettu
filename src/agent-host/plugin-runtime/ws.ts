@@ -122,6 +122,11 @@ export class PluginWebSockets {
     this.platform = deps.platform ?? (process.platform as Platform)
   }
 
+  /** Whether any host-managed plugin WebSockets are currently open or connecting. */
+  hasOpenSockets(): boolean {
+    return this.sockets.size > 0
+  }
+
   open(
     pluginId: string,
     permissions: readonly string[],
