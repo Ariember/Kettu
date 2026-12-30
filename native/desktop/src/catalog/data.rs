@@ -883,7 +883,7 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             version: "1.0.0",
             updated_en: "—",
             updated_zh: "—",
-            desc_en: "Stream this computer’s screen and control mouse and keyboard from your paired desktop, web, or mobile devices over end-to-end encryption.",
+            desc_en: "Stream this computer’s screen and control mouse and keyboard from Oinas on another computer or a paired Kettu web or mobile client over end-to-end encryption.",
             desc_zh: "通过端到端加密通道，从你已配对的桌面、网页或移动设备实时查看并操控此电脑的桌面画面。",
             runs_en: "Native plugin · macOS and Windows",
             runs_zh: "原生插件 · macOS 与 Windows",

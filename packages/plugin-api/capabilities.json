@@ -153,8 +153,8 @@
         "zh-CN": "这台电脑上的任何文件"
       },
       "description": {
-        "en": "Lets it reach files outside your projects too, wherever your account can. Kettu's own data and the places that keep keys and sign-ins stay closed.",
-        "zh-CN": "项目之外的文件也能碰，只要你的账号能打开。Kettu 自己的数据和保存密钥、登录信息的地方除外。"
+        "en": "Lets it reach files outside your projects too, wherever your account can. Oinas's own data and the places that keep keys and sign-ins stay closed.",
+        "zh-CN": "项目之外的文件也能碰，只要你的账号能打开。Oinas 自己的数据和保存密钥、登录信息的地方除外。"
       }
     },
     {
@@ -165,8 +165,8 @@
         "zh-CN": "运行程序"
       },
       "description": {
-        "en": "Run any program or command on this computer. It can then do anything you can, including reading files that hold your sign-ins, and Kettu sees only what it started.",
-        "zh-CN": "在这台电脑上运行任何程序和命令。你能做的它都能做，包括读取存着登录信息的文件；Kettu 只看得到它启动了什么。"
+        "en": "Run any program or command on this computer. It can then do anything you can, including reading files that hold your sign-ins, and Oinas sees only what it started.",
+        "zh-CN": "在这台电脑上运行任何程序和命令。你能做的它都能做，包括读取存着登录信息的文件；Oinas 只看得到它启动了什么。"
       }
     },
     {
@@ -177,8 +177,8 @@
         "zh-CN": "带自己的程序"
       },
       "description": {
-        "en": "Runs a program of its own on this computer, as you. It can do anything you can, including reading files that hold your sign-ins. The permissions here don’t hold it back, and Kettu doesn’t see what it does.",
-        "zh-CN": "在这台电脑上以你的身份运行它自己的程序。你能做的它都能做，包括读取存着登录信息的文件；这里的权限管不住它，Kettu 也看不到它做了什么。"
+        "en": "Runs a program of its own on this computer, as you. It can do anything you can, including reading files that hold your sign-ins. The permissions here don’t hold it back, and Oinas doesn’t see what it does.",
+        "zh-CN": "在这台电脑上以你的身份运行它自己的程序。你能做的它都能做，包括读取存着登录信息的文件；这里的权限管不住它，Oinas 也看不到它做了什么。"
       }
     },
     {
@@ -189,8 +189,8 @@
         "zh-CN": "使用终端"
       },
       "description": {
-        "en": "Open terminals in Kettu, type into them and read what they show.",
-        "zh-CN": "在 Kettu 里打开终端，输入内容，读取显示的结果。"
+        "en": "Open terminals in Oinas, type into them and read what they show.",
+        "zh-CN": "在 Oinas 里打开终端，输入内容，读取显示的结果。"
       }
     },
     {
@@ -273,8 +273,8 @@
         "zh-CN": "在后台运行"
       },
       "description": {
-        "en": "Start with Kettu, or wake up on a schedule.",
-        "zh-CN": "随 Kettu 启动，或定时醒来。"
+        "en": "Start with Oinas, or wake up on a schedule.",
+        "zh-CN": "随 Oinas 启动，或定时醒来。"
       }
     },
     {
@@ -357,8 +357,8 @@
         "zh-CN": "添加智能体"
       },
       "description": {
-        "en": "Add an agent you can pick for a session. It’s a program the plugin chooses, and Kettu starts it on this computer with your access.",
-        "zh-CN": "添加开会话时可以选的智能体。它是插件指定的程序，由 Kettu 在这台电脑上以你的权限启动。"
+        "en": "Add an agent you can pick for a session. It’s a program the plugin chooses, and Oinas starts it on this computer with your access.",
+        "zh-CN": "添加开会话时可以选的智能体。它是插件指定的程序，由 Oinas 在这台电脑上以你的权限启动。"
       }
     },
     {
@@ -369,8 +369,8 @@
         "zh-CN": "给智能体工具"
       },
       "description": {
-        "en": "Add tools to Kettu’s tool service. An agent asks you before it calls one, as it does for any tool.",
-        "zh-CN": "往 Kettu 的工具服务里加工具。智能体调用前会像用其他工具一样先问你。"
+        "en": "Add tools to Oinas’s tool service. An agent asks you before it calls one, as it does for any tool.",
+        "zh-CN": "往 Oinas 的工具服务里加工具。智能体调用前会像用其他工具一样先问你。"
       }
     },
     {
@@ -401,8 +401,8 @@
       "permission": "workspace.read",
       "risk": "normal",
       "title": {
-        "en": "See what is in Kettu",
-        "zh-CN": "查看 Kettu 里有什么"
+        "en": "See what is in Oinas",
+        "zh-CN": "查看 Oinas 里有什么"
       },
       "description": {
         "en": "See the lists of your projects, tasks, Workflows, Routines, artifacts, agents, Bots, MCP servers, commands and roles, but not what is in them.",
@@ -429,8 +429,8 @@
         "zh-CN": "请求添加项目"
       },
       "description": {
-        "en": "Ask you in a confirmation card to add a local folder as a Kettu project. Nothing is added without your confirmation.",
-        "zh-CN": "通过确认卡片请求将本地文件夹添加为 Kettu 项目；未经你确认不会添加任何文件夹。"
+        "en": "Ask you in a confirmation card to add a local folder as an Oinas project. Nothing is added without your confirmation.",
+        "zh-CN": "通过确认卡片请求将本地文件夹添加为 Oinas 项目；未经你确认不会添加任何文件夹。"
       }
     },
     {
@@ -449,12 +449,12 @@
       "permission": "memory",
       "risk": "high",
       "title": {
-        "en": "Use Kettu’s memory",
-        "zh-CN": "使用 Kettu 的记忆"
+        "en": "Use Oinas’s memory",
+        "zh-CN": "使用 Oinas 的记忆"
       },
       "description": {
-        "en": "Read and change what Kettu remembers for your agents.",
-        "zh-CN": "读取和修改 Kettu 为智能体记住的内容。"
+        "en": "Read and change what Oinas remembers for your agents.",
+        "zh-CN": "读取和修改 Oinas 为智能体记住的内容。"
       }
     },
     {
@@ -477,8 +477,8 @@
         "zh-CN": "能代表你给 Bot 下指令"
       },
       "description": {
-        "en": "Hands messages from a chat app to your Bots and sends the answers back. This plugin decides which messages count as yours. Approvals stay in Kettu.",
-        "zh-CN": "把聊天软件里的消息交给你的 Bot，再把回答发回去。哪些话算你说的，由这个插件认。要你批准的事只在 Kettu 里批。"
+        "en": "Hands messages from a chat app to your Bots and sends the answers back. This plugin decides which messages count as yours. Approvals stay in Oinas.",
+        "zh-CN": "把聊天软件里的消息交给你的 Bot，再把回答发回去。哪些话算你说的，由这个插件认。要你批准的事只在 Oinas 里批。"
       }
     },
     {
@@ -497,12 +497,12 @@
       "permission": "settings.write",
       "risk": "high",
       "title": {
-        "en": "Change Kettu’s settings",
-        "zh-CN": "修改 Kettu 的设置"
+        "en": "Change Oinas’s settings",
+        "zh-CN": "修改 Oinas 的设置"
       },
       "description": {
-        "en": "Read and change Kettu’s settings, agents included. Not the ones for remote access and safety.",
-        "zh-CN": "读取和修改 Kettu 的设置，包括智能体。远程连接和安全相关的除外。"
+        "en": "Read and change Oinas’s settings, agents included. Not the ones for remote access and safety.",
+        "zh-CN": "读取和修改 Oinas 的设置，包括智能体。远程连接和安全相关的除外。"
       }
     },
     {
@@ -521,7 +521,7 @@
       "permission": "browser.control",
       "risk": "high",
       "title": {
-        "en": "Use Kettu’s browser",
+        "en": "Use Oinas’s browser",
         "zh-CN": "使用内置浏览器"
       },
       "description": {

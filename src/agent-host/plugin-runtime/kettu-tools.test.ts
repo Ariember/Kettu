@@ -579,7 +579,7 @@ describe('what a plugin leaves behind', () => {
       'agents.proxy:codex: 10.0.0.1:1080',
       'advanced.proxy',
       'memory.defaultBackend: Elephant',
-      'memory.layerOverrides.bot: Kettu',
+      'memory.layerOverrides.bot: Oinas',
       'memory.layerOverrides.global: as the default',
       'general.session-title-constraints',
     ])

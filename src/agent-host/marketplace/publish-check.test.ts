@@ -1204,8 +1204,8 @@ steps:
       },
     ])
     expect(listingIssueProblems(check).map((p) => p.message)).toEqual([
-      'The one-line description (en) is 11 characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.',
-      'The one-line description (zh-CN) is 3 CJK characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.',
+      'The one-line description (en) is 11 characters too long to fit on one line in a list. Shorten it: Oinas doesn’t cut it.',
+      'The one-line description (zh-CN) is 3 CJK characters too long to fit on one line in a list. Shorten it: Oinas doesn’t cut it.',
     ])
   })
 

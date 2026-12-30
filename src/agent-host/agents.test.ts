@@ -9356,7 +9356,7 @@ describe('AgentManager.uninstall guard (#11235)', () => {
       expect(eventSpy).toHaveBeenCalledWith(
         'antigravity',
         'uninstall',
-        'removed what Kettu installed',
+        'removed what Oinas installed',
       )
 
       eventSpy.mockClear()
@@ -9378,7 +9378,7 @@ describe('AgentManager.uninstall guard (#11235)', () => {
       expect(eventSpy).toHaveBeenCalledWith(
         'antigravity',
         'uninstall',
-        'removed what Kettu installed',
+        'removed what Oinas installed',
       )
 
       // 5. Installed binary on PATH still allows uninstall (to remove from Kettu).
@@ -9393,7 +9393,7 @@ describe('AgentManager.uninstall guard (#11235)', () => {
       expect(eventSpy).toHaveBeenCalledWith(
         'antigravity',
         'uninstall',
-        'removed what Kettu installed',
+        'removed what Oinas installed',
       )
     } finally {
       await agents.stopAll()
